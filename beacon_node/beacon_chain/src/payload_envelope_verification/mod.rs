@@ -272,6 +272,11 @@ pub enum EnvelopeError {
     /// block may simply not have arrived yet), this is raised during import where the block is
     /// expected to already be present, so it indicates an internal inconsistency.
     BlockRootNotInForkChoice(Hash256),
+    /// The payload was already imported, so importing it again changed nothing.
+    ///
+    /// Converts into [`BlockError::DuplicateFullyImported`], so that a duplicate payload is
+    /// handled the same way on every import path.
+    DuplicateFullyImported(Hash256),
     /// An internal error occurred while importing the envelope (e.g. updating fork choice).
     InternalError(String),
 }
@@ -303,6 +308,7 @@ impl EnvelopeError {
             | EnvelopeError::BeaconChainError(_)
             | EnvelopeError::BeaconStateError(_)
             | EnvelopeError::BlockRootNotInForkChoice(_)
+            | EnvelopeError::DuplicateFullyImported(_)
             | EnvelopeError::InternalError(_) => false,
         }
     }
@@ -334,7 +340,12 @@ impl From<DBError> for EnvelopeError {
 
 impl From<EnvelopeError> for BlockError {
     fn from(e: EnvelopeError) -> Self {
-        BlockError::EnvelopeError(Box::new(e))
+        match e {
+            EnvelopeError::DuplicateFullyImported(block_root) => {
+                BlockError::DuplicateFullyImported(block_root)
+            }
+            e => BlockError::EnvelopeError(Box::new(e)),
+        }
     }
 }
 
