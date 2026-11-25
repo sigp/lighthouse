@@ -215,7 +215,16 @@ async fn fetch_engine_blob_availability_inner<T: BeaconChainTypes>(
     }
     debug!(num_expected_blobs, "Fetching blob availability from the EL");
 
-    let blobs = chain_adapter.has_blobs(versioned_hashes).await?;
+    inc_counter(&metrics::BEACON_ENGINE_HAS_BLOBS_REQUESTS_TOTAL);
+    // The caller drops this future if the blob fetch finishes first. A drop timer would then record
+    // the time until that drop as a request duration, so only observe requests that returned.
+    let request_start = Instant::now();
+    let response = chain_adapter.has_blobs(versioned_hashes).await;
+    metrics::observe_duration(
+        &metrics::BEACON_ENGINE_HAS_BLOBS_REQUEST_DURATION_SECONDS,
+        request_start.elapsed(),
+    );
+    let blobs = response?;
 
     let Some(blobs) = blobs else {
         debug!(num_expected_blobs, "engine_hasBlobs returned null");
