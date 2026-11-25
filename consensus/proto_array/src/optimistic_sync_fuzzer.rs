@@ -56,6 +56,18 @@ enum Commitment {
     Collide(u8),
 }
 
+/// Where the finalized anchor sits relative to the Gloas fork.
+#[derive(Clone, Copy, Debug)]
+enum Anchor {
+    /// The epoch before the fork: a pre-Gloas anchor with a valid payload. With a genesis fork
+    /// there is no such epoch, so this falls back to `ForkEpoch`.
+    PreFork,
+    /// The fork epoch itself.
+    ForkEpoch,
+    /// This many epochs after the fork.
+    PostFork(u8),
+}
+
 #[derive(Clone, Debug)]
 enum LatestValid {
     HeadOnly,
@@ -134,11 +146,16 @@ fn block_hash(node: &ProtoNode) -> ExecutionBlockHash {
 }
 
 impl Scenario {
-    fn new(fork_epoch: Epoch) -> Result<Self, String> {
+    fn new(fork_epoch: Epoch, anchor: Anchor) -> Result<Self, String> {
         let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
         spec.gloas_fork_epoch = Some(fork_epoch);
+        let anchor_epoch = match anchor {
+            Anchor::PreFork => fork_epoch.saturating_sub(1u64),
+            Anchor::ForkEpoch => fork_epoch,
+            Anchor::PostFork(epochs) => fork_epoch.saturating_add(u64::from(epochs)),
+        };
         let checkpoint = Checkpoint {
-            epoch: fork_epoch.saturating_sub(1u64),
+            epoch: anchor_epoch,
             root: Hash256::from_low_u64_be(1),
         };
         let slots_per_epoch = MainnetEthSpec::slots_per_epoch();
@@ -146,7 +163,9 @@ impl Scenario {
         let shuffling_id =
             AttestationShufflingId::from_components(checkpoint.epoch, checkpoint.root);
         let hash = ExecutionBlockHash::from_root(checkpoint.root);
-        let gloas_anchor = fork_epoch == checkpoint.epoch;
+        // Like checkpoint sync: a Gloas anchor's payload is not revealed until its envelope is
+        // fetched, which the `Reveal` operation models.
+        let gloas_anchor = checkpoint.epoch >= fork_epoch;
         let fc = ProtoArrayForkChoice::new::<MainnetEthSpec>(
             anchor_slot,
             anchor_slot,
@@ -173,7 +192,10 @@ impl Scenario {
             spec,
             checkpoint,
             // Start close enough to the fork that even short traces can cross it.
-            current_slot: fork_epoch.start_slot(slots_per_epoch).saturating_sub(3u64),
+            current_slot: fork_epoch
+                .start_slot(slots_per_epoch)
+                .saturating_sub(3u64)
+                .max(anchor_slot),
         })
     }
 
@@ -185,10 +207,10 @@ impl Scenario {
     }
 
     /// Whether the EL can have seen block `i`'s payload: it is genuine, and was imported inside
-    /// a pre-Gloas block or by envelope.
+    /// a pre-Gloas block or by envelope. A Gloas anchor counts only once its envelope arrives.
     fn revealed(&self, i: usize) -> bool {
         let node = &self.fc.proto_array.nodes[i];
-        self.genuine[i] && (i == 0 || !node.is_gloas() || self.fc.is_payload_received(&node.root()))
+        self.genuine[i] && (!node.is_gloas() || self.fc.is_payload_received(&node.root()))
     }
 
     fn select(&self, selector: u8) -> usize {
@@ -280,8 +302,17 @@ impl Scenario {
             proposer_index: Some(0),
             payload_received: false,
         };
+        // Fault B at import: a block whose execution ancestry is valid must be accepted.
+        let valid_ancestry = execution_parent.is_none_or(|i| self.truly_valid(i));
         self.fc
-            .process_block::<MainnetEthSpec>(block, slot, &self.spec, Duration::ZERO)?;
+            .process_block::<MainnetEthSpec>(block, slot, &self.spec, Duration::ZERO)
+            .map_err(|e| {
+                if valid_ancestry {
+                    format!("block on valid execution ancestry rejected: {e}")
+                } else {
+                    e
+                }
+            })?;
         self.execution_parents.push(execution_parent);
         self.payload_valid.push(payload_valid);
         self.genuine.push(genuine);
@@ -311,8 +342,8 @@ impl Scenario {
                 // The EL only answers VALID for a valid payload; an invalid one may still be
                 // imported optimistically while the EL is SYNCING.
                 let verified = verified && self.truly_valid(i);
-                if i != 0
-                    && self.genuine[i]
+                // Includes a Gloas anchor, whose envelope checkpoint sync fetches late.
+                if self.genuine[i]
                     && node.is_gloas()
                     && !self.fc.is_payload_received(&node.root())
                     && hash == ExecutionBlockHash::from_root(node.root())
@@ -424,8 +455,8 @@ impl Scenario {
     }
 }
 
-fn run(fork_epoch: Epoch, steps: Vec<OptSyncOperation>) -> Result<(), String> {
-    let mut scenario = Scenario::new(fork_epoch)?;
+fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Result<(), String> {
+    let mut scenario = Scenario::new(fork_epoch, anchor)?;
     let balances = JustifiedBalances::from_effective_balances(vec![32_000_000_000; VALIDATORS])
         .map_err(|e| format!("{e:?}"))?;
     for (step, op) in steps.iter().enumerate() {
@@ -527,8 +558,13 @@ proptest! {
     #[test]
     fn optimistic_sync(
         fork_epoch in prop_oneof![Just(0u32), any::<u32>()],
+        anchor in prop_oneof![
+            Just(Anchor::PreFork),
+            Just(Anchor::ForkEpoch),
+            (1..=3u8).prop_map(Anchor::PostFork),
+        ],
         steps in operations(),
     ) {
-        run(Epoch::new(u64::from(fork_epoch)), steps).map_err(TestCaseError::fail)?;
+        run(Epoch::new(u64::from(fork_epoch)), anchor, steps).map_err(TestCaseError::fail)?;
     }
 }
