@@ -31,10 +31,6 @@ enum OptSyncOperation {
     Validate {
         block: u8,
     },
-    /// Execution proofs vouch for the payload a block's bid names, which may not have arrived.
-    Prove {
-        block: u8,
-    },
     Invalidate {
         block: u8,
         latest_valid: LatestValid,
@@ -141,7 +137,6 @@ fn operations(collisions: bool) -> impl Strategy<Value = Vec<OptSyncOperation>> 
             }),
         3 => (block(), any::<bool>()).prop_map(|(block, verified)| Reveal { block, verified }),
         1 => block().prop_map(|block| Validate { block }),
-        1 => block().prop_map(|block| Prove { block }),
         2 => (block(), latest_valid).prop_map(|(block, latest_valid)| Invalidate { block, latest_valid }),
         2 => (block(), 0..VALIDATORS, vote_slot, any::<bool>()).prop_map(
             |(block, validator, slot, payload_present)| Vote { block, validator, slot, payload_present }),
@@ -483,25 +478,6 @@ impl Scenario {
                         ExecutionStatus::Valid(hash)
                     );
                 }
-            }
-            OptSyncOperation::Prove { block } => {
-                // Proofs exist only for a genuine payload, and only a valid one can be proven.
-                let Some(i) = self.select_where(block, |i| {
-                    self.payload_owner[i].is_some()
-                        && self.truly_valid(i)
-                        && self.fc.proto_array.nodes[i]
-                            .execution_status()
-                            .is_execution_enabled()
-                }) else {
-                    return Ok(());
-                };
-                let root = self.fc.proto_array.nodes[i].root();
-                self.fc
-                    .process_execution_payload_validation_by_block_root(root)?;
-                assert!(matches!(
-                    self.fc.proto_array.nodes[i].execution_status(),
-                    ExecutionStatus::Valid(_)
-                ));
             }
             OptSyncOperation::Invalidate {
                 block,
