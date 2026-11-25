@@ -4,7 +4,7 @@
 use crate::core::ProtoNode;
 use crate::{
     Block, ExecutionStatus, InvalidationOperation, JustifiedBalances, PayloadBlockHash,
-    ProtoArrayForkChoice,
+    PayloadStatus, ProtoArrayForkChoice,
 };
 use fixed_bytes::FixedBytesExtended;
 use proptest::prelude::*;
@@ -31,6 +31,10 @@ enum OptSyncOperation {
     Validate {
         block: u8,
     },
+    /// Execution proofs vouch for the payload a block's bid names, which may not have arrived.
+    Prove {
+        block: u8,
+    },
     Invalidate {
         block: u8,
         latest_valid: LatestValid,
@@ -40,6 +44,28 @@ enum OptSyncOperation {
         validator: usize,
         slot: VoteSlot,
         payload_present: bool,
+    },
+    /// A PTC member's vote on a Gloas block. Members may lie about the envelope.
+    PayloadAttestation {
+        block: u8,
+        ptc_index: u8,
+        payload_present: bool,
+        blob_data_available: bool,
+    },
+    /// A proposer equivocation: a sibling of `block` at the same slot whose bid names the same
+    /// payload. One envelope payload satisfies both, so the hash is legitimately shared.
+    Equivocate {
+        block: u8,
+    },
+    /// Persist fork choice and load it back, as a restart does.
+    Restart,
+    /// Advance the clock without a block.
+    Tick {
+        slots: u64,
+    },
+    /// Give proposer boost to `block`, if it arrived in the current slot.
+    Boost {
+        block: u8,
     },
 }
 
@@ -52,7 +78,8 @@ enum Commitment {
     /// A hash no payload matches.
     Fake(u8),
     /// The hash of a payload already in fork choice. The builder or proposer chose the bid hash,
-    /// and no envelope for this block can ever satisfy it.
+    /// and no envelope for this block can ever satisfy it. Generated only by `optimistic_sync`:
+    /// it reproduces a known bug that would mask everything else.
     Collide(u8),
 }
 
@@ -82,7 +109,7 @@ enum VoteSlot {
     Absolute(u64),
 }
 
-fn operations() -> impl Strategy<Value = Vec<OptSyncOperation>> {
+fn operations(collisions: bool) -> impl Strategy<Value = Vec<OptSyncOperation>> {
     use OptSyncOperation::*;
 
     // Zero selects the newest block. Bias towards it to grow chains as well as forks.
@@ -91,7 +118,7 @@ fn operations() -> impl Strategy<Value = Vec<OptSyncOperation>> {
         5 => Just(Commitment::Genuine { valid: true }),
         2 => Just(Commitment::Genuine { valid: false }),
         1 => any::<u8>().prop_map(Commitment::Fake),
-        2 => block().prop_map(Commitment::Collide),
+        if collisions { 2 } else { 0 } => block().prop_map(Commitment::Collide),
     ];
     let latest_valid = prop_oneof![
         Just(LatestValid::HeadOnly),
@@ -114,9 +141,18 @@ fn operations() -> impl Strategy<Value = Vec<OptSyncOperation>> {
             }),
         3 => (block(), any::<bool>()).prop_map(|(block, verified)| Reveal { block, verified }),
         1 => block().prop_map(|block| Validate { block }),
+        1 => block().prop_map(|block| Prove { block }),
         2 => (block(), latest_valid).prop_map(|(block, latest_valid)| Invalidate { block, latest_valid }),
         2 => (block(), 0..VALIDATORS, vote_slot, any::<bool>()).prop_map(
             |(block, validator, slot, payload_present)| Vote { block, validator, slot, payload_present }),
+        2 => (block(), any::<u8>(), any::<bool>(), any::<bool>()).prop_map(
+            |(block, ptc_index, payload_present, blob_data_available)| PayloadAttestation {
+                block, ptc_index, payload_present, blob_data_available
+            }),
+        1 => block().prop_map(|block| Equivocate { block }),
+        1 => Just(Restart),
+        1 => (1..=3u64).prop_map(|slots| Tick { slots }),
+        1 => block().prop_map(|block| Boost { block }),
     ];
     proptest::collection::vec(step, 1..=64)
 }
@@ -129,11 +165,15 @@ struct Scenario {
     // The EL's hidden verdict on each block's own payload. `false` for commitments no envelope
     // can satisfy.
     payload_valid: Vec<bool>,
-    // Whether the block commits to its own genuine payload hash.
-    genuine: Vec<bool>,
+    // The block whose genuine payload this block's bid names: itself, or the block it equivocates
+    // with. `None` for commitments no envelope can satisfy.
+    payload_owner: Vec<Option<usize>>,
+    balances: JustifiedBalances,
     spec: ChainSpec,
     checkpoint: Checkpoint,
     current_slot: Slot,
+    // Cleared whenever the clock moves past the boosted block's slot.
+    proposer_boost_root: Hash256,
 }
 
 fn block_hash(node: &ProtoNode) -> ExecutionBlockHash {
@@ -188,7 +228,9 @@ impl Scenario {
             fc,
             execution_parents: vec![None],
             payload_valid: vec![true],
-            genuine: vec![true],
+            payload_owner: vec![Some(0)],
+            balances: JustifiedBalances::from_effective_balances(vec![32_000_000_000; VALIDATORS])
+                .map_err(|e| format!("{e:?}"))?,
             spec,
             checkpoint,
             // Start close enough to the fork that even short traces can cross it.
@@ -196,6 +238,7 @@ impl Scenario {
                 .start_slot(slots_per_epoch)
                 .saturating_sub(3u64)
                 .max(anchor_slot),
+            proposer_boost_root: Hash256::zero(),
         })
     }
 
@@ -210,7 +253,20 @@ impl Scenario {
     /// a pre-Gloas block or by envelope. A Gloas anchor counts only once its envelope arrives.
     fn revealed(&self, i: usize) -> bool {
         let node = &self.fc.proto_array.nodes[i];
-        self.genuine[i] && (!node.is_gloas() || self.fc.is_payload_received(&node.root()))
+        self.payload_owner[i].is_some()
+            && (!node.is_gloas() || self.fc.is_payload_received(&node.root()))
+    }
+
+    /// Like `select`, but only among blocks satisfying `eligible`, newest first. Choosing from
+    /// eligible blocks keeps EL verdicts from being wasted on blocks they cannot apply to.
+    fn select_where(&self, selector: u8, eligible: impl Fn(usize) -> bool) -> Option<usize> {
+        let candidates: Vec<usize> = (0..self.fc.proto_array.nodes.len())
+            .rev()
+            .filter(|&i| eligible(i))
+            .collect();
+        candidates
+            .get(usize::from(selector) % candidates.len().max(1))
+            .copied()
     }
 
     fn select(&self, selector: u8) -> usize {
@@ -262,50 +318,88 @@ impl Scenario {
                 Commitment::Fake(_) | Commitment::Collide(_) => Commitment::Genuine { valid: true },
             }
         };
-        let (hash, genuine, payload_valid) = match commitment {
-            Commitment::Genuine { valid } => (ExecutionBlockHash::from_root(root), true, valid),
+        let index = nodes.len();
+        let (hash, payload_owner, payload_valid) = match commitment {
+            Commitment::Genuine { valid } => {
+                (ExecutionBlockHash::from_root(root), Some(index), valid)
+            }
             // Fake commitments use a separate hash space.
             Commitment::Fake(byte) => (
                 ExecutionBlockHash::from_root(Hash256::from_low_u64_be(
                     u64::MAX.saturating_sub(u64::from(byte)),
                 )),
-                false,
+                None,
                 false,
             ),
             Commitment::Collide(_) => (
                 block_hash(&nodes[collide_with.ok_or("collision target")?]),
-                false,
+                None,
                 false,
             ),
         };
-        let shuffling_id =
-            AttestationShufflingId::from_components(self.checkpoint.epoch, self.checkpoint.root);
-        let block = Block {
-            slot,
-            root,
-            parent_root: Some(parent_node.root()),
-            state_root: Hash256::zero(),
-            target_root: self.checkpoint.root,
-            current_epoch_shuffling_id: shuffling_id.clone(),
-            next_epoch_shuffling_id: shuffling_id,
-            justified_checkpoint: self.checkpoint,
-            finalized_checkpoint: self.checkpoint,
-            unrealized_justified_checkpoint: Some(self.checkpoint),
-            unrealized_finalized_checkpoint: Some(self.checkpoint),
-            execution_status: if gloas {
-                ExecutionStatus::irrelevant()
-            } else {
-                ExecutionStatus::Optimistic(hash)
+        self.import(
+            Block {
+                slot,
+                root,
+                parent_root: Some(parent_node.root()),
+                state_root: Hash256::zero(),
+                target_root: self.checkpoint.root,
+                current_epoch_shuffling_id: self.shuffling_id(),
+                next_epoch_shuffling_id: self.shuffling_id(),
+                justified_checkpoint: self.checkpoint,
+                finalized_checkpoint: self.checkpoint,
+                unrealized_justified_checkpoint: Some(self.checkpoint),
+                unrealized_finalized_checkpoint: Some(self.checkpoint),
+                execution_status: if gloas {
+                    ExecutionStatus::irrelevant()
+                } else {
+                    ExecutionStatus::Optimistic(hash)
+                },
+                execution_payload_parent_hash: gloas.then_some(parent_hash),
+                execution_payload_block_hash: gloas.then_some(hash),
+                proposer_index: Some(0),
+                payload_received: false,
             },
-            execution_payload_parent_hash: gloas.then_some(parent_hash),
-            execution_payload_block_hash: gloas.then_some(hash),
-            proposer_index: Some(0),
-            payload_received: false,
-        };
+            execution_parent,
+            payload_owner,
+            payload_valid,
+        )
+    }
+
+    fn set_slot(&mut self, slot: Slot) {
+        if slot != self.current_slot {
+            self.proposer_boost_root = Hash256::zero();
+        }
+        self.current_slot = slot;
+    }
+
+    fn shuffling_id(&self) -> AttestationShufflingId {
+        AttestationShufflingId::from_components(self.checkpoint.epoch, self.checkpoint.root)
+    }
+
+    /// Import `block`, recording its model state.
+    fn import(
+        &mut self,
+        block: Block,
+        execution_parent: Option<usize>,
+        payload_owner: Option<usize>,
+        payload_valid: bool,
+    ) -> Result<(), String> {
+        let slot = block.slot;
+        let current_slot = self.current_slot.max(slot);
         // Fault B at import: a block whose execution ancestry is valid must be accepted.
         let valid_ancestry = execution_parent.is_none_or(|i| self.truly_valid(i));
+        // Block import rejects a Gloas block whose bid builds on a payload known to be invalid,
+        // possibly through an equivocating sibling that commits to the same payload.
+        if !valid_ancestry
+            && block
+                .execution_payload_parent_hash
+                .is_some_and(|hash| self.fc.proto_array.is_payload_invalid(&hash))
+        {
+            return Ok(());
+        }
         self.fc
-            .process_block::<MinimalEthSpec>(block, slot, &self.spec, Duration::ZERO)
+            .process_block::<MinimalEthSpec>(block, current_slot, &self.spec, Duration::ZERO)
             .map_err(|e| {
                 if valid_ancestry {
                     format!("block on valid execution ancestry rejected: {e}")
@@ -315,8 +409,8 @@ impl Scenario {
             })?;
         self.execution_parents.push(execution_parent);
         self.payload_valid.push(payload_valid);
-        self.genuine.push(genuine);
-        self.current_slot = slot;
+        self.payload_owner.push(payload_owner);
+        self.set_slot(current_slot);
         Ok(())
     }
 
@@ -336,17 +430,23 @@ impl Scenario {
                 )?;
             }
             OptSyncOperation::Reveal { block, verified } => {
-                let i = self.select(block);
+                let Some(i) = self.select_where(block, |i| {
+                    let node = &self.fc.proto_array.nodes[i];
+                    self.payload_owner[i].is_some()
+                        && node.is_gloas()
+                        && !self.fc.is_payload_received(&node.root())
+                }) else {
+                    return Ok(());
+                };
                 let node = &self.fc.proto_array.nodes[i];
                 let hash = block_hash(node);
                 // The EL only answers VALID for a valid payload; an invalid one may still be
                 // imported optimistically while the EL is SYNCING.
                 let verified = verified && self.truly_valid(i);
                 // Includes a Gloas anchor, whose envelope checkpoint sync fetches late.
-                if self.genuine[i]
+                if self.payload_owner[i].is_some()
                     && node.is_gloas()
                     && !self.fc.is_payload_received(&node.root())
-                    && hash == ExecutionBlockHash::from_root(node.root())
                     && !(verified && node.is_invalid())
                 {
                     let status = if verified {
@@ -365,7 +465,10 @@ impl Scenario {
                 }
             }
             OptSyncOperation::Validate { block } => {
-                let i = self.select(block);
+                let Some(i) = self.select_where(block, |i| self.revealed(i) && self.truly_valid(i))
+                else {
+                    return Ok(());
+                };
                 let node = &self.fc.proto_array.nodes[i];
                 // The EL answers VALID for any payload it imported that is valid, whatever fork
                 // choice currently believes.
@@ -381,17 +484,37 @@ impl Scenario {
                     );
                 }
             }
+            OptSyncOperation::Prove { block } => {
+                // Proofs exist only for a genuine payload, and only a valid one can be proven.
+                let Some(i) = self.select_where(block, |i| {
+                    self.payload_owner[i].is_some()
+                        && self.truly_valid(i)
+                        && self.fc.proto_array.nodes[i]
+                            .execution_status()
+                            .is_execution_enabled()
+                }) else {
+                    return Ok(());
+                };
+                let root = self.fc.proto_array.nodes[i].root();
+                self.fc
+                    .process_execution_payload_validation_by_block_root(root)?;
+                assert!(matches!(
+                    self.fc.proto_array.nodes[i].execution_status(),
+                    ExecutionStatus::Valid(_)
+                ));
+            }
             OptSyncOperation::Invalidate {
                 block,
                 ref latest_valid,
             } => {
-                let i = self.select(block);
-                let nodes = &self.fc.proto_array.nodes;
                 // The EL answers INVALID for any payload it imported on an invalid ancestry,
                 // including one fork choice wrongly holds as `Valid`.
-                if !self.revealed(i) || self.truly_valid(i) || i == 0 {
+                let Some(i) = self.select_where(block, |i| {
+                    i != 0 && self.revealed(i) && !self.truly_valid(i)
+                }) else {
                     return Ok(());
-                }
+                };
+                let nodes = &self.fc.proto_array.nodes;
                 let head_hash = block_hash(&nodes[i]);
                 let op = match latest_valid {
                     LatestValid::HeadOnly => InvalidationOperation::InvalidateOne { head_hash },
@@ -434,6 +557,26 @@ impl Scenario {
                         ExecutionStatus::Invalid(head_hash)
                     );
                 }
+                // With a usable latest valid hash the whole range above it is condemned: every
+                // payload on the head's execution chain down to the latest valid one.
+                if let Some(latest_valid) = op.latest_valid_ancestor() {
+                    let proto_array = &self.fc.proto_array;
+                    let head_root = proto_array.nodes[i].root();
+                    let usable = proto_array
+                        .execution_block_hash_to_beacon_block_root(&latest_valid)
+                        .is_some_and(|root| proto_array.is_descendant(root, head_root));
+                    if usable {
+                        for j in std::iter::successors(Some(i), |&j| self.execution_parents[j])
+                            .take_while(|&j| block_hash(&proto_array.nodes[j]) != latest_valid)
+                        {
+                            assert!(
+                                proto_array.nodes[j].is_invalid(),
+                                "block {j} between invalid head {i} and latest valid {latest_valid:?} is {}",
+                                proto_array.nodes[j].execution_status()
+                            );
+                        }
+                    }
+                }
             }
             OptSyncOperation::Vote {
                 block,
@@ -450,6 +593,73 @@ impl Scenario {
                 self.fc
                     .process_attestation(validator, node.root(), slot, payload_present)?;
             }
+            OptSyncOperation::PayloadAttestation {
+                block,
+                ptc_index,
+                payload_present,
+                blob_data_available,
+            } => {
+                let node = &self.fc.proto_array.nodes[self.select(block)];
+                if node.is_gloas() {
+                    self.fc.process_payload_attestation(
+                        node.root(),
+                        usize::from(ptc_index) % MinimalEthSpec::ptc_size(),
+                        payload_present,
+                        blob_data_available,
+                    )?;
+                }
+            }
+            OptSyncOperation::Equivocate { block } => {
+                let i = self.select(block);
+                let node = &self.fc.proto_array.nodes[i];
+                let Some(parent) = node.parent() else {
+                    return Ok(());
+                };
+                let nodes = &self.fc.proto_array.nodes;
+                // Block import rejects a child of an invalid block before it reaches fork choice.
+                if node.is_invalid()
+                    || nodes[parent].is_invalid()
+                    || self.execution_parents[i].is_some_and(|j| nodes[j].is_invalid())
+                {
+                    return Ok(());
+                }
+                let mut block = self
+                    .fc
+                    .get_block(&node.root())
+                    .ok_or("equivocation target")?;
+                let index = self.fc.proto_array.nodes.len();
+                block.root = Hash256::from_low_u64_be((index as u64).saturating_add(1));
+                // The sibling starts from scratch: its own copy of the payload is unjudged.
+                block.payload_received = false;
+                block.proposer_index = Some(0);
+                if block.execution_payload_block_hash.is_some() {
+                    block.execution_status = ExecutionStatus::irrelevant();
+                } else if let PayloadBlockHash::Hash(hash) = block.block_hash() {
+                    block.execution_status = ExecutionStatus::Optimistic(hash);
+                }
+                let (execution_parent, payload_owner, payload_valid) = (
+                    self.execution_parents[i],
+                    self.payload_owner[i],
+                    self.payload_valid[i],
+                );
+                self.import(block, execution_parent, payload_owner, payload_valid)?;
+            }
+            OptSyncOperation::Tick { slots } => {
+                self.set_slot(self.current_slot.saturating_add(slots));
+            }
+            OptSyncOperation::Boost { block } => {
+                let i = self.select(block);
+                let node = &self.fc.proto_array.nodes[i];
+                if i != 0 && node.slot() == self.current_slot {
+                    self.proposer_boost_root = node.root();
+                }
+            }
+            OptSyncOperation::Restart => {
+                let bytes = self.fc.as_bytes();
+                let restored = ProtoArrayForkChoice::from_bytes(&bytes, self.fc.balances.clone())?;
+                assert!(restored == self.fc, "fork choice changed across a restart");
+                self.fc = restored;
+            }
         }
         Ok(())
     }
@@ -457,8 +667,7 @@ impl Scenario {
 
 fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Result<(), String> {
     let mut scenario = Scenario::new(fork_epoch, anchor)?;
-    let balances = JustifiedBalances::from_effective_balances(vec![32_000_000_000; VALIDATORS])
-        .map_err(|e| format!("{e:?}"))?;
+    let balances = scenario.balances.clone();
     for (step, op) in steps.iter().enumerate() {
         let before: Vec<_> = scenario
             .fc
@@ -474,7 +683,7 @@ fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Resul
             scenario.checkpoint,
             scenario.checkpoint,
             &balances,
-            Hash256::zero(),
+            scenario.proposer_boost_root,
             &Default::default(),
             scenario.current_slot,
             &scenario.spec,
@@ -487,13 +696,48 @@ fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Resul
                 .is_invalid(),
             "invalid head {head:?} after step {step} {op:?}"
         );
+        // The head's FULL node runs its payload, so the payload must have arrived.
+        if head.payload_status() == PayloadStatus::Full {
+            assert!(
+                scenario.fc.is_payload_received(&head.root()),
+                "head {head:?} is FULL without its envelope after step {step} {op:?}"
+            );
+        }
+        // A proposer may only build on a payload it has and that is not known to be invalid.
+        let head_node = scenario
+            .fc
+            .proto_array
+            .nodes
+            .get(
+                *scenario
+                    .fc
+                    .proto_array
+                    .indices
+                    .get(&head.root())
+                    .ok_or("head index")?,
+            )
+            .ok_or("head node")?;
+        if head_node.is_gloas()
+            && head.payload_status() != PayloadStatus::Pending
+            && scenario.fc.should_build_on_full::<MinimalEthSpec>(
+                &head.root(),
+                head.payload_status(),
+                scenario.current_slot.saturating_add(1u64),
+            )?
+        {
+            assert!(
+                scenario.fc.is_payload_received(&head.root()) && !head_node.is_invalid(),
+                "proposer told to build on the payload of {head:?} ({}) after step {step} {op:?}",
+                head_node.execution_status()
+            );
+        }
 
         let nodes = &scenario.fc.proto_array.nodes;
         assert_eq!(nodes.len(), scenario.execution_parents.len());
         for (i, node) in nodes.iter().enumerate() {
-            if !scenario.genuine[i] {
+            let Some(owner) = scenario.payload_owner[i] else {
                 continue;
-            }
+            };
             let hash = block_hash(node);
             let truly_valid = scenario.truly_valid(i);
             // Fault A: a VALID verdict must never reach a payload the EL holds invalid.
@@ -512,14 +756,15 @@ fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Resul
                         "valid payload of block {i} reported invalid after step {step} {op:?}"
                     );
                 }
-                // latestValidHash must resolve to the block that imported the payload.
-                assert_eq!(
-                    scenario
-                        .fc
-                        .proto_array
-                        .execution_block_hash_to_beacon_block_root(&hash),
-                    Some(node.root()),
-                    "payload hash of block {i} resolves elsewhere after step {step} {op:?}"
+                // latestValidHash must resolve to a block whose bid names this genuine payload.
+                let resolved = scenario
+                    .fc
+                    .proto_array
+                    .execution_block_hash_to_beacon_block_root(&hash)
+                    .and_then(|root| scenario.fc.proto_array.indices.get(&root).copied());
+                assert!(
+                    resolved.is_some_and(|j| scenario.payload_owner[j] == Some(owner)),
+                    "payload hash of block {i} resolves to {resolved:?} after step {step} {op:?}"
                 );
             }
         }
@@ -554,16 +799,20 @@ fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Resul
     Ok(())
 }
 
+fn anchors() -> impl Strategy<Value = Anchor> {
+    prop_oneof![
+        Just(Anchor::PreFork),
+        Just(Anchor::ForkEpoch),
+        (1..=3u8).prop_map(Anchor::PostFork),
+    ]
+}
+
 proptest! {
     #[test]
     fn optimistic_sync(
         fork_epoch in prop_oneof![Just(0u32), any::<u32>()],
-        anchor in prop_oneof![
-            Just(Anchor::PreFork),
-            Just(Anchor::ForkEpoch),
-            (1..=3u8).prop_map(Anchor::PostFork),
-        ],
-        steps in operations(),
+        anchor in anchors(),
+        steps in operations(true),
     ) {
         run(Epoch::new(u64::from(fork_epoch)), anchor, steps).map_err(TestCaseError::fail)?;
     }
