@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use std::time::Duration;
 use types::{
     AttestationShufflingId, ChainSpec, Checkpoint, Epoch, EthSpec, ExecutionBlockHash, ForkName,
-    Hash256, MainnetEthSpec, Slot,
+    Hash256, MinimalEthSpec, Slot,
 };
 
 const VALIDATORS: usize = 8;
@@ -147,7 +147,7 @@ fn block_hash(node: &ProtoNode) -> ExecutionBlockHash {
 
 impl Scenario {
     fn new(fork_epoch: Epoch, anchor: Anchor) -> Result<Self, String> {
-        let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
+        let mut spec = ForkName::Fulu.make_genesis_spec(MinimalEthSpec::default_spec());
         spec.gloas_fork_epoch = Some(fork_epoch);
         let anchor_epoch = match anchor {
             Anchor::PreFork => fork_epoch.saturating_sub(1u64),
@@ -158,7 +158,7 @@ impl Scenario {
             epoch: anchor_epoch,
             root: Hash256::from_low_u64_be(1),
         };
-        let slots_per_epoch = MainnetEthSpec::slots_per_epoch();
+        let slots_per_epoch = MinimalEthSpec::slots_per_epoch();
         let anchor_slot = checkpoint.epoch.start_slot(slots_per_epoch);
         let shuffling_id =
             AttestationShufflingId::from_components(checkpoint.epoch, checkpoint.root);
@@ -166,7 +166,7 @@ impl Scenario {
         // Like checkpoint sync: a Gloas anchor's payload is not revealed until its envelope is
         // fetched, which the `Reveal` operation models.
         let gloas_anchor = checkpoint.epoch >= fork_epoch;
-        let fc = ProtoArrayForkChoice::new::<MainnetEthSpec>(
+        let fc = ProtoArrayForkChoice::new::<MinimalEthSpec>(
             anchor_slot,
             anchor_slot,
             Hash256::zero(),
@@ -250,7 +250,7 @@ impl Scenario {
             .max(parent_node.slot().saturating_add(slot_gap));
         let gloas = self
             .spec
-            .fork_name_at_slot::<MainnetEthSpec>(slot)
+            .fork_name_at_slot::<MinimalEthSpec>(slot)
             .gloas_enabled();
         let root = Hash256::from_low_u64_be((nodes.len() as u64).saturating_add(1));
         // A pre-Gloas block carries its payload, so only a Gloas bid can lie about it.
@@ -305,7 +305,7 @@ impl Scenario {
         // Fault B at import: a block whose execution ancestry is valid must be accepted.
         let valid_ancestry = execution_parent.is_none_or(|i| self.truly_valid(i));
         self.fc
-            .process_block::<MainnetEthSpec>(block, slot, &self.spec, Duration::ZERO)
+            .process_block::<MinimalEthSpec>(block, slot, &self.spec, Duration::ZERO)
             .map_err(|e| {
                 if valid_ancestry {
                     format!("block on valid execution ancestry rejected: {e}")
@@ -424,7 +424,7 @@ impl Scenario {
                     }
                 };
                 self.fc
-                    .process_execution_payload_invalidation::<MainnetEthSpec>(
+                    .process_execution_payload_invalidation::<MinimalEthSpec>(
                         &op,
                         self.checkpoint,
                     )?;
@@ -470,7 +470,7 @@ fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Resul
         scenario
             .apply(op)
             .map_err(|e| format!("step {step} {op:?}: {e}"))?;
-        let head = scenario.fc.find_head::<MainnetEthSpec>(
+        let head = scenario.fc.find_head::<MinimalEthSpec>(
             scenario.checkpoint,
             scenario.checkpoint,
             &balances,
