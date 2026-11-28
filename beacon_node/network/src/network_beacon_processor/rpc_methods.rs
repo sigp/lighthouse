@@ -1862,12 +1862,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let mut data_columns_sent = 0;
 
         // Only attempt lookups for columns the node has advertised and is responsible for maintaining custody of.
-        let indices_to_retrieve = req
+        let mut indices_to_retrieve = req
             .columns
             .iter()
             .copied()
             .filter(|c| available_columns.contains(c))
             .collect::<Vec<_>>();
+        // The spec requires the response in `(slot, column_index)` order, whatever the order of the
+        // requested columns.
+        indices_to_retrieve.sort_unstable();
+        indices_to_retrieve.dedup();
 
         for (root, slot) in block_roots_and_slots {
             let fork_name = self.chain.spec.fork_name_at_slot::<T::EthSpec>(slot);
