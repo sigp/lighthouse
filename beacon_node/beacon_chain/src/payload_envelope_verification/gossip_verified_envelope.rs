@@ -8,8 +8,8 @@ use store::DatabaseBlock;
 use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
-    ChainSpec, EthSpec, ExecutionPayloadBidRef, ExecutionPayloadEnvelope, Hash256,
-    SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
+    ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBidRef,
+    ExecutionPayloadEnvelope, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
@@ -170,6 +170,100 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     }
 
     Ok(())
+}
+
+/// Spec: the transaction count bound of `validate_execution_payload_envelope_gossip`.
+fn verify_payload_transaction_count<T: BeaconChainTypes>(
+    envelope: &ExecutionPayloadEnvelope<T::EthSpec>,
+    block: &SignedBeaconBlock<T::EthSpec>,
+    execution_bid: ExecutionPayloadBidRef<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), EnvelopeError> {
+    let max_gas_limit = get_max_payload_gas_limit(block, execution_bid, ctx)?;
+    let max = max_gas_limit
+        .checked_div(ctx.spec.min_transaction_gas)
+        .ok_or_else(|| EnvelopeError::InternalError("min_transaction_gas is zero".into()))?;
+    let count = envelope.payload.transactions.len();
+    if count as u64 > max {
+        return Err(EnvelopeError::TooManyTransactions { count, max });
+    }
+    Ok(())
+}
+
+/// Spec: `get_max_payload_gas_limit`.
+///
+/// Uses the parent payload's gas limit from the cache, or from the store on a cache miss. If the
+/// parent payload is unknown, or is the Gloas genesis parent, uses the bid's gas limit.
+fn get_max_payload_gas_limit<T: BeaconChainTypes>(
+    block: &SignedBeaconBlock<T::EthSpec>,
+    execution_bid: ExecutionPayloadBidRef<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<u64, EnvelopeError> {
+    let parent_block_hash = execution_bid.parent_block_hash();
+    if ctx
+        .observed_execution_payloads
+        .is_gloas_genesis_parent(parent_block_hash)
+    {
+        return Ok(execution_bid.gas_limit());
+    }
+    let parent_gas_limit = match ctx
+        .observed_execution_payloads
+        .get_gas_limit(parent_block_hash)
+    {
+        Some(gas_limit) => Some(gas_limit),
+        None => load_parent_payload_gas_limit(block.parent_root(), parent_block_hash, ctx)?,
+    };
+    Ok(match parent_gas_limit {
+        Some(gas_limit) => gas_limit.saturating_add((gas_limit / 1024).saturating_sub(1)),
+        None => execution_bid.gas_limit(),
+    })
+}
+
+/// Walks fork choice from `parent_root` to the block whose payload has `parent_block_hash`, then
+/// reads that payload's gas limit from the store.
+fn load_parent_payload_gas_limit<T: BeaconChainTypes>(
+    parent_root: Hash256,
+    parent_block_hash: ExecutionBlockHash,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<Option<u64>, EnvelopeError> {
+    let ancestor = {
+        let fork_choice = ctx.canonical_head.fork_choice_read_lock();
+        let mut next_root = Some(parent_root);
+        let mut ancestor = None;
+        while let Some(block) = next_root.and_then(|root| fork_choice.get_block(&root)) {
+            match block.execution_payload_block_hash {
+                None => {
+                    ancestor = Some((block.root, false));
+                    break;
+                }
+                Some(block_hash) if block_hash == parent_block_hash => {
+                    ancestor = Some((block.root, true));
+                    break;
+                }
+                Some(_) => next_root = block.parent_root,
+            }
+        }
+        ancestor
+    };
+
+    match ancestor {
+        Some((block_root, true)) => Ok(ctx
+            .store
+            .get_payload_envelope_summary(&block_root)?
+            .map(|summary| summary.payload_header.gas_limit)),
+        Some((block_root, false)) => {
+            Ok(ctx.store.get_blinded_block(&block_root)?.and_then(|block| {
+                block
+                    .message()
+                    .body()
+                    .execution_payload()
+                    .ok()
+                    .filter(|payload| payload.block_hash() == parent_block_hash)
+                    .map(|payload| payload.gas_limit())
+            }))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Spec: `payload.timestamp == compute_time_at_slot(state.genesis_time, block.slot)`.
@@ -377,6 +471,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             )?),
         };
         verify_payload_withdrawals(envelope, &snapshot)?;
+        verify_payload_transaction_count(envelope, &block, execution_bid, ctx)?;
         let opt_snapshot = Some(snapshot);
 
         let gossip_verified_envelope = Self {
