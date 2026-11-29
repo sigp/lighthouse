@@ -843,22 +843,7 @@ impl<E: EthSpec> Network<E> {
     /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
     pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
         for message in messages {
-            // Light client updates take the fork digest of their attested header's epoch, which
-            // differs from the current digest in the first slot after a fork or BPO boundary.
-            let fork_digest = match &message {
-                PubsubMessage::LightClientFinalityUpdate(update) => {
-                    self.fork_context.context_bytes(
-                        update
-                            .get_attested_header_slot()
-                            .epoch(E::slots_per_epoch()),
-                    )
-                }
-                PubsubMessage::LightClientOptimisticUpdate(update) => self
-                    .fork_context
-                    .context_bytes(update.get_slot().epoch(E::slots_per_epoch())),
-                _ => self.enr_fork_id.fork_digest,
-            };
-            for topic in message.topics(GossipEncoding::default(), fork_digest) {
+            for topic in message.topics(GossipEncoding::default(), &self.fork_context) {
                 let message_data = message.encode(GossipEncoding::default());
                 if let Err(e) = self
                     .gossipsub_mut()
