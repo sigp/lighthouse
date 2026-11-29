@@ -74,7 +74,7 @@ independent of remote metric monitoring_.
 ### Update Period
 
 You can adjust the frequency at which Lighthouse sends metrics to the remote server using the
-`--monitoring-endpoint-period` flag. It takes an integer value in seconds, defaulting to 60
+`--monitoring-endpoint-period` flag. It takes a positive integer value in seconds, defaulting to 60
 seconds.
 
 ```bash

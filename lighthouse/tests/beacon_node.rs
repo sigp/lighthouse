@@ -2449,8 +2449,17 @@ fn monitoring_endpoint() {
         .with_config(|config| {
             let api_conf = config.monitoring_api.as_ref().unwrap();
             assert_eq!(api_conf.monitoring_endpoint.as_str(), "http://example:8000");
-            assert_eq!(api_conf.update_period_secs, Some(30));
+            assert_eq!(api_conf.update_period_secs, Some(new_non_zero_usize(30)));
         });
+}
+
+#[test]
+#[should_panic(expected = "Unable to parse monitoring-endpoint-period: number would be zero")]
+fn monitoring_endpoint_rejects_zero_period() {
+    CommandLineTest::new()
+        .flag("monitoring-endpoint", Some("http://example:8000"))
+        .flag("monitoring-endpoint-period", Some("0"))
+        .run_with_zero_port();
 }
 
 // Tests for Logger flags.
