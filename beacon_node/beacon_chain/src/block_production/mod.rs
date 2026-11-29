@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use fork_choice::PayloadStatus;
-use proto_array::{ParentPayloadStatus, ProposerHeadError};
+use proto_array::{ParentPayloadStatus, ProposerHeadError, head_weight_for_re_org};
 use slot_clock::SlotClock;
 use tracing::{debug, error, info, instrument, warn};
 use types::{BeaconState, EthSpec, Hash256, SignedExecutionPayloadEnvelopeSummary, Slot};
@@ -223,10 +223,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Is the current head weak and appropriate for re-orging?
         let proposer_head_timer =
             metrics::start_timer(&metrics::BLOCK_PRODUCTION_GET_PROPOSER_HEAD_TIMES);
-        let proposer_head = self
-            .canonical_head
-            .fork_choice_read_lock()
-            .get_proposer_head(slot, canonical_head, &self.spec)
+        let fork_choice = self.canonical_head.fork_choice_read_lock();
+        let head_equivocating_committee_weight =
+            self.head_equivocating_committee_weight(&fork_choice, canonical_head);
+        let proposer_head = fork_choice
+            .get_proposer_head(
+                slot,
+                canonical_head,
+                head_equivocating_committee_weight,
+                &self.spec,
+            )
             .map_err(|e| match e {
                 ProposerHeadError::DoNotReOrg(reason) => {
                     debug!(
@@ -242,6 +248,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 }
             })
             .ok()?;
+        drop(fork_choice);
 
         drop(proposer_head_timer);
         let re_org_parent_block = proposer_head.parent_node.root();
@@ -284,7 +291,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         info!(
             weak_head = ?canonical_head,
             parent = ?re_org_parent_block,
-            head_weight = proposer_head.head_node.weight(),
+            head_weight =
+                head_weight_for_re_org(&proposer_head.head_node, head_equivocating_committee_weight),
             threshold_weight = proposer_head.re_org_head_weight_threshold,
             "Attempting re-org due to weak head"
         );
