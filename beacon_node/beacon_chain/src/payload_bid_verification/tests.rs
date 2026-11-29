@@ -12,12 +12,13 @@ use ssz_types::ProgressiveVariableList;
 use state_processing::genesis::genesis_block;
 use store::{HotColdDB, StoreConfig, StoreOp};
 use types::{
-    Address, BuilderExitRequest, ChainSpec, Checkpoint, Domain, Epoch, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadBidGloas, ExecutionPayloadBidHeze, ExecutionPayloadBidRef,
-    ExecutionPayloadEnvelope, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ForkName,
-    Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    Address, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint, Domain, Epoch,
+    EthSpec, ExecutionBlockHash, ExecutionPayloadBidGloas, ExecutionPayloadBidHeze,
+    ExecutionPayloadBidRef, ExecutionPayloadEnvelope, ExecutionPayloadHeader,
+    ExecutionPayloadHeaderFulu, ForkName, Hash256, ProposerPreferences, SignedBeaconBlock,
+    SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -460,6 +461,28 @@ fn builder_bid_limit_reached() {
             ..
         })
     ));
+}
+
+#[test]
+fn builder_bid_limit_excludes_pending_withdrawals() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    let ctx = TestContext::new();
+    let head = ctx.canonical_head.cached_head();
+    let mut state = head.snapshot.beacon_state.clone();
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 2);
+
+    state
+        .builder_pending_withdrawals_mut()
+        .unwrap()
+        .push(BuilderPendingWithdrawal {
+            fee_recipient: Address::ZERO,
+            amount: 1_000_000_000,
+            builder_index: 0,
+        })
+        .unwrap();
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 1);
 }
 
 #[test]
