@@ -561,11 +561,14 @@ fn run<E: EthSpec>(
                     .join("logs"),
             ),
             Some(("validator_client", vc_matches)) => {
-                let base_path = if vc_matches.contains_id("validators-dir") {
-                    parse_path_or_default(vc_matches, "validators-dir")?
-                } else {
-                    parse_path_or_default(matches, "datadir")?.join(DEFAULT_VALIDATOR_DIR)
-                };
+                // The validator client CLI is derived, so the argument id is the field name
+                // `validators_dir` and its value is stored as a `PathBuf`.
+                let base_path =
+                    if let Some(validators_dir) = vc_matches.get_one::<PathBuf>("validators_dir") {
+                        validators_dir.clone()
+                    } else {
+                        parse_path_or_default(matches, "datadir")?.join(DEFAULT_VALIDATOR_DIR)
+                    };
 
                 Some(base_path.join("logs"))
             }
