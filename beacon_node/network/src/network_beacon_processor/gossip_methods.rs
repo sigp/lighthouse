@@ -4372,7 +4372,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             Err(
                 PayloadBidError::NoProposerPreferences { .. }
                 | PayloadBidError::InvalidFeeRecipient
-                | PayloadBidError::BuilderAlreadySeen { .. }
+                | PayloadBidError::BuilderBidLimitReached { .. }
+                | PayloadBidError::BeforePayloadAttestationDue { .. }
                 | PayloadBidError::BidValueBelowCached { .. }
                 | PayloadBidError::ParentBlockRootUnknown { .. }
                 | PayloadBidError::ParentExecutionPayloadUnknown { .. }

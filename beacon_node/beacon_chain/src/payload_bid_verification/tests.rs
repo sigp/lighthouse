@@ -186,6 +186,8 @@ impl TestContext {
             Duration::from_secs(0),
             spec.get_slot_duration(),
         );
+        // Bids for slot 1 are valid from the payload attestation deadline of slot 0.
+        slot_clock.set_current_time(spec.get_payload_attestation_due());
 
         Self {
             canonical_head,
@@ -418,7 +420,7 @@ fn no_proposer_preferences_for_slot() {
 }
 
 #[test]
-fn builder_already_seen_for_slot() {
+fn builder_bid_limit_reached() {
     if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
         return;
     }
@@ -427,17 +429,36 @@ fn builder_already_seen_for_slot() {
     let slot = Slot::new(1);
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
-    let bid = ctx.make_signed_bid(slot, 0, Address::ZERO, 30_000_000, 100, Hash256::ZERO);
-    let verified = GossipVerifiedPayloadBid {
-        signed_bid: bid.clone(),
+    let make_bid = |value| {
+        ctx.sign_bid(ExecutionPayloadBidGloas {
+            slot,
+            builder_index: 0,
+            fee_recipient: Address::ZERO,
+            gas_limit: 30_000_000,
+            value,
+            parent_block_root: ctx.genesis_block_root,
+            parent_block_hash: ctx.execution_parent_hash(),
+            prev_randao: ctx.expected_prev_randao(),
+            ..ExecutionPayloadBidGloas::default()
+        })
     };
-    ctx.bid_cache.observe_bid(verified);
 
-    let result = GossipVerifiedPayloadBid::new(bid, &gossip);
+    // A 2 ETH builder may submit two bids for the same slot and parent.
+    for value in [1, 2] {
+        let result = GossipVerifiedPayloadBid::new(make_bid(value), &gossip);
+        assert!(
+            result.is_ok(),
+            "bid under the limit should pass: {:?}",
+            result.unwrap_err()
+        );
+    }
+
+    let result = GossipVerifiedPayloadBid::new(make_bid(3), &gossip);
     assert!(matches!(
         result,
-        Err(PayloadBidError::BuilderAlreadySeen {
+        Err(PayloadBidError::BuilderBidLimitReached {
             builder_index: 0,
+            limit: 2,
             ..
         })
     ));
@@ -480,7 +501,7 @@ fn same_builder_new_parent_tuple_not_blocked() {
     let err = result_2.expect_err("second bid should fail on the unknown parent root");
     assert!(
         matches!(err, PayloadBidError::ParentBlockRootUnknown { .. }),
-        "expected ParentBlockRootUnknown (not BuilderAlreadySeen), got: {err:?}"
+        "expected ParentBlockRootUnknown (not BuilderBidLimitReached), got: {err:?}"
     );
 }
 
@@ -1084,6 +1105,8 @@ fn parent_block_root_not_canonical() {
     // The non-canonical fork block is at slot 1, so use slot 2 to satisfy the `bid.slot > parent
     // block slot` rule and exercise the  bid descendant from parent check specifically.
     ctx.slot_clock.set_slot(1);
+    ctx.slot_clock
+        .advance_time(ctx.spec.get_payload_attestation_due());
     let slot = Slot::new(2);
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
@@ -1240,6 +1263,8 @@ fn valid_bid_with_parent_in_previous_epoch() {
     ] {
         let ctx = TestContext::new();
         ctx.slot_clock.set_slot(current_slot);
+        ctx.slot_clock
+            .advance_time(ctx.spec.get_payload_attestation_due());
         let slot = Slot::new(bid_slot);
         seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
         let parent_state = &ctx.canonical_head.cached_head().snapshot.beacon_state;
