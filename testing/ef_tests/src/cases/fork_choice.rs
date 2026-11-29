@@ -440,8 +440,12 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
         // `next_sync_committee.aggregate_pubkey`, but `fake_crypto` aggregation returns the
         // infinity pubkey, so the state roots cannot match.
         const IGNORED_FAST_CONFIRMATION_CASES: &[&str] = &[
-            "is_one_confirmed_passes_with_new_validator_activated_in_head_state",
             "is_one_confirmed_fails_recently_activated_validator_voting_in_empty_slot",
+            "is_one_confirmed_fails_inactive_attester_not_in_balance_source",
+            "is_one_confirmed_passes_inactive_non_attester_not_in_balance_source",
+            "compute_committee_weight_between_slots_matches_fork_choice_weight_inactive_in_balance_source",
+            "will_current_target_be_justified_fails_with_new_validator_activated_in_head_state",
+            "will_no_conflicting_checkpoint_be_justified_fails_with_new_validator_activated_in_head_state",
         ];
         // Lighthouse permits epoch-boundary proposer re-orgs on all forks. The proposer lookahead
         // introduced in Fulu makes this consistent with the specification from Fulu onward.
