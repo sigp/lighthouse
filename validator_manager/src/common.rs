@@ -135,7 +135,12 @@ impl ValidatorSpecification {
                 .map_err(UploadError::FeeRecipientUpdateFailed)?;
         }
 
-        if gas_limit.is_some() || builder_proposals.is_some() || enabled.is_some() {
+        if gas_limit.is_some()
+            || builder_proposals.is_some()
+            || builder_boost_factor.is_some()
+            || prefer_builder_proposals.is_some()
+            || enabled.is_some()
+        {
             http_client
                 .patch_lighthouse_validators(
                     &voting_public_key,
