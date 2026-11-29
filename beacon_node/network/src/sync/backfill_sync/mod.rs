@@ -218,6 +218,12 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         match self.state() {
             BackFillState::Syncing => {} // already syncing ignore.
             BackFillState::Paused => {
+                // The target can move closer while paused, e.g. at the Gloas fork.
+                if self.check_completed() {
+                    info!("Backfill sync completed");
+                    self.set_state(BackFillState::Completed);
+                    return Ok(SyncStart::NotSyncing);
+                }
                 if self
                     .network_globals
                     .peers
