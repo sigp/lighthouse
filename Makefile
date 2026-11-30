@@ -390,9 +390,11 @@ install-audit:
 	cargo install --force cargo-audit
 
 audit-CI:
-	# crypto-bigint 0.5 is used by alloy-signer via k256 0.13
+	# RUSTSEC-2026-0387: crypto-bigint 0.5 is used by alloy-signer via k256 0.13
 	# Remove the ignore when alloy-signer updates to k256 0.14
-	cargo audit --ignore RUSTSEC-2026-0387
+	# RUSTSEC-2026-0620: snow depends on old curve25519-dalek, but libp2p_noise enables the ring backend instead (see `cargo tree`)
+	# Remove the ignore when snow updates to curve25519-dalek 5.1.0
+	cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
 # Runs cargo deny (check for banned crates, duplicate versions, and source restrictions)
 deny: install-deny deny-CI
