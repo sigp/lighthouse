@@ -11,7 +11,9 @@ mod sync;
 mod waggle_handlers;
 
 pub use lighthouse_network::NetworkConfig;
-pub use network_beacon_processor::{NetworkBeaconProcessor, ReprocessAllowance};
+pub use network_beacon_processor::{
+    NetworkBeaconProcessor, PartialGossipOutcome, ReprocessAllowance,
+};
 pub use service::{
     NetworkMessage, NetworkReceivers, NetworkSenders, NetworkService, ValidatorSubscriptionMessage,
 };
