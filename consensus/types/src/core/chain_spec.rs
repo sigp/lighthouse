@@ -2421,7 +2421,11 @@ pub struct Config {
     #[serde(serialize_with = "serialize_fork_epoch")]
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub pq_fork_epoch: Option<MaybeQuoted<Epoch>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "committee_count_list::deserialize_cap"
+    )]
     pub x_max_committee_count_per_slot: Option<MaybeQuoted<u64>>,
     #[serde(default, with = "committee_count_list")]
     pub x_committee_counts: Vec<u64>,
@@ -5146,6 +5150,12 @@ mod pq_stagger_tests {
 mod committee_count_list {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_utils::quoted_u64::MaybeQuoted;
+    pub fn deserialize_cap<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<MaybeQuoted<u64>>, D::Error> {
+        // Omission uses the preset default; an explicitly malformed value must not.
+        MaybeQuoted::<u64>::deserialize(deserializer).map(Some)
+    }
     pub fn serialize<S: Serializer>(counts: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
         counts
             .iter()
@@ -5248,6 +5258,16 @@ mod pq_rotation_tests {
                 yaml_serde::from_str::<Config>(&bad).is_err(),
                 "accepted {invalid}"
             );
+        }
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            let mut bad = json.clone();
+            bad["X_MAX_COMMITTEE_COUNT_PER_SLOT"] = invalid;
+            assert!(serde_json::from_value::<Config>(bad).is_err());
         }
         let missing = yaml.replace("X_COMMITTEE_COUNTS: [4, 2, 1]\n", "");
         assert!(

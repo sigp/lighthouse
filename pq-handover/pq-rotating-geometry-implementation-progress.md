@@ -24,3 +24,11 @@ PR #5879 reviewed at `3965ae9af688839f6ef424fa5bb596565bf69905`.
 - State tests cover mixed previous/current geometry statements, current duties/subnets, 7→8/15→16/23→24 windows, full validator permutation, and generated/loaded genesis checks.
 - `cargo fmt --check` and `git diff --check` passed. Native release image is linking; live Kurtosis verification pending.
 - Configuration must remain immutable for the network and database. Restart validation checks the genesis window but cannot detect changing later schedule entries that leave that initial window unchanged. Use a fresh network/database for configuration changes.
+
+## Live smoke test
+
+- Feature commit `c454bea236`; native arm64 image `lighthouse-pq:rotating-geometry` built successfully (minimal=true).
+- Isolated enclave `lighthouse-pq-geometry` launched with two BN/VC/geth nodes. Genesis 2026-11-30 17:26:43 UTC.
+- Initial 4×4 geometry validated from HTTP committee assignments; all 128 validators appear once per epoch. Config API returns `["4", "2", "1"]` and static cap `"4"`.
+- Epoch 4 reached with finalized epoch 2; full-cycle check pending epoch 24.
+- Final parser review hardened explicitly malformed static-cap values (including null) to fail rather than use the omitted-field default. Config tests and integrated minimal cargo check passed again. Final image rebuild will follow the smoke cycle to avoid prover contention from compilation.
