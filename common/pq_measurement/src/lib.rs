@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use url::Url;
 
-pub const SCHEMA_VERSION: &str = "eth.telemetry/0.2";
+pub const SCHEMA_VERSION: &str = "eth.telemetry/0.3";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
 pub const EVENT_NAMES: [&str; 10] = [
     "pq.context",

@@ -6841,6 +6841,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "tree_hash",
  "typenum",
  "types",
  "unsigned-varint",

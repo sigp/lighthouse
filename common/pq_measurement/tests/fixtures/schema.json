@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Ethereum telemetry 0.2 \u2014 PQ event family",
+  "title": "Ethereum telemetry 0.3 \u2014 PQ event family",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "eth.telemetry/0.2"
+      "const": "eth.telemetry/0.3"
     },
     "event_name": {
       "type": "string",
@@ -182,48 +182,192 @@
       "type": "object",
       "properties": {
         "ssz_bytes": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "compressed_payload_bytes": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "proof_bytes": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
         }
       },
-      "required": [],
+      "required": [
+        "ssz_bytes",
+        "compressed_payload_bytes",
+        "proof_bytes"
+      ],
       "additionalProperties": false
     },
     "vote": {
       "type": "object",
       "properties": {
         "slot": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "committee_index": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed",
+                    "invalid_committee_bits"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "attestation_data_root": {
-          "type": "string",
-          "pattern": "^0x[0-9a-f]{64}$"
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "signers": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "enum": [
+                    "not_exposed"
+                  ]
+                }
+              },
+              "required": [
+                "missing"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "aggregation_bits": {
+          "$ref": "#/$defs/aggregation_bits"
+        },
+        "committee": {
+          "$ref": "#/$defs/committee_context"
         }
       },
-      "required": [],
+      "required": [
+        "slot",
+        "committee_index",
+        "attestation_data_root",
+        "signers",
+        "aggregation_bits",
+        "committee"
+      ],
       "additionalProperties": false
     },
     "claims": {
@@ -500,12 +644,6 @@
         },
         "received": {
           "$ref": "#/$defs/time"
-        },
-        "vote": {
-          "$ref": "#/$defs/vote"
-        },
-        "sizes": {
-          "$ref": "#/$defs/sizes"
         }
       },
       "required": [
@@ -592,6 +730,14 @@
             "backend",
             "caller"
           ]
+        },
+        "metadata_status": {
+          "enum": [
+            "decoded",
+            "malformed",
+            "not_decoded",
+            "not_exposed"
+          ]
         }
       },
       "required": [
@@ -605,14 +751,179 @@
         "validation_outcome",
         "pool_outcome",
         "reason",
-        "terminal_stage"
+        "terminal_stage",
+        "metadata_status"
       ],
       "additionalProperties": false,
       "dependentRequired": {
         "proof_verify_ns": [
           "proof_verify_scope"
         ]
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "metadata_status": {
+                "const": "decoded"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "vote",
+              "sizes"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "vote"
+                  ]
+                },
+                {
+                  "required": [
+                    "sizes"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "properties": {
+                  "validation_outcome": {
+                    "const": "accepted"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "pool_outcome": {
+                    "enum": [
+                      "inserted",
+                      "already_available"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "metadata_status": {
+                "const": "decoded"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "metadata_status": {
+                "const": "malformed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "terminal_stage": {
+                "const": "decode"
+              },
+              "reason": {
+                "const": "decode_error"
+              },
+              "validation_outcome": {
+                "enum": [
+                  "rejected",
+                  "error"
+                ]
+              },
+              "pool_outcome": {
+                "enum": [
+                  "not_inserted",
+                  "not_applicable"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "metadata_status": {
+                "enum": [
+                  "not_decoded",
+                  "malformed"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "started": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              },
+              "finished": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              },
+              "usable": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              },
+              "terminal_stage": {
+                "enum": [
+                  "decode",
+                  "precheck",
+                  "queue"
+                ]
+              },
+              "pool_outcome": {
+                "enum": [
+                  "not_inserted",
+                  "not_applicable"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "metadata_status": {
+                "const": "decoded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "terminal_stage": {
+                "enum": [
+                  "precheck",
+                  "queue",
+                  "validation",
+                  "pool"
+                ]
+              },
+              "reason": {
+                "not": {
+                  "const": "decode_error"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "aggregate_published": {
       "type": "object",
@@ -685,6 +996,14 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "metadata_status": {
+          "enum": [
+            "decoded",
+            "malformed",
+            "not_decoded",
+            "not_exposed"
+          ]
         }
       },
       "required": [
@@ -693,7 +1012,8 @@
         "requested",
         "returned",
         "outcome",
-        "reason"
+        "reason",
+        "metadata_status"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -730,6 +1050,53 @@
             "properties": {
               "outcome": {
                 "const": "failed"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "metadata_status": {
+                "const": "decoded"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "vote",
+              "sizes"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "vote"
+                  ]
+                },
+                {
+                  "required": [
+                    "sizes"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "accepted"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "metadata_status": {
+                "const": "decoded"
               }
             }
           }
@@ -1805,6 +2172,121 @@
           }
         }
       ]
+    },
+    "aggregation_bits": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bit_length": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2048
+            },
+            "ssz": {
+              "type": "string",
+              "pattern": "^0x(?:[0-9a-f]{2})+$",
+              "maxLength": 516
+            }
+          },
+          "required": [
+            "bit_length",
+            "ssz"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bit_length": {
+              "type": "integer",
+              "minimum": 2049,
+              "maximum": 9007199254740991
+            },
+            "missing": {
+              "const": "limit_exceeded"
+            }
+          },
+          "required": [
+            "bit_length",
+            "missing"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "missing": {
+              "enum": [
+                "not_exposed"
+              ]
+            }
+          },
+          "required": [
+            "missing"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "$comment": "SSZ Bitlist bytes including delimiter, little-endian bit positions; exact length/delimiter/popcount checked by tools/metadata.py. At most 2048 data bits (257 bytes) are exported; never truncate."
+    },
+    "committee_context": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "members": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "state_root": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^0x[0-9a-f]{64}$"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "missing": {
+                      "enum": [
+                        "not_exposed"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "missing"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": [
+            "members",
+            "state_root"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "missing": {
+              "enum": [
+                "not_checked",
+                "missing_state",
+                "not_exposed"
+              ]
+            }
+          },
+          "required": [
+            "missing"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "$comment": "Actual state used for this attempt committee interpretation. Root only if already available; never compute a full state root for telemetry. Missing root does not certify equal committee assignments."
     }
   },
   "allOf": [

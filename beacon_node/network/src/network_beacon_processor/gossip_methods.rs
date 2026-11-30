@@ -590,15 +590,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
         let measurement_id =
             pq_measurement::global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
-        if let Some(id) = &measurement_id {
-            pq_measurement::gossip::started(id);
-        }
+        let measurement_scope = measurement_id
+            .as_deref()
+            .and_then(pq_measurement::gossip::started);
         let verified = self
             .chain
             .verify_aggregated_attestation_for_gossip(&aggregate);
         if let Some(id) = &measurement_id {
             pq_measurement::gossip::finished(id);
         }
+        drop(measurement_scope);
         if matches!(aggregate.as_ref(), SignedAggregateAndProof::Pq(_)) {
             let (completed, wall) = validation_stamp();
             self.chain.record_pq_gossip_validation(
@@ -645,6 +646,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let aggregates = packages.iter().map(|package| package.aggregate.as_ref());
 
         let mut stamps = Vec::new();
+        let mut measurement_scope = None;
         let results = match self
             .chain
             .batch_verify_aggregated_attestations_for_gossip_observed(
@@ -654,9 +656,10 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         if pq_measurement::global().is_some() {
                             let id = format!("0x{}", hex::encode(&package.message_id.0));
                             if starting {
-                                pq_measurement::gossip::started(&id);
+                                measurement_scope = pq_measurement::gossip::started(&id);
                             } else {
                                 pq_measurement::gossip::finished(&id);
+                                measurement_scope.take();
                             }
                         }
                     }

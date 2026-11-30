@@ -253,7 +253,7 @@ pub(crate) fn exercise_test_ownership() -> (Reference, Reference) {
         &requested,
         &returned,
         "none",
-        500,
+        crate::gossip::AggregateMetadata::unavailable(Some(500)),
         true,
         metadata,
     )

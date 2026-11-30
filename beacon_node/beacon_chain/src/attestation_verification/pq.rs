@@ -111,6 +111,9 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
                 index,
             }
         })?;
+        // Use the committee this verifier actually consulted, before length/crypto checks
+        // can reject it. Its exact state root is not exposed by the cloned/skipped state.
+        pq_measurement::gossip::committee_members(committee.committee.len());
         if committee.committee.len() != attestation.aggregation_bits.len() {
             return Err(Error::Invalid(
                 state_processing::per_block_processing::errors::BlockOperationError::Invalid(

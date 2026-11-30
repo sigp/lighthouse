@@ -57,6 +57,7 @@ pub mod api_types;
 mod gossip_cache;
 pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
+mod pq_metadata;
 mod pq_traffic;
 pub mod utils;
 
@@ -878,6 +879,7 @@ impl<E: EthSpec> Network<E> {
                 if let Some(requested) = measurement_start {
                     let returned = pq_measurement::global().map(|recorder| recorder.point());
                     let id = pq_measurement::gossip::publication_id();
+                    let compressed_bytes = pq_measurement::gossip::publication_compressed_bytes();
                     let reason = match &publication_result {
                         Ok(_) => "none",
                         Err(PublishError::Duplicate) => "duplicate_suppressed",
@@ -892,6 +894,7 @@ impl<E: EthSpec> Network<E> {
                             id.as_deref(),
                             reason,
                             message_data.len(),
+                            compressed_bytes,
                             publication_result.is_ok(),
                         );
                     }
@@ -960,6 +963,7 @@ impl<E: EthSpec> Network<E> {
         id: Option<&str>,
         reason: &str,
         ssz_bytes: usize,
+        compressed_bytes: Option<usize>,
         accepted: bool,
     ) {
         if let PubsubMessage::BeaconBlock(block) = message {
@@ -978,13 +982,15 @@ impl<E: EthSpec> Network<E> {
                 let validator = Some(signed.message.aggregator_index);
                 let proof = signed.message.proof.as_ref();
                 let metadata = pq_measurement::duty::publication_metadata(slot, validator, proof);
+                let mut aggregate_metadata = pq_metadata::decoded(signed, ssz_bytes);
+                aggregate_metadata.compressed_bytes(compressed_bytes);
                 if let Some(publication) = pq_measurement::gossip::published(
                     &topic.to_string(),
                     id,
                     requested,
                     returned,
                     reason,
-                    ssz_bytes,
+                    aggregate_metadata,
                     accepted,
                     metadata,
                 ) {
@@ -1596,6 +1602,15 @@ impl<E: EthSpec> Network<E> {
                         );
                     }
                     Ok(msg) => {
+                        if let Some(id) = &measurement_id
+                            && let PubsubMessage::AggregateAndProofAttestation(signed) = &msg
+                            && let types::SignedAggregateAndProof::Pq(signed) = signed.as_ref()
+                        {
+                            pq_measurement::gossip::annotate(
+                                id,
+                                pq_metadata::decoded(signed, decoded_bytes),
+                            );
+                        }
                         // Notify the network
                         return Some(NetworkEvent::PubsubMessage {
                             id,
@@ -1705,6 +1720,8 @@ impl<E: EthSpec> Network<E> {
                             {
                                 let returned = recorder.point();
                                 let id = pq_measurement::gossip::publication_id();
+                                let compressed_bytes =
+                                    pq_measurement::gossip::publication_compressed_bytes();
                                 let reason = match &result {
                                     Ok(_) => "none",
                                     Err(PublishError::Duplicate) => "duplicate_suppressed",
@@ -1718,6 +1735,7 @@ impl<E: EthSpec> Network<E> {
                                     id.as_deref(),
                                     reason,
                                     size,
+                                    compressed_bytes,
                                     result.is_ok(),
                                 );
                             }

@@ -8,7 +8,39 @@ import argparse
 import json
 from pathlib import Path
 
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+from metadata import check_metadata, check_metadata_sequence
+
+
+def validate_metadata_fixtures(validator):
+    cases = json.loads((Path(__file__).parent / "fixtures/conformance-metadata.json").read_text())
+    for case in cases["valid"]:
+        validator.validate(case["record"])
+        check_metadata(case["record"])
+    for case in cases["invalid"]:
+        try:
+            validator.validate(case["record"])
+            check_metadata(case["record"])
+        except (ValidationError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"Invalid metadata accepted: {case['name']}")
+    for group in ("valid_sequences", "invalid_sequences"):
+        for case in cases[group]:
+            for record in case["records"]:
+                validator.validate(record)
+                check_metadata(record)
+            try:
+                result = check_metadata_sequence(case["records"])
+            except ValueError:
+                assert group == "invalid_sequences", case["name"]
+            else:
+                assert group == "valid_sequences", case["name"]
+                for field in ("unresolved_receipts", "unresolved_contexts"):
+                    if "expected_" + field in case:
+                        assert result[field] == case["expected_" + field], case["name"]
+    print(f"Metadata fixtures: {len(cases['valid'])} valid, {len(cases['invalid'])} invalid rejected, "
+          f"{len(cases['valid_sequences'])} valid joins, {len(cases['invalid_sequences'])} invalid joins rejected")
 
 
 def main():
@@ -17,13 +49,17 @@ def main():
     args = parser.parse_args()
     schema = json.loads((Path(__file__).parent / "fixtures/schema.json").read_text())
     validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    validate_metadata_fixtures(validator)
     for path in args.captures:
         records = json.loads(path.read_text())
         for index, record in enumerate(records):
             errors = list(validator.iter_errors(record))
             if errors:
                 raise SystemExit(f"{path}:{index}: {record['event_name']}: " + "; ".join(e.message for e in errors))
+            check_metadata(record)
+        joins = check_metadata_sequence(records)
         print(f"{path}: {len(records)} canonical records valid")
+        print(f"  Observed metadata joins: {joins}")
 
 
 if __name__ == "__main__":

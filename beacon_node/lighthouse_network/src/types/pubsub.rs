@@ -153,7 +153,9 @@ impl DataTransform for SnappyTransform {
             ));
         }
         let mut encoder = Encoder::new();
-        encoder.compress_vec(&data).map_err(Into::into)
+        let compressed = encoder.compress_vec(&data).map_err(std::io::Error::from)?;
+        pq_measurement::gossip::observe_compressed_payload(compressed.len());
+        Ok(compressed)
     }
 }
 

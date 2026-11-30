@@ -26,6 +26,15 @@ fn examples() -> Vec<Record> {
             .filter(|case| case["record"]["event_name"] == "pq.validation_batch")
             .map(|case| serde_json::from_value(case["record"].clone()).unwrap()),
     );
+    let metadata: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/conformance-metadata.json")).unwrap();
+    records.extend(
+        metadata["valid"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| serde_json::from_value(case["record"].clone()).unwrap()),
+    );
     records
 }
 fn config(endpoint: &str) -> Config {
@@ -152,7 +161,7 @@ async fn measure_hook_path_overhead() {
         let received = recorder.point();
         black_box(recorder.emit("pq.aggregate_received",&received,Mode::Production,json!({
             "message":{"topic":"/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123456789012345678901234567890123456789"},
-            "attempt":recorder.reference(),"received":received,"sizes":{"ssz_bytes":10000}
+            "attempt":recorder.reference(),"received":received
         })));
     }
     let admitted_ns = start.elapsed().as_nanos() as f64 / 16_384_f64;
@@ -162,7 +171,7 @@ async fn measure_hook_path_overhead() {
         let received = recorder.point();
         black_box(recorder.emit("pq.aggregate_received",&received,Mode::Production,json!({
             "message":{"topic":"/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123456789012345678901234567890123456789"},
-            "attempt":recorder.reference(),"received":received,"sizes":{"ssz_bytes":10000}
+            "attempt":recorder.reference(),"received":received
         })));
     }
     let dropped_ns = start.elapsed().as_nanos() as f64 / 16_384_f64;
@@ -540,7 +549,7 @@ async fn grpc_export_survives_outage_preserves_identity_and_structured_data() {
     collector.fail.store(false, Ordering::Relaxed);
     let received = recorder.point();
     let attempt = recorder.reference();
-    let data = json!({"message":{"topic":"/eth2/test/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123"},"attempt":attempt,"received":received,"sizes":{"ssz_bytes":1048576}});
+    let data = json!({"message":{"topic":"/eth2/test/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123"},"attempt":attempt,"received":received});
     assert!(recorder.emit(
         "pq.aggregate_received",
         &received,
@@ -794,6 +803,60 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             })
             .unwrap()
     };
+    assert_eq!(processed(1)["data"]["metadata_status"], "decoded");
+    assert_eq!(
+        processed(1)["data"]["vote"]["aggregation_bits"],
+        json!({"bit_length":10,"ssz":"0x0906"})
+    );
+    assert_eq!(processed(1)["data"]["vote"]["signers"], 3);
+    assert_eq!(
+        processed(1)["data"]["vote"]["committee"],
+        json!({"members":10,"state_root":{"missing":"not_exposed"}})
+    );
+    assert_eq!(
+        processed(1)["data"]["sizes"],
+        json!({"ssz_bytes":500,"proof_bytes":100,"compressed_payload_bytes":{"missing":"not_exposed"}})
+    );
+    assert_eq!(processed(2)["data"]["metadata_status"], "malformed");
+    assert!(processed(2)["data"].get("vote").is_none());
+    assert_eq!(processed(3)["data"]["metadata_status"], "decoded");
+    assert_eq!(processed(4)["data"]["metadata_status"], "decoded");
+    let reprocessed: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            r["event_name"] == "pq.aggregate_processed"
+                && r["data"]["message"]["gossip_id"] == format!("0x{:040x}", 5)
+        })
+        .collect();
+    assert_eq!(reprocessed.len(), 2);
+    assert_eq!(
+        reprocessed[0]["data"]["receipt_attempt"],
+        reprocessed[1]["data"]["receipt_attempt"]
+    );
+    assert_eq!(reprocessed[0]["data"]["vote"]["committee"]["members"], 11);
+    assert_eq!(reprocessed[1]["data"]["vote"]["committee"]["members"], 10);
+    assert_eq!(
+        reprocessed[0]["data"]["vote"]["aggregation_bits"],
+        reprocessed[1]["data"]["vote"]["aggregation_bits"]
+    );
+    let published = records
+        .iter()
+        .find(|r| {
+            r["event_name"] == "pq.aggregate_published"
+                && r["data"]["message"]["gossip_id"] == format!("0x{}", "0a".repeat(20))
+        })
+        .unwrap();
+    assert_eq!(published["data"]["sizes"]["compressed_payload_bytes"], 450);
+    assert_eq!(
+        published["data"]["vote"]["aggregation_bits"],
+        processed(1)["data"]["vote"]["aggregation_bits"]
+    );
+    assert!(
+        records
+            .iter()
+            .filter(|r| r["event_name"] == "pq.aggregate_received")
+            .all(|r| r["data"].get("vote").is_none() && r["data"].get("sizes").is_none())
+    );
     assert_eq!(processed(201)["data"]["started"]["missing"], "not_exposed");
     assert!(processed(201)["data"]["finished"]["mono_ns"].is_string());
     assert_eq!(processed(201)["data"]["pool_outcome"], "inserted");

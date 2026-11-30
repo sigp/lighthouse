@@ -1,6 +1,6 @@
 # Common Ethereum telemetry events — PQ family
 
-This crate exports `eth.telemetry/0.2` using the OpenTelemetry logs SDK/exporters. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
+This crate exports `eth.telemetry/0.3` using the OpenTelemetry logs SDK/exporters. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
 
 ## Enable collection
 
@@ -33,7 +33,21 @@ LogRecord EventName identifies each `pq.*` event. Generic metadata uses `eth.tel
 
 The normalized JSON representation used in fixtures retains `data` and `process_id` for schema/correlation checks; `data` is not the OTLP Body, and `process_id` is the same UUID as `service.instance.id`. Preserve exact decimal-string nanoseconds and nested process-qualified references. A referenced process need not be the emitting process.
 
-Version 0.2 deliberately replaces the 0.1 body mapping and old `--pq-measurement-otlp-endpoint`/`--pq-measurement-node-id` flags. There is no dual-format exporter. Configure the new selector/environment and coordinate the collector/router update before rolling out this source. Earlier images through `2fd31f14` emit `pq.measurement/0.1`.
+Version 0.3 adds required decoded aggregate metadata and bounded signer bitlists to the 0.2 event contract. The envelope layout, flags and transport settings are unchanged, but the strict schema is versioned incompatibly; route by the declared version and do not relabel old records. The earlier 0.2 transition replaced the 0.1 structured Body mapping and old PQ endpoint flags. There is no dual-format exporter.
+
+## Aggregate metadata and validation boundaries
+
+First receipt is emitted before SSZ decode and contains identity/timing only. Successful decode enriches bounded correlation state before the message reaches upper-network/sync/queue gates. Processing summaries retain the decoded metadata even when later validation rejects, ignores, defers or drops the aggregate. Malformed and never-decoded inputs remain explicit; lost enrichment is an explicit field-level gap, never fabricated zero counts. Reprocessing retains the original receipt reference and immutable metadata, but resets state-dependent committee context.
+
+`vote.aggregation_bits` uses canonical SSZ Bitlist bytes including its delimiter, lowercase hex, and the original logical length. At most 2,048 data bits (257 bytes) are serialized for telemetry; longer decoded lists report `limit_exceeded`, never a prefix. Popcount excludes the delimiter. The complete original AttestationData root retains the payload-vote/index field; committee index comes from exactly one committee bit. Zero/multiple committee bits are explicitly invalid metadata, not the first selected committee.
+
+The synchronous verifier supplies actual committee length before later checks can reject it. Its cloned/possibly advanced state does not expose a guaranteed matching cached state root, so `state_root` is `not_exposed`; no unrelated head root or full-state hash is substituted. Publication hooks have not consulted a committee and report `not_checked`. Resolve assignment equality separately before unioning positions across reorgs/clients. Decoded claims are not verified votes, and historical `usable` insertion is not continued current-block eligibility.
+
+Full-object size is the already available uncompressed gossip buffer length; proof size is its existing byte-string length. Publication compressed size comes from the existing outbound transform's actual output, including retries. Receipt-side compressed size is not exposed at the application receipt hook and stays explicitly unavailable. No recompression or proof serialization is added for metadata.
+
+Validation `started`/`finished` surround the entire aggregate verifier, including its cheap early checks, state/committee checks, XMSS/proof verification and final observed-cache checks. Decode and queue waiting precede `started` and remain visible in receipt-to-start/usable. Single verification includes SSE registration before `finished`; the PQ batch path stamps each individual verifier before batch SSE registration, as declared in context. Pool insertion follows validation and has its own `usable` stamp.
+
+Native proving `backend_finished` is the return of `lean_vm::aggregate`, before output-claim equality/serialization. Operation `ready` is later: after the existing committee/proposal policy and installation. Proposal readiness includes final verification and applicable reorg credit checks. Production committee policy trusts backend output claims; observer experiments additionally verify output. These are distinct intervals, not omitted validation disguised as readiness.
 
 ## Export and loss behavior
 
@@ -82,7 +96,7 @@ To validate reconstructed captures independently, install `jsonschema` in a test
 python tests/validate_capture.py /tmp/pq-export.json /tmp/pq-hooks.json
 ```
 
-The schema and examples in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `54e255b742ef6046262ffca48193682fc80f7452`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
+The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `7b06adebb420949ddf2f4b717d95e30d0b353c10`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` checker additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
 
 With the specification's Weaver 0.28.0 live-check receiver running, send all ten event families through this crate's actual SDK export path:
 
