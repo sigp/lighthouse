@@ -1,7 +1,8 @@
-#![cfg(test)]
+// Too slow in debug builds.
+#![cfg(all(test, not(debug_assertions)))]
 use crate::per_epoch_processing::process_epoch;
 use beacon_chain::test_utils::BeaconChainHarness;
-use beacon_chain::types::{EthSpec, MinimalEthSpec};
+use beacon_chain::types::{EthSpec, Spec};
 use bls::SignatureBytes;
 use std::sync::Arc;
 use types::test_utils::generate_deterministic_keypair;
@@ -9,7 +10,7 @@ use types::{BeaconState, ChainSpec, DepositData, Epoch, ForkName, Hash256, Pendi
 
 #[tokio::test]
 async fn runs_without_error() {
-    let harness = BeaconChainHarness::builder(MinimalEthSpec)
+    let harness = BeaconChainHarness::builder(Spec::default())
         .default_spec()
         .deterministic_keypairs(8)
         .fresh_ephemeral_store()
@@ -17,8 +18,7 @@ async fn runs_without_error() {
         .build();
     harness.advance_slot();
 
-    let target_slot =
-        (MinimalEthSpec::genesis_epoch() + 4).end_slot(MinimalEthSpec::slots_per_epoch());
+    let target_slot = (Spec::genesis_epoch() + 4).end_slot(Spec::slots_per_epoch());
 
     let state = harness.get_current_state();
     harness
@@ -73,19 +73,19 @@ fn pending_deposit(
 async fn process_pending_deposits(
     heze_fork_epoch: Option<Epoch>,
     deposits: &[PendingDeposit],
-) -> (BeaconState<MinimalEthSpec>, BeaconState<MinimalEthSpec>) {
-    let mut spec = ForkName::Gloas.make_genesis_spec(MinimalEthSpec::default_spec());
+) -> (BeaconState<Spec>, BeaconState<Spec>) {
+    let mut spec = ForkName::Gloas.make_genesis_spec(Spec::default_spec());
     spec.heze_fork_epoch = heze_fork_epoch;
     let spec = Arc::new(spec);
-    let harness = BeaconChainHarness::builder(MinimalEthSpec)
+    let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec.clone())
-        .deterministic_keypairs(8)
+        .deterministic_keypairs(Spec::slots_per_epoch() as usize)
         .fresh_ephemeral_store()
         .mock_execution_layer()
         .build();
     let epoch = heze_fork_epoch.unwrap_or_else(|| Epoch::new(0));
     harness
-        .extend_to_slot(epoch.end_slot(MinimalEthSpec::slots_per_epoch()))
+        .extend_to_slot(epoch.end_slot(Spec::slots_per_epoch()))
         .await;
 
     let mut state = harness.get_current_state();
@@ -101,7 +101,7 @@ async fn process_pending_deposits(
     (pre_state, state)
 }
 
-fn is_validator(state: &BeaconState<MinimalEthSpec>, deposit: &PendingDeposit) -> bool {
+fn is_validator(state: &BeaconState<Spec>, deposit: &PendingDeposit) -> bool {
     state
         .validators()
         .iter()
@@ -110,7 +110,7 @@ fn is_validator(state: &BeaconState<MinimalEthSpec>, deposit: &PendingDeposit) -
 
 #[tokio::test]
 async fn new_bls_withdrawal_credentials_deposits_are_skipped_from_heze() {
-    let spec = MinimalEthSpec::default_spec();
+    let spec = Spec::default_spec();
     let deposits = [
         pending_deposit(100, spec.bls_withdrawal_prefix_byte, true, &spec),
         pending_deposit(101, spec.bls_withdrawal_prefix_byte, false, &spec),
@@ -127,7 +127,7 @@ async fn new_bls_withdrawal_credentials_deposits_are_skipped_from_heze() {
 
 #[tokio::test]
 async fn bls_withdrawal_credentials_deposit_queued_before_heze_is_skipped() {
-    let spec = MinimalEthSpec::default_spec();
+    let spec = Spec::default_spec();
     // The deposit is from slot 0, before Heze activates at epoch 1.
     let deposit = pending_deposit(100, spec.bls_withdrawal_prefix_byte, true, &spec);
 
@@ -139,7 +139,7 @@ async fn bls_withdrawal_credentials_deposit_queued_before_heze_is_skipped() {
 
 #[tokio::test]
 async fn top_up_to_bls_withdrawal_credentials_validator_is_applied_from_heze() {
-    let spec = MinimalEthSpec::default_spec();
+    let spec = Spec::default_spec();
     let deposit = pending_deposit(0, spec.bls_withdrawal_prefix_byte, true, &spec);
 
     let (pre_state, state) =
@@ -158,7 +158,7 @@ async fn top_up_to_bls_withdrawal_credentials_validator_is_applied_from_heze() {
 
 #[tokio::test]
 async fn new_execution_withdrawal_credentials_deposits_are_applied_from_heze() {
-    let spec = MinimalEthSpec::default_spec();
+    let spec = Spec::default_spec();
     let deposits = [
         pending_deposit(100, spec.eth1_address_withdrawal_prefix_byte, true, &spec),
         pending_deposit(101, spec.compounding_withdrawal_prefix_byte, true, &spec),
@@ -172,7 +172,6 @@ async fn new_execution_withdrawal_credentials_deposits_are_applied_from_heze() {
     }
 }
 
-#[cfg(not(debug_assertions))]
 mod release_tests {
     use super::*;
     use crate::{
@@ -181,17 +180,17 @@ mod release_tests {
     };
     use beacon_chain::test_utils::{AttestationStrategy, BlockStrategy};
     use std::sync::Arc;
-    use types::{Epoch, ForkName, InconsistentFork, MainnetEthSpec};
+    use types::{Epoch, ForkName, InconsistentFork};
 
     #[tokio::test]
     async fn altair_state_on_base_fork() {
-        let mut spec = MainnetEthSpec::default_spec();
-        let slots_per_epoch = MainnetEthSpec::slots_per_epoch();
+        let mut spec = Spec::default_spec();
+        let slots_per_epoch = Spec::slots_per_epoch();
         // The Altair fork happens at epoch 1.
         spec.altair_fork_epoch = Some(Epoch::new(1));
 
         let altair_state = {
-            let harness = BeaconChainHarness::builder(MainnetEthSpec)
+            let harness = BeaconChainHarness::builder(Spec::default())
                 .spec(Arc::new(spec.clone()))
                 .deterministic_keypairs(8)
                 .fresh_ephemeral_store()
@@ -255,13 +254,13 @@ mod release_tests {
 
     #[tokio::test]
     async fn base_state_on_altair_fork() {
-        let mut spec = MainnetEthSpec::default_spec();
-        let slots_per_epoch = MainnetEthSpec::slots_per_epoch();
+        let mut spec = Spec::default_spec();
+        let slots_per_epoch = Spec::slots_per_epoch();
         // The Altair fork never happens.
         spec.altair_fork_epoch = None;
 
         let base_state = {
-            let harness = BeaconChainHarness::builder(MainnetEthSpec)
+            let harness = BeaconChainHarness::builder(Spec::default())
                 .spec(Arc::new(spec.clone()))
                 .deterministic_keypairs(8)
                 .fresh_ephemeral_store()
