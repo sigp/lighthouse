@@ -2,6 +2,7 @@
 """Check actual committee assignments on the 128-validator local smoke test."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import sys
 import time
@@ -15,12 +16,7 @@ def read_api(base, path):
         return json.load(response)["data"]
 
 
-def inspect(base):
-    # Pin queries to one head root so a boundary cannot mix two states.
-    header = read_api(base, "/eth/v1/beacon/headers/head")
-    root = header["header"]["message"]["state_root"]
-    slot = int(header["header"]["message"]["slot"])
-    epoch = slot // 8
+def check_committees(base, root, epoch):
     committees = read_api(base, f"/eth/v1/beacon/states/{root}/committees?epoch={epoch}")
     expected = (4, 2, 1)[(epoch // 8) % 3]
     per_slot = Counter(int(committee["slot"]) for committee in committees)
@@ -34,10 +30,26 @@ def inspect(base):
     validators = [validator for committee in committees for validator in committee["validators"]]
     if len(validators) != 128 or len(set(validators)) != 128:
         raise ValueError(f"Epoch {epoch}: expected each of 128 validators exactly once")
+    return expected, next(iter(sizes))
+
+
+def inspect(base):
+    # Pin queries to one head root so a boundary cannot mix two states.
+    header = read_api(base, "/eth/v1/beacon/headers/head")
+    root = header["header"]["message"]["state_root"]
+    slot = int(header["header"]["message"]["slot"])
+    epoch = slot // 8
+    expected, size = check_committees(base, root, epoch)
+    lookahead = ""
+    if epoch % 8 == 7:
+        next_count, next_size = check_committees(base, root, epoch + 1)
+        lookahead = (f" next_epoch={epoch + 1} next_committees/slot={next_count}"
+                     f" next_validators/committee={next_size}")
     finality = read_api(base, f"/eth/v1/beacon/states/{root}/finality_checkpoints")
     finalized = int(finality["finalized"]["epoch"])
-    print(f"slot={slot:4} epoch={epoch:3} committees/slot={expected} "
-          f"validators/committee={next(iter(sizes)):2} finalized={finalized}", flush=True)
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    print(f"{timestamp} slot={slot:4} epoch={epoch:3} committees/slot={expected} "
+          f"validators/committee={size:2} finalized={finalized}{lookahead}", flush=True)
     return epoch, finalized
 
 
@@ -50,6 +62,10 @@ def main():
     spec = read_api(args.url, "/eth/v1/config/spec")
     if int(spec["SLOTS_PER_EPOCH"]) != 8:
         raise ValueError("This checker requires the minimal preset (eight slots per epoch)")
+    if [int(count) for count in spec.get("X_COMMITTEE_COUNTS", [])] != [4, 2, 1]:
+        raise ValueError("Config API must export X_COMMITTEE_COUNTS=[4, 2, 1]")
+    if int(spec.get("X_MAX_COMMITTEE_COUNT_PER_SLOT", 0)) != 4:
+        raise ValueError("Config API must export X_MAX_COMMITTEE_COUNT_PER_SLOT=4")
     deadline = time.monotonic() + args.timeout
     observed = set()
     while True:

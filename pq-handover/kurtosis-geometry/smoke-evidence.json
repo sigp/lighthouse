@@ -1,0 +1,239 @@
+{
+  "feature_commit": "c454bea236819ecc1418c3478ca5416a206aea0c",
+  "observed_at": "2026-11-30T17:34:54.408544+00:00",
+  "genesis": {
+    "genesis_time": "1796059603",
+    "genesis_validators_root": "0xa78b2141e16db65db904f0cbff544f7bcbd6dcfc9c8a5945514764b051f6eeb1",
+    "genesis_fork_version": "0x10000038"
+  },
+  "config": {
+    "preset": "minimal",
+    "validators": 128,
+    "committee_counts": [
+      4,
+      2,
+      1
+    ],
+    "epochs_per_stage": 8,
+    "slot_seconds": 6
+  },
+  "blocks": [
+    {
+      "slot": 64,
+      "roots": {
+        "node1": "0x30e0fcbcabe187e03ee5e6fb4047d341276f874bd8ecc9d5ac39c6fbf1103d1e",
+        "node2": "0x30e0fcbcabe187e03ee5e6fb4047d341276f874bd8ecc9d5ac39c6fbf1103d1e"
+      },
+      "attestations": [
+        {
+          "vote_slot": 62,
+          "committee_bits": "0x0f",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 65,
+      "roots": {
+        "node1": "0xd2d782c12e3db803403907506eb0a0b71fa0d3fe60d5c10663a75972dd5fc963",
+        "node2": "0xd2d782c12e3db803403907506eb0a0b71fa0d3fe60d5c10663a75972dd5fc963"
+      },
+      "attestations": [
+        {
+          "vote_slot": 63,
+          "committee_bits": "0x0f",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 66,
+      "roots": {
+        "node1": "0x810127aeab89bc22e708694a05f55ae1d825ec75cc4e5f9075ea62b587d811f0",
+        "node2": "0x810127aeab89bc22e708694a05f55ae1d825ec75cc4e5f9075ea62b587d811f0"
+      },
+      "attestations": [
+        {
+          "vote_slot": 64,
+          "committee_bits": "0x03",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 128,
+      "roots": {
+        "node1": "0x0aa0a05044bd3c7994cb27c1150f8be46ce49695b995e5efae0a8898ace5a14c",
+        "node2": "0x0aa0a05044bd3c7994cb27c1150f8be46ce49695b995e5efae0a8898ace5a14c"
+      },
+      "attestations": [
+        {
+          "vote_slot": 126,
+          "committee_bits": "0x03",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 129,
+      "roots": {
+        "node1": "0x3baff058dd35d360b9d4bf59f5a2977e8f1e223c47745063b173f73a797348d3",
+        "node2": "0x3baff058dd35d360b9d4bf59f5a2977e8f1e223c47745063b173f73a797348d3"
+      },
+      "attestations": [
+        {
+          "vote_slot": 127,
+          "committee_bits": "0x03",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 130,
+      "roots": {
+        "node1": "0x3ae91e897c575f7da24806adb505c361d0ae561e4732d0d681739ab918bf762c",
+        "node2": "0x3ae91e897c575f7da24806adb505c361d0ae561e4732d0d681739ab918bf762c"
+      },
+      "attestations": [
+        {
+          "vote_slot": 128,
+          "committee_bits": "0x01",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 192,
+      "roots": {
+        "node1": "0x1a1382e90e8d01223d9ba2cf8b1aeb8c330f93b1bef9616c48f6159ccb3dc47a",
+        "node2": "0x1a1382e90e8d01223d9ba2cf8b1aeb8c330f93b1bef9616c48f6159ccb3dc47a"
+      },
+      "attestations": [
+        {
+          "vote_slot": 190,
+          "committee_bits": "0x01",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 193,
+      "roots": {
+        "node1": "0x105789b0ed96585a75a3cda57f0d25d30be962f2f3dbda53303bca27fd678c4e",
+        "node2": "0x105789b0ed96585a75a3cda57f0d25d30be962f2f3dbda53303bca27fd678c4e"
+      },
+      "attestations": [
+        {
+          "vote_slot": 191,
+          "committee_bits": "0x01",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    },
+    {
+      "slot": 194,
+      "roots": {
+        "node1": "0xab2c737cf7a39a80555593ab0417b9d76601a3fa3cb5e57aa13f5e1a8b118b0c",
+        "node2": "0xab2c737cf7a39a80555593ab0417b9d76601a3fa3cb5e57aa13f5e1a8b118b0c"
+      },
+      "attestations": [
+        {
+          "vote_slot": 192,
+          "committee_bits": "0x0f",
+          "aggregation_bits": "0xffff01"
+        }
+      ]
+    }
+  ],
+  "completed_at": "2026-11-30T17:46:36.770609+00:00",
+  "finality_at_slot_192": {
+    "node1": {
+      "previous_justified": {
+        "epoch": "22",
+        "root": "0xfe7f446acc1bc6d1e4d7d9c91220cb3f8291e0d17cfe8583b46199579ec5afd5"
+      },
+      "current_justified": {
+        "epoch": "23",
+        "root": "0x79a152db05357473fbaf1ca949c3362719a5f6313039a2bece3aebe8648fef52"
+      },
+      "finalized": {
+        "epoch": "22",
+        "root": "0xfe7f446acc1bc6d1e4d7d9c91220cb3f8291e0d17cfe8583b46199579ec5afd5"
+      }
+    },
+    "node2": {
+      "previous_justified": {
+        "epoch": "22",
+        "root": "0xfe7f446acc1bc6d1e4d7d9c91220cb3f8291e0d17cfe8583b46199579ec5afd5"
+      },
+      "current_justified": {
+        "epoch": "23",
+        "root": "0x79a152db05357473fbaf1ca949c3362719a5f6313039a2bece3aebe8648fef52"
+      },
+      "finalized": {
+        "epoch": "22",
+        "root": "0xfe7f446acc1bc6d1e4d7d9c91220cb3f8291e0d17cfe8583b46199579ec5afd5"
+      }
+    }
+  },
+  "observations": [
+    "2026-11-30T17:24:30+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:24:42+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:24:54+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:25:06+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:25:18+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:25:30+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:25:42+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:25:54+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:26:06+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:26:18+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:26:30+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:26:42+00:00 slot=   0 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:26:54+00:00 slot=   1 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:27:06+00:00 slot=   3 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:27:18+00:00 slot=   5 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:27:30+00:00 slot=   7 epoch=  0 committees/slot=4 validators/committee= 4 finalized=0",
+    "2026-11-30T17:32:30+00:00 slot=  57 epoch=  7 committees/slot=4 validators/committee= 4 finalized=5 next_epoch=8 next_committees/slot=2 next_validators/committee=8",
+    "2026-11-30T17:32:42+00:00 slot=  59 epoch=  7 committees/slot=4 validators/committee= 4 finalized=5 next_epoch=8 next_committees/slot=2 next_validators/committee=8",
+    "2026-11-30T17:32:54+00:00 slot=  61 epoch=  7 committees/slot=4 validators/committee= 4 finalized=5 next_epoch=8 next_committees/slot=2 next_validators/committee=8",
+    "2026-11-30T17:33:06+00:00 slot=  63 epoch=  7 committees/slot=4 validators/committee= 4 finalized=5 next_epoch=8 next_committees/slot=2 next_validators/committee=8",
+    "2026-11-30T17:33:18+00:00 slot=  65 epoch=  8 committees/slot=2 validators/committee= 8 finalized=6",
+    "2026-11-30T17:33:30+00:00 slot=  67 epoch=  8 committees/slot=2 validators/committee= 8 finalized=6",
+    "2026-11-30T17:33:42+00:00 slot=  69 epoch=  8 committees/slot=2 validators/committee= 8 finalized=6",
+    "2026-11-30T17:33:54+00:00 slot=  71 epoch=  8 committees/slot=2 validators/committee= 8 finalized=6",
+    "2026-11-30T17:38:55+00:00 slot= 121 epoch= 15 committees/slot=2 validators/committee= 8 finalized=13 next_epoch=16 next_committees/slot=1 next_validators/committee=16",
+    "2026-11-30T17:39:07+00:00 slot= 123 epoch= 15 committees/slot=2 validators/committee= 8 finalized=13 next_epoch=16 next_committees/slot=1 next_validators/committee=16",
+    "2026-11-30T17:39:19+00:00 slot= 125 epoch= 15 committees/slot=2 validators/committee= 8 finalized=13 next_epoch=16 next_committees/slot=1 next_validators/committee=16",
+    "2026-11-30T17:39:31+00:00 slot= 127 epoch= 15 committees/slot=2 validators/committee= 8 finalized=13 next_epoch=16 next_committees/slot=1 next_validators/committee=16",
+    "2026-11-30T17:39:43+00:00 slot= 129 epoch= 16 committees/slot=1 validators/committee=16 finalized=14",
+    "2026-11-30T17:39:55+00:00 slot= 131 epoch= 16 committees/slot=1 validators/committee=16 finalized=14",
+    "2026-11-30T17:40:07+00:00 slot= 133 epoch= 16 committees/slot=1 validators/committee=16 finalized=14",
+    "2026-11-30T17:40:19+00:00 slot= 135 epoch= 16 committees/slot=1 validators/committee=16 finalized=14",
+    "2026-11-30T17:45:07+00:00 slot= 184 epoch= 23 committees/slot=1 validators/committee=16 finalized=21 next_epoch=24 next_committees/slot=4 next_validators/committee=4",
+    "2026-11-30T17:45:19+00:00 slot= 186 epoch= 23 committees/slot=1 validators/committee=16 finalized=21 next_epoch=24 next_committees/slot=4 next_validators/committee=4",
+    "2026-11-30T17:45:31+00:00 slot= 188 epoch= 23 committees/slot=1 validators/committee=16 finalized=21 next_epoch=24 next_committees/slot=4 next_validators/committee=4",
+    "2026-11-30T17:45:43+00:00 slot= 190 epoch= 23 committees/slot=1 validators/committee=16 finalized=21 next_epoch=24 next_committees/slot=4 next_validators/committee=4",
+    "2026-11-30T17:45:55+00:00 slot= 192 epoch= 24 committees/slot=4 validators/committee= 4 finalized=22",
+    "PASS: observed all three geometries, a return to the first stage, and finalization through the second transition."
+  ],
+  "result": "PASS: complete 4 -> 2 -> 1 -> 4 rotation, matching roots on both nodes, finalized epoch22 at slot192",
+  "final_image": {
+    "tag": "lighthouse-pq:rotating-geometry",
+    "architecture": "arm64",
+    "source_commit": "e0c239afd3113b09e99a87645a404754f035e43f",
+    "image_id": "sha256:b57eefeb759f0ba95ca0c4c7dac50f4ae7498ed41f64c89bfa579caed33f38f4",
+    "checks": {
+      "minimal_preset_compiled": true,
+      "actual_network_config_parsed_and_exported": true,
+      "exported_committee_counts": [
+        4,
+        2,
+        1
+      ],
+      "exported_static_cap": 4,
+      "null_static_cap_rejected": true,
+      "null_static_cap_exit_code": 1
+    },
+    "live_cycle_used_feature_commit": "c454bea236819ecc1418c3478ca5416a206aea0c"
+  }
+}
