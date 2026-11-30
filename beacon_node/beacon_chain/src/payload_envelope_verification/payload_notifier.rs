@@ -61,11 +61,6 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
     pub async fn notify_new_payload(
         self,
     ) -> Result<EnvelopeVerificationOutcome, PayloadVerificationError> {
-        // EIP-8025: the proofs are this payload's validity, so the execution layer is not asked.
-        if self.chain.execution_proofs_enabled() {
-            return Ok(EnvelopeVerificationOutcome::optimistic());
-        }
-
         if let Some(verification_outcome) = self.verification_outcome {
             Ok(verification_outcome)
         } else {
