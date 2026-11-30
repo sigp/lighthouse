@@ -318,16 +318,38 @@ async fn export(
         .map_err(|_| ())?
         .map_err(|_| ())
 }
+// Context is immutable for this exporter. A successful submission is not proof of
+// collector acceptance, but durable receiver lookup means healthy batches need no replay.
+struct ContextExport {
+    pending: bool,
+    submitted: bool,
+}
+
 async fn flush(
     exporter: &opentelemetry_otlp::LogExporter,
     config: &Config,
     context: &Entry,
     batch: &mut Vec<Entry>,
     health: &Health,
-) -> bool {
-    let ready = export(exporter, config, &[context]).await.is_ok();
-    if !ready {
-        health.export_error()
+    context_export: &mut ContextExport,
+) {
+    // Once submitted, idle ticks do no network work. Following an export failure,
+    // replay context only when there is another data batch that needs it.
+    if batch.is_empty() && context_export.submitted {
+        return;
+    }
+    let mut available = true;
+    if context_export.pending {
+        match export(exporter, config, &[context]).await {
+            Ok(()) => {
+                context_export.pending = false;
+                context_export.submitted = true;
+            }
+            Err(()) => {
+                health.export_error();
+                available = false;
+            }
+        }
     }
     let mut groups: [Vec<Entry>; 10] = std::array::from_fn(|_| Vec::new());
     for record in batch.drain(..) {
@@ -340,7 +362,6 @@ async fn flush(
             group.push(record)
         }
     }
-    let mut available = ready;
     for (index, group) in groups
         .iter()
         .enumerate()
@@ -356,10 +377,10 @@ async fn flush(
                 health.export_error();
                 health.dropped(index, group.len() as u64);
                 available = false;
+                context_export.pending = true;
             }
         }
     }
-    ready
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
@@ -373,26 +394,46 @@ pub(crate) async fn run(
     done: Arc<AtomicBool>,
 ) {
     let mut batch = Vec::with_capacity(config.batch_size);
-    let mut context_submitted = false;
+    let mut context_export = ContextExport {
+        pending: true,
+        submitted: false,
+    };
     let mut interval = tokio::time::interval(config.flush_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _=stop.notified()=>{receiver.close();break},
-            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {context_submitted|=flush(&exporter,&config,&context,&mut batch,&health).await}},None=>break},
-            _=interval.tick()=>{context_submitted|=flush(&exporter,&config,&context,&mut batch,&health).await;}
+            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {flush(&exporter,&config,&context,&mut batch,&health,&mut context_export).await}},None=>break},
+            _=interval.tick()=>{flush(&exporter,&config,&context,&mut batch,&health,&mut context_export).await;}
         }
     }
     while let Some(record) = receiver.recv().await {
         batch.push(record);
         if batch.len() >= config.batch_size {
-            context_submitted |= flush(&exporter, &config, &context, &mut batch, &health).await;
+            flush(
+                &exporter,
+                &config,
+                &context,
+                &mut batch,
+                &health,
+                &mut context_export,
+            )
+            .await;
         }
     }
-    if !batch.is_empty() {
-        context_submitted |= flush(&exporter, &config, &context, &mut batch, &health).await;
+    // Even immediate shutdown before the first tick must attempt the initial context.
+    if !batch.is_empty() || !context_export.submitted {
+        flush(
+            &exporter,
+            &config,
+            &context,
+            &mut batch,
+            &health,
+            &mut context_export,
+        )
+        .await;
     }
-    if context_submitted {
+    if context_export.submitted {
         health.unconfirmed(0, 1)
     } else {
         health.dropped(0, 1)

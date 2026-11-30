@@ -269,6 +269,7 @@ struct Collector {
     fail: AtomicBool,
     stall: AtomicBool,
     reject_receipts: AtomicBool,
+    fail_receipts: AtomicBool,
 }
 
 struct CollectorService(Arc<Collector>);
@@ -295,7 +296,9 @@ impl LogsService for CollectorService {
             .flat_map(|s| &s.log_records)
             .any(|r| r.event_name == "pq.aggregate_received");
         self.0.requests.lock().unwrap().push(request);
-        if self.0.fail.load(Ordering::Relaxed) {
+        if self.0.fail.load(Ordering::Relaxed)
+            || (receipt && self.0.fail_receipts.load(Ordering::Relaxed))
+        {
             return Err(Status::unavailable("injected outage"));
         }
         Ok(Response::new(ExportLogsServiceResponse {
@@ -537,6 +540,129 @@ async fn http_protobuf_exports_real_sdk_payload_and_validated_authentication() {
     }
     let _ = stop.send(());
     server.await.unwrap();
+}
+
+async fn wait_until(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("collector condition timed out");
+}
+
+fn collector_records(collector: &Collector) -> Vec<Value> {
+    collector
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(reconstruct)
+        .collect()
+}
+
+#[tokio::test]
+async fn context_is_not_replayed_on_idle_ticks_ordinary_batches_or_shutdown() {
+    let (endpoint, collector, stop) = collector().await;
+    let mut cfg = config(&endpoint);
+    cfg.batch_size = 2;
+    let recorder = Recorder::start(cfg).unwrap();
+    wait_until(|| !collector.requests.lock().unwrap().is_empty()).await;
+    // Several ordinary timer ticks with no data must produce no export requests.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(collector.requests.lock().unwrap().len(), 1);
+    for _ in 0..10 {
+        assert!(recorder.emit(
+            "pq.aggregate_received",
+            &recorder.point(),
+            Mode::Production,
+            json!({"receipt":true})
+        ));
+    }
+    wait_until(|| family(&recorder, "pq.aggregate_received").export_unconfirmed == 10).await;
+    let requests = collector.requests.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(collector.requests.lock().unwrap().len(), requests);
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    assert_eq!(collector.requests.lock().unwrap().len(), requests);
+    let records = collector_records(&collector);
+    assert_eq!(records.first().unwrap()["event_name"], "pq.context");
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["event_name"] == "pq.context")
+            .count(),
+        1
+    );
+    assert_eq!(records.len(), 11);
+    let context = family(&recorder, "pq.context");
+    assert_eq!(context.generated, 1);
+    assert_eq!(context.export_unconfirmed, 1);
+    assert_eq!(context.dropped, 0);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn failed_data_export_replays_context_before_next_batch_and_preserves_accounting() {
+    let (endpoint, collector, stop) = collector().await;
+    let recorder = Recorder::start(config(&endpoint)).unwrap();
+    let emit = || {
+        assert!(recorder.emit(
+            "pq.aggregate_received",
+            &recorder.point(),
+            Mode::Production,
+            json!({"receipt":true})
+        ))
+    };
+    emit();
+    wait_until(|| family(&recorder, "pq.aggregate_received").export_unconfirmed == 1).await;
+    collector.fail_receipts.store(true, Ordering::Relaxed);
+    emit();
+    wait_until(|| family(&recorder, "pq.aggregate_received").dropped == 1).await;
+    let requests = collector.requests.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Context already reached the collector once; an outage alone needs no idle replay.
+    assert_eq!(collector.requests.lock().unwrap().len(), requests);
+    collector.fail_receipts.store(false, Ordering::Relaxed);
+    emit();
+    // Recovery must also work while draining the last queued records at shutdown.
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    let records = collector_records(&collector);
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r["event_name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "pq.context",
+            "pq.aggregate_received",
+            "pq.aggregate_received",
+            "pq.context",
+            "pq.aggregate_received"
+        ]
+    );
+    assert_eq!(records[0], records[3]); // Retry preserves the original immutable identity.
+    let receipts = family(&recorder, "pq.aggregate_received");
+    assert_eq!(receipts.generated, 3);
+    assert_eq!(receipts.dropped, 1);
+    assert_eq!(receipts.export_unconfirmed, 2);
+    assert_eq!(family(&recorder, "pq.context").generated, 1);
+    assert_eq!(family(&recorder, "pq.context").export_unconfirmed, 1);
+    assert_eq!(recorder.snapshot().export_errors, 1);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn immediate_idle_shutdown_still_submits_context_once() {
+    let (endpoint, collector, stop) = collector().await;
+    let recorder = Recorder::start(config(&endpoint)).unwrap();
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    let records = collector_records(&collector);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["event_name"], "pq.context");
+    assert_eq!(family(&recorder, "pq.context").export_unconfirmed, 1);
+    let _ = stop.send(());
 }
 
 #[tokio::test]
