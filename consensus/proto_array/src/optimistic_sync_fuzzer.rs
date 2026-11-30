@@ -17,7 +17,7 @@ use types::{
 const VALIDATORS: usize = 8;
 
 #[derive(Clone, Debug)]
-enum OptSyncOperation {
+enum Operation {
     AddBlock {
         parent: u8,
         slot_gap: u64,
@@ -105,8 +105,8 @@ enum VoteSlot {
     Absolute(u64),
 }
 
-fn operations(collisions: bool) -> impl Strategy<Value = Vec<OptSyncOperation>> {
-    use OptSyncOperation::*;
+fn operations(collisions: bool) -> impl Strategy<Value = Vec<Operation>> {
+    use Operation::*;
 
     // Zero selects the newest block. Bias towards it to grow chains as well as forks.
     let block = || prop_oneof![2 => Just(0u8), 3 => any::<u8>()];
@@ -409,9 +409,9 @@ impl Scenario {
         Ok(())
     }
 
-    fn apply(&mut self, op: &OptSyncOperation) -> Result<(), String> {
+    fn apply(&mut self, op: &Operation) -> Result<(), String> {
         match *op {
-            OptSyncOperation::AddBlock {
+            Operation::AddBlock {
                 parent,
                 slot_gap,
                 build_on_full,
@@ -424,7 +424,7 @@ impl Scenario {
                     commitment.clone(),
                 )?;
             }
-            OptSyncOperation::Reveal { block, verified } => {
+            Operation::Reveal { block, verified } => {
                 let Some(i) = self.select_where(block, |i| {
                     let node = &self.fc.proto_array.nodes[i];
                     self.payload_owner[i].is_some()
@@ -459,7 +459,7 @@ impl Scenario {
                     }
                 }
             }
-            OptSyncOperation::Validate { block } => {
+            Operation::Validate { block } => {
                 let Some(i) = self.select_where(block, |i| self.revealed(i) && self.truly_valid(i))
                 else {
                     return Ok(());
@@ -479,7 +479,7 @@ impl Scenario {
                     );
                 }
             }
-            OptSyncOperation::Invalidate {
+            Operation::Invalidate {
                 block,
                 ref latest_valid,
             } => {
@@ -554,7 +554,7 @@ impl Scenario {
                     }
                 }
             }
-            OptSyncOperation::Vote {
+            Operation::Vote {
                 block,
                 validator,
                 ref slot,
@@ -569,7 +569,7 @@ impl Scenario {
                 self.fc
                     .process_attestation(validator, node.root(), slot, payload_present)?;
             }
-            OptSyncOperation::PayloadAttestation {
+            Operation::PayloadAttestation {
                 block,
                 ptc_index,
                 payload_present,
@@ -585,7 +585,7 @@ impl Scenario {
                     )?;
                 }
             }
-            OptSyncOperation::Equivocate { block } => {
+            Operation::Equivocate { block } => {
                 let i = self.select(block);
                 let node = &self.fc.proto_array.nodes[i];
                 let Some(parent) = node.parent() else {
@@ -620,17 +620,17 @@ impl Scenario {
                 );
                 self.import(block, execution_parent, payload_owner, payload_valid)?;
             }
-            OptSyncOperation::Tick { slots } => {
+            Operation::Tick { slots } => {
                 self.set_slot(self.current_slot.saturating_add(slots));
             }
-            OptSyncOperation::Boost { block } => {
+            Operation::Boost { block } => {
                 let i = self.select(block);
                 let node = &self.fc.proto_array.nodes[i];
                 if i != 0 && node.slot() == self.current_slot {
                     self.proposer_boost_root = node.root();
                 }
             }
-            OptSyncOperation::Restart => {
+            Operation::Restart => {
                 let bytes = self.fc.as_bytes();
                 let restored = ProtoArrayForkChoice::from_bytes(&bytes, self.fc.balances.clone())?;
                 assert!(restored == self.fc, "fork choice changed across a restart");
@@ -641,7 +641,7 @@ impl Scenario {
     }
 }
 
-fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<OptSyncOperation>) -> Result<(), String> {
+fn run(fork_epoch: Epoch, anchor: Anchor, steps: Vec<Operation>) -> Result<(), String> {
     let mut scenario = Scenario::new(fork_epoch, anchor)?;
     let balances = scenario.balances.clone();
     for (step, op) in steps.iter().enumerate() {
