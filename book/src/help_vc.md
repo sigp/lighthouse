@@ -116,9 +116,6 @@ Options:
       --network <network>
           Name of the Eth2 chain Lighthouse will sync and follow. [possible
           values: mainnet, gnosis, chiado, sepolia, holesky, hoodi]
-      --pq-measurement-otlp-endpoint <URL>
-          Export dedicated common PQ measurement logs over OTLP/gRPC,
-          independently of tracing.
       --proposer-nodes <NETWORK_ADDRESSES>
           Comma-separated addresses to one or more beacon node HTTP APIs. These
           specify nodes that are used to send beacon block proposals. A failure
@@ -141,6 +138,11 @@ Options:
       --telemetry-collector-url <URL>
           URL of the OpenTelemetry collector to export tracing spans (e.g.,
           http://localhost:4317). If not set, tracing export is disabled.
+      --telemetry-events <FAMILIES>
+          Enable the selected measurement event families (pq). Configure export
+          with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in
+          OTEL_RESOURCE_ATTRIBUTES; does not enable traces or ordinary-log
+          export.
       --telemetry-service-name <NAME>
           Override the OpenTelemetry service name. Defaults to 'lighthouse-bn'
           for beacon node, 'lighthouse-vc' for validator client, or 'lighthouse'
@@ -159,9 +161,6 @@ Options:
       --web3-signer-max-idle-connections <COUNT>
           Maximum number of idle connections to maintain per web3signer host.
           Default is unlimited.
-      --pq-measurement-node-id <ID>
-          Stable logical node identity shared with the BN; alternatively set
-          PQ_MEASUREMENT_NODE_ID.
       --vrf-state-url <URL_OR_PATH>
           Load full-tree PQ VRF state from an HTTP(S) URL or local file.
           Required for PQ block proposals.

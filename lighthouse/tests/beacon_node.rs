@@ -3010,3 +3010,43 @@ fn partial_columns_false_overrides_default() {
             assert!(!config.chain.enable_partial_columns);
         });
 }
+
+#[test]
+fn telemetry_events_are_explicit_and_do_not_enable_observer_work() {
+    let mut disabled = CommandLineTest::new();
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("OTEL_"))
+    {
+        disabled.cmd_mut().env_remove(key);
+    }
+    // Transport configuration alone must not even be parsed by the disabled signal.
+    disabled
+        .cmd_mut()
+        .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "invalid-endpoint");
+    disabled.run().with_config(|config| {
+        assert!(!config.chain.telemetry_events);
+        assert!(!config.chain.pq_measurement);
+    });
+
+    let mut enabled = CommandLineTest::new();
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("OTEL_"))
+    {
+        enabled.cmd_mut().env_remove(key);
+    }
+    enabled
+        .cmd_mut()
+        .env("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=bn-test")
+        .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:9")
+        .env("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc");
+    enabled
+        .flag("telemetry-events", Some("pq"))
+        .run()
+        .with_config(|config| {
+            assert!(config.chain.telemetry_events);
+            assert!(!config.chain.pq_measurement);
+            assert!(!config.chain.pq_aggregate_all);
+            assert!(!config.network.subscribe_all_subnets);
+            assert!(config.chain.pq_timing_output.is_none());
+        });
+}

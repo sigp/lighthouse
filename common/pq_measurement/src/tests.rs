@@ -12,7 +12,21 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
 fn examples() -> Vec<Record> {
-    serde_json::from_str(include_str!("../tests/fixtures/examples.json")).unwrap()
+    let mut records: Vec<Record> =
+        serde_json::from_str(include_str!("../tests/fixtures/examples.json")).unwrap();
+    // Structural shared-batch fixtures exercise wire mapping only. Lighthouse's production
+    // native validation currently has no shared batch hook.
+    let shapes: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/conformance-shapes.json")).unwrap();
+    records.extend(
+        shapes["valid"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|case| case["record"]["event_name"] == "pq.validation_batch")
+            .map(|case| serde_json::from_value(case["record"].clone()).unwrap()),
+    );
+    records
 }
 fn config(endpoint: &str) -> Config {
     let mut c = Config::new(
@@ -62,18 +76,21 @@ fn attribute(attrs: &[KeyValue], name: &str) -> Value {
             .unwrap(),
     )
 }
-fn reconstruct(request: &ExportLogsServiceRequest) -> Vec<Value> {
+pub(crate) fn reconstruct(request: &ExportLogsServiceRequest) -> Vec<Value> {
     request.resource_logs.iter().flat_map(|resource| {
         let attrs = &resource.resource.as_ref().unwrap().attributes;
         resource.scope_logs.iter().flat_map(move |scope| scope.log_records.iter().map(move |record| {
-            assert!(record.trace_id.is_empty());
-            assert!(record.span_id.is_empty());
-            assert_eq!(attribute(&record.attributes, "pq.event_name"), json!(record.event_name));
-            json!({"schema_version":attribute(&record.attributes,"pq.schema_version"),
-                "event_name":record.event_name,"node_id":attribute(attrs,"pq.node_id"),"process_id":attribute(attrs,"pq.process_id"),
-                "event_seq":attribute(&record.attributes,"pq.event_seq"),"context_id":attribute(&record.attributes,"pq.context_id"),
-                "mode":attribute(&record.attributes,"pq.mode"),"timestamp_unix_ns":record.time_unix_nano.to_string(),
-                "data":json_value(record.body.as_ref().unwrap())})
+            assert!(record.trace_id.is_empty());assert!(record.span_id.is_empty());
+            assert!(record.body.is_none());assert_eq!(record.severity_number,9);assert!(record.severity_text.is_empty());
+            let data:serde_json::Map<String,Value>=record.attributes.iter().filter_map(|attribute|attribute.key.strip_prefix("pq.").map(|name|(name.to_owned(),json_value(attribute.value.as_ref().unwrap())))).collect();
+            let normalized=json!({"schema_version":attribute(&record.attributes,"eth.telemetry.schema_version"),
+                "event_name":record.event_name,"node_id":attribute(attrs,"eth.node.id"),"service_name":attribute(attrs,"service.name"),"process_id":attribute(attrs,"service.instance.id"),
+                "event_seq":attribute(&record.attributes,"eth.telemetry.event_seq"),"context_id":attribute(&record.attributes,"eth.telemetry.context_id"),
+                "mode":attribute(&record.attributes,"eth.telemetry.mode"),"timestamp_unix_ns":record.time_unix_nano.to_string(),"data":data});
+            let parsed:Record=serde_json::from_value(normalized.clone()).unwrap();
+            let actual=record.attributes.iter().find(|value|value.key=="error.type").map(|value|json_value(value.value.as_ref().unwrap()));
+            assert_eq!(actual,transport::error_type(&parsed).map(|value|json!(value)));
+            normalized
         }))
     }).collect()
 }
@@ -96,13 +113,13 @@ fn endpoint_configuration_is_explicit() {
         "https://collector.example:443/",
         "http://[::1]:4317",
         "http://localhost:80",
+        "http://localhost",
     ] {
         assert!(validate_endpoint(good).is_ok(), "{good}");
     }
     for bad in [
         "",
         "localhost:4317",
-        "http://localhost",
         "ftp://localhost:4317",
         "https://u:p@localhost:4317",
         "http://localhost:4317/logs",
@@ -116,15 +133,6 @@ fn endpoint_configuration_is_explicit() {
     }
 }
 
-#[test]
-fn explicit_node_identity_validation() {
-    assert_eq!(client::node_id(Some("bn-vc-1")).unwrap(), "bn-vc-1");
-    assert!(client::node_id(Some("")).is_err());
-    assert!(client::node_id(Some("   ")).is_err());
-    assert!(client::node_id(Some(&"x".repeat(257))).is_err());
-}
-
-/// Run separately so global enablement in the lifecycle test cannot affect the off baseline.
 #[tokio::test]
 #[ignore = "manual hook-path microbenchmark; excludes backend/export work"]
 async fn measure_hook_path_overhead() {
@@ -248,7 +256,9 @@ async fn identities_restart_and_invalid_records_leave_sequence_gaps() {
 #[derive(Default)]
 struct Collector {
     requests: Mutex<Vec<ExportLogsServiceRequest>>,
+    metadata: Mutex<Vec<tonic::metadata::MetadataMap>>,
     fail: AtomicBool,
+    stall: AtomicBool,
     reject_receipts: AtomicBool,
 }
 
@@ -260,6 +270,14 @@ impl LogsService for CollectorService {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+        self.0
+            .metadata
+            .lock()
+            .unwrap()
+            .push(request.metadata().clone());
+        if self.0.stall.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
         let request = request.into_inner();
         let receipt = request
             .resource_logs
@@ -290,7 +308,10 @@ async fn collector() -> (String, Arc<Collector>, tokio::sync::oneshot::Sender<()
     let clone = service.clone();
     tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(LogsServiceServer::new(CollectorService(clone)))
+            .add_service(
+                LogsServiceServer::new(CollectorService(clone))
+                    .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+            )
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = stopped.await;
             })
@@ -298,6 +319,215 @@ async fn collector() -> (String, Arc<Collector>, tokio::sync::oneshot::Sender<()
             .unwrap();
     });
     (endpoint, service, stop)
+}
+
+#[tokio::test]
+async fn grpc_gzip_authentication_and_ambient_trace_isolation() {
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    };
+    let (endpoint, collector, stop) = collector().await;
+    let mut cfg = config(&endpoint);
+    cfg.settings.gzip = true;
+    cfg.settings
+        .headers
+        .insert("authorization".into(), "Bearer test-token,decoded".into());
+    let recorder = Recorder::start(cfg).unwrap();
+    let span = SpanContext::new(
+        TraceId::from_bytes([1; 16]),
+        SpanId::from_bytes([2; 8]),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::default(),
+    );
+    {
+        let _guard = opentelemetry::Context::new()
+            .with_remote_span_context(span)
+            .with_telemetry_suppressed()
+            .attach();
+        assert!(opentelemetry::Context::is_current_telemetry_suppressed());
+        tracing::info!("ordinary log must not enter dedicated event exporter");
+        let example = examples()
+            .into_iter()
+            .find(|record| record.event_name == "pq.aggregate_received")
+            .unwrap();
+        assert!(recorder.emit(
+            "pq.aggregate_received",
+            &recorder.point(),
+            example.mode,
+            example.data
+        ));
+    }
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    assert_eq!(recorder.snapshot().export_errors, 0);
+    assert!(
+        collector
+            .metadata
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|headers| headers.get("authorization").unwrap() == "Bearer test-token,decoded")
+    );
+    let records: Vec<_> = collector
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(reconstruct)
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|record| record["event_name"] == "pq.aggregate_received")
+    );
+    assert!(records.iter().all(|record| matches!(
+        record["event_name"].as_str(),
+        Some("pq.context" | "pq.aggregate_received")
+    )));
+    assert_eq!(
+        family(&recorder, "pq.aggregate_received").export_unconfirmed,
+        1
+    );
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn stalled_sdk_export_obeys_bounded_shutdown_and_counts_loss() {
+    let (endpoint, collector, stop) = collector().await;
+    collector.stall.store(true, Ordering::Relaxed);
+    let mut cfg = config(&endpoint);
+    cfg.export_timeout = Duration::from_millis(80);
+    let recorder = Recorder::start(cfg).unwrap();
+    assert!(recorder.emit(
+        "pq.aggregate_received",
+        &recorder.point(),
+        Mode::Production,
+        json!({"test":true})
+    ));
+    let start = Instant::now();
+    assert!(!recorder.shutdown(Duration::from_millis(1)).await);
+    assert!(start.elapsed() < Duration::from_millis(200));
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    assert!(recorder.snapshot().export_errors > 0);
+    assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 1);
+    assert_eq!(
+        family(&recorder, "pq.aggregate_received").export_unconfirmed,
+        0
+    );
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn http_protobuf_exports_real_sdk_payload_and_validated_authentication() {
+    use prost::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/custom/logs", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(Vec::<(String, ExportLogsServiceRequest)>::new()));
+    let captured = received.clone();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = tokio::select! { _ = &mut stopped => break, accept = listener.accept() => accept.unwrap() };
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&buffer[..count]);
+                assert!(bytes.len() <= 2 * 1024 * 1024);
+                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(str::to_owned)
+                })
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(content_length <= 2 * 1024 * 1024);
+            while bytes.len() < header_end + content_length {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            let request =
+                ExportLogsServiceRequest::decode(&bytes[header_end..header_end + content_length])
+                    .unwrap();
+            captured.lock().unwrap().push((headers, request));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+    });
+    let values = std::collections::BTreeMap::from([
+        ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", endpoint.as_str()),
+        ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
+        (
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+            "authorization=Bearer%20test%2Ctoken,x-pq-test=a+b%3Dc",
+        ),
+        (
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "eth.node.id=node-http,service.instance.id=forbidden-static-id,cloud.region=testing",
+        ),
+    ]);
+    let settings = ExportSettings::parse("lighthouse-bn", |key| {
+        values.get(key).map(|value| value.to_string())
+    })
+    .unwrap();
+    assert!(settings.ignored_instance_id);
+    let mut cfg =
+        Config::from_settings(settings, "http-context", examples()[0].data.clone()).unwrap();
+    cfg.export_timeout = Duration::from_secs(1);
+    let recorder = Recorder::start(cfg).unwrap();
+    let example = examples()
+        .into_iter()
+        .find(|record| record.event_name == "pq.aggregate_received")
+        .unwrap();
+    assert!(recorder.emit(
+        "pq.aggregate_received",
+        &recorder.point(),
+        example.mode,
+        example.data
+    ));
+    assert!(recorder.shutdown(Duration::from_secs(3)).await);
+    assert_eq!(recorder.snapshot().export_errors, 0);
+    assert_eq!(
+        family(&recorder, "pq.aggregate_received").export_unconfirmed,
+        1
+    );
+    {
+        let requests = received.lock().unwrap();
+        assert!(!requests.is_empty());
+        for (headers, request) in requests.iter() {
+            assert!(headers.starts_with("POST /custom/logs HTTP/1.1\r\n"));
+            assert!(headers.contains("authorization: Bearer test,token\r\n"));
+            assert!(headers.contains("x-pq-test: a+b=c\r\n"));
+            assert!(headers.contains("content-type: application/x-protobuf\r\n"));
+            for record in reconstruct(request) {
+                assert_eq!(record["process_id"], recorder.process_id());
+                assert_eq!(record["service_name"], "lighthouse-bn");
+                assert_eq!(record["node_id"], "node-http");
+            }
+            for resource in &request.resource_logs {
+                assert_eq!(
+                    attribute(
+                        &resource.resource.as_ref().unwrap().attributes,
+                        "cloud.region"
+                    ),
+                    "testing"
+                );
+            }
+        }
+    }
+    let _ = stop.send(());
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -348,7 +578,7 @@ async fn grpc_export_survives_outage_preserves_identity_and_structured_data() {
 }
 
 #[tokio::test]
-async fn partial_rejection_is_counted_by_family_without_retry() {
+async fn sdk_partial_rejection_is_explicitly_unconfirmed_without_retry() {
     let (endpoint, collector, stop) = collector().await;
     collector.reject_receipts.store(true, Ordering::Relaxed);
     let recorder = Recorder::start(config(&endpoint)).unwrap();
@@ -362,7 +592,11 @@ async fn partial_rejection_is_counted_by_family_without_retry() {
     }
     assert!(recorder.shutdown(Duration::from_secs(2)).await);
     assert_eq!(family(&recorder, "pq.aggregate_received").generated, 3);
-    assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 1);
+    assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 0);
+    assert_eq!(
+        family(&recorder, "pq.aggregate_received").export_unconfirmed,
+        3
+    );
     let records: Vec<_> = collector
         .requests
         .lock()
@@ -383,18 +617,10 @@ async fn partial_rejection_is_counted_by_family_without_retry() {
 #[tokio::test]
 async fn global_hook_lifecycles_export_real_canonical_records() {
     let (endpoint, collector, stop) = collector().await;
-    client::start(
-        &endpoint,
-        "test-node",
-        "bn",
-        "test-network",
-        format!("0x{}", "11".repeat(32)),
-        1_790_000_000,
-        Duration::from_secs(12),
-        "test-client-commit",
-        Some(("test-prover", Some(8))),
-    )
-    .unwrap();
+    let recorder = Recorder::start(config(&endpoint)).unwrap();
+    install_global(recorder)
+        .map_err(|_| "already initialized")
+        .unwrap();
     let recorder = global().unwrap().clone();
     crate::gossip::exercise_test_lifecycle();
     crate::gossip::exercise_test_observation_loss();
@@ -814,5 +1040,32 @@ async fn measure_complete_copy_callback_overhead() {
     eprintln!(
         "Complete-copy callback: {:.1} ns/copy (one topic, synthetic single task; excludes dependency TX topic clone, export and full-node contention)",
         start.elapsed().as_nanos() as f64 / f64::from(samples)
+    );
+}
+
+#[tokio::test]
+#[ignore = "manual actual SDK export to an operator-selected Weaver listener"]
+async fn export_sdk_events_to_weaver() {
+    let endpoint = std::env::var("PQ_MEASUREMENT_WEAVER_ENDPOINT")
+        .expect("set the isolated listener endpoint");
+    let recorder = Recorder::start(config(&endpoint)).unwrap();
+    for example in examples() {
+        if example.event_name == "pq.context" {
+            continue;
+        }
+        let name = EVENT_NAMES
+            .iter()
+            .find(|name| **name == example.event_name)
+            .unwrap();
+        recorder.emit(name, &recorder.point(), example.mode, example.data);
+    }
+    assert!(recorder.shutdown(Duration::from_secs(10)).await);
+    assert_eq!(recorder.snapshot().export_errors, 0);
+    assert!(
+        recorder
+            .snapshot()
+            .families
+            .iter()
+            .all(|(_, counts)| counts.dropped == 0)
     );
 }

@@ -1013,12 +1013,7 @@ where
             canonical_head.cached_head(),
             &self.spec,
         )?;
-        if let Some(endpoint) = &self.chain_config.pq_measurement_otlp_endpoint {
-            let node_id = self
-                .chain_config
-                .pq_measurement_node_id
-                .as_deref()
-                .ok_or("PQ measurement logical node identity missing")?;
+        if self.chain_config.telemetry_events {
             let prover = self
                 .chain_config
                 .pq_prover
@@ -1030,8 +1025,6 @@ where
                     crate::chain_config::PqProverConfig::Reference => None,
                 });
             pq_measurement::client::start(
-                endpoint,
-                node_id,
                 "bn",
                 self.spec.config_name.as_deref().unwrap_or("custom"),
                 format!("{genesis_validators_root:#x}"),

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "PQ measurement event contract 0.1",
+  "title": "Ethereum telemetry 0.2 \u2014 PQ event family",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "pq.measurement/0.1"
+      "const": "eth.telemetry/0.2"
     },
     "event_name": {
       "type": "string",
@@ -50,12 +50,19 @@
         "replay"
       ]
     },
-    "data": {}
+    "data": {
+      "type": "object"
+    },
+    "service_name": {
+      "type": "string",
+      "minLength": 1
+    }
   },
   "required": [
     "schema_version",
     "event_name",
     "node_id",
+    "service_name",
     "process_id",
     "event_seq",
     "context_id",
@@ -422,6 +429,20 @@
             "proof_verify_scope": {
               "type": "string",
               "minLength": 1
+            },
+            "validation_batching": {
+              "type": "string",
+              "enum": [
+                "individual",
+                "shared_batch",
+                "mixed",
+                "not_applicable",
+                "unknown"
+              ]
+            },
+            "validation_batch": {
+              "type": "string",
+              "minLength": 1
             }
           },
           "required": [
@@ -434,7 +455,9 @@
             "backend_finish",
             "backend_scope",
             "caller_scope",
-            "proof_verify_scope"
+            "proof_verify_scope",
+            "validation_batching",
+            "validation_batch"
           ],
           "additionalProperties": false
         },
@@ -1945,5 +1968,6 @@
         }
       }
     }
-  ]
+  ],
+  "$comment": "Envelope fields must match envelope.schema.json; tools/validate.py checks parity. The standalone copy keeps existing JSON Schema integrations simple."
 }

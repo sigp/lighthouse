@@ -1,56 +1,69 @@
-# Common PQ measurements
+# Common Ethereum telemetry events — PQ family
 
-This crate exports `pq.measurement/0.1` as dedicated OTLP/gRPC structured logs. It instruments existing work; enabling it does not add subnet subscriptions or synthetic validator duties. Ordinary logs, tracing and the local observation-node experiments are independent.
+This crate exports `eth.telemetry/0.2` using the OpenTelemetry logs SDK/exporters. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
 
 ## Enable collection
 
-Add these flags to the existing beacon-node **and** validator-client commands:
+Configure the environment and add `--telemetry-events=pq` to the normal beacon-node **and** validator-client commands:
 
-```text
---pq-measurement-otlp-endpoint http://otel-collector:4317
---pq-measurement-node-id lighthouse-1
+```sh
+export OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://otel-collector:4317
+export OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=grpc
+export OTEL_RESOURCE_ATTRIBUTES=eth.node.id=lighthouse-1
+export OTEL_SERVICE_NAME=lighthouse-bn
+# lighthouse bn ... --telemetry-events=pq
+# For the associated VC, use OTEL_SERVICE_NAME=lighthouse-vc and the same eth.node.id.
 ```
 
-Use the same stable, operator-assigned node ID for an associated BN and VC. `PQ_MEASUREMENT_NODE_ID` can supply the ID instead of the second flag. An explicit flag takes precedence. A separate process UUID is generated at each process start, so a restart cannot collide with earlier records. Omit the endpoint flag to disable this collection; no separate enable flag is needed.
+Only `pq` is currently registered. It enables all applicable `pq.*` events. Selectors are case-sensitive and comma-separated without whitespace; `pq,pq` is idempotent, while empty/unknown selectors, wildcards and repeated option occurrences are rejected. Omit the option to disable measurement hooks and export. `OTEL_*` variables alone do not enable these hooks. Do not turn on `--telemetry-collector-url` just to collect events: that option enables the separate trace signal.
 
-The endpoint requires an explicit `http://` (plaintext) or `https://` (TLS) scheme, host and port. Root `/` is permitted; credentials, other paths, query strings and fragments are rejected at startup. An unavailable collector does not prevent node startup. HTTPS verifies the server using platform trust roots. This exporter does not provide an inline credential or client-certificate flag; deploy an appropriately configured local Collector when the remote service requires custom authentication or mTLS. No ordinary OpenTelemetry log/trace environment settings implicitly enable this dedicated stream.
+`eth.node.id` is a stable operator-assigned logical node identity shared by its associated BN/VC. It is required when events are enabled. `service.name` uses `OTEL_SERVICE_NAME` or the role default `lighthouse-bn`/`lighthouse-vc`. A fresh per-process UUID is generated at startup as `service.instance.id`; a configured static value cannot override it. Associated BN/VC processes have distinct instance UUIDs.
 
-`PQ_MEASUREMENT_HARDWARE_REF` may name a deployment metadata record describing CPU model, CPU allocation/quota/affinity, memory limit and native/emulated execution. If omitted, the exported reference explicitly declares those details unavailable. The context's `metrics_node_ref` is `deployment:<node-id>`; deployments must map that identifier to existing host/Prometheus/Xatu selectors and validity intervals. Include host clock synchronization, offset and uncertainty in that mapping before interpreting cross-node wall-clock intervals.
+Transport uses standard `OTEL_EXPORTER_OTLP_LOGS_*` settings with general `OTEL_EXPORTER_OTLP_*` fallback. A signal-specific HTTP/protobuf endpoint includes `/v1/logs`; a general HTTP endpoint is a base URL with normal signal path derivation. Headers, timeout, compression and TLS settings are deployment configuration; never put credentials in an endpoint URL. The environment settings and supported features are validated before starting the node. An unavailable collector must not prevent startup or block duties. See the transport module/config tests for the pinned SDK support and fail-closed handling of unsupported settings.
 
-`--pq-measurement` and `--pq-timing-output` are separate observer-experiment options. They are not required by this exporter. BN/VC duty correlation can use the implementation's optional HTTP telemetry metadata; telemetry does not change consensus messages or make successful HTTP submission count as gossip publication.
+The pinned SDK supports `grpc` (the default) and `http/protobuf`, standard auth headers, millisecond timeouts, HTTPS trust certificates and paired client certificate/key files. Leave compression **unset**, rather than setting it to an empty string or the literal `none`, for uncompressed export: those gRPC settings are explicitly rejected because of the pinned SDK's environment parsing. Other empty standard environment values are treated as unset. `gzip` is supported for gRPC; requesting HTTP/protobuf gzip is an explicit configuration error in this version. Use gRPC gzip or a local Collector when compression is required. Signal-specific settings take precedence over their general OTLP counterparts. Exporter failures are visible and bounded; configure a Collector for durable buffering/retry rather than treating the client queue as persistent storage.
+
+`PQ_MEASUREMENT_HARDWARE_REF` may name deployment metadata describing CPU model, CPU allocation/quota/affinity, memory limit and native/emulated execution. If omitted, the exported context declares that metadata unavailable. `metrics_node_ref=deployment:<eth.node.id>` must map to host/Prometheus/Xatu selectors and validity intervals, including clock synchronization/offset/error before cross-node wall-clock intervals are interpreted.
+
+The separate `--pq-measurement` and `--pq-timing-output` options enable local observer experiments. They are not required by the common event exporter. Optional bounded HTTP telemetry metadata correlates actual VC duties with BN operations/publication; successful HTTP submission alone never counts as network publication.
+
+## Event representation
+
+LogRecord EventName identifies each `pq.*` event. Generic metadata uses `eth.telemetry.schema_version`, `eth.telemetry.event_seq`, `eth.telemetry.context_id` and `eth.telemetry.mode` attributes. Each top-level payload field is a `pq.<field>` attribute; timing/reference/workload maps and ordered arrays retain their structure. Body is absent or display text only. The resource identifies `eth.node.id`, `service.name` and `service.instance.id`. No ordinary logging bridge or global trace provider is installed by this crate.
+
+The normalized JSON representation used in fixtures retains `data` and `process_id` for schema/correlation checks; `data` is not the OTLP Body, and `process_id` is the same UUID as `service.instance.id`. Preserve exact decimal-string nanoseconds and nested process-qualified references. A referenced process need not be the emitting process.
+
+Version 0.2 deliberately replaces the 0.1 body mapping and old `--pq-measurement-otlp-endpoint`/`--pq-measurement-node-id` flags. There is no dual-format exporter. Configure the new selector/environment and coordinate the collector/router update before rolling out this source. Earlier images through `2fd31f14` emit `pq.measurement/0.1`.
 
 ## Export and loss behavior
 
-The default queue holds at most 2,048 records, with a conservative per-body limit of 64 KiB and at most 32 records in an export batch. JSON bodies also have a nesting bound. Invalid/oversized records and full queues are dropped and counted, rather than blocking a validator duty. All ten event names have a fixed metric label set.
+Admission and correlation state are bounded. By default, the application queue holds 2,048 records, event payloads have a 64 KiB bound plus a nesting bound, and export batches hold at most 32 records. Queue exhaustion and invalid/oversized records are dropped and counted; validator duties never wait for export. Required attributes must not be silently truncated by SDK limits.
 
-The worker uses a one-second flush interval and also flushes when a batch fills. Network attempts have a two-second timeout; a slow collector can delay this background worker without blocking duties. It sends homogeneous event-family requests, allowing a collector's partial rejection count to be attributed to the correct family. Failed requests are counted as dropped/unconfirmed delivery and are not retried indefinitely. A timeout can mean a collector accepted data before losing its response; collectors must deduplicate `(process_id, event_seq)`.
+The logs provider uses a bounded accounting processor and the standard SDK OTLP transport. This retains per-family queue/record loss accounting that the stock batch processor does not expose. Export work and network timeouts run off the duty path. Context is replayed with its original identity before batches so reconnecting ingestion can resolve references. Retries never create new event IDs or logical generated counts. Delivery can be out of order; deduplicate `(process_id,event_seq)` and use explicit references.
 
-The immutable context is generated once and replayed before batches with its original identity. Replays do not increase the logical generated counter. This lets a reconnecting collector recover context without inventing a new process or rewriting event identities. Records can arrive out of order; consumers resolve explicit references rather than assuming transport ordering.
+The pinned OpenTelemetry Rust SDK does not expose LogsService partial-rejection counts to its LogExporter caller. A successful transport submission is therefore **unconfirmed delivery**, not proof that every record was accepted. The exporter reports this limitation separately; collector/router rejection/loss metrics remain necessary. Known queue/shape losses and whole export failures are counted independently. Do not derive an exact accepted count by subtracting only client-known drops from generated events.
 
 These process-cumulative counters are exposed through Lighthouse's existing Prometheus registry:
 
 | Metric | Meaning |
 | --- | --- |
 | `pq_measurement_generated_total{event}` | Logical records created before queue admission; excludes context replays. |
-| `pq_measurement_dropped_total{event}` | Queue/shape losses and rejected or unconfirmed exported records. |
+| `pq_measurement_dropped_total{event}` | Known queue/shape losses and records in whole failed or timed-out export requests. |
+| `pq_measurement_export_unconfirmed_total{event}` | Records submitted successfully through an SDK API that does not expose collector partial rejections. Not an accepted-record count. |
 | `pq_measurement_summary_evictions_total{event}` | Bounded correlation/summary observations lost. |
-| `pq_measurement_export_errors_total` | Failed or partially rejected export requests. |
+| `pq_measurement_export_errors_total` | Whole failed export requests visible to the SDK caller. |
 
-Enable the existing metrics HTTP endpoint separately if Prometheus will scrape these counters. Collector/router rejection and storage losses need their own monitoring. Missing completions do not imply success, failure or zero duration.
+Enable the metrics HTTP endpoint separately for Prometheus. Missing completions remain unknown; absence is not success, failure or zero duration.
 
-On normal process shutdown, Lighthouse first signals its services to stop and allows up to five seconds for tracked producer cleanup, including completed traffic windows and native work. It then allows up to three seconds for the dedicated exporter to drain before shutting down the runtime. Both waits are bounded and log a warning on timeout. Native work is not forcibly interrupted; records emitted after the exporter closes are counted as dropped. This does not promise delivery when the collector is unavailable or a shutdown deadline expires. Task lifetime tracking is enabled only with the common measurement endpoint.
+On normal shutdown, Lighthouse signals producers to stop and allows up to five seconds for tracked producer cleanup, including completed traffic windows and native work. It then gives the recorder/exporter up to three seconds to drain before runtime teardown. Timeout is explicit and bounded; unfinished work remains unknown. Measurement-disabled nodes do not allocate producer tracking.
 
-## Timing and coverage
+## Validation batches and traffic
 
-Hooks take paired UTC/monotonic timestamps before enriching their record. Monotonic differences are valid only within the same process UUID. The context describes the actual receipt, validation, pool, publication and backend boundaries. Native execution duration includes internal backend locking; it is not CPU utilization. The canonical body remains a nested OTLP map, including exact decimal-string nanoseconds, with no TraceId/SpanId requirement.
+Context declares `hooks.validation_batching` and the actual batch hook/API or limitation. A queue/export batch is not a validation batch. Lighthouse's PQ validation path performs individually timed per-aggregate verification, so production does not emit `pq.validation_batch`; that event remains in the shared contract for clients using real inseparable batch verification. VC context declares it not applicable. Synthetic fixtures exercise the shared schema without pretending those batches occurred on a live node.
 
-The beacon node counts complete compressed aggregate payload copies using the optional observer in `ethDreamer/rust-libp2p@5f32482bf2ac5519f3def8f92af1c567c26fefdc`, pinned consistently for libp2p and mplex. RX runs before graylisting, decompression and deduplication over both decoded-valid and decoded-invalid publish entries. TX runs only after each peer queue accepts a complete payload, including forwarding and IWANT repeats. Empty payloads are zero-byte copies. Whole frames rejected before topic/payload decoding are outside the attributed scope. Later expiry, IDONTWANT removal or transport failure does not subtract a successful TX handoff. These are payload-copy counters, **not NIC bytes or delivery acknowledgements**; protobuf/control framing, encryption and retransmissions are excluded.
+Complete-copy hooks count decoded RX payload copies before behavior filtering/deduplication and TX copies after successful per-peer queue admission. RX includes decoder-delivered invalid entries and empty payloads; pre-attribution whole-frame failures are outside this scope. TX forwarding/retries count per successful queue handoff even if later delivery fails. These are compressed payload-copy counts, not NIC bytes or confirmed delivery.
 
-Application processing distinguishes an aggregate retained in the proposal pool, an already-covered aggregate, and a novel aggregate rejected by a pool capacity limit. Capacity rejection is `pool_outcome=not_inserted` with `reason=queue_full`; it does not count as already available. When a nonblocking timing callback loses contention, absent boundaries in attempts spanning that loss are conservatively `not_exposed`, not `not_reached`. A fallback Drop guard cannot invent cancellation after a possibly lost terminal observation: that completion stays unknown and summary loss is counted.
-
-Only configured PQ aggregate topics are allowlisted. Ten half-open 100 ms buckets form each one-second record. Callbacks advance bucket assignment even if the timer is delayed; the one-second timer exports completed windows, including observed zeros. The observer captures one paired UTC/monotonic anchor at startup. Nominal boundary UTC labels use that fixed offset throughout its lifetime, without claiming an actual clock read at each boundary or silently re-anchoring after wall-clock steps. Other event timestamps remain actual clock readings. Host clock metadata is required to assess cross-node uncertainty.
-
-Storage and catch-up work are bounded. Overflow or lost observation is marked `not_observed`; evicted windows increment measurement-health counters. Collector/exporter loss must never be interpreted as zero traffic. Shutdown submits only completed windows; the unfinished window stays unknown. Copy hooks do not serialize events, recompress/hash payloads, or wait for export. The timer and gossip callbacks share the network polling task. The VC has no gossip traffic scope. Omitting the common endpoint flag installs no traffic observer or timer.
+The observer captures one paired UTC/monotonic anchor; nominal traffic boundaries use that fixed offset rather than claiming actual timer wakeup samples. Ten fixed 100 ms buckets form one one-second event per aggregate topic. Full observed empty windows emit zeros; incomplete observation/overflow produces explicit unknown buckets. Callback-driven window advancement handles late timers, while bounded catch-up and retention prevent unbounded work. Shutdown emits completed windows only. The network task owns both callbacks and collection; callbacks do not hash, recompress, serialize events or wait for export. Omitting `--telemetry-events` installs no observer or timer.
 
 ## Tests
 
@@ -61,7 +74,7 @@ PQ_MEASUREMENT_HOOK_CAPTURE=/tmp/pq-hooks.json \
 cargo test -p pq_measurement --lib
 ```
 
-Collector tests bind an ephemeral loopback TCP port. They test real tonic LogsService encoding, failures, recovery and partial rejection, plus bounded queues, restart IDs, clocks and traffic-bucket accounting. The global lifecycle test exercises actual instrumentation helpers with synthetic inputs; it does not run real proofs or certify cross-client interoperability.
+Collector tests bind an ephemeral loopback TCP port. They test actual SDK gRPC/gzip and HTTP/protobuf exports, authentication headers, failures, recovery and the SDK's partial-rejection visibility limit, plus bounded queues, stalled-collector shutdown, restart IDs, clocks and traffic-bucket accounting. They also check that ambient trace/suppression context cannot sample these events and ordinary tracing logs are not exported. The global lifecycle test exercises actual instrumentation helpers with synthetic inputs; it does not run real proofs or certify cross-client interoperability.
 
 To validate reconstructed captures independently, install `jsonschema` in a test virtual environment and run from this crate's directory:
 
@@ -69,7 +82,16 @@ To validate reconstructed captures independently, install `jsonschema` in a test
 python tests/validate_capture.py /tmp/pq-export.json /tmp/pq-hooks.json
 ```
 
-The schema and examples in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `1effe59`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
+The schema and examples in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `54e255b742ef6046262ffca48193682fc80f7452`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
+
+With the specification's Weaver 0.28.0 live-check receiver running, send all ten event families through this crate's actual SDK export path:
+
+```sh
+PQ_MEASUREMENT_WEAVER_ENDPOINT=http://127.0.0.1:4317 \
+cargo test -p pq_measurement export_sdk_events_to_weaver -- --ignored --nocapture
+```
+
+Weaver validates event/resource names and outer attribute types/required fields. Nested payload invariants and lifecycle behavior still require the JSON schema and Rust tests. Shared validation-batch fixtures test format support; they are not evidence of a production batch hook.
 
 A separately invoked release microbenchmark measures the disabled lookup and enabled timestamp/JSON/reference/enqueue path:
 

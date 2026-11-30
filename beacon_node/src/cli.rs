@@ -458,17 +458,11 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
-            Arg::new("pq-measurement-otlp-endpoint")
-                .long("pq-measurement-otlp-endpoint")
-                .value_name("URL")
-                .help("Export production PQ measurement events as dedicated OTLP/gRPC logs; does not enable tracing or observer duties.")
-        )
-        .arg(
-            Arg::new("pq-measurement-node-id")
-                .long("pq-measurement-node-id")
-                .value_name("ID")
-                .requires("pq-measurement-otlp-endpoint")
-                .help("Stable logical node identity shared with its VC; alternatively set PQ_MEASUREMENT_NODE_ID.")
+            Arg::new("telemetry-events")
+                .long("telemetry-events")
+                .value_name("FAMILIES")
+                .value_parser(pq_measurement::client::event_families)
+                .help("Enable the selected measurement event families (pq). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
         )
         .arg(
             Arg::new("pq-timing-output")
@@ -1775,8 +1769,9 @@ pub fn cli_app() -> Command {
 #[cfg(test)]
 mod pq_measurement_cli_tests {
     use super::*;
+
     #[test]
-    fn dedicated_measurements_do_not_enable_observer_or_subscriptions() {
+    fn events_do_not_enable_observer_or_subscriptions() {
         let disabled = cli_app()
             .try_get_matches_from([
                 "beacon_node",
@@ -1784,37 +1779,65 @@ mod pq_measurement_cli_tests {
                 "http://localhost:8551",
             ])
             .unwrap();
-        assert!(
-            disabled
-                .get_one::<String>("pq-measurement-otlp-endpoint")
-                .is_none()
-        );
-        let enabled = cli_app()
-            .try_get_matches_from([
-                "beacon_node",
-                "--execution-endpoint",
-                "http://localhost:8551",
-                "--pq-measurement-otlp-endpoint",
-                "http://collector:4317",
-                "--pq-measurement-node-id",
-                "bn-1",
-            ])
-            .unwrap();
-        assert!(!enabled.get_flag("pq-measurement"));
-        assert!(!enabled.get_flag("pq-aggregate-all"));
-        assert!(!enabled.get_flag("subscribe-all-subnets"));
-        assert!(enabled.get_one::<String>("pq-timing-output").is_none());
-        assert!(
-            pq_measurement::validate_endpoint(
+        assert!(disabled.get_one::<String>("telemetry-events").is_none());
+        for families in ["pq", "pq,pq"] {
+            let enabled = cli_app()
+                .try_get_matches_from([
+                    "beacon_node",
+                    "--execution-endpoint",
+                    "http://localhost:8551",
+                    "--telemetry-events",
+                    families,
+                ])
+                .unwrap();
+            assert_eq!(
                 enabled
-                    .get_one::<String>("pq-measurement-otlp-endpoint")
-                    .unwrap()
-            )
-            .is_ok()
+                    .get_one::<String>("telemetry-events")
+                    .map(String::as_str),
+                Some("pq")
+            );
+            assert!(!enabled.get_flag("pq-measurement"));
+            assert!(!enabled.get_flag("pq-aggregate-all"));
+            assert!(!enabled.get_flag("subscribe-all-subnets"));
+            assert!(enabled.get_one::<String>("pq-timing-output").is_none());
+        }
+    }
+
+    #[test]
+    fn events_require_known_explicit_family_and_single_option() {
+        for family in ["", "pq,", "*", "pq.*", "eth.cl", "pq,eth.cl", " pq", "PQ"] {
+            assert!(
+                cli_app()
+                    .try_get_matches_from([
+                        "beacon_node",
+                        "--execution-endpoint",
+                        "http://localhost:8551",
+                        "--telemetry-events",
+                        family,
+                    ])
+                    .is_err(),
+                "{family}"
+            );
+        }
+        assert!(
+            cli_app()
+                .try_get_matches_from([
+                    "beacon_node",
+                    "--execution-endpoint",
+                    "http://localhost:8551",
+                    "--telemetry-events=pq",
+                    "--telemetry-events=pq",
+                ])
+                .is_err()
         );
         assert!(
             cli_app()
-                .try_get_matches_from(["beacon_node", "--pq-measurement-node-id", "bn-1"])
+                .try_get_matches_from([
+                    "beacon_node",
+                    "--execution-endpoint",
+                    "http://localhost:8551",
+                    "--pq-measurement-otlp-endpoint=http://localhost:4317",
+                ])
                 .is_err()
         );
     }

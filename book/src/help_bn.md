@@ -458,12 +458,11 @@ Options:
           verify the node's sync against. The block root should be 0x-prefixed.
           Note that this flag is for verification only, to perform a checkpoint
           sync from a recent state use --checkpoint-sync-url.
-      --pq-measurement-otlp-endpoint <URL>
-          Export production PQ measurement events as dedicated OTLP/gRPC logs;
-          does not enable tracing or observer duties.
-      --pq-measurement-node-id <ID>
-          Stable logical node identity shared with its VC; alternatively set
-          PQ_MEASUREMENT_NODE_ID.
+      --telemetry-events <FAMILIES>
+          Enable the selected measurement event families (pq). Configure export
+          with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in
+          OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export
+          or observer duties.
   -V, --version
           Print version
 

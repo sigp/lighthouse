@@ -875,3 +875,37 @@ fn payload_available_monitor_disabled() {
             assert!(!config.enable_payload_available_monitor);
         });
 }
+
+#[test]
+fn telemetry_events_require_explicit_enablement() {
+    let mut disabled = CommandLineTest::new();
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("OTEL_"))
+    {
+        disabled.cmd_mut().env_remove(key);
+    }
+    disabled
+        .cmd_mut()
+        .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "invalid-endpoint");
+    disabled
+        .run()
+        .with_config(|config| assert!(!config.telemetry_events));
+
+    let mut enabled = CommandLineTest::new();
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("OTEL_"))
+    {
+        enabled.cmd_mut().env_remove(key);
+    }
+    enabled
+        .cmd_mut()
+        .env("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=bn-test")
+        .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:9")
+        .env("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc");
+    enabled
+        .flag("telemetry-events", Some("pq"))
+        .run()
+        .with_config(|config| {
+            assert!(config.telemetry_events);
+        });
+}

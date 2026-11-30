@@ -1,6 +1,6 @@
 [
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.context",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -38,13 +38,16 @@
         "backend_finish": "example:backend_return",
         "backend_scope": "One native lean_vm::aggregate invocation; includes internal lock wait, excludes wrapper conversion.",
         "caller_scope": "Async submit to resolution, including worker queue and conversion; absent when synchronous.",
-        "proof_verify_scope": "Native verifier call elapsed, including internal waiting; not CPU time."
+        "proof_verify_scope": "Native verifier call elapsed, including internal waiting; not CPU time.",
+        "validation_batching": "individual",
+        "validation_batch": "Not applicable: illustrative individual validation path."
       },
       "unavailable": []
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.context",
     "node_id": "node-b",
     "process_id": "22222222-2222-4222-8222-222222222222",
@@ -82,13 +85,16 @@
         "backend_finish": "example:backend_return",
         "backend_scope": "One native lean_vm::aggregate invocation; includes internal lock wait, excludes wrapper conversion.",
         "caller_scope": "Async submit to resolution, including worker queue and conversion; absent when synchronous.",
-        "proof_verify_scope": "Native verifier call elapsed, including internal waiting; not CPU time."
+        "proof_verify_scope": "Native verifier call elapsed, including internal waiting; not CPU time.",
+        "validation_batching": "individual",
+        "validation_batch": "Not applicable: illustrative individual validation path."
       },
       "unavailable": []
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.duty_scheduled",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -115,10 +121,11 @@
       "committee_index": 0,
       "committee_members": 256,
       "committees_per_slot": 2
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.operation_admitted",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -160,10 +167,11 @@
         "active_jobs_excluding_self": 1,
         "queued_jobs_excluding_self": 0
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.operation_completed",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -233,10 +241,11 @@
         "active_jobs_excluding_self": 1,
         "queued_jobs_excluding_self": 0
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.aggregate_published",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -284,10 +293,11 @@
         "proof_bytes": 180000,
         "compressed_payload_bytes": 180500
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.aggregate_received",
     "node_id": "node-b",
     "process_id": "22222222-2222-4222-8222-222222222222",
@@ -309,10 +319,11 @@
         "unix_ns": "1800000007500000000",
         "mono_ns": "57500000000"
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.aggregate_processed",
     "node_id": "node-b",
     "process_id": "22222222-2222-4222-8222-222222222222",
@@ -359,10 +370,11 @@
       "proof_verify_ns": "15000000",
       "terminal_stage": "pool",
       "proof_verify_scope": "backend"
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.duty_completed",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -402,10 +414,11 @@
         "unix_ns": "1800000007200000000",
         "mono_ns": "7200000000"
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.aggregate_received",
     "node_id": "node-b",
     "process_id": "22222222-2222-4222-8222-222222222222",
@@ -427,10 +440,11 @@
         "unix_ns": "1800000007600000000",
         "mono_ns": "57600000000"
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.aggregate_processed",
     "node_id": "node-b",
     "process_id": "22222222-2222-4222-8222-222222222222",
@@ -473,10 +487,11 @@
       "pool_outcome": "not_applicable",
       "reason": "invalid",
       "terminal_stage": "validation"
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.duty_scheduled",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -498,10 +513,11 @@
         "mono_ns": "500000000"
       },
       "proposal_unix_ns": "1800000024000000000"
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.operation_admitted",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -555,10 +571,11 @@
         "active_jobs_excluding_self": 1,
         "queued_jobs_excluding_self": 0
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.operation_completed",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -649,10 +666,11 @@
         "active_jobs_excluding_self": 1,
         "queued_jobs_excluding_self": 0
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.operation_admitted",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -710,10 +728,11 @@
         "active_jobs_excluding_self": 1,
         "queued_jobs_excluding_self": 0
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.operation_completed",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -808,10 +827,11 @@
         "active_jobs_excluding_self": 1,
         "queued_jobs_excluding_self": 0
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.duty_completed",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -860,10 +880,11 @@
         "unix_ns": "1800000024000000000",
         "mono_ns": "24000000000"
       }
-    }
+    },
+    "service_name": "example-client-bn"
   },
   {
-    "schema_version": "pq.measurement/0.1",
+    "schema_version": "eth.telemetry/0.2",
     "event_name": "pq.aggregate_traffic",
     "node_id": "node-a",
     "process_id": "11111111-1111-4111-8111-111111111111",
@@ -991,6 +1012,7 @@
           }
         }
       ]
-    }
+    },
+    "service_name": "example-client-bn"
   }
 ]

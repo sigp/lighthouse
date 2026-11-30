@@ -810,7 +810,7 @@ fn run<E: EthSpec>(
                 return Ok(());
             }
 
-            if config.pq_measurement_otlp_endpoint.is_some() {
+            if config.telemetry_events {
                 let tracker = task_executor::TaskTracker::new();
                 context.executor = context.executor.with_task_tracker(tracker.clone());
                 measurement_tasks = Some(tracker);
@@ -854,7 +854,7 @@ fn run<E: EthSpec>(
                 return Ok(());
             }
 
-            if config.chain.pq_measurement_otlp_endpoint.is_some() {
+            if config.chain.telemetry_events {
                 let tracker = task_executor::TaskTracker::new();
                 context.executor = context.executor.with_task_tracker(tracker.clone());
                 measurement_tasks = Some(tracker);

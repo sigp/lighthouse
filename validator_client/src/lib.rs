@@ -402,14 +402,8 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                 }
             };
 
-        if let Some(endpoint) = &config.pq_measurement_otlp_endpoint {
-            let node_id = config
-                .pq_measurement_node_id
-                .as_deref()
-                .ok_or("PQ measurement logical node identity missing")?;
+        if config.telemetry_events {
             pq_measurement::client::start(
-                endpoint,
-                node_id,
                 "vc",
                 context
                     .eth2_config

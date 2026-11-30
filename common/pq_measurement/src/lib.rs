@@ -7,10 +7,12 @@ pub mod duty;
 pub mod gossip;
 pub mod handoff;
 pub mod proof;
+mod settings;
 #[cfg(test)]
 mod tests;
 pub mod traffic;
 mod transport;
+pub use settings::{ExportSettings, Protocol};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use url::Url;
 
-pub const SCHEMA_VERSION: &str = "pq.measurement/0.1";
+pub const SCHEMA_VERSION: &str = "eth.telemetry/0.2";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
 pub const EVENT_NAMES: [&str; 10] = [
     "pq.context",
@@ -46,7 +48,14 @@ static GENERATED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::
 static DROPPED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
     metrics::try_create_int_counter_vec(
         "pq_measurement_dropped_total",
-        "PQ records lost or with unconfirmed delivery",
+        "PQ records lost at admission or during failed/timed-out export",
+        &["event"],
+    )
+});
+static UNCONFIRMED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
+    metrics::try_create_int_counter_vec(
+        "pq_measurement_export_unconfirmed_total",
+        "SDK-successful submissions without per-record/partial-rejection acknowledgement",
         &["event"],
     )
 });
@@ -60,7 +69,7 @@ static EVICTED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::ne
 static EXPORT_ERRORS: LazyLock<metrics::Result<metrics::IntCounter>> = LazyLock::new(|| {
     metrics::try_create_int_counter(
         "pq_measurement_export_errors_total",
-        "Failed or partially rejected PQ export requests",
+        "PQ export requests failing or exceeding their timeout",
     )
 });
 
@@ -117,6 +126,7 @@ pub struct Record {
     pub schema_version: String,
     pub event_name: String,
     pub node_id: String,
+    pub service_name: String,
     pub process_id: String,
     pub event_seq: u64,
     pub context_id: String,
@@ -125,71 +135,90 @@ pub struct Record {
     pub data: Value,
 }
 
-/// Validate without opening a connection. Explicit ports are required, including default ports.
+/// Validate a gRPC URL without opening a connection. HTTP endpoints use protocol-aware settings.
 pub fn validate_endpoint(endpoint: &str) -> Result<Url, String> {
-    let parsed = Url::parse(endpoint).map_err(|_| "invalid PQ measurement OTLP URL".to_string())?;
-    let authority = endpoint
-        .split_once("://")
-        .map(|(_, s)| s.split('/').next().unwrap_or_default())
-        .unwrap_or_default();
-    let explicit_port = authority
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse::<u16>().ok());
-    if endpoint.trim() != endpoint
-        || !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || explicit_port.is_none_or(|p| p == 0)
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || authority.contains('@')
-        || !matches!(parsed.path(), "" | "/")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err("PQ measurement endpoint requires http:// or https://, a host and explicit port, and no credentials, path, query or fragment".into());
-    }
-    Ok(parsed)
+    settings::validate_url(endpoint, Protocol::Grpc)
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub endpoint: String,
     pub node_id: String,
+    pub service_name: String,
     pub context_id: String,
-    /// Immutable canonical `pq.context` body. Client integration supplies actual hook semantics.
     pub context_data: Value,
+    pub settings: ExportSettings,
     pub queue_capacity: usize,
     pub batch_size: usize,
     pub max_record_bytes: usize,
     pub export_timeout: Duration,
     pub flush_interval: Duration,
 }
-
 impl Config {
+    pub fn from_env(
+        default_service_name: &str,
+        context_id: impl Into<String>,
+        context_data: Value,
+    ) -> Result<Self, String> {
+        Self::from_settings(
+            ExportSettings::from_env(default_service_name)?,
+            context_id,
+            context_data,
+        )
+    }
+    pub fn validate_env(default_service_name: &str) -> Result<(), String> {
+        ExportSettings::from_env(default_service_name).map(|_| ())
+    }
+    pub fn from_settings(
+        settings: ExportSettings,
+        context_id: impl Into<String>,
+        context_data: Value,
+    ) -> Result<Self, String> {
+        let config = Self {
+            endpoint: settings.endpoint.clone(),
+            node_id: settings.node_id.clone(),
+            service_name: settings.service_name.clone(),
+            context_id: context_id.into(),
+            context_data,
+            export_timeout: settings.timeout,
+            settings,
+            queue_capacity: 2048,
+            batch_size: 32,
+            max_record_bytes: 65_536,
+            flush_interval: Duration::from_secs(1),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+    /// Explicit gRPC configuration for embedders/tests. This constructor does not parse the
+    /// environment, but the pinned SDK still reads compression settings when building an
+    /// uncompressed exporter; leave those variables unset for deterministic tests.
     pub fn new(
         endpoint: impl Into<String>,
         node_id: impl Into<String>,
         context_id: impl Into<String>,
         context_data: Value,
     ) -> Result<Self, String> {
-        let config = Self {
+        let settings = ExportSettings {
             endpoint: endpoint.into(),
+            protocol: Protocol::Grpc,
             node_id: node_id.into(),
-            context_id: context_id.into(),
-            context_data,
-            queue_capacity: 2048,
-            batch_size: 32,
-            max_record_bytes: 65_536,
-            export_timeout: Duration::from_secs(2),
-            flush_interval: Duration::from_secs(1),
+            service_name: "lighthouse-test".into(),
+            resources: Default::default(),
+            headers: Default::default(),
+            gzip: false,
+            timeout: Duration::from_secs(2),
+            certificate: None,
+            client_certificate: None,
+            client_key: None,
+            ignored_instance_id: false,
         };
-        config.validate()?;
-        Ok(config)
+        Self::from_settings(settings, context_id, context_data)
     }
-
     fn validate(&self) -> Result<(), String> {
-        validate_endpoint(&self.endpoint)?;
+        settings::validate_url(&self.endpoint, self.settings.protocol)?;
         if self.node_id.is_empty()
+            || self.service_name.is_empty()
             || self.context_id.is_empty()
             || !self.context_data.is_object()
             || self.queue_capacity == 0
@@ -201,7 +230,7 @@ impl Config {
             || self.export_timeout.is_zero()
             || self.flush_interval.is_zero()
         {
-            return Err("invalid PQ measurement identity or bounded exporter configuration".into());
+            return Err("invalid measurement identity or bounded exporter configuration".into());
         }
         Ok(())
     }
@@ -211,6 +240,7 @@ impl Config {
 pub struct FamilyCounters {
     pub generated: u64,
     pub dropped: u64,
+    pub export_unconfirmed: u64,
     pub summary_evictions: u64,
 }
 
@@ -225,6 +255,7 @@ pub struct Counters {
 struct FamilyAtomic {
     generated: AtomicU64,
     dropped: AtomicU64,
+    unconfirmed: AtomicU64,
     evicted: AtomicU64,
 }
 
@@ -235,6 +266,12 @@ pub(crate) struct Health {
 }
 
 impl Health {
+    pub(crate) fn unconfirmed(&self, index: usize, count: u64) {
+        if let (Some(f), Some(name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+            f.unconfirmed.fetch_add(count, Ordering::Relaxed);
+            metrics::inc_counter_vec_by(&UNCONFIRMED, &[name], count);
+        }
+    }
     fn generated(&self, index: usize) {
         if let (Some(f), Some(name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
             f.generated.fetch_add(1, Ordering::Relaxed);
@@ -256,12 +293,15 @@ impl Health {
 pub struct Recorder {
     process_id: String,
     node_id: String,
+    service_name: String,
     context_id: String,
     origin: Instant,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
     max_record_bytes: usize,
-    sender: mpsc::Sender<Record>,
+    sender: mpsc::Sender<transport::Entry>,
+    _provider: opentelemetry_sdk::logs::SdkLoggerProvider,
+    logger: opentelemetry_sdk::logs::SdkLogger,
     health: Arc<Health>,
     stopped: Arc<AtomicBool>,
     stop: Arc<Notify>,
@@ -275,18 +315,25 @@ impl Recorder {
         config.validate()?;
         tokio::runtime::Handle::try_current()
             .map_err(|_| "PQ measurement exporter requires a Tokio runtime")?;
-        let client = transport::client(&config)?;
+        let process_id = uuid::Uuid::new_v4().to_string();
+        let resource = transport::resource(&config, &process_id);
+        let client = transport::client(&config, resource.clone())?;
         let (sender, receiver) = mpsc::channel(config.queue_capacity);
+        let health = Arc::new(Health::default());
+        let (provider, logger) = transport::provider(sender.clone(), health.clone(), resource);
         let recorder = Arc::new(Self {
-            process_id: uuid::Uuid::new_v4().to_string(),
+            process_id,
             node_id: config.node_id.clone(),
+            service_name: config.service_name.clone(),
             context_id: config.context_id.clone(),
             origin: Instant::now(),
             next_seq: AtomicU64::new(1),
             next_ref: AtomicU64::new(0),
             max_record_bytes: config.max_record_bytes,
             sender,
-            health: Arc::new(Health::default()),
+            health,
+            _provider: provider,
+            logger,
             stopped: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(Notify::new()),
             finished: Arc::new(Notify::new()),
@@ -310,7 +357,7 @@ impl Recorder {
             client,
             config,
             receiver,
-            context,
+            transport::context(&recorder.logger, &context),
             recorder.health.clone(),
             recorder.stop.clone(),
             recorder.finished.clone(),
@@ -387,16 +434,10 @@ impl Recorder {
             self.health.dropped(index, 1);
             return false;
         }
-        if self
-            .sender
-            .try_send(self.record(event_name, sequence, at, mode, data))
-            .is_err()
-        {
-            self.health.dropped(index, 1);
-            false
-        } else {
-            true
-        }
+        transport::emit(
+            &self.logger,
+            &self.record(event_name, sequence, at, mode, data),
+        )
     }
 
     fn record(
@@ -411,6 +452,7 @@ impl Recorder {
             schema_version: SCHEMA_VERSION.into(),
             event_name: event_name.into(),
             node_id: self.node_id.clone(),
+            service_name: self.service_name.clone(),
             process_id: self.process_id.clone(),
             event_seq,
             context_id: self.context_id.clone(),
@@ -448,6 +490,7 @@ impl Recorder {
                         FamilyCounters {
                             generated: f.generated.load(Ordering::Relaxed),
                             dropped: f.dropped.load(Ordering::Relaxed),
+                            export_unconfirmed: f.unconfirmed.load(Ordering::Relaxed),
                             summary_evictions: f.evicted.load(Ordering::Relaxed),
                         },
                     )

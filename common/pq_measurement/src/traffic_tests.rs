@@ -22,19 +22,32 @@ fn topic(name: &str) -> Topic {
         },
     }
 }
-fn recorder(capacity: usize) -> (Arc<Recorder>, mpsc::Receiver<Record>) {
+fn recorder(capacity: usize) -> (Arc<Recorder>, mpsc::Receiver<crate::transport::Entry>) {
     let (sender, receiver) = mpsc::channel(capacity);
+    let health = Arc::new(Health::default());
+    let config = crate::Config::new(
+        "http://localhost:4317",
+        "traffic-test",
+        "context",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let resource = crate::transport::resource(&config, "00000000-0000-4000-8000-000000000001");
+    let (provider, logger) = crate::transport::provider(sender.clone(), health.clone(), resource);
     (
         Arc::new(Recorder {
             process_id: "00000000-0000-4000-8000-000000000001".into(),
             node_id: "traffic-test".into(),
+            service_name: "lighthouse-test".into(),
+            _provider: provider,
+            logger,
             context_id: "context".into(),
             origin: Instant::now(),
             next_seq: AtomicU64::new(1),
             next_ref: AtomicU64::new(0),
             max_record_bytes: 65536,
             sender,
-            health: Arc::new(Health::default()),
+            health,
             stopped: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(Notify::new()),
             finished: Arc::new(Notify::new()),
@@ -43,7 +56,7 @@ fn recorder(capacity: usize) -> (Arc<Recorder>, mpsc::Receiver<Record>) {
         receiver,
     )
 }
-fn collector(capacity: usize) -> (Arc<Collector>, mpsc::Receiver<Record>) {
+fn collector(capacity: usize) -> (Arc<Collector>, mpsc::Receiver<crate::transport::Entry>) {
     let (recorder, receiver) = recorder(capacity);
     let mut collector = Collector::new(recorder, vec![topic(TOPIC)], Limits::default()).unwrap();
     Arc::get_mut(&mut collector).unwrap().anchor = Anchor {
@@ -53,10 +66,30 @@ fn collector(capacity: usize) -> (Arc<Collector>, mpsc::Receiver<Record>) {
     };
     (collector, receiver)
 }
-fn records(receiver: &mut mpsc::Receiver<Record>) -> Vec<Record> {
+fn records(receiver: &mut mpsc::Receiver<crate::transport::Entry>) -> Vec<Record> {
     let mut result = vec![];
     while let Ok(record) = receiver.try_recv() {
-        result.push(record);
+        let config = crate::Config::new(
+            "http://localhost:4317",
+            "traffic-test",
+            "context",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let resource = crate::transport::resource(&config, "00000000-0000-4000-8000-000000000001");
+        let pairs = [(&record.0, &record.1)];
+        let request = opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest {
+            resource_logs:
+                opentelemetry_proto::transform::logs::tonic::group_logs_by_resource_and_scope(
+                    opentelemetry_sdk::logs::LogBatch::new(&pairs),
+                    &(&resource).into(),
+                ),
+        };
+        result.extend(
+            crate::tests::reconstruct(&request)
+                .into_iter()
+                .map(|record| serde_json::from_value(record).unwrap()),
+        );
     }
     result
 }

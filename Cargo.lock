@@ -8260,14 +8260,22 @@ dependencies = [
 name = "pq_measurement"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "metrics",
+ "opentelemetry",
+ "opentelemetry-http",
+ "opentelemetry-otlp",
  "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost 0.13.5",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-stream",
  "tonic 0.13.1",
+ "tracing",
  "url",
  "uuid",
 ]
@@ -10916,6 +10924,7 @@ dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "http-body",
