@@ -35,6 +35,20 @@ pub fn process_epoch<E: EthSpec>(
     initialize_progressive_balances_cache::<E>(state, spec)?;
 
     let is_pq = state.fork_name_unchecked() == types::ForkName::Pq;
+    if is_pq && !spec.x_committee_counts.is_empty() {
+        let current = state
+            .committee_cache(RelativeEpoch::Current)?
+            .active_validator_count();
+        let next = state
+            .committee_cache(RelativeEpoch::Next)?
+            .active_validator_count();
+        if current != next {
+            // Keep the consensus schedule unchanged. Samples after active-set drift are
+            // outside the fixed-size experiment and must be identified during analysis.
+            tracing::warn!(epoch = %state.next_epoch()?, previous_active_validators = current,
+                active_validators = next, "PQ rotating geometry active set changed; measurements are outside the fixed-size experiment");
+        }
+    }
     let sync_committee = if is_pq {
         None
     } else {

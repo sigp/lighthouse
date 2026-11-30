@@ -14,28 +14,28 @@ pub struct CommitteeLengths {
     epoch: Epoch,
     /// The length of the shuffling in `self.epoch`.
     active_validator_indices_len: usize,
+    /// The authoritative count for this epoch, including experimental PQ rotation.
+    committees_per_slot: usize,
 }
 
 impl CommitteeLengths {
     /// Instantiate `Self` using `state.current_epoch()`.
     pub fn new<E: EthSpec>(state: &BeaconState<E>) -> Result<Self, Error> {
-        let active_validator_indices_len = state
-            .committee_cache(RelativeEpoch::Current)?
-            .active_validator_indices()
-            .len();
+        let committee_cache = state.committee_cache(RelativeEpoch::Current)?;
+        let active_validator_indices_len = committee_cache.active_validator_indices().len();
+        let committees_per_slot = usize::try_from(committee_cache.committees_per_slot())
+            .map_err(|_| Error::EarlyAttesterCacheError)?;
 
         Ok(Self {
             epoch: state.current_epoch(),
             active_validator_indices_len,
+            committees_per_slot,
         })
     }
 
     /// Get the count of committees per each slot of `self.epoch`.
-    pub fn get_committee_count_per_slot<E: EthSpec>(
-        &self,
-        spec: &ChainSpec,
-    ) -> Result<usize, Error> {
-        E::get_committee_count_per_slot(self.active_validator_indices_len, spec).map_err(Into::into)
+    pub fn get_committee_count_per_slot(&self) -> usize {
+        self.committees_per_slot
     }
 
     /// Get the length of the committee at the given `slot` and `committee_index`.
@@ -43,7 +43,6 @@ impl CommitteeLengths {
         &self,
         slot: Slot,
         committee_index: CommitteeIndex,
-        spec: &ChainSpec,
     ) -> Result<usize, Error> {
         let slots_per_epoch = E::slots_per_epoch();
         let request_epoch = slot.epoch(slots_per_epoch);
@@ -54,7 +53,7 @@ impl CommitteeLengths {
         }
 
         let slots_per_epoch = slots_per_epoch as usize;
-        let committees_per_slot = self.get_committee_count_per_slot::<E>(spec)?;
+        let committees_per_slot = self.get_committee_count_per_slot();
         let index_in_epoch = compute_committee_index_in_epoch(
             slot,
             slots_per_epoch,
@@ -192,16 +191,14 @@ impl<E: EthSpec> EarlyAttesterCache<E> {
             return Ok(None);
         }
 
-        let committee_count = item
-            .committee_lengths
-            .get_committee_count_per_slot::<E>(spec)?;
+        let committee_count = item.committee_lengths.get_committee_count_per_slot();
         if request_index >= committee_count as u64 {
             return Ok(None);
         }
 
-        let committee_len =
-            item.committee_lengths
-                .get_committee_length::<E>(request_slot, request_index, spec)?;
+        let committee_len = item
+            .committee_lengths
+            .get_committee_length::<E>(request_slot, request_index)?;
 
         let is_same_slot_attestation = request_slot == item.block.slot();
         if spec.fork_name_at_slot::<E>(request_slot).gloas_enabled() && !is_same_slot_attestation {
@@ -276,5 +273,78 @@ impl<E: EthSpec> EarlyAttesterCache<E> {
             .read()
             .as_ref()
             .map(|item| (item.block.slot(), item.beacon_block_root))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use state_processing::genesis::{PqGenesisValidator, initialize_pq_genesis};
+
+    type E = MinimalEthSpec;
+
+    fn pq_genesis(spec: &ChainSpec) -> BeaconState<E> {
+        let validators = (0u64..128)
+            .map(|index| {
+                let mut pubkey = [0; 32];
+                pubkey[..8].copy_from_slice(&index.to_le_bytes());
+                PqGenesisValidator {
+                    pubkey: pubkey.into(),
+                    vrf_root: Hash256::ZERO,
+                    withdrawal_credentials: Hash256::ZERO,
+                    balance: spec.max_effective_balance,
+                }
+            })
+            .collect();
+        initialize_pq_genesis(Hash256::repeat_byte(0x42), 1234, validators, None, spec)
+            .expect("PQ genesis")
+    }
+
+    #[test]
+    fn committee_lengths_follow_cached_rotation() {
+        let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+        spec.x_committee_counts = vec![4, 2, 1];
+        let mut state = pq_genesis(&spec);
+
+        for (epoch, expected_count) in [(0, 4), (7, 4), (8, 2), (15, 2), (16, 1), (24, 4)] {
+            let start_slot = Epoch::new(epoch).start_slot(E::slots_per_epoch());
+            *state.slot_mut() = start_slot;
+            state
+                .force_build_committee_cache(RelativeEpoch::Current, &spec)
+                .expect("current committee cache");
+            let lengths = CommitteeLengths::new(&state).expect("cached lengths");
+            assert_eq!(lengths.get_committee_count_per_slot(), expected_count);
+            for offset in 0..E::slots_per_epoch() {
+                let slot = start_slot + offset;
+                for index in 0..expected_count as u64 {
+                    assert_eq!(
+                        lengths.get_committee_length::<E>(slot, index).unwrap(),
+                        state
+                            .get_beacon_committee(slot, index)
+                            .unwrap()
+                            .committee
+                            .len(),
+                    );
+                }
+            }
+            assert!(
+                lengths
+                    .get_committee_length::<E>(start_slot + E::slots_per_epoch(), 0)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn committee_lengths_follow_static_pq_cap() {
+        let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+        spec.x_max_committee_count_per_slot = 1;
+        let state = pq_genesis(&spec);
+        let lengths = CommitteeLengths::new(&state).expect("cached lengths");
+        assert_eq!(lengths.get_committee_count_per_slot(), 1);
+        assert_eq!(
+            lengths.get_committee_length::<E>(Slot::new(0), 0).unwrap(),
+            16
+        );
     }
 }

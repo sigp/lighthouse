@@ -11,6 +11,7 @@ use ssz::Encode;
 use ssz_types::RuntimeVariableList;
 use tracing::error;
 use tree_hash::TreeHash;
+use typenum::Unsigned;
 
 use crate::{
     consts::bellatrix::BASIS_POINTS,
@@ -67,6 +68,9 @@ pub struct ChainSpec {
      * Misc
      */
     pub max_committees_per_slot: usize,
+    /// Experimental PQ static cap and immutable eight-epoch rotation.
+    pub x_max_committee_count_per_slot: usize,
+    pub x_committee_counts: Vec<u64>,
     pub target_committee_size: usize,
     pub min_per_epoch_churn_limit: u64,
     pub max_per_epoch_activation_churn_limit: u64,
@@ -380,6 +384,53 @@ pub struct ChainSpec {
 }
 
 impl ChainSpec {
+    /// Setup-time checks only; runtime stage selection never repairs the schedule.
+    pub fn validate_pq_committee_config<E: EthSpec>(&self) -> Result<(), String> {
+        let cap = self.x_max_committee_count_per_slot;
+        if cap == 0 || cap > E::max_committees_per_slot_pq() {
+            return Err("X_MAX_COMMITTEE_COUNT_PER_SLOT outside preset bounds".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &count in &self.x_committee_counts {
+            if !count.is_power_of_two() || count > cap as u64 || !seen.insert(count) {
+                return Err("X_COMMITTEE_COUNTS must contain distinct positive powers of two within the static cap".into());
+            }
+        }
+        if !self.x_committee_counts.is_empty() && self.pq_fork_epoch != Some(E::genesis_epoch()) {
+            return Err("Committee rotation requires PQ from genesis".into());
+        }
+        Ok(())
+    }
+
+    /// Validate the fixed experiment against its genesis active set, never a later active set.
+    pub fn validate_pq_committee_genesis<E: EthSpec>(&self, active: usize) -> Result<(), String> {
+        self.validate_pq_committee_config::<E>()?;
+        if self.x_committee_counts.is_empty() {
+            return Ok(());
+        }
+        let ordinary = E::get_committee_count_per_slot_with(
+            active,
+            self.x_max_committee_count_per_slot,
+            self.target_committee_size,
+        )
+        .map_err(|e| format!("Invalid committee arithmetic: {e:?}"))? as u64;
+        for &count in &self.x_committee_counts {
+            let committees = E::slots_per_epoch()
+                .checked_mul(count)
+                .ok_or("Committee count overflow")?;
+            let active = u64::try_from(active).map_err(|_| "Validator count overflow")?;
+            if count > ordinary
+                || active < committees
+                || active.div_ceil(committees) > E::MaxValidatorsPerCommittee::to_u64()
+            {
+                return Err(format!(
+                    "X_COMMITTEE_COUNTS stage {count} is infeasible for {active} genesis validators"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a `ChainSpec` from a standard config.
     pub fn from_config<E: EthSpec>(config: &Config) -> Option<Self> {
         let spec = E::default_spec();
@@ -1296,6 +1347,8 @@ impl ChainSpec {
              * Misc
              */
             max_committees_per_slot: 64,
+            x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
             target_committee_size: 128,
             min_per_epoch_churn_limit: 4,
             max_per_epoch_activation_churn_limit: 8,
@@ -1652,6 +1705,8 @@ impl ChainSpec {
         Self {
             config_name: None,
             max_committees_per_slot: 4,
+            x_max_committee_count_per_slot: 4,
+            x_committee_counts: vec![],
             target_committee_size: 4,
             min_per_epoch_churn_limit: 2,
             max_per_epoch_activation_churn_limit: 4,
@@ -1775,6 +1830,8 @@ impl ChainSpec {
              * Misc
              */
             max_committees_per_slot: 64,
+            x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
             target_committee_size: 128,
             min_per_epoch_churn_limit: 4,
             max_per_epoch_activation_churn_limit: 2,
@@ -2364,6 +2421,10 @@ pub struct Config {
     #[serde(serialize_with = "serialize_fork_epoch")]
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub pq_fork_epoch: Option<MaybeQuoted<Epoch>>,
+    #[serde(default)]
+    pub x_max_committee_count_per_slot: Option<MaybeQuoted<u64>>,
+    #[serde(default, with = "committee_count_list")]
+    pub x_committee_counts: Vec<u64>,
     #[serde(default = "default_unregistered_validator_withdrawability_delay")]
     #[serde(with = "serde_utils::quoted_u64")]
     unregistered_validator_withdrawability_delay: u64,
@@ -3106,6 +3167,10 @@ impl Config {
 
             pq_fork_version: spec.pq_fork_version,
             pq_fork_epoch: spec.pq_fork_epoch.map(|epoch| MaybeQuoted { value: epoch }),
+            x_max_committee_count_per_slot: Some(MaybeQuoted {
+                value: spec.x_max_committee_count_per_slot as u64,
+            }),
+            x_committee_counts: spec.x_committee_counts.clone(),
             unregistered_validator_withdrawability_delay: spec
                 .unregistered_validator_withdrawability_delay
                 .as_u64(),
@@ -3217,6 +3282,23 @@ impl Config {
         }
     }
 
+    /// Deployment YAML uses integer flow sequences; the config API uses decimal strings.
+    pub fn to_yaml_string(&self) -> Result<String, String> {
+        let mut value = yaml_serde::to_value(self).map_err(|e| e.to_string())?;
+        if let Some(mapping) = value.as_mapping_mut() {
+            mapping.remove(yaml_serde::Value::String("X_COMMITTEE_COUNTS".into()));
+        }
+        let mut yaml = yaml_serde::to_string(&value).map_err(|e| e.to_string())?;
+        let counts = self
+            .x_committee_counts
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        yaml.push_str(&format!("X_COMMITTEE_COUNTS: [{counts}]\n"));
+        Ok(yaml)
+    }
+
     pub fn from_file(filename: &Path) -> Result<Self, String> {
         let f = File::open(filename)
             .map_err(|e| format!("Error opening spec at {}: {:?}", filename.display(), e))?;
@@ -3252,6 +3334,8 @@ impl Config {
             gloas_fork_epoch,
             pq_fork_version,
             pq_fork_epoch,
+            x_max_committee_count_per_slot,
+            ref x_committee_counts,
             unregistered_validator_withdrawability_delay,
             attestation_subnet_count_pq,
             heze_fork_version,
@@ -3398,6 +3482,12 @@ impl Config {
             gloas_fork_epoch: gloas_fork_epoch.map(|q| q.value),
             pq_fork_version,
             pq_fork_epoch: pq_fork_epoch.map(|q| q.value),
+            x_max_committee_count_per_slot: x_max_committee_count_per_slot
+                .map(|q| usize::try_from(q.value))
+                .transpose()
+                .ok()?
+                .unwrap_or(chain_spec.x_max_committee_count_per_slot),
+            x_committee_counts: x_committee_counts.clone(),
             unregistered_validator_withdrawability_delay: Epoch::new(
                 unregistered_validator_withdrawability_delay,
             ),
@@ -3499,6 +3589,10 @@ impl Config {
 
             ..chain_spec.clone()
         };
+        if let Err(reason) = spec.validate_pq_committee_config::<E>() {
+            error!(%reason, "Invalid PQ committee configuration");
+            return None;
+        }
         Some(spec.compute_derived_values::<E>())
     }
 }
@@ -4996,6 +5090,11 @@ mod yaml_tests {
         if upstream_config.seconds_per_slot.is_none() {
             upstream_config.seconds_per_slot = our_config.seconds_per_slot;
         }
+        // PQ experiment fields are absent from upstream non-PQ configurations.
+        if upstream_config.x_max_committee_count_per_slot.is_none() {
+            upstream_config.x_max_committee_count_per_slot =
+                our_config.x_max_committee_count_per_slot;
+        }
         assert_eq!(
             upstream_config, our_config,
             "Config mismatch for {config_name}"
@@ -5040,5 +5139,166 @@ mod pq_stagger_tests {
         assert!(yaml.contains("AGGREGATION_CUTOFF_BPS"));
         assert!(yaml.contains("AGGREGATOR_DELAY_BPS"));
         assert!(yaml.contains("AGGREGATE_DUE_BPS_PQ"));
+    }
+}
+
+/// JSON exports quote uint64s; deserialization also accepts canonical integer YAML sequences.
+mod committee_count_list {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_utils::quoted_u64::MaybeQuoted;
+    pub fn serialize<S: Serializer>(counts: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
+        counts
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
+        let counts = Vec::<MaybeQuoted<u64>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|v| v.value)
+            .collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::new();
+        if counts
+            .iter()
+            .any(|c| !c.is_power_of_two() || !seen.insert(*c))
+        {
+            return Err(serde::de::Error::custom(
+                "X_COMMITTEE_COUNTS must contain distinct positive powers of two",
+            ));
+        }
+        Ok(counts)
+    }
+}
+
+#[cfg(test)]
+mod pq_rotation_tests {
+    use super::*;
+    use crate::MinimalEthSpec;
+
+    fn spec() -> ChainSpec {
+        let mut spec = crate::ForkName::Pq.make_genesis_spec(ChainSpec::minimal());
+        spec.x_committee_counts = vec![4, 2, 1];
+        spec
+    }
+
+    #[test]
+    fn pq_rotation_epoch_and_static_fallback() {
+        let mut spec = spec();
+        for (epoch, count) in [(0, 4), (7, 4), (8, 2), (15, 2), (16, 1), (23, 1), (24, 4)] {
+            assert_eq!(
+                MinimalEthSpec::get_pq_committee_count_per_slot(128, Epoch::new(epoch), &spec)
+                    .unwrap(),
+                count
+            );
+            // Active-set drift must not silently change the configured schedule.
+            assert_eq!(
+                MinimalEthSpec::get_pq_committee_count_per_slot(256, Epoch::new(epoch), &spec)
+                    .unwrap(),
+                count
+            );
+        }
+        spec.x_committee_counts.clear();
+        assert_eq!(
+            MinimalEthSpec::get_pq_committee_count_per_slot(96, Epoch::new(8), &spec).unwrap(),
+            3
+        );
+        spec.x_max_committee_count_per_slot = 1;
+        assert_eq!(
+            MinimalEthSpec::get_pq_committee_count_per_slot(128, Epoch::new(8), &spec).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn pq_rotation_config_wire_formats_and_validation() {
+        let spec = spec();
+        let config = Config::from_chain_spec::<MinimalEthSpec>(&spec);
+        let yaml = config.to_yaml_string().unwrap();
+        assert!(yaml.contains("X_COMMITTEE_COUNTS: [4, 2, 1]\n"));
+        let decoded: Config = yaml_serde::from_str(&yaml).unwrap();
+        assert_eq!(
+            decoded
+                .apply_to_chain_spec::<MinimalEthSpec>(&ChainSpec::minimal())
+                .unwrap()
+                .x_committee_counts,
+            vec![4, 2, 1]
+        );
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["X_COMMITTEE_COUNTS"],
+            serde_json::json!(["4", "2", "1"])
+        );
+        for invalid in [
+            "[0]",
+            "[3]",
+            "[2, 2]",
+            "[true]",
+            "[1.5]",
+            "[-1]",
+            "[18446744073709551616]",
+            "null",
+            "4",
+        ] {
+            let bad = yaml.replace(
+                "X_COMMITTEE_COUNTS: [4, 2, 1]",
+                &format!("X_COMMITTEE_COUNTS: {invalid}"),
+            );
+            assert!(
+                yaml_serde::from_str::<Config>(&bad).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        let missing = yaml.replace("X_COMMITTEE_COUNTS: [4, 2, 1]\n", "");
+        assert!(
+            yaml_serde::from_str::<Config>(&missing)
+                .unwrap()
+                .x_committee_counts
+                .is_empty()
+        );
+        let mut bad = spec.clone();
+        bad.x_committee_counts = vec![8];
+        assert!(
+            bad.validate_pq_committee_config::<MinimalEthSpec>()
+                .is_err()
+        );
+        bad = spec.clone();
+        bad.pq_fork_epoch = Some(Epoch::new(1));
+        assert!(
+            bad.validate_pq_committee_config::<MinimalEthSpec>()
+                .is_err()
+        );
+        for cap in [0, 5] {
+            bad = spec.clone();
+            bad.x_max_committee_count_per_slot = cap;
+            assert!(
+                bad.validate_pq_committee_config::<MinimalEthSpec>()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn pq_rotation_genesis_feasibility() {
+        let spec = spec();
+        assert!(
+            spec.validate_pq_committee_genesis::<MinimalEthSpec>(128)
+                .is_ok()
+        );
+        assert!(
+            spec.validate_pq_committee_genesis::<MinimalEthSpec>(64)
+                .is_err()
+        );
+        assert!(
+            spec.validate_pq_committee_genesis::<MinimalEthSpec>(0)
+                .is_err()
+        );
+        let too_many = MinimalEthSpec::slots_per_epoch() as usize
+            * <MinimalEthSpec as EthSpec>::MaxValidatorsPerCommittee::to_usize()
+            + 1;
+        assert!(
+            spec.validate_pq_committee_genesis::<MinimalEthSpec>(too_many)
+                .is_err()
+        );
     }
 }

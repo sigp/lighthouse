@@ -265,6 +265,7 @@ where
             .map_err(|e| descriptive_db_error("genesis state", &e))?
             .ok_or("Genesis state not found in store")?;
 
+        state_processing::genesis::validate_pq_rotation_genesis(&genesis_state, &self.spec)?;
         self.genesis_time = Some(genesis_state.genesis_time());
 
         self.op_pool = Some(
@@ -307,6 +308,7 @@ where
             .clone()
             .ok_or("set_genesis_state requires a store")?;
 
+        state_processing::genesis::validate_pq_rotation_genesis(&beacon_state, &self.spec)?;
         let beacon_block = make_genesis_block(&mut beacon_state, &self.spec)?;
 
         beacon_state

@@ -1,0 +1,46 @@
+# Minimal-preset functional smoke test, not a mainnet performance benchmark.
+# launch.sh adds X_COMMITTEE_COUNTS: [4, 2, 1] to the generated CL config.
+participants:
+  - el_type: geth
+    el_image: ethpandaops/geth:master@sha256:b3a33d0801623cd4ce86cb6304b06213db7ba59eda30481afa408ed21bd6a901
+    cl_type: lighthouse
+    cl_image: lighthouse-pq:rotating-geometry
+    vc_type: lighthouse
+    vc_image: lighthouse-pq:rotating-geometry
+    use_separate_vc: true
+    count: 2
+    validator_count: 64
+    supernode: true
+    cl_extra_params:
+      - --subscribe-all-subnets
+      - --pq-prover-threads=2
+
+network_params:
+  preset: minimal
+  network_id: "3151930"
+  num_validator_keys_per_node: 64
+  seconds_per_slot: 6
+  slot_duration_ms: 6000
+  genesis_delay: 180
+  altair_fork_epoch: 0
+  bellatrix_fork_epoch: 0
+  capella_fork_epoch: 0
+  deneb_fork_epoch: 0
+  electra_fork_epoch: 0
+  fulu_fork_epoch: 0
+  gloas_fork_epoch: 0
+  pq_fork_epoch: 0
+  heze_fork_epoch: 18446744073709551615
+  builder_count: 0
+  shuffle_genesis_validators: false
+  aggregation_cutoff_bps: 4000
+  aggregate_due_bps_pq: 6000
+  aggregator_delay_bps: 500
+
+ethereum_genesis_generator_params:
+  image: ethpandaops/ethereum-genesis-generator:pq@sha256:c363faf8760424a591031ecbbc02b029e0768b79c5380259eebdb221bb3fbec3
+  extra_env:
+    X_MAX_COMMITTEE_COUNT_PER_SLOT: "4"
+
+checkpoint_sync_enabled: false
+additional_services: []

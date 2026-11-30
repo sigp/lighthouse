@@ -140,11 +140,7 @@ impl CommitteeCache {
         }
 
         let committees_per_slot = if state.fork_name_unchecked() == ForkName::Pq {
-            E::get_committee_count_per_slot_with(
-                active_validator_indices.len(),
-                E::max_committees_per_slot_pq(),
-                spec.target_committee_size,
-            )?
+            E::get_pq_committee_count_per_slot(active_validator_indices.len(), epoch, spec)?
         } else {
             E::get_committee_count_per_slot(active_validator_indices.len(), spec)?
         } as u64;

@@ -383,8 +383,22 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         // create a timer for updating network metrics
         let metrics_update = tokio::time::interval(Duration::from_secs(METRIC_UPDATE_INTERVAL));
 
-        // create a timer for updating gossipsub parameters
-        let gossipsub_parameter_update = tokio::time::interval(Duration::from_secs(60));
+        // Rotating geometry changes expected message rates at epoch boundaries. Align updates
+        // with the slot clock so a new stage does not inherit stale rates for up to 60 seconds.
+        let gossipsub_parameter_update = if beacon_chain.spec.x_committee_counts.is_empty() {
+            tokio::time::interval(Duration::from_secs(60))
+        } else {
+            let epoch_duration =
+                beacon_chain.spec.get_slot_duration() * T::EthSpec::slots_per_epoch() as u32;
+            let until_epoch = beacon_chain
+                .slot_clock
+                .duration_to_next_epoch(T::EthSpec::slots_per_epoch())
+                .unwrap_or(epoch_duration);
+            let mut timer =
+                tokio::time::interval_at(tokio::time::Instant::now() + until_epoch, epoch_duration);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer
+        };
 
         let NetworkReceivers {
             network_recv,
@@ -839,6 +853,8 @@ impl<T: BeaconChainTypes> NetworkService<T> {
     }
 
     fn update_gossipsub_parameters(&mut self) {
+        // Updating topic parameters preserves accumulated peer scores and their existing decay
+        // histories; geometry rotation does not reset peer reputation.
         if let Ok(slot) = self.beacon_chain.slot() {
             let active_validators_opt = self
                 .beacon_chain

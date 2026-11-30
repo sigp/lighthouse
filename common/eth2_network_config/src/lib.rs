@@ -311,7 +311,11 @@ impl Eth2NetworkConfig {
             write_to_yaml_file!(BOOT_ENR_FILE, boot_enr);
         }
 
-        write_to_yaml_file!(BASE_CONFIG_FILE, &self.config);
+        std::fs::write(
+            base_dir.join(BASE_CONFIG_FILE),
+            self.config.to_yaml_string()?,
+        )
+        .map_err(|e| format!("Unable to write config: {e}"))?;
 
         // The genesis state is a special case because it uses SSZ, not YAML.
         if let Some(genesis_state_bytes) = &self.genesis_state_bytes {

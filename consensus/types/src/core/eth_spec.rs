@@ -233,6 +233,29 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         )
     }
 
+    /// PQ count for the requested vote/duty epoch, independent of the state's current epoch.
+    fn get_pq_committee_count_per_slot(
+        active_validator_count: usize,
+        epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<usize, ArithError> {
+        if !spec.x_committee_counts.is_empty() {
+            let stage = (epoch.as_u64() / 8) % spec.x_committee_counts.len() as u64;
+            // Setup validation bounds counts by the preset. Never fall back to ordinary
+            // geometry when rotation is enabled, including if the active set later changes.
+            return spec
+                .x_committee_counts
+                .get(stage as usize)
+                .map(|&count| count as usize)
+                .ok_or(ArithError::Overflow);
+        }
+        Self::get_committee_count_per_slot_with(
+            active_validator_count,
+            spec.x_max_committee_count_per_slot,
+            spec.target_committee_size,
+        )
+    }
+
     fn get_committee_count_per_slot_with(
         active_validator_count: usize,
         max_committees_per_slot: usize,

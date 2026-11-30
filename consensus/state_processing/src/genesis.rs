@@ -98,6 +98,11 @@ fn complete_genesis_upgrades<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<BeaconState<E>, BlockProcessingError> {
     process_activations(&mut state, spec)?;
+    let active = state
+        .get_active_validator_indices(E::genesis_epoch(), spec)?
+        .len();
+    spec.validate_pq_committee_genesis::<E>(active)
+        .map_err(BeaconStateError::InvalidPqCommitteeConfig)?;
 
     // To support testnets with Altair enabled from genesis, perform a possible state upgrade here.
     // This must happen *after* deposits and activations are processed or the calculation of sync
@@ -361,4 +366,44 @@ pub fn process_activations<E: EthSpec>(
 /// Spec v0.12.1
 pub fn eth2_genesis_time(eth1_timestamp: u64, spec: &ChainSpec) -> Result<u64, ArithError> {
     eth1_timestamp.safe_add(spec.genesis_delay)
+}
+
+/// Validate an externally generated experiment genesis, including its geometry-dependent window.
+/// This is setup-only: later changes to the active set must not alter the configured schedule.
+pub fn validate_pq_rotation_genesis<E: EthSpec>(
+    state: &BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<(), String> {
+    spec.validate_pq_committee_config::<E>()?;
+    if spec.x_committee_counts.is_empty() {
+        return Ok(());
+    }
+    if state.slot() != spec.genesis_slot || state.fork_name_unchecked() != ForkName::Pq {
+        return Err("Committee rotation requires a PQ genesis state".into());
+    }
+    let active = state
+        .get_active_validator_indices(E::genesis_epoch(), spec)
+        .map_err(|e| format!("Invalid genesis active set: {e:?}"))?
+        .len();
+    spec.validate_pq_committee_genesis::<E>(active)?;
+    let mut expected = state.clone();
+    expected
+        .drop_all_caches()
+        .map_err(|e| format!("Cannot reset genesis caches: {e:?}"))?;
+    crate::pq::initialize_aggregation_committee_window(&mut expected, spec)
+        .map_err(|e| format!("Cannot compute experiment genesis aggregation window: {e:?}"))?;
+    if expected
+        .as_pq()
+        .map_err(|e| format!("{e:?}"))?
+        .aggregation_committee_window
+        != state
+            .as_pq()
+            .map_err(|e| format!("{e:?}"))?
+            .aggregation_committee_window
+    {
+        return Err(
+            "Genesis aggregation committee window does not match X_COMMITTEE_COUNTS".into(),
+        );
+    }
+    Ok(())
 }

@@ -1,0 +1,14 @@
+.git
+target
+pq-bench-1
+pq-handover
+pq-reports*
+pq-projection-reports
+simulator_runs
+notes
+.claude
+.DS_Store
+testing/ef_tests/consensus-spec-tests
+testing/execution_engine_integration/execution_clients
+*.data
+*.tar.gz

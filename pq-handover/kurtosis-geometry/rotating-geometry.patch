@@ -1,0 +1,22 @@
+--- a/src/prelaunch_data_generator/el_cl_genesis/el_cl_genesis_generator.star
++++ b/src/prelaunch_data_generator/el_cl_genesis/el_cl_genesis_generator.star
+@@ -25,6 +25,10 @@
+     global_tolerations=[],
+     global_node_selectors={},
+ ):
++    # This local smoke test appends the schedule after ordinary genesis generation.
++    # The initial 4-committee stage matches the genesis window (current/next epoch).
++    if network_params.preset != "minimal" or total_num_validator_keys_to_preregister != 128:
++        fail("The rotating-geometry smoke test requires minimal preset and exactly 128 validators")
+     files = {}
+     shadowfork_file = ""
+     tolerations = shared_utils.get_tolerations(global_tolerations=global_tolerations)
+@@ -72,7 +76,7 @@
+     genesis = plan.run_sh(
+         name="run-generate-genesis",
+         description="Creating genesis",
+-        run="cp /opt/values.env /config/values.env && ./entrypoint.sh all && mkdir /network-configs && mv /data/metadata/* /network-configs/ && mv /data/parsed /network-configs/parsed",
++        run="cp /opt/values.env /config/values.env && ./entrypoint.sh all && mkdir /network-configs && mv /data/metadata/* /network-configs/ && mv /data/parsed /network-configs/parsed && printf '\\nX_COMMITTEE_COUNTS: [4, 2, 1]\\n' >> /network-configs/config.yaml",
+         image=image,
+         files=files,
+         store=[

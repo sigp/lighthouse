@@ -47,6 +47,8 @@ pub struct PeerScoreSettings<E: EthSpec> {
     mesh_n: usize,
     max_committees_per_slot: usize,
     target_committee_size: usize,
+    /// PQ committee counts may depend on the epoch; retain the configured schedule.
+    pq_spec: Option<ChainSpec>,
     target_aggregators_per_committee: usize,
     attestation_subnet_count: u64,
     phantom: PhantomData<E>,
@@ -89,6 +91,7 @@ impl<E: EthSpec> PeerScoreSettings<E> {
             mesh_n,
             max_committees_per_slot,
             target_committee_size: chain_spec.target_committee_size,
+            pq_spec: pq.then(|| chain_spec.clone()),
             target_aggregators_per_committee,
             attestation_subnet_count,
             phantom: PhantomData,
@@ -194,7 +197,7 @@ impl<E: EthSpec> PeerScoreSettings<E> {
         current_slot: Slot,
     ) -> Result<(TopicScoreParams, TopicScoreParams, TopicScoreParams), String> {
         let (aggregators_per_slot, committees_per_slot) =
-            self.expected_aggregator_count_per_slot(active_validators)?;
+            self.expected_aggregator_count_per_slot(active_validators, current_slot)?;
         let multiple_bursts_per_subnet_per_epoch =
             committees_per_slot as u64 >= 2 * self.attestation_subnet_count / E::slots_per_epoch();
 
@@ -273,12 +276,21 @@ impl<E: EthSpec> PeerScoreSettings<E> {
     fn expected_aggregator_count_per_slot(
         &self,
         active_validators: usize,
+        current_slot: Slot,
     ) -> Result<(f64, usize), String> {
-        let committees_per_slot = E::get_committee_count_per_slot_with(
-            active_validators,
-            self.max_committees_per_slot,
-            self.target_committee_size,
-        )
+        let committees_per_slot = if let Some(spec) = &self.pq_spec {
+            E::get_pq_committee_count_per_slot(
+                active_validators,
+                current_slot.epoch(E::slots_per_epoch()),
+                spec,
+            )
+        } else {
+            E::get_committee_count_per_slot_with(
+                active_validators,
+                self.max_committees_per_slot,
+                self.target_committee_size,
+            )
+        }
         .map_err(|e| format!("Could not get committee count from spec: {:?}", e))?;
 
         let committees = committees_per_slot * E::slots_per_epoch() as usize;
@@ -373,5 +385,89 @@ impl<E: EthSpec> PeerScoreSettings<E> {
         t_params.invalid_message_deliveries_decay = self.score_parameter_decay(self.epoch * 50);
 
         t_params
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::{Epoch, ForkName, MinimalEthSpec};
+
+    type E = MinimalEthSpec;
+
+    fn epoch_slot(epoch: u64) -> Slot {
+        Epoch::new(epoch).start_slot(E::slots_per_epoch())
+    }
+
+    #[test]
+    fn pq_scoring_follows_requested_epoch_geometry() {
+        let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+        spec.x_committee_counts = vec![4, 2, 1];
+        let settings = PeerScoreSettings::<E>::new(&spec, 8);
+        for (epoch, committees) in [(0, 4), (7, 4), (8, 2), (15, 2), (16, 1), (24, 4)] {
+            let (aggregators, actual_committees) = settings
+                .expected_aggregator_count_per_slot(128, epoch_slot(epoch))
+                .unwrap();
+            assert_eq!(actual_committees, committees);
+            assert_eq!(aggregators, 4.0 * committees as f64);
+        }
+
+        // Refreshing the score at a stage boundary must adjust aggregate traffic expectations.
+        let (blocks_before, aggregates_before, _) = settings
+            .get_dynamic_topic_params(128, epoch_slot(8) - 1)
+            .unwrap();
+        let (blocks_after, aggregates_after, _) = settings
+            .get_dynamic_topic_params(128, epoch_slot(8))
+            .unwrap();
+        assert_eq!(
+            aggregates_before.first_message_deliveries_cap,
+            2.0 * aggregates_after.first_message_deliveries_cap,
+        );
+        assert_eq!(
+            aggregates_before.mesh_message_deliveries_threshold,
+            2.0 * aggregates_after.mesh_message_deliveries_threshold,
+        );
+        assert_eq!(
+            aggregates_before.first_message_deliveries_decay,
+            aggregates_after.first_message_deliveries_decay,
+        );
+        assert_eq!(
+            blocks_before.first_message_deliveries_cap,
+            blocks_after.first_message_deliveries_cap,
+        );
+    }
+
+    #[test]
+    fn pq_scoring_respects_static_cap_when_rotation_disabled() {
+        let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+        spec.x_max_committee_count_per_slot = 1;
+        let settings = PeerScoreSettings::<E>::new(&spec, 8);
+        for epoch in [0, 8, 16] {
+            assert_eq!(
+                settings
+                    .expected_aggregator_count_per_slot(128, epoch_slot(epoch))
+                    .unwrap(),
+                (4.0, 1),
+            );
+        }
+    }
+
+    #[test]
+    fn non_pq_scoring_keeps_existing_committee_calculation() {
+        let mut spec = E::default_spec();
+        // These experimental values must not change another fork's scoring policy.
+        spec.x_max_committee_count_per_slot = 1;
+        spec.x_committee_counts = vec![4, 2, 1];
+        let settings = PeerScoreSettings::<E>::new(&spec, 8);
+        let expected_count = E::get_committee_count_per_slot(128, &spec).unwrap();
+        for epoch in [0, 8, 16] {
+            assert_eq!(
+                settings
+                    .expected_aggregator_count_per_slot(128, epoch_slot(epoch))
+                    .unwrap()
+                    .1,
+                expected_count,
+            );
+        }
     }
 }

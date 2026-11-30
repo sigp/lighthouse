@@ -32,8 +32,9 @@ fn genesis(validator_count: usize) -> (BeaconState<E>, ChainSpec) {
             }
         })
         .collect();
-    let state = initialize_pq_genesis(Hash256::repeat_byte(0x42), 1234, validators, None, &spec)
-        .expect("PQ genesis");
+    let state =
+        initialize_pq_genesis::<E>(Hash256::repeat_byte(0x42), 1234, validators, None, &spec)
+            .expect("PQ genesis");
     (state, spec)
 }
 
@@ -402,4 +403,157 @@ fn vrf_secret_commitment_vectors_and_slot_binding() {
     // A neighboring branch commitment cannot be used as the revealed secret.
     proof[0] = proof[1];
     assert!(!is_valid_vrf_proof(&proof, Slot::new(7), root));
+}
+
+#[test]
+fn pq_rotating_geometry_genesis_window_and_epoch_boundaries() {
+    let (mut state, mut spec) = genesis(128);
+    spec.x_committee_counts = vec![4, 2, 1];
+    // Stage zero agrees with ordinary minimal geometry, so existing genesis is valid.
+    crate::genesis::validate_pq_rotation_genesis(&state, &spec).unwrap();
+    let mut wrong_spec = spec.clone();
+    wrong_spec.x_committee_counts = vec![2, 1];
+    assert!(crate::genesis::validate_pq_rotation_genesis(&state, &wrong_spec).is_err());
+
+    for (epoch, expected, previous, lookahead) in [
+        (7, 4, 4, 2),
+        (8, 2, 4, 2),
+        (15, 2, 2, 1),
+        (16, 1, 2, 1),
+        (23, 1, 1, 4),
+        (24, 4, 1, 4),
+    ] {
+        crate::state_advance::complete_state_advance(
+            &mut state,
+            None,
+            Epoch::new(epoch).start_slot(E::slots_per_epoch()),
+            None,
+            &spec,
+        )
+        .unwrap();
+        state.build_all_committee_caches(&spec).unwrap();
+        let current_slot = state.slot();
+        let committees = state.get_beacon_committees_at_slot(current_slot).unwrap();
+        assert_eq!(committees.len(), expected);
+        assert!(
+            committees
+                .iter()
+                .all(|c| c.committee.len() == 128 / (8 * expected))
+        );
+        let old = state
+            .get_beacon_committees_at_slot(current_slot - E::slots_per_epoch())
+            .unwrap();
+        assert_eq!(old.len(), previous);
+        // Old and current geometry can appear together in one block's statement list.
+        let mut mixed_statements = Vec::new();
+        for (slot, count) in [(current_slot - 1, previous), (current_slot, expected)] {
+            let committees = state.get_beacon_committees_at_slot(slot).unwrap();
+            let mut committee_bits = CommitteeBitsPq::<E>::default();
+            for index in 0..count {
+                committee_bits.set(index, true).unwrap();
+            }
+            let bit_count = committees.iter().map(|c| c.committee.len()).sum();
+            let mut aggregation_bits = ssz::ProgressiveBitList::with_capacity(bit_count);
+            for index in 0..bit_count {
+                aggregation_bits.set(index, true).unwrap();
+            }
+            let attestation = AttestationPq::<E> {
+                aggregation_bits,
+                committee_bits,
+                data: AttestationData {
+                    slot,
+                    index: 0,
+                    beacon_block_root: Hash256::ZERO,
+                    source: Checkpoint::default(),
+                    target: Checkpoint {
+                        epoch: slot.epoch(E::slots_per_epoch()),
+                        root: Hash256::ZERO,
+                    },
+                },
+            };
+            let statements = attestation_statements(&state, &attestation, &spec).unwrap();
+            assert_eq!(statements.len(), count);
+            assert_eq!(
+                statements.iter().map(|s| s.pubkeys.len()).sum::<usize>(),
+                16
+            );
+            mixed_statements.extend(statements);
+        }
+        assert_eq!(mixed_statements.len(), previous + expected);
+        for index in 0..128 {
+            let duty = state
+                .get_attestation_duties(index, RelativeEpoch::Current)
+                .unwrap()
+                .unwrap();
+            assert_eq!(duty.committees_at_slot, expected as u64);
+            let subnet = SubnetId::compute_subnet::<E>(
+                duty.slot,
+                duty.index,
+                duty.committees_at_slot,
+                &spec,
+            )
+            .unwrap();
+            let expected_subnet = ((duty.slot.as_u64() % E::slots_per_epoch()) * expected as u64
+                + duty.index)
+                % spec.attestation_subnet_count_pq;
+            assert_eq!(subnet, SubnetId::new(expected_subnet));
+        }
+        // Epoch-wide assignment is a permutation: no extra validator duties.
+        let mut indices = Vec::new();
+        for slot in Epoch::new(epoch).slot_iter(E::slots_per_epoch()) {
+            for committee in state.get_beacon_committees_at_slot(slot).unwrap() {
+                indices.extend_from_slice(committee.committee);
+            }
+        }
+        indices.sort_unstable();
+        assert_eq!(indices, (0..128).collect::<Vec<_>>());
+        let window = &state.as_pq().unwrap().aggregation_committee_window;
+        let width = E::slots_per_epoch() as usize;
+        assert!(window.iter().take(width).all(|c| c.len() == previous));
+        assert!(
+            window
+                .iter()
+                .skip(width)
+                .take(width)
+                .all(|c| c.len() == expected)
+        );
+        assert!(window.iter().skip(width * 2).all(|c| c.len() == lookahead));
+    }
+}
+
+#[test]
+fn pq_rotating_geometry_builds_nondefault_genesis_and_rejects_bad_setup() {
+    let (original, mut spec) = genesis(128);
+    spec.x_committee_counts = vec![2, 1];
+    let balance = spec.max_effective_balance;
+    let validators = || {
+        original
+            .validators()
+            .iter()
+            .map(|validator| PqGenesisValidator {
+                pubkey: validator.pubkey,
+                vrf_root: validator.vrf_root,
+                withdrawal_credentials: validator.withdrawal_credentials,
+                balance,
+            })
+            .collect::<Vec<_>>()
+    };
+    let state =
+        initialize_pq_genesis::<E>(Hash256::repeat_byte(0x42), 1234, validators(), None, &spec)
+            .unwrap();
+    crate::genesis::validate_pq_rotation_genesis(&state, &spec).unwrap();
+    assert!(
+        state
+            .as_pq()
+            .unwrap()
+            .aggregation_committee_window
+            .iter()
+            .skip(E::slots_per_epoch() as usize)
+            .all(|committees| committees.len() == 2)
+    );
+    spec.x_committee_counts = vec![8];
+    assert!(
+        initialize_pq_genesis::<E>(Hash256::repeat_byte(0x42), 1234, validators(), None, &spec)
+            .is_err()
+    );
 }
