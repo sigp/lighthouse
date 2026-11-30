@@ -1330,6 +1330,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 self.propagate_partial_validation_failure(peer_id, topic);
                 PartialGossipOutcome::Reject
             }
+            GossipPartialDataColumnError::SlashableHeader => {
+                debug!(
+                    %block_root,
+                    %index,
+                    "Received equivocating partial column header. Ignoring the partial column sidecar"
+                );
+                // Honest peers may forward the header they saw first, so do not penalize the peer.
+                PartialGossipOutcome::Ignore
+            }
             GossipPartialDataColumnError::EmptyMessage
             | GossipPartialDataColumnError::InconsistentPresentCount { .. }
             | GossipPartialDataColumnError::InconsistentCommitmentsLength { .. }
