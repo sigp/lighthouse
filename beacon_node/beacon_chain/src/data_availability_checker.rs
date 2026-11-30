@@ -214,6 +214,9 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
             match assembler.get_partial(&block_root, column_index) {
                 Some(AssemblyColumn::Incomplete(cached_partial)) => {
                     let cached_partial = cached_partial.sidecar().as_sparse();
+                    if data_column.column().len() != cached_partial.len() {
+                        return Err(MissingCellsError::MismatchesCachedColumn);
+                    }
                     return data_column.try_filter_to_partial_view(|idx, cell, proof| {
                         match cached_partial.get(idx).and_then(|c| c.as_ref()) {
                             None => Ok(true),
