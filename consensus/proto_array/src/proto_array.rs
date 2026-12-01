@@ -250,6 +250,23 @@ impl ProtoNode {
         }
     }
 
+    /// The execution block this node is known to carry, for lookups by payload hash.
+    ///
+    /// A Gloas bid's `block_hash` is only a claim until an envelope reveals a payload with that
+    /// hash, so an unrevealed Gloas node answers `None`. A `Valid` one is the exception: the EL
+    /// executed a payload with that hash on this branch.
+    pub(crate) fn revealed_block_hash(&self) -> Option<ExecutionBlockHash> {
+        match self {
+            ProtoNode::V17(_) => match self.block_hash() {
+                PayloadBlockHash::Hash(hash) => Some(hash),
+                PayloadBlockHash::PreMerge => None,
+            },
+            ProtoNode::V29(node) => (node.payload_received
+                || matches!(node.execution_status, ExecutionStatus::Valid(_)))
+            .then_some(node.execution_payload_block_hash),
+        }
+    }
+
     /// Checks if `timely` matches our view of payload timeliness.
     /// Returns whether the execution payload for the node is considered `timely`
     /// (or not `timely` when `timely` is `false`), taking into consideration local
@@ -755,7 +772,8 @@ impl ProtoArray {
             // A Gloas block builds on the payload its bid names: its parent's own on a `FULL`
             // edge, an older one on an `EMPTY` edge.
             if let Ok(gloas_node) = node.as_v29()
-                && self.is_payload_invalid(&gloas_node.execution_payload_parent_hash)
+                && (self.is_payload_invalid(&gloas_node.execution_payload_parent_hash)
+                    || self.is_invalid_full_parent(&node)?)
             {
                 return Err(Error::ParentExecutionStatusIsInvalid {
                     block_root: block.root,
@@ -1345,13 +1363,8 @@ impl ProtoArray {
         let invalid_payloads: HashSet<ExecutionBlockHash> = self
             .nodes
             .iter()
-            .filter_map(|node| match node.execution_status() {
-                ExecutionStatus::Invalid(block_hash) => Some(block_hash),
-                ExecutionStatus::Valid(_)
-                | ExecutionStatus::Optimistic(_)
-                | ExecutionStatus::Irrelevant(_)
-                | ExecutionStatus::NotYetRevealed(_) => None,
-            })
+            .filter(|node| node.is_invalid())
+            .filter_map(ProtoNode::revealed_block_hash)
             .collect();
         let mut excluded = vec![false; self.nodes.len()];
         for i in (start_index + 1)..self.nodes.len() {
@@ -1362,10 +1375,13 @@ impl ProtoArray {
             };
             // The payload the block's state ends on (`latest_block_hash`): pre-Gloas its own,
             // post-Gloas the one its bid names.
+            // An unrevealed parent's claimed hash is not in `invalid_payloads`, so a `FULL` child
+            // of an invalid parent is excluded through ancestry.
             let latest_payload_invalid = match node {
                 ProtoNode::V17(_) => node.is_invalid(),
                 ProtoNode::V29(gloas_node) => {
                     invalid_payloads.contains(&gloas_node.execution_payload_parent_hash)
+                        || self.is_invalid_full_parent(node)?
                 }
             };
             excluded[i] = parent_excluded || latest_payload_invalid;
@@ -2312,8 +2328,11 @@ impl ProtoArray {
         }
     }
 
-    /// Returns the indices of all nodes which commit to an execution payload with the given
-    /// `block_hash`. More than one block can commit to the same payload, e.g. an equivocation.
+    /// Returns the indices of all nodes known to carry the execution payload `block_hash`. More
+    /// than one block can carry the same payload, e.g. an equivocation.
+    ///
+    /// A Gloas node whose bid claims `block_hash` but whose payload is unrevealed is left out:
+    /// see `ProtoNode::revealed_block_hash`.
     pub fn execution_block_hash_to_node_indices(
         &self,
         block_hash: &ExecutionBlockHash,
@@ -2321,12 +2340,25 @@ impl ProtoArray {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| match node.block_hash() {
-                PayloadBlockHash::Hash(node_block_hash) => node_block_hash == *block_hash,
-                PayloadBlockHash::PreMerge => false,
-            })
+            .filter(|(_, node)| node.revealed_block_hash() == Some(*block_hash))
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// Whether `node` extends the `FULL` side of a parent whose payload is invalid. Catches a
+    /// parent that is invalid through its ancestry while its own payload is unrevealed.
+    fn is_invalid_full_parent(&self, node: &ProtoNode) -> Result<bool, Error> {
+        let Some(parent_index) = node.parent() else {
+            return Ok(false);
+        };
+        let parent = self
+            .nodes
+            .get(parent_index)
+            .ok_or(Error::InvalidNodeIndex(parent_index))?;
+        Ok(
+            matches!(node.get_parent_payload_status(), ParentPayloadStatus::Full)
+                && parent.is_invalid(),
+        )
     }
 
     /// Returns `true` if fork choice has marked the execution payload `block_hash` invalid.
@@ -2343,8 +2375,8 @@ impl ProtoArray {
             })
     }
 
-    /// Returns the first *beacon block root* which contains an execution payload with the given
-    /// `block_hash`, if any.
+    /// Returns the newest *beacon block root* known to carry the execution payload `block_hash`,
+    /// if any.
     pub fn execution_block_hash_to_beacon_block_root(
         &self,
         block_hash: &ExecutionBlockHash,
@@ -2352,10 +2384,7 @@ impl ProtoArray {
         self.nodes
             .iter()
             .rev()
-            .find(|node| match node.block_hash() {
-                PayloadBlockHash::Hash(node_block_hash) => node_block_hash == *block_hash,
-                PayloadBlockHash::PreMerge => false,
-            })
+            .find(|node| node.revealed_block_hash() == Some(*block_hash))
             .map(|node| node.root())
     }
 
