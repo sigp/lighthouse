@@ -1254,6 +1254,8 @@ impl<E: EthSpec> GossipTester<E> {
         }
         let payload_block_hash = envelope.message.payload.block_hash;
 
+        // Setup payloads have a zero block hash. Import them as `Rpc` to skip the gossip-only
+        // block hash check.
         let verified_envelope = self
             .block_on_dangerous(
                 self.harness
