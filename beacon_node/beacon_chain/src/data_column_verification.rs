@@ -1,6 +1,4 @@
-use crate::block_verification::{
-    BlockSlashInfo, get_validator_pubkey_cache, process_block_slash_info,
-};
+use crate::block_verification::{BlockSlashInfo, process_block_slash_info};
 use crate::data_availability_checker::MissingCellsError;
 use crate::kzg_utils::{
     reconstruct_data_columns, validate_data_columns_with_commitments, validate_full_data_columns,
@@ -32,7 +30,7 @@ use types::data::{
     PartialDataColumnSidecarFulu, PartialDataColumnSidecarRef,
 };
 use types::{
-    BeaconStateError, ChainSpec, DataColumnSidecar, DataColumnSubnetId, EthSpec, Hash256,
+    BeaconStateError, ChainSpec, DataColumnSidecar, DataColumnSubnetId, Epoch, EthSpec, Hash256,
     KzgCommitment, PartialDataColumnView, SignedBeaconBlockHeader, SignedExecutionPayloadBid, Slot,
 };
 
@@ -343,12 +341,21 @@ impl From<BeaconStateError> for GossipPartialDataColumnError {
     }
 }
 
+/// Payload bid for a column's block, carried from gossip verification so it enters the cache with
+/// the columns rather than via a separate lookup.
+#[derive(Debug, Clone)]
+pub enum ColumnBid<E: EthSpec> {
+    PreGloas,
+    Bid(Arc<SignedExecutionPayloadBid<E>>),
+}
+
 /// A wrapper around a `DataColumnSidecar` that indicates it has been approved for re-gossiping on
 /// the p2p network.
 #[derive(Debug, Clone)]
 pub struct GossipVerifiedDataColumn<T: BeaconChainTypes, O: ObservationStrategy = Observe> {
     block_root: Hash256,
     data_column: KzgVerifiedDataColumn<T::EthSpec>,
+    bid: ColumnBid<T::EthSpec>,
     _phantom: PhantomData<O>,
 }
 
@@ -358,12 +365,12 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
         subnet_id: DataColumnSubnetId,
         chain: &BeaconChain<T>,
     ) -> Result<Self, GossipDataColumnError> {
-        let data_column = match column_sidecar.as_ref() {
+        let (data_column, bid) = match column_sidecar.as_ref() {
             DataColumnSidecar::Fulu(column_sidecar_fulu) => {
                 let header = &column_sidecar_fulu.signed_block_header;
                 // We only process slashing info if the gossip verification failed
                 // since we do not process the data column any further in that case.
-                validate_data_column_sidecar_for_gossip_fulu::<T, O>(
+                let data_column = validate_data_column_sidecar_for_gossip_fulu::<T, O>(
                     column_sidecar.clone(),
                     subnet_id,
                     chain,
@@ -373,18 +380,23 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
                         chain,
                         BlockSlashInfo::from_early_error_data_column(header.clone(), e),
                     )
-                })?
+                })?;
+                (data_column, ColumnBid::PreGloas)
             }
-            DataColumnSidecar::Gloas(_) => validate_data_column_sidecar_for_gossip_gloas::<T, O>(
-                column_sidecar.clone(),
-                subnet_id,
-                chain,
-            )?,
+            DataColumnSidecar::Gloas(_) => {
+                let (data_column, bid) = validate_data_column_sidecar_for_gossip_gloas::<T, O>(
+                    column_sidecar.clone(),
+                    subnet_id,
+                    chain,
+                )?;
+                (data_column, ColumnBid::Bid(bid))
+            }
         };
 
         Ok(GossipVerifiedDataColumn {
             block_root: column_sidecar.block_root(),
             data_column,
+            bid,
             _phantom: PhantomData,
         })
     }
@@ -396,13 +408,14 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
         column_sidecar: Arc<DataColumnSidecar<T::EthSpec>>,
         chain: &BeaconChain<T>,
     ) -> Result<Self, GossipDataColumnError> {
-        match column_sidecar.as_ref() {
+        let bid = match column_sidecar.as_ref() {
             DataColumnSidecar::Fulu(data_column_fulu) => {
                 verify_data_column_sidecar_with_commitments_len(
                     &column_sidecar,
                     data_column_fulu.kzg_commitments.len(),
                     &chain.spec,
                 )?;
+                ColumnBid::PreGloas
             }
             DataColumnSidecar::Gloas(_) => {
                 let bid = load_gloas_payload_bid(column_sidecar.block_root(), chain)?.ok_or(
@@ -413,11 +426,12 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
                 )?;
                 verify_data_column_sidecar_with_commitments_len(
                     &column_sidecar,
-                    bid.message.blob_kzg_commitments.len(),
+                    bid.message().blob_kzg_commitments().len(),
                     &chain.spec,
                 )?;
+                ColumnBid::Bid(bid)
             }
-        }
+        };
 
         // Check if the data column is already in the DA checker cache. This happens when data columns
         // are made available through the `engine_getBlobs` method.  If it exists in the cache, we know
@@ -432,6 +446,7 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
             Some(_) => Ok(Self {
                 block_root: column_sidecar.block_root(),
                 data_column: KzgVerifiedDataColumn::from_execution_verified(column_sidecar),
+                bid,
                 _phantom: Default::default(),
             }),
             None => {
@@ -444,12 +459,20 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
     }
 
     /// Create a `GossipVerifiedDataColumn` from `DataColumnSidecar` for testing ONLY.
-    pub fn __new_for_testing(column_sidecar: Arc<DataColumnSidecar<T::EthSpec>>) -> Self {
+    pub fn __new_for_testing(
+        column_sidecar: Arc<DataColumnSidecar<T::EthSpec>>,
+        bid: ColumnBid<T::EthSpec>,
+    ) -> Self {
         Self {
             block_root: column_sidecar.block_root(),
             data_column: KzgVerifiedDataColumn::__new_for_testing(column_sidecar),
+            bid,
             _phantom: Default::default(),
         }
+    }
+
+    pub(crate) fn bid(&self) -> &ColumnBid<T::EthSpec> {
+        &self.bid
     }
 
     pub fn as_data_column(&self) -> &DataColumnSidecar<T::EthSpec> {
@@ -526,7 +549,10 @@ impl<E: EthSpec> KzgVerifiedDataColumn<E> {
     ) -> Result<Vec<Self>, (Option<ColumnIndex>, KzgError)> {
         let _timer = metrics::start_timer(&metrics::KZG_VERIFICATION_DATA_COLUMN_BATCH_TIMES);
         let seen_timestamp = timestamp_now();
-        validate_data_columns_with_commitments(kzg, data_columns.iter(), kzg_commitments)?;
+        validate_data_columns_with_commitments(
+            kzg,
+            data_columns.iter().map(|c| (c, kzg_commitments)),
+        )?;
         Ok(data_columns
             .into_iter()
             .map(|column| Self {
@@ -625,6 +651,11 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         if header.kzg_commitments.is_empty() {
             return Err(GossipDataColumnError::UnexpectedDataColumn.into());
         }
+        verify_commitments_len_within_max_blobs(
+            header.kzg_commitments.len(),
+            column_slot.epoch(E::slots_per_epoch()),
+            &chain.spec,
+        )?;
 
         let header_hash = header.signed_block_header.message.canonical_root();
         if group_id != header_hash {
@@ -653,7 +684,7 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         };
         // Only cache the header if the block data is not already imported. This avoids
         // reintroducing (and regossiping) headers of already available blocks.
-        let newly_cached = if !chain.is_block_data_imported(group_id, column_slot) {
+        let newly_cached = if !chain.is_block_data_imported(group_id) {
             assembler.init(group_id, header.clone())
         } else {
             false
@@ -1201,6 +1232,9 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
     Ok(kzg_verified)
 }
 
+/// A KZG-verified Gloas data column paired with the slot-checked bid it was validated against.
+type ValidatedGloasColumn<E> = (KzgVerifiedDataColumn<E>, Arc<SignedExecutionPayloadBid<E>>);
+
 #[instrument(
     skip_all,
     name = "validate_data_column_sidecar_for_gossip_gloas",
@@ -1213,7 +1247,7 @@ pub fn validate_data_column_sidecar_for_gossip_gloas<
     data_column: Arc<DataColumnSidecar<T::EthSpec>>,
     subnet: DataColumnSubnetId,
     chain: &BeaconChain<T>,
-) -> Result<KzgVerifiedDataColumn<T::EthSpec>, GossipDataColumnError> {
+) -> Result<ValidatedGloasColumn<T::EthSpec>, GossipDataColumnError> {
     let DataColumnSidecar::Gloas(_) = data_column.as_ref() else {
         return Err(GossipDataColumnError::InvalidVariant);
     };
@@ -1236,13 +1270,13 @@ pub fn validate_data_column_sidecar_for_gossip_gloas<
             slot: column_slot,
         },
     )?;
-    if bid.message.slot != column_slot {
+    if bid.message().slot() != column_slot {
         return Err(GossipDataColumnError::BlockSlotMismatch {
-            block_slot: bid.message.slot,
+            block_slot: bid.message().slot(),
             data_column_slot: column_slot,
         });
     }
-    let kzg_commitments = &bid.message.blob_kzg_commitments;
+    let kzg_commitments = bid.message().blob_kzg_commitments();
     verify_data_column_sidecar_with_commitments_len(
         &data_column,
         kzg_commitments.len(),
@@ -1272,7 +1306,7 @@ pub fn validate_data_column_sidecar_for_gossip_gloas<
         observe_gossip_data_column(&data_column, chain)?;
     }
 
-    Ok(kzg_verified)
+    Ok((kzg_verified, bid))
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -1314,6 +1348,13 @@ fn validate_partial_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes>(
             }
         }
     } else {
+        // If there was no header, there must be at least one cell.
+        if column.sidecar.column.is_empty() {
+            return PartialColumnVerificationResult::Err(
+                GossipPartialDataColumnError::EmptyMessage,
+            );
+        }
+
         let Some(assembler) = chain.data_availability_checker.partial_assembler() else {
             return PartialColumnVerificationResult::Err(
                 GossipPartialDataColumnError::PartialColumnsDisabled,
@@ -1330,16 +1371,14 @@ fn validate_partial_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes>(
             );
         };
 
-        // If there was no header, there must be at least one cell.
-        if column.sidecar.column.is_empty() {
-            return PartialColumnVerificationResult::ErrWithValidHeader {
-                err: GossipPartialDataColumnError::EmptyMessage,
-                header,
-            };
-        }
-
         header
     };
+
+    // A message that only carries a header has no cells to verify. The structure check above
+    // ensures that there are no cells or proofs if no bits are set.
+    if column.sidecar.cells_present_bitmap.num_set_bits() == 0 {
+        return PartialColumnVerificationResult::HeaderOnly(header);
+    }
 
     match validate_partial_data_column_common(
         PartialDataColumnRef::Fulu(&column),
@@ -1388,10 +1427,10 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
         }
     };
 
-    if slot != bid.message.slot {
+    if slot != bid.slot() {
         return PartialColumnVerificationResult::Err(GossipPartialDataColumnError::IncorrectSlot {
             group_id_slot: slot,
-            block_slot: bid.message.slot,
+            block_slot: bid.slot(),
         });
     }
 
@@ -1402,7 +1441,7 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
 
     match validate_partial_data_column_common(
         PartialDataColumnRef::Gloas(&column),
-        bid.message.blob_kzg_commitments.as_ref(),
+        bid.message().blob_kzg_commitments().as_ref(),
         chain,
     ) {
         Ok(()) => PartialColumnVerificationResult::Ok(GossipVerifiedPartialDataColumn::PostGloas {
@@ -1478,7 +1517,7 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumn<E> {
     pub fn slot(&self) -> Slot {
         match self {
             Self::PreGloas { header, .. } => header.as_header().slot(),
-            Self::PostGloas { bid, .. } => bid.message.slot,
+            Self::PostGloas { bid, .. } => bid.slot(),
         }
     }
 
@@ -1495,6 +1534,9 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumn<E> {
 pub enum PartialColumnVerificationResult<E: EthSpec> {
     /// Verification succeeded with the paired header or bid.
     Ok(GossipVerifiedPartialDataColumn<E>),
+    /// The message carries a valid Fulu header and no cells, so there is no column to process.
+    /// Gloas has no equivalent because its partial columns have no header.
+    HeaderOnly(GossipVerifiedPartialDataColumnHeader<E>),
     /// Verification of the column failed, but the Fulu header is valid. Gloas has no equivalent
     /// because its bid arrives independently of the partial column.
     ErrWithValidHeader {
@@ -1503,6 +1545,21 @@ pub enum PartialColumnVerificationResult<E: EthSpec> {
     },
     /// Verification of the column or its commitments-source failed.
     Err(GossipPartialDataColumnError),
+}
+
+fn verify_commitments_len_within_max_blobs(
+    commitments_len: usize,
+    epoch: Epoch,
+    spec: &ChainSpec,
+) -> Result<(), GossipDataColumnError> {
+    let max_blobs_per_block = spec.max_blobs_per_block(epoch) as usize;
+    if commitments_len > max_blobs_per_block {
+        return Err(GossipDataColumnError::MaxBlobsPerBlockExceeded {
+            max_blobs_per_block,
+            commitments_len,
+        });
+    }
+    Ok(())
 }
 
 fn verify_data_column_sidecar_with_commitments_len<E: EthSpec>(
@@ -1522,14 +1579,7 @@ fn verify_data_column_sidecar_with_commitments_len<E: EthSpec>(
 
     let cells_len = data_column.column().len();
     let proofs_len = data_column.kzg_proofs().len();
-    let max_blobs_per_block = spec.max_blobs_per_block(data_column.epoch()) as usize;
-
-    if commitments_len > max_blobs_per_block {
-        return Err(GossipDataColumnError::MaxBlobsPerBlockExceeded {
-            max_blobs_per_block,
-            commitments_len,
-        });
-    }
+    verify_commitments_len_within_max_blobs(commitments_len, data_column.epoch(), spec)?;
 
     if cells_len != commitments_len {
         return Err(GossipDataColumnError::InconsistentCommitmentsLength {
@@ -1548,8 +1598,11 @@ fn verify_data_column_sidecar_with_commitments_len<E: EthSpec>(
     Ok(())
 }
 
-/// Loads the Gloas payload bid for `block_root` from the `pending_payload_cache`, the
+/// Resolves the Gloas payload bid for `block_root` from the `pending_payload_cache`, the
 /// `early_attester_cache`, or the on-disk store (in that order).
+///
+/// Pure read: must not write to `pending_payload_cache`. A bid is cached only with the component
+/// it was validated against, so inserting one here, before that check, would be a bug.
 ///
 /// The store fallback is a synchronous disk read, so this must be called from a blocking
 /// context, never directly on the async runtime.
@@ -1568,7 +1621,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                 .body()
                 .signed_execution_payload_bid()
                 .map_err(BeaconChainError::BeaconStateError)?
-                .clone(),
+                .clone_as_signed_execution_payload_bid(),
         )
     } else {
         match chain
@@ -1582,7 +1635,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                     .body()
                     .signed_execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
-                    .clone(),
+                    .clone_as_signed_execution_payload_bid(),
             ),
             Some(DatabaseBlock::Blinded(block)) => Arc::new(
                 block
@@ -1590,17 +1643,13 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                     .body()
                     .signed_execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
-                    .clone(),
+                    .clone_as_signed_execution_payload_bid(),
             ),
             None => {
                 return Ok(None);
             }
         }
     };
-
-    chain
-        .pending_payload_cache
-        .insert_bid(block_root, bid.clone());
 
     Ok(Some(bid))
 }
@@ -1756,14 +1805,13 @@ fn verify_proposer_and_signature<T: BeaconChainTypes>(
 
     // Signature verify the signed block header.
     let signature_is_valid = {
-        let pubkey_cache = get_validator_pubkey_cache(chain)
-            .map_err(|_| GossipDataColumnError::PubkeyCacheTimeout)?;
+        let pubkeys = chain.head_pubkeys();
 
-        let pubkey = pubkey_cache
+        let pubkey = pubkeys
             .get(proposer_index)
             .ok_or_else(|| GossipDataColumnError::UnknownValidator(proposer_index as u64))?;
         signed_block_header.verify_signature::<T::EthSpec>(
-            pubkey,
+            &pubkey,
             &fork,
             chain.genesis_validators_root,
             &chain.spec,
@@ -1893,13 +1941,12 @@ mod test {
     use std::time::UNIX_EPOCH;
     use types::{
         Cell, CellBitmap, DataColumnSidecar, DataColumnSidecarFulu, DataColumnSubnetId, EthSpec,
-        ForkName, Hash256, MainnetEthSpec, PartialDataColumn, PartialDataColumnFulu,
-        PartialDataColumnGloas, PartialDataColumnHeader, PartialDataColumnSidecarFulu,
-        PartialDataColumnSidecarGloas, SignedExecutionPayloadBid, Slot,
-        test_utils::test_unstructured,
+        ForkName, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
+        PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas, Slot,
+        Spec, test_utils::test_unstructured,
     };
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     // TODO(gloas) make this generic over gloas/fulu
     #[tokio::test]
@@ -1973,7 +2020,7 @@ mod test {
             .body()
             .signed_execution_payload_bid()
             .unwrap()
-            .clone();
+            .clone_as_signed_execution_payload_bid();
 
         // Put the block on disk only, so the bid can only be found via the store fallback.
         harness.chain.store.put_block(&block_root, block).unwrap();
@@ -1996,13 +2043,13 @@ mod test {
             .expect("bid should be loaded from the store");
         assert_eq!(*bid, expected_bid);
 
-        // The disk-loaded bid should be promoted into the pending payload cache.
+        // Pure read: resolving a bid from the store must NOT insert it into the cache.
         assert!(
             harness
                 .chain
                 .pending_payload_cache
                 .get_bid(&block_root)
-                .is_some()
+                .is_none()
         );
 
         // An unknown block root yields no bid.
@@ -2116,6 +2163,7 @@ mod test {
             .build();
 
         partial_empty_message_without_cells_returns_error(&harness).await;
+        partial_header_only_message_is_valid(&harness).await;
         partial_inconsistent_present_count_returns_error(&harness).await;
         partial_inconsistent_max_count_returns_error(&harness).await;
         partial_header_with_empty_commitments_fails(&harness).await;
@@ -2193,12 +2241,44 @@ mod test {
         assert!(
             matches!(
                 result,
-                PartialColumnVerificationResult::ErrWithValidHeader {
-                    err: GossipPartialDataColumnError::EmptyMessage,
-                    ..
-                }
+                PartialColumnVerificationResult::Err(GossipPartialDataColumnError::EmptyMessage)
             ),
             "Expected EmptyMessage"
+        );
+    }
+
+    async fn partial_header_only_message_is_valid(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    ) {
+        let (block_root, header) = add_block_and_header(harness).await;
+
+        // The bitmap length is only checked against the commitments when cells are present, so use
+        // a length that does not match.
+        let empty_bitmap = BitList::<<E as EthSpec>::MaxBlobCommitmentsPerBlock>::with_capacity(
+            header.kzg_commitments.len() + 1,
+        )
+        .unwrap();
+
+        let column: PartialDataColumn<E> = PartialDataColumnFulu {
+            block_root,
+            index: 0,
+            sidecar: PartialDataColumnSidecarFulu {
+                cells_present_bitmap: empty_bitmap,
+                column: vec![].try_into().unwrap(),
+                kzg_proofs: vec![].try_into().unwrap(),
+                header: Some((*header).clone()).into(),
+            },
+        }
+        .into();
+
+        let result = validate_partial_data_column_sidecar_for_gossip(
+            Box::new(column),
+            &harness.chain,
+            UNIX_EPOCH.elapsed().unwrap(),
+        );
+        assert!(
+            matches!(result, PartialColumnVerificationResult::HeaderOnly(_)),
+            "Expected HeaderOnly"
         );
     }
 
@@ -2384,10 +2464,13 @@ mod test {
         for i in 0..present_cells {
             bitmap.set(i, true).unwrap();
         }
-        let column: ProgressiveVariableList<_> =
-            (0..present_cells).map(|_| Cell::<E>::default()).collect();
-        let kzg_proofs: ProgressiveVariableList<_> =
-            (0..present_cells).map(|_| KzgProof::empty()).collect();
+        let column: ProgressiveVariableList<_, _> = ProgressiveVariableList::new(
+            (0..present_cells).map(|_| Cell::<E>::default()).collect(),
+        )
+        .unwrap();
+        let kzg_proofs: ProgressiveVariableList<_, _> =
+            ProgressiveVariableList::new((0..present_cells).map(|_| KzgProof::empty()).collect())
+                .unwrap();
         PartialDataColumnGloas {
             block_root,
             slot,
@@ -2401,27 +2484,26 @@ mod test {
         .into()
     }
 
-    /// Register a Gloas bid for `block_root` at `slot` in the chain's pending payload cache.
-    fn insert_gloas_bid(
-        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
-        block_root: Hash256,
-        slot: Slot,
-    ) {
-        let mut bid = SignedExecutionPayloadBid::<E>::empty();
-        bid.message.slot = slot;
-        harness
-            .chain
-            .pending_payload_cache
-            .insert_bid(block_root, Arc::new(bid));
-    }
-
     async fn gloas_partial_slot_mismatch_returns_error(
         harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
     ) {
-        let block_root = Hash256::repeat_byte(0xb2);
-        insert_gloas_bid(harness, block_root, Slot::new(1));
-        // The column's slot disagrees with the registered bid's slot.
-        let column = gloas_partial_column(block_root, Slot::new(2), 1);
+        // A real imported block, whose bid resolves via load_gloas_payload_bid.
+        let head = harness.chain.head_snapshot();
+        let block_root = head.beacon_block_root;
+        let bid_slot = head
+            .beacon_block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+            .unwrap()
+            .slot();
+        // A column slot that differs from the bid's but still passes the finalized/future gates.
+        let column_slot = if bid_slot == Slot::new(1) {
+            Slot::new(2)
+        } else {
+            Slot::new(1)
+        };
+        let column = gloas_partial_column(block_root, column_slot, 1);
         let result = validate_partial_data_column_sidecar_for_gossip(
             Box::new(column),
             &harness.chain,

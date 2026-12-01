@@ -732,14 +732,17 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceHandler<E> {
         }
 
         // on_attestation, on_execution_payload_envelope, get_parent_payload_status,
-        // on_payload_attestation_message, payload_timeliness, and payload_data_availability
-        // tests exist only for Gloas and later.
+        // on_payload_attestation_message, payload_timeliness, payload_data_availability,
+        // should_apply_proposer_boost and filter_node_tree_variants tests exist only for Gloas and
+        // later.
         if (self.handler_name == "on_attestation"
             || self.handler_name == "on_execution_payload_envelope"
             || self.handler_name == "get_parent_payload_status"
             || self.handler_name == "on_payload_attestation_message"
             || self.handler_name == "payload_timeliness"
-            || self.handler_name == "payload_data_availability")
+            || self.handler_name == "payload_data_availability"
+            || self.handler_name == "should_apply_proposer_boost"
+            || self.handler_name == "filter_node_tree_variants")
             && !fork_name.gloas_enabled()
         {
             return false;
@@ -1096,6 +1099,17 @@ impl<E> GossipValidationHandler<E> {
     pub fn latest_stable(handler_name: &'static str) -> Self {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
+
+    pub fn latest_stable_and_gloas(handler_name: &'static str) -> Self {
+        Self::for_forks(
+            handler_name,
+            vec![ForkName::latest_stable(), ForkName::Gloas],
+        )
+    }
+
+    pub fn gloas_only(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas])
+    }
 }
 
 impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
@@ -1121,10 +1135,6 @@ impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
         let fork_name_str = fork_name.to_string();
         self.supported_forks.contains(&fork_name) && self.handler_path(&fork_name_str).exists()
-    }
-
-    fn disabled_forks(&self) -> Vec<ForkName> {
-        vec![ForkName::Gloas]
     }
 }
 
@@ -1281,8 +1291,8 @@ impl<E: EthSpec + TypeName> Handler for MerkleProofValidityHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        // TODO(gloas): remove once we have Gloas light client tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        // TODO(gloas): remove once we have Heze light client tests
+        vec![ForkName::Heze]
     }
 }
 
@@ -1311,8 +1321,7 @@ impl<E: EthSpec + TypeName> Handler for LightClientUpdateHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        // TODO(gloas): remove once we have Gloas light client tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Heze]
     }
 }
 

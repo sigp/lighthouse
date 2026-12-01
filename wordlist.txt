@@ -29,6 +29,7 @@ DHT
 DNS
 Dockerhub
 DoS
+DVT
 EIP
 ENR
 Erigon
@@ -39,6 +40,7 @@ Ethereum
 EthStaker
 Exercism
 Extractable
+FCR
 FFG
 Fulu
 Fusaka
@@ -49,6 +51,7 @@ Gloas
 Gnosis
 Goerli
 Grafana
+Gzip
 Holesky
 Homebrew
 Hoodi
@@ -58,6 +61,7 @@ IPv
 JSON
 KeyManager
 Kurtosis
+KZG
 LMDB
 LLM
 LLVM
@@ -214,6 +218,7 @@ presign
 presigned
 pubkey
 pubkeys
+punycode
 rc
 redb
 reimport
@@ -241,6 +246,7 @@ toml
 topologies
 tradeoffs
 transactional
+trustless
 tweakers
 ui
 unadvanced
