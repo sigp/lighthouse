@@ -1118,20 +1118,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81953c529336010edd6d8e358f886d9581267795c61b19475b71314bffa46d35"
 dependencies = [
  "concurrent-queue",
- "event-listener 2.5.3",
+ "event-listener",
  "futures-core",
-]
-
-[[package]]
-name = "async-channel"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
-dependencies = [
- "concurrent-queue",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -1252,6 +1240,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b281d307588d634de920874890732659e2e7672f72b5e10e81badc1a8a83621e"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -1396,6 +1385,7 @@ dependencies = [
  "axum 0.8.9",
  "axum-server",
  "http",
+ "rustls",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -1616,26 +1606,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "bindgen"
-version = "0.69.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "271383c67ccabffb7381723dea0672a673f292304fcb45c01cc648c7a8d58088"
-dependencies = [
- "bitflags 2.13.2",
- "cexpr",
- "clang-sys",
- "itertools 0.12.1",
- "lazy_static",
- "lazycell",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 1.1.0",
- "shlex 1.3.0",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2502,12 +2472,6 @@ dependencies = [
 
 [[package]]
 name = "convert_case"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
-
-[[package]]
-name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
@@ -2780,9 +2744,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -3102,10 +3066,8 @@ version = "0.99.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6edb4b64a43d977b8e99788fe3a04d483834fba1215a7e02caa415b626497f7f"
 dependencies = [
- "convert_case 0.4.0",
  "proc-macro2",
  "quote",
- "rustc_version 0.4.1",
  "syn 2.0.119",
 ]
 
@@ -3124,7 +3086,7 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
 dependencies = [
- "convert_case 0.10.0",
+ "convert_case",
  "proc-macro2",
  "quote",
  "rustc_version 0.4.1",
@@ -3347,7 +3309,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "sha2 0.11.0",
@@ -3632,7 +3594,7 @@ dependencies = [
 name = "environment"
 version = "0.1.2"
 dependencies = [
- "async-channel 1.9.0",
+ "async-channel",
  "clap",
  "ctrlc",
  "eth2_config",
@@ -3864,26 +3826,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0206175f82b8d6bf6652ff7d71a1e27fd2e4efde587fd368662814d6ec1d9ce0"
 
 [[package]]
-name = "event-listener"
-version = "5.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
-dependencies = [
- "parking",
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener 5.4.2",
- "pin-project-lite",
-]
-
-[[package]]
 name = "eventsource-stream"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3903,7 +3845,7 @@ dependencies = [
  "alloy-provider",
  "alloy-rpc-types-eth",
  "alloy-signer-local",
- "async-channel 1.9.0",
+ "async-channel",
  "bls",
  "deposit_contract",
  "execution_layer",
@@ -4204,9 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -4880,6 +4822,7 @@ dependencies = [
  "parking_lot",
  "proto_array",
  "rand 0.9.5",
+ "rcgen",
  "reqwest 0.12.28",
  "safe_arith",
  "sensitive_url",
@@ -4892,6 +4835,7 @@ dependencies = [
  "sysinfo",
  "system_health",
  "task_executor",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -5398,15 +5342,6 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba291022dbbd398a455acf126c1e341954079855bc60dfdda641363bd6922569"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
@@ -5554,17 +5489,18 @@ dependencies = [
 
 [[package]]
 name = "jsonwebtoken"
-version = "9.3.1"
+version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
 dependencies = [
- "base64 0.22.1",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
  "js-sys",
- "pem",
- "ring",
  "serde",
  "serde_json",
- "simple_asn1",
+ "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -5672,12 +5608,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazycell"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
-
-[[package]]
 name = "lcli"
 version = "8.4.0-rc.0"
 dependencies = [
@@ -5699,7 +5629,6 @@ dependencies = [
  "lighthouse_network",
  "lighthouse_version",
  "log",
- "malloc_utils",
  "network_utils",
  "rayon",
  "serde",
@@ -5761,24 +5690,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "libmdbx"
-version = "0.1.4"
-source = "git+https://github.com/sigp/libmdbx-rs?rev=e6ff4b9377c1619bcf0bfdf52bee5a980a432a1a#e6ff4b9377c1619bcf0bfdf52bee5a980a432a1a"
-dependencies = [
- "bitflags 1.3.2",
- "byteorder",
- "derive_more 0.99.20",
- "indexmap 1.9.3",
- "libc",
- "mdbx-sys",
- "parking_lot",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "libp2p"
 version = "0.58.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "bytes",
  "either",
@@ -5809,7 +5723,7 @@ dependencies = [
 [[package]]
 name = "libp2p-allow-block-list"
 version = "0.8.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -5819,7 +5733,7 @@ dependencies = [
 [[package]]
 name = "libp2p-connection-limits"
 version = "0.8.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -5829,8 +5743,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-core"
-version = "0.44.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.45.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "either",
  "fnv",
@@ -5854,7 +5768,7 @@ dependencies = [
 [[package]]
 name = "libp2p-dns"
 version = "0.45.1"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "hickory-resolver",
@@ -5868,9 +5782,8 @@ dependencies = [
 [[package]]
 name = "libp2p-gossipsub"
 version = "0.51.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
- "async-channel 2.5.0",
  "asynchronous-codec",
  "base64 0.23.1",
  "byteorder",
@@ -5898,7 +5811,7 @@ dependencies = [
 [[package]]
 name = "libp2p-identify"
 version = "0.49.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "either",
@@ -5938,7 +5851,7 @@ dependencies = [
 [[package]]
 name = "libp2p-mdns"
 version = "0.50.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "hickory-proto",
@@ -5956,7 +5869,7 @@ dependencies = [
 [[package]]
 name = "libp2p-metrics"
 version = "0.19.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -5972,7 +5885,7 @@ dependencies = [
 [[package]]
 name = "libp2p-mplex"
 version = "0.44.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -5989,8 +5902,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-noise"
-version = "0.47.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.48.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -6012,8 +5925,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-quic"
-version = "0.14.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.15.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6034,7 +5947,7 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm"
 version = "0.49.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "either",
  "fnv",
@@ -6056,8 +5969,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-swarm-derive"
-version = "0.36.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.37.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "heck",
  "quote",
@@ -6066,8 +5979,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-tcp"
-version = "0.45.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.46.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6081,8 +5994,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-tls"
-version = "0.7.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.8.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-rustls",
@@ -6100,7 +6013,7 @@ dependencies = [
 [[package]]
 name = "libp2p-upnp"
 version = "0.8.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6113,8 +6026,8 @@ dependencies = [
 
 [[package]]
 name = "libp2p-yamux"
-version = "0.48.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.49.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -6151,9 +6064,9 @@ checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "libz-sys"
-version = "1.1.31"
+version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff20308ecabd635a2dc1dd5834a86c462cca20efba1d5d3ddab1f8aea3455cb2"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
  "pkg-config",
@@ -6217,7 +6130,7 @@ version = "0.2.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "async-channel 1.9.0",
+ "async-channel",
  "bls",
  "bytes",
  "delay_map",
@@ -6491,17 +6404,6 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
-
-[[package]]
-name = "mdbx-sys"
-version = "0.11.6-4"
-source = "git+https://github.com/sigp/libmdbx-rs?rev=e6ff4b9377c1619bcf0bfdf52bee5a980a432a1a#e6ff4b9377c1619bcf0bfdf52bee5a980a432a1a"
-dependencies = [
- "bindgen 0.69.5",
- "cc",
- "cmake",
- "libc",
-]
 
 [[package]]
 name = "mediatype"
@@ -6787,8 +6689,8 @@ dependencies = [
 
 [[package]]
 name = "multistream-select"
-version = "0.14.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.15.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "bytes",
  "futures",
@@ -6867,7 +6769,7 @@ dependencies = [
  "alloy-rlp",
  "anyhow",
  "arbitrary",
- "async-channel 1.9.0",
+ "async-channel",
  "beacon_chain",
  "beacon_processor",
  "bls",
@@ -7955,7 +7857,7 @@ dependencies = [
 [[package]]
 name = "prost-codec"
 version = "0.5.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -8510,7 +8412,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -8766,7 +8668,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -8789,8 +8691,8 @@ dependencies = [
 
 [[package]]
 name = "rw-stream-sink"
-version = "0.5.0"
-source = "git+https://github.com/sigp/rust-libp2p?rev=a5abdd2038d68362bdd3c0226ae177fe64a3a3d0#a5abdd2038d68362bdd3c0226ae177fe64a3a3d0"
+version = "0.6.0"
+source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "pin-project",
@@ -9333,18 +9235,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
-name = "simple_asn1"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
-dependencies = [
- "num-bigint",
- "num-traits",
- "thiserror 2.0.21",
- "time",
-]
-
-[[package]]
 name = "simulator"
 version = "0.2.0"
 dependencies = [
@@ -9393,7 +9283,6 @@ dependencies = [
  "fixed_bytes",
  "flate2",
  "hashlink 0.11.1",
- "libmdbx",
  "lmdb-rkv",
  "lmdb-rkv-sys",
  "maplit",
@@ -9561,7 +9450,7 @@ dependencies = [
 [[package]]
 name = "ssz_types"
 version = "0.14.1"
-source = "git+https://github.com/sigp/ssz_types?rev=8955d22edc7633f26fe3b5ac933facb5121d717a#8955d22edc7633f26fe3b5ac933facb5121d717a"
+source = "git+https://github.com/sigp/ssz_types?rev=043f8b94c381aba694ad645d34a04c1118d1c119#043f8b94c381aba694ad645d34a04c1118d1c119"
 dependencies = [
  "arbitrary",
  "context_deserialize",
@@ -9649,7 +9538,6 @@ dependencies = [
  "hashlink 0.11.1",
  "itertools 0.14.0",
  "leveldb",
- "logging",
  "metrics",
  "milhouse",
  "parking_lot",
@@ -9664,7 +9552,6 @@ dependencies = [
  "superstruct",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "typenum",
  "types",
  "xdelta3",
@@ -9883,7 +9770,7 @@ dependencies = [
 name = "task_executor"
 version = "0.1.0"
 dependencies = [
- "async-channel 1.9.0",
+ "async-channel",
  "futures",
  "metrics",
  "num_cpus",
@@ -10701,15 +10588,21 @@ dependencies = [
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -11206,7 +11099,7 @@ name = "web3signer_tests"
 version = "0.1.0"
 dependencies = [
  "account_utils",
- "async-channel 1.9.0",
+ "async-channel",
  "bls",
  "environment",
  "eth2",
@@ -11566,7 +11459,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
  "zeroize",
 ]
@@ -11604,7 +11497,7 @@ name = "xdelta3"
 version = "0.1.5"
 source = "git+https://github.com/sigp/xdelta3-rs?rev=fe3906605c87b6c0515bd7c8fc671f47875e3ccc#fe3906605c87b6c0515bd7c8fc671f47875e3ccc"
 dependencies = [
- "bindgen 0.72.1",
+ "bindgen",
  "cc",
  "futures-io",
  "futures-util",
