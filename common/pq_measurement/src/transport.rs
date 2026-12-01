@@ -1,15 +1,18 @@
-//! SDK Logs provider/exporter with bounded per-family admission and delivery accounting.
-use crate::{Config, EVENT_NAMES, Health, Protocol, Record};
+//! SDK Logs provider and bounded per-family admission and delivery accounting.
+mod otlp;
+
+use crate::{Config, EVENT_NAMES, Health, Record};
 use opentelemetry::{
     Context, InstrumentationScope, Key, KeyValue,
     logs::{AnyValue, LogRecord as _, Logger, LoggerProvider, Severity},
 };
-use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::{
     Resource,
     error::OTelSdkResult,
-    logs::{LogBatch, LogExporter as _, LogProcessor, SdkLogRecord, SdkLogger, SdkLoggerProvider},
+    logs::{LogProcessor, SdkLogRecord, SdkLogger, SdkLoggerProvider},
 };
+pub(crate) use otlp::Exporter;
+use otlp::{ExportError, Outcome};
 use serde_json::Value;
 use std::{
     cell::Cell,
@@ -23,37 +26,6 @@ use tokio::sync::{Notify, mpsc};
 
 pub(crate) type Entry = (SdkLogRecord, InstrumentationScope);
 
-// The SDK rereads header environment at build time. Keep the validated snapshot authoritative,
-// including percent decoding, and never forward incidental ambient credentials from tests or
-// a later environment change. Serialization and response handling remain in the SDK exporter.
-struct HttpClient {
-    inner: reqwest::Client,
-    headers: reqwest::header::HeaderMap,
-}
-impl std::fmt::Debug for HttpClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TelemetryHttpClient")
-    }
-}
-#[tonic::async_trait]
-impl opentelemetry_http::HttpClient for HttpClient {
-    async fn send_bytes(
-        &self,
-        mut request: tonic::codegen::http::Request<bytes::Bytes>,
-    ) -> Result<tonic::codegen::http::Response<bytes::Bytes>, opentelemetry_http::HttpError> {
-        let content_type = request
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
-        *request.headers_mut() = self.headers.clone();
-        if let Some(content_type) = content_type {
-            request
-                .headers_mut()
-                .insert(reqwest::header::CONTENT_TYPE, content_type);
-        }
-        opentelemetry_http::HttpClient::send_bytes(&self.inner, request).await
-    }
-}
 thread_local! { static ADMITTED: Cell<Option<bool>> = const { Cell::new(None) }; }
 #[derive(Debug)]
 struct Processor {
@@ -209,149 +181,62 @@ pub(crate) fn context(logger: &SdkLogger, record: &Record) -> Entry {
     record.set_observed_timestamp(SystemTime::now());
     (record, scope())
 }
-pub(crate) fn client(
-    config: &Config,
-    resource: Resource,
-) -> Result<opentelemetry_otlp::LogExporter, String> {
-    let settings = &config.settings;
-    let mut exporter = match settings.protocol {
-        Protocol::Grpc => {
-            let mut channel = tonic::transport::Endpoint::from_shared(config.endpoint.clone())
-                .map_err(|_| "invalid OTLP gRPC endpoint")?
-                .connect_timeout(config.export_timeout)
-                .timeout(config.export_timeout);
-            if config.endpoint.starts_with("https://") {
-                let mut tls = tonic::transport::ClientTlsConfig::new().with_native_roots();
-                if let Some(cert) = &settings.certificate {
-                    tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(cert));
-                }
-                if let (Some(cert), Some(key)) =
-                    (&settings.client_certificate, &settings.client_key)
-                {
-                    tls = tls.identity(tonic::transport::Identity::from_pem(cert, key));
-                }
-                channel = channel
-                    .tls_config(tls)
-                    .map_err(|_| "invalid OTLP gRPC TLS configuration")?;
-            }
-            let mut metadata = tonic::metadata::MetadataMap::new();
-            for (key, value) in &settings.headers {
-                metadata.insert(
-                    tonic::metadata::MetadataKey::<tonic::metadata::Ascii>::from_bytes(
-                        key.as_bytes(),
-                    )
-                    .map_err(|_| "invalid OTLP metadata name")?,
-                    value.parse().map_err(|_| "invalid OTLP metadata value")?,
-                );
-            }
-            // Tonic's interceptor API fixes its error type to the SDK's large Status.
-            #[allow(clippy::result_large_err)]
-            let mut builder = opentelemetry_otlp::LogExporter::builder()
-                .with_tonic()
-                .with_channel(channel.connect_lazy())
-                .with_timeout(config.export_timeout)
-                .with_interceptor(move |mut request: tonic::Request<()>| {
-                    *request.metadata_mut() = metadata.clone();
-                    Ok(request)
-                });
-            if settings.gzip {
-                builder = builder.with_compression(opentelemetry_otlp::Compression::Gzip);
-            }
-            builder
-                .build()
-                .map_err(|_| "failed to configure OTLP gRPC Logs exporter")?
-        }
-        Protocol::HttpProtobuf => {
-            let mut headers = reqwest::header::HeaderMap::new();
-            for (key, value) in &settings.headers {
-                headers.insert(
-                    reqwest::header::HeaderName::from_bytes(key.as_bytes())
-                        .map_err(|_| "invalid OTLP header name")?,
-                    reqwest::header::HeaderValue::from_str(value)
-                        .map_err(|_| "invalid OTLP header value")?,
-                );
-            }
-            let mut client = reqwest::Client::builder()
-                .timeout(config.export_timeout)
-                .redirect(reqwest::redirect::Policy::none());
-            if let Some(cert) = &settings.certificate {
-                client = client.add_root_certificate(
-                    reqwest::Certificate::from_pem(cert)
-                        .map_err(|_| "invalid OTLP CA certificate")?,
-                );
-            }
-            if let (Some(cert), Some(key)) = (&settings.client_certificate, &settings.client_key) {
-                let mut pem = cert.clone();
-                pem.push(b'\n');
-                pem.extend(key);
-                client = client.identity(
-                    reqwest::Identity::from_pem(&pem)
-                        .map_err(|_| "invalid OTLP client identity")?,
-                );
-            }
-            opentelemetry_otlp::LogExporter::builder()
-                .with_http()
-                .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-                .with_endpoint(config.endpoint.clone())
-                .with_timeout(config.export_timeout)
-                .with_http_client(HttpClient {
-                    inner: client
-                        .build()
-                        .map_err(|_| "failed to configure OTLP HTTP client")?,
-                    headers,
-                })
-                .build()
-                .map_err(|_| "failed to configure OTLP HTTP Logs exporter")?
-        }
-    };
-    exporter.set_resource(&resource);
-    Ok(exporter)
+// An explicit rejection ends this request. A later data batch can announce the same context
+// again with the original logical identity, so record the rejection as an attempt only.
+#[derive(Default)]
+enum ContextAttempt {
+    #[default]
+    Initial,
+    OnData,
+    Complete,
 }
-async fn export(
-    exporter: &opentelemetry_otlp::LogExporter,
-    config: &Config,
-    records: &[&Entry],
-) -> Result<(), ()> {
-    let refs: Vec<_> = records.iter().map(|entry| (&entry.0, &entry.1)).collect();
-    tokio::time::timeout(config.export_timeout, exporter.export(LogBatch::new(&refs)))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
-}
-// Context is immutable for this exporter. A successful submission is not proof of
-// collector acceptance, but durable receiver lookup means healthy batches need no replay.
+
+#[derive(Default)]
 struct ContextExport {
-    pending: bool,
-    submitted: bool,
+    attempt: ContextAttempt,
+    acknowledged: bool,
 }
 
 async fn flush(
-    exporter: &opentelemetry_otlp::LogExporter,
-    config: &Config,
+    exporter: &mut Exporter,
     context: &Entry,
     batch: &mut Vec<Entry>,
     health: &Health,
     context_export: &mut ContextExport,
 ) {
-    // Once submitted, idle ticks do no network work. Following an export failure,
-    // replay context only when there is another data batch that needs it.
-    if batch.is_empty() && context_export.submitted {
+    if batch.is_empty() && !matches!(context_export.attempt, ContextAttempt::Initial) {
         return;
     }
     let mut available = true;
-    if context_export.pending {
-        match export(exporter, config, &[context]).await {
-            Ok(()) => {
-                context_export.pending = false;
-                context_export.submitted = true;
+    if !matches!(context_export.attempt, ContextAttempt::Complete) {
+        match exporter.export(std::slice::from_ref(context)).await {
+            Ok(outcome @ (Outcome::Full | Outcome::Warning)) => {
+                if matches!(outcome, Outcome::Warning) {
+                    health.export_warning();
+                }
+                context_export.attempt = ContextAttempt::Complete;
+                if !context_export.acknowledged {
+                    health.unconfirmed(0, 1);
+                    context_export.acknowledged = true;
+                }
             }
-            Err(()) => {
+            Ok(Outcome::Rejected(count)) => {
+                health.export_rejected(0, count);
+                context_export.attempt = ContextAttempt::OnData;
+                available = context_export.acknowledged;
+            }
+            Err(error) => {
                 health.export_error();
-                available = false;
+                if matches!(error, ExportError::Failed) {
+                    context_export.attempt = ContextAttempt::OnData;
+                    available = context_export.acknowledged;
+                } else {
+                    available = false;
+                }
             }
         }
     }
-    let mut groups: [Vec<Entry>; 10] = std::array::from_fn(|_| Vec::new());
+    let mut groups: [Vec<Entry>; EVENT_NAMES.len()] = std::array::from_fn(|_| Vec::new());
     for record in batch.drain(..) {
         if let Some(index) = record
             .0
@@ -359,7 +244,7 @@ async fn flush(
             .and_then(|name| EVENT_NAMES.iter().position(|n| *n == name))
             && let Some(group) = groups.get_mut(index)
         {
-            group.push(record)
+            group.push(record);
         }
     }
     for (index, group) in groups
@@ -367,24 +252,34 @@ async fn flush(
         .enumerate()
         .filter(|(_, group)| !group.is_empty())
     {
+        let count = group.len() as u64;
         if !available {
-            health.dropped(index, group.len() as u64);
+            health.dropped(index, count);
             continue;
         }
-        match export(exporter, config, &group.iter().collect::<Vec<_>>()).await {
-            Ok(()) => health.unconfirmed(index, group.len() as u64),
-            Err(()) => {
+        match exporter.export(group).await {
+            Ok(Outcome::Full) => health.unconfirmed(index, count),
+            Ok(Outcome::Warning) => {
+                health.export_warning();
+                health.unconfirmed(index, count);
+            }
+            Ok(Outcome::Rejected(rejected)) => {
+                health.export_rejected(index, rejected);
+                health.dropped(index, rejected);
+                health.unconfirmed(index, count - rejected);
+            }
+            Err(error) => {
                 health.export_error();
-                health.dropped(index, group.len() as u64);
-                available = false;
-                context_export.pending = true;
+                health.dropped(index, count);
+                available = !matches!(error, ExportError::Unavailable);
+                context_export.attempt = ContextAttempt::OnData;
             }
         }
     }
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
-    exporter: opentelemetry_otlp::LogExporter,
+    mut exporter: Exporter,
     config: Config,
     mut receiver: mpsc::Receiver<Entry>,
     context: Entry,
@@ -394,25 +289,21 @@ pub(crate) async fn run(
     done: Arc<AtomicBool>,
 ) {
     let mut batch = Vec::with_capacity(config.batch_size);
-    let mut context_export = ContextExport {
-        pending: true,
-        submitted: false,
-    };
+    let mut context_export = ContextExport::default();
     let mut interval = tokio::time::interval(config.flush_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _=stop.notified()=>{receiver.close();break},
-            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {flush(&exporter,&config,&context,&mut batch,&health,&mut context_export).await}},None=>break},
-            _=interval.tick()=>{flush(&exporter,&config,&context,&mut batch,&health,&mut context_export).await;}
+            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {flush(&mut exporter,&context,&mut batch,&health,&mut context_export).await}},None=>break},
+            _=interval.tick()=>{flush(&mut exporter,&context,&mut batch,&health,&mut context_export).await;}
         }
     }
     while let Some(record) = receiver.recv().await {
         batch.push(record);
         if batch.len() >= config.batch_size {
             flush(
-                &exporter,
-                &config,
+                &mut exporter,
                 &context,
                 &mut batch,
                 &health,
@@ -422,23 +313,17 @@ pub(crate) async fn run(
         }
     }
     // Even immediate shutdown before the first tick must attempt the initial context.
-    if !batch.is_empty() || !context_export.submitted {
-        flush(
-            &exporter,
-            &config,
-            &context,
-            &mut batch,
-            &health,
-            &mut context_export,
-        )
-        .await;
+    flush(
+        &mut exporter,
+        &context,
+        &mut batch,
+        &health,
+        &mut context_export,
+    )
+    .await;
+    if !context_export.acknowledged {
+        health.dropped(0, 1);
     }
-    if context_export.submitted {
-        health.unconfirmed(0, 1)
-    } else {
-        health.dropped(0, 1)
-    }
-    let _ = exporter.shutdown_with_timeout(config.export_timeout);
     done.store(true, Ordering::Release);
     finished.notify_waiters();
 }
@@ -466,12 +351,5 @@ pub(crate) fn request(
         .iter()
         .map(|record| context(&logger, record))
         .collect();
-    let refs: Vec<_> = entries.iter().map(|entry| (&entry.0, &entry.1)).collect();
-    opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest {
-        resource_logs:
-            opentelemetry_proto::transform::logs::tonic::group_logs_by_resource_and_scope(
-                LogBatch::new(&refs),
-                &(&resource).into(),
-            ),
-    }
+    otlp::request(&(&resource).into(), &entries)
 }

@@ -48,14 +48,14 @@ static GENERATED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::
 static DROPPED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
     metrics::try_create_int_counter_vec(
         "pq_measurement_dropped_total",
-        "PQ records lost at admission or during failed/timed-out export",
+        "Logical PQ records terminally discarded locally or rejected by the collector",
         &["event"],
     )
 });
 static UNCONFIRMED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
     metrics::try_create_int_counter_vec(
         "pq_measurement_export_unconfirmed_total",
-        "SDK-successful submissions without per-record/partial-rejection acknowledgement",
+        "PQ records acknowledged without rejection, with durable delivery unconfirmed",
         &["event"],
     )
 });
@@ -70,6 +70,20 @@ static EXPORT_ERRORS: LazyLock<metrics::Result<metrics::IntCounter>> = LazyLock:
     metrics::try_create_int_counter(
         "pq_measurement_export_errors_total",
         "PQ export requests failing or exceeding their timeout",
+    )
+});
+
+static EXPORT_REJECTED: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
+    metrics::try_create_int_counter_vec(
+        "pq_measurement_export_rejected_total",
+        "PQ record submissions rejected in valid OTLP partial-success responses",
+        &["event"],
+    )
+});
+static EXPORT_WARNINGS: LazyLock<metrics::Result<metrics::IntCounter>> = LazyLock::new(|| {
+    metrics::try_create_int_counter(
+        "pq_measurement_export_warnings_total",
+        "PQ export requests acknowledged with a warning and zero rejected records",
     )
 });
 
@@ -190,9 +204,7 @@ impl Config {
         config.validate()?;
         Ok(config)
     }
-    /// Explicit gRPC configuration for embedders/tests. This constructor does not parse the
-    /// environment, but the pinned SDK still reads compression settings when building an
-    /// uncompressed exporter; leave those variables unset for deterministic tests.
+    /// Explicit gRPC configuration for embedders and tests, independent of the environment.
     pub fn new(
         endpoint: impl Into<String>,
         node_id: impl Into<String>,
@@ -242,12 +254,14 @@ pub struct FamilyCounters {
     pub dropped: u64,
     pub export_unconfirmed: u64,
     pub summary_evictions: u64,
+    pub export_rejected: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct Counters {
     pub families: Vec<(&'static str, FamilyCounters)>,
     pub export_errors: u64,
+    pub export_warnings: u64,
     pub queue_depth: usize,
 }
 
@@ -257,15 +271,28 @@ struct FamilyAtomic {
     dropped: AtomicU64,
     unconfirmed: AtomicU64,
     evicted: AtomicU64,
+    rejected: AtomicU64,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Health {
     families: [FamilyAtomic; 10],
     export_errors: AtomicU64,
+    export_warnings: AtomicU64,
 }
 
 impl Health {
+    fn initialize_metrics() {
+        for name in EVENT_NAMES {
+            let _ = metrics::get_int_counter(&GENERATED, &[name]);
+            let _ = metrics::get_int_counter(&DROPPED, &[name]);
+            let _ = metrics::get_int_counter(&UNCONFIRMED, &[name]);
+            let _ = metrics::get_int_counter(&EXPORT_REJECTED, &[name]);
+        }
+        let _ = LazyLock::force(&EXPORT_ERRORS);
+        let _ = LazyLock::force(&EXPORT_WARNINGS);
+    }
+
     pub(crate) fn unconfirmed(&self, index: usize, count: u64) {
         if let (Some(f), Some(name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
             f.unconfirmed.fetch_add(count, Ordering::Relaxed);
@@ -287,6 +314,16 @@ impl Health {
     pub(crate) fn export_error(&self) {
         self.export_errors.fetch_add(1, Ordering::Relaxed);
         metrics::inc_counter(&EXPORT_ERRORS);
+    }
+    pub(crate) fn export_rejected(&self, index: usize, count: u64) {
+        if let (Some(family), Some(name)) = (self.families.get(index), EVENT_NAMES.get(index)) {
+            family.rejected.fetch_add(count, Ordering::Relaxed);
+            metrics::inc_counter_vec_by(&EXPORT_REJECTED, &[name], count);
+        }
+    }
+    pub(crate) fn export_warning(&self) {
+        self.export_warnings.fetch_add(1, Ordering::Relaxed);
+        metrics::inc_counter(&EXPORT_WARNINGS);
     }
 }
 
@@ -317,7 +354,7 @@ impl Recorder {
             .map_err(|_| "PQ measurement exporter requires a Tokio runtime")?;
         let process_id = uuid::Uuid::new_v4().to_string();
         let resource = transport::resource(&config, &process_id);
-        let client = transport::client(&config, resource.clone())?;
+        let client = transport::Exporter::new(&config, &resource)?;
         let (sender, receiver) = mpsc::channel(config.queue_capacity);
         let health = Arc::new(Health::default());
         let (provider, logger) = transport::provider(sender.clone(), health.clone(), resource);
@@ -352,6 +389,7 @@ impl Recorder {
                     .into(),
             );
         }
+        Health::initialize_metrics();
         recorder.health.generated(0);
         tokio::spawn(transport::run(
             client,
@@ -492,11 +530,13 @@ impl Recorder {
                             dropped: f.dropped.load(Ordering::Relaxed),
                             export_unconfirmed: f.unconfirmed.load(Ordering::Relaxed),
                             summary_evictions: f.evicted.load(Ordering::Relaxed),
+                            export_rejected: f.rejected.load(Ordering::Relaxed),
                         },
                     )
                 })
                 .collect(),
             export_errors: self.health.export_errors.load(Ordering::Relaxed),
+            export_warnings: self.health.export_warnings.load(Ordering::Relaxed),
             queue_depth: self
                 .sender
                 .max_capacity()

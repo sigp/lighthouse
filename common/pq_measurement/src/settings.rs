@@ -143,21 +143,10 @@ impl ExportSettings {
             Some("gzip") => true,
             _ => return Err("OTLP Logs compression must be unset (uncompressed) or gzip".into()),
         };
-        if !gzip
-            && protocol == Protocol::Grpc
-            && [
-                "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
-                "OTEL_EXPORTER_OTLP_COMPRESSION",
-            ]
-            .iter()
-            .any(|name| raw_get(name).is_some_and(|value| value.is_empty()))
-        {
-            // The pinned SDK rereads compression and has no public explicit-uncompressed
-            // override. Do not mutate the process environment in a running multithreaded node.
-            return Err("the pinned gRPC SDK cannot accept an empty compression variable; unset it for uncompressed export".into());
-        }
         if gzip && protocol == Protocol::HttpProtobuf {
-            return Err("OTLP/HTTP gzip is unsupported by the pinned SDK; use grpc gzip or a local Collector".into());
+            return Err(
+                "OTLP/HTTP request gzip is unsupported; use grpc gzip or a local Collector".into(),
+            );
         }
         let timeout = match setting("TIMEOUT") {
             None => Duration::from_secs(10),
@@ -351,7 +340,6 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "NaN"),
             ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "zstd"),
             ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "none"),
-            ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", ""),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "broken"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "authorization=%zz"),
             ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "authorization=a%0Db"),
@@ -370,7 +358,7 @@ mod tests {
         assert!(parse(&[("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "/definitely/missing")]).is_err());
     }
     #[test]
-    fn empty_settings_use_standard_fallback_except_sdk_grpc_compression_limitation() {
+    fn empty_settings_use_standard_fallback() {
         let parsed = parse(&[
             ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", ""),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
@@ -390,6 +378,11 @@ mod tests {
         assert_eq!(parsed.timeout, Duration::from_millis(42));
         assert_eq!(parsed.service_name, "lighthouse-bn");
         assert_eq!(parsed.headers["authorization"], "Bearer test");
+        assert!(
+            !parse(&[("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "")])
+                .unwrap()
+                .gzip
+        );
         assert!(
             parse(&[
                 ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", ""),

@@ -8261,11 +8261,9 @@ dependencies = [
 name = "pq_measurement"
 version = "0.1.0"
 dependencies = [
- "bytes",
+ "flate2",
  "metrics",
  "opentelemetry",
- "opentelemetry-http",
- "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost 0.13.5",
@@ -10999,6 +10997,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tokio",
  "tokio-util",

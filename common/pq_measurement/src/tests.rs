@@ -7,7 +7,7 @@ use opentelemetry_proto::tonic::{
     common::v1::{AnyValue, KeyValue, any_value},
 };
 use serde_json::json;
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
@@ -268,8 +268,82 @@ struct Collector {
     metadata: Mutex<Vec<tonic::metadata::MetadataMap>>,
     fail: AtomicBool,
     stall: AtomicBool,
-    reject_receipts: AtomicBool,
-    fail_receipts: AtomicBool,
+    replies: Mutex<BTreeMap<&'static str, CollectorReply>>,
+    http_headers: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum CollectorReply {
+    #[default]
+    Full,
+    Partial(i64, &'static str),
+    GzipPartial,
+    Unavailable,
+    InvalidArgument,
+    Cancelled,
+    MalformedProtobuf,
+    Oversized,
+    Stall,
+    StallBody,
+}
+
+impl CollectorReply {
+    fn response(self) -> ExportLogsServiceResponse {
+        let partial_success = match self {
+            Self::Full => None,
+            Self::Partial(rejected_log_records, error_message) => Some(ExportLogsPartialSuccess {
+                rejected_log_records,
+                error_message: error_message.into(),
+            }),
+            Self::GzipPartial => Some(ExportLogsPartialSuccess {
+                rejected_log_records: 1,
+                error_message: "injected rejection in gzip response".into(),
+            }),
+            Self::Oversized => Some(ExportLogsPartialSuccess {
+                rejected_log_records: 0,
+                error_message: "a".repeat(4 * 1024 * 1024),
+            }),
+            Self::Unavailable
+            | Self::InvalidArgument
+            | Self::Cancelled
+            | Self::Stall
+            | Self::StallBody
+            | Self::MalformedProtobuf => {
+                unreachable!("handled by the transport")
+            }
+        };
+        ExportLogsServiceResponse { partial_success }
+    }
+}
+
+impl Collector {
+    fn set_reply(&self, event: &'static str, reply: CollectorReply) {
+        self.replies.lock().unwrap().insert(event, reply);
+    }
+
+    fn receive(&self, request: ExportLogsServiceRequest) -> CollectorReply {
+        let event = request
+            .resource_logs
+            .iter()
+            .flat_map(|r| &r.scope_logs)
+            .flat_map(|s| &s.log_records)
+            .next()
+            .map_or("", |r| r.event_name.as_str());
+        let reply = if self.stall.load(Ordering::Relaxed) {
+            CollectorReply::Stall
+        } else if self.fail.load(Ordering::Relaxed) {
+            CollectorReply::Unavailable
+        } else {
+            self.replies
+                .lock()
+                .unwrap()
+                .get(event)
+                .copied()
+                .unwrap_or_default()
+        };
+        self.requests.lock().unwrap().push(request);
+        reply
+    }
 }
 
 struct CollectorService(Arc<Collector>);
@@ -285,30 +359,16 @@ impl LogsService for CollectorService {
             .lock()
             .unwrap()
             .push(request.metadata().clone());
-        if self.0.stall.load(Ordering::Relaxed) {
-            std::future::pending::<()>().await;
+        let reply = self.0.receive(request.into_inner());
+        match reply {
+            CollectorReply::Unavailable => Err(Status::unavailable("injected outage")),
+            CollectorReply::InvalidArgument => {
+                Err(Status::invalid_argument("injected bad request"))
+            }
+            CollectorReply::Cancelled => Err(Status::cancelled("injected cancellation")),
+            CollectorReply::Stall => std::future::pending().await,
+            _ => Ok(Response::new(reply.response())),
         }
-        let request = request.into_inner();
-        let receipt = request
-            .resource_logs
-            .iter()
-            .flat_map(|r| &r.scope_logs)
-            .flat_map(|s| &s.log_records)
-            .any(|r| r.event_name == "pq.aggregate_received");
-        self.0.requests.lock().unwrap().push(request);
-        if self.0.fail.load(Ordering::Relaxed)
-            || (receipt && self.0.fail_receipts.load(Ordering::Relaxed))
-        {
-            return Err(Status::unavailable("injected outage"));
-        }
-        Ok(Response::new(ExportLogsServiceResponse {
-            partial_success: (receipt && self.0.reject_receipts.load(Ordering::Relaxed)).then(
-                || ExportLogsPartialSuccess {
-                    rejected_log_records: 1,
-                    error_message: "injected one-record rejection".into(),
-                },
-            ),
-        }))
     }
 }
 
@@ -372,14 +432,10 @@ async fn grpc_gzip_authentication_and_ambient_trace_isolation() {
     }
     assert!(recorder.shutdown(Duration::from_secs(2)).await);
     assert_eq!(recorder.snapshot().export_errors, 0);
-    assert!(
-        collector
-            .metadata
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|headers| headers.get("authorization").unwrap() == "Bearer test-token,decoded")
-    );
+    assert!(collector.metadata.lock().unwrap().iter().all(|headers| {
+        headers.get("authorization").unwrap() == "Bearer test-token,decoded"
+            && headers.get("grpc-encoding").unwrap() == "gzip"
+    }));
     let records: Vec<_> = collector
         .requests
         .lock()
@@ -429,54 +485,120 @@ async fn stalled_sdk_export_obeys_bounded_shutdown_and_counts_loss() {
     let _ = stop.send(());
 }
 
-#[tokio::test]
-async fn http_protobuf_exports_real_sdk_payload_and_validated_authentication() {
+async fn serve_http_request(mut socket: tokio::net::TcpStream, service: Arc<Collector>) {
     use prost::Message;
+    use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut bytes = Vec::new();
+    let header_end = loop {
+        let mut buffer = [0; 4096];
+        let count = socket.read(&mut buffer).await.unwrap();
+        // A connection cancelled before it writes headers carries no export request.
+        if count == 0 {
+            return;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        assert!(bytes.len() <= 2 * 1024 * 1024);
+        if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+    let content_length: usize = headers
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length: ")
+                .map(str::to_owned)
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(content_length <= 2 * 1024 * 1024);
+    while bytes.len() < header_end + content_length {
+        let mut buffer = [0; 4096];
+        let count = socket.read(&mut buffer).await.unwrap();
+        assert!(count > 0);
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    service.http_headers.lock().unwrap().push(headers);
+    let request =
+        ExportLogsServiceRequest::decode(&bytes[header_end..header_end + content_length]).unwrap();
+    let reply = service.receive(request);
+    let (status, body) = match reply {
+        CollectorReply::Stall => return std::future::pending().await,
+        CollectorReply::Cancelled => return,
+        CollectorReply::Unavailable => ("503 Service Unavailable", vec![]),
+        CollectorReply::InvalidArgument => ("400 Bad Request", vec![]),
+        CollectorReply::MalformedProtobuf => ("200 OK", vec![0x0a, 0xff]),
+        CollectorReply::StallBody => {
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 2\r\n\r\n").await.unwrap();
+            return std::future::pending().await;
+        }
+        _ => ("200 OK", reply.response().encode_to_vec()),
+    };
+    let (encoding_header, body) = if matches!(
+        reply,
+        CollectorReply::GzipPartial | CollectorReply::Oversized
+    ) {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&body).unwrap();
+        ("Content-Encoding: gzip\r\n", gzip.finish().unwrap())
+    } else {
+        ("", body)
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\n{encoding_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+    if let Err(error) = socket.write_all(&body).await {
+        // The bounded client can close an oversized response before the socket write completes.
+        assert!(matches!(reply, CollectorReply::Oversized), "{error}");
+    }
+}
+
+async fn http_collector() -> (String, Arc<Collector>, tokio::sync::oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/custom/logs", listener.local_addr().unwrap());
-    let received = Arc::new(Mutex::new(Vec::<(String, ExportLogsServiceRequest)>::new()));
-    let captured = received.clone();
+    let service = Arc::new(Collector::default());
+    let clone = service.clone();
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    tokio::spawn(async move {
+        let mut requests = tokio::task::JoinSet::new();
         loop {
-            let (mut socket, _) = tokio::select! { _ = &mut stopped => break, accept = listener.accept() => accept.unwrap() };
-            let mut bytes = Vec::new();
-            let header_end = loop {
-                let mut buffer = [0; 4096];
-                let count = socket.read(&mut buffer).await.unwrap();
-                assert!(count > 0);
-                bytes.extend_from_slice(&buffer[..count]);
-                assert!(bytes.len() <= 2 * 1024 * 1024);
-                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                    break index + 4;
+            tokio::select! {
+                _ = &mut stopped => break,
+                accept = listener.accept() => {
+                    let (socket, _) = accept.unwrap();
+                    requests.spawn(serve_http_request(socket, clone.clone()));
                 }
-            };
-            let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
-            let content_length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .map(str::to_owned)
-                })
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(content_length <= 2 * 1024 * 1024);
-            while bytes.len() < header_end + content_length {
-                let mut buffer = [0; 4096];
-                let count = socket.read(&mut buffer).await.unwrap();
-                assert!(count > 0);
-                bytes.extend_from_slice(&buffer[..count]);
+                Some(result) = requests.join_next() => result.unwrap(),
             }
-            let request =
-                ExportLogsServiceRequest::decode(&bytes[header_end..header_end + content_length])
-                    .unwrap();
-            captured.lock().unwrap().push((headers, request));
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
         }
     });
+    (endpoint, service, stop)
+}
+
+async fn otlp_collector(
+    protocol: Protocol,
+) -> (Config, Arc<Collector>, tokio::sync::oneshot::Sender<()>) {
+    let (endpoint, service, stop) = match protocol {
+        Protocol::Grpc => collector().await,
+        Protocol::HttpProtobuf => http_collector().await,
+    };
+    let mut config = config("http://127.0.0.1:1");
+    config.endpoint = endpoint.clone();
+    config.settings.endpoint = endpoint;
+    config.settings.protocol = protocol;
+    config.export_timeout = Duration::from_millis(250);
+    (config, service, stop)
+}
+
+#[tokio::test]
+async fn http_protobuf_exports_real_sdk_payload_and_validated_authentication() {
+    let (endpoint, received, stop) = http_collector().await;
     let values = std::collections::BTreeMap::from([
         ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", endpoint.as_str()),
         ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
@@ -515,13 +637,17 @@ async fn http_protobuf_exports_real_sdk_payload_and_validated_authentication() {
         1
     );
     {
-        let requests = received.lock().unwrap();
+        let requests = received.requests.lock().unwrap();
+        let headers = received.http_headers.lock().unwrap();
         assert!(!requests.is_empty());
-        for (headers, request) in requests.iter() {
+        assert_eq!(headers.len(), requests.len());
+        for headers in headers.iter() {
             assert!(headers.starts_with("POST /custom/logs HTTP/1.1\r\n"));
             assert!(headers.contains("authorization: Bearer test,token\r\n"));
             assert!(headers.contains("x-pq-test: a+b=c\r\n"));
             assert!(headers.contains("content-type: application/x-protobuf\r\n"));
+        }
+        for request in requests.iter() {
             for record in reconstruct(request) {
                 assert_eq!(record["process_id"], recorder.process_id());
                 assert_eq!(record["service_name"], "lighthouse-bn");
@@ -539,7 +665,6 @@ async fn http_protobuf_exports_real_sdk_payload_and_validated_authentication() {
         }
     }
     let _ = stop.send(());
-    server.await.unwrap();
 }
 
 async fn wait_until(condition: impl Fn() -> bool) {
@@ -617,14 +742,14 @@ async fn failed_data_export_replays_context_before_next_batch_and_preserves_acco
     };
     emit();
     wait_until(|| family(&recorder, "pq.aggregate_received").export_unconfirmed == 1).await;
-    collector.fail_receipts.store(true, Ordering::Relaxed);
+    collector.set_reply("pq.aggregate_received", CollectorReply::Unavailable);
     emit();
     wait_until(|| family(&recorder, "pq.aggregate_received").dropped == 1).await;
     let requests = collector.requests.lock().unwrap().len();
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Context already reached the collector once; an outage alone needs no idle replay.
     assert_eq!(collector.requests.lock().unwrap().len(), requests);
-    collector.fail_receipts.store(false, Ordering::Relaxed);
+    collector.set_reply("pq.aggregate_received", CollectorReply::Full);
     emit();
     // Recovery must also work while draining the last queued records at shutdown.
     assert!(recorder.shutdown(Duration::from_secs(2)).await);
@@ -670,8 +795,7 @@ async fn grpc_export_survives_outage_preserves_identity_and_structured_data() {
     let (endpoint, collector, stop) = collector().await;
     collector.fail.store(true, Ordering::Relaxed);
     let recorder = Recorder::start(config(&endpoint)).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(recorder.snapshot().export_errors > 0);
+    wait_until(|| recorder.snapshot().export_errors > 0).await;
     collector.fail.store(false, Ordering::Relaxed);
     let received = recorder.point();
     let attempt = recorder.reference();
@@ -712,41 +836,292 @@ async fn grpc_export_survives_outage_preserves_identity_and_structured_data() {
     let _ = stop.send(());
 }
 
-#[tokio::test]
-async fn sdk_partial_rejection_is_explicitly_unconfirmed_without_retry() {
-    let (endpoint, collector, stop) = collector().await;
-    collector.reject_receipts.store(true, Ordering::Relaxed);
-    let recorder = Recorder::start(config(&endpoint)).unwrap();
+fn emit_sample(recorder: &Recorder, event: &'static str) {
+    assert!(recorder.emit(
+        event,
+        &recorder.point(),
+        Mode::Production,
+        json!({"example":true})
+    ));
+}
+
+#[derive(Clone, Copy)]
+struct ExpectedExport {
+    rejected: u64,
+    discarded: u64,
+    failures: u64,
+    warnings: u64,
+    skip_following: bool,
+}
+
+const CLEAN_EXPORT: ExpectedExport = ExpectedExport {
+    rejected: 0,
+    discarded: 0,
+    failures: 0,
+    warnings: 0,
+    skip_following: false,
+};
+
+async fn check_export_reply(protocol: Protocol, reply: CollectorReply, expected: ExpectedExport) {
+    let (mut config, collector, _stop) = otlp_collector(protocol).await;
+    config.flush_interval = Duration::from_secs(60);
+    config.batch_size = 4;
+    collector.set_reply("pq.aggregate_received", reply);
+    let recorder = Recorder::start(config).unwrap();
+    wait_until(|| family(&recorder, "pq.context").export_unconfirmed == 1).await;
     for _ in 0..3 {
-        recorder.emit(
-            "pq.aggregate_received",
-            &recorder.point(),
-            Mode::Production,
-            json!({"receipt":true}),
-        );
+        emit_sample(&recorder, "pq.aggregate_received");
     }
+    emit_sample(&recorder, "pq.aggregate_processed");
     assert!(recorder.shutdown(Duration::from_secs(2)).await);
-    assert_eq!(family(&recorder, "pq.aggregate_received").generated, 3);
-    assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 0);
+    let observed = family(&recorder, "pq.aggregate_received");
+    assert_eq!(observed.generated, 3);
+    assert_eq!(observed.export_rejected, expected.rejected);
+    assert_eq!(observed.dropped, expected.discarded);
+    assert_eq!(observed.export_unconfirmed, 3 - expected.discarded);
+    assert_eq!(recorder.snapshot().export_errors, expected.failures);
+    assert_eq!(recorder.snapshot().export_warnings, expected.warnings);
+
+    let processed = family(&recorder, "pq.aggregate_processed");
+    assert_eq!(processed.generated, 1);
+    assert_eq!(processed.dropped, u64::from(expected.skip_following));
     assert_eq!(
-        family(&recorder, "pq.aggregate_received").export_unconfirmed,
-        3
+        processed.export_unconfirmed,
+        u64::from(!expected.skip_following)
     );
-    let records: Vec<_> = collector
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(reconstruct)
-        .collect();
-    assert_eq!(
-        records
+
+    let requests = collector.requests.lock().unwrap();
+    assert_eq!(requests.len(), if expected.skip_following { 2 } else { 3 });
+    let receipts = reconstruct(&requests[1]);
+    assert_eq!(receipts.len(), 3);
+    for (offset, record) in receipts.iter().enumerate() {
+        assert_eq!(record["event_name"], "pq.aggregate_received");
+        assert_eq!(record["event_seq"], offset + 1);
+        assert_eq!(record["process_id"], recorder.process_id());
+    }
+    if !expected.skip_following {
+        let processed = reconstruct(&requests[2]);
+        assert_eq!(processed[0]["event_name"], "pq.aggregate_processed");
+        assert_eq!(processed[0]["event_seq"], 4);
+    }
+}
+
+#[tokio::test]
+async fn grpc_and_http_acknowledgements_count_only_the_rejected_records_without_retry() {
+    for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+        for (reply, expected) in [
+            (CollectorReply::Full, CLEAN_EXPORT),
+            (CollectorReply::Partial(0, ""), CLEAN_EXPORT),
+            (
+                CollectorReply::Partial(0, "injected warning"),
+                ExpectedExport {
+                    warnings: 1,
+                    ..CLEAN_EXPORT
+                },
+            ),
+            (
+                CollectorReply::Partial(1, "injected mixed admission"),
+                ExpectedExport {
+                    rejected: 1,
+                    discarded: 1,
+                    ..CLEAN_EXPORT
+                },
+            ),
+            (
+                CollectorReply::Partial(3, "injected all rejected"),
+                ExpectedExport {
+                    rejected: 3,
+                    discarded: 3,
+                    ..CLEAN_EXPORT
+                },
+            ),
+        ] {
+            check_export_reply(protocol, reply, expected).await;
+        }
+    }
+    check_export_reply(
+        Protocol::HttpProtobuf,
+        CollectorReply::GzipPartial,
+        ExpectedExport {
+            rejected: 1,
+            discarded: 1,
+            ..CLEAN_EXPORT
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_and_http_export_failures_keep_call_and_record_counts_distinct() {
+    const FAILED_EXPORT: ExpectedExport = ExpectedExport {
+        discarded: 3,
+        failures: 1,
+        ..CLEAN_EXPORT
+    };
+    for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+        for reply in [
+            CollectorReply::Partial(-1, "negative rejections"),
+            CollectorReply::Partial(4, "more rejections than records"),
+            CollectorReply::InvalidArgument,
+            CollectorReply::Oversized,
+        ] {
+            check_export_reply(protocol, reply, FAILED_EXPORT).await;
+        }
+        for reply in [
+            CollectorReply::Unavailable,
+            CollectorReply::Cancelled,
+            CollectorReply::Stall,
+        ] {
+            check_export_reply(
+                protocol,
+                reply,
+                ExpectedExport {
+                    skip_following: true,
+                    ..FAILED_EXPORT
+                },
+            )
+            .await;
+        }
+    }
+    check_export_reply(
+        Protocol::HttpProtobuf,
+        CollectorReply::MalformedProtobuf,
+        FAILED_EXPORT,
+    )
+    .await;
+    check_export_reply(
+        Protocol::HttpProtobuf,
+        CollectorReply::StallBody,
+        ExpectedExport {
+            skip_following: true,
+            ..FAILED_EXPORT
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_and_http_rejected_context_reannounces_only_on_future_data_with_same_identity() {
+    for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+        let (config, collector, _stop) = otlp_collector(protocol).await;
+        let idle = config.flush_interval * 3;
+        collector.set_reply("pq.context", CollectorReply::Partial(1, "rejected context"));
+        let recorder = Recorder::start(config).unwrap();
+        wait_until(|| family(&recorder, "pq.context").export_rejected == 1).await;
+        tokio::time::sleep(idle).await;
+        assert_eq!(collector.requests.lock().unwrap().len(), 1);
+        assert_eq!(family(&recorder, "pq.context").export_unconfirmed, 0);
+
+        emit_sample(&recorder, "pq.aggregate_received");
+        wait_until(|| family(&recorder, "pq.aggregate_received").dropped == 1).await;
+        assert_eq!(collector.requests.lock().unwrap().len(), 2);
+        assert_eq!(family(&recorder, "pq.context").export_rejected, 2);
+        assert_eq!(family(&recorder, "pq.context").dropped, 0);
+
+        collector.set_reply("pq.context", CollectorReply::Partial(0, "context warning"));
+        emit_sample(&recorder, "pq.aggregate_received");
+        wait_until(|| family(&recorder, "pq.aggregate_received").export_unconfirmed == 1).await;
+        assert_eq!(family(&recorder, "pq.context").export_unconfirmed, 1);
+        assert_eq!(recorder.snapshot().export_warnings, 1);
+        assert_eq!(recorder.snapshot().export_errors, 0);
+
+        collector.set_reply("pq.aggregate_received", CollectorReply::Unavailable);
+        emit_sample(&recorder, "pq.aggregate_received");
+        wait_until(|| family(&recorder, "pq.aggregate_received").dropped == 2).await;
+        collector.set_reply("pq.aggregate_received", CollectorReply::Full);
+        collector.set_reply("pq.context", CollectorReply::Partial(1, "rejected replay"));
+        emit_sample(&recorder, "pq.aggregate_received");
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+
+        let context = family(&recorder, "pq.context");
+        assert_eq!(context.generated, 1);
+        assert_eq!(context.export_rejected, 3);
+        assert_eq!(context.dropped, 0);
+        assert_eq!(context.export_unconfirmed, 1);
+        assert_eq!(recorder.snapshot().export_errors, 1);
+
+        let receipts = family(&recorder, "pq.aggregate_received");
+        assert_eq!(receipts.generated, 4);
+        assert_eq!(receipts.dropped, 2);
+        assert_eq!(receipts.export_unconfirmed, 2);
+        assert_eq!(receipts.export_rejected, 0);
+
+        let requests = collector.requests.lock().unwrap();
+        assert_eq!(requests.len(), 7);
+        for index in [1, 2, 5] {
+            assert_eq!(requests[0], requests[index]);
+        }
+        assert_eq!(reconstruct(&requests[0])[0]["event_seq"], 0);
+        assert_eq!(reconstruct(&requests[3])[0]["event_seq"], 2);
+        assert_eq!(reconstruct(&requests[4])[0]["event_seq"], 3);
+        assert_eq!(reconstruct(&requests[6])[0]["event_seq"], 4);
+    }
+}
+
+#[tokio::test]
+async fn grpc_and_http_unacknowledged_context_counts_one_terminal_drop() {
+    for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+        let (config, collector, _stop) = otlp_collector(protocol).await;
+        collector.set_reply("pq.context", CollectorReply::Partial(1, "rejected context"));
+        let recorder = Recorder::start(config).unwrap();
+        wait_until(|| family(&recorder, "pq.context").export_rejected == 1).await;
+        emit_sample(&recorder, "pq.aggregate_received");
+        wait_until(|| family(&recorder, "pq.context").export_rejected == 2).await;
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+
+        assert_eq!(collector.requests.lock().unwrap().len(), 2);
+        let context = family(&recorder, "pq.context");
+        assert_eq!(context.generated, 1);
+        assert_eq!(context.export_rejected, 2);
+        assert_eq!(context.export_unconfirmed, 0);
+        assert_eq!(context.dropped, 1);
+        assert_eq!(recorder.snapshot().export_errors, 0);
+    }
+}
+
+#[tokio::test]
+async fn exporter_health_initializes_registered_series_at_startup() {
+    let (config, _collector, _stop) = otlp_collector(Protocol::Grpc).await;
+    let recorder = Recorder::start(config).unwrap();
+    let metrics = metrics::gather();
+    for name in [
+        "pq_measurement_generated_total",
+        "pq_measurement_dropped_total",
+        "pq_measurement_export_unconfirmed_total",
+        "pq_measurement_export_rejected_total",
+    ] {
+        let metric = metrics
             .iter()
-            .filter(|r| r["event_name"] == "pq.aggregate_received")
-            .count(),
-        3
-    );
-    let _ = stop.send(());
+            .find(|metric| metric.get_name() == name)
+            .unwrap();
+        let mut events: Vec<_> = metric
+            .get_metric()
+            .iter()
+            .map(|series| series.get_label()[0].get_value())
+            .collect();
+        events.sort_unstable();
+        let mut expected = EVENT_NAMES;
+        expected.sort_unstable();
+        assert_eq!(events, expected, "{name}");
+        let unused_family = metric
+            .get_metric()
+            .iter()
+            .find(|series| series.get_label()[0].get_value() == "pq.validation_batch")
+            .unwrap();
+        assert_eq!(unused_family.get_counter().get_value(), 0.0, "{name}");
+    }
+    for name in [
+        "pq_measurement_export_errors_total",
+        "pq_measurement_export_warnings_total",
+    ] {
+        assert!(metrics.iter().any(|metric| metric.get_name() == name));
+    }
+    let unused_family = family(&recorder, "pq.validation_batch");
+    assert_eq!(unused_family.generated, 0);
+    assert_eq!(unused_family.dropped, 0);
+    assert_eq!(unused_family.export_unconfirmed, 0);
+    assert_eq!(unused_family.export_rejected, 0);
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
 }
 
 #[tokio::test]
