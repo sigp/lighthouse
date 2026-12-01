@@ -334,6 +334,15 @@ pub enum BlockError {
         bid_parent_root: Hash256,
         block_parent_root: Hash256,
     },
+    /// The bid builds on an empty parent but does not match the expected empty block hash.
+    ///
+    /// ## Peer scoring
+    ///
+    /// The block is invalid and the peer should be penalized.
+    EmptyParentPayloadHashMismatch {
+        bid_parent_block_hash: ExecutionBlockHash,
+        parent_latest_block_hash: ExecutionBlockHash,
+    },
     /// The slot of a Gloas data column sidecar does not match the slot of its bid.
     ///
     /// ## Peer scoring
@@ -394,12 +403,6 @@ impl From<AvailabilityCheckError> for BlockError {
 /// the execution payload.
 #[derive(Debug, IntoStaticStr)]
 pub enum ExecutionPayloadError {
-    /// There's no eth1 connection (mandatory after merge)
-    ///
-    /// ## Peer scoring
-    ///
-    /// As this is our fault, do not penalize the peer
-    NoExecutionConnection,
     /// Error occurred during engine_executePayload
     ///
     /// ## Peer scoring
@@ -443,8 +446,6 @@ impl ExecutionPayloadError {
         // always forced to consider here whether or not to penalize a peer when
         // we add a new error condition.
         match self {
-            // The peer has nothing to do with this error, do not penalize them.
-            ExecutionPayloadError::NoExecutionConnection => false,
             // The peer has nothing to do with this error, do not penalize them.
             ExecutionPayloadError::RequestFailed(_) => false,
             // An honest optimistic node may propagate blocks which are rejected by an EE, do not
@@ -945,16 +946,6 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_execution_request_list_lengths(parent_execution_requests)
                 .map_err(BlockError::PerBlockProcessingError)?;
-            let deposits_len = block.message().body().deposits().len();
-            if deposits_len > 0 {
-                return Err(BlockError::PerBlockProcessingError(
-                    BlockProcessingError::OperationListTooLong {
-                        kind: "deposits",
-                        length: deposits_len,
-                        max: 0,
-                    },
-                ));
-            }
         }
 
         // Do not gossip a block from a finalized slot.
@@ -988,14 +979,31 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let (parent_block, block) =
             verify_parent_block_and_envelope_are_known::<T>(&fork_choice_read_lock, block)?;
 
-        // [New in Gloas]: Verify bid.parent_block_root matches block.parent_root.
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid()
-            && bid.message().parent_block_root() != block.message().parent_root()
-        {
-            return Err(BlockError::BidParentRootMismatch {
-                bid_parent_root: bid.message().parent_block_root(),
-                block_parent_root: block.message().parent_root(),
-            });
+        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            // [New in Gloas]: Verify bid.parent_block_root matches block.parent_root.
+            if bid.message().parent_block_root() != block.message().parent_root() {
+                return Err(BlockError::BidParentRootMismatch {
+                    bid_parent_root: bid.message().parent_block_root(),
+                    block_parent_root: block.message().parent_root(),
+                });
+            }
+
+            // [New in Gloas:EIP7732]
+            // [REJECT] If the parent is not full, the bid builds on the parent's execution head.
+            //
+            // A pre-Gloas parent embeds its payload, so both hashes are that payload's hash, which
+            // the Gloas upgrade sets as `latest_block_hash`.
+            if let PayloadBlockHash::Hash(parent_full_payload_hash) = parent_block.block_hash()
+                && !block.is_parent_block_full(parent_full_payload_hash)
+                && let PayloadBlockHash::Hash(parent_latest_block_hash) =
+                    parent_block.head_payload_block_hash(proto_array::PayloadStatus::Empty)
+                && bid.message().parent_block_hash() != parent_latest_block_hash
+            {
+                return Err(BlockError::EmptyParentPayloadHashMismatch {
+                    bid_parent_block_hash: bid.message().parent_block_hash(),
+                    parent_latest_block_hash,
+                });
+            }
         }
 
         drop(fork_choice_read_lock);
@@ -1053,13 +1061,13 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let fork = proposer.fork;
 
         let signature_is_valid = {
-            let pubkey_cache = get_validator_pubkey_cache(chain)?;
-            let pubkey = pubkey_cache
+            let pubkeys = chain.head_pubkeys();
+            let pubkey = pubkeys
                 .get(block.message().proposer_index() as usize)
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             block.verify_signature(
                 Some(block_root),
-                pubkey,
+                &pubkey,
                 &fork,
                 chain.genesis_validators_root,
                 &chain.spec,
@@ -1221,11 +1229,11 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         } else {
             // Re-verify the proposer signature in isolation to attribute fault
             let pubkey = pubkey_cache
-                .get(block.message().proposer_index() as usize)
+                .get_for_state(&state, block.message().proposer_index() as usize)
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             if block.as_block().verify_signature(
                 Some(block_root),
-                pubkey,
+                &pubkey,
                 &state.fork(),
                 chain.genesis_validators_root,
                 &chain.spec,
@@ -2238,23 +2246,15 @@ fn get_signature_verifier<'a, T: BeaconChainTypes>(
     impl Fn(usize) -> Option<Cow<'a, PublicKey>> + Clone,
     impl Fn(&'a PublicKeyBytes) -> Option<Cow<'a, PublicKey>>,
 > {
-    let get_pubkey = move |validator_index| {
-        // Disallow access to any validator pubkeys that are not in the current beacon state.
-        if validator_index < state.validators().len() {
-            validator_pubkey_cache
-                .get(validator_index)
-                .map(Cow::Borrowed)
-        } else {
-            None
-        }
-    };
+    // The pubkey cache only holds finalized validators, so it can lag behind `state`. Keys for
+    // validators beyond the end of the cache are read from `state`, and validators that are not in
+    // `state` are rejected.
+    let get_pubkey =
+        move |validator_index| validator_pubkey_cache.get_for_state(state, validator_index);
 
-    let decompressor = move |pk_bytes| {
-        // Map compressed pubkey to validator index.
-        let validator_index = validator_pubkey_cache.get_index(pk_bytes)?;
-        // Map validator index to pubkey (respecting guard on unknown validators).
-        get_pubkey(validator_index)
-    };
+    // Use the cached key if `pk_bytes` belongs to a cached validator, otherwise decompress it.
+    let decompressor =
+        move |pk_bytes: &'a PublicKeyBytes| validator_pubkey_cache.get_or_decompress(pk_bytes);
 
     BlockSignatureVerifier::new(state, get_pubkey, decompressor, spec)
 }
@@ -2266,9 +2266,9 @@ pub fn verify_header_signature<T: BeaconChainTypes, Err: BlockBlobError>(
     chain: &BeaconChain<T>,
     header: &SignedBeaconBlockHeader,
 ) -> Result<(), Err> {
-    let proposer_pubkey = get_validator_pubkey_cache(chain)?
+    let pubkeys = chain.head_pubkeys();
+    let proposer_pubkey = pubkeys
         .get(header.message.proposer_index as usize)
-        .cloned()
         .ok_or(Err::unknown_validator_error(header.message.proposer_index))?;
     let fork = chain
         .spec

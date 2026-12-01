@@ -6,6 +6,7 @@ use crate::persisted_dht::{clear_dht, load_dht, persist_dht};
 use crate::status::status_message;
 use crate::subnet_service::{SubnetService, SubnetServiceMessage, Subscription};
 use crate::sync::SyncMessage;
+use beacon_chain::payload_envelope_verification::EnvelopeSource;
 use beacon_chain::{BeaconChain, BeaconChainTypes};
 use beacon_processor::{BeaconProcessorSend, DuplicateCache};
 use futures::channel::mpsc::Sender;
@@ -42,12 +43,12 @@ use strum::IntoStaticStr;
 use task_executor::ShutdownReason;
 use tokio::sync::mpsc;
 use tokio::time::Sleep;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{Span, debug, error, info, trace, warn};
 use typenum::Unsigned;
 use types::{
-    BlobSidecar, DataColumnSidecar, EthSpec, ForkContext, PartialDataColumn, SignedBeaconBlock,
-    SignedExecutionPayloadEnvelope, SubnetId, SyncCommitteeSubscription, SyncSubnetId,
-    ValidatorSubscription,
+    BlobSidecar, DataColumnSidecar, EthSpec, ForkContext, Hash256, PartialDataColumn,
+    SignedBeaconBlock, SignedExecutionPayloadEnvelope, SubnetId, SyncCommitteeSubscription,
+    SyncSubnetId, ValidatorSubscription,
 };
 
 mod tests;
@@ -94,6 +95,13 @@ pub enum NetworkMessage<E: EthSpec> {
     /// Publish partial data column sidecars via the partial gossipsub protocol.
     PublishPartialColumns {
         messages: Vec<PubsubPartialMessage<E>>,
+    },
+    /// Retrieve the custody columns of a block published via the HTTP API.
+    FetchBlockColumns {
+        block_root: Hash256,
+        block: Arc<SignedBeaconBlock<E>>,
+        /// The span of the publishing request, to trace the retrieval within.
+        span: Span,
     },
     /// Validates a received gossipsub message. This will propagate the message on the network.
     ValidationResult {
@@ -568,7 +576,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         self.handle_gossip(id, source, message, should_process);
                     }
                     _ => {
-                        // all else is handled by the router
+                        // everything else is dispatched straight to the beacon processor
                         self.handle_gossip(id, source, message, true);
                     }
                 }
@@ -680,6 +688,18 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             }
             NetworkMessage::PublishPartialColumns { messages } => {
                 self.libp2p.publish_partial(messages);
+            }
+            NetworkMessage::FetchBlockColumns {
+                block_root,
+                block,
+                span,
+            } => {
+                self.network_beacon_processor.spawn_fetch_block_columns(
+                    block_root,
+                    block,
+                    EnvelopeSource::Http,
+                    span,
+                );
             }
             NetworkMessage::ReportPeer {
                 peer_id,
@@ -1168,12 +1188,13 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             Response::BlocksByHead(_) => {
                 debug!("BlocksByHead response received but not requested by lighthouse");
             }
-            // Light client responses should not be received
+            // Lighthouse only serves light client requests and never issues them, so these
+            // responses should never be received.
             Response::LightClientBootstrap(_)
             | Response::LightClientOptimisticUpdate(_)
             | Response::LightClientFinalityUpdate(_)
             | Response::LightClientUpdatesByRange(_) => {
-                tracing::error!("Should not have reached this match bracket");
+                crit!(%peer_id, "Light client response received but not requested by lighthouse");
             }
         }
     }
@@ -1390,7 +1411,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         )
     }
 
-    /// Handle RPC messages.
+    /// Handle gossip messages.
     /// Note: `should_process` is currently only useful for the `Attestation` variant.
     /// if `should_process` is `false`, we only propagate the message on successful verification,
     /// else, we propagate **and** import into the beacon chain.
