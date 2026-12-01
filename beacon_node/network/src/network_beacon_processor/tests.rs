@@ -2909,6 +2909,134 @@ async fn test_data_columns_by_range_request_only_returns_requested_columns() {
     );
 }
 
+/// Test that DataColumnsByRange answers in `(slot, column_index)` order, without repeats, when the
+/// request lists its columns in another order.
+#[tokio::test]
+async fn test_data_columns_by_range_response_in_slot_and_column_order() {
+    if test_spec::<E>().fulu_fork_epoch.is_none() {
+        return;
+    };
+
+    let mut rig = TestRig::new(64).await;
+    let slot_count = 4;
+
+    let mut available_columns: Vec<u64> = rig
+        .chain
+        .custody_context
+        .sampling_columns_for_epoch(rig.chain.epoch().unwrap())
+        .to_vec();
+    available_columns.sort_unstable();
+
+    // Decreasing order, with one column twice.
+    let requested_columns = vec![
+        available_columns[2],
+        available_columns[0],
+        available_columns[2],
+    ];
+
+    rig.enqueue_data_columns_by_range_request(slot_count, requested_columns);
+
+    let mut received = Vec::new();
+
+    while let Some(next) = rig.network_rx.recv().await {
+        if let NetworkMessage::SendResponse {
+            peer_id: _,
+            response: Response::DataColumnsByRange(data_column),
+            inbound_request_id: _,
+        } = next
+        {
+            if let Some(column) = data_column {
+                received.push((column.slot(), *column.index()));
+            } else {
+                break;
+            }
+        } else {
+            panic!("unexpected message {:?}", next);
+        }
+    }
+
+    assert!(
+        !received.is_empty(),
+        "Should have received at least some data columns"
+    );
+    let mut expected = received.clone();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(received, expected);
+}
+
+/// Test that DataColumnsByRange keeps serving the columns the node custodied before a CGC
+/// increase for ranges custody backfill has not reached yet, and only refuses requests that
+/// need a column the node does not have there.
+#[tokio::test]
+async fn test_data_columns_by_range_during_cgc_backfill() {
+    if test_spec::<E>().fulu_fork_epoch.is_none() {
+        return;
+    };
+
+    let mut rig = TestRig::new(64).await;
+    let slot_count = 4;
+
+    let custody_columns = rig
+        .chain
+        .custody_context
+        .custody_columns_for_epoch(Some(Epoch::new(0)))
+        .to_vec();
+    let custodied_column = custody_columns[0];
+    let missing_column = (0..E::number_of_columns() as u64)
+        .find(|column| !custody_columns.contains(column))
+        .expect("a full node should not custody every column");
+
+    // Perform a CGC increase that takes effect next epoch and has not been backfilled.
+    let cgc_change = rig
+        .chain
+        .custody_context
+        .register_validators(vec![(42, 1337)], rig.chain.slot().unwrap())
+        .expect("should trigger a CGC increase");
+    assert_eq!(cgc_change.effective_epoch, rig.chain.epoch().unwrap() + 1);
+    assert!(cgc_change.new_custody_group_count > cgc_change.old_custody_group_count);
+    rig.chain.update_data_column_custody_info(Some(
+        cgc_change.effective_epoch.start_slot(E::slots_per_epoch()),
+    ));
+
+    // A column custodied before the increase is still served.
+    rig.enqueue_data_columns_by_range_request(slot_count, vec![custodied_column]);
+    let mut received_columns = 0;
+    while let Some(next) = rig.network_rx.recv().await {
+        if let NetworkMessage::SendResponse {
+            peer_id: _,
+            response: Response::DataColumnsByRange(data_column),
+            inbound_request_id: _,
+        } = next
+        {
+            if let Some(column) = data_column {
+                assert_eq!(*column.index(), custodied_column);
+                received_columns += 1;
+            } else {
+                break;
+            }
+        } else {
+            panic!("unexpected message {:?}", next);
+        }
+    }
+    assert!(
+        received_columns > 0,
+        "Should have received at least some data columns"
+    );
+
+    // A request that needs a column the node did not custody at that epoch is refused.
+    rig.enqueue_data_columns_by_range_request(slot_count, vec![custodied_column, missing_column]);
+    match rig.network_rx.recv().await.expect("a network message") {
+        NetworkMessage::SendErrorResponse { error, .. } => {
+            assert_matches!(
+                error,
+                lighthouse_network::rpc::RpcErrorResponse::ResourceUnavailable
+            );
+        }
+        other => panic!("expected SendErrorResponse, got {:?}", other),
+    }
+}
+
 /// Test that DataColumnsByRange does not return duplicate data columns for skip slots.
 ///
 /// When skip slots occur, `forwards_iter_block_roots` returns the same block root for
