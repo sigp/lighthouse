@@ -38,6 +38,7 @@ use validator_store::{
 };
 
 mod pq;
+mod pq_work;
 mod vrf_state;
 mod xmss_cache;
 mod xmss_cache_source;
@@ -519,6 +520,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                     .map_err(pq::pq_leaf_error)?,
                     block.signing_root(domain_hash),
                     None,
+                    validator_store::DutyValidity::CurrentSlot(block.slot()),
                 )
                 .await?;
             validator_metrics::inc_counter_vec(
@@ -958,6 +960,14 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
 
     fn register_pq_vrf_root(&self, pubkey: PublicKeyBytes, root: Hash256) -> bool {
         self.set_pq_vrf_root(pubkey, root)
+    }
+
+    fn set_pq_proposer_hints(&self, epoch: Epoch, duties: Vec<(Slot, PublicKeyBytes)>) {
+        self.update_pq_proposer_hints(epoch, duties);
+    }
+
+    fn is_pq_proposer(&self, pubkey: &PublicKeyBytes, slot: Slot) -> Option<bool> {
+        self.pq_proposer_hint(pubkey, slot)
     }
 
     async fn prepare_pq_vrf(&self, pubkey: PublicKeyBytes) {
@@ -1632,7 +1642,13 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         let leaf =
             slot_leaf_index(slot, LEAF_OFFSET_PAYLOAD_ENVELOPE).map_err(pq::pq_leaf_error)?;
         let signature = self
-            .sign_pq(pubkey, leaf, envelope.signing_root(domain), None)
+            .sign_pq(
+                pubkey,
+                leaf,
+                envelope.signing_root(domain),
+                None,
+                validator_store::DutyValidity::CurrentSlot(slot),
+            )
             .await?;
         Ok(types::SignedExecutionPayloadEnvelopePq {
             message: envelope,
@@ -1655,7 +1671,13 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         let leaf =
             slot_leaf_index(data.slot, LEAF_OFFSET_PTC_ATTESTER).map_err(pq::pq_leaf_error)?;
         let signature = self
-            .sign_pq(pubkey, leaf, data.signing_root(domain), None)
+            .sign_pq(
+                pubkey,
+                leaf,
+                data.signing_root(domain),
+                None,
+                validator_store::DutyValidity::CurrentSlot(data.slot),
+            )
             .await?;
         Ok(types::PayloadAttestationMessagePq {
             validator_index,
@@ -1680,7 +1702,13 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         let leaf =
             slot_leaf_index(slot, LEAF_OFFSET_PROPOSER_PREFERENCES).map_err(pq::pq_leaf_error)?;
         let signature = self
-            .sign_pq(pubkey, leaf, message.signing_root(domain), None)
+            .sign_pq(
+                pubkey,
+                leaf,
+                message.signing_root(domain),
+                None,
+                validator_store::DutyValidity::ThroughSlot(slot),
+            )
             .await?;
         Ok(types::SignedProposerPreferencesPq { message, signature })
     }

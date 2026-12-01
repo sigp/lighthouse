@@ -1,4 +1,5 @@
 use crate::duties_service::{DutiesService, DutyAndProof};
+use crate::pq_duty::{PqDuty, terminal_reason};
 use beacon_node_fallback::{
     ApiTopic, BeaconNodeFallback,
     beacon_head_monitor::{HeadEvent, head_event_or_deadline},
@@ -15,7 +16,9 @@ use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
 use tree_hash::TreeHash;
 use types::{AttestationData, ChainSpec, CommitteeIndex, EthSpec, Hash256, Slot};
-use validator_store::{AggregateAuthorization, AggregateToSign, AttestationToSign, ValidatorStore};
+use validator_store::{
+    AggregateAuthorization, AggregateToSign, AttestationToSign, DutyValidity, ValidatorStore,
+};
 
 fn aggregate_delay(to_next_slot: Duration, slot_duration: Duration, due: Duration) -> Duration {
     to_next_slot
@@ -263,6 +266,17 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
     ) -> Result<(), String> {
         let slot = self.slot_clock.now().ok_or("Failed to read slot clock")?;
 
+        let freshness = PqDuty::new(
+            self.chain_spec.fork_name_at_slot::<S::E>(slot) == types::ForkName::Pq,
+            DutyValidity::CurrentSlot(slot),
+            &self.slot_clock,
+            "attestation",
+        );
+        let freshness = &freshness;
+        freshness
+            .check(&self.slot_clock)
+            .map_err(|error| format!("{error:?}"))?;
+
         // Create and publish an `Attestation` for all validators only once
         // as the committee_index is not included in AttestationData post-Electra
         let attestation_duties: Vec<_> = self.duties_service.attesters(slot).into_iter().collect();
@@ -286,6 +300,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             match attestation_service
                 .beacon_nodes
                 .run_on_candidate_index(beacon_node_index, |beacon_node| async move {
+                    freshness
+                        .check(&self.slot_clock)
+                        .map_err(|error| format!("{error:?}"))?;
                     let _timer = validator_metrics::start_timer_vec(
                         &validator_metrics::ATTESTATION_SERVICE_TIMES,
                         &[validator_metrics::ATTESTATIONS_HTTP_GET],
@@ -334,6 +351,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             attestation_service
                 .beacon_nodes
                 .first_success(|beacon_node| async move {
+                    freshness
+                        .check(&self.slot_clock)
+                        .map_err(|error| format!("{error:?}"))?;
                     let _timer = validator_metrics::start_timer_vec(
                         &validator_metrics::ATTESTATION_SERVICE_TIMES,
                         &[validator_metrics::ATTESTATIONS_HTTP_GET],
@@ -348,6 +368,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                 .await
                 .map_err(|e| e.to_string())?
         };
+
+        freshness
+            .check(&self.slot_clock)
+            .map_err(|error| format!("{error:?}"))?;
 
         // PQ aggregate timers must not wait for the last local validator to finish signing.
         // The data is already known; proving is scheduled independently by the beacon node.
@@ -575,6 +599,16 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         validator_duties: &[DutyAndProof],
         attestation_data: AttestationData,
     ) -> Result<(), String> {
+        let freshness = PqDuty::new(
+            self.chain_spec.fork_name_at_slot::<S::E>(slot) == types::ForkName::Pq,
+            DutyValidity::CurrentSlot(slot),
+            &self.slot_clock,
+            "attestation",
+        );
+        let freshness = &freshness;
+        freshness
+            .check(&self.slot_clock)
+            .map_err(|error| format!("{error:?}"))?;
         let _attestations_timer = validator_metrics::start_timer_vec(
             &validator_metrics::ATTESTATION_SERVICE_TIMES,
             &[validator_metrics::ATTESTATIONS],
@@ -626,6 +660,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             return Ok(());
         }
 
+        freshness
+            .check(&self.slot_clock)
+            .map_err(|error| format!("{error:?}"))?;
         let attestation_stream = self.validator_store.sign_attestations(attestations_to_sign);
         tokio::pin!(attestation_stream);
 
@@ -635,7 +672,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
 
         // Publish each batch as it arrives from the stream.
         let mut received_non_empty_batch = false;
-        while let Some(result) = attestation_stream.next().await {
+        while let Some(result) = freshness
+            .wait(&self.slot_clock, attestation_stream.next())
+            .await
+            .map_err(|error| format!("{error:?}"))?
+        {
             match result {
                 Ok(batch) if !batch.is_empty() => {
                     received_non_empty_batch = true;
@@ -651,6 +692,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                     match self
                         .beacon_nodes
                         .request(ApiTopic::Attestations, |beacon_node| async move {
+                            freshness
+                                .check(&self.slot_clock)
+                                .map_err(|error| format!("{error:?}"))?;
                             let _timer = validator_metrics::start_timer_vec(
                                 &validator_metrics::ATTESTATION_SERVICE_TIMES,
                                 &[validator_metrics::ATTESTATIONS_HTTP_POST],
@@ -662,6 +706,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                                     fork_name,
                                 )
                                 .await
+                                .map_err(|error| format!("{error:?}"))
                         })
                         .instrument(info_span!("publish_attestations", count = published_count))
                         .await
@@ -727,9 +772,37 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             .chain_spec
             .fork_name_at_slot::<S::E>(attestation_data.slot);
 
+        let freshness = PqDuty::new(
+            fork_name == types::ForkName::Pq,
+            DutyValidity::CurrentSlot(attestation_data.slot),
+            &self.slot_clock,
+            "aggregate",
+        );
+        let freshness = &freshness;
+        let record_failure = |error: validator_store::Error<()>| {
+            let (outcome, reason, late) = terminal_reason(&error);
+            for duty in validator_duties {
+                if let Some(position) = duty.duty.aggregator_position {
+                    pq_measurement::duty::complete(
+                        &pq_measurement::duty::committee_key(
+                            attestation_data.slot.as_u64(),
+                            committee_index,
+                            position,
+                        ),
+                        outcome,
+                        reason,
+                        late,
+                    );
+                }
+            }
+            format!("{error:?}")
+        };
+        let record_failure = &record_failure;
+        freshness.check(&self.slot_clock).map_err(record_failure)?;
         let (aggregated_attestation, pq_proof) = self
             .beacon_nodes
             .first_success(|beacon_node| async move {
+                freshness.check(&self.slot_clock).map_err(record_failure)?;
                 let _timer = validator_metrics::start_timer_vec(
                     &validator_metrics::ATTESTATION_SERVICE_TIMES,
                     &[validator_metrics::AGGREGATES_HTTP_GET],
@@ -788,8 +861,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             })
             .instrument(info_span!("fetch_aggregate_attestation"))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| match freshness.check(&self.slot_clock) {
+                Err(expired) => record_failure(expired),
+                Ok(()) => error.to_string(),
+            })?;
 
+        freshness.check(&self.slot_clock).map_err(record_failure)?;
         // Build the batch of aggregates to sign.
         let aggregates_to_sign: Vec<_> = validator_duties
             .iter()
@@ -858,22 +935,23 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             };
 
         // Sign aggregates. Returns a stream of batches.
+        freshness.check(&self.slot_clock).map_err(record_failure)?;
         let aggregate_stream = self
             .validator_store
             .sign_aggregate_and_proofs(aggregates_to_sign);
         tokio::pin!(aggregate_stream);
 
         // Publish each batch as it arrives from the stream.
-        while let Some(result) = aggregate_stream.next().await {
+        while let Some(result) = freshness
+            .wait(&self.slot_clock, aggregate_stream.next())
+            .await
+            .map_err(record_failure)?
+        {
             match result {
                 Ok(batch) if !batch.is_empty() => {
                     let signed_aggregate_and_proofs = batch.as_slice();
                     for signed in signed_aggregate_and_proofs {
-                        if let Some(key) =
-                            unsigned_measurement_duties.remove(&signed.message().aggregator_index())
-                        {
-                            pq_measurement::duty::submitted(&key);
-                        }
+                        unsigned_measurement_duties.remove(&signed.message().aggregator_index());
                     }
                     let measurement_keys = if pq_measurement::global().is_some() {
                         validator_duties
@@ -891,11 +969,28 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                     } else {
                         Vec::new()
                     };
-                    let measurement = pq_measurement::handoff::encode(&measurement_keys);
+                    let measurement_keys = &measurement_keys;
+                    let measurement = pq_measurement::handoff::encode(measurement_keys);
                     let measurement_ref = measurement.as_deref();
                     match self
                         .beacon_nodes
                         .first_success(|beacon_node| async move {
+                            freshness.check(&self.slot_clock).map_err(record_failure)?;
+                            for signed in signed_aggregate_and_proofs {
+                                if let Some(duty) = validator_duties.iter().find(|duty| {
+                                    duty.duty.validator_index == signed.message().aggregator_index()
+                                }) {
+                                    if let Some(position) = duty.duty.aggregator_position {
+                                        pq_measurement::duty::submitted(
+                                            &pq_measurement::duty::committee_key(
+                                                attestation_data.slot.as_u64(),
+                                                committee_index,
+                                                position,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             let _timer = validator_metrics::start_timer_vec(
                                 &validator_metrics::ATTESTATION_SERVICE_TIMES,
                                 &[validator_metrics::AGGREGATES_HTTP_POST],
@@ -908,12 +1003,14 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                                         measurement_ref,
                                     )
                                     .await
+                                    .map_err(|error| format!("{error:?}"))
                             } else {
                                 beacon_node
                                     .post_validator_aggregate_and_proof_v1(
                                         signed_aggregate_and_proofs,
                                     )
                                     .await
+                                    .map_err(|error| format!("{error:?}"))
                             }
                         })
                         .instrument(info_span!(

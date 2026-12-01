@@ -6,10 +6,11 @@ use std::future::Future;
 use std::sync::Arc;
 use types::{
     Address, Epoch, ExecutionPayloadEnvelopeGloas, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessageGloas, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelopeGloas,
-    SignedProposerPreferencesGloas, SignedValidatorRegistrationData, SingleAttestation, Slot, Spec,
-    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    PayloadAttestationMessageGloas, PayloadAttestationMessagePq, ProposerPreferences,
+    SelectionProof, SignedAggregateAndProof, SignedContributionAndProof,
+    SignedExecutionPayloadEnvelopeGloas, SignedProposerPreferencesGloas,
+    SignedProposerPreferencesPq, SignedValidatorRegistrationData, SingleAttestation, Slot, Spec,
+    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VrfProof,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
@@ -26,11 +27,40 @@ type SignPayloadAttestationFn = Box<
         + Sync,
 >;
 
+type PqPayloadFn = Box<
+    dyn Fn(
+            PublicKeyBytes,
+            PayloadAttestationData,
+        ) -> BoxFuture<'static, Result<PayloadAttestationMessagePq, StoreError<()>>>
+        + Send
+        + Sync,
+>;
+type PqVrfFn = Box<
+    dyn Fn(PublicKeyBytes, Slot) -> BoxFuture<'static, Result<VrfProof, StoreError<()>>>
+        + Send
+        + Sync,
+>;
+type PqPreferencesFn = Box<
+    dyn Fn(
+            PublicKeyBytes,
+            ProposerPreferences,
+        ) -> BoxFuture<'static, Result<SignedProposerPreferencesPq, StoreError<()>>>
+        + Send
+        + Sync,
+>;
+
+type SignBlockFn =
+    Box<dyn Fn() -> BoxFuture<'static, Result<SignedBlock<Spec>, StoreError<()>>> + Send + Sync>;
+
 /// A `ValidatorStore` test double for driving validator services without keystores.
 ///
 /// Methods without a hook panic, so a test only exercises the calls it explicitly expects.
 pub struct MockValidatorStore {
     sign_payload_attestation: SignPayloadAttestationFn,
+    pq_payload: Option<PqPayloadFn>,
+    pq_vrf: Option<PqVrfFn>,
+    pq_preferences: Option<PqPreferencesFn>,
+    sign_block: Option<SignBlockFn>,
 }
 
 impl MockValidatorStore {
@@ -43,13 +73,98 @@ impl MockValidatorStore {
     {
         Self {
             sign_payload_attestation: Box::new(move |pubkey, data| hook(pubkey, data).boxed()),
+            pq_payload: None,
+            pq_vrf: None,
+            pq_preferences: None,
+            sign_block: None,
         }
+    }
+}
+
+impl MockValidatorStore {
+    pub fn with_block_signer<F, Fut>(hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<SignedBlock<Spec>, StoreError<()>>> + Send + 'static,
+    {
+        let mut store = Self::with_sign_payload_attestation(|_, _| async {
+            panic!("Unexpected legacy signer")
+        });
+        store.sign_block = Some(Box::new(move || hook().boxed()));
+        store
+    }
+
+    pub fn with_pq_payload<F, Fut>(hook: F) -> Self
+    where
+        F: Fn(PublicKeyBytes, PayloadAttestationData) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<PayloadAttestationMessagePq, StoreError<()>>> + Send + 'static,
+    {
+        let mut store = Self::with_sign_payload_attestation(|_, _| async {
+            panic!("Unexpected legacy signer")
+        });
+        store.pq_payload = Some(Box::new(move |pubkey, data| hook(pubkey, data).boxed()));
+        store
+    }
+    pub fn with_pq_vrf<F, Fut>(hook: F) -> Self
+    where
+        F: Fn(PublicKeyBytes, Slot) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<VrfProof, StoreError<()>>> + Send + 'static,
+    {
+        let mut store = Self::with_sign_payload_attestation(|_, _| async {
+            panic!("Unexpected legacy signer")
+        });
+        store.pq_vrf = Some(Box::new(move |pubkey, slot| hook(pubkey, slot).boxed()));
+        store
+    }
+    pub fn with_pq_preferences<F, Fut>(hook: F) -> Self
+    where
+        F: Fn(PublicKeyBytes, ProposerPreferences) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<SignedProposerPreferencesPq, StoreError<()>>> + Send + 'static,
+    {
+        let mut store = Self::with_sign_payload_attestation(|_, _| async {
+            panic!("Unexpected legacy signer")
+        });
+        store.pq_preferences = Some(Box::new(move |pubkey, prefs| hook(pubkey, prefs).boxed()));
+        store
     }
 }
 
 impl ValidatorStore for MockValidatorStore {
     type Error = ();
     type E = Spec;
+
+    async fn randao_vrf_proof(
+        &self,
+        pubkey: PublicKeyBytes,
+        slot: Slot,
+    ) -> Result<VrfProof, StoreError<()>> {
+        match &self.pq_vrf {
+            Some(hook) => hook(pubkey, slot).await,
+            None => Err(StoreError::Middleware("PQ VRF signer unavailable".into())),
+        }
+    }
+    async fn sign_pq_payload_attestation(
+        &self,
+        pubkey: PublicKeyBytes,
+        data: PayloadAttestationData,
+    ) -> Result<PayloadAttestationMessagePq, StoreError<()>> {
+        match &self.pq_payload {
+            Some(hook) => hook(pubkey, data).await,
+            None => Err(StoreError::Middleware("PQ PTC signer unavailable".into())),
+        }
+    }
+    async fn sign_pq_proposer_preferences(
+        &self,
+        pubkey: PublicKeyBytes,
+        prefs: ProposerPreferences,
+    ) -> Result<SignedProposerPreferencesPq, StoreError<()>> {
+        match &self.pq_preferences {
+            Some(hook) => hook(pubkey, prefs).await,
+            None => Err(StoreError::Middleware(
+                "PQ proposer preferences signer unavailable".into(),
+            )),
+        }
+    }
 
     async fn sign_payload_attestation(
         &self,
@@ -110,7 +225,10 @@ impl ValidatorStore for MockValidatorStore {
         _current_slot: Slot,
         _local_payload_root: Option<Hash256>,
     ) -> Result<SignedBlock<Self::E>, StoreError<Self::Error>> {
-        panic!("MockValidatorStore::sign_block called without a hook")
+        match &self.sign_block {
+            Some(hook) => hook().await,
+            None => panic!("MockValidatorStore::sign_block called without a hook"),
+        }
     }
 
     fn sign_attestations(

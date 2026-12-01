@@ -737,6 +737,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         };
 
         self.validator_store.start_pq_xmss_preparation();
+        self.validator_store.start_pq_vrf_preparation();
 
         // Wait until genesis has occurred.
         tokio::select! {

@@ -48,6 +48,37 @@ pub const WEB3SIGNER: &str = "web3signer";
 
 pub use metrics::*;
 
+pub static PQ_EXPIRED_DUTIES_TOTAL: LazyLock<Result<IntCounterVec>> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "vc_pq_expired_duties_total",
+        "PQ duty work discarded after its slot ended",
+        &["kind", "stage"],
+    )
+});
+
+pub static PQ_KEY_WORK_WAIT_SECONDS: LazyLock<Result<HistogramVec>> = LazyLock::new(|| {
+    try_create_histogram_vec(
+        "vc_pq_key_work_wait_seconds",
+        "PQ local key-work admission wait",
+        &["class"],
+    )
+});
+
+pub static PQ_KEY_WORK_RUNNING: LazyLock<Result<IntGaugeVec>> = LazyLock::new(|| {
+    try_create_int_gauge_vec(
+        "vc_pq_key_work_running",
+        "Active PQ local key CPU jobs",
+        &["class"],
+    )
+});
+
+pub static PQ_VRF_PENDING_KEYS: LazyLock<Result<IntGauge>> = LazyLock::new(|| {
+    try_create_int_gauge(
+        "vc_pq_vrf_pending_keys",
+        "Pending deduplicated PQ VRF warm-up keys",
+    )
+});
+
 pub static PQ_XMSS_SIGN_SECONDS: LazyLock<Result<Histogram>> = LazyLock::new(|| {
     try_create_histogram(
         "vc_pq_xmss_sign_seconds",

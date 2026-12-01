@@ -1046,11 +1046,8 @@ pub async fn poll_validator_indices<S: ValidatorStore + 'static, T: SlotClock + 
                             .validator_store
                             .register_pq_vrf_root(pubkey, response.data.validator.vrf_root)
                     {
-                        let store = duties_service.validator_store.clone();
-                        duties_service.executor.spawn(
-                            async move { store.prepare_pq_vrf(pubkey).await },
-                            "pq_vrf_preparation",
-                        );
+                        // Enqueue metadata only. One owned worker initializes background keys.
+                        duties_service.validator_store.prepare_pq_vrf(pubkey).await;
                     }
                     info!(
                         ?pubkey,
@@ -2176,6 +2173,16 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
                 .into_iter()
                 .filter(|proposer_duty| local_pubkeys.contains(&proposer_duty.pubkey))
                 .collect::<Vec<_>>();
+
+            if duties_service.spec.fork_name_at_epoch(epoch) == ForkName::Pq {
+                duties_service.validator_store.set_pq_proposer_hints(
+                    epoch,
+                    relevant_duties
+                        .iter()
+                        .map(|duty| (duty.slot, duty.pubkey))
+                        .collect(),
+                );
+            }
 
             debug!(
                 %dependent_root,

@@ -22,7 +22,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::{Notify, OnceCell, Semaphore, oneshot},
+    sync::{Notify, OnceCell, OwnedSemaphorePermit, oneshot},
     time::{Instant, MissedTickBehavior, interval_at},
 };
 use tracing::{debug, info, warn};
@@ -32,7 +32,7 @@ use types::{
     SignedAggregateAndProofPq, SignedRoot, SingleAttestation, SingleAttestationPq, Slot, VrfProof,
     XmssPublicKey, XmssSignature,
 };
-use validator_store::{AttestationToSign, DoppelgangerStatus, ValidatorStore};
+use validator_store::{AttestationToSign, DoppelgangerStatus, DutyValidity, ValidatorStore};
 use xmss::{LeafIndex, SUBTREE_LEAVES};
 
 const PQ_KEY_LOAD_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -87,6 +87,9 @@ struct Key {
     xmss_ready: AtomicBool,
     prepared_window: Mutex<Option<PreparationWindow>>,
     vrf: OnceCell<VrfTree>,
+    vrf_running: AtomicBool,
+    vrf_changed: Notify,
+    vrf_error: Mutex<Option<String>>,
     registered_vrf_root: OnceLock<Hash256>,
 }
 
@@ -100,7 +103,7 @@ impl Key {
 
 pub(super) struct Keys {
     entries: Mutex<HashMap<PublicKeyBytes, Arc<Key>>>,
-    permits: Arc<Semaphore>,
+    work: Arc<super::pq_work::Work>,
     workers: usize,
     xmss_registry: OnceLock<Registry>,
     source: Result<Option<Source>, String>,
@@ -127,7 +130,7 @@ impl Keys {
         let workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
             entries: Mutex::default(),
-            permits: Arc::new(Semaphore::new(workers)),
+            work: Arc::new(super::pq_work::Work::new(workers)),
             workers,
             xmss_registry: OnceLock::new(),
             source: config.vrf_state_url.as_deref().map(Source::new).transpose(),
@@ -171,6 +174,20 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         signing_method: Arc<SigningMethod>,
         work: impl FnOnce(&Key, &Keypair) -> Result<R, Error> + Send + 'static,
     ) -> Result<R, Error> {
+        self.with_local_pq_key_at(pubkey, signing_method, None, work)
+            .await
+    }
+
+    async fn with_local_pq_key_at<R: Send + 'static>(
+        &self,
+        pubkey: PublicKeyBytes,
+        signing_method: Arc<SigningMethod>,
+        validity: Option<DutyValidity>,
+        work: impl FnOnce(&Key, &Keypair) -> Result<R, Error> + Send + 'static,
+    ) -> Result<R, Error> {
+        if let Some(validity) = validity {
+            validity.check(&self.slot_clock)?;
+        }
         if !matches!(&*signing_method, SigningMethod::LocalKeystore { .. }) {
             return Err(Error::Middleware(
                 "PQ supports local validator keystores only".into(),
@@ -183,17 +200,37 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .entry(pubkey)
             .or_default()
             .clone();
-        let permit = self
-            .pq_keys
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::ExecutorError)?;
+        let class = if validity.is_some() {
+            "live"
+        } else {
+            "preparation"
+        };
+        let wait_timer = validator_metrics::start_timer_vec(
+            &validator_metrics::PQ_KEY_WORK_WAIT_SECONDS,
+            &[class],
+        );
+        let acquire = self.pq_keys.work.cpu.clone().acquire_owned();
+        let permit = if let Some(validity) = validity {
+            tokio::time::timeout(validity.remaining(&self.slot_clock)?, acquire)
+                .await
+                .map_err(|_| self.expired_pq_duty(validity))?
+        } else {
+            acquire.await
+        }
+        .map_err(|_| Error::ExecutorError)?;
+        drop(wait_timer);
+        let clock = self.slot_clock.clone();
+        if let Some(validity) = validity {
+            validity.check(&clock)?;
+        }
         self.task_executor
             .spawn_blocking_handle(
                 move || {
                     let _permit = permit;
+                    let _running = super::pq_work::Running::new(class);
+                    if let Some(validity) = validity {
+                        validity.check(&clock)?;
+                    }
                     let SigningMethod::LocalKeystore { voting_keypair, .. } = &*signing_method
                     else {
                         return Err(Error::UnknownPubkey(pubkey));
@@ -205,6 +242,16 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .ok_or(Error::ExecutorError)?
             .await
             .map_err(|_| Error::ExecutorError)?
+    }
+
+    fn expired_pq_duty(&self, validity: DutyValidity) -> Error {
+        Error::ExpiredDuty {
+            slot: validity.slot(),
+            current_slot: self
+                .slot_clock
+                .now()
+                .unwrap_or(Slot::new(validity.slot().as_u64().saturating_add(1))),
+        }
     }
 
     async fn prepare_pq_key(
@@ -354,8 +401,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         );
     }
 
-    /// A single background worker prepares rolling signing windows. It uses neither
-    /// the signing semaphore nor a long-held signing cache lock.
+    /// A single background worker prepares rolling signing windows one subtree at a time.
+    /// It shares the maintenance gate and CPU budget with VRF preparation and signing.
     pub fn start_pq_xmss_preparation(self: &Arc<Self>) {
         if xmss::FAKE_CRYPTO || !self.spec.is_pq_scheduled() {
             return;
@@ -434,52 +481,64 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 return;
             }
 
-            // A tree already building can finish after shutdown, but the cancellation
-            // check stops the worker before it starts the next tree.
-            let (cancel, alive) = oneshot::channel::<()>();
-            let Some(work) = self.task_executor.spawn_blocking_handle(
-                move || -> Result<bool, xmss::Error> {
-                    let Some(signer) = key.xmss.get() else {
-                        return Ok(false);
-                    };
-                    let started = Instant::now();
-                    for leaf in window.leaves() {
-                        if cancel.is_closed()
-                            || !signer
-                                .key
-                                .prepare_with_cancel(leaf, || cancel.is_closed())?
+            let mut complete = true;
+            let leaves = window.leaves().collect::<Vec<_>>();
+            for (index, leaf) in leaves.iter().copied().enumerate() {
+                if self.pq_xmss_window() != Some(window) {
+                    return;
+                }
+                let Ok(maintenance) = self.pq_keys.work.maintenance_permit().await else {
+                    return;
+                };
+                let Ok(cpu) = self.pq_keys.work.cpu.clone().acquire_owned().await else {
+                    return;
+                };
+                let key = Arc::clone(&key);
+                let last = index + 1 == leaves.len();
+                // Both permits remain in the closure even if shutdown drops its awaiter.
+                let (cancel, alive) = oneshot::channel::<()>();
+                let Some(work) = self.task_executor.spawn_blocking_handle(
+                    move || -> Result<bool, xmss::Error> {
+                        let (_maintenance, _cpu) = (maintenance, cpu);
+                        let _running = super::pq_work::Running::new("maintenance");
+                        let Some(signer) = key.xmss.get() else {
+                            return Ok(false);
+                        };
+                        if !signer
+                            .key
+                            .prepare_with_cancel(leaf, || cancel.is_closed())?
+                            || cancel.is_closed()
                         {
                             return Ok(false);
                         }
+                        if last {
+                            signer.persist(pubkey);
+                            *key.prepared_window.lock() = Some(window);
+                        }
+                        Ok(true)
+                    },
+                    "pq_xmss_prepare_window",
+                ) else {
+                    return;
+                };
+                let result = work.await;
+                drop(alive);
+                match result {
+                    Ok(Ok(true)) => {}
+                    Ok(Err(error)) => {
+                        warn!(?pubkey, %error, "Unable to prepare rolling PQ XMSS signing trees");
+                        complete = false;
                     }
-                    if cancel.is_closed() {
-                        return Ok(false);
-                    }
-                    signer.persist(pubkey);
-                    *key.prepared_window.lock() = Some(window);
-                    debug!(
-                        ?pubkey,
-                        ?window,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Prepared rolling PQ XMSS signing trees"
-                    );
-                    Ok(true)
-                },
-                "pq_xmss_prepare_window",
-            ) else {
-                return;
-            };
-
-            let result = work.await;
-            drop(alive);
-            match result {
-                Ok(Ok(true)) => prepared += 1,
-                Ok(Ok(false)) => {}
-                Ok(Err(error)) => {
-                    failed += 1;
-                    warn!(?pubkey, %error, "Unable to prepare rolling PQ XMSS signing trees");
+                    _ => complete = false,
                 }
-                Err(_) => failed += 1,
+                if !complete {
+                    break;
+                }
+            }
+            if complete {
+                prepared += 1;
+            } else {
+                failed += 1;
             }
 
             if last_progress.elapsed() >= PQ_XMSS_TREE_LOG_INTERVAL {
@@ -541,22 +600,170 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         matches!(self.pq_keys.source, Ok(Some(_)))
     }
 
+    pub(super) fn update_pq_proposer_hints(
+        &self,
+        epoch: types::Epoch,
+        duties: Vec<(Slot, PublicKeyBytes)>,
+    ) {
+        let current = self
+            .slot_clock
+            .now_or_genesis()
+            .unwrap_or_default()
+            .epoch(E::slots_per_epoch());
+        self.pq_keys.work.hints(epoch, duties, current);
+    }
+
+    pub(super) fn pq_proposer_hint(&self, pubkey: &PublicKeyBytes, slot: Slot) -> Option<bool> {
+        self.pq_keys
+            .work
+            .is_proposer(pubkey, slot, slot.epoch(E::slots_per_epoch()))
+    }
+
     pub(super) async fn warm_pq_vrf(&self, pubkey: PublicKeyBytes) {
-        let result = async {
-            let signing_method = self.doppelganger_bypassed_signing_method(pubkey)?;
-            self.pq_vrf_key(pubkey, signing_method).await.map(|_| ())
+        self.pq_keys.work.enqueue(
+            pubkey,
+            None,
+            self.slot_clock.now_or_genesis().unwrap_or_default(),
+        );
+    }
+
+    pub fn start_pq_vrf_preparation(self: &Arc<Self>) {
+        if !self.spec.is_pq_scheduled() {
+            return;
         }
-        .await;
-        if let Err(error) = result {
-            warn!(?pubkey, ?error, "Unable to prepare full PQ VRF state");
+        if self.pq_keys.workers == 1 {
+            warn!("Single CPU: only proposer-prioritized PQ VRF warm-up runs after genesis");
+        }
+        for urgent in [false, true] {
+            let store = Arc::clone(self);
+            self.task_executor.spawn(
+                async move { store.pq_vrf_worker(urgent).await },
+                "pq_vrf_preparation",
+            );
         }
     }
 
-    async fn pq_vrf_key(
+    async fn pq_vrf_worker(self: Arc<Self>, urgent: bool) {
+        loop {
+            let maintenance = if urgent {
+                None
+            } else {
+                match self.pq_keys.work.maintenance_permit().await {
+                    Ok(permit) => Some(Arc::new(permit)),
+                    Err(()) => return,
+                }
+            };
+            let slot = self.slot_clock.now_or_genesis().unwrap_or_default();
+            let speculative =
+                self.pq_keys.workers > 1 || self.slot_clock.is_prior_to_genesis() == Some(true);
+            let Some((pubkey, urgent_slot)) = self.pq_keys.work.take(urgent, slot, speculative)
+            else {
+                drop(maintenance);
+                self.pq_keys.work.idle().await;
+                continue;
+            };
+            let key = self.pq_keys.entries.lock().get(&pubkey).cloned();
+            let Some(key) = key else {
+                continue;
+            };
+            if key.vrf.get().is_some() || key.vrf_running.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let result = match self.doppelganger_bypassed_signing_method(pubkey) {
+                Ok(method) => self
+                    .initialize_pq_vrf_key(
+                        pubkey,
+                        method,
+                        maintenance.clone(),
+                        urgent_slot.map(DutyValidity::CurrentSlot),
+                    )
+                    .await
+                    .map(|_| ()),
+                Err(error) => Err(error),
+            };
+            let mut retry_at = None;
+            if let Err(error) = result {
+                let expired = matches!(
+                    error,
+                    Error::ExpiredDuty { .. } | Error::GreaterThanCurrentSlot { .. }
+                );
+                if expired {
+                    // An urgent dependency that has not reached CPU admission loses priority.
+                    // Its verified state is still useful, but must now use maintenance capacity.
+                    *key.vrf_error.lock() = None;
+                } else {
+                    warn!(?pubkey, ?error, "Unable to prepare full PQ VRF state");
+                    *key.vrf_error.lock() = Some(format!("{error:?}"));
+                }
+                let now = self.slot_clock.now_or_genesis().unwrap_or(slot);
+                if self.doppelganger_bypassed_signing_method(pubkey).is_ok() {
+                    retry_at = Some(if expired {
+                        now
+                    } else {
+                        Slot::new(now.as_u64().saturating_add(1))
+                    });
+                }
+            } else {
+                *key.vrf_error.lock() = None;
+            }
+            key.vrf_running.store(false, Ordering::Release);
+            // Clear ownership before making retries visible to the other coordinator.
+            if let Some(retry_at) = retry_at {
+                self.pq_keys.work.enqueue(pubkey, None, retry_at);
+            }
+            key.vrf_changed.notify_waiters();
+        }
+    }
+
+    async fn pq_vrf_key(&self, pubkey: PublicKeyBytes, slot: Slot) -> Result<Arc<Key>, Error> {
+        let validity = DutyValidity::CurrentSlot(slot);
+        validity.check(&self.slot_clock)?;
+        let key = self
+            .pq_keys
+            .entries
+            .lock()
+            .get(&pubkey)
+            .cloned()
+            .ok_or(Error::UnknownPubkey(pubkey))?;
+        if key.registered_vrf_root.get().is_none() {
+            return Err(Error::Middleware(
+                "registered PQ VRF root has not been resolved".into(),
+            ));
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(validity.remaining(&self.slot_clock)?)
+            .ok_or_else(|| Error::Middleware("Duty deadline overflow".into()))?;
+        loop {
+            let changed = key.vrf_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if key.vrf.get().is_some() {
+                validity.check(&self.slot_clock)?;
+                return Ok(Arc::clone(&key));
+            }
+            if !key.vrf_running.load(Ordering::Acquire) {
+                if let Some(error) = key.vrf_error.lock().clone() {
+                    return Err(Error::Middleware(error));
+                }
+                self.pq_keys.work.enqueue(pubkey, Some(slot), slot);
+            }
+            tokio::time::timeout_at(deadline, changed)
+                .await
+                .map_err(|_| self.expired_pq_duty(validity))?;
+            validity.check(&self.slot_clock)?;
+        }
+    }
+
+    async fn initialize_pq_vrf_key(
         &self,
         pubkey: PublicKeyBytes,
         signing_method: Arc<SigningMethod>,
+        maintenance: Option<Arc<OwnedSemaphorePermit>>,
+        validity: Option<DutyValidity>,
     ) -> Result<Arc<Key>, Error> {
+        if let Some(validity) = validity {
+            validity.check(&self.slot_clock)?;
+        }
         let source = self
             .pq_keys
             .source
@@ -600,21 +807,47 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 };
                 if let Some(bytes) = cached {
                     match self
-                        .validate_vrf_record(pubkey, signing_method.clone(), root, &bytes)
+                        .validate_vrf_record(
+                            pubkey,
+                            signing_method.clone(),
+                            root,
+                            &bytes,
+                            maintenance.clone(),
+                            validity,
+                        )
                         .await
                     {
                         Ok(tree) => return Ok::<VrfTree, Error>(tree),
+                        Err(
+                            error @ (Error::ExpiredDuty { .. }
+                            | Error::GreaterThanCurrentSlot { .. }),
+                        ) => return Err(error),
                         Err(error) => {
                             warn!(?pubkey, ?error, "Ignoring invalid cached PQ VRF state")
                         }
                     }
                 }
-                let bytes = source
-                    .record_for_validator(index, root)
-                    .await
-                    .map_err(Error::Middleware)?;
+                if let Some(validity) = validity {
+                    validity.check(&self.slot_clock)?;
+                }
+                let fetch = source.record_for_validator(index, root);
+                let bytes = if let Some(validity) = validity {
+                    tokio::time::timeout(validity.remaining(&self.slot_clock)?, fetch)
+                        .await
+                        .map_err(|_| self.expired_pq_duty(validity))?
+                } else {
+                    fetch.await
+                }
+                .map_err(Error::Middleware)?;
                 let tree = self
-                    .validate_vrf_record(pubkey, signing_method, root, &bytes)
+                    .validate_vrf_record(
+                        pubkey,
+                        signing_method,
+                        root,
+                        &bytes,
+                        maintenance.clone(),
+                        validity,
+                    )
                     .await?;
                 if let Some(path) = cache_path
                     && let Err(error) = vrf_state::write_cache(&path, &bytes).await
@@ -633,9 +866,12 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         signing_method: Arc<SigningMethod>,
         root: Hash256,
         bytes: &[u8],
+        maintenance: Option<Arc<OwnedSemaphorePermit>>,
+        validity: Option<DutyValidity>,
     ) -> Result<VrfTree, Error> {
         let record = Record::decode(bytes, root).map_err(Error::Middleware)?;
-        self.with_local_pq_key(pubkey, signing_method, move |_, bls| {
+        self.with_local_pq_key_at(pubkey, signing_method, validity, move |_, bls| {
+            let _maintenance = maintenance;
             let started = Instant::now();
             info!(?pubkey, "Computing PQ RANDAO VRF subtree");
             let tree = VrfTree::from_slot_zero_state(&bls.sk, record.root, &record.branch)
@@ -661,14 +897,19 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             ));
         }
         let signing_method = self.doppelganger_checked_signing_method(pubkey)?;
-        let key = self.pq_vrf_key(pubkey, signing_method.clone()).await?;
-        self.with_local_pq_key(pubkey, signing_method, move |_, _| {
-            key.vrf
-                .get()
-                .ok_or_else(|| Error::Middleware("PQ VRF state is unavailable".into()))?
-                .proof(slot)
-                .map_err(|error| Error::Middleware(format!("PQ RANDAO proof: {error:?}")))
-        })
+        let key = self.pq_vrf_key(pubkey, slot).await?;
+        self.with_local_pq_key_at(
+            pubkey,
+            signing_method,
+            Some(DutyValidity::CurrentSlot(slot)),
+            move |_, _| {
+                key.vrf
+                    .get()
+                    .ok_or_else(|| Error::Middleware("PQ VRF state is unavailable".into()))?
+                    .proof(slot)
+                    .map_err(|error| Error::Middleware(format!("PQ RANDAO proof: {error:?}")))
+            },
+        )
         .await
     }
 
@@ -678,6 +919,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         leaf: u64,
         signing_root: Hash256,
         attestation: Option<AttestationData>,
+        validity: DutyValidity,
     ) -> Result<XmssSignature, Error> {
         let leaf = LeafIndex::try_from(leaf)
             .map_err(|error| Error::Middleware(format!("PQ signature leaf: {error}")))?;
@@ -685,7 +927,9 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let slashing_protection = self.slashing_protection.clone();
         let cache_dir = self.pq_keys.xmss_cache_dir.clone();
         let keys_changed = Arc::clone(&self.pq_keys.xmss_keys_changed);
-        self.with_local_pq_key(pubkey, signing_method, move |key, bls| {
+        let clock = self.slot_clock.clone();
+        self.with_local_pq_key_at(pubkey, signing_method, Some(validity), move |key, bls| {
+            validity.check(&clock)?;
             // Commit before touching the signer. A cancellation or failure after this
             // point still reserves the leaf, and only the identical message may retry.
             slashing_protection
@@ -706,9 +950,11 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             let signer = key
                 .xmss
                 .get_or_init(|| CachedSigner::load(&bls.sk, pubkey, cache_dir.as_deref()));
+            validity.check(&clock)?;
             let _timer = validator_metrics::start_timer(&validator_metrics::PQ_XMSS_SIGN_SECONDS);
             let result = signer.key.sign(&signing_root.0, leaf);
             key.mark_xmss_ready(&keys_changed);
+            validity.check(&clock)?;
             result.map_err(|error| Error::Middleware(format!("PQ signature: {error:?}")))
         })
         .await
@@ -743,7 +989,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                     let result = async {
                         let leaf = pq::attestation_leaf_index(epoch).map_err(pq_leaf_error)?;
                         store
-                            .sign_pq(pubkey, leaf, data.signing_root(domain), Some(data.clone()))
+                            .sign_pq(
+                                pubkey,
+                                leaf,
+                                data.signing_root(domain),
+                                Some(data.clone()),
+                                DutyValidity::CurrentSlot(data.slot),
+                            )
                             .await
                     }
                     .await;
@@ -804,7 +1056,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let leaf = pq::slot_leaf_index(slot, pq::LEAF_OFFSET_AGGREGATE_AND_PROOF)
             .map_err(pq_leaf_error)?;
         let signature = self
-            .sign_pq(pubkey, leaf, message.signing_root(domain), None)
+            .sign_pq(
+                pubkey,
+                leaf,
+                message.signing_root(domain),
+                None,
+                DutyValidity::CurrentSlot(slot),
+            )
             .await?;
         let AggregateAndProof::Pq(message) = message else {
             return Err(Error::Middleware(

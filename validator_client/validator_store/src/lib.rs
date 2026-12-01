@@ -28,12 +28,60 @@ pub enum Error<T> {
     GreaterThanCurrentSlot { slot: Slot, current_slot: Slot },
     SpecificError(T),
     ExecutorError,
+    ExpiredDuty { slot: Slot, current_slot: Slot },
     Middleware(String),
 }
 
 impl<T> From<T> for Error<T> {
     fn from(e: T) -> Self {
         Error::SpecificError(e)
+    }
+}
+
+/// Local VC admission/publication policy, independent of consensus inclusion eligibility.
+#[derive(Clone, Copy, Debug)]
+pub enum DutyValidity {
+    CurrentSlot(Slot),
+    /// Proposer preferences may be signed ahead of their target slot.
+    ThroughSlot(Slot),
+}
+
+impl DutyValidity {
+    pub fn slot(self) -> Slot {
+        match self {
+            Self::CurrentSlot(slot) | Self::ThroughSlot(slot) => slot,
+        }
+    }
+
+    pub fn check<E>(self, clock: &impl slot_clock::SlotClock) -> Result<(), Error<E>> {
+        let current_slot = clock
+            .now()
+            .ok_or_else(|| Error::Middleware("Unable to read slot clock".into()))?;
+        let slot = self.slot();
+        if current_slot > slot {
+            return Err(Error::ExpiredDuty { slot, current_slot });
+        }
+        if matches!(self, Self::CurrentSlot(_)) && current_slot < slot {
+            return Err(Error::GreaterThanCurrentSlot { slot, current_slot });
+        }
+        Ok(())
+    }
+
+    /// Bound an async wait, then recheck the wall clock at the work boundary.
+    pub fn remaining<E>(
+        self,
+        clock: &impl slot_clock::SlotClock,
+    ) -> Result<std::time::Duration, Error<E>> {
+        self.check(clock)?;
+        let next = self
+            .slot()
+            .as_u64()
+            .checked_add(1)
+            .map(Slot::new)
+            .ok_or_else(|| Error::Middleware("Duty deadline overflow".into()))?;
+        clock
+            .duration_to_slot(next)
+            .ok_or_else(|| Error::Middleware("Unable to read duty deadline".into()))
     }
 }
 
@@ -137,6 +185,13 @@ pub trait ValidatorStore: Send + Sync {
     fn register_pq_vrf_root(&self, _pubkey: PublicKeyBytes, _root: Hash256) -> bool {
         false
     }
+
+    /// Replace preparation hints without blocking duty discovery on key preparation.
+    fn is_pq_proposer(&self, _pubkey: &PublicKeyBytes, _slot: Slot) -> Option<bool> {
+        None
+    }
+
+    fn set_pq_proposer_hints(&self, _epoch: Epoch, _duties: Vec<(Slot, PublicKeyBytes)>) {}
 
     fn prepare_pq_vrf(&self, _pubkey: PublicKeyBytes) -> impl Future<Output = ()> + Send {
         std::future::ready(())
@@ -396,5 +451,47 @@ impl DoppelgangerStatus {
             DoppelgangerStatus::SigningDisabled(pubkey) => Some(pubkey),
             DoppelgangerStatus::UnknownToDoppelganger(pubkey) => Some(pubkey),
         }
+    }
+}
+
+#[cfg(test)]
+mod pq_validity_tests {
+    use super::*;
+    use slot_clock::{ManualSlotClock, SlotClock};
+    use std::time::Duration;
+
+    #[test]
+    fn expiry_is_slot_end_not_the_normal_attestation_trigger() {
+        let clock = ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12));
+        let duty = DutyValidity::CurrentSlot(Slot::new(10));
+        clock.set_current_time(Duration::from_millis(120_005));
+        assert!(duty.check::<()>(&clock).is_ok());
+        clock.set_current_time(Duration::from_millis(131_999));
+        assert!(duty.check::<()>(&clock).is_ok());
+        clock.set_slot(11);
+        assert!(matches!(
+            duty.check::<()>(&clock),
+            Err(Error::ExpiredDuty { .. })
+        ));
+    }
+
+    #[test]
+    fn future_preferences_are_allowed_but_future_attestations_are_not() {
+        let clock = ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12));
+        clock.set_slot(10);
+        assert!(
+            DutyValidity::ThroughSlot(Slot::new(12))
+                .check::<()>(&clock)
+                .is_ok()
+        );
+        assert!(matches!(
+            DutyValidity::CurrentSlot(Slot::new(12)).check::<()>(&clock),
+            Err(Error::GreaterThanCurrentSlot { .. })
+        ));
+        clock.set_slot(13);
+        assert!(matches!(
+            DutyValidity::ThroughSlot(Slot::new(12)).check::<()>(&clock),
+            Err(Error::ExpiredDuty { .. })
+        ));
     }
 }

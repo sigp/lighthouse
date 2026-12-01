@@ -1,4 +1,5 @@
 use crate::duties_service::DutiesService;
+use crate::pq_duty::PqDuty;
 use beacon_node_fallback::{BeaconNodeFallback, beacon_head_monitor::PayloadAvailableEvent};
 use eth2::types::PtcDuty;
 use futures::future::join_all;
@@ -11,7 +12,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 use types::{ChainSpec, EthSpec, PayloadAttestationData, Slot};
-use validator_store::ValidatorStore;
+use validator_store::{DutyValidity, ValidatorStore};
 
 /// The reason payload attestation production was triggered.
 #[derive(Debug)]
@@ -277,6 +278,16 @@ where
         trigger: PayloadAttestationTrigger,
     ) -> Result<Option<(Vec<PtcDuty>, PayloadAttestationData)>, String> {
         let slot = trigger.slot();
+        let freshness = PqDuty::new(
+            self.chain_spec.fork_name_at_slot::<S::E>(slot) == types::ForkName::Pq,
+            DutyValidity::CurrentSlot(slot),
+            &self.slot_clock,
+            "ptc",
+        );
+        let freshness = &freshness;
+        freshness
+            .check(&self.slot_clock)
+            .map_err(|error| format!("{error:?}"))?;
         let duties = self.duties_service.get_ptc_duties_for_slot(slot);
         if duties.is_empty() {
             return Ok(None);
@@ -291,6 +302,7 @@ where
                 // Only publish early if payload is present and blob data is available.
                 self.beacon_nodes
                     .run_on_candidate_index(beacon_node_index, |beacon_node| async move {
+                        freshness.check(&self.slot_clock).map_err(|error| format!("{error:?}"))?;
                         let _timer = validator_metrics::start_timer_vec(
                             &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
                             &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_GET],
@@ -330,6 +342,9 @@ where
                 match self
                     .beacon_nodes
                     .first_success(|beacon_node| async move {
+                        freshness
+                            .check(&self.slot_clock)
+                            .map_err(|error| format!("{error:?}"))?;
                         let _timer = validator_metrics::start_timer_vec(
                             &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
                             &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_GET],
@@ -338,6 +353,7 @@ where
                             .get_validator_payload_attestation_data(slot)
                             .await
                             .map(|opt| opt.map(|resp| resp.into_data()))
+                            .map_err(|error| format!("{error:?}"))
                     })
                     .await
                 {
@@ -351,6 +367,9 @@ where
             }
         };
 
+        freshness
+            .check(&self.slot_clock)
+            .map_err(|error| format!("{error:?}"))?;
         debug!(
             %slot,
             beacon_block_root = ?attestation_data.beacon_block_root,
@@ -378,11 +397,29 @@ where
             &[validator_metrics::PAYLOAD_ATTESTATIONS],
         );
         if self.chain_spec.fork_name_at_slot::<S::E>(slot) == types::ForkName::Pq {
-            let results = join_all(duties.into_iter().map(|duty| {
-                self.validator_store
-                    .sign_pq_payload_attestation(duty.pubkey, attestation_data.clone())
-            }))
-            .await;
+            let freshness = PqDuty::new(
+                true,
+                DutyValidity::CurrentSlot(slot),
+                &self.slot_clock,
+                "ptc",
+            );
+            let freshness = &freshness;
+            freshness
+                .check(&self.slot_clock)
+                .map_err(|error| format!("{error:?}"))?;
+            if attestation_data.slot != slot {
+                return Err("PQ payload attestation data has the wrong slot".into());
+            }
+            let results = freshness
+                .wait(
+                    &self.slot_clock,
+                    join_all(duties.into_iter().map(|duty| {
+                        self.validator_store
+                            .sign_pq_payload_attestation(duty.pubkey, attestation_data.clone())
+                    })),
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
             let messages = results
                 .into_iter()
                 .filter_map(|result| match result {
@@ -400,8 +437,12 @@ where
             return self
                 .beacon_nodes
                 .first_success(|node| async move {
+                    freshness
+                        .check(&self.slot_clock)
+                        .map_err(|error| format!("{error:?}"))?;
                     node.post_beacon_pool_payload_attestations_pq(messages)
                         .await
+                        .map_err(|error| format!("{error:?}"))
                 })
                 .await
                 .map_err(|error| error.to_string());
@@ -1520,5 +1561,120 @@ mod tests {
             .unwrap();
         assert_eq!(messages.len(), 3, "all duties should publish");
         mock_ssz.expect(1).assert();
+    }
+    #[tokio::test]
+    async fn pq_signing_crossing_slot_end_does_not_publish() {
+        let mut harness = ValidatorClientHarness::new(1).await;
+        let mut spec = (*harness.spec).clone();
+        spec.pq_fork_epoch = Some(Epoch::new(0));
+        harness.spec = Arc::new(spec);
+        harness.slot_clock.set_slot(1);
+        let clock = harness.slot_clock.clone();
+        let store = Arc::new(MockValidatorStore::with_pq_payload(move |_, data| {
+            let clock = clock.clone();
+            async move {
+                clock.advance_slot();
+                Ok(types::PayloadAttestationMessagePq {
+                    validator_index: 0,
+                    data,
+                    signature: types::XmssSignature::empty(),
+                })
+            }
+        }));
+        let service = build_service(&harness, store, None);
+        let first = harness.mock_beacon_node_1.mock_pq_endpoint(
+            "POST",
+            "/eth/v1/beacon/pool/payload_attestations",
+            200,
+        );
+        let second = harness.mock_beacon_node_2.mock_pq_endpoint(
+            "POST",
+            "/eth/v1/beacon/pool/payload_attestations",
+            200,
+        );
+        let slot = Slot::new(1);
+        let result = service
+            .sign_and_publish(
+                slot,
+                ptc_duties(&harness.pubkeys, slot),
+                attestation_data(slot),
+            )
+            .await;
+        assert!(result.unwrap_err().contains("ExpiredDuty"));
+        first.expect(0).assert();
+        second.expect(0).assert();
+    }
+
+    #[tokio::test]
+    async fn pq_same_slot_signing_publishes() {
+        let mut harness = ValidatorClientHarness::new(1).await;
+        let mut spec = (*harness.spec).clone();
+        spec.pq_fork_epoch = Some(Epoch::new(0));
+        harness.spec = Arc::new(spec);
+        harness.slot_clock.set_slot(1);
+        let store = Arc::new(MockValidatorStore::with_pq_payload(|_, data| async move {
+            Ok(types::PayloadAttestationMessagePq {
+                validator_index: 0,
+                data,
+                signature: types::XmssSignature::empty(),
+            })
+        }));
+        let service = build_service(&harness, store, None);
+        let published = harness.mock_beacon_node_1.mock_pq_endpoint(
+            "POST",
+            "/eth/v1/beacon/pool/payload_attestations",
+            200,
+        );
+        let slot = Slot::new(1);
+        service
+            .sign_and_publish(
+                slot,
+                ptc_duties(&harness.pubkeys, slot),
+                attestation_data(slot),
+            )
+            .await
+            .unwrap();
+        published.expect(1).assert();
+    }
+    #[tokio::test]
+    async fn pq_expiry_during_http_attempt_prevents_fallback_submission() {
+        let mut harness = ValidatorClientHarness::new(1).await;
+        let mut spec = (*harness.spec).clone();
+        spec.pq_fork_epoch = Some(Epoch::new(0));
+        harness.spec = Arc::new(spec);
+        harness.slot_clock.set_slot(1);
+        let store = Arc::new(MockValidatorStore::with_pq_payload(|_, data| async move {
+            Ok(types::PayloadAttestationMessagePq {
+                validator_index: 0,
+                data,
+                signature: types::XmssSignature::empty(),
+            })
+        }));
+        let service = build_service(&harness, store, None);
+        let clock = harness.slot_clock.clone();
+        let first = harness.mock_beacon_node_1.mock_pq_endpoint_with_hook(
+            "POST",
+            "/eth/v1/beacon/pool/payload_attestations",
+            500,
+            move || clock.set_slot(2),
+        );
+        let second = harness.mock_beacon_node_2.mock_pq_endpoint(
+            "POST",
+            "/eth/v1/beacon/pool/payload_attestations",
+            200,
+        );
+        let slot = Slot::new(1);
+        assert!(
+            service
+                .sign_and_publish(
+                    slot,
+                    ptc_duties(&harness.pubkeys, slot),
+                    attestation_data(slot)
+                )
+                .await
+                .is_err()
+        );
+        first.expect(1).assert();
+        second.expect(0).assert();
     }
 }

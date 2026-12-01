@@ -58,6 +58,37 @@ impl<E: EthSpec> MockBeaconNode<E> {
         }
     }
 
+    /// Raw PQ endpoint fixture for service tests that do not validate cryptographic payloads.
+    pub fn mock_pq_endpoint(&mut self, method: &str, path: &str, status: usize) -> Mock {
+        self.server
+            .mock(method, path)
+            .match_query(Matcher::Any)
+            .with_status(status)
+            .create()
+    }
+
+    /// Run a hook when the HTTP request arrives, to model a slot advancing during submission.
+    pub fn mock_pq_endpoint_with_hook<F>(
+        &mut self,
+        method: &str,
+        path: &str,
+        status: usize,
+        hook: F,
+    ) -> Mock
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.server
+            .mock(method, path)
+            .match_query(Matcher::Any)
+            .with_status(status)
+            .with_body_from_request(move |_| {
+                hook();
+                Vec::new()
+            })
+            .create()
+    }
+
     /// Resets all mocks
     #[allow(dead_code)]
     pub fn reset_mocks(&mut self) {
