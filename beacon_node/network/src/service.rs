@@ -788,8 +788,9 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 sampling_count,
             } => {
                 // subscribe to `sampling_count` subnets
+                let fork_digests = self.required_gossip_fork_digests();
                 self.libp2p
-                    .subscribe_new_data_column_subnets(sampling_count);
+                    .subscribe_new_data_column_subnets(sampling_count, &fork_digests);
                 if self
                     .network_globals
                     .config

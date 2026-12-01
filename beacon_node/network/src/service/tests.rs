@@ -249,15 +249,53 @@ fn test_fork_topic_subscriptions_across_schedules() {
                     epoch: Epoch::new(gloas_epoch + bpo_gap),
                     max_blobs_per_block: 12,
                 }]);
-                run_fork_schedule(spec, start_slot, sync_slot, port);
+                run_fork_schedule(spec, start_slot, sync_slot, None, port);
                 port += 2;
             }
         }
     }
 }
 
-/// Runs one schedule. Sends `SubscribeCoreTopics` at `sync_slot`.
-fn run_fork_schedule(spec: ChainSpec, start_slot: Slot, sync_slot: Slot, port: u16) {
+/// Checks that data column subnets added by a custody group count increase are kept across a
+/// change of the fork digest, whenever the increase happens relative to the fork.
+#[test]
+fn test_custody_count_change_across_fork_digest_change() {
+    let slots_per_epoch = Spec::slots_per_epoch();
+    let gloas_epoch = Epoch::new(3);
+    let gloas_slot = gloas_epoch.start_slot(slots_per_epoch);
+    let mut port = 21322;
+    // Before we join the Gloas topics, while we are on the topics of both forks, after the fork.
+    for cgc_change_slot in [
+        gloas_slot - 2 * slots_per_epoch,
+        gloas_slot - slots_per_epoch + 1,
+        gloas_slot - 1,
+        gloas_slot + 1,
+    ] {
+        let mut spec = ForkName::Fulu.make_genesis_spec(Spec::default_spec());
+        spec.gloas_fork_epoch = Some(gloas_epoch);
+        // The default schedule has BPO forks at mainnet epochs, which `run_fork_schedule` would
+        // step all the way to.
+        spec.blob_schedule = BlobSchedule::new(vec![]);
+        run_fork_schedule(
+            spec,
+            Slot::new(0),
+            Slot::new(0),
+            Some(cgc_change_slot),
+            port,
+        );
+        port += 2;
+    }
+}
+
+/// Runs one schedule. Sends `SubscribeCoreTopics` at `sync_slot`, and raises the custody group
+/// count to the maximum at `cgc_change_slot`.
+fn run_fork_schedule(
+    spec: ChainSpec,
+    start_slot: Slot,
+    sync_slot: Slot,
+    cgc_change_slot: Option<Slot>,
+    port: u16,
+) {
     let slots_per_epoch = Spec::slots_per_epoch();
     let last_digest_epoch = spec.all_digest_epochs().last().unwrap();
     let end_slot = (last_digest_epoch + UNSUBSCRIBE_DELAY_EPOCHS + 1).start_slot(slots_per_epoch);
@@ -300,6 +338,21 @@ fn run_fork_schedule(spec: ChainSpec, start_slot: Slot, sync_slot: Slot, port: u
                     .network_send()
                     .send(NetworkMessage::SubscribeCoreTopics)
                     .unwrap();
+            }
+            if Some(slot) == cgc_change_slot {
+                let custody_group_count = beacon_chain.spec.number_of_custody_groups;
+                let sampling_subnets = network_globals.sampling_subnets().len();
+                network_senders
+                    .network_send()
+                    .send(NetworkMessage::CustodyCountChanged {
+                        new_custody_group_count: custody_group_count,
+                        sampling_count: custody_group_count,
+                    })
+                    .unwrap();
+                settle().await;
+                // `check_fork_topic_subscriptions` derives the expected topics from the sampling
+                // subnets, make sure that it expects the new ones.
+                assert!(network_globals.sampling_subnets().len() > sampling_subnets);
             }
             settle().await;
             check_fork_topic_subscriptions(&beacon_chain, &network_globals, slot, sync_slot);
