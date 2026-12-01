@@ -150,6 +150,7 @@ pub enum InvariantViolation {
     ///
     /// ```text
     /// block in hot_db && num_blob_commitments > 0
+    ///   && (pre-Gloas || payload_summary in hot_db)
     ///   && block.slot >= earliest_available_slot
     ///   && data_column_idx in custody_columns
     ///   -> (block_root, data_column_idx) in hot_db
@@ -168,8 +169,7 @@ pub enum InvariantViolation {
     /// Invariant 9: pubkey cache consistency.
     ///
     /// ```text
-    /// state_summary in hot_db
-    ///   -> all validator pubkeys from state.validators are in the hot_db
+    /// pubkey in pubkey_cache -> pubkey in hot_db(PubkeyCache)
     /// ```
     PubkeyCacheMissing { validator_index: usize },
     /// Invariant 9b: pubkey cache value mismatch.
@@ -406,8 +406,7 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
             .spec
             .gloas_fork_epoch
             .map(|epoch| epoch.start_slot(E::slots_per_epoch()));
-        let oldest_blob_slot = self.get_blob_info().oldest_blob_slot;
-        let oldest_data_column_slot = self.get_data_column_info().oldest_data_column_slot;
+        let oldest_data_slot = self.get_data_info().oldest_data_slot;
 
         for res in self.hot_db.iter_column::<Hash256>(DBColumn::BeaconBlock) {
             let (block_root, block_bytes) = res?;
@@ -446,9 +445,8 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
             // Only check blocks that actually have blob KZG commitments — blocks with 0
             // commitments legitimately have no blob sidecars stored.
             if let Some(deneb_slot) = deneb_fork_slot
-                && let Some(oldest_blob) = oldest_blob_slot
                 && slot >= deneb_slot
-                && slot >= oldest_blob
+                && slot >= oldest_data_slot
                 && fulu_fork_slot.is_none_or(|fulu_slot| slot < fulu_slot)
                 && block.num_expected_blobs() > 0
             {
@@ -463,14 +461,15 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
 
             // Invariant 7: data column consistency.
             // Only check blocks that actually have blob KZG commitments.
-            // TODO(gloas): reconsider this invariant — non-canonical payloads won't have
-            // their data column sidecars stored.
+            // Gloas columns are stored with envelopes. Without a summary, the payload may
+            // never have arrived or may have been pruned after finalizing as EMPTY.
             if !ctx.custody_columns.is_empty()
                 && let Some(fulu_slot) = fulu_fork_slot
-                && let Some(oldest_dc) = oldest_data_column_slot
                 && slot >= fulu_slot
-                && slot >= oldest_dc
+                && slot >= oldest_data_slot
                 && block.num_expected_blobs() > 0
+                && (!block.fork_name_unchecked().gloas_enabled()
+                    || self.payload_envelope_summary_exists(&block_root)?)
             {
                 let stored_columns = self.get_data_column_keys(block_root)?;
                 for col_idx in &ctx.custody_columns {
@@ -832,11 +831,11 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
     /// Invariant 9 (Hot DB): Pubkey cache consistency.
     ///
     /// ```text
-    /// all validator pubkeys from states are in hot_db(PubkeyCache)
+    /// all validator pubkeys from the in-memory pubkey cache are in hot_db(PubkeyCache)
     /// ```
     ///
-    /// Checks that the in-memory pubkey cache and the on-disk PubkeyCache column have the same
-    /// number of entries AND that each pubkey matches at every validator index.
+    /// Checks that every pubkey in the in-memory pubkey cache is present in the on-disk PubkeyCache
+    /// column AND that each pubkey matches at every validator index.
     fn check_pubkey_cache_consistency(
         &self,
         ctx: &InvariantContext,
@@ -873,9 +872,9 @@ mod tests {
 
     #[test]
     fn payload_body_summary_consistency_checks_keys_only() {
-        let store = HotColdDB::<MinimalEthSpec, MemoryStore, MemoryStore>::open_ephemeral(
+        let store = HotColdDB::<Spec, MemoryStore, MemoryStore>::open_ephemeral(
             StoreConfig::default(),
-            MinimalEthSpec::default_spec().into(),
+            Spec::default_spec().into(),
         )
         .unwrap();
         let block_root = Hash256::repeat_byte(0x42);

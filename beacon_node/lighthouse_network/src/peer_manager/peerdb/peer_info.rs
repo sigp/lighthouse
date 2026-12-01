@@ -280,15 +280,9 @@ impl<E: EthSpec> PeerInfo<E> {
 
         // Check if the peer has custody subnets populated and the peer is subscribed to any of
         // its custody subnets
-        let subscribed_to_any_custody_subnets = self
-            .custody_subnets
+        self.custody_subnets
             .iter()
-            .any(|subnet_id| self.subnets.contains(&Subnet::DataColumn(*subnet_id)));
-        if subscribed_to_any_custody_subnets {
-            return true;
-        }
-
-        false
+            .any(|subnet_id| self.subnets.contains(&Subnet::DataColumn(*subnet_id)))
     }
 
     /// Returns the seen addresses of the peer.
@@ -517,9 +511,9 @@ impl<E: EthSpec> PeerInfo<E> {
         Ok(())
     }
 
-    /// Modifies the status to Connected and increases the number of ingoing
+    /// Modifies the status to Connected and increases the number of incoming
     /// connections by one
-    pub(super) fn connect_ingoing(&mut self, multiaddr: Multiaddr) {
+    pub(super) fn connect_incoming(&mut self, multiaddr: Multiaddr) {
         self.add_seen_multiaddr(&multiaddr);
 
         match &mut self.connection_status {
@@ -600,7 +594,7 @@ pub enum PeerConnectionStatus {
     Connected {
         /// The multiaddr that we are connected via.
         multiaddr: Multiaddr,
-        /// number of ingoing connections.
+        /// number of incoming connections.
         n_in: u8,
         /// number of outgoing connections.
         n_out: u8,
@@ -702,9 +696,9 @@ impl From<PeerConnectionStatus> for PeerState {
 mod tests {
     use super::*;
     use crate::types::Subnet;
-    use types::{DataColumnSubnetId, MainnetEthSpec};
+    use types::{DataColumnSubnetId, Spec};
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     fn create_test_peer_info() -> PeerInfo<E> {
         PeerInfo::default()
@@ -718,7 +712,7 @@ mod tests {
             let multiaddr = format!("/ip4/127.0.0.1/tcp/{port}")
                 .parse()
                 .expect("valid multiaddr");
-            peer_info.connect_ingoing(multiaddr);
+            peer_info.connect_incoming(multiaddr);
         }
 
         let refreshed_address = "/ip4/127.0.0.1/tcp/1"
@@ -730,7 +724,7 @@ mod tests {
         let current_address = format!("/ip4/127.0.0.1/tcp/{}", MAX_SEEN_MULTIADDRS + 1)
             .parse::<Multiaddr>()
             .expect("valid multiaddr");
-        peer_info.connect_ingoing(current_address.clone());
+        peer_info.connect_incoming(current_address.clone());
 
         assert_eq!(peer_info.seen_multiaddrs.len(), MAX_SEEN_MULTIADDRS);
         assert!(peer_info.seen_multiaddrs.contains_key(&current_address));

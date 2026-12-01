@@ -14,9 +14,10 @@ use context_deserialize::{ContextDeserialize, context_deserialize};
 #[cfg(feature = "network")]
 use enr::{CombinedKey, Enr};
 use fork_choice::PayloadStatus;
-use mediatype::{MediaType, MediaTypeList, names};
 #[cfg(feature = "network")]
-use multiaddr::Multiaddr;
+use libp2p::multiaddr::Multiaddr;
+use lighthouse_version::{COMMIT_PREFIX, client_name};
+use mediatype::{MediaType, MediaTypeList, names};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_utils::quoted_u64::Quoted;
@@ -359,7 +360,7 @@ pub struct ValidatorData {
     pub validator: Validator,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ValidatorBalanceData {
     #[serde(with = "serde_utils::quoted_u64")]
     pub index: u64,
@@ -545,6 +546,11 @@ pub struct SyncCommitteesQuery {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct PtcQuery {
+    pub slot: Option<Slot>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct RandaoQuery {
     pub epoch: Option<Epoch>,
 }
@@ -553,6 +559,17 @@ pub struct RandaoQuery {
 pub struct AttestationPoolQuery {
     pub slot: Option<Slot>,
     pub committee_index: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProposerPreferencesQuery {
+    pub slot: Option<Slot>,
+    pub dependent_root: Option<Hash256>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PayloadAttestationPoolQuery {
+    pub slot: Option<Slot>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -596,6 +613,14 @@ pub struct SyncCommitteeByValidatorIndices {
     #[serde(with = "serde_utils::quoted_u64_vec")]
     pub validators: Vec<u64>,
     pub validator_aggregates: Vec<SyncSubcommittee>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[serde(bound = "E: EthSpec")]
+pub struct PtcData<E: EthSpec> {
+    pub slot: Slot,
+    #[serde(with = "ssz_types::serde_utils::quoted_u64_fixed_vec")]
+    pub validators: ssz_types::FixedVector<u64, E::PTCSize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -674,6 +699,33 @@ pub struct MetaData {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VersionData {
     pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionDataV2 {
+    pub beacon_node: JsonClientVersion,
+    // The execution_client field will not be shown if it is offline, to conform to the spec
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_client: Option<JsonClientVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonClientVersion {
+    pub code: String,
+    #[serde(default)]
+    pub name: String,
+    pub version: String,
+    pub commit: String,
+}
+
+/// Returns Lighthouse client version information
+pub fn version_with_commit() -> JsonClientVersion {
+    JsonClientVersion {
+        code: "LH".to_string(),
+        name: client_name().to_string(),
+        version: format!("v{}", lighthouse_version::version()),
+        commit: format!("0x{}", COMMIT_PREFIX),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -929,9 +981,23 @@ pub struct LightClientUpdatesQuery {
     pub count: u64,
 }
 
+/// A chunk of the SSZ response to `GET /eth/v1/beacon/light_client/updates`:
+/// `response_chunk_len (u64 LE) ++ context ++ payload`, where `response_chunk_len` covers
+/// `context ++ payload`.
+///
+/// `Encode` is manual.
+/// A derived container would add offsets, and it panics on
+/// `LightClientUpdate` because some variants are fixed-size.
 pub struct LightClientUpdateResponseChunk<E: EthSpec> {
-    pub response_chunk_len: u64,
-    pub response_chunk: LightClientUpdateResponseChunkInner<E>,
+    pub context: [u8; 4],
+    pub payload: LightClientUpdate<E>,
+}
+
+impl<E: EthSpec> LightClientUpdateResponseChunk<E> {
+    /// The byte length of `context ++ payload`.
+    fn response_chunk_len(&self) -> usize {
+        self.context.len() + self.payload.ssz_bytes_len()
+    }
 }
 
 impl<E: EthSpec> Encode for LightClientUpdateResponseChunk<E> {
@@ -940,21 +1006,14 @@ impl<E: EthSpec> Encode for LightClientUpdateResponseChunk<E> {
     }
 
     fn ssz_bytes_len(&self) -> usize {
-        0_u64.ssz_bytes_len()
-            + self.response_chunk.context.len()
-            + self.response_chunk.payload.ssz_bytes_len()
+        size_of::<u64>() + self.response_chunk_len()
     }
 
     fn ssz_append(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(&self.response_chunk_len.to_le_bytes());
-        buf.extend_from_slice(&self.response_chunk.context);
-        self.response_chunk.payload.ssz_append(buf);
+        buf.extend_from_slice(&(self.response_chunk_len() as u64).to_le_bytes());
+        buf.extend_from_slice(&self.context);
+        self.payload.ssz_append(buf);
     }
-}
-
-pub struct LightClientUpdateResponseChunkInner<E: EthSpec> {
-    pub context: [u8; 4],
-    pub payload: LightClientUpdate<E>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -1096,6 +1155,10 @@ pub struct SseBlock {
     pub slot: Slot,
     pub block: Hash256,
     pub execution_optimistic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_index: Option<Quoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_hash: Option<ExecutionBlockHash>,
 }
 
 #[derive(PartialEq, Debug, Serialize, Deserialize, Clone)]
@@ -1253,6 +1316,10 @@ pub struct SseExtendedPayloadAttributesGeneric<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_block_number: Option<Quoted<u64>>,
     pub parent_block_hash: ExecutionBlockHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_block_hash: Option<ExecutionBlockHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_block_hash: Option<ExecutionBlockHash>,
     pub payload_attributes: T,
 }
 
@@ -1262,6 +1329,7 @@ pub type VersionedSseExecutionPayloadBid<E> = ForkVersionedResponse<SignedExecut
 pub type VersionedSseProposerPreferences = ForkVersionedResponse<SignedProposerPreferences>;
 pub type VersionedSsePayloadAttestationMessage = ForkVersionedResponse<PayloadAttestationMessage>;
 pub type VersionedSseHeadV2 = ForkVersionedResponse<SseHeadV2>;
+pub type VersionedSseInclusionList = ForkVersionedResponse<SignedInclusionList>;
 
 impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
     fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
@@ -1312,6 +1380,8 @@ impl<'de> ContextDeserialize<'de, ForkName> for SseExtendedPayloadAttributes {
             parent_block_root: helper.parent_block_root,
             parent_block_number: helper.parent_block_number,
             parent_block_hash: helper.parent_block_hash,
+            safe_block_hash: helper.safe_block_hash,
+            finalized_block_hash: helper.finalized_block_hash,
             payload_attributes: SsePayloadAttributes::context_deserialize(
                 helper.payload_attributes,
                 context,
@@ -1349,6 +1419,7 @@ pub enum EventKind<E: EthSpec> {
     ProposerPreferences(Box<VersionedSseProposerPreferences>),
     PayloadAttestationMessage(Box<VersionedSsePayloadAttestationMessage>),
     FastConfirmation(SseFastConfirmation),
+    InclusionList(Box<VersionedSseInclusionList>),
 }
 
 impl<E: EthSpec> EventKind<E> {
@@ -1379,6 +1450,7 @@ impl<E: EthSpec> EventKind<E> {
             EventKind::ProposerPreferences(_) => "proposer_preferences",
             EventKind::PayloadAttestationMessage(_) => "payload_attestation_message",
             EventKind::FastConfirmation(_) => "fast_confirmation",
+            EventKind::InclusionList(_) => "inclusion_list",
         }
     }
 
@@ -1513,6 +1585,11 @@ impl<E: EthSpec> EventKind<E> {
                     ServerError::InvalidServerSentEvent(format!("Fast Confirmation: {:?}", e))
                 })?,
             )),
+            "inclusion_list" => Ok(EventKind::InclusionList(Box::new(
+                serde_json::from_str(data).map_err(|e| {
+                    ServerError::InvalidServerSentEvent(format!("Inclusion List: {:?}", e))
+                })?,
+            ))),
             _ => Err(ServerError::InvalidServerSentEvent(
                 "Could not parse event tag".to_string(),
             )),
@@ -1555,6 +1632,7 @@ pub enum EventTopic {
     ProposerPreferences,
     PayloadAttestationMessage,
     FastConfirmation,
+    InclusionList,
 }
 
 impl FromStr for EventTopic {
@@ -1587,6 +1665,7 @@ impl FromStr for EventTopic {
             "proposer_preferences" => Ok(EventTopic::ProposerPreferences),
             "payload_attestation_message" => Ok(EventTopic::PayloadAttestationMessage),
             "fast_confirmation" => Ok(EventTopic::FastConfirmation),
+            "inclusion_list" => Ok(EventTopic::InclusionList),
             _ => Err("event topic cannot be parsed.".to_string()),
         }
     }
@@ -1624,6 +1703,7 @@ impl fmt::Display for EventTopic {
                 write!(f, "payload_attestation_message")
             }
             EventTopic::FastConfirmation => write!(f, "fast_confirmation"),
+            EventTopic::InclusionList => write!(f, "inclusion_list"),
         }
     }
 }
@@ -1872,7 +1952,7 @@ mod tests {
 
     #[test]
     fn ssz_signed_block_contents_pre_deneb() {
-        type E = MainnetEthSpec;
+        type E = Spec;
         let spec = ForkName::Capella.make_genesis_spec(E::default_spec());
 
         let block: PublishBlockRequest<E> = Arc::new(SignedBeaconBlock::from_block(
@@ -1890,7 +1970,7 @@ mod tests {
 
     #[test]
     fn ssz_signed_block_contents_with_blobs() {
-        type E = MainnetEthSpec;
+        type E = Spec;
         let spec = ForkName::Deneb.make_genesis_spec(E::default_spec());
 
         let block = SignedBeaconBlock::from_block(
@@ -2722,6 +2802,58 @@ mod test {
     use super::*;
 
     #[test]
+    fn light_client_update_response_chunk_encoding() {
+        let mut u = types::test_utils::test_unstructured();
+        let updates: [LightClientUpdate<MainnetEthSpec>; 2] = [
+            LightClientUpdate::Altair(<_>::arbitrary(&mut u).unwrap()),
+            LightClientUpdate::Fulu(<_>::arbitrary(&mut u).unwrap()),
+        ];
+        for update in updates {
+            let context = [1, 2, 3, 4];
+            let payload = update.as_ssz_bytes();
+            let chunk = LightClientUpdateResponseChunk {
+                context,
+                payload: update,
+            };
+
+            let response_chunk_len = (context.len() + payload.len()) as u64;
+            let expected = [&response_chunk_len.to_le_bytes()[..], &context, &payload].concat();
+            assert_eq!(chunk.as_ssz_bytes(), expected);
+            assert_eq!(chunk.ssz_bytes_len(), expected.len());
+        }
+    }
+
+    #[test]
+    fn sse_block_json_fields() {
+        let block_hash = ExecutionBlockHash::repeat_byte(0x22);
+        let block_event = SseBlock {
+            slot: Slot::new(10),
+            block: Hash256::repeat_byte(0x11),
+            execution_optimistic: false,
+            builder_index: Some(Quoted { value: 42 }),
+            block_hash: Some(block_hash),
+        };
+
+        let gloas_json = serde_json::to_value(&block_event).unwrap();
+        assert_eq!(gloas_json["builder_index"], "42");
+        assert_eq!(
+            gloas_json["block_hash"],
+            serde_json::to_value(block_hash).unwrap()
+        );
+        assert_eq!(gloas_json.as_object().unwrap().len(), 5);
+
+        let pre_gloas_json = serde_json::to_value(SseBlock {
+            builder_index: None,
+            block_hash: None,
+            ..block_event
+        })
+        .unwrap();
+        assert!(pre_gloas_json.get("builder_index").is_none());
+        assert!(pre_gloas_json.get("block_hash").is_none());
+        assert_eq!(pre_gloas_json.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
     fn validator_id_serde() {
         let id_str = "\"1\"";
         let x: ValidatorId = serde_json::from_str(id_str).unwrap();
@@ -2735,13 +2867,12 @@ mod test {
 
     #[test]
     fn test_publish_block_request_context_deserialize() {
-        let round_trip_test = |request: PublishBlockRequest<MainnetEthSpec>| {
+        let round_trip_test = |request: PublishBlockRequest<Spec>| {
             let fork_name = request.signed_block().fork_name_unchecked();
             let json_str = serde_json::to_string(&request).unwrap();
             let mut de = serde_json::Deserializer::from_str(&json_str);
             let deserialized_request =
-                PublishBlockRequest::<MainnetEthSpec>::context_deserialize(&mut de, fork_name)
-                    .unwrap();
+                PublishBlockRequest::<Spec>::context_deserialize(&mut de, fork_name).unwrap();
             assert_eq!(request, deserialized_request);
         };
 
@@ -2753,8 +2884,8 @@ mod test {
                 <_>::arbitrary(&mut u).unwrap()
             );
             let request = if fork_name.deneb_enabled() && !fork_name.gloas_enabled() {
-                let kzg_proofs = KzgProofs::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
-                let blobs = BlobsList::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let kzg_proofs = KzgProofs::<Spec>::arbitrary(&mut u).unwrap();
+                let blobs = BlobsList::<Spec>::arbitrary(&mut u).unwrap();
                 let block_contents = SignedBlockContents {
                     signed_block: Arc::new(signed_beacon_block),
                     kzg_proofs,
@@ -2771,13 +2902,12 @@ mod test {
 
     #[test]
     fn test_signed_block_contents_context_deserialize() {
-        let round_trip_test = |contents: SignedBlockContents<MainnetEthSpec>| {
+        let round_trip_test = |contents: SignedBlockContents<Spec>| {
             let fork_name = contents.signed_block.fork_name_unchecked();
             let json_str = serde_json::to_string(&contents).unwrap();
             let mut de = serde_json::Deserializer::from_str(&json_str);
             let deserialized_contents =
-                SignedBlockContents::<MainnetEthSpec>::context_deserialize(&mut de, fork_name)
-                    .unwrap();
+                SignedBlockContents::<Spec>::context_deserialize(&mut de, fork_name).unwrap();
             assert_eq!(contents, deserialized_contents);
         };
 
@@ -2789,8 +2919,8 @@ mod test {
                 SignedBeaconBlock,
                 <_>::arbitrary(&mut u).unwrap()
             );
-            let kzg_proofs = KzgProofs::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
-            let blobs = BlobsList::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+            let kzg_proofs = KzgProofs::<Spec>::arbitrary(&mut u).unwrap();
+            let blobs = BlobsList::<Spec>::arbitrary(&mut u).unwrap();
             let block_contents = SignedBlockContents {
                 signed_block: Arc::new(signed_beacon_block),
                 kzg_proofs,
@@ -2812,26 +2942,14 @@ mod test {
 
         let payloads = [
             ExecutionPayload::Bellatrix(
-                ExecutionPayloadBellatrix::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                ExecutionPayloadBellatrix::<Spec>::arbitrary(&mut u).unwrap(),
             ),
-            ExecutionPayload::Capella(
-                ExecutionPayloadCapella::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Deneb(
-                ExecutionPayloadDeneb::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Electra(
-                ExecutionPayloadElectra::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Fulu(
-                ExecutionPayloadFulu::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Gloas(
-                ExecutionPayloadGloas::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Heze(
-                ExecutionPayloadHeze::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
+            ExecutionPayload::Capella(ExecutionPayloadCapella::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Deneb(ExecutionPayloadDeneb::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Electra(ExecutionPayloadElectra::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Fulu(ExecutionPayloadFulu::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Gloas(ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Heze(ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap()),
         ];
         let merged_forks = &ForkName::list_all()[2..];
         assert_eq!(
@@ -2855,9 +2973,9 @@ mod test {
         let payloads = [
             {
                 let execution_payload = ExecutionPayload::Deneb(
-                    ExecutionPayloadDeneb::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadDeneb::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2865,9 +2983,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Electra(
-                    ExecutionPayloadElectra::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadElectra::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2875,9 +2993,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Fulu(
-                    ExecutionPayloadFulu::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadFulu::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2885,9 +3003,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Gloas(
-                    ExecutionPayloadGloas::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2895,9 +3013,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Heze(
-                    ExecutionPayloadHeze::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,

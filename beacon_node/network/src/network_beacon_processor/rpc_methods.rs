@@ -93,6 +93,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ) -> Result<Option<String>, Box<BeaconChainError>> {
         let local = self.chain.status_message();
         let start_slot = |epoch: Epoch| epoch.start_slot(T::EthSpec::slots_per_epoch());
+        let latest_allowed_slot = self
+            .chain
+            .slot()
+            .unwrap_or_else(|_| self.chain.slot_clock.genesis_slot())
+            .saturating_add(FUTURE_SLOT_TOLERANCE);
+        // Epoch F cannot be finalized before F + 2. Apply clock tolerance before epoch rounding.
+        let max_finalized_epoch = latest_allowed_slot
+            .epoch(T::EthSpec::slots_per_epoch())
+            .saturating_sub(2u64);
 
         let irrelevant_reason = if local.fork_digest() != remote.fork_digest() {
             // The node is on a different network/fork
@@ -101,17 +110,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 hex::encode(local.fork_digest()),
                 hex::encode(remote.fork_digest())
             ))
-        } else if *remote.head_slot()
-            > self
-                .chain
-                .slot()
-                .unwrap_or_else(|_| self.chain.slot_clock.genesis_slot())
-                + FUTURE_SLOT_TOLERANCE
-        {
+        } else if *remote.head_slot() > latest_allowed_slot {
             // The remote's head is on a slot that is significantly ahead of what we consider the
             // current slot. This could be because they are using a different genesis time, or that
             // their or our system's clock is incorrect.
             Some("Different system clocks or genesis time".to_string())
+        } else if *remote.finalized_epoch() > max_finalized_epoch {
+            Some("Finalized epoch is too recent".to_string())
         } else if (remote.finalized_epoch() == local.finalized_epoch()
             && remote.finalized_root() == local.finalized_root())
             || remote.finalized_root().is_zero()
@@ -122,6 +127,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             // genesis, or they are ahead. In all cases, we should allow this peer to connect to us
             // so we can sync from them.
             None
+        } else if remote.finalized_epoch() == local.finalized_epoch() {
+            // Both roots are nonzero and differ, so no database lookup is needed.
+            Some("Different finalized chain".to_string())
         } else {
             // Remote finalized epoch is less than ours.
             let remote_finalized_slot = start_slot(*remote.finalized_epoch());
@@ -1640,21 +1648,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 }
             };
 
-        let oldest_blob_slot = self
-            .chain
-            .store
-            .get_blob_info()
-            .oldest_blob_slot
-            .unwrap_or(data_availability_boundary_slot);
-        if request_start_slot < oldest_blob_slot {
+        let oldest_data_slot = self.chain.store.get_data_info().oldest_data_slot;
+        if request_start_slot < oldest_data_slot {
             debug!(
                 %request_start_slot,
-                %oldest_blob_slot,
+                %oldest_data_slot,
                 %data_availability_boundary_slot,
                 "Range request start slot is older than data availability boundary."
             );
 
-            return if data_availability_boundary_slot < oldest_blob_slot {
+            return if data_availability_boundary_slot < oldest_data_slot {
                 Err((
                     RpcErrorResponse::ResourceUnavailable,
                     "blobs pruned within boundary",
@@ -1809,25 +1812,49 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 None => column_data_availability_boundary_slot,
             };
 
-        if request_start_slot < earliest_custodied_data_column_slot {
-            debug!(
-                %request_start_slot,
-                %earliest_custodied_data_column_slot,
-                %column_data_availability_boundary_slot,
-                "Range request start slot is older than the earliest custodied data column slot."
-            );
+        // The columns the node custodied at the requested epoch. After a CGC increase this is
+        // still the previous, smaller set until custody backfill reaches the epoch.
+        let request_start_epoch = request_start_slot.epoch(T::EthSpec::slots_per_epoch());
+        let available_columns = self
+            .chain
+            .custody_context
+            .custody_columns_for_epoch(Some(request_start_epoch));
 
-            return if earliest_custodied_data_column_slot > column_data_availability_boundary_slot {
-                Err((
-                    RpcErrorResponse::ResourceUnavailable,
-                    "columns pruned within boundary",
-                ))
-            } else {
-                Err((
+        if request_start_slot < earliest_custodied_data_column_slot {
+            if earliest_custodied_data_column_slot <= column_data_availability_boundary_slot {
+                debug!(
+                    %request_start_slot,
+                    %column_data_availability_boundary_slot,
+                    "Range request start slot is older than the data availability boundary."
+                );
+                return Err((
                     RpcErrorResponse::InvalidRequest,
                     "Req outside availability period",
-                ))
-            };
+                ));
+            }
+
+            // A CGC increase has not been backfilled to this slot yet. The node still holds the
+            // columns it custodied before the increase, so only refuse the request if it needs
+            // a column the node does not have for this epoch. A peer that has not processed our
+            // updated status yet does not know about the increase either, so it only asks for
+            // the columns we do have, and refusing it would get us penalized for nothing.
+            if request_start_slot < column_data_availability_boundary_slot
+                || req
+                    .columns
+                    .iter()
+                    .any(|column| !available_columns.contains(column))
+            {
+                debug!(
+                    %request_start_slot,
+                    %earliest_custodied_data_column_slot,
+                    %column_data_availability_boundary_slot,
+                    "Range request needs columns that are not backfilled yet."
+                );
+                return Err((
+                    RpcErrorResponse::ResourceUnavailable,
+                    "columns pruned within boundary",
+                ));
+            }
         }
 
         let block_roots_and_slots =
@@ -1835,18 +1862,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let mut data_columns_sent = 0;
 
         // Only attempt lookups for columns the node has advertised and is responsible for maintaining custody of.
-        let request_start_epoch = request_start_slot.epoch(T::EthSpec::slots_per_epoch());
-        let available_columns = self
-            .chain
-            .custody_context
-            .custody_columns_for_epoch(Some(request_start_epoch));
-
-        let indices_to_retrieve = req
+        let mut indices_to_retrieve = req
             .columns
             .iter()
             .copied()
             .filter(|c| available_columns.contains(c))
             .collect::<Vec<_>>();
+        // The spec requires the response in `(slot, column_index)` order, whatever the order of the
+        // requested columns.
+        indices_to_retrieve.sort_unstable();
+        indices_to_retrieve.dedup();
 
         for (root, slot) in block_roots_and_slots {
             let fork_name = self.chain.spec.fork_name_at_slot::<T::EthSpec>(slot);
