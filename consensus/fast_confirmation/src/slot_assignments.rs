@@ -176,6 +176,42 @@ impl SlotAssignments {
         }
         Ok(false)
     }
+
+    pub(crate) fn window_start_slot(&self) -> Slot {
+        let [first, _, _] = &self.assignments;
+        first.epoch_start_slot
+    }
+
+    pub(crate) fn window_len(&self) -> Result<usize, Error> {
+        let [first, _, last] = &self.assignments;
+        Ok(last
+            .epoch_end_slot
+            .safe_sub(first.epoch_start_slot)?
+            .safe_add(1)?
+            .as_usize())
+    }
+
+    pub(crate) fn latest_duty_at_or_before(
+        &self,
+        val_idx: usize,
+        end: Slot,
+    ) -> Result<Option<Slot>, Error> {
+        for assignment in self.assignments.iter().rev() {
+            if assignment.epoch_start_slot > end {
+                continue;
+            }
+            if let Some(slot) = assigned_slot(
+                &assignment.committee_cache,
+                assignment.epoch_start_slot,
+                val_idx,
+            )?
+            .filter(|slot| *slot <= end)
+            {
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The committee slot `val_idx` attests in for `cache`'s epoch, or `None` if it has no duty.
@@ -201,6 +237,8 @@ fn assigned_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BalanceSourceData;
+    use crate::optimizations::CommitteeWeightCache;
     use state_processing::{GloasVerificationContext, per_slot_processing};
     use types::{Spec, Validator};
 
@@ -266,6 +304,62 @@ mod tests {
                 sa.is_in_range(val_idx, start, end).unwrap(),
                 "validator {val_idx} missing epoch 2 assignment"
             );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn committee_weight_cache_matches_scan(
+            validators in proptest::collection::vec(
+                (1u64..=32, proptest::bool::weighted(0.15), proptest::bool::weighted(0.1)),
+                1..300,
+            ),
+            target_slot in 0u64..(E::slots_per_epoch() * 5),
+        ) {
+            proptest::prop_assume!(validators.iter().any(|(_, _, inactive)| !inactive));
+            let (mut state, spec) = genesis_state(validators.len());
+            for (i, (increments, slashed, inactive)) in validators.iter().enumerate() {
+                let mut state_validators = state.validators_mut();
+                let validator = state_validators.get_mut(i).unwrap();
+                validator.effective_balance = increments * spec.effective_balance_increment;
+                validator.slashed = *slashed;
+                if *inactive {
+                    validator.activation_epoch = spec.far_future_epoch;
+                }
+            }
+            state.drop_all_caches().unwrap();
+            state.build_all_committee_caches(&spec).unwrap();
+            advance_state(&mut state, Slot::new(target_slot), &spec);
+            let sa = SlotAssignments::new::<E>(&state, &spec, None).unwrap();
+            let balance_source = BalanceSourceData::new(&state, Hash256::ZERO, &spec).unwrap();
+
+            let spe = E::slots_per_epoch();
+            let window_start = sa.window_start_slot().as_u64();
+            let window_end = window_start + sa.window_len().unwrap() as u64 - 1;
+            let first = window_start.saturating_sub(spe);
+            let last = window_end + spe;
+            for end in first..=last {
+                let end = Slot::new(end);
+                let cache = CommitteeWeightCache::new(Some(end));
+                for start in first..=end.as_u64() {
+                    let start = Slot::new(start);
+                    let scan: u64 = balance_source
+                        .active_indices()
+                        .filter(|(val_idx, _)| sa.is_in_range(*val_idx, start, end).unwrap())
+                        .map(|(_, balance)| balance)
+                        .sum();
+                    let cached = cache
+                        .get_or_compute(&balance_source, &sa, start, end)
+                        .unwrap();
+                    proptest::prop_assert_eq!(cached, Some(scan), "start {} end {}", start, end);
+                }
+                proptest::prop_assert_eq!(
+                    cache.get_or_compute(&balance_source, &sa, end, end + 1).unwrap(),
+                    None
+                );
+            }
         }
     }
 
