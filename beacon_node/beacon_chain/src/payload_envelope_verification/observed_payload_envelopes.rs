@@ -27,11 +27,26 @@ impl ObservedPayloadEnvelopes {
         envelope: &GossipVerifiedEnvelope<T>,
     ) -> bool {
         let message = &envelope.signed_envelope.message;
+        self.observe_envelope_identity(
+            envelope.block.slot(),
+            message.beacon_block_root,
+            message.builder_index,
+        )
+    }
+
+    /// Atomically record a verified envelope identity, independently of its signature format.
+    /// Returns true only for the first observation, including concurrent observations.
+    pub(super) fn observe_envelope_identity(
+        &self,
+        slot: Slot,
+        block_root: Hash256,
+        builder_index: BuilderIndex,
+    ) -> bool {
         self.seen_envelopes
             .write()
-            .entry(envelope.block.slot())
+            .entry(slot)
             .or_default()
-            .insert((message.beacon_block_root, message.builder_index))
+            .insert((block_root, builder_index))
     }
 
     /// Checks if a payload envelope revealed by `builder_index` at `block_root`

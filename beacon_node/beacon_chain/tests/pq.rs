@@ -3,6 +3,7 @@
 use beacon_chain::AvailabilityProcessingStatus;
 use beacon_chain::payload_envelope_verification::EnvelopeError;
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
+use eth2::types::EventKind;
 use execution_layer::{
     NewPayloadRequest, NewPayloadRequestGloas, PayloadAttributes, PayloadParameters,
 };
@@ -61,6 +62,11 @@ async fn pq_rpc_envelope_rejects_wrong_leaf_and_imports_concurrently() {
     };
     harness.process_block(slot, root, contents).await.unwrap();
     let chain = &harness.chain;
+    let mut gossip_events = chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_execution_payload_gossip();
     assert!(matches!(
         chain.verify_pq_envelope_for_rpc(sign(leaf + 1)).await,
         Err(EnvelopeError::BadSignature)
@@ -104,10 +110,111 @@ async fn pq_rpc_envelope_rejects_wrong_leaf_and_imports_concurrently() {
         chain.verify_pq_envelope_for_rpc(signed.clone()).await,
         Err(EnvelopeError::EnvelopeAlreadySeen { .. })
     ));
+    assert!(
+        gossip_events.try_recv().is_err(),
+        "RPC verification/import must not emit a gossip event"
+    );
     assert_eq!(
         chain.get_rpc_payload_envelope(&root).unwrap().unwrap(),
         SignedExecutionPayloadEnvelope::Pq(Arc::unwrap_or_clone(signed)),
     );
+}
+
+#[tokio::test]
+async fn pq_gossip_envelope_events_after_verification_before_import() {
+    let spec = Arc::new(ForkName::Pq.make_genesis_spec(E::default_spec()));
+    let harness = BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
+        .spec(spec.clone())
+        .deterministic_keypairs(E::slots_per_epoch() as usize)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .mock_execution_layer_all_payloads_valid()
+        .build();
+    let slot = Slot::new(1);
+    let (contents, state) = harness
+        .make_pq_block(harness.get_current_state(), slot, &[])
+        .await;
+    let root = contents.0.canonical_root();
+    let envelope = Arc::new(harness.make_pq_envelope(&contents.0, &state));
+    let chain = &harness.chain;
+    let events = chain.event_handler.as_ref().unwrap();
+    let mut gossip_events = events.subscribe_execution_payload_gossip();
+    let mut imported_events = events.subscribe_execution_payload();
+    let mut available_events = events.subscribe_execution_payload_available();
+
+    // A deferred envelope must not notify before its block is known.
+    assert!(matches!(
+        chain.verify_pq_envelope_for_gossip(envelope.clone()).await,
+        Err(EnvelopeError::BlockRootUnknown { .. })
+    ));
+    assert!(gossip_events.try_recv().is_err());
+    harness.process_block(slot, root, contents).await.unwrap();
+
+    let mut invalid = envelope.as_ref().clone();
+    let domain = spec.get_domain(
+        state.current_epoch(),
+        Domain::BeaconBuilder,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    invalid.signature = harness.sign_pq_test_message(
+        state.latest_block_header().proposer_index as usize,
+        slot_leaf_index(slot, LEAF_OFFSET_PAYLOAD_ENVELOPE).unwrap() + 1,
+        invalid.message.signing_root(domain),
+    );
+    assert!(matches!(
+        chain.verify_pq_envelope_for_gossip(Arc::new(invalid)).await,
+        Err(EnvelopeError::BadSignature)
+    ));
+    assert!(gossip_events.try_recv().is_err());
+
+    // RPC verification alone is not a gossip observation, and does not prevent a
+    // subsequent genuine gossip observation before import from notifying.
+    chain
+        .verify_pq_envelope_for_rpc(envelope.clone())
+        .await
+        .unwrap();
+    assert!(gossip_events.try_recv().is_err());
+    let (first, second) = tokio::join!(
+        chain.verify_pq_envelope_for_gossip(envelope.clone()),
+        chain.verify_pq_envelope_for_gossip(envelope.clone()),
+    );
+    let first = first.unwrap();
+    second.unwrap();
+    let EventKind::ExecutionPayloadGossip(event) = gossip_events.try_recv().unwrap() else {
+        panic!("expected payload gossip event");
+    };
+    assert_eq!(event.slot, slot);
+    assert_eq!(event.block_root, root);
+    assert_eq!(event.block_hash, envelope.message.payload.block_hash);
+    assert_eq!(event.builder_index, envelope.message.builder_index);
+    assert!(
+        gossip_events.try_recv().is_err(),
+        "concurrent verification must notify once"
+    );
+    assert!(imported_events.try_recv().is_err());
+    assert!(available_events.try_recv().is_err());
+
+    // Re-verification remains usable for retries without producing another event.
+    chain
+        .verify_pq_envelope_for_gossip(envelope.clone())
+        .await
+        .unwrap();
+    assert!(gossip_events.try_recv().is_err());
+    chain.process_verified_pq_envelope(first).await.unwrap();
+    assert!(matches!(
+        imported_events.try_recv().unwrap(),
+        EventKind::ExecutionPayload(_)
+    ));
+    assert!(matches!(
+        available_events.try_recv().unwrap(),
+        EventKind::ExecutionPayloadAvailable(_)
+    ));
+    assert!(matches!(
+        chain.verify_pq_envelope_for_gossip(envelope).await,
+        Err(EnvelopeError::EnvelopeAlreadySeen { .. })
+    ));
+    assert!(gossip_events.try_recv().is_err());
 }
 
 #[tokio::test]

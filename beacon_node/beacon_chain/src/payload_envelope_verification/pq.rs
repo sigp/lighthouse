@@ -6,6 +6,7 @@ use crate::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainError, BeaconChainTypes, BlockError,
     PayloadVerificationOutcome, metrics,
 };
+use eth2::types::{EventKind, SseExecutionPayloadGossip};
 use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas};
 use slot_clock::SlotClock;
 use ssz::Encode;
@@ -100,6 +101,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             }
             if source == EnvelopeSource::Gossip && let Some(timestamp) = chain.slot_clock.now_duration() {
                 chain.envelope_times_cache.write().set_time_consensus_verified(block_root, slot, timestamp);
+            }
+            // Notify only after all gossip checks pass, before execution/import. The shared
+            // observation cache is pruned at finalization and suppresses concurrent/retried
+            // notifications without preventing an otherwise valid import retry.
+            if source == EnvelopeSource::Gossip
+                && chain.observed_payload_envelopes.observe_envelope_identity(slot, block_root, message.builder_index)
+                && let Some(event_handler) = chain.event_handler.as_ref()
+                && event_handler.has_execution_payload_gossip_subscribers()
+            {
+                event_handler.register(EventKind::ExecutionPayloadGossip(SseExecutionPayloadGossip {
+                    slot,
+                    builder_index: message.builder_index,
+                    block_hash: message.payload.block_hash,
+                    block_root,
+                }));
             }
             Ok(VerifiedPqEnvelope { envelope, bid, block: Arc::new(SignedBeaconBlock::Pq(block)) })
         }, "pq_verify_envelope")
