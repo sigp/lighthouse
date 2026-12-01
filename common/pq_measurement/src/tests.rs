@@ -759,6 +759,8 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let recorder = global().unwrap().clone();
     crate::gossip::exercise_test_lifecycle();
     crate::gossip::exercise_test_observation_loss();
+    let captured_received = crate::gossip::exercise_test_unlocked_emission();
+    crate::gossip::exercise_test_eviction_and_full_export_queue();
     let (handoff_owner, handoff_operation) = crate::handoff::exercise_test_ownership();
 
     let proposal_key = duty::proposal_key(100);
@@ -911,14 +913,14 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             .iter()
             .filter(|r| r["event_name"] == "pq.aggregate_received")
             .count(),
-        10
+        14
     );
     assert_eq!(
         records
             .iter()
             .filter(|r| r["event_name"] == "pq.aggregate_processed")
             .count(),
-        12
+        17
     );
     let processed = |number| {
         records
@@ -965,6 +967,92 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         reprocessed[0]["data"]["vote"]["aggregation_bits"],
         reprocessed[1]["data"]["vote"]["aggregation_bits"]
     );
+    for number in [301, 302] {
+        let id = format!("0x{number:040x}");
+        let receipts: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r["event_name"] == "pq.aggregate_received"
+                    && r["data"]["message"]["gossip_id"] == id
+            })
+            .collect();
+        let terminals: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r["event_name"] == "pq.aggregate_processed"
+                    && r["data"]["message"]["gossip_id"] == id
+            })
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["data"]["received"], json!(captured_received));
+        assert_eq!(receipts[0]["timestamp_unix_ns"], captured_received.unix_ns);
+        assert_eq!(terminals.len(), if number == 301 { 1 } else { 2 });
+        for terminal in &terminals {
+            assert_eq!(
+                terminal["data"]["receipt_attempt"],
+                receipts[0]["data"]["attempt"]
+            );
+            assert!(
+                terminal["data"]["started"]["mono_ns"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    >= receipts[0]["data"]["received"]["mono_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+            );
+        }
+        assert_eq!(
+            terminals
+                .iter()
+                .filter(|r| r["data"]["pool_outcome"] == "inserted")
+                .count(),
+            1
+        );
+        if number == 301 {
+            assert!(
+                terminals[0]["event_seq"].as_u64().unwrap()
+                    < receipts[0]["event_seq"].as_u64().unwrap()
+            );
+        }
+        if number == 302 {
+            let original = terminals
+                .iter()
+                .find(|r| r["data"]["pool_outcome"] == "inserted")
+                .unwrap();
+            let retry = terminals
+                .iter()
+                .find(|r| r["data"]["pool_outcome"] == "already_available")
+                .unwrap();
+            assert!(
+                original["timestamp_unix_ns"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    < retry["data"]["started"]["unix_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+            );
+            assert!(original["event_seq"].as_u64().unwrap() > retry["event_seq"].as_u64().unwrap());
+            assert_eq!(
+                terminals
+                    .iter()
+                    .filter(|r| r["data"]["pool_outcome"] == "already_available")
+                    .count(),
+                1
+            );
+            assert_ne!(
+                terminals[0]["data"]["attempt"],
+                terminals[1]["data"]["attempt"]
+            );
+        }
+    }
     let published = records
         .iter()
         .find(|r| {
@@ -1064,13 +1152,23 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             completion["data"]["workload"]
         );
     }
-    assert!(
-        recorder
-            .snapshot()
-            .families
-            .iter()
-            .all(|(_, f)| f.dropped == 0)
-    );
+    for (name, counts) in recorder.snapshot().families {
+        assert_eq!(
+            counts.dropped,
+            u64::from(matches!(
+                name,
+                "pq.aggregate_received" | "pq.aggregate_processed"
+            ))
+        );
+    }
+    for number in [401, 402] {
+        assert_eq!(processed(number)["data"]["validation_outcome"], "dropped");
+        assert_eq!(
+            processed(number)["data"]["queued"]["missing"],
+            "not_reached"
+        );
+        assert_eq!(processed(number)["data"]["reason"], "queue_full");
+    }
     if let Ok(path) = std::env::var("PQ_MEASUREMENT_HOOK_CAPTURE") {
         std::fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
     }

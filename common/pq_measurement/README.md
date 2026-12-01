@@ -64,10 +64,16 @@ These process-cumulative counters are exposed through Lighthouse's existing Prom
 | `pq_measurement_generated_total{event}` | Logical records created before queue admission; excludes context replays. |
 | `pq_measurement_dropped_total{event}` | Known queue/shape losses and records in whole failed or timed-out export requests. |
 | `pq_measurement_export_unconfirmed_total{event}` | Records submitted successfully through an SDK API that does not expose collector partial rejections. Not an accepted-record count. |
-| `pq_measurement_summary_evictions_total{event}` | Bounded correlation/summary observations lost. |
+| `pq_measurement_summary_evictions_total{event}` | Legacy correlation/summary accounting; includes failed hooks, suppressed fallbacks and removal of old correlation entries (even already exported/closed entries). |
+| `pq_measurement_gossip_correlation_events_total{reason,hook}` | Gossip-specific breakdown: `lock_contention`, `lock_poisoned`, `fallback_suppressed`, `open_eviction`, or `closed_eviction`. Hook labels are fixed call sites, never message IDs/topics. |
 | `pq_measurement_export_errors_total` | Whole failed export requests visible to the SDK caller. |
 
 Enable the metrics HTTP endpoint separately for Prometheus. Missing completions remain unknown; absence is not success, failure or zero duration.
+
+Gossip hooks retain nonblocking `try_lock` access to a bounded 16,384-message correlation map. Receipt insertion and terminal claiming/snapshotting happen under that lock; event construction, SDK conversion and queue admission happen after releasing it. Original boundary timestamps and attempt references are preserved. A terminal can therefore be exported before its receipt, or a retry before the earlier terminal: join by process/attempt references and boundary times, not export order. Each attempt is closed before export, including when the export queue rejects its record.
+
+The new diagnostic counter supplements the existing counters without redefining their totals. `lock_contention` counts failed hook observations, including intermediate boundaries and lookups; `fallback_suppressed` counts cleanup that cannot safely infer an outcome after observation loss. Both may count the same missing logical summary. `open_eviction` and `closed_eviction` distinguish unfinished attempts from routine removal of retained closed entries. Neither eviction implies the previously exported receipt was lost. Loss remains possible; measure the deployed before/after rate before claiming an improvement in collection completeness.
+
 
 On normal shutdown, Lighthouse signals producers to stop and allows up to five seconds for tracked producer cleanup, including completed traffic windows and native work. It then gives the recorder/exporter up to three seconds to drain before runtime teardown. Timeout is explicit and bounded; unfinished work remains unknown. Measurement-disabled nodes do not allocate producer tracking.
 
@@ -88,7 +94,7 @@ PQ_MEASUREMENT_HOOK_CAPTURE=/tmp/pq-hooks.json \
 cargo test -p pq_measurement --lib
 ```
 
-Collector tests bind an ephemeral loopback TCP port. They test actual SDK gRPC/gzip and HTTP/protobuf exports, authentication headers, failures, recovery and the SDK's partial-rejection visibility limit, plus bounded queues, stalled-collector shutdown, restart IDs, clocks and traffic-bucket accounting. Context tests cover idle ticks, ordinary batches, immediate shutdown and replay ordering/accounting after a failed data export. They also check that ambient trace/suppression context cannot sample these events and ordinary tracing logs are not exported. The global lifecycle test exercises actual instrumentation helpers with synthetic inputs; it does not run real proofs or certify cross-client interoperability.
+Collector tests bind an ephemeral loopback TCP port. They test actual SDK gRPC/gzip and HTTP/protobuf exports, authentication headers, failures, recovery and the SDK's partial-rejection visibility limit, plus bounded queues, stalled-collector shutdown, restart IDs, clocks and traffic-bucket accounting. Context tests cover idle ticks, ordinary batches, immediate shutdown and replay ordering/accounting after a failed data export. They also check that ambient trace/suppression context cannot sample these events and ordinary tracing logs are not exported. The global lifecycle test includes deterministic paused-emission interleavings, receipt/completion deduplication, retries, uncertain fallbacks, open/closed eviction and full-export-queue rejection. It exercises actual instrumentation helpers with synthetic inputs; it does not run real proofs or certify cross-client interoperability.
 
 To validate reconstructed captures independently, install `jsonschema` in a test virtual environment and run from this crate's directory:
 

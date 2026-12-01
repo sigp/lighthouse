@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Mutex, OnceLock,
+        LazyLock, Mutex, OnceLock, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -91,6 +91,7 @@ struct Attempt {
     loss_epoch: u64,
     committee: Value,
 }
+#[derive(Clone)]
 struct Receipt {
     topic: String,
     first: Reference,
@@ -107,19 +108,38 @@ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 // A failed nonblocking hook cannot safely mutate its attempt. Conservatively mark missing
 // boundaries in all attempts spanning that loss as unknown, rather than asserting they never ran.
 static LOSS_EPOCH: AtomicU64 = AtomicU64::new(0);
-fn with_state(f: impl FnOnce(&mut State)) {
-    let _ = with_state_result(f);
+// Fixed reason/hook labels only; IDs and topics must never become metric labels.
+static CORRELATION_EVENTS: LazyLock<metrics::Result<metrics::IntCounterVec>> =
+    LazyLock::new(|| {
+        metrics::try_create_int_counter_vec(
+            "pq_measurement_gossip_correlation_events_total",
+            "Gossip measurement correlation losses and removals by cause and hook",
+            &["reason", "hook"],
+        )
+    });
+fn diagnostic(reason: &'static str, hook: &'static str) {
+    metrics::inc_counter_vec(&CORRELATION_EVENTS, &[reason, hook]);
 }
-fn with_state_result<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+fn with_state(hook: &'static str, f: impl FnOnce(&mut State)) {
+    let _ = with_state_result(hook, f);
+}
+fn with_state_result<R>(hook: &'static str, f: impl FnOnce(&mut State) -> R) -> Option<R> {
     let recorder = global()?;
     match STATE
         .get_or_init(|| Mutex::new(State::default()))
         .try_lock()
     {
         Ok(mut state) => Some(f(&mut state)),
-        Err(_) => {
+        Err(error) => {
             LOSS_EPOCH.fetch_add(1, Ordering::Relaxed);
             recorder.record_summary_eviction("pq.aggregate_processed");
+            diagnostic(
+                match error {
+                    TryLockError::WouldBlock => "lock_contention",
+                    TryLockError::Poisoned(_) => "lock_poisoned",
+                },
+                hook,
+            );
             None
         }
     }
@@ -148,17 +168,49 @@ pub fn received(topic: &str, id: &str, uncompressed_bytes: usize) {
 }
 pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: Point) {
     let Some(recorder) = global() else { return };
-    with_state(|state| {
+    // Install correlation atomically, but serialize/export after releasing the lock.
+    // Concurrent processing can finish first; the original clock/IDs still join.
+    let captured = with_state_result("received", |state| {
         if state.messages.contains_key(id) {
-            return;
+            return None;
         }
-        if state.messages.len() >= CAPACITY
-            && let Some(old) = state.order.pop_front()
-        {
-            state.messages.remove(&old);
-            recorder.record_summary_eviction("pq.aggregate_received");
-        }
+        let evicted = if state.messages.len() >= CAPACITY {
+            state
+                .order
+                .pop_front()
+                .and_then(|old| state.messages.remove(&old))
+        } else {
+            None
+        };
         let attempt = recorder.reference();
+        state.order.push_back(id.to_owned());
+        state.messages.insert(
+            id.to_owned(),
+            Receipt {
+                topic: topic.to_owned(),
+                first: attempt.clone(),
+                current: fresh(attempt.clone()),
+                metadata: None,
+                ssz_bytes: uncompressed_bytes,
+            },
+        );
+        Some((attempt, evicted))
+    })
+    .flatten();
+    if let Some((attempt, evicted)) = captured {
+        if let Some(evicted) = evicted {
+            recorder.record_summary_eviction("pq.aggregate_received");
+            diagnostic(
+                if evicted.current.closed {
+                    "closed_eviction"
+                } else {
+                    "open_eviction"
+                },
+                "received",
+            );
+        }
+        #[cfg(test)]
+        before_emit("received");
         recorder.emit(
             "pq.aggregate_received",
             &received,
@@ -167,25 +219,14 @@ pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: P
                 "message":{"topic":topic,"gossip_id":id},"attempt":attempt,"received":received
             }),
         );
-        state.order.push_back(id.to_owned());
-        state.messages.insert(
-            id.to_owned(),
-            Receipt {
-                topic: topic.to_owned(),
-                first: attempt.clone(),
-                current: fresh(attempt),
-                metadata: None,
-                ssz_bytes: uncompressed_bytes,
-            },
-        );
-    });
+    }
 }
 /// Stamp before executor submission. If admission fails, `queue_dropped` removes this tentative
 /// stamp, preserving the contract's distinction between attempted and successful admission.
 pub fn queued(id: &str) {
     let Some(recorder) = global() else { return };
     let at = recorder.point();
-    with_state(|state| {
+    with_state("queued", |state| {
         if let Some(receipt) = state.messages.get_mut(id) {
             if receipt.current.closed {
                 receipt.current = fresh(recorder.reference());
@@ -197,7 +238,7 @@ pub fn queued(id: &str) {
 pub fn started(id: &str) -> Option<ValidationScope> {
     let recorder = global()?;
     let at = recorder.point();
-    let reference = with_state_result(|state| {
+    let reference = with_state_result("started", |state| {
         if let Some(receipt) = state.messages.get_mut(id) {
             if receipt.current.closed {
                 receipt.current = fresh(recorder.reference());
@@ -244,7 +285,7 @@ pub fn committee_members(members: usize) {
     }
     VALIDATION.with(|value| {
         if let Some((id, reference)) = value.borrow().as_ref() {
-            with_state(|state| {
+            with_state("committee_members", |state| {
                 if let Some(receipt) = state.messages.get_mut(id)
                     && &receipt.current.reference == reference
                     && !receipt.current.closed
@@ -259,17 +300,22 @@ pub fn committee_members(members: usize) {
 pub fn finished(id: &str) {
     let Some(recorder) = global() else { return };
     let at = recorder.point();
-    with_state(|state| {
+    with_state("finished", |state| {
         if let Some(receipt) = state.messages.get_mut(id) {
             receipt.current.finished = Some(at);
         }
     });
 }
+struct Completion {
+    // None means an uncertain fallback was closed without inventing a terminal outcome.
+    snapshot: Option<(Receipt, &'static str)>,
+}
+
 fn complete(
     id: &str,
     validation: &str,
     pool: &str,
-    stage: &str,
+    stage: &'static str,
     reason: &str,
     usable: Option<Point>,
     rejected_admission: bool,
@@ -290,7 +336,7 @@ fn complete_if(
     id: &str,
     validation: &str,
     pool: &str,
-    stage: &str,
+    stage: &'static str,
     reason: &str,
     usable: Option<Point>,
     rejected_admission: bool,
@@ -298,69 +344,84 @@ fn complete_if(
 ) {
     let Some(recorder) = global() else { return };
     let terminal = recorder.point();
-    with_state(|state| {
-        if let Some(receipt) = state.messages.get_mut(id) {
-            let attempt = &mut receipt.current;
-            if attempt.closed || expected.is_some_and(|reference| reference != &attempt.reference) {
-                return;
-            }
-            if rejected_admission {
-                attempt.queued = None;
-            }
-            let missing = if attempt.loss_epoch != LOSS_EPOCH.load(Ordering::Relaxed) {
-                "not_exposed"
-            } else {
-                "not_reached"
-            };
-            if expected.is_some() && missing == "not_exposed" {
-                // A fallback Drop guard cannot distinguish cancelled work from a successful
-                // terminal hook lost to contention. Leave that result unknown instead of
-                // replacing it with an invented queue cancellation.
-                attempt.closed = true;
-                recorder.record_summary_eviction("pq.aggregate_processed");
-                return;
-            }
-            let queued_missing = if attempt.started.is_some() && attempt.queued.is_none() {
-                "not_exposed"
-            } else {
-                missing
-            };
-            let mut data = json!({
-                "message":{"topic":receipt.topic,"gossip_id":id},"attempt":attempt.reference,"receipt_attempt":receipt.first,
-                "queued":point(&attempt.queued,queued_missing),"started":point(&attempt.started,missing),
-                "finished":point(&attempt.finished,missing),"usable":point(&usable,if pool=="already_available" {"not_applicable"} else {missing}),
-                "validation_outcome":validation,"pool_outcome":pool,"terminal_stage":stage,"reason":reason
-            });
-            if stage == "decode" {
-                data["metadata_status"] = json!("malformed");
-                // A failed SSZ decode cannot have reached queue/validation/pool, even if
-                // unrelated observations were lost elsewhere during this attempt.
-                for boundary in ["queued", "started", "finished", "usable"] {
-                    data[boundary] = json!({"missing":"not_reached"});
-                }
-            } else if let Some(metadata) = &receipt.metadata {
-                let committee = if missing == "not_exposed"
-                    && attempt.committee == json!({"missing":"not_checked"})
-                {
-                    json!({"missing":"not_exposed"})
-                } else {
-                    attempt.committee.clone()
-                };
-                metadata.add_to(&mut data, Some(&committee));
-            } else if validation == "accepted" || usable.is_some() || attempt.finished.is_some() {
-                AggregateMetadata::unavailable(Some(receipt.ssz_bytes)).add_to(&mut data, None);
-            } else {
-                data["metadata_status"] = json!(if missing == "not_exposed" {
-                    "not_exposed"
-                } else {
-                    "not_decoded"
-                });
-            }
-            recorder.emit("pq.aggregate_processed", &terminal, Mode::Production, data);
-            attempt.closed = true;
+    let hook = if expected.is_some() {
+        "fallback"
+    } else {
+        stage
+    };
+    let captured = with_state_result(hook, |state| {
+        let receipt = state.messages.get_mut(id)?;
+        let attempt = &mut receipt.current;
+        if attempt.closed || expected.is_some_and(|reference| reference != &attempt.reference) {
+            return None;
         }
+        if rejected_admission {
+            attempt.queued = None;
+        }
+        let missing = if attempt.loss_epoch != LOSS_EPOCH.load(Ordering::Relaxed) {
+            "not_exposed"
+        } else {
+            "not_reached"
+        };
+        // Claim completion before unlocking. Concurrent discard/completion cannot emit
+        // twice, and a later retry cannot mutate this captured attempt.
+        attempt.closed = true;
+        if expected.is_some() && missing == "not_exposed" {
+            // The real terminal may have been lost; never invent a cancellation.
+            return Some(Completion { snapshot: None });
+        }
+        Some(Completion {
+            snapshot: Some((receipt.clone(), missing)),
+        })
+    })
+    .flatten();
+    let Some(captured) = captured else { return };
+    let Some((receipt, missing)) = captured.snapshot else {
+        recorder.record_summary_eviction("pq.aggregate_processed");
+        diagnostic("fallback_suppressed", "fallback");
+        return;
+    };
+    #[cfg(test)]
+    before_emit("processed");
+    let attempt = &receipt.current;
+    let queued_missing = if attempt.started.is_some() && attempt.queued.is_none() {
+        "not_exposed"
+    } else {
+        missing
+    };
+    let mut data = json!({
+        "message":{"topic":receipt.topic,"gossip_id":id},"attempt":attempt.reference,"receipt_attempt":receipt.first,
+        "queued":point(&attempt.queued,queued_missing),"started":point(&attempt.started,missing),
+        "finished":point(&attempt.finished,missing),"usable":point(&usable,if pool=="already_available" {"not_applicable"} else {missing}),
+        "validation_outcome":validation,"pool_outcome":pool,"terminal_stage":stage,"reason":reason
     });
+    if stage == "decode" {
+        data["metadata_status"] = json!("malformed");
+        // A failed SSZ decode cannot have reached queue/validation/pool, even if
+        // unrelated observations were lost elsewhere during this attempt.
+        for boundary in ["queued", "started", "finished", "usable"] {
+            data[boundary] = json!({"missing":"not_reached"});
+        }
+    } else if let Some(metadata) = &receipt.metadata {
+        let committee =
+            if missing == "not_exposed" && attempt.committee == json!({"missing":"not_checked"}) {
+                json!({"missing":"not_exposed"})
+            } else {
+                attempt.committee.clone()
+            };
+        metadata.add_to(&mut data, Some(&committee));
+    } else if validation == "accepted" || usable.is_some() || attempt.finished.is_some() {
+        AggregateMetadata::unavailable(Some(receipt.ssz_bytes)).add_to(&mut data, None);
+    } else {
+        data["metadata_status"] = json!(if missing == "not_exposed" {
+            "not_exposed"
+        } else {
+            "not_decoded"
+        });
+    }
+    recorder.emit("pq.aggregate_processed", &terminal, Mode::Production, data);
 }
+
 pub fn decode_failed(id: &str) {
     complete(
         id,
@@ -517,7 +578,7 @@ pub fn published(
 
 /// Metadata enrichment is deliberately after the receipt timestamp and does not delay it.
 pub fn annotate(id: &str, metadata: AggregateMetadata) {
-    with_state(|state| {
+    with_state("annotate", |state| {
         if let Some(receipt) = state.messages.get_mut(id) {
             receipt.metadata = Some(metadata);
         }
@@ -536,7 +597,7 @@ impl RetryGuard {
         // Capture ownership atomically with creating the attempt. A lost capture must never
         // fall back to an unqualified cancellation of whatever later attempt occupies this ID.
         let reference = global().and_then(|recorder| {
-            with_state_result(|state| {
+            with_state_result("retry", |state| {
                 let receipt = state.messages.get_mut(&id)?;
                 receipt.current = fresh(recorder.reference());
                 Some(receipt.current.reference.clone())
@@ -574,7 +635,7 @@ impl Drop for RetryGuard {
 
 pub fn attempt(id: &str) -> Option<Reference> {
     let mut result = None;
-    with_state(|state| {
+    with_state("attempt", |state| {
         result = state.messages.get(id).map(|r| r.current.reference.clone());
     });
     result
@@ -643,6 +704,8 @@ pub(crate) fn exercise_test_observation_loss() {
 
     // Losing the actual successful terminal must not let the package's fallback Drop guard
     // rewrite it as a queue cancellation.
+    let contention_before = diagnostic_count("lock_contention", "pool");
+    let fallback_before = diagnostic_count("fallback_suppressed", "fallback");
     let id = format!("0x{:040x}", 204);
     received(topic, &id, 500);
     queued(&id);
@@ -654,6 +717,14 @@ pub(crate) fn exercise_test_observation_loss() {
         pool_result(&id, "inserted");
     }
     abandoned(&id, &reference);
+    assert_eq!(
+        diagnostic_count("lock_contention", "pool"),
+        contention_before + 1
+    );
+    assert_eq!(
+        diagnostic_count("fallback_suppressed", "fallback"),
+        fallback_before + 1
+    );
 }
 
 #[cfg(test)]
@@ -766,11 +837,203 @@ pub(crate) fn exercise_test_lifecycle() {
 /// Resolve an already-observed message without recomputing its identity or retaining payloads.
 pub fn message(id: &str) -> Option<Value> {
     let mut result = None;
-    with_state(|state| {
+    with_state("message", |state| {
         result = state
             .messages
             .get(id)
             .map(|receipt| json!({"topic":receipt.topic,"gossip_id":id}));
     });
     result
+}
+
+// Pause only the calling test thread after capture, before record construction/export.
+#[cfg(test)]
+type BeforeEmitHook = Box<dyn FnOnce(&'static str)>;
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EMIT: std::cell::RefCell<Option<BeforeEmitHook>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn before_emit(family: &'static str) {
+    let hook = BEFORE_EMIT.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(family);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_test_unlocked_emission() -> Point {
+    let loss_before = LOSS_EPOCH.load(Ordering::Relaxed);
+    use std::sync::mpsc::sync_channel;
+    let topic = "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy";
+    let id = format!("0x{:040x}", 301);
+    let received = global().unwrap().point();
+    let expected_received = received.clone();
+    let (entered, waiting) = sync_channel(0);
+    let (resume, resumed) = sync_channel(0);
+    let receipt_id = id.clone();
+    let receipt = std::thread::spawn(move || {
+        BEFORE_EMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |family| {
+                assert_eq!(family, "received");
+                assert!(STATE.get().unwrap().try_lock().is_ok());
+                entered.send(()).unwrap();
+                resumed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }))
+        });
+        received_at(topic, &receipt_id, 500, received);
+    });
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    // While the receipt's event construction is paused, duplicate receipt and actual
+    // validation/completion can access the correlation entry without losing a hook.
+    received_at(topic, &id, 500, global().unwrap().point());
+    queued(&id);
+    started(&id);
+    finished(&id);
+    pool_result(&id, "inserted");
+    resume.send(()).unwrap();
+    receipt.join().unwrap();
+
+    let id = format!("0x{:040x}", 302);
+    received_at(topic, &id, 500, expected_received.clone());
+    queued(&id);
+    started(&id);
+    finished(&id);
+    let original = attempt(&id).unwrap();
+    let (entered, waiting) = sync_channel(0);
+    let (resume, resumed) = sync_channel(0);
+    let completion_id = id.clone();
+    let completion = std::thread::spawn(move || {
+        BEFORE_EMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |family| {
+                assert_eq!(family, "processed");
+                assert!(STATE.get().unwrap().try_lock().is_ok());
+                entered.send(()).unwrap();
+                resumed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }))
+        });
+        pool_result(&completion_id, "inserted");
+    });
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    // Completion owns an immutable snapshot and has already claimed its attempt.
+    pool_result(&id, "capacity");
+    abandoned(&id, &original);
+    let retry = RetryGuard::new(id.clone());
+    let next = attempt(&id).unwrap();
+    assert_ne!(original, next);
+    queued(&id);
+    retry.executing();
+    started(&id);
+    finished(&id);
+    pool_result(&id, "covered");
+    abandoned(&id, &original);
+    resume.send(()).unwrap();
+    completion.join().unwrap();
+    assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), loss_before);
+    expected_received
+}
+
+#[cfg(test)]
+fn diagnostic_count(reason: &'static str, hook: &'static str) -> u64 {
+    CORRELATION_EVENTS
+        .as_ref()
+        .unwrap()
+        .with_label_values(&[reason, hook])
+        .get()
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_test_eviction_and_full_export_queue() {
+    let recorder = global().unwrap();
+    let topic = "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy";
+    let open_before = diagnostic_count("open_eviction", "received");
+    let closed_before = diagnostic_count("closed_eviction", "received");
+    // Seed bounded correlation state without manufacturing thousands of export records.
+    let original = {
+        let mut state = STATE.get().unwrap().lock().unwrap();
+        let original = std::mem::take(&mut *state);
+        for n in 0..CAPACITY {
+            let id = format!("seed-{n}");
+            let reference = recorder.reference();
+            let mut current = fresh(reference.clone());
+            current.closed = n == 0;
+            state.order.push_back(id.clone());
+            state.messages.insert(
+                id,
+                Receipt {
+                    topic: topic.into(),
+                    first: reference,
+                    current,
+                    metadata: None,
+                    ssz_bytes: 500,
+                },
+            );
+        }
+        original
+    };
+    for n in [401, 402] {
+        let id = format!("0x{n:040x}");
+        received(topic, &id, 500);
+        queued(&id);
+        queue_dropped(&id);
+        assert_eq!(
+            STATE.get().unwrap().lock().unwrap().messages.len(),
+            CAPACITY
+        );
+    }
+    assert_eq!(
+        diagnostic_count("open_eviction", "received"),
+        open_before + 1
+    );
+    assert_eq!(
+        diagnostic_count("closed_eviction", "received"),
+        closed_before + 1
+    );
+    *STATE.get().unwrap().lock().unwrap() = original;
+
+    // Reserve every free queue slot. The current-thread test runtime cannot drain it
+    // during these synchronous hooks: full-queue rejection is deterministic.
+    let before = recorder.snapshot();
+    let permits: Vec<_> = (0..recorder.sender.capacity())
+        .map(|_| recorder.sender.try_reserve().unwrap())
+        .collect();
+    let id = format!("0x{:040x}", 501);
+    received(topic, &id, 500);
+    queued(&id);
+    queue_dropped(&id);
+    // Failed export does not reopen the attempt or create a duplicate terminal.
+    pool_result(&id, "inserted");
+    let reference = attempt(&id).unwrap();
+    abandoned(&id, &reference);
+    {
+        let state = STATE.get().unwrap().lock().unwrap();
+        assert!(state.messages[&id].current.closed);
+        assert!(state.messages[&id].current.queued.is_none());
+    }
+    let after = recorder.snapshot();
+    for family in ["pq.aggregate_received", "pq.aggregate_processed"] {
+        let before = &before
+            .families
+            .iter()
+            .find(|(name, _)| *name == family)
+            .unwrap()
+            .1;
+        let after = &after
+            .families
+            .iter()
+            .find(|(name, _)| *name == family)
+            .unwrap()
+            .1;
+        assert_eq!(after.generated, before.generated + 1);
+        assert_eq!(after.dropped, before.dropped + 1);
+    }
+    drop(permits);
 }
