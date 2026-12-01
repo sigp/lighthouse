@@ -233,30 +233,28 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
             return Ok(());
         };
 
-        // Collect the data-bearing block roots that need custody columns. All blocks in a range
-        // batch share an epoch (EPOCHS_PER_BATCH == 1).
-        let block_roots = blocks
+        // Collect the data-bearing block roots and slots that need custody columns. All blocks in a
+        // range batch share an epoch (EPOCHS_PER_BATCH == 1).
+        let blocks = blocks
             .iter()
             .filter(|(_, block)| block.num_expected_blobs() > 0)
-            .map(|(block_root, _)| *block_root)
-            .filter(|root| {
+            .map(|(block_root, block)| (*block_root, block.slot()))
+            .filter(|(root, _)| {
                 revealed_block_roots
                     .as_ref()
                     .is_none_or(|revealed| revealed.contains(root))
             })
             .collect::<Vec<_>>();
 
-        if block_roots.is_empty() {
+        if blocks.is_empty() {
             // No block in this batch has data; nothing to fetch.
             *state = DataColumnsRequest::Complete(vec![], PeerGroup::from_set(Default::default()));
             return Ok(());
         }
-        let block_epoch = blocks[0].1.slot().epoch(E::slots_per_epoch());
 
         match cx.custody_lookup_request(
             CustodyRequester::RangeSync(id),
-            &block_roots,
-            block_epoch,
+            &blocks,
             // ignore_cache: range blocks are historical and won't have gossip-imported columns
             true,
             // The peer that provided the blocks is a signal that some peer has the block's data.
@@ -264,7 +262,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
         ) {
             Ok(LookupRequestResult::RequestSent(_)) => {
                 *state = DataColumnsRequest::Requesting;
-                debug!(%id, blocks = block_roots.len(), "Initiated custody-by-root for range batch");
+                debug!(%id, blocks = blocks.len(), "Initiated custody-by-root for range batch");
                 Ok(())
             }
             Ok(LookupRequestResult::NoRequestNeeded(..)) => {
