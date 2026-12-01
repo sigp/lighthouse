@@ -12,12 +12,13 @@ use ssz_types::ProgressiveVariableList;
 use state_processing::genesis::genesis_block;
 use store::{HotColdDB, StoreConfig, StoreOp};
 use types::{
-    Address, BuilderExitRequest, ChainSpec, Checkpoint, Domain, Epoch, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadBidGloas, ExecutionPayloadBidHeze, ExecutionPayloadBidRef,
-    ExecutionPayloadEnvelope, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ForkName,
-    Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    Address, BeaconState, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint,
+    Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBidGloas, ExecutionPayloadBidHeze,
+    ExecutionPayloadBidRef, ExecutionPayloadEnvelope, ExecutionPayloadHeader,
+    ExecutionPayloadHeaderFulu, ForkName, Hash256, ProposerPreferences, SignedBeaconBlock,
+    SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -465,6 +466,36 @@ fn builder_bid_limit_reached() {
 }
 
 #[test]
+fn builder_bid_limit_excludes_pending_withdrawals() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    let ctx = TestContext::new();
+    let head = ctx.canonical_head.cached_head();
+    let mut state = head.snapshot.beacon_state.clone();
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 2);
+
+    let add_pending_withdrawal = |state: &mut BeaconState<E>, amount| {
+        state
+            .builder_pending_withdrawals_mut()
+            .unwrap()
+            .push(BuilderPendingWithdrawal {
+                fee_recipient: Address::ZERO,
+                amount,
+                builder_index: 0,
+            })
+            .unwrap();
+    };
+
+    add_pending_withdrawal(&mut state, 1_000_000_000);
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 1);
+
+    // Pending withdrawals above the balance give a limit of 0.
+    add_pending_withdrawal(&mut state, 5_000_000_000);
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 0);
+}
+
+#[test]
 fn same_builder_new_parent_tuple_not_blocked() {
     if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
         return;
@@ -493,8 +524,8 @@ fn same_builder_new_parent_tuple_not_blocked() {
     );
 
     // The same builder bids again at the same slot with a different parent tuple.
-    // The seen-builder rule is per (slot, parent_block_hash, parent_block_root),
-    // so this bid gets past that check and fails later on the unknown parent root.
+    // The bid limit is per (slot, parent_block_hash, parent_block_root), so this bid
+    // gets past that check and fails later on the unknown parent root.
     let unknown_root = Hash256::repeat_byte(0xff);
     let bid_2 = ctx.make_signed_bid(slot, 0, Address::ZERO, 30_000_000, 0, unknown_root);
     let result_2 = GossipVerifiedPayloadBid::new(bid_2, &gossip);
@@ -1214,10 +1245,7 @@ fn bad_signature() {
     let bid_parent = BidParent::from_bid(bid.message());
     let result = GossipVerifiedPayloadBid::new(bid, &gossip);
     assert!(matches!(result, Err(PayloadBidError::BadSignature)));
-    assert!(
-        !ctx.bid_cache
-            .seen_builder_bid_for_parent(&slot, bid_parent, 0)
-    );
+    assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 0), 0);
     assert!(ctx.bid_cache.get_highest_bid(slot, bid_parent).is_none());
 }
 
@@ -1340,14 +1368,8 @@ fn two_builders_coexist_in_cache() {
         parent_block_hash: ctx.execution_parent_hash(),
         parent_block_root: ctx.genesis_block_root,
     };
-    assert!(
-        ctx.bid_cache
-            .seen_builder_bid_for_parent(&slot, bid_parent, 0)
-    );
-    assert!(
-        ctx.bid_cache
-            .seen_builder_bid_for_parent(&slot, bid_parent, 1)
-    );
+    assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 0), 1);
+    assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 1), 1);
 
     let highest = ctx
         .bid_cache

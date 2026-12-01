@@ -42,7 +42,7 @@ pub struct GossipBidCacheInner<E: EthSpec> {
     /// The number of gossip-verified bids accepted for each `(BidParent, BuilderIndex)`, per slot.
     ///
     /// Used to enforce the builder bid limit for each parent and slot.
-    seen_builder_bids: BTreeMap<Slot, HashMap<(BidParent, BuilderIndex), u64>>,
+    builder_bid_counts: BTreeMap<Slot, HashMap<(BidParent, BuilderIndex), u64>>,
 }
 
 /// A cache of gossip-verified payload bids.
@@ -92,7 +92,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
         let key = BidParent::from_bid(bid.signed_bid.message());
         let mut inner = self.inner.write();
         let count = inner
-            .seen_builder_bids
+            .builder_bid_counts
             .entry(slot)
             .or_default()
             .entry((key, bid.signed_bid.message().builder_index()))
@@ -123,31 +123,20 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
     ) -> u64 {
         self.inner
             .read()
-            .seen_builder_bids
+            .builder_bid_counts
             .get(slot)
-            .and_then(|seen_builders| seen_builders.get(&(bid_parent, builder_index)))
+            .and_then(|bid_counts| bid_counts.get(&(bid_parent, builder_index)))
             .copied()
             .unwrap_or(0)
     }
 
-    /// Returns `true` if a gossip-verified bid from `builder_index` has already been seen for
-    /// `(slot, bid_parent)`.
-    pub fn seen_builder_bid_for_parent(
-        &self,
-        slot: &Slot,
-        bid_parent: BidParent,
-        builder_index: BuilderIndex,
-    ) -> bool {
-        self.builder_bid_count(slot, bid_parent, builder_index) > 0
-    }
-
-    /// Removes all cached bids and seen-builder records for slots older than `current_slot`.
+    /// Removes all cached bids and bid counts for slots older than `current_slot`.
     ///
     /// Entries for `current_slot` and later are retained.
     pub fn prune(&self, current_slot: Slot) {
         let mut inner = self.inner.write();
         inner.highest_bid = inner.highest_bid.split_off(&current_slot);
-        inner.seen_builder_bids = inner.seen_builder_bids.split_off(&current_slot);
+        inner.builder_bid_counts = inner.builder_bid_counts.split_off(&current_slot);
     }
 }
 
@@ -191,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn seen_builder_for_parent() {
+    fn builder_bid_count_for_parent() {
         let cache = GossipVerifiedPayloadBidCache::<E>::default();
         let slot = Slot::new(1);
         let parent_a = BidParent {
@@ -213,10 +202,10 @@ mod tests {
         cache.observe_bid(verified);
 
         // Seen only for the exact (slot, parent tuple, builder) combination.
-        assert!(cache.seen_builder_bid_for_parent(&slot, parent_a, 0));
-        assert!(!cache.seen_builder_bid_for_parent(&slot, parent_b, 0));
-        assert!(!cache.seen_builder_bid_for_parent(&slot, parent_a, 1));
-        assert!(!cache.seen_builder_bid_for_parent(&Slot::new(2), parent_a, 0));
+        assert_eq!(cache.builder_bid_count(&slot, parent_a, 0), 1);
+        assert_eq!(cache.builder_bid_count(&slot, parent_b, 0), 0);
+        assert_eq!(cache.builder_bid_count(&slot, parent_a, 1), 0);
+        assert_eq!(cache.builder_bid_count(&Slot::new(2), parent_a, 0), 0);
 
         // Each observed bid adds to the count for its (slot, parent tuple, builder).
         assert_eq!(cache.builder_bid_count(&slot, parent_a, 0), 1);
@@ -316,12 +305,18 @@ mod tests {
         // Slots 1-7 pruned from both maps.
         for slot in [1, 2, 3, 7] {
             assert!(cache.get_highest_bid(Slot::new(slot), bid_parent).is_none());
-            assert!(!cache.seen_builder_bid_for_parent(&Slot::new(slot), bid_parent, slot));
+            assert_eq!(
+                cache.builder_bid_count(&Slot::new(slot), bid_parent, slot),
+                0
+            );
         }
         // Slots 8-10 retained in both maps.
         for slot in [8, 9, 10] {
             assert!(cache.get_highest_bid(Slot::new(slot), bid_parent).is_some());
-            assert!(cache.seen_builder_bid_for_parent(&Slot::new(slot), bid_parent, slot));
+            assert_eq!(
+                cache.builder_bid_count(&Slot::new(slot), bid_parent, slot),
+                1
+            );
         }
     }
 }
