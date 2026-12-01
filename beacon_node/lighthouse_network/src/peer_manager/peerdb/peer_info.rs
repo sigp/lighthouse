@@ -6,6 +6,7 @@ use crate::{rpc::MetaData, types::Subnet};
 use PeerConnectionStatus::*;
 use discv5::Enr;
 use eth2::types::{PeerDirection, PeerState};
+use hashlink::lru_cache::LruCache;
 use libp2p::core::multiaddr::{Multiaddr, Protocol};
 use serde::{
     Serialize,
@@ -18,7 +19,7 @@ use strum::AsRefStr;
 use types::{DataColumnSubnetId, EthSpec, Slot};
 
 /// Maximum number of observed addresses retained for a peer.
-const MAX_SEEN_MULTIADDRS: usize = 64;
+const MAX_SEEN_MULTIADDRS: usize = 8;
 
 /// Information about a given connected peer.
 #[derive(Clone, Debug, Serialize)]
@@ -35,7 +36,8 @@ pub struct PeerInfo<E: EthSpec> {
     listening_addresses: Vec<Multiaddr>,
     /// These are the multiaddrs we have physically seen and is what we use for banning/un-banning
     /// peers.
-    seen_multiaddrs: HashSet<Multiaddr>,
+    #[serde(serialize_with = "serialize_seen_multiaddrs")]
+    seen_multiaddrs: LruCache<Multiaddr, ()>,
     /// The current syncing state of the peer. The state may be determined after it's initial
     /// connection.
     sync_status: SyncStatus,
@@ -64,6 +66,14 @@ pub struct PeerInfo<E: EthSpec> {
     enr: Option<Enr>,
 }
 
+/// Preserves the address-list format without exposing the cache's unit values.
+fn serialize_seen_multiaddrs<S: Serializer>(
+    multiaddrs: &LruCache<Multiaddr, ()>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(multiaddrs.iter().map(|(multiaddr, ())| multiaddr))
+}
+
 impl<E: EthSpec> Default for PeerInfo<E> {
     fn default() -> PeerInfo<E> {
         PeerInfo {
@@ -71,7 +81,7 @@ impl<E: EthSpec> Default for PeerInfo<E> {
             client: Client::default(),
             connection_status: Default::default(),
             listening_addresses: Vec::new(),
-            seen_multiaddrs: HashSet::new(),
+            seen_multiaddrs: LruCache::new(MAX_SEEN_MULTIADDRS),
             subnets: HashSet::new(),
             partial_message_subnets: HashSet::new(),
             custody_subnets: HashSet::new(),
@@ -133,7 +143,7 @@ impl<E: EthSpec> PeerInfo<E> {
 
     /// Returns true if this is an incoming ipv4 connection.
     pub fn is_incoming_ipv4_connection(&self) -> bool {
-        self.seen_multiaddrs.iter().any(|multiaddr| {
+        self.seen_multiaddrs().any(|multiaddr| {
             multiaddr
                 .iter()
                 .any(|protocol| matches!(protocol, libp2p::core::multiaddr::Protocol::Ip4(_)))
@@ -142,7 +152,7 @@ impl<E: EthSpec> PeerInfo<E> {
 
     /// Returns true if this is an incoming ipv6 connection.
     pub fn is_incoming_ipv6_connection(&self) -> bool {
-        self.seen_multiaddrs.iter().any(|multiaddr| {
+        self.seen_multiaddrs().any(|multiaddr| {
             multiaddr
                 .iter()
                 .any(|protocol| matches!(protocol, libp2p::core::multiaddr::Protocol::Ip6(_)))
@@ -283,12 +293,12 @@ impl<E: EthSpec> PeerInfo<E> {
 
     /// Returns the seen addresses of the peer.
     pub fn seen_multiaddrs(&self) -> impl Iterator<Item = &Multiaddr> + '_ {
-        self.seen_multiaddrs.iter()
+        self.seen_multiaddrs.iter().map(|(multiaddr, ())| multiaddr)
     }
 
     /// Returns a list of seen IP addresses for the peer.
     pub fn seen_ip_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        self.seen_multiaddrs.iter().filter_map(|multiaddr| {
+        self.seen_multiaddrs().filter_map(|multiaddr| {
             multiaddr.iter().find_map(|protocol| {
                 match protocol {
                     Protocol::Ip4(ip) => Some(ip.into()),
@@ -299,19 +309,9 @@ impl<E: EthSpec> PeerInfo<E> {
         })
     }
 
-    /// Records an observed address while bounding the retained address history.
+    /// Records an observed address, refreshing its recency and evicting the least recently seen.
     fn add_seen_multiaddr(&mut self, multiaddr: &Multiaddr) {
-        if self.seen_multiaddrs.contains(multiaddr) {
-            return;
-        }
-
-        if self.seen_multiaddrs.len() >= MAX_SEEN_MULTIADDRS
-            && let Some(address) = self.seen_multiaddrs.iter().next().cloned()
-        {
-            self.seen_multiaddrs.remove(&address);
-        }
-
-        self.seen_multiaddrs.insert(multiaddr.clone());
+        self.seen_multiaddrs.insert(multiaddr.clone(), ());
     }
 
     /// Returns the connection status of the peer.
@@ -711,21 +711,31 @@ mod tests {
     }
 
     #[test]
-    fn seen_multiaddrs_are_bounded_and_retain_current_address() {
+    fn seen_multiaddrs_evict_least_recently_seen_address() {
         let mut peer_info = create_test_peer_info();
 
-        for port in 0..=MAX_SEEN_MULTIADDRS {
-            let multiaddr = format!("/ip4/127.0.0.1/tcp/{}", port + 1)
+        for port in 1..=MAX_SEEN_MULTIADDRS {
+            let multiaddr = format!("/ip4/127.0.0.1/tcp/{port}")
                 .parse()
                 .expect("valid multiaddr");
             peer_info.connect_ingoing(multiaddr);
         }
 
-        let current_address = format!("/ip4/127.0.0.1/tcp/{}", MAX_SEEN_MULTIADDRS + 1)
-            .parse()
+        let refreshed_address = "/ip4/127.0.0.1/tcp/1"
+            .parse::<Multiaddr>()
             .expect("valid multiaddr");
+        peer_info.connect_outgoing(refreshed_address.clone());
+
+        let oldest_address = "/ip4/127.0.0.1/tcp/2".parse().expect("valid multiaddr");
+        let current_address = format!("/ip4/127.0.0.1/tcp/{}", MAX_SEEN_MULTIADDRS + 1)
+            .parse::<Multiaddr>()
+            .expect("valid multiaddr");
+        peer_info.connect_ingoing(current_address.clone());
+
         assert_eq!(peer_info.seen_multiaddrs.len(), MAX_SEEN_MULTIADDRS);
-        assert!(peer_info.seen_multiaddrs.contains(&current_address));
+        assert!(peer_info.seen_multiaddrs.contains_key(&current_address));
+        assert!(peer_info.seen_multiaddrs.contains_key(&refreshed_address));
+        assert!(!peer_info.seen_multiaddrs.contains_key(&oldest_address));
     }
 
     #[test]

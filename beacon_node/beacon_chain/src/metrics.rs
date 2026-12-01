@@ -22,8 +22,8 @@ pub const VALIDATOR_MONITOR_ATTESTATION_SIMULATOR_SOURCE_ATTESTER_MISS_TOTAL: &s
     "validator_monitor_attestation_simulator_source_attester_miss_total";
 
 /*
-* Execution Payload Envelope Processing
-*/
+ * Execution Payload Envelope Processing
+ */
 
 pub static ENVELOPE_PROCESSING_REQUESTS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
     try_create_int_counter(
