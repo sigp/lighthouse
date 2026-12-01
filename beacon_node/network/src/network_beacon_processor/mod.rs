@@ -256,9 +256,12 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         seen_timestamp: Duration,
     ) -> Result<(), Error<T::EthSpec>> {
+        let cl_guard = pq_measurement::cl_global()
+            .and_then(|_| pq_measurement::cl::resume(&format!("0x{}", hex::encode(&message_id.0))));
         let processor = self.clone();
         let process_peer_id = peer_id;
         let process_fn = async move {
+            let _cl_guard = cl_guard;
             let invalid_block_storage = processor.invalid_block_storage.clone();
             let duplicate_cache = processor.duplicate_cache.clone();
             processor
@@ -536,8 +539,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         execution_payload: Box<SignedExecutionPayloadEnvelopeGloas<T::EthSpec>>,
         seen_timestamp: Duration,
     ) -> Result<(), Error<T::EthSpec>> {
+        let cl_guard = pq_measurement::cl_global()
+            .and_then(|_| pq_measurement::cl::resume(&format!("0x{}", hex::encode(&message_id.0))));
         let processor = self.clone();
         let process_fn = async move {
+            let _cl_guard = cl_guard;
             processor
                 .process_gossip_execution_payload_envelope(
                     message_id,
@@ -560,10 +566,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         envelope: Box<types::SignedExecutionPayloadEnvelopePq<T::EthSpec>>,
     ) -> Result<(), Error<T::EthSpec>> {
+        let cl_guard = pq_measurement::cl_global()
+            .and_then(|_| pq_measurement::cl::resume(&format!("0x{}", hex::encode(&message_id.0))));
         let processor = Arc::clone(self);
         self.try_send(BeaconWorkEvent {
             drop_during_sync: false,
             work: Work::GossipExecutionPayload(Box::pin(async move {
+                let _cl_guard = cl_guard;
                 processor
                     .process_gossip_execution_payload_pq(message_id, peer_id, Arc::from(envelope))
                     .await;
@@ -1084,7 +1093,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ///
     /// Creates a log if there is an internal error.
     fn send_network_message(&self, message: NetworkMessage<T::EthSpec>) {
-        self.network_tx.send(message).unwrap_or_else(|e| {
+        self.network_tx.send(crate::service::observe_publication(message, false)).unwrap_or_else(|e| {
             debug!(error = %e, "Could not send message to the network service. Likely shutdown")
         });
     }

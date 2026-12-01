@@ -160,6 +160,34 @@ impl DataTransform for SnappyTransform {
 }
 
 impl<E: EthSpec> PubsubMessage<E> {
+    /// Existing scalar metadata only: never compute a root or encode a payload for telemetry.
+    pub fn cl_metadata(&self) -> Option<(pq_measurement::cl::Kind, pq_measurement::cl::Object)> {
+        use pq_measurement::cl::{Kind, block_object, envelope_object};
+        pq_measurement::cl_global()?;
+        let data = match self {
+            Self::BeaconBlock(block) => {
+                return Some((
+                    Kind::Block,
+                    block_object(block.slot().as_u64(), block.message().proposer_index()),
+                ));
+            }
+            Self::ExecutionPayload(envelope) => envelope_object(
+                envelope.message.payload.slot_number.as_u64(),
+                envelope.message.builder_index,
+                format!("{:#x}", envelope.message.beacon_block_root),
+                format!("{:#x}", envelope.message.payload.block_hash.0),
+            ),
+            Self::ExecutionPayloadPq(envelope) => envelope_object(
+                envelope.message.payload.slot_number.as_u64(),
+                envelope.message.builder_index,
+                format!("{:#x}", envelope.message.beacon_block_root),
+                format!("{:#x}", envelope.message.payload.block_hash.0),
+            ),
+            _ => return None,
+        };
+        Some((Kind::Envelope, data))
+    }
+
     /// Returns the topics that each pubsub message will be sent across, given a supported
     /// gossipsub encoding and fork version.
     pub fn topics(&self, encoding: GossipEncoding, fork_version: [u8; 4]) -> Vec<GossipTopic> {

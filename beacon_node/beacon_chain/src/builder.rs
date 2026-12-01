@@ -1015,7 +1015,7 @@ where
             canonical_head.cached_head(),
             &self.spec,
         )?;
-        if self.chain_config.telemetry_events {
+        if self.chain_config.telemetry_events || self.chain_config.telemetry_cl {
             let prover = self
                 .chain_config
                 .pq_prover
@@ -1026,7 +1026,7 @@ where
                     }
                     crate::chain_config::PqProverConfig::Reference => None,
                 });
-            pq_measurement::client::start(
+            pq_measurement::client::start_families(
                 "bn",
                 self.spec.config_name.as_deref().unwrap_or("custom"),
                 format!("{genesis_validators_root:#x}"),
@@ -1034,6 +1034,8 @@ where
                 self.spec.get_slot_duration(),
                 lighthouse_version::COMMIT,
                 prover,
+                self.chain_config.telemetry_events,
+                self.chain_config.telemetry_cl,
             )?;
         }
         let beacon_chain = BeaconChain {

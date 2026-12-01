@@ -789,7 +789,7 @@ fn run<E: EthSpec>(
         return Ok(());
     }
 
-    // Enable only for common PQ measurements, before root services create any producers.
+    // Enable only for common measurements, before root services create any producers.
     let mut measurement_tasks = None;
     match LighthouseSubcommands::from_arg_matches(matches) {
         Ok(LighthouseSubcommands::DatabaseManager(db_manager_config)) => {
@@ -854,7 +854,7 @@ fn run<E: EthSpec>(
                 return Ok(());
             }
 
-            if config.chain.telemetry_events {
+            if config.chain.telemetry_events || config.chain.telemetry_cl {
                 let tracker = task_executor::TaskTracker::new();
                 context.executor = context.executor.with_task_tracker(tracker.clone());
                 measurement_tasks = Some(tracker);
@@ -902,7 +902,10 @@ fn run<E: EthSpec>(
                 )
                 .await;
                 let remaining = tracker.len();
-                let exporter_finished = match pq_measurement::global() {
+                pq_measurement::cl::shutdown();
+                let exporter_finished = match pq_measurement::global()
+                    .or_else(pq_measurement::cl_global)
+                {
                     Some(recorder) => recorder.shutdown(std::time::Duration::from_secs(3)).await,
                     None => true, // Startup may have been interrupted before recorder installation.
                 };
@@ -911,11 +914,11 @@ fn run<E: EthSpec>(
         if !producers_finished {
             warn!(
                 remaining_tasks = remaining,
-                "PQ measurement producer shutdown timed out; late measurements may be dropped"
+                "Measurement producer shutdown timed out; late measurements may be dropped"
             );
         }
         if !exporter_finished {
-            warn!("PQ measurement exporter drain timed out; undelivered measurements may be lost");
+            warn!("Measurement exporter drain timed out; undelivered measurements may be lost");
         }
     }
 

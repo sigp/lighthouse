@@ -826,9 +826,10 @@ pub fn get_config<E: EthSpec>(
     client_config.chain.pq_aggregate_all = cli_args.get_flag("pq-aggregate-all");
     client_config.chain.pq_measurement = cli_args.get_flag("pq-measurement");
     if let Some(families) = cli_args.get_one::<String>("telemetry-events") {
-        pq_measurement::client::event_families(families)?;
+        let selected = pq_measurement::client::event_families(families)?;
         pq_measurement::Config::validate_env("lighthouse-bn")?;
-        client_config.chain.telemetry_events = true;
+        client_config.chain.telemetry_events = selected.split(',').any(|v| v == "pq");
+        client_config.chain.telemetry_cl = selected.split(',').any(|v| v == "cl");
     }
     client_config.chain.pq_timing_output =
         clap_utils::parse_optional(cli_args, "pq-timing-output")?;

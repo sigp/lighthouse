@@ -165,7 +165,12 @@ impl Config {
     ) -> Result<Config, String> {
         let mut config = Config::default();
         if let Some(families) = &validator_client_config.telemetry_events {
-            pq_measurement::client::event_families(families)?;
+            if pq_measurement::client::event_families(families)? != "pq" {
+                return Err(
+                    "cl events are emitted by the beacon node; use --telemetry-events=cl on the BN"
+                        .into(),
+                );
+            }
             pq_measurement::Config::validate_env("lighthouse-vc")?;
             config.telemetry_events = true;
         }

@@ -459,8 +459,8 @@ Options:
           Note that this flag is for verification only, to perform a checkpoint
           sync from a recent state use --checkpoint-sync-url.
       --telemetry-events <FAMILIES>
-          Enable the selected measurement event families (pq). Configure export
-          with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in
+          Enable the selected measurement event families (pq, cl). Configure
+          export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in
           OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export
           or observer duties.
   -V, --version

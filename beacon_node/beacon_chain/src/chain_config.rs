@@ -48,6 +48,9 @@ pub struct ChainConfig {
     /// Explicitly enable the PQ event family; OTLP environment alone does not enable collection.
     #[serde(default)]
     pub telemetry_events: bool,
+    /// Independently enable consensus-object timing.
+    #[serde(default)]
+    pub telemetry_cl: bool,
     /// Maximum number of slots to skip when importing an attestation.
     ///
     /// If `None`, there is no limit.
@@ -178,6 +181,7 @@ impl Default for ChainConfig {
             pq_measurement: false,
             pq_timing_output: None,
             telemetry_events: false,
+            telemetry_cl: false,
             import_max_skip_slots: None,
             weak_subjectivity_checkpoint: None,
             archive: false,

@@ -1,4 +1,4 @@
-# Common Ethereum telemetry events — PQ family
+# Common Ethereum telemetry events — PQ and CL families
 
 This crate exports `eth.telemetry/0.3` using the OpenTelemetry Logs SDK and OTLP protobuf types. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
 
@@ -15,7 +15,7 @@ export OTEL_SERVICE_NAME=lighthouse-bn
 # For the associated VC, use OTEL_SERVICE_NAME=lighthouse-vc and the same eth.node.id.
 ```
 
-Only `pq` is currently registered. It enables all applicable `pq.*` events. Selectors are case-sensitive and comma-separated without whitespace; `pq,pq` is idempotent, while empty/unknown selectors, wildcards and repeated option occurrences are rejected. Omit the option to disable measurement hooks and export. `OTEL_*` variables alone do not enable these hooks. Do not turn on `--telemetry-collector-url` just to collect events: that option enables the separate trace signal.
+The beacon node accepts `pq`, `cl`, or `pq,cl`. The validator client accepts `pq`; CL object hooks live in the beacon node. Each selector enables only its family, and CL-only collection does not emit PQ context, events or traffic buckets. Selectors are case-sensitive and comma-separated without whitespace; `pq,pq` is idempotent, while empty/unknown selectors, wildcards and repeated option occurrences are rejected. Omit the option to disable measurement hooks and export. `OTEL_*` variables alone do not enable these hooks. Do not turn on `--telemetry-collector-url` just to collect events: that option enables the separate trace signal.
 
 `eth.node.id` is a stable operator-assigned logical node identity shared by its associated BN/VC. It is required when events are enabled. `service.name` uses `OTEL_SERVICE_NAME` or the role default `lighthouse-bn`/`lighthouse-vc`. A fresh per-process UUID is generated at startup as `service.instance.id`; a configured static value cannot override it. Associated BN/VC processes have distinct instance UUIDs.
 
@@ -29,7 +29,7 @@ The separate `--pq-measurement` and `--pq-timing-output` options enable local ob
 
 ## Event representation
 
-LogRecord EventName identifies each `pq.*` event. Generic metadata uses `eth.telemetry.schema_version`, `eth.telemetry.event_seq`, `eth.telemetry.context_id` and `eth.telemetry.mode` attributes. Each top-level payload field is a `pq.<field>` attribute; timing/reference/workload maps and ordered arrays retain their structure. Body is absent or display text only. The resource identifies `eth.node.id`, `service.name` and `service.instance.id`. No ordinary logging bridge or global trace provider is installed by this crate.
+LogRecord EventName identifies each `pq.*` event. Generic metadata uses `eth.telemetry.schema_version`, `eth.telemetry.event_seq`, `eth.telemetry.context_id` and `eth.telemetry.mode` attributes. Each top-level payload field is a `pq.<field>` or `eth.cl.<field>` attribute; timing/reference/workload maps and ordered arrays retain their structure. Body is absent or display text only. The resource identifies `eth.node.id`, `service.name` and `service.instance.id`. No ordinary logging bridge or global trace provider is installed by this crate.
 
 The normalized JSON representation used in fixtures retains `data` and `process_id` for schema/correlation checks; `data` is not the OTLP Body, and `process_id` is the same UUID as `service.instance.id`. Preserve exact decimal-string nanoseconds and nested process-qualified references. A referenced process need not be the emitting process.
 
@@ -63,7 +63,7 @@ These process-cumulative counters are exposed through Lighthouse's existing Prom
 
 | Metric | Meaning |
 | --- | --- |
-| `pq_measurement_generated_total{event}` | Logical records created before queue admission. Each process creates one immutable context. |
+| `pq_measurement_generated_total{event}` | Logical records created before queue admission. Each process creates one immutable context per enabled family. |
 | `pq_measurement_dropped_total{event}` | Logical records discarded at admission, abandoned locally after export failure, or rejected in a valid acknowledgement. Context has one terminal drop if it exits without an acknowledgement. |
 | `pq_measurement_export_unconfirmed_total{event}` | Data submissions acknowledged without a reported rejection, plus the first context acknowledgement. Durable storage remains unconfirmed. |
 | `pq_measurement_export_rejected_total{event}` | Record submissions explicitly rejected in valid partial responses. Data rejections already contribute to logical drops. Context rejections count every attempt, including reannouncements. |
@@ -72,7 +72,7 @@ These process-cumulative counters are exposed through Lighthouse's existing Prom
 | `pq_measurement_summary_evictions_total{event}` | Legacy correlation/summary accounting, including failed hooks, suppressed fallbacks and removal of old correlation entries. |
 | `pq_measurement_gossip_correlation_events_total{reason,hook}` | Gossip-specific breakdown with `lock_contention`, `lock_poisoned`, `fallback_suppressed`, `open_eviction`, or `closed_eviction`. Hook labels are fixed call sites. |
 
-Enable the existing private metrics endpoint for each emitting BN or VC and collect it with Prometheus. Export health series initialize for the fixed ten-event registry when the recorder starts. A family with no production hook, such as Lighthouse's `pq.validation_batch`, can therefore appear at zero. Use per-process counter deltas and preserve scrape gaps and resets. At upgrade, the unconfirmed counter switches from whole successful SDK calls to acknowledged data records after subtracting explicit rejections. Collector, output and storage metrics remain necessary to evaluate delivery.
+Enable the existing private metrics endpoint for each emitting BN or VC and collect it with Prometheus. Export health series initialize for the fixed fourteen-event registry when the recorder starts. A family with no production hook, such as Lighthouse's `pq.validation_batch`, can therefore appear at zero. Use per-process counter deltas and preserve scrape gaps and resets. At upgrade, the unconfirmed counter switches from whole successful SDK calls to acknowledged data records after subtracting explicit rejections. Collector, output and storage metrics remain necessary to evaluate delivery.
 
 Gossip hooks retain nonblocking `try_lock` access to a bounded 16,384-message correlation map. Receipt insertion and terminal claiming/snapshotting happen under that lock; event construction, SDK conversion and queue admission happen after releasing it. Original boundary timestamps and attempt references are preserved. A terminal can therefore be exported before its receipt, or a retry before the earlier terminal: join by process/attempt references and boundary times, not export order. Each attempt is closed before export, including when the export queue rejects its record.
 
@@ -139,3 +139,55 @@ VC signing failures are attributed only after normal stream completion, to reque
 The BN can explicitly report coverage suppression after the scheduled broadcast instant. It matches the retained vote slot, committee and validator identity, independently of the future-duty lookup used for preparation, and closes that revision only once.
 
 The proposal service records known failures before block submission: VRF/signing failures, exhausted block-fetch attempts, invalid returned block/envelope pairs, removed signing keys and expired duty notifications. Block-publication HTTP errors and errors publishing a later execution envelope do not retroactively turn a potentially published proposal into a failure.
+
+## CL block and signed-envelope timing
+
+The `cl` selector implements the common CL contract at measurement-spec commit
+`90c99625547d6d0d411662acff952350d48068a4`. It adds `eth.cl.context`,
+`eth.cl.object_published`, `eth.cl.object_received` and `eth.cl.object_processed`
+without changing wire schema `eth.telemetry/0.3`. CL and PQ share one exporter,
+process UUID, monotonic origin, sequence, queue and health counters. Separate immutable
+contexts have independent acknowledgement/reannouncement state. Deploy a receiver
+supporting these names before enabling `--telemetry-events=pq,cl`.
+
+Publication handoff is captured before the HTTP API/network-processor channel send.
+The invoked/returned points surround the actual libp2p publication, including its
+failure result. Channel admission alone is never publication success. API submissions
+are `api_submission` by default. Operators may set resource attribute
+`eth.cl.producer.ref=deployment:<known-producer-association>` only when deployment
+metadata establishes that all applicable API submissions originate with that configured
+producer. This marks them `originator`; it does not authenticate arbitrary API clients.
+Do not set it on shared/relay APIs. Internal sends and cache retries are `republication`.
+A cache retry has an existing gossip identity but unavailable decoded object metadata;
+it is not decoded or rehashed just for telemetry.
+
+Receipts cover complete gossip-delivered beacon blocks and signed Gloas/PQ envelopes,
+after libp2p decompression/deduplication and before SSZ decoding or application validation.
+Decode boundaries include failed decoding. Application processor guards preserve the
+initial attempt across queue waits and close discarded futures. Validation starts before
+the public chain verifier and finishes at the final observed gossip verdict, including
+local acceptance gates; a retry which has no further verdict retains the verifier return.
+Deferred envelope retries have new admission/validation points with the original receipt.
+The original gossip attempt remains separate from subsequent RPC sync/import work.
+
+Optional import, data-availability and EL readiness points are explicitly `not_exposed`.
+RPC/API/self receipt paths and partial objects are not claimed as complete gossip receipts.
+Object roots use existing verification outputs; roots unavailable at the earlier hook are
+explicitly missing. No extra object hashing, serialization of proof bytes, subscriptions
+or consensus work is introduced. Builder indices are decimal strings, including the
+uint64 self-build sentinel. Clock values use the source APIs' nanosecond representation;
+this does not assert nanosecond physical accuracy. Cross-host delays still require
+external clock-quality and deployment-identity information.
+
+The recorder uses nonblocking locks, at most 4,096 receipt keys and 4,096 combined
+pending processing/publication summaries. Summaries expire after two slot durations;
+dedup state expires after 64 slot durations. Losses increment the bounded existing
+`pq_measurement_summary_evictions_total{event="eth.cl.…"}` vocabulary. In-flight summaries spanning a lost lock acquisition are conservatively counted as
+observation loss instead of claiming missing boundaries were never reached. Incomplete
+successful observations never become fabricated successful timings. Shutdown closes pending observations before the bounded shared exporter drain.
+Consumers must report unresolved joins and health gaps instead of silently dropping them.
+
+The recorder tests generate a real OTLP loopback capture for both kinds, including
+failed decode, deferred retry, cancelled/expired work, publication failures, and the
+self-build builder sentinel. `tests/cl_metadata.py` and fixtures mirror the pinned
+specification; `tests/validate_capture.py` validates both families.

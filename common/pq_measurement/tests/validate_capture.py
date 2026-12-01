@@ -10,6 +10,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from metadata import check_metadata, check_metadata_sequence
+from cl_metadata import check as check_cl, check_sequence as check_cl_sequence
 
 
 def validate_metadata_fixtures(validator):
@@ -53,11 +54,16 @@ def main():
     for path in args.captures:
         records = json.loads(path.read_text())
         for index, record in enumerate(records):
+            if record["event_name"].startswith("eth.cl."):
+                check_cl(record)
+                continue
             errors = list(validator.iter_errors(record))
             if errors:
                 raise SystemExit(f"{path}:{index}: {record['event_name']}: " + "; ".join(e.message for e in errors))
             check_metadata(record)
-        joins = check_metadata_sequence(records)
+        joins = check_metadata_sequence([r for r in records if r["event_name"].startswith("pq.")])
+        cl_joins = check_cl_sequence([r for r in records if r["event_name"].startswith("eth.cl.")])
+        print(f"  CL joins: {cl_joins}")
         print(f"{path}: {len(records)} canonical records valid")
         print(f"  Observed metadata joins: {joins}")
 

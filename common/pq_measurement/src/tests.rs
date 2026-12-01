@@ -91,7 +91,7 @@ pub(crate) fn reconstruct(request: &ExportLogsServiceRequest) -> Vec<Value> {
         resource.scope_logs.iter().flat_map(move |scope| scope.log_records.iter().map(move |record| {
             assert!(record.trace_id.is_empty());assert!(record.span_id.is_empty());
             assert!(record.body.is_none());assert_eq!(record.severity_number,9);assert!(record.severity_text.is_empty());
-            let data:serde_json::Map<String,Value>=record.attributes.iter().filter_map(|attribute|attribute.key.strip_prefix("pq.").map(|name|(name.to_owned(),json_value(attribute.value.as_ref().unwrap())))).collect();
+            let data:serde_json::Map<String,Value>=record.attributes.iter().filter_map(|attribute|attribute.key.strip_prefix(if record.event_name.starts_with("eth.cl."){ "eth.cl." }else{ "pq." }).map(|name|(name.to_owned(),json_value(attribute.value.as_ref().unwrap())))).collect();
             let normalized=json!({"schema_version":attribute(&record.attributes,"eth.telemetry.schema_version"),
                 "event_name":record.event_name,"node_id":attribute(attrs,"eth.node.id"),"service_name":attribute(attrs,"service.name"),"process_id":attribute(attrs,"service.instance.id"),
                 "event_seq":attribute(&record.attributes,"eth.telemetry.event_seq"),"context_id":attribute(&record.attributes,"eth.telemetry.context_id"),
@@ -831,7 +831,20 @@ async fn grpc_export_survives_outage_preserves_identity_and_structured_data() {
     assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 0);
     // Opt-in capture permits external validation of actual exporter output against the common specification.
     if let Ok(path) = std::env::var("PQ_MEASUREMENT_TEST_CAPTURE") {
-        std::fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
+        let pq: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"].as_str().unwrap().starts_with("pq."))
+            .collect();
+        let cl: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"].as_str().unwrap().starts_with("eth.cl."))
+            .collect();
+        std::fs::write(
+            format!("{path}.cl.json"),
+            serde_json::to_vec_pretty(&cl).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(&pq).unwrap()).unwrap();
     }
     let _ = stop.send(());
 }
@@ -1127,11 +1140,20 @@ async fn exporter_health_initializes_registered_series_at_startup() {
 #[tokio::test]
 async fn global_hook_lifecycles_export_real_canonical_records() {
     let (endpoint, collector, stop) = collector().await;
-    let recorder = Recorder::start(config(&endpoint)).unwrap();
+    let mut c = config(&endpoint);
+    c.cl_context_data = Some(crate::cl::context(
+        &format!("0x{:064x}", 1),
+        0,
+        Duration::from_secs(12),
+        "test-commit",
+        "test-node",
+    ));
+    let recorder = Recorder::start(c).unwrap();
     install_global(recorder)
         .map_err(|_| "already initialized")
         .unwrap();
     let recorder = global().unwrap().clone();
+    crate::cl::exercise_test_lifecycle();
     crate::gossip::exercise_test_lifecycle();
     crate::gossip::exercise_test_observation_loss();
     let captured_received = crate::gossip::exercise_test_unlocked_emission();
@@ -1283,6 +1305,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .iter()
         .flat_map(reconstruct)
         .collect();
+    crate::cl::check_test_records(&records);
     assert_eq!(
         records
             .iter()
@@ -1553,7 +1576,20 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         assert_eq!(processed(number)["data"]["reason"], "queue_full");
     }
     if let Ok(path) = std::env::var("PQ_MEASUREMENT_HOOK_CAPTURE") {
-        std::fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
+        let pq: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"].as_str().unwrap().starts_with("pq."))
+            .collect();
+        let cl: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"].as_str().unwrap().starts_with("eth.cl."))
+            .collect();
+        std::fs::write(
+            format!("{path}.cl.json"),
+            serde_json::to_vec_pretty(&cl).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(&pq).unwrap()).unwrap();
     }
     let _ = stop.send(());
 }
@@ -1673,7 +1709,20 @@ async fn complete_traffic_windows_round_trip_through_real_collector() {
     assert_eq!((rx_bytes, rx_copies, tx_bytes, tx_copies), (600, 3, 300, 1));
     assert_eq!(family(&recorder, "pq.aggregate_traffic").dropped, 0);
     if let Ok(path) = std::env::var("PQ_MEASUREMENT_TRAFFIC_CAPTURE") {
-        std::fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
+        let pq: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"].as_str().unwrap().starts_with("pq."))
+            .collect();
+        let cl: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"].as_str().unwrap().starts_with("eth.cl."))
+            .collect();
+        std::fs::write(
+            format!("{path}.cl.json"),
+            serde_json::to_vec_pretty(&cl).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(&pq).unwrap()).unwrap();
     }
     let _ = stop.send(());
 }
@@ -1738,4 +1787,111 @@ async fn export_sdk_events_to_weaver() {
             .iter()
             .all(|(_, counts)| counts.dropped == 0)
     );
+}
+
+#[tokio::test]
+async fn cl_only_export_does_not_generate_or_admit_pq_records() {
+    let (endpoint, collector, stop) = collector().await;
+    let mut cfg = config(&endpoint);
+    cfg.pq_enabled = false;
+    cfg.cl_context_data = Some(crate::cl::context(
+        &format!("0x{:064x}", 1),
+        0,
+        Duration::from_secs(12),
+        "test",
+        "test-node",
+    ));
+    let recorder = Recorder::start(cfg).unwrap();
+    assert!(!recorder.emit(
+        "pq.aggregate_received",
+        &recorder.point(),
+        Mode::Production,
+        json!({"test":true})
+    ));
+    assert!(recorder.emit(
+        "eth.cl.object_received",
+        &recorder.point(),
+        Mode::Production,
+        json!({"test":true})
+    ));
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    let records = collector_records(&collector);
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| r["event_name"].as_str().unwrap().starts_with("eth.cl."))
+    );
+    assert_eq!(records[0]["event_seq"], 0);
+    assert_eq!(records[1]["event_seq"], 1);
+    assert_eq!(family(&recorder, "pq.context").generated, 0);
+    assert_eq!(family(&recorder, "pq.aggregate_received").generated, 0);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn cl_context_rejection_does_not_drop_pq_and_replays_same_context_identity() {
+    for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+        let (mut cfg, collector, _stop) = otlp_collector(protocol).await;
+        cfg.cl_context_data = Some(crate::cl::context(
+            &format!("0x{:064x}", 1),
+            0,
+            Duration::from_secs(12),
+            "test",
+            "test-node",
+        ));
+        collector.set_reply(
+            "eth.cl.context",
+            CollectorReply::Partial(1, "CL unsupported"),
+        );
+        let recorder = Recorder::start(cfg).unwrap();
+        wait_until(|| family(&recorder, "eth.cl.context").export_rejected == 1).await;
+        emit_sample(&recorder, "pq.aggregate_received");
+        assert!(recorder.emit(
+            "eth.cl.object_received",
+            &recorder.point(),
+            Mode::Production,
+            json!({"test":true})
+        ));
+        wait_until(|| family(&recorder, "eth.cl.object_received").dropped == 1).await;
+        assert_eq!(
+            family(&recorder, "pq.aggregate_received").export_unconfirmed,
+            1
+        );
+        assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 0);
+        collector.set_reply("eth.cl.context", CollectorReply::Full);
+        assert!(recorder.emit(
+            "eth.cl.object_received",
+            &recorder.point(),
+            Mode::Production,
+            json!({"test":true})
+        ));
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+        assert_eq!(family(&recorder, "eth.cl.context").generated, 1);
+        assert_eq!(family(&recorder, "eth.cl.context").export_unconfirmed, 1);
+        assert_eq!(
+            family(&recorder, "eth.cl.object_received").export_unconfirmed,
+            1
+        );
+        let records = collector_records(&collector);
+        let contexts: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_name"] == "eth.cl.context")
+            .collect();
+        assert_eq!(contexts.len(), 3);
+        assert!(contexts.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+#[test]
+fn cl_published_examples_keep_lossless_wire_types() {
+    let records: Vec<Record> =
+        serde_json::from_str(include_str!("../tests/fixtures/cl.examples.json")).unwrap();
+    for record in records {
+        assert!(valid_body(&record.data, 65536));
+        assert_eq!(
+            reconstruct(&transport::request(&[&record])),
+            vec![serde_json::to_value(&record).unwrap()]
+        );
+    }
 }

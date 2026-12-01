@@ -68,6 +68,27 @@ const UNSUBSCRIBE_DELAY_EPOCHS: u64 = 2;
 /// able to run tens of thousands of validators on one BN.
 const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 
+/// Capture CL application handoff before enqueue without touching payload bytes.
+pub fn observe_publication<E: EthSpec>(message: NetworkMessage<E>, api: bool) -> NetworkMessage<E> {
+    if pq_measurement::cl_global().is_none() {
+        return message;
+    }
+    match message {
+        NetworkMessage::Publish { messages } => NetworkMessage::PublishObserved {
+            messages: messages
+                .into_iter()
+                .map(|message| {
+                    let observation = message.cl_metadata().and_then(|(kind, object)| {
+                        pq_measurement::cl::publication(kind, object, api)
+                    });
+                    (message, observation)
+                })
+                .collect(),
+        },
+        other => other,
+    }
+}
+
 /// Types of messages that the network service can receive.
 #[derive(Debug, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -96,6 +117,10 @@ pub enum NetworkMessage<E: EthSpec> {
     },
     /// Publish a list of messages to the gossipsub protocol.
     Publish { messages: Vec<PubsubMessage<E>> },
+    /// CL publication lifecycles captured before the network channel.
+    PublishObserved {
+        messages: Vec<(PubsubMessage<E>, Option<pq_measurement::cl::Publication>)>,
+    },
     /// Publish partial data column sidecars via the partial gossipsub protocol.
     PublishPartialColumns {
         messages: Vec<PubsubPartialMessage<E>>,
@@ -707,6 +732,17 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             } => {
                 self.libp2p
                     .report_partial_message_validation_failure(propagation_source, gossip_topic);
+            }
+            NetworkMessage::PublishObserved { messages } => {
+                let mut topic_kinds = Vec::new();
+                for (message, _) in &messages {
+                    let kind = message.kind();
+                    if !topic_kinds.contains(&kind) {
+                        topic_kinds.push(kind);
+                    }
+                }
+                debug!(count = messages.len(), topics = ?topic_kinds, "Sending pubsub messages");
+                self.libp2p.publish_observed(messages);
             }
             NetworkMessage::Publish { messages } => {
                 let mut topic_kinds = Vec::new();

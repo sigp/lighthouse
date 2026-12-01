@@ -2,6 +2,7 @@
 //! OpenTelemetry global provider. Hooks capture clocks before building their JSON body and use
 //! `try_send`; collector connectivity never lies on the duty execution path.
 
+pub mod cl;
 pub mod client;
 pub mod duty;
 pub mod gossip;
@@ -24,7 +25,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.3";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 10] = [
+pub const EVENT_NAMES: [&str; 14] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
@@ -35,6 +36,10 @@ pub const EVENT_NAMES: [&str; 10] = [
     "pq.duty_scheduled",
     "pq.duty_completed",
     "pq.aggregate_traffic",
+    "eth.cl.context",
+    "eth.cl.object_published",
+    "eth.cl.object_received",
+    "eth.cl.object_processed",
 ];
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
@@ -161,6 +166,8 @@ pub struct Config {
     pub service_name: String,
     pub context_id: String,
     pub context_data: Value,
+    pub pq_enabled: bool,
+    pub cl_context_data: Option<Value>,
     pub settings: ExportSettings,
     pub queue_capacity: usize,
     pub batch_size: usize,
@@ -194,6 +201,8 @@ impl Config {
             service_name: settings.service_name.clone(),
             context_id: context_id.into(),
             context_data,
+            pq_enabled: true,
+            cl_context_data: None,
             export_timeout: settings.timeout,
             settings,
             queue_capacity: 2048,
@@ -276,7 +285,7 @@ struct FamilyAtomic {
 
 #[derive(Debug, Default)]
 pub(crate) struct Health {
-    families: [FamilyAtomic; 10],
+    families: [FamilyAtomic; 14],
     export_errors: AtomicU64,
     export_warnings: AtomicU64,
 }
@@ -332,6 +341,8 @@ pub struct Recorder {
     node_id: String,
     service_name: String,
     context_id: String,
+    pq_enabled: bool,
+    cl_context_id: Option<String>,
     origin: Instant,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
@@ -363,8 +374,13 @@ impl Recorder {
             node_id: config.node_id.clone(),
             service_name: config.service_name.clone(),
             context_id: config.context_id.clone(),
+            pq_enabled: config.pq_enabled,
+            cl_context_id: config
+                .cl_context_data
+                .as_ref()
+                .map(|_| format!("{}-cl", config.context_id)),
             origin: Instant::now(),
-            next_seq: AtomicU64::new(1),
+            next_seq: AtomicU64::new(0),
             next_ref: AtomicU64::new(0),
             max_record_bytes: config.max_record_bytes,
             sender,
@@ -376,26 +392,50 @@ impl Recorder {
             finished: Arc::new(Notify::new()),
             done: Arc::new(AtomicBool::new(false)),
         });
-        let context = recorder.record(
-            "pq.context",
-            0,
-            &recorder.point(),
-            Mode::Production,
-            config.context_data.clone(),
-        );
-        if !valid_body(&context.data, config.max_record_bytes) {
-            return Err(
-                "PQ measurement context exceeds export limits or contains unsupported JSON values"
-                    .into(),
-            );
+        let mut contexts = Vec::new();
+        if config.pq_enabled {
+            contexts.push(recorder.record(
+                "pq.context",
+                recorder.next_seq.fetch_add(1, Ordering::Relaxed),
+                &recorder.point(),
+                Mode::Production,
+                config.context_data.clone(),
+            ));
+        }
+        if let Some(mut data) = config.cl_context_data.clone() {
+            data["clock"]["source_process_id"] = serde_json::json!(recorder.process_id());
+            let sequence = recorder.next_seq.fetch_add(1, Ordering::Relaxed);
+            contexts.push(recorder.record(
+                "eth.cl.context",
+                sequence,
+                &recorder.point(),
+                Mode::Production,
+                data,
+            ));
+        }
+        if contexts
+            .iter()
+            .any(|context| !valid_body(&context.data, config.max_record_bytes))
+        {
+            return Err("measurement context exceeds bounded export limits".into());
         }
         Health::initialize_metrics();
-        recorder.health.generated(0);
+        for context in &contexts {
+            if let Some(index) = EVENT_NAMES
+                .iter()
+                .position(|name| *name == context.event_name)
+            {
+                recorder.health.generated(index);
+            }
+        }
         tokio::spawn(transport::run(
             client,
             config,
             receiver,
-            transport::context(&recorder.logger, &context),
+            contexts
+                .iter()
+                .map(|context| transport::context(&recorder.logger, context))
+                .collect(),
             recorder.health.clone(),
             recorder.stop.clone(),
             recorder.finished.clone(),
@@ -451,6 +491,11 @@ impl Recorder {
 
     /// Assign a logical record identity before attempting bounded admission. False means lost.
     pub fn emit(&self, event_name: &'static str, at: &Point, mode: Mode, data: Value) -> bool {
+        if (event_name.starts_with("pq.") && !self.pq_enabled)
+            || (event_name.starts_with("eth.cl.") && self.cl_context_id.is_none())
+        {
+            return false;
+        }
         let Some(index) = EVENT_NAMES.iter().position(|n| *n == event_name) else {
             return false;
         };
@@ -493,7 +538,11 @@ impl Recorder {
             service_name: self.service_name.clone(),
             process_id: self.process_id.clone(),
             event_seq,
-            context_id: self.context_id.clone(),
+            context_id: if event_name.starts_with("eth.cl.") {
+                self.cl_context_id.clone().unwrap_or_default()
+            } else {
+                self.context_id.clone()
+            },
             timestamp_unix_ns: at.unix_ns.clone(),
             mode,
             data,
@@ -560,7 +609,12 @@ pub fn install_global(recorder: Arc<Recorder>) -> Result<(), Arc<Recorder>> {
     GLOBAL.set(recorder)
 }
 pub fn global() -> Option<&'static Arc<Recorder>> {
-    GLOBAL.get()
+    GLOBAL.get().filter(|recorder| recorder.pq_enabled)
+}
+pub fn cl_global() -> Option<&'static Arc<Recorder>> {
+    GLOBAL
+        .get()
+        .filter(|recorder| recorder.cl_context_id.is_some())
 }
 pub fn point() -> Option<Point> {
     global().map(|r| r.point())

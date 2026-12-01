@@ -462,7 +462,7 @@ pub fn cli_app() -> Command {
                 .long("telemetry-events")
                 .value_name("FAMILIES")
                 .value_parser(pq_measurement::client::event_families)
-                .help("Enable the selected measurement event families (pq). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
+                .help("Enable the selected measurement event families (pq, cl). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
         )
         .arg(
             Arg::new("pq-timing-output")
@@ -1780,7 +1780,7 @@ mod pq_measurement_cli_tests {
             ])
             .unwrap();
         assert!(disabled.get_one::<String>("telemetry-events").is_none());
-        for families in ["pq", "pq,pq"] {
+        for families in ["pq", "pq,pq", "cl", "pq,cl", "cl,pq,cl"] {
             let enabled = cli_app()
                 .try_get_matches_from([
                     "beacon_node",
@@ -1794,7 +1794,11 @@ mod pq_measurement_cli_tests {
                 enabled
                     .get_one::<String>("telemetry-events")
                     .map(String::as_str),
-                Some("pq")
+                Some(
+                    pq_measurement::client::event_families(families)
+                        .unwrap()
+                        .as_str()
+                )
             );
             assert!(!enabled.get_flag("pq-measurement"));
             assert!(!enabled.get_flag("pq-aggregate-all"));

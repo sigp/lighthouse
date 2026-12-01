@@ -116,6 +116,15 @@ pub(crate) fn error_type(record: &Record) -> Option<&str> {
                 None
             }
         }
+        "eth.cl.object_published" => data["outcome"]
+            .as_str()
+            .filter(|v| matches!(*v, "failed" | "not_observed")),
+        "eth.cl.object_processed" => data["outcome"].as_str().filter(|v| {
+            matches!(
+                *v,
+                "rejected" | "decode_error" | "error" | "dropped" | "expired" | "cancelled"
+            )
+        }),
         "pq.aggregate_published" => data["outcome"].as_str().filter(|v| *v == "failed"),
         "pq.validation_batch" => data["outcome"]
             .as_str()
@@ -160,7 +169,12 @@ fn sdk_record(logger: &SdkLogger, record: &Record) -> SdkLogRecord {
     );
     if let Some(data) = record.data.as_object() {
         for (key, v) in data {
-            log.add_attribute(format!("pq.{key}"), value(v));
+            let prefix = if record.event_name.starts_with("eth.cl.") {
+                "eth.cl"
+            } else {
+                "pq"
+            };
+            log.add_attribute(format!("{prefix}.{key}"), value(v));
         }
     }
     if let Some(error) = error_type(record) {
@@ -199,40 +213,61 @@ struct ContextExport {
 
 async fn flush(
     exporter: &mut Exporter,
-    context: &Entry,
+    contexts: &[Entry],
     batch: &mut Vec<Entry>,
     health: &Health,
-    context_export: &mut ContextExport,
+    context_exports: &mut [ContextExport],
 ) {
-    if batch.is_empty() && !matches!(context_export.attempt, ContextAttempt::Initial) {
+    if batch.is_empty()
+        && !context_exports
+            .iter()
+            .any(|state| matches!(state.attempt, ContextAttempt::Initial))
+    {
         return;
     }
-    let mut available = true;
-    if !matches!(context_export.attempt, ContextAttempt::Complete) {
-        match exporter.export(std::slice::from_ref(context)).await {
-            Ok(outcome @ (Outcome::Full | Outcome::Warning)) => {
-                if matches!(outcome, Outcome::Warning) {
-                    health.export_warning();
+    let mut available = [true; EVENT_NAMES.len()];
+    for (context, context_export) in contexts.iter().zip(context_exports.iter_mut()) {
+        let index = context
+            .0
+            .event_name()
+            .and_then(|name| EVENT_NAMES.iter().position(|n| *n == name))
+            .unwrap_or(0);
+        let mut context_available = true;
+        if !matches!(context_export.attempt, ContextAttempt::Complete) {
+            match exporter.export(std::slice::from_ref(context)).await {
+                Ok(outcome @ (Outcome::Full | Outcome::Warning)) => {
+                    if matches!(outcome, Outcome::Warning) {
+                        health.export_warning();
+                    }
+                    context_export.attempt = ContextAttempt::Complete;
+                    if !context_export.acknowledged {
+                        health.unconfirmed(index, 1);
+                        context_export.acknowledged = true;
+                    }
                 }
-                context_export.attempt = ContextAttempt::Complete;
-                if !context_export.acknowledged {
-                    health.unconfirmed(0, 1);
-                    context_export.acknowledged = true;
-                }
-            }
-            Ok(Outcome::Rejected(count)) => {
-                health.export_rejected(0, count);
-                context_export.attempt = ContextAttempt::OnData;
-                available = context_export.acknowledged;
-            }
-            Err(error) => {
-                health.export_error();
-                if matches!(error, ExportError::Failed) {
+                Ok(Outcome::Rejected(count)) => {
+                    health.export_rejected(index, count);
                     context_export.attempt = ContextAttempt::OnData;
-                    available = context_export.acknowledged;
-                } else {
-                    available = false;
+                    context_available &= context_export.acknowledged;
                 }
+                Err(error) => {
+                    health.export_error();
+                    if matches!(error, ExportError::Failed) {
+                        context_export.attempt = ContextAttempt::OnData;
+                        context_available &= context_export.acknowledged;
+                    } else {
+                        context_available = false;
+                    }
+                }
+            }
+        }
+        let cl_family = context
+            .0
+            .event_name()
+            .is_some_and(|name| name.starts_with("eth.cl."));
+        for (name, ready) in EVENT_NAMES.iter().zip(available.iter_mut()) {
+            if name.starts_with("eth.cl.") == cl_family {
+                *ready = context_available;
             }
         }
     }
@@ -253,7 +288,7 @@ async fn flush(
         .filter(|(_, group)| !group.is_empty())
     {
         let count = group.len() as u64;
-        if !available {
+        if !available.get(index).copied().unwrap_or(false) {
             health.dropped(index, count);
             continue;
         }
@@ -271,8 +306,12 @@ async fn flush(
             Err(error) => {
                 health.export_error();
                 health.dropped(index, count);
-                available = !matches!(error, ExportError::Unavailable);
-                context_export.attempt = ContextAttempt::OnData;
+                if matches!(error, ExportError::Unavailable) {
+                    available.fill(false);
+                }
+                for state in context_exports.iter_mut() {
+                    state.attempt = ContextAttempt::OnData;
+                }
             }
         }
     }
@@ -282,21 +321,21 @@ pub(crate) async fn run(
     mut exporter: Exporter,
     config: Config,
     mut receiver: mpsc::Receiver<Entry>,
-    context: Entry,
+    contexts: Vec<Entry>,
     health: Arc<Health>,
     stop: Arc<Notify>,
     finished: Arc<Notify>,
     done: Arc<AtomicBool>,
 ) {
     let mut batch = Vec::with_capacity(config.batch_size);
-    let mut context_export = ContextExport::default();
+    let mut context_exports: Vec<_> = contexts.iter().map(|_| ContextExport::default()).collect();
     let mut interval = tokio::time::interval(config.flush_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _=stop.notified()=>{receiver.close();break},
-            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {flush(&mut exporter,&context,&mut batch,&health,&mut context_export).await}},None=>break},
-            _=interval.tick()=>{flush(&mut exporter,&context,&mut batch,&health,&mut context_export).await;}
+            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {flush(&mut exporter,&contexts,&mut batch,&health,&mut context_exports).await}},None=>break},
+            _=interval.tick()=>{flush(&mut exporter,&contexts,&mut batch,&health,&mut context_exports).await;}
         }
     }
     while let Some(record) = receiver.recv().await {
@@ -304,10 +343,10 @@ pub(crate) async fn run(
         if batch.len() >= config.batch_size {
             flush(
                 &mut exporter,
-                &context,
+                &contexts,
                 &mut batch,
                 &health,
-                &mut context_export,
+                &mut context_exports,
             )
             .await;
         }
@@ -315,14 +354,21 @@ pub(crate) async fn run(
     // Even immediate shutdown before the first tick must attempt the initial context.
     flush(
         &mut exporter,
-        &context,
+        &contexts,
         &mut batch,
         &health,
-        &mut context_export,
+        &mut context_exports,
     )
     .await;
-    if !context_export.acknowledged {
-        health.dropped(0, 1);
+    for (context, state) in contexts.iter().zip(context_exports) {
+        if !state.acknowledged
+            && let Some(index) = context
+                .0
+                .event_name()
+                .and_then(|name| EVENT_NAMES.iter().position(|n| *n == name))
+        {
+            health.dropped(index, 1);
+        }
     }
     done.store(true, Ordering::Release);
     finished.notify_waiters();

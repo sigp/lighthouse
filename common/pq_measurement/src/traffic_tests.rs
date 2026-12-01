@@ -36,6 +36,8 @@ fn recorder(capacity: usize) -> (Arc<Recorder>, mpsc::Receiver<crate::transport:
     let (provider, logger) = crate::transport::provider(sender.clone(), health.clone(), resource);
     (
         Arc::new(Recorder {
+            pq_enabled: true,
+            cl_context_id: None,
             process_id: "00000000-0000-4000-8000-000000000001".into(),
             node_id: "traffic-test".into(),
             service_name: "lighthouse-test".into(),

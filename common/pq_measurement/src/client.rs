@@ -6,10 +6,14 @@ use std::time::Duration;
 /// Validate the common family selector without reading environment or enabling any signal.
 /// Duplicate selectors within one list are idempotent; empty/unknown selectors are errors.
 pub fn event_families(value: &str) -> Result<String, String> {
-    if value.split(',').all(|family| family == "pq") {
-        Ok("pq".to_owned())
+    if value.split(',').all(|family| matches!(family, "pq" | "cl")) {
+        Ok(["pq", "cl"]
+            .into_iter()
+            .filter(|family| value.split(',').any(|v| v == *family))
+            .collect::<Vec<_>>()
+            .join(","))
     } else {
-        Err("--telemetry-events accepts pq (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
+        Err("--telemetry-events accepts pq,cl (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
     }
 }
 
@@ -22,6 +26,31 @@ pub fn start(
     slot_duration: Duration,
     client_commit: &str,
     prover: Option<(&str, Option<usize>)>,
+) -> Result<(), String> {
+    start_families(
+        role,
+        network,
+        genesis_root,
+        genesis_time,
+        slot_duration,
+        client_commit,
+        prover,
+        true,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_families(
+    role: &str,
+    network: &str,
+    genesis_root: String,
+    genesis_time: u64,
+    slot_duration: Duration,
+    client_commit: &str,
+    prover: Option<(&str, Option<usize>)>,
+    pq_enabled: bool,
+    cl_enabled: bool,
 ) -> Result<(), String> {
     let bn = role == "bn";
     let settings = ExportSettings::from_env(&format!("lighthouse-{role}"))?;
@@ -70,10 +99,26 @@ pub fn start(
         ]);
     }
     data["unavailable"] = json!(unavailable);
-    let config = Config::from_settings(settings, format!("lighthouse-{role}"), data)?;
+    let cl_context = cl_enabled.then(|| {
+        crate::cl::context(
+            &genesis_root,
+            genesis_time,
+            slot_duration,
+            client_commit,
+            node_id,
+        )
+    });
+    let producer = settings.resources.get("eth.cl.producer.ref").cloned();
+    let mut config = Config::from_settings(settings, format!("lighthouse-{role}"), data)?;
+    config.pq_enabled = pq_enabled;
+    config.cl_context_data = cl_context;
     let recorder = Recorder::start(config)?;
     install_global(recorder)
-        .map_err(|_| "PQ measurement recorder already initialized in this process".into())
+        .map_err(|_| "measurement recorder already initialized in this process".to_owned())?;
+    if cl_enabled {
+        crate::cl::start(slot_duration, producer);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -84,6 +129,8 @@ mod tests {
     fn event_family_selection_is_explicit_and_bounded() {
         assert_eq!(event_families("pq").unwrap(), "pq");
         assert_eq!(event_families("pq,pq").unwrap(), "pq");
+        assert_eq!(event_families("cl").unwrap(), "cl");
+        assert_eq!(event_families("cl,pq,cl").unwrap(), "pq,cl");
         for value in [
             "",
             "pq,",

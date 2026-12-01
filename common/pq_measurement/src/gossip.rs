@@ -510,7 +510,7 @@ thread_local! {
     static PUBLICATION_COMPRESSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 pub fn publication_started() -> Option<Point> {
-    let recorder = global()?;
+    let recorder = global().or_else(crate::cl_global)?;
     let point = recorder.point();
     PUBLICATION_ID.with(|value| *value.borrow_mut() = Some(None));
     PUBLICATION_COMPRESSED.with(|value| value.set(None));
@@ -519,7 +519,7 @@ pub fn publication_started() -> Option<Point> {
 /// Observe the ID already computed by the configured libp2p callback, without hashing again.
 /// This synchronous scope also retains IDs when publication fails after ID creation.
 pub fn observe_message_id(id: &[u8]) {
-    if global().is_none() {
+    if global().or_else(crate::cl_global).is_none() {
         return;
     }
     PUBLICATION_ID.with(|value| {
@@ -538,7 +538,9 @@ pub fn publication_id() -> Option<String> {
 }
 /// Actual output of the existing compression operation, never recompression for telemetry.
 pub fn observe_compressed_payload(bytes: usize) {
-    if global().is_some() && PUBLICATION_ID.with(|value| value.borrow().is_some()) {
+    if global().or_else(crate::cl_global).is_some()
+        && PUBLICATION_ID.with(|value| value.borrow().is_some())
+    {
         PUBLICATION_COMPRESSED.with(|value| value.set(Some(bytes)));
     }
 }
