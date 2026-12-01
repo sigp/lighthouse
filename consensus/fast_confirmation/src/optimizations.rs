@@ -4,11 +4,10 @@
 //! per-block `get_attestation_score`) via a faster algorithm. They are deliberately kept out of
 //! `lib.rs` so that module reads as the spec algorithm.
 
-use crate::slot_assignments::SlotAssignments;
-use crate::{BalanceSourceData, BalanceSourceKey, Error};
+use crate::{BalanceSourceData, Error};
 use proto_array::core::{ProtoArray, VoteTracker};
 use safe_arith::SafeArith;
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use types::{Checkpoint, Epoch, Hash256, Slot};
 
@@ -100,95 +99,6 @@ impl HonestFfgSupportCache {
         let support = compute()?;
         let _ = self.support.set(support);
         Ok(support)
-    }
-}
-
-/// Committee weights for ranges that end at `end_slot`, built once per balance source in one
-/// `get_latest_confirmed` call.
-///
-/// Each validator's balance goes in the bucket of its latest duty at or before `end_slot`. The
-/// weight from `start_slot` is the sum of the buckets from `start_slot` on, so each validator
-/// counts once.
-pub(crate) struct CommitteeWeightCache {
-    end_slot: Option<Slot>,
-    weights: RefCell<Vec<CommitteeWeights>>,
-}
-
-struct CommitteeWeights {
-    balance_key: BalanceSourceKey,
-    window_start_slot: Slot,
-    weight_from: Vec<u64>,
-}
-
-impl CommitteeWeights {
-    fn new(
-        balance_source: &BalanceSourceData,
-        slot_assignments: &SlotAssignments,
-        end_slot: Slot,
-    ) -> Result<Self, Error> {
-        let window_start_slot = slot_assignments.window_start_slot();
-        let mut weight_from = vec![0u64; slot_assignments.window_len()?];
-        for (val_idx, balance) in balance_source.active_indices() {
-            if let Some(slot) = slot_assignments.latest_duty_at_or_before(val_idx, end_slot)? {
-                let index = slot.safe_sub(window_start_slot)?.as_usize();
-                weight_from
-                    .get_mut(index)
-                    .ok_or(Error::IndexOutOfBounds(index))?
-                    .safe_add_assign(balance)?;
-            }
-        }
-        let mut total = 0u64;
-        for weight in weight_from.iter_mut().rev() {
-            total.safe_add_assign(*weight)?;
-            *weight = total;
-        }
-        Ok(Self {
-            balance_key: balance_source.key,
-            window_start_slot,
-            weight_from,
-        })
-    }
-
-    fn weight(&self, start_slot: Slot) -> Result<u64, Error> {
-        let index = start_slot
-            .max(self.window_start_slot)
-            .safe_sub(self.window_start_slot)?
-            .as_usize();
-        Ok(self.weight_from.get(index).copied().unwrap_or(0))
-    }
-}
-
-impl CommitteeWeightCache {
-    pub(crate) fn new(end_slot: Option<Slot>) -> Self {
-        Self {
-            end_slot,
-            weights: RefCell::new(Vec::new()),
-        }
-    }
-
-    /// `None` if `end_slot` is not the cached end slot.
-    pub(crate) fn get_or_compute(
-        &self,
-        balance_source: &BalanceSourceData,
-        slot_assignments: &SlotAssignments,
-        start_slot: Slot,
-        end_slot: Slot,
-    ) -> Result<Option<u64>, Error> {
-        if self.end_slot != Some(end_slot) {
-            return Ok(None);
-        }
-        if let Some(weights) = self
-            .weights
-            .borrow()
-            .iter()
-            .find(|weights| weights.balance_key == balance_source.key)
-        {
-            return weights.weight(start_slot).map(Some);
-        }
-        let weights = CommitteeWeights::new(balance_source, slot_assignments, end_slot)?;
-        let weight = weights.weight(start_slot)?;
-        self.weights.borrow_mut().push(weights);
-        Ok(Some(weight))
     }
 }
 

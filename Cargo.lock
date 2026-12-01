@@ -3942,7 +3942,6 @@ dependencies = [
  "ethereum_hashing",
  "fixed_bytes",
  "metrics",
- "proptest",
  "proto_array",
  "safe_arith",
  "state_processing",

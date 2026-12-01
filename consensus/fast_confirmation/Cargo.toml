@@ -18,7 +18,6 @@ types = { workspace = true }
 criterion = { workspace = true }
 ethereum_hashing = { workspace = true }
 fixed_bytes = { workspace = true }
-proptest = { workspace = true }
 state_processing = { workspace = true }
 
 [[bench]]

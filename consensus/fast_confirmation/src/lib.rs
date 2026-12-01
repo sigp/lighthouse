@@ -44,7 +44,7 @@ mod slot_assignments;
 
 pub use balance_source::{BalanceSourceData, BalanceSourceKey};
 pub use optimizations::CheckpointAndBalance;
-use optimizations::{AttestationScoreCache, CommitteeWeightCache, HonestFfgSupportCache};
+use optimizations::{AttestationScoreCache, HonestFfgSupportCache};
 use slot_assignments::{SlotAssignments, WindowEpoch, attestation_shuffling_id};
 
 use proto_array::core::{ProtoArray, ProtoNode, VoteTracker};
@@ -423,7 +423,6 @@ impl FastConfirmationRule {
         let current_epoch = current_slot.epoch(E::slots_per_epoch());
         let is_epoch_start = is_start_slot_at_epoch::<E>(current_slot);
         let mut confirmed_root = self.confirmed_root;
-        let committee_weights = CommitteeWeightCache::new(current_slot.safe_sub(1).ok());
 
         let confirmed_block_epoch_result = get_block_epoch::<E>(confirmed_root, proto_array);
 
@@ -454,7 +453,6 @@ impl FastConfirmationRule {
                 proto_array,
                 votes,
                 equivocating_indices,
-                &committee_weights,
             )?
         {
             Some(chain_unsafe_reason)
@@ -521,7 +519,6 @@ impl FastConfirmationRule {
                 proto_array,
                 votes,
                 equivocating_indices,
-                &committee_weights,
             )?;
         }
 
@@ -593,7 +590,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<Hash256, Error> {
         let _span = debug_span!("fcr_find_confirmed_descendant").entered();
 
@@ -632,7 +628,6 @@ impl FastConfirmationRule {
                     votes,
                     equivocating_indices,
                     &honest_ffg_support,
-                    committee_weights,
                 )? && (unrealized_justification_of(self.previous_slot_head, proto_array)?
                     .epoch
                     .safe_add(1)?
@@ -665,7 +660,6 @@ impl FastConfirmationRule {
                         proto_array,
                         votes,
                         equivocating_indices,
-                        committee_weights,
                     )?
                     .is_confirmed()
                 {
@@ -698,7 +692,6 @@ impl FastConfirmationRule {
                         votes,
                         equivocating_indices,
                         &honest_ffg_support,
-                        committee_weights,
                     )?
                 {
                     break;
@@ -713,7 +706,6 @@ impl FastConfirmationRule {
                         proto_array,
                         votes,
                         equivocating_indices,
-                        committee_weights,
                     )?
                     .is_confirmed()
                 {
@@ -739,7 +731,6 @@ impl FastConfirmationRule {
                             votes,
                             equivocating_indices,
                             &honest_ffg_support,
-                            committee_weights,
                         )?))
             {
                 confirmed_root = tentative_confirmed_root;
@@ -771,7 +762,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<Option<&'static str>, Error> {
         if get_checkpoint_for_block::<E>(
             confirmed_root,
@@ -831,7 +821,6 @@ impl FastConfirmationRule {
                 proto_array,
                 votes,
                 equivocating_indices,
-                committee_weights,
             )? {
                 // `root` is not confirmed; surface why for the fallback metric.
                 match reason {
@@ -926,7 +915,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
         let block = get_block(block_root, proto_array)?;
         let parent_block = parent_node_of(block, proto_array)?;
@@ -959,7 +947,6 @@ impl FastConfirmationRule {
             parent_block.slot().safe_add(1)?,
             block.slot().safe_sub(1)?,
             equivocating_indices,
-            committee_weights,
         )?;
 
         if parent_support_in_empty_slots > adversarial_weight {
@@ -977,7 +964,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
         self.compute_empty_slot_support_discount::<E>(
             balance_source,
@@ -985,12 +971,10 @@ impl FastConfirmationRule {
             proto_array,
             votes,
             equivocating_indices,
-            committee_weights,
         )
     }
 
     /// Spec: `compute_safety_threshold`.
-    #[allow(clippy::too_many_arguments)]
     fn compute_safety_threshold<E: EthSpec>(
         &self,
         balance_source: &BalanceSourceData,
@@ -999,7 +983,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
         let parent_root = parent_root(block_root, proto_array)?;
         let parent_slot = get_block_slot(parent_root, proto_array)?;
@@ -1009,7 +992,6 @@ impl FastConfirmationRule {
             balance_source,
             parent_slot.safe_add(1)?,
             current_slot.safe_sub(1)?,
-            committee_weights,
         )?;
         let support_discount = self.get_support_discount::<E>(
             balance_source,
@@ -1017,7 +999,6 @@ impl FastConfirmationRule {
             proto_array,
             votes,
             equivocating_indices,
-            committee_weights,
         )?;
         let adversarial_weight = self.get_adversarial_weight::<E>(
             balance_source,
@@ -1025,7 +1006,6 @@ impl FastConfirmationRule {
             current_slot,
             proto_array,
             equivocating_indices,
-            committee_weights,
         )?;
 
         if support_discount > maximum_support {
@@ -1050,7 +1030,6 @@ impl FastConfirmationRule {
         current_slot: Slot,
         proto_array: &ProtoArray,
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
         let block_slot = get_block_slot(block_root, proto_array)?;
         let parent_root = parent_root(block_root, proto_array)?;
@@ -1062,7 +1041,6 @@ impl FastConfirmationRule {
                 compute_start_slot_at_epoch::<E>(block_epoch),
                 current_slot.safe_sub(1)?,
                 equivocating_indices,
-                committee_weights,
             )
         } else {
             self.compute_adversarial_weight::<E>(
@@ -1070,7 +1048,6 @@ impl FastConfirmationRule {
                 block_slot,
                 current_slot.safe_sub(1)?,
                 equivocating_indices,
-                committee_weights,
             )
         }
     }
@@ -1082,14 +1059,9 @@ impl FastConfirmationRule {
         start_slot: Slot,
         end_slot: Slot,
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
-        let maximum_weight = self.compute_committee_weight_between_slots::<E>(
-            balance_source,
-            start_slot,
-            end_slot,
-            committee_weights,
-        )?;
+        let maximum_weight =
+            self.compute_committee_weight_between_slots::<E>(balance_source, start_slot, end_slot)?;
         let max_adversarial_weight = maximum_weight
             .safe_div(100)?
             .safe_mul(self.byzantine_threshold)?;
@@ -1114,7 +1086,6 @@ impl FastConfirmationRule {
         balance_source: &BalanceSourceData,
         start_slot: Slot,
         end_slot: Slot,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
         if start_slot > end_slot {
             return Ok(0);
@@ -1124,25 +1095,15 @@ impl FastConfirmationRule {
             return Ok(balance_source.total_active_balance);
         }
 
-        let weight = if let Some(weight) = committee_weights.get_or_compute(
-            balance_source,
-            &self.slot_assignments,
-            start_slot,
-            end_slot,
-        )? {
-            weight
-        } else {
-            let mut weight = 0u64;
-            for (val_idx, balance) in balance_source.active_indices() {
-                if self
-                    .slot_assignments
-                    .is_in_range(val_idx, start_slot, end_slot)?
-                {
-                    weight = weight.safe_add(balance)?;
-                }
+        let mut weight = 0u64;
+        for (val_idx, balance) in balance_source.active_indices() {
+            if self
+                .slot_assignments
+                .is_in_range(val_idx, start_slot, end_slot)?
+            {
+                weight = weight.safe_add(balance)?;
             }
-            weight
-        };
+        }
         Ok(weight.max(balance_source.effective_balance_increment))
     }
 
@@ -1188,7 +1149,6 @@ impl FastConfirmationRule {
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
         honest_ffg_support: &HonestFfgSupportCache,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<bool, Error> {
         if get_current_target::<E>(head_root, current_slot, proto_array)?
             == *unrealized_justified_checkpoint
@@ -1204,14 +1164,12 @@ impl FastConfirmationRule {
                 proto_array,
                 votes,
                 equivocating_indices,
-                committee_weights,
             )
         })?;
         Ok(honest_ffg.safe_mul(3)? > total_active_balance)
     }
 
     /// Spec: `will_current_target_be_justified`.
-    #[allow(clippy::too_many_arguments)]
     fn will_current_target_be_justified<E: EthSpec>(
         &self,
         head_root: Hash256,
@@ -1220,7 +1178,6 @@ impl FastConfirmationRule {
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
         honest_ffg_support: &HonestFfgSupportCache,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<bool, Error> {
         let total_active_balance = self.head_balance_source.total_active_balance;
         let honest_ffg = honest_ffg_support.get_or_compute(|| {
@@ -1230,7 +1187,6 @@ impl FastConfirmationRule {
                 proto_array,
                 votes,
                 equivocating_indices,
-                committee_weights,
             )
         })?;
         Ok(honest_ffg.safe_mul(3)? >= total_active_balance.safe_mul(2)?)
@@ -1299,7 +1255,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<u64, Error> {
         let _s = debug_span!("fcr_honest_ffg").entered();
         let current_epoch = current_slot.epoch(E::slots_per_epoch());
@@ -1318,7 +1273,6 @@ impl FastConfirmationRule {
             balance_source,
             compute_start_slot_at_epoch::<E>(current_epoch),
             current_slot.safe_sub(1)?,
-            committee_weights,
         )?;
 
         let remaining_ffg_weight = total_active_balance.safe_sub(ffg_weight_till_now)?;
@@ -1332,7 +1286,6 @@ impl FastConfirmationRule {
             compute_start_slot_at_epoch::<E>(current_epoch),
             current_slot.safe_sub(1)?,
             equivocating_indices,
-            committee_weights,
         )?;
         let min_honest_ffg_support = ffg_support_for_checkpoint.safe_sub(std::cmp::min(
             adversarial_weight,
@@ -1353,7 +1306,6 @@ impl FastConfirmationRule {
         proto_array: &ProtoArray,
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
-        committee_weights: &CommitteeWeightCache,
     ) -> Result<Confirmation, Error> {
         // Spec MUST: not confirmed if the block's execution status is not VALID.
         if is_optimistic_or_invalid(block_root, proto_array)? {
@@ -1367,7 +1319,6 @@ impl FastConfirmationRule {
             proto_array,
             votes,
             equivocating_indices,
-            committee_weights,
         )?;
         if support > safety_threshold {
             Ok(Confirmation::Confirmed)
@@ -1810,7 +1761,6 @@ mod tests {
                 &proto_array,
                 &[],
                 &BTreeSet::new(),
-                &CommitteeWeightCache::new(None),
             )
             .unwrap()
         };
