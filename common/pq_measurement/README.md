@@ -76,6 +76,8 @@ Enable the existing private metrics endpoint for each emitting BN or VC and coll
 
 Gossip hooks retain nonblocking `try_lock` access to a bounded 16,384-message correlation map. Receipt insertion and terminal claiming/snapshotting happen under that lock; event construction, SDK conversion and queue admission happen after releasing it. Original boundary timestamps and attempt references are preserved. A terminal can therefore be exported before its receipt, or a retry before the earlier terminal: join by process/attempt references and boundary times, not export order. Each attempt is closed before export, including when the export queue rejects its record.
 
+Terminal snapshots share immutable decoded metadata with the retained receipt; copying that metadata into event JSON happens after unlocking. Replaced metadata is also released after unlocking. Handoff message lookup captures the topic under the lock and constructs its JSON afterward. These shorten critical sections without changing hook boundaries or eliminating contention losses.
+
 The new diagnostic counter supplements the existing counters without redefining their totals. `lock_contention` counts failed hook observations, including intermediate boundaries and lookups; `fallback_suppressed` counts cleanup that cannot safely infer an outcome after observation loss. Both may count the same missing logical summary. `open_eviction` and `closed_eviction` distinguish unfinished attempts from routine removal of retained closed entries. Neither eviction implies the previously exported receipt was lost. Loss remains possible; measure the deployed before/after rate before claiming an improvement in collection completeness.
 
 

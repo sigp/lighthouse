@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        LazyLock, Mutex, OnceLock, TryLockError,
+        Arc, LazyLock, Mutex, OnceLock, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -96,7 +96,8 @@ struct Receipt {
     topic: String,
     first: Reference,
     current: Attempt,
-    metadata: Option<AggregateMetadata>,
+    // Terminal snapshots share immutable decoded claims; deep copies belong outside STATE.
+    metadata: Option<Arc<AggregateMetadata>>,
     ssz_bytes: usize,
 }
 #[derive(Default)]
@@ -210,7 +211,7 @@ pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: P
             );
         }
         #[cfg(test)]
-        before_emit("received");
+        before_build("received");
         recorder.emit(
             "pq.aggregate_received",
             &received,
@@ -246,7 +247,9 @@ pub fn started(id: &str) -> Option<ValidationScope> {
             receipt.current.started = Some(at);
             // The verifier consumes a decoded object even if its enrichment hook was lost.
             if receipt.metadata.is_none() {
-                receipt.metadata = Some(AggregateMetadata::unavailable(Some(receipt.ssz_bytes)));
+                receipt.metadata = Some(Arc::new(AggregateMetadata::unavailable(Some(
+                    receipt.ssz_bytes,
+                ))));
             }
             return Some(receipt.current.reference.clone());
         }
@@ -382,7 +385,7 @@ fn complete_if(
         return;
     };
     #[cfg(test)]
-    before_emit("processed");
+    before_build("processed");
     let attempt = &receipt.current;
     let queued_missing = if attempt.started.is_some() && attempt.queued.is_none() {
         "not_exposed"
@@ -578,11 +581,13 @@ pub fn published(
 
 /// Metadata enrichment is deliberately after the receipt timestamp and does not delay it.
 pub fn annotate(id: &str, metadata: AggregateMetadata) {
-    with_state("annotate", |state| {
-        if let Some(receipt) = state.messages.get_mut(id) {
-            receipt.metadata = Some(metadata);
-        }
+    let mut metadata = Some(Arc::new(metadata));
+    let previous = with_state_result("annotate", |state| {
+        let receipt = state.messages.get_mut(id)?;
+        std::mem::replace(&mut receipt.metadata, metadata.take())
     });
+    // Release replaced metadata after unlocking, including its final large JSON allocation.
+    drop(previous);
 }
 
 /// Carries a deferred attempt through the existing dependency queue. Dropping a queued callback
@@ -836,26 +841,24 @@ pub(crate) fn exercise_test_lifecycle() {
 
 /// Resolve an already-observed message without recomputing its identity or retaining payloads.
 pub fn message(id: &str) -> Option<Value> {
-    let mut result = None;
-    with_state("message", |state| {
-        result = state
-            .messages
-            .get(id)
-            .map(|receipt| json!({"topic":receipt.topic,"gossip_id":id}));
-    });
-    result
+    let topic = with_state_result("message", |state| {
+        state.messages.get(id).map(|receipt| receipt.topic.clone())
+    })??;
+    #[cfg(test)]
+    before_build("message");
+    Some(json!({"topic":topic,"gossip_id":id}))
 }
 
-// Pause only the calling test thread after capture, before record construction/export.
+// Pause only the calling test thread after capture, before JSON construction/export.
 #[cfg(test)]
-type BeforeEmitHook = Box<dyn FnOnce(&'static str)>;
+type BeforeBuildHook = Box<dyn FnOnce(&'static str)>;
 #[cfg(test)]
 thread_local! {
-    static BEFORE_EMIT: std::cell::RefCell<Option<BeforeEmitHook>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_BUILD: std::cell::RefCell<Option<BeforeBuildHook>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
-fn before_emit(family: &'static str) {
-    let hook = BEFORE_EMIT.with(|hook| hook.borrow_mut().take());
+fn before_build(family: &'static str) {
+    let hook = BEFORE_BUILD.with(|hook| hook.borrow_mut().take());
     if let Some(hook) = hook {
         hook(family);
     }
@@ -873,7 +876,7 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
     let (resume, resumed) = sync_channel(0);
     let receipt_id = id.clone();
     let receipt = std::thread::spawn(move || {
-        BEFORE_EMIT.with(|hook| {
+        BEFORE_BUILD.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |family| {
                 assert_eq!(family, "received");
                 assert!(STATE.get().unwrap().try_lock().is_ok());
@@ -900,15 +903,35 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
 
     let id = format!("0x{:040x}", 302);
     received_at(topic, &id, 500, expected_received.clone());
+    let mut bits = vec![u8::MAX; MAX_RECORDED_AGGREGATION_BITS / 8];
+    bits.push(1); // Canonical SSZ delimiter after the maximum recorded bit length.
+    let metadata = AggregateMetadata::decoded(
+        302,
+        Some(1),
+        format!("0x{}", "11".repeat(32)),
+        MAX_RECORDED_AGGREGATION_BITS,
+        MAX_RECORDED_AGGREGATION_BITS,
+        Some(bits),
+        500,
+        100,
+    );
+    annotate(&id, metadata.clone());
+    let retained_metadata = {
+        let state = STATE.get().unwrap().lock().unwrap();
+        Arc::downgrade(state.messages[&id].metadata.as_ref().unwrap())
+    };
     queued(&id);
-    started(&id);
-    finished(&id);
+    {
+        let _scope = started(&id);
+        committee_members(MAX_RECORDED_AGGREGATION_BITS);
+        finished(&id);
+    }
     let original = attempt(&id).unwrap();
     let (entered, waiting) = sync_channel(0);
     let (resume, resumed) = sync_channel(0);
     let completion_id = id.clone();
     let completion = std::thread::spawn(move || {
-        BEFORE_EMIT.with(|hook| {
+        BEFORE_BUILD.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |family| {
                 assert_eq!(family, "processed");
                 assert!(STATE.get().unwrap().try_lock().is_ok());
@@ -924,19 +947,68 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     // Completion owns an immutable snapshot and has already claimed its attempt.
+    assert_eq!(retained_metadata.strong_count(), 2);
     pool_result(&id, "capacity");
     abandoned(&id, &original);
     let retry = RetryGuard::new(id.clone());
     let next = attempt(&id).unwrap();
     assert_ne!(original, next);
+    // Retrying retains the decoded claims; replacing the map's copy cannot release
+    // the old allocation while the terminal snapshot still needs it.
+    assert_eq!(retained_metadata.strong_count(), 2);
+    annotate(&id, metadata);
+    assert_eq!(retained_metadata.strong_count(), 1);
     queued(&id);
     retry.executing();
-    started(&id);
-    finished(&id);
+    {
+        let _scope = started(&id);
+        committee_members(MAX_RECORDED_AGGREGATION_BITS);
+        finished(&id);
+    }
     pool_result(&id, "covered");
     abandoned(&id, &original);
     resume.send(()).unwrap();
     completion.join().unwrap();
+    assert!(retained_metadata.upgrade().is_none());
+
+    // A handoff keeps only the captured topic. Removing correlation while construction
+    // is paused must not lose or alter that message, and must not retain its metadata.
+    let retained_metadata = {
+        let state = STATE.get().unwrap().lock().unwrap();
+        Arc::downgrade(state.messages[&id].metadata.as_ref().unwrap())
+    };
+    let (entered, waiting) = sync_channel(0);
+    let (resume, resumed) = sync_channel(0);
+    let message_id = id.clone();
+    let handoff = std::thread::spawn(move || {
+        BEFORE_BUILD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |family| {
+                assert_eq!(family, "message");
+                assert!(STATE.get().unwrap().try_lock().is_ok());
+                entered.send(()).unwrap();
+                resumed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }))
+        });
+        message(&message_id)
+    });
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let removed = with_state_result("test_removal", |state| {
+        state.order.retain(|queued| queued != &id);
+        state.messages.remove(&id)
+    })
+    .unwrap();
+    drop(removed);
+    assert!(retained_metadata.upgrade().is_none());
+    resume.send(()).unwrap();
+    assert_eq!(
+        handoff.join().unwrap(),
+        Some(json!({"topic":topic,"gossip_id":id}))
+    );
+    assert!(message(&id).is_none());
     assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), loss_before);
     expected_received
 }

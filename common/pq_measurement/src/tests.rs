@@ -1402,6 +1402,14 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
                 .iter()
                 .find(|r| r["data"]["pool_outcome"] == "already_available")
                 .unwrap();
+            assert_eq!(original["data"]["vote"], retry["data"]["vote"]);
+            assert_eq!(original["data"]["sizes"], retry["data"]["sizes"]);
+            assert_eq!(original["data"]["vote"]["slot"], 302);
+            assert_eq!(original["data"]["vote"]["committee"]["members"], 2048);
+            assert_eq!(
+                original["data"]["vote"]["aggregation_bits"],
+                json!({"bit_length":2048,"ssz":format!("0x{}01", "ff".repeat(256))})
+            );
             assert!(
                 original["timestamp_unix_ns"]
                     .as_str()
