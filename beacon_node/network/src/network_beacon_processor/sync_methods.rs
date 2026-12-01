@@ -425,13 +425,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         // that they advertised as available.
                         Some(PeerAction::LowToleranceError)
                     }
-                    HistoricalDataColumnError::InvalidKzg => {
+                    HistoricalDataColumnError::InvalidKzg { .. } => {
                         warn!(
                             error = ?e,
                             "Custody backfill batch processing error",
                         );
                         // The peer is faulty if they don't return data columns
-                        // with valid kzg commitments.
+                        // with valid kzg proofs.
                         Some(PeerAction::LowToleranceError)
                     }
                     HistoricalDataColumnError::BeaconChainError(e) => {
@@ -964,7 +964,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             | BlockError::InconsistentFork(_)
             | BlockError::Slashable
             | BlockError::InvalidBlobCount { .. }
-            | BlockError::BidParentRootMismatch { .. }) => {
+            | BlockError::BidParentRootMismatch { .. }
+            | BlockError::EmptyParentPayloadHashMismatch { .. }) => {
                 debug!(
                     msg = "peer sent invalid block",
                     outcome = %err,
@@ -1108,7 +1109,8 @@ fn block_error_penalty(e: &BlockError) -> Option<(PeerAction, WhichPeerToPenaliz
         | BlockError::KnownInvalidExecutionPayload(_)
         | BlockError::Slashable
         | BlockError::InvalidBlobCount { .. }
-        | BlockError::BidParentRootMismatch { .. } => block_peer_penalty(e),
+        | BlockError::BidParentRootMismatch { .. }
+        | BlockError::EmptyParentPayloadHashMismatch { .. } => block_peer_penalty(e),
     }
 }
 
