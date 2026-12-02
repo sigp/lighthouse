@@ -204,9 +204,20 @@ external clock-quality and deployment-identity information.
 The recorder uses nonblocking locks, at most 4,096 receipt keys and 4,096 combined
 pending processing/publication summaries. Summaries expire after two slot durations;
 dedup state expires after 64 slot durations. Losses increment the bounded existing
-`pq_measurement_summary_evictions_total{event="eth.cl.…"}` vocabulary. In-flight summaries spanning a lost lock acquisition are conservatively counted as
-observation loss instead of claiming missing boundaries were never reached. Incomplete
-successful observations never become fabricated successful timings. Shutdown closes pending observations before the bounded shared exporter drain.
+`pq_measurement_summary_evictions_total{event="eth.cl.…"}` vocabulary. In-flight summaries spanning a lost lifecycle-hook lock acquisition are conservatively counted as
+observation loss instead of claiming missing boundaries were never reached. A busy
+maintenance sweep is postponed without invalidating summaries. Completed processing
+and publication guards share a terminal flag, so dropping old queued guards does not
+reacquire the registry or cancel a later retry. Lookup, mutation and terminal claim use
+one nonblocking registry acquisition; export happens after releasing it.
+
+`pq_measurement_cl_correlation_events_total{reason,hook}` distinguishes fixed-label
+`lock_contention`, `lock_poisoned`, `maintenance_skipped`, `epoch_suppressed`,
+`incomplete_accepted` and `capacity` observations. These count hook observations,
+not unique missing records; do not add them to exporter-drop totals or infer a
+specific missing receipt from aggregate counters. Maintenance skips are not losses.
+Incomplete successful observations never become fabricated successful timings.
+Shutdown closes pending observations before the bounded shared exporter drain.
 Consumers must report unresolved joins and health gaps instead of silently dropping them.
 
 The recorder tests generate a real OTLP loopback capture for both kinds, including

@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, OnceLock, TryLockError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -46,14 +46,68 @@ struct Receipt {
 #[derive(Default)]
 struct State {
     receipts: BTreeMap<String, Arc<Receipt>>,
-    attempts: BTreeMap<String, Value>,
-    publications: BTreeMap<String, Value>,
+    attempts: BTreeMap<String, PendingRecord>,
+    publications: BTreeMap<String, PendingRecord>,
 }
-fn lock() -> Option<std::sync::MutexGuard<'static, State>> {
+// The registry owns the data; guards only share terminal state so a completed guard's Drop
+// does not contend with unrelated observations. No record data or queue is retained by a guard.
+struct PendingRecord {
+    data: Value,
+    closed: Arc<AtomicBool>,
+}
+impl PendingRecord {
+    fn new(data: Value) -> Self {
+        Self {
+            data,
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    fn close(self) -> Value {
+        self.closed.store(true, Ordering::Release);
+        self.data
+    }
+}
+
+// Fixed labels only. These count lost hook observations, not unique missing records.
+static CORRELATION_EVENTS: LazyLock<metrics::Result<metrics::IntCounterVec>> =
+    LazyLock::new(|| {
+        metrics::try_create_int_counter_vec(
+            "pq_measurement_cl_correlation_events_total",
+            "CL measurement correlation observations by cause and hook",
+            &["reason", "hook"],
+        )
+    });
+fn diagnostic(reason: &'static str, hook: &'static str) {
+    metrics::inc_counter_vec(&CORRELATION_EVENTS, &[reason, hook]);
+}
+fn lock(hook: &'static str) -> Option<std::sync::MutexGuard<'static, State>> {
+    lock_inner(hook, false, None)
+}
+fn lock_inner(
+    hook: &'static str,
+    maintenance: bool,
+    closed: Option<&AtomicBool>,
+) -> Option<std::sync::MutexGuard<'static, State>> {
     match STATE.get_or_init(Mutex::default).try_lock() {
         Ok(state) => Some(state),
-        Err(_) => {
+        Err(TryLockError::WouldBlock) if maintenance => {
+            // No lifecycle boundary is lost by postponing a sweep. A later sweep can expire it.
+            diagnostic("maintenance_skipped", hook);
+            None
+        }
+        Err(TryLockError::WouldBlock) if closed.is_some_and(|c| c.load(Ordering::Acquire)) => {
+            // Another terminal claimed this exact attempt between the Drop check and try_lock.
+            None
+        }
+        Err(error) => {
             LOSS_EPOCH.fetch_add(1, Ordering::Relaxed);
+            diagnostic(
+                match error {
+                    TryLockError::WouldBlock => "lock_contention",
+                    TryLockError::Poisoned(_) => "lock_poisoned",
+                },
+                hook,
+            );
             if let Some(r) = cl_global() {
                 r.record_summary_eviction(PROCESSED);
             }
@@ -61,11 +115,47 @@ fn lock() -> Option<std::sync::MutexGuard<'static, State>> {
         }
     }
 }
+fn matches_receipt(data: &Value, receipt: &Reference) -> bool {
+    data["receipt"]["id"].as_str() == Some(receipt.id.as_str())
+        && data["receipt"]["process_id"].as_str() == Some(receipt.process_id.as_str())
+}
+fn attempt_id(state: &State, message_id: &str) -> Option<String> {
+    let receipt = &state.receipts.get(message_id)?.reference;
+    state
+        .attempts
+        .iter()
+        .find(|(_, entry)| matches_receipt(&entry.data, receipt))
+        .map(|(id, _)| id.clone())
+}
+fn update_attempt(message_id: &str, hook: &'static str, update: impl FnOnce(&mut Value)) {
+    if cl_global().is_none() {
+        return;
+    }
+    if let Some(mut state) = lock(hook) {
+        let State {
+            receipts, attempts, ..
+        } = &mut *state;
+        if let Some(receipt) = receipts.get(message_id)
+            && let Some(entry) = attempts
+                .values_mut()
+                .find(|entry| matches_receipt(&entry.data, &receipt.reference))
+        {
+            update(&mut entry.data);
+        }
+    }
+}
+fn take_attempt(state: &mut State, id: &str) -> Option<Value> {
+    state.attempts.remove(id).map(PendingRecord::close)
+}
 fn mono(point: &Value) -> u64 {
     point["mono_ns"]
         .as_str()
         .and_then(|n| n.parse().ok())
         .unwrap_or_default()
+}
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason: &str) {
     let epoch = data
@@ -74,6 +164,7 @@ fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason
     if epoch.and_then(|v| v.as_u64()) != Some(LOSS_EPOCH.load(Ordering::Relaxed)) {
         // A failed nonblocking hook cannot tell its in-flight attempt that a point was lost.
         // Conservatively discard summaries spanning that failure rather than claim not_reached.
+        diagnostic("epoch_suppressed", name);
         r.record_summary_eviction(name);
         return;
     }
@@ -88,9 +179,16 @@ fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason
                 && (data["invoked"].get("mono_ns").is_none()
                     || data["returned"].get("mono_ns").is_none())))
     {
+        diagnostic("incomplete_accepted", name);
         r.record_summary_eviction(name);
         return;
     }
+    #[cfg(test)]
+    BEFORE_EMIT.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
     let terminal = r.point();
     data["terminal"] = json!(terminal);
     data["outcome"] = json!(outcome);
@@ -169,11 +267,13 @@ fn attempt_data(r: &Recorder, receipt: &Receipt, decode: bool) -> Value {
 #[derive(Debug)]
 pub struct Attempt {
     id: String,
+    closed: Arc<AtomicBool>,
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if !self.id.is_empty() {
-            let data = lock().and_then(|mut state| state.attempts.remove(&self.id));
+        if !self.id.is_empty() && !self.closed.load(Ordering::Acquire) {
+            let data = lock_inner("attempt_drop", false, Some(&self.closed))
+                .and_then(|mut state| take_attempt(&mut state, &self.id));
             if let (Some(r), Some(data)) = (cl_global(), data) {
                 let outcome = data["outcome"].as_str().unwrap_or("cancelled").to_owned();
                 let reason = data["reason"].as_str().unwrap_or("cancelled").to_owned();
@@ -198,17 +298,24 @@ impl Attempt {
     pub fn object(&self, object: Value) {
         self.set("object", Some(object));
     }
-    fn set(&self, key: &str, value: Option<Value>) {
+    fn set(&self, key: &'static str, value: Option<Value>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(value) = value
-            && let Some(mut state) = lock()
-            && let Some(data) = state.attempts.get_mut(&self.id)
+            && let Some(mut state) = lock_inner(key, false, Some(&self.closed))
+            && let Some(entry) = state.attempts.get_mut(&self.id)
         {
-            data[key] = value;
+            entry.data[key] = value;
         }
     }
     pub fn finish(&self, outcome: &str, reason: &str) {
         let Some(r) = cl_global() else { return };
-        let data = lock().and_then(|mut s| s.attempts.remove(&self.id));
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let data = lock_inner("attempt_finish", false, Some(&self.closed))
+            .and_then(|mut s| take_attempt(&mut s, &self.id));
         if let Some(data) = data {
             emit(r, PROCESSED, data, outcome, reason);
         }
@@ -228,7 +335,7 @@ pub fn received_at(kind: Kind, topic: &str, id: &str, received: Point) -> Option
         object: missing("not_decoded"),
         received: received.clone(),
     });
-    let mut state = lock()?;
+    let mut state = lock("received")?;
     if state.receipts.contains_key(id) {
         return None;
     }
@@ -239,24 +346,30 @@ pub fn received_at(kind: Kind, topic: &str, id: &str, received: Point) -> Option
             .saturating_add(state.publications.len())
             >= LIMIT
     {
+        diagnostic("capacity", "received");
         r.record_summary_eviction("eth.cl.object_received");
         return None;
     }
     let data = attempt_data(r, &receipt, true);
     let attempt_id = data["attempt"]["id"].as_str()?.to_owned();
     state.receipts.insert(id.into(), Arc::clone(&receipt));
-    state.attempts.insert(attempt_id.clone(), data);
+    let entry = PendingRecord::new(data);
+    let closed = Arc::clone(&entry.closed);
+    state.attempts.insert(attempt_id.clone(), entry);
     drop(state);
     r.emit("eth.cl.object_received",&received,Mode::Production,json!({"receipt":receipt.reference,"object_kind":kind.as_str(),"message":receipt.message,"source":"gossip","received":received}));
-    Some(Attempt { id: attempt_id })
+    Some(Attempt {
+        id: attempt_id,
+        closed,
+    })
 }
 pub fn decoded(attempt: &Attempt, id: &str, object: Value) {
     if cl_global().is_none() {
         return;
     }
-    if let Some(mut state) = lock() {
-        if let Some(data) = state.attempts.get_mut(&attempt.id) {
-            data["object"] = object.clone();
+    if let Some(mut state) = lock("decoded") {
+        if let Some(entry) = state.attempts.get_mut(&attempt.id) {
+            entry.data["object"] = object.clone();
         }
         if let Some(receipt) = state.receipts.get_mut(id) {
             Arc::make_mut(receipt).object = object;
@@ -269,14 +382,10 @@ pub fn decode_failed(attempt: &Attempt) {
 /// Transfer the initial decoding attempt to its queued processor without changing its admission.
 pub fn resume(id: &str) -> Option<Attempt> {
     cl_global()?;
-    let state = lock()?;
-    let receipt = &state.receipts.get(id)?.reference;
-    let id = state
-        .attempts
-        .iter()
-        .find(|(_, data)| data["receipt"] == json!(receipt))
-        .map(|(id, _)| id.clone())?;
-    Some(Attempt { id })
+    let state = lock("resume")?;
+    let id = attempt_id(&state, id)?;
+    let closed = Arc::clone(&state.attempts.get(&id)?.closed);
+    Some(Attempt { id, closed })
 }
 /// After handing ownership to a later queue, do not emit cancellation for the temporary guard.
 pub fn handoff(mut attempt: Attempt) {
@@ -285,26 +394,30 @@ pub fn handoff(mut attempt: Attempt) {
 /// Reprocessing has its own admission and active-validation interval, retaining original receipt.
 pub fn retry(id: &str) -> Option<Attempt> {
     let r = cl_global()?;
-    let mut state = lock()?;
+    let mut state = lock("retry")?;
     if state
         .attempts
         .len()
         .saturating_add(state.publications.len())
         >= LIMIT
     {
+        diagnostic("capacity", "retry");
         r.record_summary_eviction(PROCESSED);
         return None;
     }
     let receipt = Arc::clone(state.receipts.get(id)?);
     let data = attempt_data(r, &receipt, false);
     let id = data["attempt"]["id"].as_str()?.to_owned();
-    state.attempts.insert(id.clone(), data);
-    Some(Attempt { id })
+    let entry = PendingRecord::new(data);
+    let closed = Arc::clone(&entry.closed);
+    state.attempts.insert(id.clone(), entry);
+    Some(Attempt { id, closed })
 }
 
 #[derive(Debug)]
 pub struct Publication {
     id: String,
+    closed: Arc<AtomicBool>,
 }
 impl Drop for Publication {
     fn drop(&mut self) {
@@ -313,11 +426,15 @@ impl Drop for Publication {
 }
 impl Publication {
     pub fn invoked(&self) {
-        if let Some(r) = cl_global()
-            && let Some(mut state) = lock()
-            && let Some(data) = state.publications.get_mut(&self.id)
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let invoked = cl_global().map(|r| json!(r.point()));
+        if let Some(invoked) = invoked
+            && let Some(mut state) = lock_inner("publication_invoked", false, Some(&self.closed))
+            && let Some(entry) = state.publications.get_mut(&self.id)
         {
-            data["invoked"] = json!(r.point());
+            entry.data["invoked"] = invoked;
         }
     }
     pub fn finish(&self, topic: Option<&str>, id: Option<&str>, outcome: &str, reason: &str) {
@@ -333,7 +450,17 @@ impl Publication {
         returned: Point,
     ) {
         let Some(r) = cl_global() else { return };
-        if let Some(mut data) = lock().and_then(|mut state| state.publications.remove(&self.id)) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(mut data) = lock_inner("publication_finish", false, Some(&self.closed))
+            .and_then(|mut state| {
+                state
+                    .publications
+                    .remove(&self.id)
+                    .map(PendingRecord::close)
+            })
+        {
             if data["invoked"].get("mono_ns").is_some() {
                 data["returned"] = json!(returned);
             }
@@ -351,18 +478,24 @@ pub fn publication(kind: Kind, object: Value, api: bool) -> Option<Publication> 
     let reference = r.reference();
     let producer = PRODUCER.get().and_then(|v| v.as_deref()).filter(|_| api);
     let data = json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"publication":reference,"object_kind":kind.as_str(),"object":object,"message":missing("not_exposed"),"role":if producer.is_some(){"originator"}else if api{"api_submission"}else{"republication"},"origin":producer.map(|reference|json!({"basis":"configured_producer","reference":reference})).unwrap_or_else(||json!({"basis":"unknown"})),"handoff":handoff,"invoked":missing("not_reached"),"returned":missing("not_reached")});
-    let mut state = lock()?;
+    let mut state = lock("publication")?;
     if state
         .attempts
         .len()
         .saturating_add(state.publications.len())
         >= LIMIT
     {
+        diagnostic("capacity", "publication");
         r.record_summary_eviction(PUBLISHED);
         return None;
     }
-    state.publications.insert(reference.id.clone(), data);
-    Some(Publication { id: reference.id })
+    let entry = PendingRecord::new(data);
+    let closed = Arc::clone(&entry.closed);
+    state.publications.insert(reference.id.clone(), entry);
+    Some(Publication {
+        id: reference.id,
+        closed,
+    })
 }
 pub fn start(slot_duration: Duration, producer: Option<String>) {
     let _ = SLOT_NS.set(u64::try_from(slot_duration.as_nanos()).unwrap_or(u64::MAX));
@@ -386,24 +519,37 @@ fn expire() {
 fn expire_at(now: u64) {
     let Some(r) = cl_global() else { return };
     let slot = SLOT_NS.get().copied().unwrap_or(12_000_000_000);
-    let Some(mut state) = lock() else { return };
+    let Some(mut state) = lock_inner("expire", true, None) else {
+        return;
+    };
     let mut expired = vec![];
-    state.attempts.retain(|_, data| {
-        if now.saturating_sub(mono(&data["admitted"])) >= slot.saturating_mul(2) {
-            expired.push((PROCESSED, data.clone()));
-            false
-        } else {
-            true
+    // Move finished records out instead of deep-cloning their JSON while holding STATE.
+    let attempts: Vec<_> = state
+        .attempts
+        .iter()
+        .filter(|(_, entry)| {
+            now.saturating_sub(mono(&entry.data["admitted"])) >= slot.saturating_mul(2)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in attempts {
+        if let Some(data) = take_attempt(&mut state, &id) {
+            expired.push((PROCESSED, data));
         }
-    });
-    state.publications.retain(|_, data| {
-        if now.saturating_sub(mono(&data["handoff"])) >= slot.saturating_mul(2) {
-            expired.push((PUBLISHED, data.clone()));
-            false
-        } else {
-            true
+    }
+    let publications: Vec<_> = state
+        .publications
+        .iter()
+        .filter(|(_, entry)| {
+            now.saturating_sub(mono(&entry.data["handoff"])) >= slot.saturating_mul(2)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in publications {
+        if let Some(entry) = state.publications.remove(&id) {
+            expired.push((PUBLISHED, entry.close()));
         }
-    });
+    }
     state.receipts.retain(|_, receipt| {
         now.saturating_sub(receipt.received.mono_ns.parse().unwrap_or_default())
             < slot.saturating_mul(64)
@@ -422,17 +568,22 @@ fn expire_at(now: u64) {
 /// Called after producers stop and before exporter drain. This terminates observation only.
 pub fn shutdown() {
     let Some(r) = cl_global() else { return };
-    let Some(mut state) = lock() else { return };
+    let Some(mut state) = lock("shutdown") else {
+        return;
+    };
     let attempts = std::mem::take(&mut state.attempts);
     let publications = std::mem::take(&mut state.publications);
     let receipts = std::mem::take(&mut state.receipts);
+    for entry in attempts.values().chain(publications.values()) {
+        entry.closed.store(true, Ordering::Release);
+    }
     drop(state);
     drop(receipts);
-    for (_, data) in attempts {
-        emit(r, PROCESSED, data, "cancelled", "cancelled");
+    for (_, entry) in attempts {
+        emit(r, PROCESSED, entry.data, "cancelled", "cancelled");
     }
-    for (_, data) in publications {
-        emit(r, PUBLISHED, data, "failed", "cancelled");
+    for (_, entry) in publications {
+        emit(r, PUBLISHED, entry.data, "failed", "cancelled");
     }
 }
 
@@ -461,32 +612,43 @@ pub fn context(
 }
 
 pub fn validation_started(id: &str) {
-    if let Some(attempt) = resume(id) {
-        attempt.validation_started();
-        handoff(attempt);
-    }
+    let Some(r) = cl_global() else { return };
+    let point = json!(r.point());
+    update_attempt(id, "validation_started", |data| {
+        data["validation_started"] = point
+    });
 }
 pub fn validation_finished(id: &str) {
-    if let Some(attempt) = resume(id) {
-        attempt.validation_finished();
-        handoff(attempt);
-    }
+    let Some(r) = cl_global() else { return };
+    let point = json!(r.point());
+    update_attempt(id, "validation_finished", |data| {
+        data["validation_finished"] = point
+    });
 }
 pub fn finish(id: &str, outcome: &str, reason: &str) {
-    if let Some(attempt) = resume(id) {
-        attempt.finish(outcome, reason);
+    finish_by_message(id, outcome, reason, None);
+}
+fn finish_by_message(id: &str, outcome: &str, reason: &str, finished: Option<Value>) {
+    let Some(r) = cl_global() else { return };
+    let data = lock("finish").and_then(|mut state| {
+        let attempt = attempt_id(&state, id)?;
+        let mut data = take_attempt(&mut state, &attempt)?;
+        if let Some(finished) = finished {
+            data["validation_finished"] = finished;
+        }
+        Some(data)
+    });
+    if let Some(data) = data {
+        emit(r, PROCESSED, data, outcome, reason);
     }
 }
 pub fn block_root(id: &str, root: String) {
-    if let Some(attempt) = resume(id) {
-        if let Some(mut state) = lock()
-            && let Some(data) = state.attempts.get_mut(&attempt.id)
-            && data["object"].get("kind").is_some()
-        {
-            data["object"]["beacon_block_root"] = json!(root);
+    let root = json!(root);
+    update_attempt(id, "block_root", |data| {
+        if data["object"].get("kind").is_some() {
+            data["object"]["beacon_block_root"] = root;
         }
-        handoff(attempt);
-    }
+    });
 }
 
 #[cfg(test)]
@@ -582,16 +744,16 @@ pub(crate) fn exercise_test_lifecycle() {
 
     // Pending publication and processing summaries share a single fixed memory budget.
     {
-        let mut state = lock().unwrap();
+        let mut state = lock("test").unwrap();
         for n in 0..LIMIT {
             state
                 .publications
-                .insert(format!("capacity-{n}"), Value::Null);
+                .insert(format!("capacity-{n}"), PendingRecord::new(Value::Null));
         }
     }
     assert!(publication(Kind::Block, missing("not_exposed"), false).is_none());
     assert!(received(Kind::Block, "/eth2/x", "0xdddd").is_none());
-    lock().unwrap().publications.clear();
+    lock("test").unwrap().publications.clear();
 
     let pending = retry("0xcccc").unwrap();
     handoff(pending);
@@ -667,7 +829,10 @@ pub(crate) async fn exercise_test_stages() {
 pub(crate) fn check_test_records(records: &[Value]) {
     let cl: Vec<_> = records
         .iter()
-        .filter(|r| r["event_name"].as_str().unwrap().starts_with("eth.cl."))
+        .filter(|r| {
+            r["event_name"].as_str().unwrap().starts_with("eth.cl.")
+                && r["data"]["message"]["topic"] != REGRESSION_TOPIC
+        })
         .collect();
     assert_eq!(
         cl.iter()
@@ -734,11 +899,12 @@ pub fn envelope_object(
 
 /// Save verifier disposition for a path which terminates without a gossip verdict (e.g. retry failure).
 pub fn verifier_result(id: &str, outcome: &str, reason: &str) {
-    if let Some(attempt) = resume(id) {
-        attempt.set("outcome", Some(json!(outcome)));
-        attempt.set("reason", Some(json!(reason)));
-        handoff(attempt);
-    }
+    let outcome = json!(outcome);
+    let reason = json!(reason);
+    update_attempt(id, "verifier_result", |data| {
+        data["outcome"] = outcome;
+        data["reason"] = reason;
+    });
 }
 /// Existing networking verdict is authoritative; include all final acceptance checks in timing.
 pub fn verdict(bytes: &[u8], outcome: &str, reason: &str) {
@@ -750,8 +916,258 @@ pub fn verdict(bytes: &[u8], outcome: &str, reason: &str) {
     for byte in bytes {
         let _ = write!(&mut id, "{byte:02x}");
     }
-    if let Some(attempt) = resume(&id) {
-        attempt.validation_finished();
-        attempt.finish(outcome, reason);
+    let Some(r) = cl_global() else { return };
+    let finished = json!(r.point());
+    finish_by_message(&id, outcome, reason, Some(finished));
+}
+
+#[cfg(test)]
+const REGRESSION_TOPIC: &str = "/eth2/11111111/beacon_block/ssz_snappy";
+
+/// Uses the one globally installed test recorder. Lock contention is forced, not timed.
+#[cfg(test)]
+pub(crate) fn exercise_test_registry_regressions() {
+    fn id(n: u64) -> String {
+        format!("0x{n:040x}")
+    }
+    fn ready(n: u64) -> Attempt {
+        let id = id(n);
+        let a = received(Kind::Block, REGRESSION_TOPIC, &id).unwrap();
+        a.decode_started();
+        a.decode_finished();
+        decoded(&a, &id, block_object(n, 1));
+        validation_started(&id);
+        validation_finished(&id);
+        a
+    }
+    let r = cl_global().unwrap();
+    let generated = || {
+        r.snapshot()
+            .families
+            .into_iter()
+            .find(|(name, _)| *name == PROCESSED)
+            .unwrap()
+            .1
+            .generated
+    };
+
+    // Busy maintenance loses no lifecycle boundary and must not taint a healthy attempt.
+    let a = ready(10_001);
+    let initial = generated();
+    let epoch = LOSS_EPOCH.load(Ordering::Relaxed);
+    let held = STATE.get().unwrap().lock().unwrap();
+    expire_at(r.monotonic_ns().saturating_add(25_000_000_000));
+    drop(held);
+    assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), epoch);
+    assert_eq!(
+        CORRELATION_EVENTS
+            .as_ref()
+            .unwrap()
+            .with_label_values(&["maintenance_skipped", "expire"])
+            .get(),
+        1
+    );
+    // The final verdict both stamps the actual finish and atomically closes every queued guard.
+    let queued = resume(&id(10_001)).unwrap();
+    let mut message_id = [0u8; 20];
+    message_id[4..].copy_from_slice(&10_001u128.to_be_bytes());
+    verdict(&message_id, "accepted", "none");
+    assert!(a.closed.load(Ordering::Acquire));
+    assert!(queued.closed.load(Ordering::Acquire));
+    let held = STATE.get().unwrap().lock().unwrap();
+    drop(a);
+    drop(queued);
+    drop(held);
+    assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), epoch);
+    assert_eq!(generated(), initial + 1);
+
+    // A completed publication's Drop is equally harmless while the registry is busy.
+    let p = publication(Kind::Block, block_object(10_001, 1), true).unwrap();
+    p.invoked();
+    p.finish(
+        Some(REGRESSION_TOPIC),
+        Some(&id(10_001)),
+        "accepted",
+        "none",
+    );
+    let held = STATE.get().unwrap().lock().unwrap();
+    drop(p);
+    drop(held);
+    assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), epoch);
+
+    // A genuine lost later finish cannot reuse the earlier timestamp or fabricate success.
+    let a = ready(10_002);
+    let initial = generated();
+    let held = STATE.get().unwrap().lock().unwrap();
+    validation_finished(&id(10_002));
+    drop(held);
+    a.finish("accepted", "none");
+    drop(a);
+    assert_eq!(generated(), initial);
+    assert!(
+        CORRELATION_EVENTS
+            .as_ref()
+            .unwrap()
+            .with_label_values(&["epoch_suppressed", PROCESSED])
+            .get()
+            > 0
+    );
+
+    // A lost real terminal must not become a false cancellation when its work guard drops.
+    let a = ready(10_003);
+    let held = STATE.get().unwrap().lock().unwrap();
+    finish(&id(10_003), "accepted", "none");
+    drop(held);
+    drop(a);
+    assert_eq!(generated(), initial);
+    assert!(resume(&id(10_003)).is_none());
+
+    // Missing required accepted boundaries still suppress the record without export admission.
+    let a = received(Kind::Block, REGRESSION_TOPIC, &id(10_004)).unwrap();
+    a.finish("accepted", "none");
+    drop(a);
+    assert_eq!(generated(), initial);
+    assert!(
+        CORRELATION_EVENTS
+            .as_ref()
+            .unwrap()
+            .with_label_values(&["incomplete_accepted", PROCESSED])
+            .get()
+            > 0
+    );
+
+    // Deferred retry is a distinct attempt; stale original guards cannot cancel it.
+    let old = ready(10_005);
+    verifier_result(&id(10_005), "deferred", "unknown_parent");
+    finish(&id(10_005), "deferred", "unknown_parent");
+    let retried = retry(&id(10_005)).unwrap();
+    assert_ne!(old.id, retried.id);
+    let epoch = LOSS_EPOCH.load(Ordering::Relaxed);
+    let held = STATE.get().unwrap().lock().unwrap();
+    drop(old);
+    drop(held);
+    assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), epoch);
+    assert!(!retried.closed.load(Ordering::Acquire));
+    retried.validation_started();
+    retried.validation_finished();
+    retried.finish("accepted", "none");
+    drop(retried);
+
+    // Actual queue cancellation and observation expiry still emit their truthful outcomes once.
+    let cancelled = ready(10_006);
+    drop(cancelled);
+    let expired = ready(10_007);
+    expire_at(r.monotonic_ns().saturating_add(25_000_000_000));
+    assert!(expired.closed.load(Ordering::Acquire));
+    let epoch = LOSS_EPOCH.load(Ordering::Relaxed);
+    let held = STATE.get().unwrap().lock().unwrap();
+    drop(expired);
+    drop(held);
+    assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), epoch);
+
+    // Pause terminal serialization after claiming/removing, then race its queued guard and retry.
+    // Export is outside STATE; the retry can finish first without stealing the old terminal.
+    let old = ready(10_008);
+    let (entered, waiting) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let worker = std::thread::spawn(move || {
+        BEFORE_EMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(STATE.get().unwrap().try_lock().is_ok());
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+            }))
+        });
+        finish(&id(10_008), "deferred", "unknown_parent");
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let held = STATE.get().unwrap().lock().unwrap();
+    drop(old);
+    drop(held);
+    let retry = retry(&id(10_008)).unwrap();
+    retry.validation_started();
+    retry.validation_finished();
+    retry.finish("accepted", "none");
+    drop(retry);
+    release.send(()).unwrap();
+    worker.join().unwrap();
+
+    // Export queue rejection never reopens terminal ownership or emits a second fallback record.
+    let a = ready(10_009);
+    let initial = r
+        .snapshot()
+        .families
+        .into_iter()
+        .find(|(n, _)| *n == PROCESSED)
+        .unwrap()
+        .1;
+    let permits: Vec<_> = (0..r.sender.capacity())
+        .map(|_| r.sender.try_reserve().unwrap())
+        .collect();
+    a.finish("accepted", "none");
+    assert!(a.closed.load(Ordering::Acquire));
+    drop(permits);
+    drop(a);
+    let after = r
+        .snapshot()
+        .families
+        .into_iter()
+        .find(|(n, _)| *n == PROCESSED)
+        .unwrap()
+        .1;
+    assert_eq!(after.generated, initial.generated + 1);
+    assert_eq!(after.dropped, initial.dropped + 1);
+    assert!(resume(&id(10_009)).is_none());
+}
+
+#[cfg(test)]
+pub(crate) fn check_registry_regression_records(records: &[Value]) {
+    let events = |n: u64| {
+        records.iter().filter(move |r| {
+            r["event_name"] == PROCESSED
+                && r["data"]["message"]["topic"] == REGRESSION_TOPIC
+                && r["data"]["message"]["gossip_id"] == format!("0x{n:040x}")
+        })
+    };
+    for n in [10_002, 10_003, 10_004, 10_009] {
+        assert_eq!(events(n).count(), 0);
+    }
+    for (n, outcome) in [
+        (10_001, "accepted"),
+        (10_006, "cancelled"),
+        (10_007, "expired"),
+    ] {
+        let matched: Vec<_> = events(n).collect();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["data"]["outcome"], outcome);
+    }
+    for n in [10_005, 10_008] {
+        let matched: Vec<_> = events(n).collect();
+        assert_eq!(matched.len(), 2);
+        assert_ne!(matched[0]["data"]["attempt"], matched[1]["data"]["attempt"]);
+        assert_eq!(matched[0]["data"]["receipt"], matched[1]["data"]["receipt"]);
+        let mut outcomes: Vec<_> = matched
+            .iter()
+            .map(|r| r["data"]["outcome"].as_str().unwrap())
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, ["accepted", "deferred"]);
+    }
+    for record in records.iter().filter(|r| {
+        r["event_name"] == PROCESSED && r["data"]["message"]["topic"] == REGRESSION_TOPIC
+    }) {
+        let data = &record["data"];
+        let receipt = records
+            .iter()
+            .find(|r| {
+                r["event_name"] == "eth.cl.object_received"
+                    && r["data"]["receipt"] == data["receipt"]
+            })
+            .unwrap();
+        assert_eq!(receipt["data"]["message"], data["message"]);
+        if data["outcome"] == "accepted" {
+            assert!(mono(&data["validation_started"]) <= mono(&data["validation_finished"]));
+            assert!(mono(&data["validation_finished"]) <= mono(&data["terminal"]));
+        }
     }
 }

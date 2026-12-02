@@ -1156,6 +1156,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let recorder = global().unwrap().clone();
     crate::cl::exercise_test_lifecycle();
     crate::cl::exercise_test_stages().await;
+    crate::cl::exercise_test_registry_regressions();
     crate::gossip::exercise_test_lifecycle();
     crate::gossip::exercise_test_observation_loss();
     let captured_received = crate::gossip::exercise_test_unlocked_emission();
@@ -1338,6 +1339,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .flat_map(reconstruct)
         .collect();
     crate::cl::check_test_records(&records);
+    crate::cl::check_registry_regression_records(&records);
     for record in &records {
         assert_eq!(record["schema_version"], "eth.telemetry/0.4");
         if record["event_name"] == "pq.duty_completed" {
@@ -1636,7 +1638,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             counts.dropped,
             u64::from(matches!(
                 name,
-                "pq.aggregate_received" | "pq.aggregate_processed"
+                "pq.aggregate_received" | "pq.aggregate_processed" | "eth.cl.object_processed"
             ))
         );
     }
