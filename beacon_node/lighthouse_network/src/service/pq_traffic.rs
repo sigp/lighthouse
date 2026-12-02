@@ -4,6 +4,7 @@
 use crate::NetworkConfig;
 use crate::types::{GossipEncoding, GossipKind, GossipTopic};
 use libp2p::gossipsub::{PayloadDirection, TopicHash};
+use pq_measurement::bandwidth::{self, Gossip};
 use pq_measurement::traffic::{Collector, CopyBasis, Direction, Encoding, Limits, Scope, Topic};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use types::{ChainSpec, EthSpec, ForkContext, ForkName};
 
 pub(super) struct PqTraffic {
     collector: Option<Arc<Collector>>,
-    bandwidth: Option<Arc<pq_measurement::bandwidth::Collector>>,
+    gossip: Option<Arc<Gossip>>,
     categories: Arc<Vec<(String, usize)>>,
     interval: tokio::time::Interval,
 }
@@ -22,64 +23,51 @@ impl PqTraffic {
         forks: &ForkContext,
         config: &NetworkConfig,
     ) -> Result<Option<Self>, String> {
-        let recorder = pq_measurement::bandwidth_global().or_else(pq_measurement::global);
-        let Some(recorder) = recorder else {
-            return Ok(None);
+        let names = match pq_measurement::global() {
+            Some(_) => configured_topics(spec, forks),
+            None => vec![],
         };
-        let bandwidth_enabled = pq_measurement::bandwidth_global().is_some();
-        let names = if pq_measurement::global().is_some() {
-            configured_topics(spec, forks)
-        } else {
-            vec![]
+        let collector = match pq_measurement::global() {
+            Some(recorder) if !names.is_empty() => {
+                let topics = names
+                    .into_iter()
+                    .map(|name| Topic {
+                        name,
+                        rx_scope: Scope {
+                            code_location: "gossipsub::Behaviour::on_connection_handler_event Message entry, both decoded lists before filtering".into(),
+                            payload_encoding: Encoding::Compressed,
+                            copy_basis: CopyBasis::AllReceivedCopies,
+                        },
+                        tx_scope: Scope {
+                            code_location: "gossipsub::Behaviour::send_message after peer.messages.try_push succeeds".into(),
+                            payload_encoding: Encoding::Compressed,
+                            copy_basis: CopyBasis::PerRecipient,
+                        },
+                    })
+                    .collect();
+                Some(Collector::new(recorder.clone(), topics, Limits::default())?)
+            }
+            _ => None,
         };
-        if names.is_empty() && !bandwidth_enabled {
+        let categories = Arc::new(match pq_measurement::bandwidth_global() {
+            Some(_) => configured_categories::<E>(spec, forks),
+            None => vec![],
+        });
+        let gossip = match pq_measurement::bandwidth_global() {
+            Some(recorder) => {
+                let da = categories.iter().any(|(_, c)| *c == 4);
+                Some(Gossip::install(
+                    recorder.clone(),
+                    config.enable_partial_columns && da,
+                    categories.iter().any(|(_, c)| *c == 3),
+                    da,
+                )?)
+            }
+            None => None,
+        };
+        if collector.is_none() && gossip.is_none() {
             return Ok(None);
         }
-        let topics:Vec<Topic> = names
-            .into_iter()
-            .map(|name| Topic {
-                name,
-                rx_scope: Scope {
-                    code_location: "gossipsub::Behaviour::on_connection_handler_event Message entry, both decoded lists before filtering".into(),
-                    payload_encoding: Encoding::Compressed,
-                    copy_basis: CopyBasis::AllReceivedCopies,
-                },
-                tx_scope: Scope {
-                    code_location: "gossipsub::Behaviour::send_message after peer.messages.try_push succeeds".into(),
-                    payload_encoding: Encoding::Compressed,
-                    copy_basis: CopyBasis::PerRecipient,
-                },
-            })
-            .collect();
-        let categories = Arc::new(if bandwidth_enabled {
-            configured_categories::<E>(spec, forks)
-        } else {
-            vec![]
-        });
-        let envelope = categories.iter().any(|(_, c)| *c == 3);
-        let da = categories.iter().any(|(_, c)| *c == 4);
-        let exact_mirror = categories
-            .iter()
-            .filter(|(_, c)| *c == 1)
-            .all(|(name, _)| topics.iter().any(|t| t.name == *name));
-        let (collector, bandwidth) = if bandwidth_enabled {
-            (
-                None,
-                Some(pq_measurement::bandwidth::Collector::new(
-                    recorder.clone(),
-                    topics,
-                    config.enable_partial_columns && da,
-                    envelope,
-                    da,
-                    exact_mirror,
-                )?),
-            )
-        } else {
-            (
-                Some(Collector::new(recorder.clone(), topics, Limits::default())?),
-                None,
-            )
-        };
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(1),
             Duration::from_secs(1),
@@ -87,7 +75,7 @@ impl PqTraffic {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Ok(Some(Self {
             collector,
-            bandwidth,
+            gossip,
             categories,
             interval,
         }))
@@ -97,54 +85,43 @@ impl PqTraffic {
         &self,
     ) -> impl Fn(PayloadDirection, &TopicHash, usize) + Send + Sync + 'static {
         let collector = self.collector.clone();
-        let bandwidth = self.bandwidth.clone();
+        let gossip = self.gossip.clone();
         let categories = self.categories.clone();
         move |direction, topic, bytes| {
-            let direction = match direction {
-                PayloadDirection::Inbound => Direction::Rx,
-                PayloadDirection::Outbound => Direction::Tx,
-            };
             if let Some(collector) = &collector {
-                collector.observe(direction, topic.as_str(), bytes);
+                collector.observe(
+                    match direction {
+                        PayloadDirection::Inbound => Direction::Rx,
+                        PayloadDirection::Outbound => Direction::Tx,
+                    },
+                    topic.as_str(),
+                    bytes,
+                );
             }
-            if let Some(bandwidth) = &bandwidth
-                && let Ok(index) =
-                    categories.binary_search_by(|(name, _)| name.as_str().cmp(topic.as_str()))
+            if let Some(gossip) = &gossip
+                && let Some(category) = category(&categories, topic)
             {
-                if let Some((_, category)) = categories.get(index) {
-                    bandwidth.observe(direction, *category, topic.as_str(), bytes);
-                }
+                gossip.observe(direction_of(direction), category, bytes);
             }
         }
     }
 
     pub(super) fn has_bandwidth(&self) -> bool {
-        self.bandwidth.is_some()
+        self.gossip.is_some()
     }
 
     pub(super) fn partial_observer(
         &self,
     ) -> impl Fn(PayloadDirection, &TopicHash, Option<usize>, Option<usize>) + Send + Sync + 'static
     {
-        let bandwidth = self.bandwidth.clone();
+        let gossip = self.gossip.clone();
         let categories = self.categories.clone();
         move |direction, topic, body, metadata| {
-            let Some(c) = &bandwidth else {
-                return;
-            };
-            let Ok(index) =
-                categories.binary_search_by(|(name, _)| name.as_str().cmp(topic.as_str()))
-            else {
-                return;
-            };
-            if categories.get(index).map(|(_, c)| *c) != Some(4) {
-                return;
+            if let Some(gossip) = &gossip
+                && category(&categories, topic) == Some(4)
+            {
+                gossip.observe_parts(direction_of(direction), body, metadata);
             }
-            let direction = match direction {
-                PayloadDirection::Inbound => Direction::Rx,
-                PayloadDirection::Outbound => Direction::Tx,
-            };
-            c.observe_parts(direction, topic.as_str(), body, metadata);
         }
     }
 
@@ -152,9 +129,24 @@ impl PqTraffic {
         if let Some(c) = &self.collector {
             c.tick();
         }
-        if let Some(c) = &self.bandwidth {
-            c.tick();
+        if let Some(g) = &self.gossip {
+            g.tick();
         }
+    }
+}
+
+fn category(categories: &[(String, usize)], topic: &TopicHash) -> Option<usize> {
+    categories
+        .binary_search_by(|(name, _)| name.as_str().cmp(topic.as_str()))
+        .ok()
+        .and_then(|index| categories.get(index))
+        .map(|(_, category)| *category)
+}
+
+fn direction_of(direction: PayloadDirection) -> bandwidth::Direction {
+    match direction {
+        PayloadDirection::Inbound => bandwidth::Direction::Rx,
+        PayloadDirection::Outbound => bandwidth::Direction::Tx,
     }
 }
 
@@ -208,9 +200,6 @@ impl Drop for PqTraffic {
     fn drop(&mut self) {
         // Queue only windows whose nominal close has passed. Partial shutdown windows stay unknown.
         if let Some(c) = &self.collector {
-            c.shutdown();
-        }
-        if let Some(c) = &self.bandwidth {
             c.shutdown();
         }
     }

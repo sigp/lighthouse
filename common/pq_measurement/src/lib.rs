@@ -26,7 +26,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.3";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 17] = [
+pub const EVENT_NAMES: [&str; 16] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
@@ -43,7 +43,6 @@ pub const EVENT_NAMES: [&str; 17] = [
     "eth.cl.object_processed",
     "eth.cl.object_stage",
     "eth.cl.traffic_context",
-    "eth.cl.traffic",
 ];
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
@@ -350,6 +349,7 @@ pub struct Recorder {
     pq_enabled: bool,
     cl_context_id: Option<String>,
     bandwidth_context_data: Option<Value>,
+    meter_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     origin: Instant,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
@@ -373,6 +373,11 @@ impl Recorder {
         let process_id = uuid::Uuid::new_v4().to_string();
         let resource = transport::resource(&config, &process_id);
         let client = transport::Exporter::new(&config, &resource)?;
+        let meter_provider = config
+            .bandwidth_context_data
+            .as_ref()
+            .map(|_| bandwidth::meter_provider(resource.clone()))
+            .transpose()?;
         let (sender, receiver) = mpsc::channel(config.queue_capacity);
         let health = Arc::new(Health::default());
         let (provider, logger) = transport::provider(sender.clone(), health.clone(), resource);
@@ -387,6 +392,7 @@ impl Recorder {
                 .as_ref()
                 .map(|_| format!("{}-cl", config.context_id)),
             bandwidth_context_data: config.bandwidth_context_data.clone(),
+            meter_provider,
             origin: Instant::now(),
             next_seq: AtomicU64::new(0),
             next_ref: AtomicU64::new(0),
@@ -523,14 +529,7 @@ impl Recorder {
         if self.stopped.load(Ordering::Relaxed)
             || at.unix_ns.parse::<u64>().is_err()
             || at.process_id != self.process_id
-            || !valid_body(
-                &data,
-                if event_name == "eth.cl.traffic" {
-                    self.max_record_bytes.max(262_144)
-                } else {
-                    self.max_record_bytes
-                },
-            )
+            || !valid_body(&data, self.max_record_bytes)
         {
             self.health.dropped(index, 1);
             return false;
@@ -616,12 +615,23 @@ impl Recorder {
     /// Stop accepting records and drain already admitted records. The caller chooses its own
     /// shutdown deadline; exporter failure never prevents process shutdown.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
+        let metrics = self.meter_provider.clone().map(|provider| {
+            tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(timeout).is_ok())
+        });
         self.stopped.store(true, Ordering::Relaxed);
         self.stop.notify_one();
         let completed = self.finished.notified();
         tokio::pin!(completed);
         completed.as_mut().enable();
-        self.done.load(Ordering::Acquire) || tokio::time::timeout(timeout, completed).await.is_ok()
+        let logs = self.done.load(Ordering::Acquire)
+            || tokio::time::timeout(timeout, completed).await.is_ok();
+        let metrics = match metrics {
+            Some(task) => tokio::time::timeout(timeout, task)
+                .await
+                .is_ok_and(|result| result.unwrap_or(false)),
+            None => true,
+        };
+        logs && metrics
     }
 }
 

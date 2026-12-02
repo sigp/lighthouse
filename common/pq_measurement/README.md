@@ -234,21 +234,41 @@ observer and must run in isolation.
 ## Optional bandwidth profile
 
 On the beacon node, select `--telemetry-events=bandwidth` or
-`--telemetry-events=pq,cl,bandwidth`. The bandwidth profile uses the same OTLP Logs
-settings and process identity, without enabling tracing, observer experiments or
-additional subnet subscriptions. Validator clients reject `cl` and `bandwidth`.
-Deploy receiver support for registry 0.7.0 before enablement; older receivers may
-acknowledge and discard unknown events.
+`--telemetry-events=pq,cl,bandwidth`. Validator clients reject `cl` and `bandwidth`.
+The profile emits the immutable `eth.cl.traffic_context` event through the OTLP Logs
+exporter above and two OpenTelemetry counters through the standard OTLP metrics
+exporter, without enabling tracing, observer experiments or additional subnet
+subscriptions:
 
-The profile emits `eth.cl.traffic_context` and `eth.cl.traffic` using the
-`eth.cl.traffic.*` attribute prefix. Six fixed complete-message categories cover
-attestations, aggregates, blocks, envelopes, DA and other recognized CL gossip.
-When partial columns are configured, two more descriptors count actual partial
-body and metadata fields. Empty bodies do not count as fragment units;
-empty-but-present metadata does. Reassembly does not invent complete received
-copies. The Rust libp2p dependency supplies pre-filter decoder callbacks and
-successful per-peer queue-acceptance callbacks; failed queue admission contributes
-nothing, and later expiration does not subtract accepted copies.
+| Metric | Unit | Meaning |
+| --- | --- | --- |
+| `eth.cl.gossip.io` | `By` | Encoded payload bytes at the RX/TX boundary |
+| `eth.cl.gossip.messages` | `{message}` | Payload copies or partial units at the same boundary |
+
+Both carry `eth.cl.gossip.category`, `eth.cl.gossip.representation` and
+`network.io.direction` (`receive`/`transmit`), with cumulative temporality (the SDK
+default). Configure the
+metrics exporter with `OTEL_EXPORTER_OTLP_METRICS_*` (general `OTEL_EXPORTER_OTLP_*`
+fallback; protocol `grpc` or `http/protobuf`) and the resolution with
+`OTEL_METRIC_EXPORT_INTERVAL` (default 60000 ms; pilots use 100). The metrics share
+the logs resource: `service.name`, `service.instance.id` (the process UUID) and
+`eth.node.id`.
+
+```sh
+export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector:4317
+export OTEL_METRIC_EXPORT_INTERVAL=100
+# lighthouse bn ... --telemetry-events=bandwidth
+```
+
+Six fixed complete-message categories cover attestations, aggregates, blocks,
+envelopes, DA and other recognized CL gossip. When partial columns are configured,
+`partial_body` and `partial_metadata` series count actual partial body and metadata
+fields. Empty bodies do not count as units; empty-but-present metadata does.
+Reassembly does not invent complete received copies. The Rust libp2p dependency
+supplies pre-filter decoder callbacks and successful per-peer queue-acceptance
+callbacks; failed queue admission contributes nothing, and later expiration does not
+subtract accepted copies. Paths absent from the configured forks export no series and
+are declared `not_applicable` in the context.
 
 These are encoded payload-copy bytes, not NIC bytes or physical transmission
 rate. Control/RPC/framing/encryption traffic is outside this profile. The topic
@@ -256,31 +276,32 @@ allowlist comes from configured fork/subnet grammar, is built once, and is
 searched without per-copy allocations. No arbitrary remote topic creates a
 series. There is no telemetry-only hashing, encoding, compression or decoding.
 
-Ten 100 ms buckets form each one-second record. The network task owns callbacks
-and timer drains; callback work only updates fixed numeric arrays under a
-nonblocking try-lock. One paired observer-start UTC/monotonic anchor is retained.
-Long missed intervals, contention and counter overflow produce explicit missing
-values, not surviving partial totals. Eight completed windows are retained;
-shutdown emits only completed windows and counts the incomplete window as lost.
-Record construction/export happen after releasing the numeric lock. Existing
-bounded exporter queues and partial-success accounting apply. The conservative
-SDK-object admission budget is 256 KiB for the nested traffic event only; existing
-PQ/CL record budgets remain unchanged. This is a memory accounting bound, not a
-claimed encoded record size or measured overhead budget.
+Each callback adds to two fixed relaxed atomics. The counters are asynchronous: the
+SDK reads the atomic totals at each export, so every observed series exports a point
+per interval, including when idle. Each point is the total since the meter provider
+started; consumers take differences between consecutive points, and a new start time
+(process restart) is a reset. Nothing on the hook path can drop an increment, so
+`eth.cl.gossip.capture.dropped` is not emitted. A failed export loses resolution only:
+the next point's total still includes those copies.
+The context is re-emitted at most once per minute. `pq.aggregate_traffic` keeps its
+own independent collector when `pq` is enabled; the two are never mirrored or added.
 
-When PQ and bandwidth are both enabled, the same callback, window origin and
-loss state produce legacy aggregate mirrors. New counts are decimal uint64;
-legacy values exceeding the old safe-integer range become missing. If configured
-non-PQ aggregate topics make the scopes different, context explicitly says
-`not_comparable`. Never add legacy and new aggregate totals. Use the published
-profile's canonical-source precedence and context/chain checks.
+Traffic configuration is immutable for the process lifetime. Configured future forks
+are included in the initial mapping; changing static networking configuration
+requires node restart. Deployment/subscription references (`eth.deployment.ref` and
+`eth.subscription_config.ref` in `OTEL_RESOURCE_ATTRIBUTES`) default to `unknown` and
+must not be treated as complete cohort metadata.
 
-Traffic configuration is immutable for this network-service lifetime. Configured
-future forks are included in the initial mapping; changing static networking
-configuration requires node restart. Deployment/subscription references (`eth.deployment.ref` and
-`eth.subscription_config.ref` in `OTEL_RESOURCE_ATTRIBUTES`) default to `unknown` and must not be treated as complete cohort metadata. Brakebear
-interface/shaper/queue collection is separate and joins by deployment node/host
-and time, not by a fabricated shared process ID.
+To check the real hooks against the registry, run `weaver registry live-check` from
+the specification repository on port 4317 and drive two in-process gossipsub nodes:
+
+```sh
+OTEL_RESOURCE_ATTRIBUTES=eth.node.id=harness-1 \
+OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:4317 \
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:4317 \
+OTEL_METRIC_EXPORT_INTERVAL=100 \
+cargo test -p lighthouse_network --test lighthouse_network_tests gossip_metrics_from_real_hooks -- --ignored --nocapture
+```
 
 Published contract:
 <https://github.com/ethDreamer/pq-measurement-spec/blob/main/BANDWIDTH.md>.

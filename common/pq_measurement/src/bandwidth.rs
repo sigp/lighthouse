@@ -1,20 +1,22 @@
-//! Bounded gossip payload-copy accounting. The network task owns callback and timer invocation.
-//! No exporter work or JSON allocation occurs under the numeric collector lock.
-use crate::{
-    MAX_COUNT, Mode, Point, Recorder,
-    traffic::{self, BUCKET_NS, Direction, Topic, WINDOW_NS},
+//! Gossip payload-copy accounting exported as cumulative `eth.cl.gossip.*` OpenTelemetry counters.
+//! Hooks add to fixed atomics; the SDK reads them at each `OTEL_METRIC_EXPORT_INTERVAL`.
+use crate::{Mode, Recorder};
+use opentelemetry::{
+    KeyValue,
+    metrics::{Meter, MeterProvider, ObservableCounter},
+};
+use opentelemetry_otlp::{MetricExporter, WithExportConfig};
+use opentelemetry_sdk::{
+    Resource,
+    metrics::{PeriodicReader, SdkMeterProvider},
 };
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 pub const SERIES: usize = 8;
-const RETAIN: usize = 8;
 pub const CATEGORIES: [&str; 6] = [
     "attestation",
     "aggregate",
@@ -23,193 +25,182 @@ pub const CATEGORIES: [&str; 6] = [
     "data_availability",
     "other_cl_gossip",
 ];
-#[derive(Clone, Copy, Default)]
-struct Count {
-    bytes: u64,
-    units: u64,
-    lost: bool,
+const PARTIAL_BODY: usize = 6;
+const PARTIAL_METADATA: usize = 7;
+const CONTEXT_INTERVAL_NS: u64 = 60_000_000_000;
+static GOSSIP: Mutex<Option<Arc<Gossip>>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+pub enum Direction {
+    Rx = 0,
+    Tx = 1,
 }
-impl Count {
-    fn add(&mut self, bytes: u64) -> bool {
-        match (self.bytes.checked_add(bytes), self.units.checked_add(1)) {
-            (Some(b), Some(n)) => {
-                self.bytes = b;
-                self.units = n;
-                false
+
+fn category(series: usize) -> &'static str {
+    CATEGORIES
+        .get(series)
+        .copied()
+        .unwrap_or("data_availability")
+}
+fn representation(series: usize) -> &'static str {
+    match series {
+        PARTIAL_BODY => "partial_body",
+        PARTIAL_METADATA => "partial_metadata",
+        _ => "complete_payload",
+    }
+}
+
+pub(crate) fn meter_provider(resource: Resource) -> Result<SdkMeterProvider, String> {
+    let protocol = [
+        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+    .unwrap_or_else(|| "grpc".into());
+    let builder = MetricExporter::builder();
+    let exporter = match protocol.as_str() {
+        "grpc" => builder.with_tonic().build(),
+        "http/protobuf" => builder
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .build(),
+        _ => return Err("OTLP metrics protocol must be grpc or http/protobuf".into()),
+    }
+    .map_err(|e| format!("OTLP metrics exporter: {e}"))?;
+    Ok(SdkMeterProvider::builder()
+        .with_resource(resource)
+        .with_reader(PeriodicReader::builder(exporter).build())
+        .build())
+}
+
+struct Counts {
+    values: [[[AtomicU64; 2]; 2]; SERIES],
+    series: Vec<(usize, Direction, [KeyValue; 3])>,
+}
+impl Counts {
+    fn observe(&self, unit: usize, observer: &dyn opentelemetry::metrics::AsyncInstrument<u64>) {
+        for (series, direction, attributes) in &self.series {
+            if let Some(value) = self
+                .values
+                .get(*series)
+                .and_then(|v| v.get(*direction as usize))
+                .and_then(|v| v.get(unit))
+            {
+                observer.observe(value.load(Ordering::Relaxed), attributes);
             }
-            _ => {
-                self.lost = true;
-                true
-            }
-        }
-    }
-    fn value(&self, enabled: bool) -> Value {
-        if !enabled {
-            json!({"missing":"not_applicable"})
-        } else if self.lost {
-            json!({"missing":"not_observed"})
-        } else {
-            json!({"payload_bytes":self.bytes.to_string(),"units":self.units.to_string()})
-        }
-    }
-    fn legacy(&self) -> traffic::Counts {
-        traffic::Counts {
-            payload_bytes: self.bytes,
-            message_copies: self.units,
-            lost: self.lost || self.bytes > MAX_COUNT || self.units > MAX_COUNT,
-        }
-    }
-}
-#[derive(Clone)]
-struct Batch {
-    index: u64,
-    series: [[[Count; 2]; 10]; SERIES],
-    legacy: [[[Count; 2]; 10]; traffic::MAX_TOPICS],
-}
-impl Batch {
-    fn new(index: u64) -> Self {
-        Self {
-            index,
-            series: [[[Count::default(); 2]; 10]; SERIES],
-            legacy: [[[Count::default(); 2]; 10]; traffic::MAX_TOPICS],
-        }
-    }
-    fn lose(&mut self) {
-        for entry in self
-            .series
-            .iter_mut()
-            .flatten()
-            .flatten()
-            .chain(self.legacy.iter_mut().flatten().flatten())
-        {
-            entry.lost = true;
-        }
-    }
-}
-struct State {
-    current: Batch,
-    completed: VecDeque<Batch>,
-}
-impl State {
-    fn advance(&mut self, target: u64) -> u64 {
-        if target <= self.current.index {
-            return 0;
-        }
-        let delta = target - self.current.index;
-        let mut evicted = 0;
-        if delta > RETAIN as u64 {
-            evicted = self.completed.len() as u64 + delta - RETAIN as u64;
-            self.completed.clear();
-            // A stalled polling task cannot establish complete observation for catch-up windows.
-            for i in target - RETAIN as u64..target {
-                let mut b = Batch::new(i);
-                b.lose();
-                self.completed.push_back(b);
-            }
-            self.current = Batch::new(target);
-        } else {
-            for _ in 0..delta {
-                let index = self.current.index + 1;
-                let done = std::mem::replace(&mut self.current, Batch::new(index));
-                if self.completed.len() == RETAIN {
-                    self.completed.pop_front();
-                    evicted += 1;
-                }
-                self.completed.push_back(done);
-            }
-        }
-        evicted
-    }
-    fn lose(&mut self) {
-        self.current.lose();
-        for b in &mut self.completed {
-            b.lose();
         }
     }
 }
 
-pub struct Collector {
+pub struct Gossip {
     recorder: Arc<Recorder>,
-    anchor: Point,
-    origin: u64,
-    wall: u64,
+    counts: Arc<Counts>,
     enabled: [bool; SERIES],
-    count: usize,
-    topics: Vec<Topic>,
     context: Value,
-    state: Mutex<State>,
-    dirty: AtomicBool,
-    stopped: AtomicBool,
+    next_context_ns: AtomicU64,
+    _instruments: [ObservableCounter<u64>; 2],
 }
-impl Collector {
-    pub fn new(
+impl Gossip {
+    /// One process-wide instance: the SDK keeps a single value per series, so every network
+    /// service in the process shares these counters and the first configuration.
+    pub fn install(
         recorder: Arc<Recorder>,
-        topics: Vec<Topic>,
         partials: bool,
         envelope: bool,
         da: bool,
-        exact_mirror: bool,
+    ) -> Result<Arc<Self>, String> {
+        let mut installed = GOSSIP
+            .lock()
+            .map_err(|_| "bandwidth metrics lock poisoned")?;
+        if let Some(gossip) = installed.as_ref() {
+            return Ok(gossip.clone());
+        }
+        let meter = recorder
+            .meter_provider
+            .as_ref()
+            .ok_or("bandwidth metrics disabled")?
+            .meter("lighthouse.eth.telemetry");
+        let gossip = Self::new(recorder, &meter, partials, envelope, da)?;
+        gossip.emit_context();
+        *installed = Some(gossip.clone());
+        Ok(gossip)
+    }
+    fn new(
+        recorder: Arc<Recorder>,
+        meter: &Meter,
+        partials: bool,
+        envelope: bool,
+        da: bool,
     ) -> Result<Arc<Self>, String> {
         let mut context = recorder
             .bandwidth_context_data
             .clone()
             .ok_or("bandwidth profile disabled")?;
-        if topics.len() > traffic::MAX_TOPICS {
-            return Err("bandwidth legacy topics exceed 32".into());
-        }
-        let anchor = recorder.point();
-        let origin = anchor
-            .mono_ns
-            .parse()
-            .map_err(|_| "invalid monotonic anchor")?;
-        let wall = anchor.unix_ns.parse().map_err(|_| "invalid clock anchor")?;
         let enabled = [true, true, true, envelope, da, true, partials, partials];
-        let count = if partials { 8 } else { 6 };
+        let count = if partials { SERIES } else { 6 };
         let capability = |on, rx| {
             json!({"status":if on{"observed"}else{"not_applicable"},
             "hook":if !on {"path absent from configured forks"} else if rx {"gossipsub Behaviour HandlerEvent::Message before peer/subscription filters; decoded valid and invalid payloads"} else {"gossipsub Behaviour::send_message after successful per-peer try_push"},
             "dispatch_before_hook":if rx {"connection handler to Behaviour dispatch"}else{"none"}})
         };
-        context["clock_anchor"] = json!(anchor);
-        context["window_origin_mono_ns"] = json!(anchor.mono_ns);
-        context["effective_from_mono_ns"] = json!(anchor.mono_ns);
-        context["bucket_ns"] = json!(BUCKET_NS.to_string());
-        context["window_ns"] = json!(WINDOW_NS.to_string());
-        context["descriptors"]=json!(enabled.iter().copied().take(count).enumerate().map(|(id, on)|json!({"id":id,
-            "category":CATEGORIES.get(id).copied().unwrap_or("data_availability"),"protocol":"gossipsub",
-            "representation":match id {6=>"partial_body",7=>"partial_metadata",_=>"complete_payload"},
-            "encoding":if id<6 {"snappy"}else{"opaque"},"rx":capability(on,true),"tx":capability(on,false)})).collect::<Vec<_>>());
-        context["legacy_aggregate"] = if recorder.pq_enabled && !topics.is_empty() {
-            json!({"mode":if exact_mirror {"mirror"}else{"not_comparable"},"topics":topics.iter().map(|t|t.name.clone()).collect::<Vec<_>>(),"pq_context_id":recorder.context_id(),"reason":if exact_mirror {"same capture, clock and loss state"}else{"legacy covers PQ aggregate topics only; bandwidth includes other configured forks"}})
-        } else {
-            json!({"mode":"disabled","topics":[],"reason":"no legacy aggregate traffic producer"})
-        };
-        let this = Arc::new(Self {
-            recorder,
-            anchor,
-            origin,
-            wall,
-            enabled,
-            count,
-            topics,
-            context,
-            state: Mutex::new(State {
-                current: Batch::new(0),
-                completed: VecDeque::with_capacity(RETAIN),
-            }),
-            dirty: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
+        context["descriptors"] = json!(
+            enabled
+                .iter()
+                .take(count)
+                .enumerate()
+                .map(
+                    |(id, on)| json!({"id":id,"category":category(id),"protocol":"gossipsub",
+                    "representation":representation(id),"encoding":if id<6 {"snappy"}else{"opaque"},
+                    "rx":capability(*on,true),"tx":capability(*on,false)})
+                )
+                .collect::<Vec<_>>()
+        );
+        let series = (0..count)
+            .filter(|series| enabled[*series])
+            .flat_map(|series| {
+                [(Direction::Rx, "receive"), (Direction::Tx, "transmit")].map(|(dir, name)| {
+                    (
+                        series,
+                        dir,
+                        [
+                            KeyValue::new("eth.cl.gossip.category", category(series)),
+                            KeyValue::new("eth.cl.gossip.representation", representation(series)),
+                            KeyValue::new("network.io.direction", name),
+                        ],
+                    )
+                })
+            })
+            .collect();
+        let counts = Arc::new(Counts {
+            values: Default::default(),
+            series,
         });
-        this.emit_context();
-        Ok(this)
-    }
-    fn boundary(&self, index: u64) -> Option<Point> {
-        let n = index.checked_mul(WINDOW_NS)?;
-        Some(Point {
-            process_id: self.anchor.process_id.clone(),
-            mono_ns: self.origin.checked_add(n)?.to_string(),
-            unix_ns: self.wall.checked_add(n)?.to_string(),
-        })
+        let (bytes, units) = (counts.clone(), counts.clone());
+        let instruments = [
+            meter
+                .u64_observable_counter("eth.cl.gossip.io")
+                .with_unit("By")
+                .with_description("Encoded gossip payload bytes at the RX/TX boundary")
+                .with_callback(move |observer| bytes.observe(0, observer))
+                .build(),
+            meter
+                .u64_observable_counter("eth.cl.gossip.messages")
+                .with_unit("{message}")
+                .with_description("Gossip payload copies or partial units at the RX/TX boundary")
+                .with_callback(move |observer| units.observe(1, observer))
+                .build(),
+        ];
+        Ok(Arc::new(Self {
+            next_context_ns: AtomicU64::new(
+                recorder.monotonic_ns().saturating_add(CONTEXT_INTERVAL_NS),
+            ),
+            recorder,
+            counts,
+            enabled,
+            context,
+            _instruments: instruments,
+        }))
     }
     fn emit_context(&self) {
         self.recorder.emit(
@@ -219,180 +210,50 @@ impl Collector {
             self.context.clone(),
         );
     }
-    fn loss(&self) {
-        self.dirty.store(true, Ordering::Release);
-        self.recorder.record_summary_eviction("eth.cl.traffic");
-        self.recorder
-            .record_summary_evictions("pq.aggregate_traffic", self.topics.len() as u64);
+    /// Count one complete payload copy. The caller resolves the topic to a category index.
+    pub fn observe(&self, direction: Direction, series: usize, bytes: usize) {
+        if !self.enabled.get(series).copied().unwrap_or(false) {
+            return;
+        }
+        if let Some([io, messages]) = self
+            .counts
+            .values
+            .get(series)
+            .and_then(|v| v.get(direction as usize))
+        {
+            io.fetch_add(bytes as u64, Ordering::Relaxed);
+            messages.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    /// The caller resolves configured topic grammar to a fixed descriptor without allocation.
-    pub fn observe(&self, direction: Direction, series: usize, topic: &str, bytes: usize) {
-        self.observe_at(
-            direction,
-            series,
-            topic,
-            bytes as u64,
-            self.recorder.monotonic_ns(),
-        );
-    }
+    /// Count one partial-message entry: a nonempty body and a present metadata field are units.
     pub fn observe_parts(
         &self,
         direction: Direction,
-        topic: &str,
         body: Option<usize>,
         metadata: Option<usize>,
     ) {
-        let now = self.recorder.monotonic_ns();
         if let Some(bytes) = body.filter(|n| *n > 0) {
-            self.observe_at(direction, 6, topic, bytes as u64, now);
+            self.observe(direction, PARTIAL_BODY, bytes);
         }
         if let Some(bytes) = metadata {
-            self.observe_at(direction, 7, topic, bytes as u64, now);
-        }
-    }
-    fn observe_at(&self, direction: Direction, series: usize, topic: &str, bytes: u64, now: u64) {
-        if self.stopped.load(Ordering::Relaxed)
-            || series >= self.count
-            || !self.enabled.get(series).copied().unwrap_or(false)
-        {
-            return;
-        }
-        let Some(elapsed) = now.checked_sub(self.origin) else {
-            self.loss();
-            return;
-        };
-        let Ok(mut state) = self.state.try_lock() else {
-            self.loss();
-            return;
-        };
-        let lost = state.advance(elapsed / WINDOW_NS);
-        self.recorder
-            .record_summary_evictions("eth.cl.traffic", lost);
-        self.recorder.record_summary_evictions(
-            "pq.aggregate_traffic",
-            lost.saturating_mul(self.topics.len() as u64),
-        );
-        if self.dirty.swap(false, Ordering::AcqRel) {
-            state.lose();
-        }
-        if elapsed / WINDOW_NS != state.current.index {
-            state.lose();
-            self.loss();
-            return;
-        }
-        let dir = match direction {
-            Direction::Rx => 0,
-            Direction::Tx => 1,
-        };
-        let bucket = ((elapsed % WINDOW_NS) / BUCKET_NS) as usize;
-        if let Some(entry) = state
-            .current
-            .series
-            .get_mut(series)
-            .and_then(|v| v.get_mut(bucket))
-            .and_then(|v| v.get_mut(dir))
-            && entry.add(bytes)
-        {
-            self.recorder.record_summary_eviction("eth.cl.traffic");
-        }
-        if series == 1
-            && let Some(i) = self.topics.iter().position(|t| t.name == topic)
-            && let Some(entry) = state
-                .current
-                .legacy
-                .get_mut(i)
-                .and_then(|v| v.get_mut(bucket))
-                .and_then(|v| v.get_mut(dir))
-        {
-            let complete = !entry.lost && entry.bytes <= MAX_COUNT && entry.units <= MAX_COUNT;
-            entry.add(bytes);
-            if complete && (entry.lost || entry.bytes > MAX_COUNT || entry.units > MAX_COUNT) {
-                self.recorder
-                    .record_summary_eviction("pq.aggregate_traffic");
-            }
+            self.observe(direction, PARTIAL_METADATA, bytes);
         }
     }
     pub fn tick(&self) {
-        if !self.stopped.load(Ordering::Relaxed) {
-            self.flush_at(self.recorder.monotonic_ns());
-        }
-    }
-    pub fn shutdown(&self) {
-        if !self.stopped.swap(true, Ordering::AcqRel) {
-            self.flush_at(self.recorder.monotonic_ns());
-            self.recorder.record_summary_eviction("eth.cl.traffic");
-            self.recorder
-                .record_summary_evictions("pq.aggregate_traffic", self.topics.len() as u64);
-        }
-    }
-    fn flush_at(&self, now: u64) {
-        let Some(elapsed) = now.checked_sub(self.origin) else {
-            self.loss();
-            return;
-        };
-        let Ok(mut state) = self.state.try_lock() else {
-            self.loss();
-            return;
-        };
-        let lost = state.advance(elapsed / WINDOW_NS);
-        self.recorder
-            .record_summary_evictions("eth.cl.traffic", lost);
-        self.recorder.record_summary_evictions(
-            "pq.aggregate_traffic",
-            lost.saturating_mul(self.topics.len() as u64),
-        );
-        if self.dirty.swap(false, Ordering::AcqRel) {
-            state.lose();
-        }
-        let batches = state.completed.drain(..).collect::<Vec<_>>();
-        drop(state);
-        for b in batches {
-            let (Some(start), Some(close)) = (
-                self.boundary(b.index),
-                self.boundary(b.index.saturating_add(1)),
-            ) else {
-                self.loss();
-                continue;
-            };
-            if b.index > 0 && b.index % 60 == 0 {
-                self.emit_context();
-            }
-            let series = b
-                .series
-                .iter()
-                .zip(self.enabled)
-                .take(self.count)
-                .enumerate()
-                .map(|(id, (buckets, enabled))| {
-                    let buckets = buckets
-                        .iter()
-                        .map(|[rx, tx]| json!({"rx":rx.value(enabled),"tx":tx.value(enabled)}))
-                        .collect::<Vec<_>>();
-                    json!({"descriptor_id":id,"buckets":buckets})
-                })
-                .collect::<Vec<_>>();
-            self.recorder.emit(
-                "eth.cl.traffic",
-                &close,
-                Mode::Production,
-                json!({"window_start":start,"bucket_ns":BUCKET_NS.to_string(),"series":series}),
-            );
-            for (topic, counts) in self.topics.iter().zip(&b.legacy) {
-                let window = traffic::Window {
-                    topic: topic.name.clone(),
-                    start: start.clone(),
-                    rx_scope: topic.rx_scope.clone(),
-                    tx_scope: topic.tx_scope.clone(),
-                    rx: (*counts).map(|[rx, _]| rx.legacy()),
-                    tx: (*counts).map(|[_, tx]| tx.legacy()),
-                };
-                self.recorder.emit(
-                    "pq.aggregate_traffic",
-                    &close,
-                    Mode::Production,
-                    window.data(),
-                );
-            }
+        let now = self.recorder.monotonic_ns();
+        let next = self.next_context_ns.load(Ordering::Relaxed);
+        if now >= next
+            && self
+                .next_context_ns
+                .compare_exchange(
+                    next,
+                    now.saturating_add(CONTEXT_INTERVAL_NS),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.emit_context();
         }
     }
 }
@@ -400,215 +261,211 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traffic::{CopyBasis, Encoding, Scope};
-    fn topic() -> Topic {
-        Topic {
-            name: "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy".into(),
-            rx_scope: Scope {
-                code_location: "test prefilter".into(),
-                payload_encoding: Encoding::Compressed,
-                copy_basis: CopyBasis::AllReceivedCopies,
-            },
-            tx_scope: Scope {
-                code_location: "test accepted queue".into(),
-                payload_encoding: Encoding::Compressed,
-                copy_basis: CopyBasis::PerRecipient,
-            },
-        }
-    }
-    fn base() -> Value {
-        let examples: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/examples.json")).unwrap();
-        let pq = &examples[0]["data"];
-        json!({"network":pq["network"],"genesis_validators_root":pq["genesis_root"],"genesis_time_unix_ns":pq["genesis_unix_ns"],"slot_duration_ns":pq["slot_ns"],"client_version":"test","network_library_revision":"e132621d","instrumentation_revision":"bandwidth0.7.0","deployment_ref":"unknown","subscription_config_ref":"unknown"})
-    }
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, InMemoryMetricExporterBuilder, Temporality,
+        data::{AggregatedMetrics, MetricData},
+    };
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn exact_uint64_overflow_and_legacy_limits() {
-        let mut c = Count::default();
-        assert!(!c.add(u64::MAX));
-        assert_eq!(c.value(true)["payload_bytes"], u64::MAX.to_string());
-        assert!(c.legacy().lost);
-        assert!(c.add(1));
-        assert_eq!(c.value(true), json!({"missing":"not_observed"}));
-        assert_eq!(c.value(false), json!({"missing":"not_applicable"}));
-    }
-    #[test]
-    fn catchup_is_bounded_and_does_not_invent_observed_zeros() {
-        let mut s = State {
-            current: Batch::new(0),
-            completed: VecDeque::new(),
-        };
-        assert_eq!(s.advance(10000), 9992);
-        assert_eq!(s.completed.len(), RETAIN);
-        assert!(s.completed.iter().all(|b| b.series[0][0][0].lost));
-    }
-    #[tokio::test]
-    async fn bandwidth_sdk_capture_mirror_and_profile_isolation() {
-        let (endpoint, sink, stop) = crate::tests::collector().await;
-        let mut cfg = crate::tests::config(&endpoint);
-        cfg.bandwidth_context_data = Some(base());
-        let recorder = Recorder::start(cfg).unwrap();
-        let t = topic();
-        let c = Collector::new(recorder.clone(), vec![t.clone()], true, true, true, true).unwrap();
-        let o = c.origin;
-        c.observe_at(Direction::Rx, 1, &t.name, 42, o + BUCKET_NS - 1);
-        c.observe_at(Direction::Rx, 1, &t.name, 43, o + BUCKET_NS);
-        c.observe_at(Direction::Tx, 2, "block", 80, o + BUCKET_NS);
-        c.observe_parts(Direction::Rx, "partial", Some(0), Some(0));
-        c.observe_parts(Direction::Rx, "partial", Some(100), None);
-        // Dropped callback invalidates both mirror and bandwidth, never partial totals.
-        {
-            let _guard = c.state.lock().unwrap();
-            c.observe_at(Direction::Tx, 1, &t.name, 1, o + BUCKET_NS);
-        }
-        c.observe_at(Direction::Rx, 0, "attest", u64::MAX, o + 2 * BUCKET_NS);
-        tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-        c.tick();
-        assert!(recorder.shutdown(std::time::Duration::from_secs(2)).await);
-        let rows = crate::tests::collector_records(&sink);
-        let ctx = rows
-            .iter()
-            .find(|r| r["event_name"] == "eth.cl.traffic_context")
-            .unwrap();
-        let row = rows
-            .iter()
-            .find(|r| r["event_name"] == "eth.cl.traffic")
-            .unwrap();
-        assert_eq!(row["context_id"], ctx["context_id"]);
-        assert_eq!(ctx["data"]["legacy_aggregate"]["mode"], "mirror");
-        let old = rows
-            .iter()
-            .find(|r| r["event_name"] == "pq.aggregate_traffic")
-            .unwrap();
-        assert_eq!(row["data"]["window_start"], old["data"]["window_start"]);
-        assert_eq!(
-            row["data"]["series"][1]["buckets"][0]["rx"]["missing"],
-            "not_observed"
-        );
-        assert_eq!(old["data"]["buckets"][0]["rx"]["missing"], "not_observed");
-        assert!(rows.iter().all(|r| r["event_name"] != "eth.cl.context"));
-        if let Ok(path) = std::env::var("BANDWIDTH_CAPTURE") {
-            std::fs::write(path, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
-        }
-        let _ = stop.send(());
-    }
-    #[tokio::test]
-    async fn bandwidth_only_partial_metadata_and_no_implicit_other_profiles() {
-        let (endpoint, sink, stop) = crate::tests::collector().await;
-        let mut cfg = crate::tests::config(&endpoint);
-        cfg.pq_enabled = false;
-        cfg.bandwidth_context_data = Some(base());
-        let recorder = Recorder::start(cfg).unwrap();
-        let c = Collector::new(recorder.clone(), vec![], true, true, true, false).unwrap();
-        c.observe_parts(Direction::Rx, "partial", Some(0), Some(0));
-        c.observe_parts(Direction::Rx, "partial", Some(100), None);
-        c.observe_parts(Direction::Tx, "partial", Some(200), Some(3));
-        tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-        c.tick();
-        assert!(recorder.shutdown(std::time::Duration::from_secs(2)).await);
-        let rows = crate::tests::collector_records(&sink);
-        assert!(rows.iter().all(|r| {
-            r["event_name"]
-                .as_str()
-                .unwrap()
-                .starts_with("eth.cl.traffic")
-        }));
-        let data = &rows
-            .iter()
-            .find(|r| r["event_name"] == "eth.cl.traffic")
-            .unwrap()["data"];
-        let total = |id: usize, d: &str, key: &str| {
-            data["series"][id]["buckets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|b| b[d][key].as_str().unwrap().parse::<u64>().unwrap())
-                .sum::<u64>()
-        };
-        assert_eq!(total(6, "rx", "payload_bytes"), 100);
-        assert_eq!(total(6, "rx", "units"), 1);
-        assert_eq!(total(7, "rx", "payload_bytes"), 0);
-        assert_eq!(total(7, "rx", "units"), 1);
-        assert_eq!(total(6, "tx", "payload_bytes"), 200);
-        assert_eq!(total(7, "tx", "payload_bytes"), 3);
-        assert!(
-            recorder
-                .snapshot()
-                .families
-                .iter()
-                .all(|(_, c)| c.dropped == 0)
-        );
-        if let Ok(path) = std::env::var("BANDWIDTH_CAPTURE") {
-            std::fs::write(
-                format!("{path}.partial.json"),
-                serde_json::to_vec_pretty(&rows).unwrap(),
-            )
-            .unwrap();
-        }
-        let _ = stop.send(());
-    }
+    type Points = BTreeMap<(String, String, String, String), u64>;
 
-    #[tokio::test]
-    async fn bandwidth_boundaries_idle_and_exact_mirror() {
-        let (endpoint, sink, stop) = crate::tests::collector().await;
-        let mut cfg = crate::tests::config(&endpoint);
-        cfg.bandwidth_context_data = Some(base());
-        let recorder = Recorder::start(cfg).unwrap();
-        let t = topic();
-        let c =
-            Collector::new(recorder.clone(), vec![t.clone()], false, false, false, true).unwrap();
-        c.observe_at(Direction::Rx, 1, &t.name, 42, c.origin + BUCKET_NS - 1);
-        c.observe_at(Direction::Rx, 1, &t.name, 43, c.origin + BUCKET_NS);
-        c.observe_at(Direction::Tx, 1, &t.name, 44, c.origin + WINDOW_NS);
-        tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
-        c.tick();
-        c.shutdown();
-        assert!(recorder.shutdown(std::time::Duration::from_secs(2)).await);
-        let rows = crate::tests::collector_records(&sink);
-        let new = rows
-            .iter()
-            .filter(|r| r["event_name"] == "eth.cl.traffic")
-            .collect::<Vec<_>>();
-        let old = rows
-            .iter()
-            .filter(|r| r["event_name"] == "pq.aggregate_traffic")
-            .collect::<Vec<_>>();
-        assert_eq!(new.len(), 2);
-        assert_eq!(old.len(), 2);
-        for (n, o) in new.iter().zip(old) {
-            for i in 0..10 {
-                for d in ["rx", "tx"] {
-                    assert_eq!(
-                        n["data"]["series"][1]["buckets"][i][d]["payload_bytes"],
-                        o["data"]["buckets"][i][d]["payload_bytes"].to_string()
+    fn collect(provider: &SdkMeterProvider, exporter: &InMemoryMetricExporter) -> Points {
+        provider.force_flush().unwrap();
+        let mut points = Points::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for metric in resource.scope_metrics().flat_map(|s| s.metrics()) {
+                let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                    panic!("{} is not a u64 sum", metric.name());
+                };
+                assert_eq!(sum.temporality(), Temporality::Cumulative);
+                assert!(sum.is_monotonic());
+                for point in sum.data_points() {
+                    let attribute = |key: &str| {
+                        point
+                            .attributes()
+                            .find(|kv| kv.key.as_str() == key)
+                            .unwrap()
+                            .value
+                            .to_string()
+                    };
+                    points.insert(
+                        (
+                            metric.name().to_owned(),
+                            attribute("eth.cl.gossip.category"),
+                            attribute("eth.cl.gossip.representation"),
+                            attribute("network.io.direction"),
+                        ),
+                        point.value(),
                     );
                 }
             }
         }
-        assert_eq!(
-            new[0]["data"]["series"][1]["buckets"][0]["rx"]["payload_bytes"],
-            "42"
+        exporter.reset();
+        points
+    }
+
+    fn key(
+        metric: &str,
+        category: &str,
+        representation: &str,
+        direction: &str,
+    ) -> (String, String, String, String) {
+        (
+            metric.into(),
+            category.into(),
+            representation.into(),
+            direction.into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn cumulative_counters_cover_only_observed_series() {
+        let (endpoint, sink, stop) = crate::tests::collector().await;
+        let mut cfg = crate::tests::config(&endpoint);
+        cfg.pq_enabled = false;
+        cfg.bandwidth_context_data = Some(json!({}));
+        let recorder = Recorder::start(cfg).unwrap();
+        let exporter = InMemoryMetricExporterBuilder::new().build();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let gossip =
+            Gossip::new(recorder.clone(), &provider.meter("test"), true, false, true).unwrap();
+        gossip.emit_context();
+        gossip.observe(Direction::Rx, 1, 600);
+        gossip.observe(Direction::Rx, 1, 400);
+        gossip.observe(Direction::Tx, 2, 90_000);
+        gossip.observe(Direction::Rx, 3, 5);
+        gossip.observe_parts(Direction::Rx, Some(0), Some(0));
+        gossip.observe_parts(Direction::Tx, Some(200), Some(3));
+        let first = collect(&provider, &exporter);
+        assert_eq!(first.len(), 2 * 2 * 7);
+        assert!(
+            first
+                .keys()
+                .all(|(_, category, ..)| category != "execution_payload_envelope")
         );
         assert_eq!(
-            new[0]["data"]["series"][1]["buckets"][1]["rx"]["payload_bytes"],
-            "43"
+            first[&key(
+                "eth.cl.gossip.io",
+                "aggregate",
+                "complete_payload",
+                "receive"
+            )],
+            1000
         );
         assert_eq!(
-            new[1]["data"]["series"][1]["buckets"][0]["tx"]["payload_bytes"],
-            "44"
+            first[&key(
+                "eth.cl.gossip.messages",
+                "aggregate",
+                "complete_payload",
+                "receive"
+            )],
+            2
         );
         assert_eq!(
-            new[0]["data"]["series"][3]["buckets"][0]["rx"]["missing"],
-            "not_applicable"
+            first[&key(
+                "eth.cl.gossip.io",
+                "beacon_block",
+                "complete_payload",
+                "transmit"
+            )],
+            90_000
         );
-        if let Ok(path) = std::env::var("BANDWIDTH_CAPTURE") {
-            std::fs::write(
-                format!("{path}.mirror.json"),
-                serde_json::to_vec_pretty(&rows).unwrap(),
-            )
+        assert_eq!(
+            first[&key(
+                "eth.cl.gossip.messages",
+                "beacon_block",
+                "complete_payload",
+                "receive"
+            )],
+            0
+        );
+        assert_eq!(
+            first[&key(
+                "eth.cl.gossip.messages",
+                "data_availability",
+                "partial_body",
+                "receive"
+            )],
+            0
+        );
+        assert_eq!(
+            first[&key(
+                "eth.cl.gossip.messages",
+                "data_availability",
+                "partial_metadata",
+                "receive"
+            )],
+            1
+        );
+        assert_eq!(
+            first[&key(
+                "eth.cl.gossip.io",
+                "data_availability",
+                "partial_metadata",
+                "receive"
+            )],
+            0
+        );
+        assert_eq!(
+            first[&key(
+                "eth.cl.gossip.io",
+                "data_availability",
+                "partial_body",
+                "transmit"
+            )],
+            200
+        );
+        assert_eq!(
+            first[&key(
+                "eth.cl.gossip.io",
+                "data_availability",
+                "partial_metadata",
+                "transmit"
+            )],
+            3
+        );
+        gossip.observe(Direction::Rx, 1, 7);
+        let second = collect(&provider, &exporter);
+        assert_eq!(second.len(), first.len());
+        assert_eq!(
+            second[&key(
+                "eth.cl.gossip.io",
+                "aggregate",
+                "complete_payload",
+                "receive"
+            )],
+            1007
+        );
+        assert_eq!(
+            second[&key(
+                "eth.cl.gossip.messages",
+                "aggregate",
+                "complete_payload",
+                "receive"
+            )],
+            3
+        );
+        assert_eq!(
+            second[&key(
+                "eth.cl.gossip.io",
+                "beacon_block",
+                "complete_payload",
+                "transmit"
+            )],
+            90_000
+        );
+        assert!(recorder.shutdown(std::time::Duration::from_secs(2)).await);
+        let context = crate::tests::collector_records(&sink)
+            .into_iter()
+            .find(|r| r["event_name"] == "eth.cl.traffic_context")
             .unwrap();
-        }
+        let descriptors = context["data"]["descriptors"].as_array().unwrap();
+        assert_eq!(descriptors.len(), 8);
+        assert_eq!(descriptors[3]["rx"]["status"], "not_applicable");
+        assert_eq!(descriptors[6]["representation"], "partial_body");
+        assert!(context["data"].get("legacy_aggregate").is_none());
         let _ = stop.send(());
     }
 }

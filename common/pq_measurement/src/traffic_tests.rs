@@ -39,6 +39,7 @@ fn recorder(capacity: usize) -> (Arc<Recorder>, mpsc::Receiver<crate::transport:
             pq_enabled: true,
             cl_context_id: None,
             bandwidth_context_data: None,
+            meter_provider: None,
             process_id: "00000000-0000-4000-8000-000000000001".into(),
             node_id: "traffic-test".into(),
             service_name: "lighthouse-test".into(),

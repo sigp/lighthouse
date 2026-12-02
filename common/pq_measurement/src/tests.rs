@@ -1918,46 +1918,40 @@ async fn bandwidth_context_rejection_isolated_from_pq_and_cl() {
         CollectorReply::Partial(1, "test rejection"),
     );
     let recorder = Recorder::start(cfg).unwrap();
+    for name in [
+        "eth.cl.traffic_context",
+        "pq.aggregate_received",
+        "eth.cl.object_received",
+    ] {
+        recorder.emit(
+            name,
+            &recorder.point(),
+            Mode::Production,
+            json!({"transport_test":true}),
+        );
+    }
+    wait_until(|| family(&recorder, "eth.cl.traffic_context").export_rejected == 1).await;
+    sink.set_reply("eth.cl.traffic_context", CollectorReply::Full);
     recorder.emit(
         "eth.cl.traffic_context",
         &recorder.point(),
         Mode::Production,
         json!({"transport_test":true}),
     );
-    recorder.emit(
-        "eth.cl.traffic",
-        &recorder.point(),
-        Mode::Production,
-        json!({"transport_test":true}),
-    );
-    recorder.emit(
-        "pq.aggregate_received",
-        &recorder.point(),
-        Mode::Production,
-        json!({"transport_test":true}),
-    );
-    recorder.emit(
-        "eth.cl.object_received",
-        &recorder.point(),
-        Mode::Production,
-        json!({"transport_test":true}),
-    );
-    wait_until(|| family(&recorder, "eth.cl.traffic").dropped == 1).await;
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
     assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 0);
     assert_eq!(family(&recorder, "eth.cl.object_received").dropped, 0);
-    sink.set_reply("eth.cl.traffic_context", CollectorReply::Full);
-    recorder.emit(
-        "eth.cl.traffic",
-        &recorder.point(),
-        Mode::Production,
-        json!({"transport_test":true}),
-    );
-    assert!(recorder.shutdown(Duration::from_secs(2)).await);
-    assert_eq!(family(&recorder, "eth.cl.traffic").export_unconfirmed, 1);
-    assert_eq!(family(&recorder, "eth.cl.traffic_context").generated, 1);
     assert_eq!(
-        family(&recorder, "eth.cl.traffic_context").export_unconfirmed,
+        family(&recorder, "pq.aggregate_received").export_unconfirmed,
         1
     );
+    assert_eq!(
+        family(&recorder, "eth.cl.object_received").export_unconfirmed,
+        1
+    );
+    let traffic = family(&recorder, "eth.cl.traffic_context");
+    assert_eq!(traffic.generated, 2);
+    assert_eq!(traffic.dropped, 1);
+    assert_eq!(traffic.export_unconfirmed, 1);
     let _ = stop.send(());
 }

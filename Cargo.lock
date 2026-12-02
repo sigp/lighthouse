@@ -7850,6 +7850,8 @@ dependencies = [
  "rand 0.9.5",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
@@ -8264,6 +8266,7 @@ dependencies = [
  "flate2",
  "metrics",
  "opentelemetry",
+ "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost 0.13.5",
