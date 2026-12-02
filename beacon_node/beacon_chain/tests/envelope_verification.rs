@@ -818,7 +818,20 @@ async fn heze_payload_is_sent_with_the_timely_inclusion_lists() {
         panic!("expected one newPayload call, got {new_payload_calls:?}");
     };
     assert_eq!(method, ENGINE_NEW_PAYLOAD_V6);
-    assert_eq!(params[4], serde_json::json!(["0xaa"]));
+    // One inclusion list per committee member, in committee order. The untimely list is empty.
+    let expected_inclusion_lists = committee
+        .iter()
+        .map(|validator_index| {
+            if *validator_index == timely_submitter {
+                serde_json::json!(["0xaa"])
+            } else {
+                serde_json::json!([])
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(params[4], serde_json::json!(expected_inclusion_lists));
+    // The mock EL builds payloads without omission claims.
+    assert_eq!(params[5], serde_json::json!([]));
 }
 
 /// Imports a Heze block and envelope with the given `engine_newPayloadV6` verdict, then

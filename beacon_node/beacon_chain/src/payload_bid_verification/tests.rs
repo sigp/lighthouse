@@ -557,17 +557,14 @@ fn builder_bid_limit_reached() {
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
     let make_bid = |value| {
-        ctx.sign_bid(ExecutionPayloadBid::Gloas(ExecutionPayloadBidGloas {
+        ctx.sign_bid(ctx.make_bid(
             slot,
-            builder_index: 0,
-            fee_recipient: Address::ZERO,
-            gas_limit: 30_000_000,
+            0,
+            Address::ZERO,
+            30_000_000,
             value,
-            parent_block_root: ctx.genesis_block_root,
-            parent_block_hash: ctx.execution_parent_hash(),
-            prev_randao: ctx.expected_prev_randao(),
-            ..ExecutionPayloadBidGloas::default()
-        }))
+            ctx.genesis_block_root,
+        ))
     };
 
     // A 2 ETH builder may submit two bids for the same slot and parent.
