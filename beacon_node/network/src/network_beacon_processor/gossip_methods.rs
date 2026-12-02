@@ -22,7 +22,8 @@ use beacon_chain::proposer_preferences_verification::ProposerPreferencesError;
 use beacon_chain::store::Error;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChainError, BeaconChainTypes, BlockError, ExitInvalid,
-    ExitValidationError, ForkChoiceError, GossipVerifiedBlock, NotifyExecutionLayer,
+    ExitValidationError, ForkChoiceError, GossipVerifiedBlock, InvalidPayloadAttestation,
+    NotifyExecutionLayer,
     attestation_verification::{self, Error as AttnError, VerifiedAttestation},
     data_availability_checker::AvailabilityCheckErrorCategory,
     light_client_finality_update_verification::Error as LightClientFinalityUpdateError,
@@ -4465,6 +4466,17 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             Ok(verified) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
 
+                if let Some(now) = self.chain.slot_clock.now_duration() {
+                    metrics::observe_duration(
+                        &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_FORK_CHOICE_SLOT_START_DELAY_TIME,
+                        get_slot_delay_ms(
+                            now,
+                            payload_attestation_message.data.slot,
+                            &self.chain.slot_clock,
+                        ),
+                    );
+                }
+
                 if let Err(e) = self.chain.apply_payload_attestation_to_fork_choice(
                     verified.indexed_payload_attestation(),
                     verified.ptc(),
@@ -4473,6 +4485,14 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         BeaconChainError::ForkChoiceError(
                             ForkChoiceError::InvalidPayloadAttestation(e),
                         ) => {
+                            if matches!(
+                                e,
+                                InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot { .. }
+                            ) {
+                                metrics::inc_counter(
+                                    &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_NOT_CURRENT_SLOT_TOTAL,
+                                );
+                            }
                             debug!(
                                 reason = ?e,
                                 %peer_id,
