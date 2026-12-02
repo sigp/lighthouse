@@ -143,8 +143,9 @@ The proposal service records known failures before block submission: VRF/signing
 ## CL block and signed-envelope timing
 
 The `cl` selector implements the common CL contract at measurement-spec commit
-`90c99625547d6d0d411662acff952350d48068a4`. It adds `eth.cl.context`,
-`eth.cl.object_published`, `eth.cl.object_received` and `eth.cl.object_processed`
+`31f70ac344840700cafdb9560f91296078236a90` (registry 0.6.0). It adds `eth.cl.context`,
+`eth.cl.object_published`, `eth.cl.object_received`, `eth.cl.object_processed` and
+`eth.cl.object_stage`
 without changing wire schema `eth.telemetry/0.3`. CL and PQ share one exporter,
 process UUID, monotonic origin, sequence, queue and health counters. Separate immutable
 contexts have independent acknowledgement/reannouncement state. Deploy a receiver
@@ -170,7 +171,28 @@ local acceptance gates; a retry which has no further verdict retains the verifie
 Deferred envelope retries have new admission/validation points with the original receipt.
 The original gossip attempt remains separate from subsequent RPC sync/import work.
 
-Optional import, data-availability and EL readiness points are explicitly `not_exposed`.
+Native `object_stage` results cover block/envelope import after fork-choice/store commit
+and release of the import lock, before notifications; errors are observed outside those
+locks. Cached imports emit no new successful stage. Envelope execution preserves the
+logical `newPayload` VALID/INVALID/SYNCING/ACCEPTED result before optimistic enum
+collapse, actual RPC errors/timeouts, and cancellation of the owning execution future.
+Precomputed optimistic results and no-EL configurations generate no execution result.
+No later FCU verdict is inferred. Context declares no-EL execution not applicable.
+
+Envelope DA is the pending payload cache's first actual availability decision. This is
+post-EL and covers envelope-first, data-first, late gossip/RPC/engine-fetched columns
+and reconstructed columns. Repeated cached availability does not emit a fresh source
+time. Invalid individual columns are not terminal envelope failures. This hook does
+not expose independent pre-EL DA or the range-sync direct-import DA path. Imports and
+actual envelope execution do cover range sync.
+
+Stages require no new pending map: source references are explicitly `not_exposed`
+when owning work does not carry an unambiguous receipt/attempt. Analysis joins decoded
+identities while retaining ambiguity (signed-envelope roots are not newly hashed).
+Stages remain valid after a gossip summary finishes/expires; no timer or exporter
+shutdown invents a native result. The original summary readiness snapshots remain
+`not_exposed`; stages need not duplicate their measurements into those snapshots.
+There is no `cl-readiness` alias: `cl` selects all five events.
 RPC/API/self receipt paths and partial objects are not claimed as complete gossip receipts.
 Object roots use existing verification outputs; roots unavailable at the earlier hook are
 explicitly missing. No extra object hashing, serialization of proof bytes, subscriptions
@@ -191,3 +213,20 @@ The recorder tests generate a real OTLP loopback capture for both kinds, includi
 failed decode, deferred retry, cancelled/expired work, publication failures, and the
 self-build builder sentinel. `tests/cl_metadata.py` and fixtures mirror the pinned
 specification; `tests/validate_capture.py` validates both families.
+
+Native readiness acceptance tests (run the global-observer cache test alone):
+
+```sh
+cargo test --locked --release -p beacon_chain --features spec-minimal --test cl_readiness
+PQ_CL_TEST_DELAY_DA=1 cargo test --locked -p beacon_chain --lib cl_native_readiness_resolver_orders_and_cached_replay -- --ignored
+cargo test --locked -p beacon_chain --lib logical_execution_statuses_are_not_collapsed
+cargo test --locked -p execution_layer --lib native_rpc_timeout_is_preserved_through_engine_error
+```
+
+The optional DA delay holds a real last RPC column for 25 seconds. The dedicated
+`cl_readiness` test binary isolates its global observer from other chain tests; set
+`PQ_CL_NATIVE_TEST_ENDPOINT` to a local gRPC OTLP receiver to capture its real block,
+optimistic envelope import, subsequent VALID and rejected EL results. This is an
+integration harness, not evidence of a deployed devnet canary. The cache acceptance
+test is ignored by the general unit suite because it installs that same process-wide
+observer and must run in isolation.

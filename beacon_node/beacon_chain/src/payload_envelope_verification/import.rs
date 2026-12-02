@@ -253,6 +253,43 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         block_root: Hash256,
         payload_verification_status: PayloadVerificationStatus,
     ) -> Result<Hash256, EnvelopeError> {
+        let mut stage =
+            pq_measurement::cl::Stage::new(pq_measurement::cl::Kind::Envelope, "import", || {
+                let message = signed_envelope.message();
+                pq_measurement::cl::envelope_object(
+                    signed_envelope.message().payload.slot_number.as_u64(),
+                    message.builder_index,
+                    format!("{block_root:#x}"),
+                    format!("{:#x}", message.payload.block_hash.0),
+                )
+            });
+        let result = self.import_execution_payload_envelope_observed(
+            signed_envelope,
+            block_root,
+            payload_verification_status,
+            &mut stage,
+        );
+        if let Err(error) = &result {
+            let reason = match error {
+                EnvelopeError::BeaconChainError(error)
+                    if matches!(error.as_ref(), BeaconChainError::DBError(_)) =>
+                {
+                    "storage_error"
+                }
+                _ => "other",
+            };
+            stage.finish("error", reason);
+        }
+        result
+    }
+
+    fn import_execution_payload_envelope_observed(
+        &self,
+        signed_envelope: AvailableEnvelope<T::EthSpec>,
+        block_root: Hash256,
+        payload_verification_status: PayloadVerificationStatus,
+        cl_stage: &mut pq_measurement::cl::Stage,
+    ) -> Result<Hash256, EnvelopeError> {
         // Everything in this initial section is on the hot path for processing the envelope.
         // Take an upgradable read lock on fork choice so we can check if this block has already
         // been imported. We don't want to repeat work importing a block that is already imported.
@@ -264,6 +301,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Gossip and RPC may race for the same reveal. A duplicate can still carry a stronger
         // execution verdict, which fork choice propagates along the executed branch.
         let already_received = fork_choice_reader.is_payload_received(&block_root);
+        if already_received {
+            cl_stage.disarm();
+        }
         if already_received && payload_verification_status == PayloadVerificationStatus::Optimistic
         {
             return Ok(block_root);
@@ -338,6 +378,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // The fork choice write-lock is dropped *after* the on-disk database has been updated.
         // This prevents inconsistency between the two at the expense of concurrency.
         drop(fork_choice);
+
+        cl_stage.finish("success", "none");
 
         self.observed_execution_payloads.insert(
             signed_envelope.message.payload.block_hash,

@@ -147,9 +147,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let block_root = message.beacon_block_root;
         let slot = message.payload.slot_number;
         let request = payload_request::<T::EthSpec>(&envelope, &bid);
-        let status = crate::execution_payload::notify_new_payload(self, slot, request)
-            .await
-            .map_err(EnvelopeError::from)?;
+        let status = crate::execution_payload::notify_new_payload(
+            self,
+            slot,
+            request,
+            pq_measurement::cl_global().map(|_| {
+                pq_measurement::cl::envelope_object(
+                    slot.as_u64(),
+                    message.builder_index,
+                    format!("{block_root:#x}"),
+                    format!("{:#x}", message.payload.block_hash.0),
+                )
+            }),
+        )
+        .await
+        .map_err(EnvelopeError::from)?;
         if let Some(timestamp) = self.slot_clock.now_duration() {
             self.envelope_times_cache
                 .write()

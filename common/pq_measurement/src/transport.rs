@@ -125,6 +125,9 @@ pub(crate) fn error_type(record: &Record) -> Option<&str> {
                 "rejected" | "decode_error" | "error" | "dropped" | "expired" | "cancelled"
             )
         }),
+        "eth.cl.object_stage" => data["outcome"]
+            .as_str()
+            .filter(|v| matches!(*v, "invalid" | "error" | "cancelled")),
         "pq.aggregate_published" => data["outcome"].as_str().filter(|v| *v == "failed"),
         "pq.validation_batch" => data["outcome"]
             .as_str()

@@ -4656,10 +4656,57 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         signed_block: AvailableBlock<T::EthSpec>,
         block_root: Hash256,
+        state: BeaconState<T::EthSpec>,
+        payload_verification_status: PayloadVerificationStatus,
+        parent_block: SignedBlindedBeaconBlock<T::EthSpec>,
+        consensus_context: ConsensusContext<T::EthSpec>,
+    ) -> Result<Hash256, BlockError> {
+        let mut stage =
+            pq_measurement::cl::Stage::new(pq_measurement::cl::Kind::Block, "import", || {
+                let mut object = pq_measurement::cl::block_object(
+                    signed_block.slot().as_u64(),
+                    signed_block.message().proposer_index(),
+                );
+                object["beacon_block_root"] = serde_json::json!(format!("{block_root:#x}"));
+                object
+            });
+        let result = self.import_block_observed(
+            signed_block,
+            block_root,
+            state,
+            payload_verification_status,
+            parent_block,
+            consensus_context,
+            &mut stage,
+        );
+        match &result {
+            Err(BlockError::DuplicateFullyImported(_)) => stage.disarm(),
+            Err(error) => {
+                let reason = match error {
+                    BlockError::BeaconChainError(error)
+                        if matches!(error.as_ref(), BeaconChainError::DBError(_)) =>
+                    {
+                        "storage_error"
+                    }
+                    _ => "other",
+                };
+                stage.finish("error", reason);
+            }
+            Ok(_) => {} // success was captured before notifications
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_block_observed(
+        &self,
+        signed_block: AvailableBlock<T::EthSpec>,
+        block_root: Hash256,
         mut state: BeaconState<T::EthSpec>,
         payload_verification_status: PayloadVerificationStatus,
         parent_block: SignedBlindedBeaconBlock<T::EthSpec>,
         mut consensus_context: ConsensusContext<T::EthSpec>,
+        cl_stage: &mut pq_measurement::cl::Stage,
     ) -> Result<Hash256, BlockError> {
         // ----------------------------- BLOCK NOT YET ATTESTABLE ----------------------------------
         // Everything in this initial section is on the hot path between processing the block and
@@ -4972,6 +5019,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // The fork choice write-lock is dropped *after* the on-disk database has been updated.
         // This prevents inconsistency between the two at the expense of concurrency.
         drop(fork_choice);
+
+        cl_stage.finish("success", "none");
 
         // Keep pre-Gloas payloads available across a live transition to Gloas.
         if self.spec.is_gloas_scheduled()

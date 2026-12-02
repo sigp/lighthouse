@@ -25,7 +25,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.3";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 14] = [
+pub const EVENT_NAMES: [&str; 15] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
@@ -40,6 +40,7 @@ pub const EVENT_NAMES: [&str; 14] = [
     "eth.cl.object_published",
     "eth.cl.object_received",
     "eth.cl.object_processed",
+    "eth.cl.object_stage",
 ];
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
@@ -285,7 +286,7 @@ struct FamilyAtomic {
 
 #[derive(Debug, Default)]
 pub(crate) struct Health {
-    families: [FamilyAtomic; 14],
+    families: [FamilyAtomic; EVENT_NAMES.len()],
     export_errors: AtomicU64,
     export_warnings: AtomicU64,
 }

@@ -112,3 +112,8 @@ required-features = ["spec-minimal"]
 name = "pq"
 path = "tests/pq.rs"
 required-features = ["spec-minimal"]
+
+[[test]]
+name = "cl_readiness"
+path = "tests/cl_readiness.rs"
+required-features = ["spec-minimal"]

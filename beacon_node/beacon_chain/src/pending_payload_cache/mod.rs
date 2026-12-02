@@ -558,16 +558,49 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         block_root: Hash256,
         pending_components: MappedRwLockReadGuard<'_, PendingComponents<T::EthSpec>>,
     ) -> Result<Availability<T::EthSpec>, AvailabilityCheckError> {
-        if let Some(available_envelope) =
-            pending_components.make_available(&self.custody_context)?
-        {
-            // Explicitly drop read lock before acquiring write lock
-            drop(pending_components);
+        let result = pending_components.make_available(&self.custody_context);
+        // Capture the actual resolver decision before releasing its read lock. Only scalar clocks,
+        // an atomic latch and an Arc clone occur under this lock, never serialization or export.
+        let observation = pq_measurement::cl_global().and_then(|recorder| {
+            match &result {
+                Ok(Some(_))
+                    if !pending_components
+                        .cl_availability_observed
+                        .swap(true, std::sync::atomic::Ordering::Relaxed) => {}
+                Err(_) => {}
+                _ => return None,
+            }
+            pending_components
+                .envelope
+                .as_ref()
+                .map(|envelope| (recorder.point(), envelope.envelope.clone()))
+        });
+        drop(pending_components);
+        if let Some((observed, envelope)) = observation {
+            let mut stage = pq_measurement::cl::Stage::new(
+                pq_measurement::cl::Kind::Envelope,
+                "data_availability",
+                || {
+                    pq_measurement::cl::envelope_object(
+                        envelope.slot().as_u64(),
+                        envelope.message.builder_index,
+                        format!("{block_root:#x}"),
+                        format!("{:#x}", envelope.message.payload.block_hash.0),
+                    )
+                },
+            );
+            let (outcome, reason) = if result.is_ok() {
+                ("success", "none")
+            } else {
+                ("error", "other")
+            };
+            stage.finish_at(outcome, reason, Some(observed));
+        }
+        if let Some(available_envelope) = result? {
             if let Some(components) = self.availability_cache.write().get_mut(&block_root) {
                 // Clean up span now that data is available
                 components.span = Span::none();
             }
-
             // We never remove the pending components manually to avoid race conditions.
             // Components are only removed via LRU eviction as finality advances.
             Ok(Availability::Available(Box::new(available_envelope)))
@@ -827,6 +860,95 @@ mod data_availability_checker_tests {
             Availability::Available(env) => env,
             other => panic!("expected Available, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "installs global observer: run this native acceptance test alone with --ignored"]
+    async fn cl_native_readiness_resolver_orders_and_cached_replay() {
+        let mut config = pq_measurement::Config::new(
+            "http://127.0.0.1:1",
+            "test-node",
+            "test",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        config.pq_enabled = false;
+        config.cl_context_data = Some(pq_measurement::cl::context(
+            &format!("0x{:064x}", 1),
+            0,
+            Duration::from_secs(12),
+            "test",
+            "test-node",
+            true,
+        ));
+        let recorder = pq_measurement::Recorder::start(config).unwrap();
+        pq_measurement::install_global(recorder.clone())
+            .map_err(|_| "already initialized")
+            .unwrap();
+        let count = || {
+            recorder
+                .snapshot()
+                .families
+                .into_iter()
+                .find(|(name, _)| *name == "eth.cl.object_stage")
+                .unwrap()
+                .1
+                .generated
+        };
+        let baseline = count();
+        let mut envelope_first = setup(NodeCustodyType::Fullnode);
+        assert_missing(envelope_first.put_envelope());
+        let last = envelope_first.custody.pop().unwrap();
+        assert_missing(envelope_first.put_columns(envelope_first.custody.clone()));
+        assert_eq!(count(), baseline);
+        // Optional real-time acceptance run: hold data beyond two 12-second slots. This
+        // delays actual work, not telemetry clocks, and creates no synthetic stage result.
+        if std::env::var_os("PQ_CL_TEST_DELAY_DA").is_some() {
+            let before = recorder.point();
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            assert!(recorder.point().elapsed_ns_since(&before).unwrap() >= 25_000_000_000);
+            assert_eq!(count(), baseline);
+        }
+        // Real late RPC column resolves an envelope retained by the native cache.
+        assert_available(envelope_first.put_columns(vec![last.clone()]));
+        assert_eq!(count(), baseline + 1);
+        assert_available(envelope_first.put_columns(vec![last]));
+        assert_available(envelope_first.put_envelope());
+        assert_eq!(
+            count(),
+            baseline + 1,
+            "cached availability must not get a fresh source timestamp"
+        );
+        let data_first = setup(NodeCustodyType::Fullnode);
+        assert_missing(data_first.put_columns(data_first.custody.clone()));
+        assert_eq!(count(), baseline + 1);
+        assert_available(data_first.put_envelope());
+        assert_eq!(count(), baseline + 2);
+        let zero_blob = setup_zero_blob(NodeCustodyType::Fullnode);
+        assert_available(zero_blob.put_envelope());
+        assert_eq!(count(), baseline + 3);
+        // A real resolver error is retained. Inject inconsistent cached columns to exercise
+        // its native invariant failure (invalid incoming columns alone are not terminal DA).
+        let failed = setup(NodeCustodyType::Fullnode);
+        assert_missing(failed.put_columns(failed.custody.clone()));
+        {
+            let mut cache = failed.cache.availability_cache.write();
+            let pending = cache.get_mut(&failed.block_root).unwrap();
+            let column = pending
+                .verified_data_columns
+                .values()
+                .next()
+                .unwrap()
+                .clone();
+            pending.verified_data_columns.insert(u64::MAX, column);
+        }
+        let bid = failed.cache.get_bid(&failed.block_root).unwrap();
+        let result = failed
+            .cache
+            .put_executed_payload_envelope(executed_envelope(failed.block_root), &bid);
+        assert!(matches!(result, Err(AvailabilityCheckError::Unexpected(_))));
+        assert_eq!(count(), baseline + 4);
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
     }
 
     // ─── Tier 1: real-path availability flows ───────────────────────────────

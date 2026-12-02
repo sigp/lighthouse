@@ -1036,6 +1036,7 @@ where
                 prover,
                 self.chain_config.telemetry_events,
                 self.chain_config.telemetry_cl,
+                self.execution_layer.is_some(),
             )?;
         }
         let beacon_chain = BeaconChain {

@@ -1147,6 +1147,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         Duration::from_secs(12),
         "test-commit",
         "test-node",
+        true,
     ));
     let recorder = Recorder::start(c).unwrap();
     install_global(recorder)
@@ -1154,6 +1155,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .unwrap();
     let recorder = global().unwrap().clone();
     crate::cl::exercise_test_lifecycle();
+    crate::cl::exercise_test_stages().await;
     crate::gossip::exercise_test_lifecycle();
     crate::gossip::exercise_test_observation_loss();
     let captured_received = crate::gossip::exercise_test_unlocked_emission();
@@ -1800,6 +1802,7 @@ async fn cl_only_export_does_not_generate_or_admit_pq_records() {
         Duration::from_secs(12),
         "test",
         "test-node",
+        true,
     ));
     let recorder = Recorder::start(cfg).unwrap();
     assert!(!recorder.emit(
@@ -1839,6 +1842,7 @@ async fn cl_context_rejection_does_not_drop_pq_and_replays_same_context_identity
             Duration::from_secs(12),
             "test",
             "test-node",
+            true,
         ));
         collector.set_reply(
             "eth.cl.context",

@@ -170,6 +170,19 @@ pub enum Error {
     Unexpected(String),
 }
 
+impl Error {
+    /// Preserve an actual HTTP timeout without parsing a formatted RPC error.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::ApiError(ApiError::HttpClient(error)) => error.inner().is_timeout(),
+            Self::EngineError(error) => {
+                matches!(error.as_ref(), EngineError::Api { error: ApiError::HttpClient(error) } if error.inner().is_timeout())
+            }
+            _ => false,
+        }
+    }
+}
+
 impl From<ssz_types::Error> for Error {
     fn from(e: ssz_types::Error) -> Self {
         Error::SszTypesError(e)
@@ -2195,5 +2208,33 @@ mod test {
             expected_gas_limit(30_058_619, 30_000_000, &spec),
             Some(30_029_266)
         );
+    }
+}
+
+#[cfg(test)]
+mod telemetry_timeout_tests {
+    use super::*;
+    #[tokio::test]
+    async fn native_rpc_timeout_is_preserved_through_engine_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let error = reqwest::Client::builder()
+            .timeout(Duration::from_millis(30))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let error = Error::EngineError(Box::new(EngineError::Api {
+            error: ApiError::HttpClient(error.into()),
+        }));
+        assert!(error.is_timeout());
+        assert!(!Error::NoEngine.is_timeout());
+        server.abort();
     }
 }

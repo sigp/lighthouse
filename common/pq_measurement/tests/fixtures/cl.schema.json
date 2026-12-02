@@ -11,7 +11,8 @@
         "eth.cl.context",
         "eth.cl.object_published",
         "eth.cl.object_received",
-        "eth.cl.object_processed"
+        "eth.cl.object_processed",
+        "eth.cl.object_stage"
       ]
     },
     "node_id": {
@@ -1033,6 +1034,246 @@
       "type": "string",
       "pattern": "^(0|[1-9][0-9]{0,19})$",
       "$comment": "Semantic validation additionally requires value <= 18446744073709551615."
+    },
+    "related_ref": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ref"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "missing": {
+              "type": "string",
+              "enum": [
+                "not_exposed",
+                "not_applicable"
+              ]
+            }
+          },
+          "required": [
+            "missing"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "object_stage": {
+      "type": "object",
+      "properties": {
+        "stage_id": {
+          "$ref": "#/$defs/ref"
+        },
+        "object_kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "object": {
+          "$ref": "#/$defs/object"
+        },
+        "message": {
+          "$ref": "#/$defs/message"
+        },
+        "related_receipt": {
+          "$ref": "#/$defs/related_ref"
+        },
+        "related_attempt": {
+          "$ref": "#/$defs/related_ref"
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "import",
+            "data_availability",
+            "execution"
+          ]
+        },
+        "observed": {
+          "$ref": "#/$defs/time"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "success",
+            "valid",
+            "invalid",
+            "syncing",
+            "accepted",
+            "error",
+            "cancelled"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "none",
+            "invalid_object",
+            "invalid_block_hash",
+            "storage_error",
+            "rpc_error",
+            "timeout",
+            "cancelled",
+            "other"
+          ]
+        }
+      },
+      "required": [
+        "stage_id",
+        "object_kind",
+        "object",
+        "message",
+        "related_receipt",
+        "related_attempt",
+        "stage",
+        "observed",
+        "outcome",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "properties": {
+            "object": {
+              "not": {
+                "required": [
+                  "missing"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "object_kind": {
+                "const": "beacon_block"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "import"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "stage": {
+                "const": "execution"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "valid",
+                  "invalid",
+                  "syncing",
+                  "accepted",
+                  "error",
+                  "cancelled"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "success",
+                  "error",
+                  "cancelled"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "success",
+                  "valid",
+                  "syncing",
+                  "accepted"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "none"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "invalid"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "invalid_object",
+                  "invalid_block_hash"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "error"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "storage_error",
+                  "rpc_error",
+                  "timeout",
+                  "other"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "cancelled"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "cancelled"
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "allOf": [
@@ -1096,6 +1337,22 @@
         "properties": {
           "data": {
             "$ref": "#/$defs/object_processed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "eth.cl.object_stage"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/object_stage"
           }
         }
       }

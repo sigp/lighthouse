@@ -64,7 +64,20 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             Ok(precomputed_status)
         } else {
             let request = Self::build_new_payload_request(&self.envelope, &self.block)?;
-            notify_new_payload(&self.chain, self.envelope.slot(), request).await
+            notify_new_payload(
+                &self.chain,
+                self.envelope.slot(),
+                request,
+                pq_measurement::cl_global().map(|_| {
+                    pq_measurement::cl::envelope_object(
+                        self.envelope.slot().as_u64(),
+                        self.envelope.message.builder_index,
+                        format!("{:#x}", self.envelope.message.beacon_block_root),
+                        format!("{:#x}", self.envelope.message.payload.block_hash.0),
+                    )
+                }),
+            )
+            .await
         }
     }
 

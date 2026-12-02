@@ -37,6 +37,7 @@ pub fn start(
         prover,
         true,
         false,
+        false,
     )
 }
 
@@ -51,6 +52,7 @@ pub fn start_families(
     prover: Option<(&str, Option<usize>)>,
     pq_enabled: bool,
     cl_enabled: bool,
+    execution_enabled: bool,
 ) -> Result<(), String> {
     let bn = role == "bn";
     let settings = ExportSettings::from_env(&format!("lighthouse-{role}"))?;
@@ -106,6 +108,7 @@ pub fn start_families(
             slot_duration,
             client_commit,
             node_id,
+            execution_enabled,
         )
     });
     let producer = settings.resources.get("eth.cl.producer.ref").cloned();
@@ -126,6 +129,37 @@ mod tests {
     use super::event_families;
 
     #[test]
+    fn cl_context_does_not_claim_execution_without_an_el() {
+        for execution_enabled in [false, true] {
+            let context = crate::cl::context(
+                &format!("0x{:064x}", 1),
+                0,
+                std::time::Duration::from_secs(12),
+                "test",
+                "node",
+                execution_enabled,
+            );
+            let coverage = context["coverage"].as_array().unwrap();
+            assert_eq!(
+                coverage[0]["hooks"]["execution_validation"]["status"],
+                "not_applicable"
+            );
+            assert_eq!(
+                coverage[1]["hooks"]["execution_validation"]["status"],
+                if execution_enabled {
+                    "available"
+                } else {
+                    "not_applicable"
+                }
+            );
+            assert_eq!(
+                coverage[1]["hooks"]["payload_available"]["status"],
+                "available"
+            );
+        }
+    }
+
+    #[test]
     fn event_family_selection_is_explicit_and_bounded() {
         assert_eq!(event_families("pq").unwrap(), "pq");
         assert_eq!(event_families("pq,pq").unwrap(), "pq");
@@ -143,6 +177,8 @@ mod tests {
             "pq.*",
             "eth.cl",
             "pq,eth.cl",
+            "cl-readiness",
+            "pq,cl-readiness",
         ] {
             assert!(event_families(value).is_err(), "{value}");
         }

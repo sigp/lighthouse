@@ -114,6 +114,7 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
                 &self.chain,
                 self.block.message().slot(),
                 self.block.message().try_into()?,
+                None,
             )
             .await
         }
@@ -133,17 +134,27 @@ pub async fn notify_new_payload<T: BeaconChainTypes>(
     chain: &Arc<BeaconChain<T>>,
     slot: Slot,
     new_payload_request: NewPayloadRequest<'_, T::EthSpec>,
+    envelope_object: Option<serde_json::Value>,
 ) -> Result<PayloadVerificationStatus, PayloadVerificationError> {
     // With no execution layer the proofs decide, and until they do the payload is optimistic.
     let Some(execution_layer) = chain.execution_layer.as_ref() else {
         return Ok(PayloadVerificationStatus::Optimistic);
     };
 
+    let mut stage = envelope_object.map(|object| {
+        pq_measurement::cl::Stage::new(pq_measurement::cl::Kind::Envelope, "execution", || object)
+    });
     let execution_block_hash = new_payload_request.execution_payload_ref().block_hash();
     let parent_block_hash = new_payload_request.execution_payload_ref().parent_hash();
     let new_payload_response = execution_layer
         .notify_new_payload(new_payload_request.clone())
         .await;
+
+    // Observe the logical response before INVALID processing and optimistic status collapse.
+    if let Some(stage) = stage.as_mut() {
+        let (outcome, reason) = cl_execution_result(&new_payload_response);
+        stage.finish(outcome, reason);
+    }
 
     match new_payload_response {
         Ok(status) => match status {
@@ -211,6 +222,22 @@ pub async fn notify_new_payload<T: BeaconChainTypes>(
             }
         },
         Err(e) => Err(ExecutionPayloadError::RequestFailed(e).into()),
+    }
+}
+
+/// Bounded status vocabulary; never inspect exception strings or infer FCU verdicts.
+fn cl_execution_result(
+    result: &Result<PayloadStatus, execution_layer::Error>,
+) -> (&'static str, &'static str) {
+    match result {
+        Ok(PayloadStatus::Valid) => ("valid", "none"),
+        Ok(PayloadStatus::Syncing) => ("syncing", "none"),
+        Ok(PayloadStatus::Accepted) => ("accepted", "none"),
+        Ok(PayloadStatus::Invalid { .. }) => ("invalid", "invalid_object"),
+        Ok(PayloadStatus::InvalidBlockHash { .. }) => ("invalid", "invalid_block_hash"),
+        Err(error) if error.is_timeout() => ("error", "timeout"),
+        Err(execution_layer::Error::ShuttingDown) => ("cancelled", "cancelled"),
+        Err(_) => ("error", "rpc_error"),
     }
 }
 
@@ -445,4 +472,40 @@ where
         .map_err(BlockProductionError::GetPayloadFailed)?;
 
     Ok(block_contents)
+}
+
+#[cfg(test)]
+mod cl_readiness_tests {
+    use super::*;
+    #[test]
+    fn logical_execution_statuses_are_not_collapsed() {
+        for (status, expected) in [
+            (PayloadStatus::Valid, ("valid", "none")),
+            (PayloadStatus::Syncing, ("syncing", "none")),
+            (PayloadStatus::Accepted, ("accepted", "none")),
+            (
+                PayloadStatus::Invalid {
+                    latest_valid_hash: None,
+                    validation_error: None,
+                },
+                ("invalid", "invalid_object"),
+            ),
+            (
+                PayloadStatus::InvalidBlockHash {
+                    validation_error: None,
+                },
+                ("invalid", "invalid_block_hash"),
+            ),
+        ] {
+            assert_eq!(cl_execution_result(&Ok(status)), expected);
+        }
+        assert_eq!(
+            cl_execution_result(&Err(execution_layer::Error::ShuttingDown)),
+            ("cancelled", "cancelled")
+        );
+        assert_eq!(
+            cl_execution_result(&Err(execution_layer::Error::NoEngine)),
+            ("error", "rpc_error")
+        );
+    }
 }

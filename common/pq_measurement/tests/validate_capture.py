@@ -10,7 +10,8 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from metadata import check_metadata, check_metadata_sequence
-from cl_metadata import check as check_cl, check_sequence as check_cl_sequence
+from cl_metadata import check as check_cl
+from cl_readiness import check_readiness_sequence as check_cl_sequence
 
 
 def validate_metadata_fixtures(validator):

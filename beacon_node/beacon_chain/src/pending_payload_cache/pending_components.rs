@@ -37,6 +37,8 @@ pub struct PendingComponents<E: EthSpec> {
     /// returned anything. Until then, republished partials request no cells, because the EL
     /// may supply them for free.
     pub local_fetch_settled: bool,
+    /// Observation-only latch: repeated reads of cached availability are not new transitions.
+    pub(crate) cl_availability_observed: std::sync::atomic::AtomicBool,
     pub(crate) span: Span,
 }
 
@@ -317,6 +319,7 @@ impl<E: EthSpec> PendingComponents<E> {
             verified_data_columns: HashMap::new(),
             reconstruction_started: false,
             local_fetch_settled: false,
+            cl_availability_observed: std::sync::atomic::AtomicBool::new(false),
             span,
         }
     }

@@ -97,6 +97,68 @@ fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason
     data["reason"] = json!(reason);
     r.emit(name, &terminal, Mode::Production, data);
 }
+/// One actual native stage operation, independent of the bounded gossip attempt map.
+/// Construct only when work begins. Move it into queued work so discarding that work observes
+/// cancellation. Finish at the native result, outside consensus locks. Cached results call
+/// `disarm` instead. No timer or recorder shutdown fabricates a stage result.
+#[derive(Debug)]
+pub struct Stage {
+    kind: Kind,
+    object: Option<Value>,
+    stage: &'static str,
+}
+impl Stage {
+    pub fn new(kind: Kind, stage: &'static str, object: impl FnOnce() -> Value) -> Self {
+        Self {
+            kind,
+            stage,
+            object: cl_global().map(|_| object()),
+        }
+    }
+    pub fn finish(&mut self, outcome: &str, reason: &str) {
+        if self.object.is_none() {
+            return;
+        }
+        let observed = cl_global().map(|r| r.point());
+        self.finish_at(outcome, reason, observed);
+    }
+    pub fn finish_at(&mut self, outcome: &str, reason: &str, observed: Option<Point>) {
+        if let (Some(object), Some(observed), Some(r)) = (self.object.take(), observed, cl_global())
+        {
+            emit_stage(r, self.kind, self.stage, object, observed, outcome, reason);
+        }
+    }
+    pub fn disarm(&mut self) {
+        self.object = None;
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.finish("error", "other");
+        } else {
+            self.finish("cancelled", "cancelled");
+        }
+    }
+}
+/// Capture at an actual result; emit only after releasing the caller's consensus locks.
+/// No lookup by root is performed: a matching object is not proof of receipt causality.
+fn emit_stage(
+    r: &Recorder,
+    kind: Kind,
+    stage: &str,
+    object: Value,
+    observed: Point,
+    outcome: &str,
+    reason: &str,
+) {
+    let data = json!({"stage_id":r.reference(),"object_kind":kind.as_str(),"object":object,
+        "message":missing("not_exposed"),"related_receipt":missing("not_exposed"),
+        "related_attempt":missing("not_exposed"),"stage":stage,"observed":observed,
+        "outcome":outcome,"reason":reason});
+    r.emit("eth.cl.object_stage", &observed, Mode::Production, data);
+}
+
 fn readiness(kind: Kind) -> Value {
     json!({"imported":missing("not_exposed"),"payload_available":missing(if matches!(kind,Kind::Block){"not_applicable"}else{"not_exposed"}),"execution_validated":missing(if matches!(kind,Kind::Block){"not_applicable"}else{"not_exposed"}),"execution_status":if matches!(kind,Kind::Block){"not_applicable"}else{"not_observed"}})
 }
@@ -380,6 +442,7 @@ pub fn context(
     slot_duration: Duration,
     revision: &str,
     node: &str,
+    execution_enabled: bool,
 ) -> Value {
     let hook = |status: &str, description: &str| json!({"status":status,"description":description});
     let coverage = |kind: Kind| {
@@ -389,12 +452,12 @@ pub fn context(
         "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial/RPC/API ingress not instrumented"),
         "decode":hook("available","PubsubMessage::decode start and return, including failures"),
         "validation":hook("available","network_beacon_processor before public chain verifier through final gossip acceptance disposition; retry without gossip verdict ends at verifier return"),
-        "import":hook("not_exposed","Optional import point not collected"),
-        "payload_available":hook(if matches!(kind,Kind::Block){"not_applicable"}else{"not_exposed"},"Independent DA readiness not collected"),
-        "execution_validation":hook(if matches!(kind,Kind::Block){"not_applicable"}else{"not_exposed"},"EL response not collected")},
+        "import":hook("available","BeaconChain native block/envelope import after fork-choice/store commit and lock release, before notification; actual errors and task cancellation; gossip, HTTP and RPC; cached import replay emits no new success"),
+        "payload_available":hook(if matches!(kind,Kind::Block){"not_applicable"}else{"available"},"PendingPayloadCache::check_availability first resolver result, post-EL gate; envelope-first/data-first, late gossip/RPC/engine-fetched/reconstructed columns; range-sync direct-import DA not exposed; no independent pre-EL decision"),
+        "execution_validation":hook(if matches!(kind,Kind::Block) || !execution_enabled {"not_applicable"}else{"available"},"execution_payload::notify_new_payload logical envelope newPayload result before optimistic status collapse, including errors/cancellation; gossip/HTTP/RPC; no result for no-EL/local-hash/cached optimistic checks, no FCU inference")},
         "receipt_after_decompression":"yes","receipt_after_deduplication":"yes","receipt_after_validation_queue":"no","receive_sources":["gossip"],"publication_roles":["originator","api_submission","republication"]})
     };
-    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-90c9962","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
+    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-31f70ac-registry-0.6.0","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
 }
 
 pub fn validation_started(id: &str) {
@@ -536,6 +599,70 @@ pub(crate) fn exercise_test_lifecycle() {
     shutdown();
     drop(pending_publication);
 }
+#[cfg(test)]
+pub(crate) async fn exercise_test_stages() {
+    let object = || {
+        envelope_object(
+            4,
+            u64::MAX,
+            format!("0x{:064x}", 4),
+            format!("0x{:064x}", 5),
+        )
+    };
+    let r = cl_global().unwrap();
+    let count = || {
+        r.snapshot()
+            .families
+            .into_iter()
+            .find(|(name, _)| *name == "eth.cl.object_stage")
+            .unwrap()
+            .1
+            .generated
+    };
+    let initial = count();
+    // Retiring every gossip attempt never cancels native work or synthesizes a stage result.
+    let mut late = Stage::new(Kind::Envelope, "data_availability", object);
+    expire_at(r.monotonic_ns().saturating_add(25_000_000_000));
+    shutdown();
+    assert_eq!(count(), initial);
+    late.finish("success", "none");
+    late.finish("success", "none"); // repeated finish and Drop cannot duplicate results
+    drop(late);
+    assert_eq!(count(), initial + 1);
+    let mut cached = Stage::new(Kind::Envelope, "import", object);
+    cached.disarm();
+    drop(cached);
+    assert_eq!(count(), initial + 1);
+    for (outcome, reason) in [
+        ("valid", "none"),
+        ("syncing", "none"),
+        ("accepted", "none"),
+        ("invalid", "invalid_object"),
+        ("invalid", "invalid_block_hash"),
+        ("error", "rpc_error"),
+        ("error", "timeout"),
+    ] {
+        Stage::new(Kind::Envelope, "execution", object).finish(outcome, reason);
+    }
+    Stage::new(Kind::Envelope, "import", object).finish("error", "storage_error");
+    Stage::new(Kind::Block, "import", || block_object(4, 2)).finish("success", "none");
+    // An actually cancelled future owns the stage; exporter shutdown/timers do not.
+    let (started, running) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _stage = Stage::new(Kind::Envelope, "execution", object);
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    running.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(count(), initial + 11);
+    // Stage capture doesn't contend for lifecycle map access, even when its mutex is held.
+    let _locked = STATE.get().unwrap().lock().unwrap();
+    Stage::new(Kind::Envelope, "import", object).finish("success", "none");
+    assert_eq!(count(), initial + 12);
+}
+
 #[cfg(test)]
 pub(crate) fn check_test_records(records: &[Value]) {
     let cl: Vec<_> = records

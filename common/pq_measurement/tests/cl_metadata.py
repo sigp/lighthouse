@@ -1,4 +1,4 @@
-# Pinned CL semantic checks from pq-measurement-spec 90c9962.
+# Pinned CL checks from pq-measurement-spec 31f70ac (registry 0.6.0).
 """CL lifecycle semantic checks; neither signature verification nor a production router."""
 import json
 from pathlib import Path
@@ -32,8 +32,8 @@ def check(record):
         kinds = [c['object_kind'] for c in data['coverage']]
         require(len(kinds) == len(set(kinds)), 'Duplicate coverage kind')
         return
-    for key in ['publication', 'attempt', 'receipt']:
-        if key in data:
+    for key in ['publication', 'attempt', 'receipt', 'stage_id', 'related_receipt', 'related_attempt']:
+        if key in data and 'process_id' in data[key]:
             require(data[key]['process_id'] == pid, 'Cross-process local reference')
     if name.endswith('received') and data['source'] == 'replay':
         require(record['mode'] == 'replay', 'Replay delivery must be marked replay')
@@ -46,7 +46,7 @@ def check(record):
     points += [v for v in data.get('readiness', {}).values() if isinstance(v, dict) and point(v)]
     for p in points:
         require(p['process_id'] == pid, 'Mixed source clock origins')
-    terminal = data.get('terminal', data.get('received'))
+    terminal = data.get('terminal', data.get('received', data.get('observed')))
     require(record['timestamp_unix_ns'] == terminal['unix_ns'], 'Source event time differs from occurrence')
     require(all(int(p['mono_ns']) <= int(terminal['mono_ns']) for p in points), 'Point later than summary terminal')
     ordered = ['handoff', 'invoked', 'returned', 'terminal'] if name.endswith('published') else ['admitted', 'decode_started', 'decode_finished', 'validation_started', 'validation_finished', 'terminal']
@@ -73,7 +73,7 @@ def check(record):
 
 def check_sequence(records):
     """Allow reordering/retry replay; reject conflicting identity and count unresolved joins."""
-    seen, contexts, receipts, attempts, publications = {}, {}, {}, {}, {}
+    seen, contexts, receipts, attempts, publications, stages = {}, {}, {}, {}, {}, {}
     unique = []
     for record in records:
         check(record)
@@ -89,7 +89,7 @@ def check_sequence(records):
             k = (record['process_id'], record['context_id'])
             require(k not in contexts or contexts[k]['data'] == d, 'Mutable CL context')
             contexts[k] = record
-        table, field = (receipts, 'receipt') if name.endswith('received') else (attempts, 'attempt') if name.endswith('processed') else (publications,'publication') if name.endswith('published') else (None,None)
+        table, field = (receipts, 'receipt') if name.endswith('received') else (attempts, 'attempt') if name.endswith('processed') else (publications,'publication') if name.endswith('published') else (stages,'stage_id') if name.endswith('object_stage') else (None,None)
         if table is not None:
             k = (d[field]['process_id'], d[field]['id'])
             require(k not in table, 'Reused lifecycle ID')
