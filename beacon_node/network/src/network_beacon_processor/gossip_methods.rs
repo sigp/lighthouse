@@ -1995,6 +1995,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     "Failed to verify execution payload"
                 );
             }
+            // Gossip validation does not check the state root, so the sending peer may be an
+            // honest relay. Don't penalize them for the proposer's fault.
+            Err(e @ BlockError::StateRootMismatch { .. }) => {
+                debug!(
+                    error = ?e,
+                    ?block_root,
+                    block_slot = %block.slot(),
+                    "Gossip block has invalid state root"
+                );
+            }
             Err(BlockError::AvailabilityCheck(err)) => {
                 match err.category() {
                     AvailabilityCheckErrorCategory::Internal => {
