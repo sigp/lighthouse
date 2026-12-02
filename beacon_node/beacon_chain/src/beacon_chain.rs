@@ -7283,7 +7283,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         match forkchoice_updated_response {
             Ok(status) => match status {
-                PayloadStatus::Valid { .. } => {
+                PayloadStatus::Valid {
+                    inclusion_list_satisfied,
+                } => {
                     // Ensure that fork choice knows that the payload is no longer optimistic. The
                     // EL judged `head_hash`, which for a Gloas head on its `EMPTY` node is an
                     // ancestor's payload, not the head block's.
@@ -7294,7 +7296,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 chain
                                     .canonical_head
                                     .fork_choice_write_lock()
-                                    .on_valid_execution_payload(head_hash)
+                                    .on_valid_execution_payload(head_hash, inclusion_list_satisfied)
                             },
                             "update_execution_engine_valid_payload",
                         )
