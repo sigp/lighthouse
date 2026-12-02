@@ -37,11 +37,13 @@ Options:
           Specifies the verbosity level used when emitting logs to the terminal.
           [default: info] [possible values: info, debug, trace, warn, error]
       --gas-limit <INTEGER>
-          The gas limit to be used in all builder proposals for all validators
-          managed by this validator client. If this value is not set, the gas
-          limit schedule from the network config is used, falling back to a
-          default of 60,000,000. Note this will not necessarily be used if the
-          gas limit set here moves too far from the previous block's gas limit.
+          The gas limit for all validators managed by this validator client.
+          pre-Gloas, it is sent to builders in the validator registration.
+          post-Gloas, it is the target_gas_limit in proposer preferences. If
+          this value is not set, the gas limit schedule from the network config
+          is used, falling back to a default of 60,000,000. Note this will not
+          necessarily be used if the gas limit set here moves too far from the
+          previous block's gas limit.
       --genesis-state-url <URL>
           A URL of a beacon-API compatible server from which to download the
           genesis state. Checkpoint sync server URLs can generally be used with
@@ -267,8 +269,9 @@ Flags:
           keys. If you misplace your database and then run with this flag you
           risk being slashed.
       --log-color [<log-color>]
-          Enables/Disables colors for logs in terminal. Set it to false to
-          disable colors. [default: true] [possible values: true, false]
+          Enables/Disables colors for logs in terminal. If not specified, colors
+          are enabled only when stdout is a terminal. [possible values: true,
+          false]
       --log-extra-info
           If present, show module,file,line in logs
       --logfile-color

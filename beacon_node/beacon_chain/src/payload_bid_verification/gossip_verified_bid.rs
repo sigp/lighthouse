@@ -32,6 +32,51 @@ pub(crate) fn verify_bid_slot(bid_slot: Slot, current_slot: Slot) -> Result<(), 
     }
 }
 
+fn verify_bid_slot_range<S: SlotClock>(
+    slot_clock: &S,
+    bid_slot: Slot,
+    spec: &ChainSpec,
+) -> Result<(), PayloadBidError> {
+    let current_time = slot_clock
+        .now_duration()
+        .ok_or(PayloadBidError::UnableToReadSlot)?;
+    let earliest_permissible_time = slot_clock
+        .start_of(bid_slot.saturating_sub(1u64))
+        .ok_or(PayloadBidError::UnableToReadSlot)?
+        .saturating_sub(spec.maximum_gossip_clock_disparity());
+    let latest_permissible_time = slot_clock
+        .start_of(bid_slot.saturating_add(1u64))
+        .ok_or(PayloadBidError::UnableToReadSlot)?
+        .saturating_add(spec.maximum_gossip_clock_disparity());
+
+    if current_time < earliest_permissible_time || current_time > latest_permissible_time {
+        return Err(PayloadBidError::InvalidBidSlot { bid_slot });
+    }
+
+    Ok(())
+}
+
+/// Spec: the bid is received after the payload attestation deadline of the previous slot.
+fn verify_bid_after_payload_attestation_due<S: SlotClock>(
+    slot_clock: &S,
+    bid_slot: Slot,
+    spec: &ChainSpec,
+) -> Result<(), PayloadBidError> {
+    let current_time = slot_clock
+        .now_duration()
+        .ok_or(PayloadBidError::UnableToReadSlot)?;
+    let payload_attestation_due_time = slot_clock
+        .start_of(bid_slot.saturating_sub(1u64))
+        .ok_or(PayloadBidError::UnableToReadSlot)?
+        .saturating_add(spec.get_payload_attestation_due());
+
+    if current_time < payload_attestation_due_time {
+        return Err(PayloadBidError::BeforePayloadAttestationDue { bid_slot });
+    }
+
+    Ok(())
+}
+
 fn verify_bid_payment_and_blobs<E: EthSpec>(
     bid: ExecutionPayloadBidRef<E>,
     spec: &ChainSpec,
@@ -88,11 +133,12 @@ fn verify_bid_blobs<E: EthSpec>(
 ///
 /// The individual checks are shared with gossip, but this bundle's only caller is
 /// [`verify_direct_bid`](crate::payload_bid_verification::direct_verified_bid::verify_direct_bid):
-/// the gossip verifier applies the same helpers (`verify_bid_slot`, `verify_bid_blobs`,
+/// the gossip verifier applies the same helpers (`verify_bid_blobs`,
 /// `verify_bid_block_hash_not_parent`, `verify_bid_state_conditions`) piecewise, in gossip-spec
 /// order, interleaved with gossip-only work (cache checks, the preferences lookup, fork-choice
 /// rules). A check that must cover both intakes belongs in one of those shared helpers — adding
-/// it only here leaves gossip uncovered.
+/// it only here leaves gossip uncovered. The slot check is the exception: gossip uses
+/// `verify_bid_slot_range`, which adds the spec's `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowance.
 pub(crate) fn verify_direct_bid_consistency<E: EthSpec>(
     bid: ExecutionPayloadBidRef<E>,
     current_slot: Slot,
@@ -127,7 +173,16 @@ pub(crate) fn verify_bid_state_conditions<E: EthSpec>(
     head_state: &BeaconState<E>,
     spec: &ChainSpec,
 ) -> Result<(), PayloadBidError> {
-    let builder_index = bid.builder_index();
+    verify_builder_eligibility(bid.builder_index(), head_state, spec)?;
+    verify_builder_can_cover_bid(bid, head_state, spec)
+}
+
+/// Verify that the bid's builder is a payload builder and is active in `head_state`.
+pub(crate) fn verify_builder_eligibility<E: EthSpec>(
+    builder_index: u64,
+    head_state: &BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<(), PayloadBidError> {
     let builder_version = head_state
         .get_builder(builder_index)
         .map_err(|_| PayloadBidError::InvalidBuilder { builder_index })?
@@ -147,6 +202,16 @@ pub(crate) fn verify_bid_state_conditions<E: EthSpec>(
         return Err(PayloadBidError::InvalidBuilder { builder_index });
     }
 
+    Ok(())
+}
+
+/// Verify that the bid's builder can cover the bid value in `head_state`.
+pub(crate) fn verify_builder_can_cover_bid<E: EthSpec>(
+    bid: ExecutionPayloadBidRef<E>,
+    head_state: &BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<(), PayloadBidError> {
+    let builder_index = bid.builder_index();
     if !head_state.can_builder_cover_bid(builder_index, bid.value(), spec)? {
         return Err(PayloadBidError::BuilderCantCoverBid {
             builder_index,
@@ -230,7 +295,33 @@ pub(crate) fn is_bid_compatible_with_head<T: BeaconChainTypes>(
     };
 
     if builds_on_parent_block && builds_on_parent_payload {
-        return Ok(true);
+        // A proposer only builds on the head's parent to re-org the head.
+        if head_block.slot.saturating_add(1u64) != bid.slot() {
+            return Ok(false);
+        }
+        let proto_array = fork_choice_read.proto_array().core_proto_array();
+        let Some(head_node) = proto_array
+            .indices
+            .get(&head_block_root)
+            .and_then(|index| proto_array.nodes.get(*index))
+        else {
+            return Ok(false);
+        };
+        let Ok(proposer_index) = head_node.proposer_index() else {
+            return Ok(true);
+        };
+        let head_late = !head_node
+            .block_timeliness_attestation_threshold()
+            .unwrap_or(true);
+        let proposer_equivocation = proto_array
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.slot() == head_block.slot && node.proposer_index() == Ok(proposer_index)
+            })
+            .nth(1)
+            .is_some();
+        return Ok(head_late || proposer_equivocation);
     }
 
     if bid.parent_block_root() != head_block.root {
@@ -290,30 +381,12 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
         signed_bid
             .fork_name(ctx.spec)
             .map_err(PayloadBidError::InconsistentFork)?;
-
         let bid_slot = signed_bid.message().slot();
         let bid_parent = BidParent::from_bid(signed_bid.message());
         let bid_parent_block_root = signed_bid.message().parent_block_root();
         let bid_value = signed_bid.message().value();
-        let current_slot = ctx
-            .slot_clock
-            .now()
-            .ok_or(PayloadBidError::UnableToReadSlot)?;
-        verify_bid_slot(bid_slot, current_slot)?;
-
-        if ctx
-            .gossip_verified_payload_bid_cache
-            .seen_builder_bid_for_parent(
-                &bid_slot,
-                bid_parent,
-                signed_bid.message().builder_index(),
-            )
-        {
-            return Err(PayloadBidError::BuilderAlreadySeen {
-                builder_index: signed_bid.message().builder_index(),
-                slot: bid_slot,
-            });
-        }
+        verify_bid_slot_range(ctx.slot_clock, bid_slot, ctx.spec)?;
+        verify_bid_after_payload_attestation_due(ctx.slot_clock, bid_slot, ctx.spec)?;
 
         // TODO(gloas): Extract into `bid_value_over_threshold` on the bid cache and potentially
         // make this more sophisticated than just a <= check.
@@ -446,7 +519,24 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             return Err(PayloadBidError::InvalidPrevRandao { slot: bid_slot });
         }
 
-        verify_bid_state_conditions(signed_bid.message(), head_state, ctx.spec)?;
+        let builder_index = signed_bid.message().builder_index();
+        verify_builder_eligibility(builder_index, head_state, ctx.spec)?;
+
+        let bid_limit = head_state.get_builder_bid_limit(builder_index)?;
+        if ctx.gossip_verified_payload_bid_cache.builder_bid_count(
+            &bid_slot,
+            bid_parent,
+            builder_index,
+        ) >= bid_limit
+        {
+            return Err(PayloadBidError::BuilderBidLimitReached {
+                builder_index,
+                slot: bid_slot,
+                limit: bid_limit,
+            });
+        }
+
+        verify_builder_can_cover_bid(signed_bid.message(), head_state, ctx.spec)?;
 
         if parent_payload_exits_builder::<T>(
             signed_bid.message(),
@@ -576,10 +666,33 @@ pub fn is_gas_limit_target_compatible(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_gas_limit_target_compatible, verify_bid_slot};
-    use types::Slot;
+    use super::{is_gas_limit_target_compatible, verify_bid_slot, verify_bid_slot_range};
+    use std::time::Duration;
+    use types::{EthSpec, Slot};
 
     use crate::payload_bid_verification::PayloadBidError;
+    use crate::slot_clock::{SlotClock, TestingSlotClock};
+
+    #[test]
+    fn test_bid_slot_upper_disparity_boundary() {
+        let spec = types::MinimalEthSpec::default_spec();
+        let slot_clock =
+            TestingSlotClock::new(Slot::new(0), Duration::ZERO, spec.get_slot_duration());
+        let bid_slot = Slot::new(100);
+        let upper_boundary = slot_clock
+            .start_of(bid_slot.saturating_add(1u64))
+            .unwrap()
+            .saturating_add(spec.maximum_gossip_clock_disparity());
+
+        slot_clock.set_current_time(upper_boundary);
+        assert!(verify_bid_slot_range(&slot_clock, bid_slot, &spec).is_ok());
+
+        slot_clock.set_current_time(upper_boundary.saturating_add(Duration::from_millis(1)));
+        assert!(matches!(
+            verify_bid_slot_range(&slot_clock, bid_slot, &spec),
+            Err(PayloadBidError::InvalidBidSlot { .. })
+        ));
+    }
 
     #[test]
     fn test_invalid_bid_slot_too_old() {
