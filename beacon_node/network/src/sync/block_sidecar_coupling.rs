@@ -630,6 +630,8 @@ mod tests {
         envelope.message.payload.slot_number = block.slot();
         envelope.message.payload.parent_hash = bid.parent_block_hash();
         envelope.message.payload.block_hash = bid.block_hash();
+        envelope.message.payload.prev_randao = bid.prev_randao();
+        envelope.message.payload.gas_limit = bid.gas_limit();
         Arc::new(envelope)
     }
 
