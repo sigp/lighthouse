@@ -860,6 +860,7 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
         let column = DBColumn::LightClientUpdate;
         let mut light_client_updates = vec![];
         let end_period = start_period.safe_add(count)?;
+        let mut previous_period: Option<u64> = None;
         for res in self
             .hot_db
             .iter_column_from::<Vec<u8>>(column, &start_period.to_be_bytes())
@@ -875,6 +876,14 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
             if sync_committee_period >= end_period {
                 break;
             }
+
+            // Updates are served for consecutive periods, so stop at the first missing period.
+            if previous_period
+                .is_some_and(|period| period.checked_add(1) != Some(sync_committee_period))
+            {
+                break;
+            }
+            previous_period = Some(sync_committee_period);
 
             let epoch = sync_committee_period
                 .safe_mul(self.spec.epochs_per_sync_committee_period.into())?;
@@ -4041,6 +4050,43 @@ impl BytesKey {
 mod tests {
     use super::*;
     use bls::Signature;
+
+    #[test]
+    fn light_client_updates_stop_at_first_missing_period() {
+        type E = Spec;
+
+        let spec = ForkName::Altair.make_genesis_spec(E::default_spec());
+        let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
+            StoreConfig::default(),
+            Arc::new(spec),
+        )
+        .expect("store should open");
+
+        // An Altair update with zero fields and the point at infinity as its signature.
+        let len = <LightClientUpdateAltair<E> as Decode>::ssz_fixed_len();
+        let mut bytes = vec![0u8; len];
+        bytes[len - 8 - 96] = 0xc0;
+        let update = LightClientUpdate::<E>::from_ssz_bytes(&bytes, &ForkName::Altair)
+            .expect("update should decode");
+
+        // Periods 1, 2 and 4 are stored; period 3 is missing.
+        for period in [1, 2, 4] {
+            store
+                .store_light_client_update(period, &update)
+                .expect("update should be stored");
+        }
+
+        let served = |start, count| {
+            store
+                .get_light_client_updates(start, count)
+                .expect("updates should be read")
+                .len()
+        };
+        assert_eq!(served(1, 10), 2);
+        assert_eq!(served(0, 10), 2);
+        assert_eq!(served(4, 10), 1);
+        assert_eq!(served(3, 10), 1);
+    }
 
     #[test]
     fn payload_pruning_fast_path_skips_withheld_gloas_blocks() {
