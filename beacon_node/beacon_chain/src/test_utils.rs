@@ -1376,6 +1376,7 @@ where
                 // Commit to empty execution requests so an envelope answering this bid can exist.
                 execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
                 inclusion_list_bits: BitVector::new(),
+                omission_claims_root: OmissionClaims::<E>::default().tree_hash_root(),
             }),
             _ => ExecutionPayloadBid::Gloas(ExecutionPayloadBidGloas {
                 parent_block_hash,
@@ -1466,6 +1467,11 @@ where
             builder_index: bid.builder_index(),
             beacon_block_root: block.canonical_root(),
             parent_beacon_block_root: post_state.latest_block_header().parent_root,
+            // A Heze bid from `make_signed_gossip_bid` commits to empty omission claims.
+            omission_claims: bid
+                .omission_claims_root()
+                .is_ok()
+                .then(OmissionClaims::<E>::default),
         };
 
         let builder_pubkey = post_state
@@ -3495,13 +3501,18 @@ where
                 versioned_hashes,
                 parent_beacon_block_root: block.message().parent_root(),
                 execution_requests: &signed_envelope.message.execution_requests,
-                inclusion_list_transactions: self
+                inclusion_lists: self
                     .chain
-                    .payload_inclusion_list_transactions(
+                    .payload_inclusion_lists(
                         block.parent_root(),
                         block.slot().saturating_sub(1_u64),
                     )
-                    .expect("should read inclusion list transactions"),
+                    .expect("should read inclusion lists"),
+                omission_claims: signed_envelope
+                    .message
+                    .omission_claims
+                    .as_ref()
+                    .expect("Heze envelope should have omission claims"),
             })
         } else {
             NewPayloadRequest::Gloas(NewPayloadRequestGloas {

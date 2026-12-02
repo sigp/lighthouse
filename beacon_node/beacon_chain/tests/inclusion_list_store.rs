@@ -9,8 +9,8 @@ use beacon_chain::{BeaconChainError, WhenSlotSkipped};
 use bls::Signature;
 use ssz_types::ProgressiveVariableList;
 use types::{
-    EthSpec, Hash256, InclusionList, ProgressiveTransactions, RelativeEpoch, SignedInclusionList,
-    Slot, Spec,
+    EthSpec, Hash256, InclusionList, InclusionListCommittee, InclusionLists,
+    ProgressiveTransactions, RelativeEpoch, SignedInclusionList, Slot, Spec,
 };
 
 type E = Spec;
@@ -25,6 +25,26 @@ fn get_harness() -> BeaconChainHarness<EphemeralHarnessType<E>> {
         .fresh_ephemeral_store()
         .mock_execution_layer()
         .build()
+}
+
+/// The inclusion lists expected for `committee` when each `(validator_index, tx_byte)` in
+/// `submitted` holds a one-transaction inclusion list, in committee order.
+fn expected_inclusion_lists(
+    committee: &InclusionListCommittee<E>,
+    submitted: &[(u64, u8)],
+) -> InclusionLists {
+    committee
+        .iter()
+        .map(|validator_index| {
+            submitted
+                .iter()
+                .find(|(submitter, _)| submitter == validator_index)
+                .map(|(_, tx_byte)| {
+                    ProgressiveTransactions::new(vec![transaction(*tx_byte)]).unwrap()
+                })
+                .unwrap_or_else(ProgressiveTransactions::empty)
+        })
+        .collect()
 }
 
 fn transaction(byte: u8) -> ProgressiveVariableList<u8> {
@@ -115,7 +135,7 @@ async fn committee_resolves_for_a_slot_in_the_previous_epoch() {
         Err(BeaconChainError::InvalidShufflingId { .. })
     ));
 
-    // `get_inclusion_list_transactions` resolves the dependent root itself, so cover it here too.
+    // `get_inclusion_lists` resolves the committee itself, so cover it here too.
     harness
         .chain
         .inclusion_list_store
@@ -128,20 +148,20 @@ async fn committee_resolves_for_a_slot_in_the_previous_epoch() {
     assert_eq!(
         harness
             .chain
-            .get_inclusion_list_transactions(block_root, slot, true)
+            .get_inclusion_lists(block_root, slot, true)
             .unwrap(),
-        vec![transaction(0xaa)]
+        expected_inclusion_lists(&committee, &[(committee[0], 0xaa)])
     );
     assert!(matches!(
         harness
             .chain
-            .get_inclusion_list_transactions(harness.head_block_root(), slot, true),
+            .get_inclusion_lists(harness.head_block_root(), slot, true),
         Err(BeaconChainError::InvalidShufflingId { .. })
     ));
 }
 
 #[tokio::test]
-async fn bits_and_transactions_read_back_through_the_chain() {
+async fn bits_and_inclusion_lists_read_back_through_the_chain() {
     let harness = get_harness();
     let slot = Slot::new(1);
     let block_root = harness.head_block_root();
@@ -208,21 +228,23 @@ async fn bits_and_transactions_read_back_through_the_chain() {
             .unwrap()
     );
 
-    // The spec does not require transaction order to be preserved.
-    let transactions = harness
-        .chain
-        .get_inclusion_list_transactions(block_root, slot, false)
-        .unwrap();
-    assert_eq!(transactions.len(), 2);
-    assert!(transactions.contains(&transaction(0xaa)));
-    assert!(transactions.contains(&transaction(0xbb)));
+    assert_eq!(
+        harness
+            .chain
+            .get_inclusion_lists(block_root, slot, false)
+            .unwrap(),
+        expected_inclusion_lists(
+            &committee,
+            &[(timely_submitter, 0xaa), (late_submitter, 0xbb)]
+        )
+    );
 
     assert_eq!(
         harness
             .chain
-            .get_inclusion_list_transactions(block_root, slot, true)
+            .get_inclusion_lists(block_root, slot, true)
             .unwrap(),
-        vec![transaction(0xaa)]
+        expected_inclusion_lists(&committee, &[(timely_submitter, 0xaa)])
     );
 }
 
@@ -252,11 +274,12 @@ async fn per_slot_task_prunes_the_store() {
     }
     harness.chain.per_slot_task().await;
     assert!(
-        !harness
+        harness
             .chain
-            .get_inclusion_list_transactions(block_root, slot, false)
+            .get_inclusion_lists(block_root, slot, false)
             .unwrap()
-            .is_empty()
+            .iter()
+            .any(|inclusion_list| !inclusion_list.is_empty())
     );
 
     harness.advance_slot();
@@ -264,14 +287,15 @@ async fn per_slot_task_prunes_the_store() {
     assert!(
         harness
             .chain
-            .get_inclusion_list_transactions(block_root, slot, false)
+            .get_inclusion_lists(block_root, slot, false)
             .unwrap()
-            .is_empty()
+            .iter()
+            .all(|inclusion_list| inclusion_list.is_empty())
     );
 }
 
 #[tokio::test]
-async fn proposer_inclusion_list_transactions_returns_the_stored_inclusion_list() {
+async fn proposer_inclusion_lists_returns_the_stored_inclusion_list() {
     let harness = get_harness();
     let il_slot = Slot::new(1);
     let block_root = harness.head_block_root();
@@ -298,13 +322,13 @@ async fn proposer_inclusion_list_transactions_returns_the_stored_inclusion_list(
     assert_eq!(
         harness
             .chain
-            .proposer_inclusion_list_transactions(block_root, il_slot + 1),
-        ProgressiveTransactions::new(vec![transaction(0xaa)]).unwrap()
+            .proposer_inclusion_lists(block_root, il_slot + 1),
+        expected_inclusion_lists(&committee, &[(committee[0], 0xaa)])
     );
 }
 
 #[tokio::test]
-async fn proposer_inclusion_list_transactions_includes_untimely_lists() {
+async fn proposer_inclusion_lists_includes_untimely_lists() {
     let harness = get_harness();
     let il_slot = Slot::new(1);
     let block_root = harness.head_block_root();
@@ -336,16 +360,19 @@ async fn proposer_inclusion_list_transactions_includes_untimely_lists() {
     });
     drop(store);
 
-    let transactions = harness
-        .chain
-        .proposer_inclusion_list_transactions(block_root, il_slot + 1);
-    assert_eq!(transactions.len(), 2);
-    assert!(transactions.contains(&transaction(0xaa)));
-    assert!(transactions.contains(&transaction(0xbb)));
+    assert_eq!(
+        harness
+            .chain
+            .proposer_inclusion_lists(block_root, il_slot + 1),
+        expected_inclusion_lists(
+            &committee,
+            &[(timely_submitter, 0xaa), (late_submitter, 0xbb)]
+        )
+    );
 }
 
 #[tokio::test]
-async fn proposer_inclusion_list_transactions_is_empty_when_the_committee_cannot_be_resolved() {
+async fn proposer_inclusion_lists_are_empty_when_the_committee_cannot_be_resolved() {
     let harness = get_harness();
     let il_slot = Slot::new(1);
     let unknown_root = Hash256::ZERO;
@@ -353,14 +380,15 @@ async fn proposer_inclusion_list_transactions_is_empty_when_the_committee_cannot
     assert!(
         harness
             .chain
-            .get_inclusion_list_transactions(unknown_root, il_slot, false)
+            .get_inclusion_lists(unknown_root, il_slot, false)
             .is_err()
     );
 
+    // One empty inclusion list per committee member, as the engine API requires.
     assert_eq!(
         harness
             .chain
-            .proposer_inclusion_list_transactions(unknown_root, il_slot + 1),
-        ProgressiveTransactions::empty()
+            .proposer_inclusion_lists(unknown_root, il_slot + 1),
+        vec![ProgressiveTransactions::empty(); E::inclusion_list_committee_size()]
     );
 }

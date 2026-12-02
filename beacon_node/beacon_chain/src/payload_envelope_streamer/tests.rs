@@ -82,6 +82,7 @@ fn build_chain(
                     builder_index: 0,
                     beacon_block_root: block_root,
                     parent_beacon_block_root: Hash256::ZERO,
+                    omission_claims: None,
                 },
                 signature: Signature::empty(),
             })

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestHeze};
 use state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash;
 use tracing::warn;
-use types::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use types::{BeaconStateError, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 
 use crate::{
     BeaconChain, BeaconChainTypes, NotifyExecutionLayer, PayloadVerificationError,
@@ -93,18 +93,23 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             .fork_name_at_slot::<T::EthSpec>(block.slot())
             .heze_enabled()
         {
-            let inclusion_list_transactions = chain
-                .payload_inclusion_list_transactions(
-                    block.parent_root(),
-                    block.slot().saturating_sub(1_u64),
-                )
+            let inclusion_lists = chain
+                .payload_inclusion_lists(block.parent_root(), block.slot().saturating_sub(1_u64))
                 .map_err(|e| PayloadVerificationError::BeaconChainError(Box::new(e)))?;
+            // A Heze envelope always carries omission claims. A Gloas envelope at a Heze slot is
+            // also rejected by the omission claims root check against the bid.
+            let omission_claims = envelope
+                .message
+                .omission_claims
+                .as_ref()
+                .ok_or(BeaconStateError::IncorrectStateVariant)?;
             Ok(NewPayloadRequest::Heze(NewPayloadRequestHeze {
                 execution_payload: &envelope.message.payload,
                 versioned_hashes,
                 parent_beacon_block_root: envelope.message.parent_beacon_block_root,
                 execution_requests: &envelope.message.execution_requests,
-                inclusion_list_transactions,
+                inclusion_lists,
+                omission_claims,
             }))
         } else {
             Ok(NewPayloadRequest::Gloas(NewPayloadRequestGloas {

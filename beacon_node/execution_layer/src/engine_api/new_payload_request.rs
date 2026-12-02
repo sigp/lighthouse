@@ -10,7 +10,7 @@ use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, ExecutionRequestsRef, ProgressiveTransactions,
+    ExecutionRequestsGloas, ExecutionRequestsRef, InclusionLists, OmissionClaims,
 };
 
 #[superstruct(
@@ -56,7 +56,9 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: &'block ExecutionRequestsGloas<E>,
     #[superstruct(only(Heze))]
-    pub inclusion_list_transactions: ProgressiveTransactions,
+    pub inclusion_lists: InclusionLists,
+    #[superstruct(only(Heze))]
+    pub omission_claims: &'block OmissionClaims<E>,
 }
 
 impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {

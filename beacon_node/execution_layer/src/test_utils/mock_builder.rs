@@ -939,7 +939,10 @@ impl<E: EthSpec> MockBuilder<E> {
                 Some(head_block_root),
                 Some(slot.as_u64()),
                 None, // TODO(gloas): pass target_gas_limit, since it is required for PayloadAttributesV5
-                Some(ProgressiveTransactions::empty()),
+                Some(vec![
+                    ProgressiveTransactions::empty();
+                    E::inclusion_list_committee_size()
+                ]),
             ),
             ForkName::Base | ForkName::Altair => {
                 return Err("invalid fork".to_string());

@@ -801,6 +801,7 @@ mod data_availability_checker_tests {
                     builder_index: 0,
                     beacon_block_root: block_root,
                     parent_beacon_block_root: Hash256::random(),
+                    omission_claims: None,
                 },
                 signature: bls::Signature::infinity().expect("infinity sig"),
             }),

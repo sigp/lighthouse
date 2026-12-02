@@ -13,11 +13,12 @@ use genesis::{generate_deterministic_keypairs, interop_genesis_state};
 use proto_array::PayloadStatus;
 use ssz::Encode;
 use std::sync::Arc;
+use tree_hash::TreeHash;
 use types::{
     Address, BeaconBlock, BeaconState, Checkpoint, Epoch, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadBidGloas, ExecutionPayloadBidHeze, ExecutionPayloadHeader,
     ExecutionPayloadHeaderFulu, ExecutionRequests, ExecutionRequestsGloas, Hash256, InclusionList,
-    InclusionListBits, ProgressiveTransactions, SignedExecutionPayloadBid,
+    InclusionListBits, OmissionClaims, ProgressiveTransactions, SignedExecutionPayloadBid,
     SignedExecutionPayloadBidRef, SignedInclusionList, Slot, Spec, WithdrawalRequest,
     consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
 };
@@ -276,6 +277,7 @@ impl BuilderOnlyProposer {
                 blob_kzg_commitments: bid.blob_kzg_commitments,
                 execution_requests_root: bid.execution_requests_root,
                 inclusion_list_bits: inclusion_list_bits.unwrap_or_default(),
+                omission_claims_root: OmissionClaims::<E>::default().tree_hash_root(),
             }),
             state => panic!(
                 "builder bids start at Gloas, got a {} state",

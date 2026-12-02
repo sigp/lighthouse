@@ -119,6 +119,7 @@ mod tests {
                 builder_index: 0,
                 beacon_block_root,
                 parent_beacon_block_root: Hash256::ZERO,
+                omission_claims: None,
             }),
             blobs: None,
         }

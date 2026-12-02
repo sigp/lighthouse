@@ -266,7 +266,8 @@ pub async fn handle_rpc<E: EthSpec>(
         | ENGINE_GET_PAYLOAD_V3
         | ENGINE_GET_PAYLOAD_V4
         | ENGINE_GET_PAYLOAD_V5
-        | ENGINE_GET_PAYLOAD_V6 => {
+        | ENGINE_GET_PAYLOAD_V6
+        | ENGINE_GET_PAYLOAD_V7 => {
             let request: JsonPayloadIdRequest =
                 get_param(params, 0).map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?;
             let id = request.into();
@@ -357,7 +358,8 @@ pub async fn handle_rpc<E: EthSpec>(
                     || method == ENGINE_GET_PAYLOAD_V2
                     || method == ENGINE_GET_PAYLOAD_V3
                     || method == ENGINE_GET_PAYLOAD_V4
-                    || method == ENGINE_GET_PAYLOAD_V5)
+                    || method == ENGINE_GET_PAYLOAD_V5
+                    || method == ENGINE_GET_PAYLOAD_V7)
             {
                 return Err((
                     format!("{} called after Gloas fork!", method),
@@ -371,11 +373,7 @@ pub async fn handle_rpc<E: EthSpec>(
                 .read()
                 .get_fork_at_timestamp(response.timestamp())
                 == ForkName::Heze
-                && (method == ENGINE_GET_PAYLOAD_V1
-                    || method == ENGINE_GET_PAYLOAD_V2
-                    || method == ENGINE_GET_PAYLOAD_V3
-                    || method == ENGINE_GET_PAYLOAD_V4
-                    || method == ENGINE_GET_PAYLOAD_V5)
+                && method != ENGINE_GET_PAYLOAD_V7
             {
                 return Err((
                     format!("{} called after Heze fork!", method),
@@ -500,13 +498,18 @@ pub async fn handle_rpc<E: EthSpec>(
                             })
                             .unwrap()
                         }
+                        _ => unreachable!(),
+                    })
+                }
+                ENGINE_GET_PAYLOAD_V7 => {
+                    Ok(match JsonExecutionPayload::try_from(response).unwrap() {
                         JsonExecutionPayload::Heze(execution_payload) => {
                             serde_json::to_value(JsonGetPayloadResponseHeze {
                                 execution_payload,
                                 block_value: Uint256::from(DEFAULT_MOCK_EL_PAYLOAD_VALUE_WEI),
                                 blobs_bundle: maybe_blobs
                                     .ok_or((
-                                        "No blobs returned despite V6 Payload".to_string(),
+                                        "No blobs returned despite V7 Payload".to_string(),
                                         GENERIC_ERROR_CODE,
                                     ))?
                                     .into(),
@@ -516,6 +519,9 @@ pub async fn handle_rpc<E: EthSpec>(
                                         types::ExecutionRequests::Electra(Default::default())
                                     })
                                     .into(),
+                                // The mock EL builds payloads without inclusion list
+                                // transactions, so it never claims an omission.
+                                omission_claims: vec![],
                             })
                             .unwrap()
                         }

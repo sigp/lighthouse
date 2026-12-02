@@ -288,6 +288,12 @@ pub enum EnvelopeError {
         committed_bid: Hash256,
         envelope: Hash256,
     },
+    /// The SSZ root of the envelope's omission claims doesn't match the committed bid. `None`
+    /// means a Gloas bid or envelope, which has no omission claims.
+    OmissionClaimsRootMismatch {
+        committed_bid: Option<Hash256>,
+        envelope: Option<Hash256>,
+    },
     /// The block's proposer_index does not match the locally computed proposer
     IncorrectBlockProposer {
         proposer_index: u64,
@@ -346,6 +352,7 @@ impl EnvelopeError {
             | EnvelopeError::WithdrawalsMismatch { .. }
             | EnvelopeError::InvalidPayloadHash(_)
             | EnvelopeError::ExecutionRequestsRootMismatch { .. }
+            | EnvelopeError::OmissionClaimsRootMismatch { .. }
             | EnvelopeError::UnknownValidator { .. }
             | EnvelopeError::IncorrectBlockProposer { .. }
             | EnvelopeError::OperationListTooLong { .. }
@@ -564,6 +571,7 @@ mod payload_hash_tests {
                 builder_index: 0,
                 beacon_block_root: Hash256::ZERO,
                 parent_beacon_block_root,
+                omission_claims: None,
             },
             signature: Signature::empty(),
         }

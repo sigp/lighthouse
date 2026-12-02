@@ -335,6 +335,8 @@ pub enum BlockProductionError {
     TokioJoin(JoinError),
     BeaconChain(Box<BeaconChainError>),
     InvalidPayloadFork,
+    /// The execution engine returned a Heze payload without omission claims.
+    MissingOmissionClaims,
     InvalidBlockVariant(String),
     KzgError(kzg::Error),
     FailedToBuildBlobSidecars(String),

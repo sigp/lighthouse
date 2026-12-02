@@ -170,6 +170,17 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
         });
     }
 
+    // [New in Heze:EIP7805] The envelope's omission claims root must match the committed bid. A
+    // Gloas bid and envelope have no omission claims, so the variants must also match.
+    let committed_omission_claims_root = execution_bid.omission_claims_root().ok();
+    let envelope_omission_claims_root = envelope.omission_claims_root();
+    if committed_omission_claims_root != envelope_omission_claims_root {
+        return Err(EnvelopeError::OmissionClaimsRootMismatch {
+            committed_bid: committed_omission_claims_root,
+            envelope: envelope_omission_claims_root,
+        });
+    }
+
     Ok(())
 }
 
@@ -645,6 +656,7 @@ mod tests {
             builder_index,
             beacon_block_root: Hash256::ZERO,
             parent_beacon_block_root: Hash256::ZERO,
+            omission_claims: None,
         }
     }
 

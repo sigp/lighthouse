@@ -933,6 +933,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 builder_index: payload_data.builder_index,
                 beacon_block_root,
                 parent_beacon_block_root,
+                omission_claims: payload_data.omission_claims,
             };
 
             let signed_envelope = SignedExecutionPayloadEnvelope {
@@ -1060,6 +1061,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             blob_kzg_commitments,
             blobs_and_proofs,
             should_override_builder,
+            omission_claims,
         } = block_proposal_contents;
 
         let signature = Signature::infinity().map_err(BlockProductionError::BlsError)?;
@@ -1097,6 +1099,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 })
             }
             BeaconState::Heze(_) => {
+                let omission_claims_root = omission_claims
+                    .as_ref()
+                    .ok_or(BlockProductionError::MissingOmissionClaims)?
+                    .tree_hash_root();
                 let bid = ExecutionPayloadBidHeze::<T::EthSpec> {
                     parent_block_hash: executed_ancestor_hash,
                     parent_block_root: parent_root,
@@ -1111,6 +1117,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     blob_kzg_commitments,
                     execution_requests_root: execution_requests.tree_hash_root(),
                     inclusion_list_bits: inclusion_list_bits.clone(),
+                    omission_claims_root,
                 };
                 SignedExecutionPayloadBid::Heze(SignedExecutionPayloadBidHeze {
                     message: bid,
@@ -1126,6 +1133,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             builder_index,
             slot: produce_at_slot,
             blobs_and_proofs,
+            omission_claims,
         };
 
         Ok((
@@ -1611,23 +1619,24 @@ where
     let suggested_fee_recipient = execution_layer
         .get_suggested_fee_recipient(proposer_index)
         .await;
-    let inclusion_list_transactions = if fork.heze_enabled() {
+    let inclusion_lists = if fork.heze_enabled() {
         let inner_chain = chain.clone();
-        let transactions = chain
+        let inclusion_lists = chain
             .spawn_blocking_handle(
-                move || {
-                    inner_chain.proposer_inclusion_list_transactions(parent_beacon_block_root, slot)
-                },
-                "prepare_execution_payload_inclusion_list_transactions",
+                move || inner_chain.proposer_inclusion_lists(parent_beacon_block_root, slot),
+                "prepare_execution_payload_inclusion_lists",
             )
-            .instrument(debug_span!("proposer_inclusion_list_transactions"))
+            .instrument(debug_span!("proposer_inclusion_lists"))
             .await
             .map_err(|e| BlockProductionError::BeaconChain(Box::new(e)))?;
         metrics::inc_counter_by(
             &metrics::INCLUSION_LIST_TRANSACTIONS_PREPARE_EXECUTION_PAYLOAD_TOTAL,
-            transactions.len() as u64,
+            inclusion_lists
+                .iter()
+                .map(|inclusion_list| inclusion_list.len() as u64)
+                .sum(),
         );
-        Some(transactions)
+        Some(inclusion_lists)
     } else {
         None
     };
@@ -1640,7 +1649,7 @@ where
         Some(parent_beacon_block_root),
         Some(slot.as_u64()),
         Some(target_gas_limit),
-        inclusion_list_transactions,
+        inclusion_lists,
     );
     let payload_parameters = PayloadParameters {
         parent_hash: parent_block_hash,

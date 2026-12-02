@@ -6184,6 +6184,7 @@ async fn payload_envelope_storage_body_encoding() {
                 builder_index: 42,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
+                omission_claims: None,
             },
             signature: Signature::empty(),
         };
@@ -6217,6 +6218,7 @@ async fn payload_envelope_schema_v31_migration() {
             builder_index: 42,
             beacon_block_root: block_root,
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
+            omission_claims: None,
         },
         signature: Signature::empty(),
     };
@@ -6413,6 +6415,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             builder_index: 42,
             beacon_block_root: Hash256::from_low_u64_be(slot + 1),
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
+            omission_claims: None,
         },
         signature: Signature::empty(),
     });

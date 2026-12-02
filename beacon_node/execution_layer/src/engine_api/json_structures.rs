@@ -7,8 +7,8 @@ use strum::EnumString;
 use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
-    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ProgressiveTransactions,
-    RequestType,
+    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, OmissionClaim,
+    OmissionClaims, ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -715,6 +715,8 @@ pub struct JsonGetPayloadResponse<E: EthSpec> {
     pub should_override_builder: bool,
     #[superstruct(only(Electra, Fulu, Gloas, Heze))]
     pub execution_requests: JsonExecutionRequests,
+    #[superstruct(only(Heze))]
+    pub omission_claims: Vec<JsonOmissionClaimV1>,
 }
 
 impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
@@ -795,6 +797,14 @@ impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
                     requests: response.execution_requests.try_into().map_err(|e| {
                         format!("Failed to convert json to execution requests: {:?}", e)
                     })?,
+                    omission_claims: OmissionClaims::<E>::new(
+                        response
+                            .omission_claims
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                    )
+                    .map_err(|e| format!("Failed to convert json to omission claims: {:?}", e))?,
                 }))
             }
         }
@@ -902,8 +912,7 @@ pub struct JsonPayloadAttributes {
     #[serde(with = "serde_utils::u64_hex_be")]
     pub target_gas_limit: u64,
     #[superstruct(only(V5))]
-    #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
-    pub inclusion_list_transactions: ProgressiveTransactions,
+    pub inclusion_lists: Vec<JsonInclusionListV1>,
 }
 
 impl From<PayloadAttributes> for JsonPayloadAttributes {
@@ -944,7 +953,11 @@ impl From<PayloadAttributes> for JsonPayloadAttributes {
                 parent_beacon_block_root: pa.parent_beacon_block_root,
                 slot_number: pa.slot_number,
                 target_gas_limit: pa.target_gas_limit,
-                inclusion_list_transactions: pa.inclusion_list_transactions,
+                inclusion_lists: pa
+                    .inclusion_lists
+                    .into_iter()
+                    .map(JsonInclusionListV1)
+                    .collect(),
             }),
         }
     }
@@ -988,7 +1001,11 @@ impl From<JsonPayloadAttributes> for PayloadAttributes {
                 parent_beacon_block_root: jpa.parent_beacon_block_root,
                 slot_number: jpa.slot_number,
                 target_gas_limit: jpa.target_gas_limit,
-                inclusion_list_transactions: jpa.inclusion_list_transactions,
+                inclusion_lists: jpa
+                    .inclusion_lists
+                    .into_iter()
+                    .map(|inclusion_list| inclusion_list.0)
+                    .collect(),
             }),
         }
     }
@@ -1502,6 +1519,33 @@ pub struct JsonInclusionListV1(
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
     pub  ProgressiveTransactions,
 );
+
+/// `OmissionClaimV1` of the Engine API.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsonOmissionClaimV1 {
+    pub transaction_hash: Hash256,
+    #[serde(with = "serde_utils::u64_hex_be")]
+    pub evaluation_index: u64,
+}
+
+impl From<JsonOmissionClaimV1> for OmissionClaim {
+    fn from(claim: JsonOmissionClaimV1) -> Self {
+        Self {
+            transaction_hash: claim.transaction_hash,
+            evaluation_index: claim.evaluation_index,
+        }
+    }
+}
+
+impl From<OmissionClaim> for JsonOmissionClaimV1 {
+    fn from(claim: OmissionClaim) -> Self {
+        Self {
+            transaction_hash: claim.transaction_hash,
+            evaluation_index: claim.evaluation_index,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

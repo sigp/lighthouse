@@ -1,8 +1,9 @@
 use ssz_types::BitVector;
 use std::mem;
+use tree_hash::TreeHash;
 use types::{
     BeaconState, BeaconStateError as Error, BeaconStateHeze, ChainSpec, EthSpec,
-    ExecutionPayloadBidHeze, Fork,
+    ExecutionPayloadBidHeze, Fork, OmissionClaims,
 };
 
 /// Transform a `Gloas` state into a `Heze` state.
@@ -71,8 +72,9 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         current_sync_committee: pre.current_sync_committee.clone(),
         next_sync_committee: pre.next_sync_committee.clone(),
         // Execution Bid
-        // [New in Heze:EIP7805] the bid gains `inclusion_list_bits`; carry the shared Gloas
-        // fields forward and default the new field to empty (no bits computed at upgrade).
+        // [New in Heze:EIP7805] the bid gains `inclusion_list_bits` and `omission_claims_root`;
+        // carry the shared Gloas fields forward, default the bits to empty and the root to that of
+        // empty omission claims.
         latest_execution_payload_bid: {
             let pre_bid = &pre.latest_execution_payload_bid;
             ExecutionPayloadBidHeze {
@@ -89,6 +91,7 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
                 blob_kzg_commitments: pre_bid.blob_kzg_commitments.clone(),
                 execution_requests_root: pre_bid.execution_requests_root,
                 inclusion_list_bits: BitVector::new(),
+                omission_claims_root: OmissionClaims::<E>::default().tree_hash_root(),
             }
         },
         // Capella

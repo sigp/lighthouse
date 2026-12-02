@@ -41,7 +41,7 @@ use crate::execution_payload::{NotifyExecutionLayer, PreparePayloadHandle, get_e
 use crate::execution_proof_verification::ObservedExecutionProofs;
 use crate::fork_choice_signal::{ForkChoiceSignalRx, ForkChoiceSignalTx};
 use crate::graffiti_calculator::{GraffitiCalculator, GraffitiSettings};
-use crate::inclusion_list_store::{DependentRoot, InclusionListStore};
+use crate::inclusion_list_store::{DependentRoot, InclusionListStore, empty_inclusion_lists};
 use crate::inclusion_list_verification::{
     verify_inclusion_list_transactions_bounds, verify_no_blob_transactions,
 };
@@ -86,9 +86,7 @@ use crate::persisted_custody::persist_custody_context;
 use crate::persisted_fork_choice::PersistedForkChoice;
 use crate::pre_finalization_cache::PreFinalizationBlockCache;
 use crate::proposer_preferences_verification::proposer_preference_cache::GossipVerifiedProposerPreferenceCache;
-use crate::shuffling_cache::{
-    BlockShufflingIds, CachedPTCs, CachedShuffling, ShufflingCache, with_cached_shuffling,
-};
+use crate::shuffling_cache::{CachedPTCs, CachedShuffling, ShufflingCache, with_cached_shuffling};
 use crate::sync_committee_verification::{
     Error as SyncCommitteeError, VerifiedSyncCommitteeMessage, VerifiedSyncContribution,
 };
@@ -134,7 +132,7 @@ use serde_utils::quoted_u64::Quoted;
 use slasher::Slasher;
 use slot_clock::SlotClock;
 use ssz::Encode;
-use ssz_types::{BitVector, FixedVector, ProgressiveVariableList};
+use ssz_types::{BitVector, FixedVector};
 use state_processing::per_block_processing::errors::{ExitInvalid, ExitValidationError};
 use state_processing::{
     BlockSignatureStrategy, ConsensusContext, GloasVerificationContext, SigVerifiedOp,
@@ -7034,21 +7032,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let head_root = forkchoice_update_params.head_root;
         let prepare_slot_fork = self.spec.fork_name_at_slot::<T::EthSpec>(prepare_slot);
 
-        // The inclusion list transactions for `prepare_slot` keep updating as lists arrive towards
-        // the end of `current_slot`, so they are read on every call rather than served from the cache
-        let inclusion_list_transactions = if prepare_slot_fork.heze_enabled() {
+        // The inclusion lists for `prepare_slot` keep updating as lists arrive towards the end of
+        // `current_slot`, so they are read on every call rather than served from the cache
+        let inclusion_lists = if prepare_slot_fork.heze_enabled() {
             let chain = self.clone();
-            let transactions = self
+            let inclusion_lists = self
                 .spawn_blocking_handle(
-                    move || chain.get_inclusion_list_transactions(head_root, current_slot, false),
-                    "prepare_beacon_proposer_inclusion_list_transactions",
+                    move || chain.get_inclusion_lists(head_root, current_slot, false),
+                    "prepare_beacon_proposer_inclusion_lists",
                 )
                 .await?;
 
-            match transactions.and_then(|transactions| {
-                ProgressiveTransactions::new(transactions).map_err(Into::into)
-            }) {
-                Ok(transactions) => Some(transactions),
+            match inclusion_lists {
+                Ok(inclusion_lists) => Some(inclusion_lists),
                 Err(e) => {
                     warn!(
                         ?head_root,
@@ -7073,10 +7069,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // The `forkchoiceUpdated` call below reads the attributes back from the cache
             // rather than using the value here, so the entry is updated as well
             if let PayloadAttributes::V5(attributes) = &mut payload_attributes
-                && let Some(new_inclusion_list_transactions) = inclusion_list_transactions
-                && attributes.inclusion_list_transactions != new_inclusion_list_transactions
+                && let Some(new_inclusion_lists) = inclusion_lists
+                && attributes.inclusion_lists != new_inclusion_lists
             {
-                attributes.inclusion_list_transactions = new_inclusion_list_transactions;
+                attributes.inclusion_lists = new_inclusion_lists;
 
                 execution_layer
                     .insert_proposer(
@@ -7156,9 +7152,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 parent_beacon_block_root,
                 slot_number,
                 target_gas_limit,
-                prepare_slot_fork.heze_enabled().then(|| {
-                    inclusion_list_transactions.unwrap_or_else(ProgressiveTransactions::empty)
-                }),
+                prepare_slot_fork
+                    .heze_enabled()
+                    .then(|| inclusion_lists.unwrap_or_else(empty_inclusion_lists::<T::EthSpec>)),
             );
 
             execution_layer
@@ -7753,41 +7749,27 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         )
     }
 
-    /// The deduplicated transactions from the inclusion lists stored for `slot`.
+    /// The inclusion lists stored for `slot`, one per inclusion list committee member in
+    /// committee order (the spec's `get_inclusion_lists`).
     ///
-    /// Resolves the dependent root directly, since the committee cache is not needed here.
+    /// Resolves the committee and dependent root through the shuffling of `parent_block_root`.
     ///
-    /// Takes a fork choice read lock.
-    pub fn get_inclusion_list_transactions(
+    /// Takes a fork choice read lock (via `with_committee_cache`).
+    pub fn get_inclusion_lists(
         &self,
         parent_block_root: Hash256,
         slot: Slot,
         only_timely: bool,
-    ) -> Result<Vec<ProgressiveVariableList<u8>>, Error> {
-        let shuffling_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
-        let parent_block = self
-            .canonical_head
-            .fork_choice_read_lock()
-            .get_block(&parent_block_root)
-            .ok_or(Error::MissingBeaconBlock(parent_block_root))?;
+    ) -> Result<InclusionLists, Error> {
+        let (il_committee, dependent_root) =
+            self.inclusion_list_committee(parent_block_root, slot)?;
 
-        let dependent_root = BlockShufflingIds {
-            current: parent_block.current_epoch_shuffling_id.clone(),
-            next: parent_block.next_epoch_shuffling_id.clone(),
-            previous: None,
-            block_root: parent_block.root,
-        }
-        .id_for_epoch(shuffling_epoch)
-        .map(|id| id.shuffling_decision_block)
-        .ok_or(Error::InvalidShufflingId {
-            shuffling_epoch,
-            head_block_epoch: parent_block.slot.epoch(T::EthSpec::slots_per_epoch()),
-        })?;
-
-        Ok(self
-            .inclusion_list_store
-            .read()
-            .get_inclusion_list_transactions(slot, dependent_root, only_timely))
+        Ok(self.inclusion_list_store.read().get_inclusion_lists(
+            &il_committee,
+            slot,
+            dependent_root,
+            only_timely,
+        ))
     }
 
     /// The inclusion list committee bits for `slot` as observed by this node.
@@ -7829,28 +7811,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .map_err(Into::into)
     }
 
-    /// Provides the timely inclusion list transactions for a payload built on `parent_root` at
-    /// `slot + 1`.
-    pub fn payload_inclusion_list_transactions(
+    /// Provides the timely inclusion lists for a payload built on `parent_root` at `slot + 1`.
+    pub fn payload_inclusion_lists(
         &self,
         parent_root: Hash256,
         slot: Slot,
-    ) -> Result<ProgressiveTransactions, Error> {
-        self.get_inclusion_list_transactions(parent_root, slot, true)
-            .and_then(|transactions| ProgressiveTransactions::new(transactions).map_err(Into::into))
+    ) -> Result<InclusionLists, Error> {
+        self.get_inclusion_lists(parent_root, slot, true)
     }
 
-    /// Provides the inclusion list transactions for a
-    /// payload built on `parent_root` for `proposal_slot`
-    /// The return value falls back to an empty list if fetching the inclusion list transactions fails
-    pub fn proposer_inclusion_list_transactions(
+    /// Provides the inclusion lists for a payload built on `parent_root` for `proposal_slot`.
+    ///
+    /// Falls back to empty inclusion lists if reading them fails.
+    pub fn proposer_inclusion_lists(
         &self,
         parent_root: Hash256,
         proposal_slot: Slot,
-    ) -> ProgressiveTransactions {
+    ) -> InclusionLists {
         let il_slot = proposal_slot.saturating_sub(1u64);
-        self.get_inclusion_list_transactions(parent_root, il_slot, false)
-            .and_then(|transactions| ProgressiveTransactions::new(transactions).map_err(Into::into))
+        self.get_inclusion_lists(parent_root, il_slot, false)
             .unwrap_or_else(|e| {
                 warn!(
                     ?parent_root,
@@ -7858,7 +7837,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     error = ?e,
                     "Failed to read inclusion lists, building payload without them"
                 );
-                ProgressiveTransactions::empty()
+                empty_inclusion_lists::<T::EthSpec>()
             })
     }
 
