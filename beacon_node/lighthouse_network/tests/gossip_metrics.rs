@@ -129,6 +129,10 @@ fn gossip_metrics_from_real_hooks() {
         assert!(recorder.shutdown(Duration::from_secs(5)).await);
         for ((topic, _), count) in topics.iter().zip(published) {
             println!("published {count} {topic}");
+            assert!(
+                count > 0,
+                "no successful publications for {topic}; idle metrics alone do not validate gossip hooks"
+            );
         }
     });
 }
