@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestHeze};
-use fork_choice::PayloadVerificationStatus;
 use state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash;
 use tracing::warn;
 use types::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 
 use crate::{
     BeaconChain, BeaconChainTypes, NotifyExecutionLayer, PayloadVerificationError,
-    execution_payload::notify_new_payload, payload_envelope_verification::EnvelopeError,
+    execution_payload::notify_new_payload,
+    payload_envelope_verification::{EnvelopeError, EnvelopeVerificationOutcome},
 };
 
 /// Used to await the result of executing payload with a remote EE.
@@ -16,7 +16,7 @@ pub struct PayloadNotifier<T: BeaconChainTypes> {
     pub chain: Arc<BeaconChain<T>>,
     envelope: Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>,
     block: Arc<SignedBeaconBlock<T::EthSpec>>,
-    payload_verification_status: Option<PayloadVerificationStatus>,
+    verification_outcome: Option<EnvelopeVerificationOutcome>,
 }
 
 impl<T: BeaconChainTypes> PayloadNotifier<T> {
@@ -26,7 +26,7 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         notify_execution_layer: NotifyExecutionLayer,
     ) -> Result<Self, EnvelopeError> {
-        let payload_verification_status = {
+        let verification_outcome = {
             let payload_message = &envelope.message;
 
             match notify_execution_layer {
@@ -43,7 +43,7 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
                         );
                         None
                     } else {
-                        Some(PayloadVerificationStatus::Optimistic)
+                        Some(EnvelopeVerificationOutcome::optimistic())
                     }
                 }
                 _ => None,
@@ -54,15 +54,15 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             chain,
             envelope,
             block,
-            payload_verification_status,
+            verification_outcome,
         })
     }
 
     pub async fn notify_new_payload(
         self,
-    ) -> Result<PayloadVerificationStatus, PayloadVerificationError> {
-        if let Some(precomputed_status) = self.payload_verification_status {
-            Ok(precomputed_status)
+    ) -> Result<EnvelopeVerificationOutcome, PayloadVerificationError> {
+        if let Some(verification_outcome) = self.verification_outcome {
+            Ok(verification_outcome)
         } else {
             let request =
                 Self::build_new_payload_request(&self.chain, &self.envelope, &self.block)?;
