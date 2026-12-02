@@ -5743,10 +5743,14 @@ impl ApiTester {
             return self;
         };
 
-        let (sk, _, mut envelope) = self
+        let (sk, _, envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        envelope.payload.gas_limit = envelope.payload.gas_limit.saturating_add(1);
+        // The envelope passes gossip checks, and the EL rejects its payload on import.
+        let parent_hash = envelope.payload.parent_hash;
+        self.harness.mock_execution_layer.as_ref().inspect(|el| {
+            el.server.all_payloads_invalid_on_new_payload(parent_hash);
+        });
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -5766,6 +5770,9 @@ impl ApiTester {
             .await
             .unwrap();
 
+        self.harness.mock_execution_layer.as_ref().inspect(|el| {
+            el.server.all_payloads_valid();
+        });
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(self.network_rx.network_recv.recv().now_or_never().is_some());
 
