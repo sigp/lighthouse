@@ -45,6 +45,29 @@ def validate_metadata_fixtures(validator):
           f"{len(cases['valid_sequences'])} valid joins, {len(cases['invalid_sequences'])} invalid joins rejected")
 
 
+def validate_duty_fixtures(validator):
+    """Check the shared 0.4 timing shapes and signed target-relative offsets."""
+    cases = json.loads((Path(__file__).parent / "fixtures/conformance-duty.json").read_text())
+    for case in cases["valid"]:
+        schedules = {}
+        for record in case["records"]:
+            validator.validate(record)
+            data = record["data"]
+            key = (data["duty"]["process_id"], data["duty"]["id"], data["revision"])
+            if record["event_name"] == "pq.duty_scheduled":
+                schedules[key] = data
+        completed = next(r["data"] for r in case["records"] if r["event_name"] == "pq.duty_completed")
+        key = (completed["duty"]["process_id"], completed["duty"]["id"], completed["revision"])
+        scheduled = schedules.get(key)
+        delay = None
+        if scheduled is not None and completed["outcome"] == "published":
+            delay = str(int(completed["published_at"]["unix_ns"]) - int(scheduled["scheduled_publish_unix_ns"]))
+        assert delay == case["expected_publication_delay_ns"], case["name"]
+    for case in cases["invalid"]:
+        assert not validator.is_valid(case["record"]), case["name"]
+    print(f"Duty fixtures: {len(cases['valid'])} valid timing cases, {len(cases['invalid'])} invalid shapes rejected")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
@@ -52,6 +75,7 @@ def main():
     schema = json.loads((Path(__file__).parent / "fixtures/schema.json").read_text())
     validator = Draft202012Validator(schema, format_checker=FormatChecker())
     validate_metadata_fixtures(validator)
+    validate_duty_fixtures(validator)
     for path in args.captures:
         records = json.loads(path.read_text())
         for index, record in enumerate(records):

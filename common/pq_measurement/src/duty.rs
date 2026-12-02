@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
+    time::Duration,
 };
 
 const LIMIT: usize = 4096;
@@ -79,7 +80,7 @@ pub fn schedule(key: String, schedule: Value, validator: Option<u64>) -> Option<
     }
     let (reference, revision) = if let Some(old) = registry.duties.get_mut(&key) {
         if !old.terminal && !old.submitted {
-            close(old, &point, "superseded", "reorg", false);
+            close(old, &point, "superseded", "reorg", None);
         }
         (old.reference.clone(), old.revision.saturating_add(1))
     } else {
@@ -138,14 +139,10 @@ pub fn keys_for_validators(validators: &[u64], kind: &str) -> Vec<String> {
         .filter(|(_, duty)| {
             !duty.terminal
                 && duty.schedule["kind"] == kind
-                && duty.schedule[if kind == "proposal" {
-                    "proposal_unix_ns"
-                } else {
-                    "broadcast_unix_ns"
-                }]
-                .as_str()
-                .and_then(|v| v.parse::<u128>().ok())
-                .is_some_and(|cutoff| cutoff >= now)
+                && duty.schedule["scheduled_publish_unix_ns"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .is_some_and(|cutoff| cutoff >= now)
                 && duty
                     .validator
                     .is_some_and(|validator| validators.contains(&validator))
@@ -169,7 +166,7 @@ pub fn committee_suppressed(slot: u64, committee: u64, validator: u64) {
                 && duty.validator == Some(validator)
         })
     {
-        close(duty, &point, "suppressed", "already_covered", false);
+        close(duty, &point, "suppressed", "already_covered", None);
     }
 }
 
@@ -194,7 +191,7 @@ pub fn import_reference(
         && !old.terminal
         && !old.foreign
     {
-        close(old, &recorder.point(), "superseded", "other", false);
+        close(old, &recorder.point(), "superseded", "other", None);
     }
     if registry.duties.len() >= LIMIT && !registry.duties.contains_key(&key) {
         registry.duties.pop_first();
@@ -256,7 +253,12 @@ pub fn details(key: &str, details: Value) {
     }
 }
 
-pub fn complete(key: &str, outcome: &'static str, reason: &'static str, late: bool) {
+pub fn complete(
+    key: &str,
+    outcome: &'static str,
+    reason: &'static str,
+    deadline: Option<Duration>,
+) {
     let Some(recorder) = global() else { return };
     if let Some(mut registry) = lock()
         && let Some(duty) = registry.duties.get_mut(key)
@@ -264,16 +266,23 @@ pub fn complete(key: &str, outcome: &'static str, reason: &'static str, late: bo
         // A foreign owner observes its own pre-publication failures. Only the BN
         // can close its actual libp2p publication or explicit coverage suppression.
         if !duty.terminal && !duty.submitted && (!duty.foreign || outcome == "suppressed") {
-            close(duty, &recorder.point(), outcome, reason, late)
+            close(duty, &recorder.point(), outcome, reason, deadline)
         }
     }
 }
 
-fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, late: bool) {
+fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, deadline: Option<Duration>) {
     let Some(recorder) = global() else { return };
+    // Never export a fabricated cutoff or a malformed 0.4 terminal record.
+    if (outcome == "missed_deadline") != deadline.is_some()
+        || (outcome == "missed_deadline" && reason != "deadline")
+    {
+        recorder.record_summary_eviction("pq.duty_completed");
+        return;
+    }
     let kind = duty.schedule["kind"].as_str().unwrap_or("proposal");
     let mut data = json!({"duty":duty.reference,"revision":duty.revision,"kind":kind,
-        "slot":duty.schedule["slot"],"terminal":point,"outcome":outcome,"reason":reason,"late":late});
+        "slot":duty.schedule["slot"],"terminal":point,"outcome":outcome,"reason":reason});
     if kind == "committee" {
         data["collection_closed"] = json!({"missing":"not_reached"});
     } else {
@@ -283,6 +292,9 @@ fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, late: bool
     }
     if let (Some(target), Some(extra)) = (data.as_object_mut(), duty.details.as_object()) {
         target.extend(extra.clone());
+    }
+    if let Some(deadline) = deadline {
+        data["deadline_unix_ns"] = json!(deadline.as_nanos().to_string());
     }
     recorder.emit("pq.duty_completed", point, Mode::Production, data);
     duty.terminal = true;
@@ -373,21 +385,7 @@ pub fn published(
     {
         duty.details["publication"] = json!(publication);
         duty.details["published_at"] = json!(requested);
-        let deadline = if aggregator_index.is_some() {
-            "broadcast_unix_ns"
-        } else {
-            "proposal_unix_ns"
-        };
-        let late = duty.schedule[deadline]
-            .as_str()
-            .and_then(|v| v.parse::<u128>().ok())
-            .is_some_and(|cutoff| {
-                requested
-                    .unix_ns
-                    .parse::<u128>()
-                    .is_ok_and(|now| now > cutoff)
-            });
-        close(duty, returned, "published", "none", late);
+        close(duty, returned, "published", "none", None);
     }
 }
 
@@ -400,16 +398,7 @@ pub fn proposal_published(slot: u64, requested: &Point, returned: &Point, accept
         && !duty.terminal
     {
         duty.details["published_at"] = json!(requested);
-        let late = duty.schedule["proposal_unix_ns"]
-            .as_str()
-            .and_then(|v| v.parse::<u128>().ok())
-            .is_some_and(|cutoff| {
-                requested
-                    .unix_ns
-                    .parse::<u128>()
-                    .is_ok_and(|now| now > cutoff)
-            });
-        close(duty, returned, "published", "none", late);
+        close(duty, returned, "published", "none", None);
     }
 }
 

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Ethereum telemetry 0.3 \u2014 CL object event family",
+  "title": "Ethereum telemetry 0.4 \u2014 CL object event family",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "eth.telemetry/0.3"
+      "const": "eth.telemetry/0.4"
     },
     "event_name": {
       "enum": [

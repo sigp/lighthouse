@@ -179,7 +179,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 "committee_index":duty.index,"committee_members":beacon_committee.committee.len(),
                                 "committees_per_slot":count,"aggregator_position":position,
                                 "collection_unix_ns":window.start.as_nanos().to_string(),
-                                "broadcast_unix_ns":window.end.as_nanos().to_string()}),
+                                "scheduled_publish_unix_ns":window.end.as_nanos().to_string()}),
                             Some(validator),
                         );
                     }

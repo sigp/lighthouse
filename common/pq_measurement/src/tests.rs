@@ -1166,7 +1166,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let deadline = recorder.point().unix_ns.parse::<u64>().unwrap() + 1_000_000_000;
     let owner = duty::schedule(
         proposal_key.clone(),
-        json!({"kind":"proposal","slot":100,"proposal_unix_ns":deadline.to_string()}),
+        json!({"kind":"proposal","slot":100,"scheduled_publish_unix_ns":deadline.to_string()}),
         Some(1),
     )
     .unwrap();
@@ -1200,7 +1200,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let failed_key = duty::proposal_key(101);
     let failed_owner = duty::schedule(
         failed_key.clone(),
-        json!({"kind":"proposal","slot":101,"proposal_unix_ns":deadline.to_string()}),
+        json!({"kind":"proposal","slot":101,"scheduled_publish_unix_ns":deadline.to_string()}),
         Some(2),
     )
     .unwrap();
@@ -1212,10 +1212,10 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     call.backend_finished();
     drop(call);
     drop(plan);
-    duty::complete(&failed_key, "failed", "backend_error", false);
+    duty::complete(&failed_key, "failed", "backend_error", None);
 
     let committee_key = duty::committee_key(102, 0, 0);
-    let committee_owner=duty::schedule(committee_key.clone(),json!({"kind":"committee","slot":102,"collection_unix_ns":deadline.to_string(),"broadcast_unix_ns":(deadline+1_500_000_000).to_string(),"committee_index":0,"committee_members":512,"committees_per_slot":16}),Some(3)).unwrap();
+    let committee_owner=duty::schedule(committee_key.clone(),json!({"kind":"committee","slot":102,"collection_unix_ns":deadline.to_string(),"scheduled_publish_unix_ns":(deadline+1_500_000_000).to_string(),"committee_index":0,"committee_members":512,"committees_per_slot":16}),Some(3)).unwrap();
     let plan=proof::Plan::new(Mode::Production,json!({"kind":"committee","purpose":"committee_duty","vote_slot":102,"committee_index":0,"committee_members":512,"committees_per_slot":16,"signatures":128}),Some(committee_owner)).unwrap();
     let mut call = proof::Call::start(0, 128, &[[2; 32]]).unwrap();
     call.backend_finished();
@@ -1226,7 +1226,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         &committee_key,
         json!({"collection_closed":recorder.point(),"available_signers":150,"selected_signers":128}),
     );
-    duty::complete(&committee_key, "suppressed", "already_covered", false);
+    duty::complete(&committee_key, "suppressed", "already_covered", None);
 
     // No invented duty for shared cached work, including a hybrid proof + raw-signature call.
     let plan=proof::Plan::new(Mode::Production,json!({"kind":"merge","purpose":"reusable_preparation","vote_slots":[103],"sequence":recorder.reference()}),None).unwrap();
@@ -1239,39 +1239,69 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     // A reorg may change committee membership without changing schedule/geometry.
     let replacement_key = duty::proposal_key(105);
     let replacement_schedule =
-        json!({"kind":"proposal","slot":105,"proposal_unix_ns":deadline.to_string()});
+        json!({"kind":"proposal","slot":105,"scheduled_publish_unix_ns":deadline.to_string()});
     let first = duty::schedule(
         replacement_key.clone(),
         replacement_schedule.clone(),
         Some(5),
     )
     .unwrap();
-    duty::complete(&replacement_key, "superseded", "reorg", false);
+    duty::complete(&replacement_key, "superseded", "reorg", None);
     let replacement =
         duty::schedule(replacement_key.clone(), replacement_schedule, Some(5)).unwrap();
     assert_eq!(first.0, replacement.0);
     assert_eq!(replacement.1, first.1 + 1);
     assert_eq!(duty::get(&replacement_key), Some(replacement));
-    duty::complete(&replacement_key, "cancelled", "reorg", false);
+    duty::complete(&replacement_key, "cancelled", "reorg", None);
 
     let submitted_key = duty::proposal_key(106);
     let submitted_owner = duty::schedule(
         submitted_key.clone(),
-        json!({"kind":"proposal","slot":106,"proposal_unix_ns":deadline.to_string()}),
+        json!({"kind":"proposal","slot":106,"scheduled_publish_unix_ns":deadline.to_string()}),
         Some(6),
     )
     .unwrap();
     duty::submitted(&submitted_key);
-    duty::complete(&submitted_key, "failed", "other", false);
+    duty::complete(&submitted_key, "failed", "other", None);
     assert_eq!(duty::get(&submitted_key), Some(submitted_owner));
     let published_at = recorder.point();
     duty::proposal_published(106, &published_at, &recorder.point(), true);
     assert!(duty::get(&submitted_key).is_none());
 
+    // A successful publication after its nominal target is still published, with no late flag.
+    for (slot, offset) in [(110, -1i128), (111, 0), (112, 1)] {
+        let point = recorder.point();
+        let target = point.unix_ns.parse::<i128>().unwrap() - offset;
+        let key = duty::proposal_key(slot);
+        duty::schedule(
+            key,
+            json!({"kind":"proposal","slot":slot,
+            "scheduled_publish_unix_ns":target.to_string()}),
+            Some(slot),
+        )
+        .unwrap();
+        duty::proposal_published(slot, &point, &recorder.point(), true);
+    }
+    let expired_key = duty::proposal_key(113);
+    let expiry = Duration::from_secs(123);
+    duty::schedule(
+        expired_key.clone(),
+        json!({"kind":"proposal","slot":113,
+        "scheduled_publish_unix_ns":"120000000000"}),
+        Some(113),
+    )
+    .unwrap();
+    // Invalid attempts cannot close the duty or emit a malformed completion.
+    duty::complete(&expired_key, "missed_deadline", "deadline", None);
+    duty::complete(&expired_key, "failed", "other", Some(expiry));
+    assert!(duty::get(&expired_key).is_some());
+    duty::complete(&expired_key, "missed_deadline", "deadline", Some(expiry));
+    assert!(duty::get(&expired_key).is_none());
+
     // The actual suppression observation arrives after the nominal broadcast deadline.
     let suppressed_key = duty::committee_key(107, 1, 0);
     let other_key = duty::committee_key(107, 2, 0);
-    let mut schedule = json!({"kind":"committee","slot":107,"collection_unix_ns":"1","broadcast_unix_ns":"2","committee_index":1,"committee_members":128,"committees_per_slot":16});
+    let mut schedule = json!({"kind":"committee","slot":107,"collection_unix_ns":"1","scheduled_publish_unix_ns":"2","committee_index":1,"committee_members":128,"committees_per_slot":16});
     let suppressed_owner =
         duty::schedule(suppressed_key.clone(), schedule.clone(), Some(7)).unwrap();
     schedule["committee_index"] = json!(2);
@@ -1308,6 +1338,47 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .flat_map(reconstruct)
         .collect();
     crate::cl::check_test_records(&records);
+    for record in &records {
+        assert_eq!(record["schema_version"], "eth.telemetry/0.4");
+        if record["event_name"] == "pq.duty_completed" {
+            assert!(record["data"].get("late").is_none());
+            assert_eq!(
+                record["data"].get("deadline_unix_ns").is_some(),
+                record["data"]["outcome"] == "missed_deadline"
+            );
+        }
+    }
+    for (slot, offset) in [(110, -1i128), (111, 0), (112, 1)] {
+        let scheduled = records
+            .iter()
+            .find(|r| r["event_name"] == "pq.duty_scheduled" && r["data"]["slot"] == slot)
+            .unwrap();
+        let done = records
+            .iter()
+            .find(|r| r["event_name"] == "pq.duty_completed" && r["data"]["slot"] == slot)
+            .unwrap();
+        assert_eq!(done["data"]["outcome"], "published");
+        assert_eq!(
+            done["data"]["published_at"]["unix_ns"]
+                .as_str()
+                .unwrap()
+                .parse::<i128>()
+                .unwrap()
+                - scheduled["data"]["scheduled_publish_unix_ns"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<i128>()
+                    .unwrap(),
+            offset
+        );
+    }
+    let expired = records
+        .iter()
+        .find(|r| r["event_name"] == "pq.duty_completed" && r["data"]["slot"] == 113)
+        .unwrap();
+    assert_eq!(expired["data"]["deadline_unix_ns"], "123000000000");
+    assert_eq!(expired["data"]["reason"], "deadline");
+
     assert_eq!(
         records
             .iter()

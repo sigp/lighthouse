@@ -112,12 +112,25 @@ impl PqDuty {
     }
 }
 
-pub(crate) fn terminal_reason<E>(error: &Error<E>) -> (&'static str, &'static str, bool) {
-    match error {
-        Error::ExpiredDuty { .. } => ("missed_deadline", "deadline", true),
-        Error::GreaterThanCurrentSlot { .. } => ("cancelled", "other", false),
-        _ => ("failed", "other", false),
-    }
+/// The existing validity policy abandons both signing and publication at the next slot.
+/// Recover its UTC bound from the same slot-clock anchor, never from the nominal publish target.
+/// If that mapping is unavailable, leave telemetry unfinished rather than inventing a deadline.
+pub(crate) fn terminal_reason<E>(
+    error: &Error<E>,
+    clock: &impl SlotClock,
+) -> Option<(&'static str, &'static str, Option<std::time::Duration>)> {
+    Some(match error {
+        Error::ExpiredDuty { slot, .. } => {
+            let deadline = slot
+                .as_u64()
+                .checked_add(1)
+                .map(types::Slot::new)
+                .and_then(|next| clock.start_of(next))?;
+            ("missed_deadline", "deadline", Some(deadline))
+        }
+        Error::GreaterThanCurrentSlot { .. } => ("cancelled", "other", None),
+        _ => ("failed", "other", None),
+    })
 }
 
 #[cfg(test)]
@@ -129,6 +142,23 @@ mod tests {
 
     fn clock() -> ManualSlotClock {
         ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12))
+    }
+
+    #[test]
+    fn expired_duty_reports_policy_slot_end_not_publication_target() {
+        let clock = clock();
+        let error: Error<()> = Error::ExpiredDuty {
+            slot: Slot::new(2),
+            current_slot: Slot::new(5),
+        };
+        let terminal = terminal_reason(&error, &clock).unwrap();
+        assert_eq!(
+            terminal,
+            ("missed_deadline", "deadline", Some(Duration::from_secs(36)))
+        );
+        // The error can be observed much later, but the original slot-end bound stays unchanged.
+        clock.set_current_time(Duration::from_secs(120));
+        assert_eq!(terminal_reason(&error, &clock), Some(terminal));
     }
 
     #[tokio::test]

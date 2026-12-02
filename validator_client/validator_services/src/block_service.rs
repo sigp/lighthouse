@@ -461,7 +461,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         slot: Slot,
         outcome: &'static str,
         reason: &'static str,
-        late: bool,
+        deadline: Option<Duration>,
     ) {
         if pq_measurement::global().is_some()
             && self.chain_spec.fork_name_at_slot::<S::E>(slot) == ForkName::Pq
@@ -470,14 +470,16 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 &pq_measurement::duty::proposal_key(slot.as_u64()),
                 outcome,
                 reason,
-                late,
+                deadline,
             );
         }
     }
 
     fn pq_duty_error<E: Debug>(&self, slot: Slot, error: ValidatorStoreError<E>) -> BlockError {
-        let (outcome, reason, late) = terminal_reason(&error);
-        self.measurement_proposal_terminal(slot, outcome, reason, late);
+        if let Some((outcome, reason, deadline)) = terminal_reason(&error, self.slot_clock.as_ref())
+        {
+            self.measurement_proposal_terminal(slot, outcome, reason, deadline);
+        }
         BlockError::Irrecoverable(format!("PQ proposal no longer valid: {error:?}"))
     }
 
@@ -491,7 +493,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             .check(self.slot_clock.as_ref())
             .map_err(|error| self.pq_duty_error(slot, error))?;
         if self.validator_store.is_pq_proposer(pubkey, slot) == Some(false) {
-            self.measurement_proposal_terminal(slot, "superseded", "reorg", false);
+            self.measurement_proposal_terminal(slot, "superseded", "reorg", None);
             return Err(BlockError::Irrecoverable(
                 "PQ proposer duty changed while waiting".into(),
             ));
@@ -507,25 +509,27 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         let slot = self.slot_clock.now().ok_or_else(|| {
-            self.measurement_proposal_terminal(notification.slot, "failed", "other", false);
+            self.measurement_proposal_terminal(notification.slot, "failed", "other", None);
             crit!("Duties manager failed to read slot clock");
         })?;
 
         if notification.slot != slot {
-            self.measurement_proposal_terminal(
-                notification.slot,
-                if notification.slot < slot {
-                    "missed_deadline"
-                } else {
-                    "cancelled"
-                },
-                if notification.slot < slot {
-                    "deadline"
-                } else {
-                    "other"
-                },
-                notification.slot < slot,
-            );
+            let error: ValidatorStoreError<()> = if notification.slot < slot {
+                ValidatorStoreError::ExpiredDuty {
+                    slot: notification.slot,
+                    current_slot: slot,
+                }
+            } else {
+                ValidatorStoreError::GreaterThanCurrentSlot {
+                    slot: notification.slot,
+                    current_slot: slot,
+                }
+            };
+            if let Some((outcome, reason, deadline)) =
+                terminal_reason(&error, self.slot_clock.as_ref())
+            {
+                self.measurement_proposal_terminal(notification.slot, outcome, reason, deadline);
+            }
             warn!(
                 current_slot = slot.as_u64(),
                 notification_slot = notification.slot.as_u64(),
@@ -632,14 +636,14 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     ?slot,
                     "Missing pubkey for block"
                 );
-                self.measurement_proposal_terminal(slot, "cancelled", "other", false);
+                self.measurement_proposal_terminal(slot, "cancelled", "other", None);
                 return Ok(None);
             }
             Err(e @ ValidatorStoreError::ExpiredDuty { .. }) if pq_freshness.is_some() => {
                 return Err(self.pq_duty_error(slot, e));
             }
             Err(e) => {
-                self.measurement_proposal_terminal(slot, "failed", "backend_error", false);
+                self.measurement_proposal_terminal(slot, "failed", "backend_error", None);
                 return Err(BlockError::Recoverable(format!(
                     "Unable to sign block: {:?}",
                     e
@@ -1044,7 +1048,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 if matches!(error, ValidatorStoreError::ExpiredDuty { .. }) {
                     return self.pq_duty_error(slot, error);
                 }
-                self.measurement_proposal_terminal(slot, "failed", "backend_error", false);
+                self.measurement_proposal_terminal(slot, "failed", "backend_error", None);
                 BlockError::Recoverable(format!("Unable to produce PQ VRF proof: {error:?}"))
             })?;
         self.check_pq_proposer(slot, &pubkey, freshness)?;
@@ -1074,7 +1078,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 if let Err(expired) = freshness.check(self.slot_clock.as_ref()) {
                     return self.pq_duty_error(slot, expired);
                 }
-                self.measurement_proposal_terminal(slot, "failed", "other", false);
+                self.measurement_proposal_terminal(slot, "failed", "other", None);
                 BlockError::from(error)
             })?;
         self.check_pq_proposer(slot, &pubkey, freshness)?;
@@ -1089,7 +1093,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             || Some(block.proposer_index()) != self.validator_store.validator_index(&pubkey)
             || block.canonical_root() != execution_payload_envelope.beacon_block_root
         {
-            self.measurement_proposal_terminal(slot, "failed", "invalid", false);
+            self.measurement_proposal_terminal(slot, "failed", "invalid", None);
             return Err(BlockError::Recoverable(
                 "Beacon node returned a mismatched PQ block or envelope".into(),
             ));

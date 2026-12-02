@@ -1,0 +1,2040 @@
+{
+  "schema_version": "eth.telemetry/0.4",
+  "note": "Independent synthetic duty cases; no client timing or clock-accuracy claim. Validate records before calculating signed publication offsets.",
+  "valid": [
+    {
+      "name": "committee_before_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 2,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000100000000",
+              "mono_ns": "100000000"
+            },
+            "collection_unix_ns": "1800000004800000000",
+            "scheduled_publish_unix_ns": "1800000007200000000",
+            "aggregator_position": 0,
+            "committee_index": 0,
+            "committee_members": 256,
+            "committees_per_slot": 2
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000007180000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007180000000",
+              "mono_ns": "7180000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "publication": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "pub-1"
+            },
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007180000000",
+              "mono_ns": "7180000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "-20000000"
+    },
+    {
+      "name": "committee_at_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 2,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000100000000",
+              "mono_ns": "100000000"
+            },
+            "collection_unix_ns": "1800000004800000000",
+            "scheduled_publish_unix_ns": "1800000007200000000",
+            "aggregator_position": 0,
+            "committee_index": 0,
+            "committee_members": 256,
+            "committees_per_slot": 2
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000007200000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007200000000",
+              "mono_ns": "7200000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "publication": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "pub-1"
+            },
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007200000000",
+              "mono_ns": "7200000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "0"
+    },
+    {
+      "name": "committee_after_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 2,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000100000000",
+              "mono_ns": "100000000"
+            },
+            "collection_unix_ns": "1800000004800000000",
+            "scheduled_publish_unix_ns": "1800000007200000000",
+            "aggregator_position": 0,
+            "committee_index": 0,
+            "committee_members": 256,
+            "committees_per_slot": 2
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000007220000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007220000000",
+              "mono_ns": "7220000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "publication": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "pub-1"
+            },
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007220000000",
+              "mono_ns": "7220000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "20000000"
+    },
+    {
+      "name": "committee_substantial_delay_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 2,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000100000000",
+              "mono_ns": "100000000"
+            },
+            "collection_unix_ns": "1800000004800000000",
+            "scheduled_publish_unix_ns": "1800000007200000000",
+            "aggregator_position": 0,
+            "committee_index": 0,
+            "committee_members": 256,
+            "committees_per_slot": 2
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000009200000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000009200000000",
+              "mono_ns": "9200000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "publication": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "pub-1"
+            },
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000009200000000",
+              "mono_ns": "9200000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "2000000000"
+    },
+    {
+      "name": "committee_actual_abandonment_cutoff",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 2,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000100000000",
+              "mono_ns": "100000000"
+            },
+            "collection_unix_ns": "1800000004800000000",
+            "scheduled_publish_unix_ns": "1800000007200000000",
+            "aggregator_position": 0,
+            "committee_index": 0,
+            "committee_members": 256,
+            "committees_per_slot": 2
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000008300000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000008300000000",
+              "mono_ns": "7201000000"
+            },
+            "outcome": "missed_deadline",
+            "reason": "deadline",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "deadline_unix_ns": "1800000008200000000"
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": null
+    },
+    {
+      "name": "committee_missing_schedule",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000007201000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007201000000",
+              "mono_ns": "7201000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "publication": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "pub-1"
+            },
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007200000000",
+              "mono_ns": "7200000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": null
+    },
+    {
+      "name": "committee_discovered_after_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 2,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000007200000001",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000007200000001",
+              "mono_ns": "100000000"
+            },
+            "collection_unix_ns": "1800000004800000000",
+            "scheduled_publish_unix_ns": "1800000007200000000",
+            "aggregator_position": 0,
+            "committee_index": 0,
+            "committee_members": 256,
+            "committees_per_slot": 2
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 6,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000008300000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "committee-1000-0"
+            },
+            "revision": 0,
+            "kind": "committee",
+            "slot": 1000,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000008300000000",
+              "mono_ns": "7201000000"
+            },
+            "outcome": "missed_deadline",
+            "reason": "deadline",
+            "collection_closed": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000004800000000",
+              "mono_ns": "4800000000"
+            },
+            "available_signers": 128,
+            "selected_signers": 128,
+            "deadline_unix_ns": "1800000008200000000"
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": null
+    },
+    {
+      "name": "proposal_before_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 7,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000500000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000500000000",
+              "mono_ns": "500000000"
+            },
+            "scheduled_publish_unix_ns": "1800000024000000000"
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000023980000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023980000000",
+              "mono_ns": "23980000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023980000000",
+              "mono_ns": "23980000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "-20000000"
+    },
+    {
+      "name": "proposal_at_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 7,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000500000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000500000000",
+              "mono_ns": "500000000"
+            },
+            "scheduled_publish_unix_ns": "1800000024000000000"
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000024000000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024000000000",
+              "mono_ns": "24000000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024000000000",
+              "mono_ns": "24000000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "0"
+    },
+    {
+      "name": "proposal_after_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 7,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000500000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000500000000",
+              "mono_ns": "500000000"
+            },
+            "scheduled_publish_unix_ns": "1800000024000000000"
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000024020000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024020000000",
+              "mono_ns": "24020000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024020000000",
+              "mono_ns": "24020000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "20000000"
+    },
+    {
+      "name": "proposal_substantial_delay_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 7,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000500000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000500000000",
+              "mono_ns": "500000000"
+            },
+            "scheduled_publish_unix_ns": "1800000024000000000"
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000026000000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000026000000000",
+              "mono_ns": "26000000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000026000000000",
+              "mono_ns": "26000000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": "2000000000"
+    },
+    {
+      "name": "proposal_actual_abandonment_cutoff",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 7,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000000500000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000000500000000",
+              "mono_ns": "500000000"
+            },
+            "scheduled_publish_unix_ns": "1800000024000000000"
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000025100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000025100000000",
+              "mono_ns": "24000000000"
+            },
+            "outcome": "missed_deadline",
+            "reason": "deadline",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "deadline_unix_ns": "1800000025000000000"
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": null
+    },
+    {
+      "name": "proposal_missing_schedule",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000024000000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024000000000",
+              "mono_ns": "24000000000"
+            },
+            "outcome": "published",
+            "reason": "none",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "published_at": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024000000000",
+              "mono_ns": "24000000000"
+            }
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": null
+    },
+    {
+      "name": "proposal_discovered_after_target",
+      "records": [
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_scheduled",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 7,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000024000000001",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "known": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000024000000001",
+              "mono_ns": "500000000"
+            },
+            "scheduled_publish_unix_ns": "1800000024000000000"
+          },
+          "service_name": "example-client-bn"
+        },
+        {
+          "schema_version": "eth.telemetry/0.4",
+          "event_name": "pq.duty_completed",
+          "node_id": "node-a",
+          "process_id": "11111111-1111-4111-8111-111111111111",
+          "event_seq": 12,
+          "context_id": "ctx-a",
+          "timestamp_unix_ns": "1800000025100000000",
+          "mode": "production",
+          "data": {
+            "duty": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "proposal-1002"
+            },
+            "revision": 0,
+            "kind": "proposal",
+            "slot": 1002,
+            "terminal": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000025100000000",
+              "mono_ns": "24000000000"
+            },
+            "outcome": "missed_deadline",
+            "reason": "deadline",
+            "selection_time": {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "unix_ns": "1800000023500000000",
+              "mono_ns": "23500000000"
+            },
+            "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "selected_operations": [
+              {
+                "process_id": "11111111-1111-4111-8111-111111111111",
+                "id": "merge-2"
+              }
+            ],
+            "reused_messages": [],
+            "attestation_records": 1,
+            "claims_by_slot": [
+              {
+                "slot": 1000,
+                "claims": 320
+              }
+            ],
+            "deadline_unix_ns": "1800000025000000000"
+          },
+          "service_name": "example-client-bn"
+        }
+      ],
+      "expected_publication_delay_ns": null
+    }
+  ],
+  "invalid": [
+    {
+      "name": "committee_late_forbidden",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000007201000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007201000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "published",
+          "reason": "none",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "publication": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "pub-1"
+          },
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007200000000",
+            "mono_ns": "7200000000"
+          },
+          "late": true
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_deadline_forbidden_on_publication",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000007201000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007201000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "published",
+          "reason": "none",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "publication": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "pub-1"
+          },
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007200000000",
+            "mono_ns": "7200000000"
+          },
+          "deadline_unix_ns": "1800000007200000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_deadline_required",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000008300000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000008300000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_deadline_not_missing_marker",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000008300000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000008300000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "deadline_unix_ns": {
+            "missing": "not_exposed"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_deadline_reason_required",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000008300000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000008300000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "none",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "deadline_unix_ns": "1800000008200000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_abandonment_not_publication",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000008300000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000008300000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "deadline_unix_ns": "1800000008200000000",
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007200000000",
+            "mono_ns": "7200000000"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_abandonment_not_publication_reference",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000008300000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000008300000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "deadline_unix_ns": "1800000008200000000",
+          "publication": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "pub"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_target_required",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_scheduled",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 2,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000000100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "known": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000000100000000",
+            "mono_ns": "100000000"
+          },
+          "collection_unix_ns": "1800000004800000000",
+          "aggregator_position": 0,
+          "committee_index": 0,
+          "committee_members": 256,
+          "committees_per_slot": 2
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_old_broadcast_unix_ns_forbidden",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_scheduled",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 2,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000000100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "known": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000000100000000",
+            "mono_ns": "100000000"
+          },
+          "collection_unix_ns": "1800000004800000000",
+          "scheduled_publish_unix_ns": "1800000007200000000",
+          "aggregator_position": 0,
+          "committee_index": 0,
+          "committee_members": 256,
+          "committees_per_slot": 2,
+          "broadcast_unix_ns": "1800000007200000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_old_proposal_unix_ns_forbidden",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_scheduled",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 2,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000000100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "known": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000000100000000",
+            "mono_ns": "100000000"
+          },
+          "collection_unix_ns": "1800000004800000000",
+          "scheduled_publish_unix_ns": "1800000007200000000",
+          "aggregator_position": 0,
+          "committee_index": 0,
+          "committee_members": 256,
+          "committees_per_slot": 2,
+          "proposal_unix_ns": "1800000007200000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "committee_old_wire_not_relabelled",
+      "record": {
+        "schema_version": "eth.telemetry/0.3",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 6,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000007201000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "committee-1000-0"
+          },
+          "revision": 0,
+          "kind": "committee",
+          "slot": 1000,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007201000000",
+            "mono_ns": "7201000000"
+          },
+          "outcome": "published",
+          "reason": "none",
+          "collection_closed": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000004800000000",
+            "mono_ns": "4800000000"
+          },
+          "available_signers": 128,
+          "selected_signers": 128,
+          "publication": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "pub-1"
+          },
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000007200000000",
+            "mono_ns": "7200000000"
+          },
+          "late": false
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_late_forbidden",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000024000000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "published",
+          "reason": "none",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          },
+          "late": true
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_deadline_forbidden_on_publication",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000024000000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "published",
+          "reason": "none",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          },
+          "deadline_unix_ns": "1800000024000000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_deadline_required",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000025100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000025100000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ]
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_deadline_not_missing_marker",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000025100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000025100000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "deadline_unix_ns": {
+            "missing": "not_exposed"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_deadline_reason_required",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000025100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000025100000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "none",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "deadline_unix_ns": "1800000025000000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_abandonment_not_publication",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000025100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000025100000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "deadline_unix_ns": "1800000025000000000",
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_abandonment_not_publication_reference",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000025100000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000025100000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "missed_deadline",
+          "reason": "deadline",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "deadline_unix_ns": "1800000025000000000",
+          "publication": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "pub"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_target_required",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_scheduled",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 7,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000000500000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "known": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000000500000000",
+            "mono_ns": "500000000"
+          }
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_old_broadcast_unix_ns_forbidden",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_scheduled",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 7,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000000500000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "known": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000000500000000",
+            "mono_ns": "500000000"
+          },
+          "scheduled_publish_unix_ns": "1800000024000000000",
+          "broadcast_unix_ns": "1800000024000000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_old_proposal_unix_ns_forbidden",
+      "record": {
+        "schema_version": "eth.telemetry/0.4",
+        "event_name": "pq.duty_scheduled",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 7,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000000500000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "known": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000000500000000",
+            "mono_ns": "500000000"
+          },
+          "scheduled_publish_unix_ns": "1800000024000000000",
+          "proposal_unix_ns": "1800000024000000000"
+        },
+        "service_name": "example-client-bn"
+      }
+    },
+    {
+      "name": "proposal_old_wire_not_relabelled",
+      "record": {
+        "schema_version": "eth.telemetry/0.3",
+        "event_name": "pq.duty_completed",
+        "node_id": "node-a",
+        "process_id": "11111111-1111-4111-8111-111111111111",
+        "event_seq": 12,
+        "context_id": "ctx-a",
+        "timestamp_unix_ns": "1800000024000000000",
+        "mode": "production",
+        "data": {
+          "duty": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "id": "proposal-1002"
+          },
+          "revision": 0,
+          "kind": "proposal",
+          "slot": 1002,
+          "terminal": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          },
+          "outcome": "published",
+          "reason": "none",
+          "selection_time": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000023500000000",
+            "mono_ns": "23500000000"
+          },
+          "parent_root": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "selected_operations": [
+            {
+              "process_id": "11111111-1111-4111-8111-111111111111",
+              "id": "merge-2"
+            }
+          ],
+          "reused_messages": [],
+          "attestation_records": 1,
+          "claims_by_slot": [
+            {
+              "slot": 1000,
+              "claims": 320
+            }
+          ],
+          "published_at": {
+            "process_id": "11111111-1111-4111-8111-111111111111",
+            "unix_ns": "1800000024000000000",
+            "mono_ns": "24000000000"
+          },
+          "late": false
+        },
+        "service_name": "example-client-bn"
+      }
+    }
+  ]
+}

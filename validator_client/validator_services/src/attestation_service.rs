@@ -568,7 +568,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                                 ),
                                 "failed",
                                 "other",
-                                false,
+                                None,
                             );
                         }
                     }
@@ -780,9 +780,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         );
         let freshness = &freshness;
         let record_failure = |error: validator_store::Error<()>| {
-            let (outcome, reason, late) = terminal_reason(&error);
+            let terminal = terminal_reason(&error, &self.slot_clock);
             for duty in validator_duties {
-                if let Some(position) = duty.duty.aggregator_position {
+                if let (Some(position), Some((outcome, reason, deadline))) =
+                    (duty.duty.aggregator_position, terminal)
+                {
                     pq_measurement::duty::complete(
                         &pq_measurement::duty::committee_key(
                             attestation_data.slot.as_u64(),
@@ -791,7 +793,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                         ),
                         outcome,
                         reason,
-                        late,
+                        deadline,
                     );
                 }
             }
@@ -892,7 +894,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                                 ),
                                 "cancelled",
                                 "reorg",
-                                false,
+                                None,
                             );
                         }
                     }
@@ -1062,7 +1064,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         // Normal exhaustion proves these requested identities never produced a signed output
         // and therefore were never submitted by this routine. Interrupted streams remain unknown.
         for key in unsigned_measurement_duties.into_values() {
-            pq_measurement::duty::complete(&key, "failed", "other", false);
+            pq_measurement::duty::complete(&key, "failed", "other", None);
         }
         Ok(())
     }

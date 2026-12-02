@@ -18,7 +18,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             duty::schedule(
                 duty::proposal_key(slot.as_u64()),
                 json!({
-                    "kind":"proposal","slot":slot.as_u64(),"proposal_unix_ns":start.as_nanos().to_string()
+                    "kind":"proposal","slot":slot.as_u64(),"scheduled_publish_unix_ns":start.as_nanos().to_string()
                 }),
                 validator,
             );

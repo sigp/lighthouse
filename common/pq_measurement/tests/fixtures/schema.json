@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Ethereum telemetry 0.3 \u2014 PQ event family",
+  "title": "Ethereum telemetry 0.4 \u2014 PQ event family",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "eth.telemetry/0.3"
+      "const": "eth.telemetry/0.4"
     },
     "event_name": {
       "type": "string",
@@ -1691,14 +1691,6 @@
           "type": "string",
           "pattern": "^(0|[1-9][0-9]{0,18})$"
         },
-        "broadcast_unix_ns": {
-          "type": "string",
-          "pattern": "^(0|[1-9][0-9]{0,18})$"
-        },
-        "proposal_unix_ns": {
-          "type": "string",
-          "pattern": "^(0|[1-9][0-9]{0,18})$"
-        },
         "aggregator_position": {
           "type": "integer",
           "minimum": 0,
@@ -1718,6 +1710,11 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991
+        },
+        "scheduled_publish_unix_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$",
+          "description": "Nominal publication target in UTC nanoseconds, not an abandonment cutoff."
         }
       },
       "required": [
@@ -1725,7 +1722,8 @@
         "revision",
         "kind",
         "slot",
-        "known"
+        "known",
+        "scheduled_publish_unix_ns"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -1740,24 +1738,9 @@
           "then": {
             "required": [
               "collection_unix_ns",
-              "broadcast_unix_ns",
               "committee_index",
               "committee_members",
               "committees_per_slot"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "const": "proposal"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "proposal_unix_ns"
             ]
           }
         }
@@ -1805,9 +1788,6 @@
         },
         "reason": {
           "$ref": "#/$defs/reason"
-        },
-        "late": {
-          "type": "boolean"
         },
         "collection_closed": {
           "$ref": "#/$defs/point"
@@ -1874,6 +1854,11 @@
             ],
             "additionalProperties": false
           }
+        },
+        "deadline_unix_ns": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$",
+          "description": "Actual client cutoff that caused abandonment; present only for missed_deadline."
         }
       },
       "required": [
@@ -1883,8 +1868,7 @@
         "slot",
         "terminal",
         "outcome",
-        "reason",
-        "late"
+        "reason"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -1934,6 +1918,49 @@
               "published_at": {
                 "$ref": "#/$defs/time"
               }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "missed_deadline"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "deadline_unix_ns"
+            ],
+            "properties": {
+              "reason": {
+                "const": "deadline"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "published_at"
+                  ]
+                },
+                {
+                  "required": [
+                    "publication"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "deadline_unix_ns"
+              ]
             }
           }
         }

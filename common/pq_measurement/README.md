@@ -1,6 +1,6 @@
 # Common Ethereum telemetry events — PQ and CL families
 
-This crate exports `eth.telemetry/0.3` using the OpenTelemetry Logs SDK and OTLP protobuf types. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
+This crate exports `eth.telemetry/0.4` using the OpenTelemetry Logs SDK and OTLP protobuf types. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
 
 ## Enable collection
 
@@ -33,7 +33,7 @@ LogRecord EventName identifies each `pq.*` event. Generic metadata uses `eth.tel
 
 The normalized JSON representation used in fixtures retains `data` and `process_id` for schema/correlation checks; `data` is not the OTLP Body, and `process_id` is the same UUID as `service.instance.id`. Preserve exact decimal-string nanoseconds and nested process-qualified references. A referenced process need not be the emitting process.
 
-Version 0.3 adds required decoded aggregate metadata and bounded signer bitlists to the 0.2 event contract. The envelope layout, flags and transport settings are unchanged, but the strict schema is versioned incompatibly; route by the declared version and do not relabel old records. The earlier 0.2 transition replaced the 0.1 structured Body mapping and old PQ endpoint flags. There is no dual-format exporter.
+Version 0.4 separates nominal publication targets from actual duty abandonment cutoffs and removes `late` (see rollout below). Version 0.3 added required decoded aggregate metadata and bounded signer bitlists to the 0.2 event contract. The envelope layout, flags and transport settings are unchanged, but the strict schema is versioned incompatibly; route by the declared version and do not relabel old records. The earlier 0.2 transition replaced the 0.1 structured Body mapping and old PQ endpoint flags. There is no dual-format exporter.
 
 ## Aggregate metadata and validation boundaries
 
@@ -108,7 +108,7 @@ To validate reconstructed captures independently, install `jsonschema` in a test
 python tests/validate_capture.py /tmp/pq-export.json /tmp/pq-hooks.json
 ```
 
-The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `7b06adebb420949ddf2f4b717d95e30d0b353c10`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` checker additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
+The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `3b9eb6b7702b2ada8410d137831d7e8492049391`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` checker additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
 
 With the specification's Weaver 0.28.0 live-check receiver running, send all ten event families through this crate's production OTLP export path:
 
@@ -143,10 +143,10 @@ The proposal service records known failures before block submission: VRF/signing
 ## CL block and signed-envelope timing
 
 The `cl` selector implements the common CL contract at measurement-spec commit
-`31f70ac344840700cafdb9560f91296078236a90` (registry 0.6.0). It adds `eth.cl.context`,
+`3b9eb6b7702b2ada8410d137831d7e8492049391` (registry 0.9.0). It adds `eth.cl.context`,
 `eth.cl.object_published`, `eth.cl.object_received`, `eth.cl.object_processed` and
 `eth.cl.object_stage`
-without changing wire schema `eth.telemetry/0.3`. CL and PQ share one exporter,
+under shared wire schema `eth.telemetry/0.4`. CL and PQ share one exporter,
 process UUID, monotonic origin, sequence, queue and health counters. Separate immutable
 contexts have independent acknowledgement/reannouncement state. Deploy a receiver
 supporting these names before enabling `--telemetry-events=pq,cl`.
@@ -305,3 +305,28 @@ cargo test -p lighthouse_network --test lighthouse_network_tests gossip_metrics_
 
 Published contract:
 <https://github.com/ethDreamer/pq-measurement-spec/blob/main/BANDWIDTH.md>.
+
+## Wire 0.4 duty timing and rollout
+
+All PQ, CL and traffic-context events now declare `eth.telemetry/0.4` (spec
+`3b9eb6b7702b2ada8410d137831d7e8492049391`). Gossip metrics are unchanged.
+Deploy a receiver supporting both 0.3 and 0.4 before upgrading the client; old
+receivers may acknowledge and discard unsupported versions. Restart BN/VC to
+create new process identities and reannounce contexts. Upgrade communicating
+Lighthouse BNs/VCs together: the optional HTTP measurement carrier accepts only
+current schedule fields; a mismatched carrier is ignored, never relabelled, and
+never affects consensus requests.
+
+`scheduled_publish_unix_ns` records the nominal target: proposal slot start or the
+committee's configured aggregate due time. It is not an abandonment deadline.
+Actual accepted publication keeps `published_at`; signed target-relative offsets
+can be positive, zero or negative. No `late` flag or hidden tolerance is emitted.
+
+A real `missed_deadline` completion supplies `deadline_unix_ns` and reason
+`deadline`. The BN's unattempted committee reservation uses its existing window
+end. VC signing/publication expiration uses the next-slot boundary from the same
+slot-clock anchor as `DutyValidity`; it does not use the publication target or
+observation time. An unavailable UTC mapping leaves the terminal observation
+unknown. Proposal preparation expiry alone does not close the proposal duty:
+the VC can still publish with an empty/reused result. Existing scheduler actions
+and deadline counters are unchanged. All other outcomes omit the cutoff field.

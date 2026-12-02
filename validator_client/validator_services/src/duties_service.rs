@@ -1498,7 +1498,7 @@ async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClo
     }
     drop(attesters);
     for key in superseded_measurement_duties {
-        pq_measurement::duty::complete(&key, "superseded", "reorg", false);
+        pq_measurement::duty::complete(&key, "superseded", "reorg", None);
     }
 
     if duties_service.spec.fork_name_at_epoch(epoch) == ForkName::Pq {
@@ -1524,7 +1524,7 @@ async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClo
                             "committee_index":duty.committee_index,"committee_members":duty.committee_length,
                             "committees_per_slot":duty.committees_at_slot,"aggregator_position":position,
                             "collection_unix_ns":start.saturating_add(duties_service.spec.get_pq_aggregation_cutoff(position)).as_nanos().to_string(),
-                            "broadcast_unix_ns":start.saturating_add(duties_service.spec.get_pq_aggregate_due(position)).as_nanos().to_string()}),
+                            "scheduled_publish_unix_ns":start.saturating_add(duties_service.spec.get_pq_aggregate_due(position)).as_nanos().to_string()}),
                         Some(duty.validator_index),
                     );
                 }
@@ -2197,7 +2197,7 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
                     if let Some(start) = duties_service.slot_clock.start_of(duty.slot) {
                         pq_measurement::duty::schedule(
                             pq_measurement::duty::proposal_key(duty.slot.as_u64()),
-                            serde_json::json!({"kind":"proposal","slot":duty.slot.as_u64(),"proposal_unix_ns":start.as_nanos().to_string()}),
+                            serde_json::json!({"kind":"proposal","slot":duty.slot.as_u64(),"scheduled_publish_unix_ns":start.as_nanos().to_string()}),
                             Some(duty.validator_index),
                         );
                     }
@@ -2229,7 +2229,7 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
                                 &pq_measurement::duty::proposal_key(prior.slot.as_u64()),
                                 "superseded",
                                 "reorg",
-                                false,
+                                None,
                             );
                         }
                     }

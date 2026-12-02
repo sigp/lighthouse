@@ -53,8 +53,7 @@ impl Entry {
                 "kind"
                     | "slot"
                     | "collection_unix_ns"
-                    | "broadcast_unix_ns"
-                    | "proposal_unix_ns"
+                    | "scheduled_publish_unix_ns"
                     | "aggregator_position"
                     | "committee_index"
                     | "committee_members"
@@ -80,7 +79,7 @@ impl Entry {
             })
         };
         if self.is_proposal() {
-            time("proposal_unix_ns")
+            time("scheduled_publish_unix_ns")
         } else {
             self.schedule["kind"] == "committee"
                 && number("committee_index", 0)
@@ -88,7 +87,7 @@ impl Entry {
                 && number("committee_members", 1)
                 && number("committees_per_slot", 1)
                 && time("collection_unix_ns")
-                && time("broadcast_unix_ns")
+                && time("scheduled_publish_unix_ns")
         }
     }
 }
@@ -162,9 +161,21 @@ mod tests {
             },
             revision: 0,
             validator_index: Some(1),
-            schedule: serde_json::json!({"kind":"committee","slot":5,"committee_index":0,"aggregator_position":0,"committee_members":128,"committees_per_slot":16,"collection_unix_ns":"100","broadcast_unix_ns":"200"}),
+            schedule: serde_json::json!({"kind":"committee","slot":5,"committee_index":0,"aggregator_position":0,"committee_members":128,"committees_per_slot":16,"collection_unix_ns":"100","scheduled_publish_unix_ns":"200"}),
         };
         assert!(entry.valid());
+        // Old VC carriers must not turn old field names into a supposedly valid 0.4 schedule.
+        let mut legacy = entry.clone();
+        let target = legacy
+            .schedule
+            .as_object_mut()
+            .unwrap()
+            .remove("scheduled_publish_unix_ns")
+            .unwrap();
+        legacy.schedule["broadcast_unix_ns"] = target;
+        assert!(!legacy.valid());
+        legacy.schedule = serde_json::json!({"kind":"proposal","slot":5,"proposal_unix_ns":"200"});
+        assert!(!legacy.valid());
         entry.schedule["committee_members"] = serde_json::json!(0);
         assert!(!entry.valid());
         entry.schedule["committee_members"] = serde_json::json!(128);
@@ -188,7 +199,7 @@ pub(crate) fn exercise_test_ownership() -> (Reference, Reference) {
     let base = now.unix_ns.parse::<u64>().unwrap();
     let owner=duty::schedule(key.clone(),json!({"kind":"committee","slot":900,
         "committee_index":0,"committee_members":2,"committees_per_slot":1,"aggregator_position":0,
-        "collection_unix_ns":base.to_string(),"broadcast_unix_ns":base.saturating_add(1_000_000_000).to_string()}),Some(42)).unwrap();
+        "collection_unix_ns":base.to_string(),"scheduled_publish_unix_ns":base.saturating_add(1_000_000_000).to_string()}),Some(42)).unwrap();
     let header = encode(std::slice::from_ref(&key)).unwrap();
     let scheduled = recorder
         .snapshot()

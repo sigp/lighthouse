@@ -190,7 +190,7 @@ impl<E: EthSpec> Schedule<E> {
                         &pq_measurement::duty::committee_key(slot.as_u64(), *committee, *position),
                         "missed_deadline",
                         "deadline",
-                        true,
+                        Some(duty.window.end),
                     );
                 }
                 if duty.attempted.is_none() && duty.priority > 0 {
@@ -204,14 +204,8 @@ impl<E: EthSpec> Schedule<E> {
             if now < duty.window.end || duty.experiment.is_some() {
                 true
             } else {
-                if duty.experiment.is_none() && duty.ready.is_none() {
-                    pq_measurement::duty::complete(
-                        &pq_measurement::duty::proposal_key(slot.as_u64()),
-                        "missed_deadline",
-                        "deadline",
-                        true,
-                    );
-                }
+                // Expiring proof preparation does not abandon the proposal: the VC may still
+                // publish an empty/reused result. Only its actual terminal hook closes the duty.
                 if duty.ready.is_none() {
                     metrics::inc_counter(&metrics::PQ_PROOF_DEADLINE_MISSES);
                     debug!(%slot, "PQ initial proposal preparation expired without a candidate");
@@ -235,7 +229,7 @@ impl<E: EthSpec> Schedule<E> {
                     &pq_measurement::duty::committee_key(key.0.as_u64(), key.1, key.2),
                     "cancelled",
                     "reorg",
-                    false,
+                    None,
                 );
             }
             if old.experiment.is_some() {
@@ -254,7 +248,7 @@ impl<E: EthSpec> Schedule<E> {
                     &pq_measurement::duty::proposal_key(slot.as_u64()),
                     "cancelled",
                     "reorg",
-                    false,
+                    None,
                 );
             }
             if old.experiment.is_some() {

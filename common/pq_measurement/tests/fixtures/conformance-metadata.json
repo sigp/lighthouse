@@ -1,10 +1,10 @@
 {
-  "schema_version": "eth.telemetry/0.3",
+  "schema_version": "eth.telemetry/0.4",
   "valid": [
     {
       "name": "little_endian_positions_0_3_9",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -78,7 +78,7 @@
     {
       "name": "byte_boundary_delimiter",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -152,7 +152,7 @@
     {
       "name": "empty_decoded_but_rejected",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -224,7 +224,7 @@
     {
       "name": "maximum_exported_bitlist",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -298,7 +298,7 @@
     {
       "name": "decoded_explicit_hook_gaps",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -384,7 +384,7 @@
     {
       "name": "unmeasured_compressed_size",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -460,7 +460,7 @@
     {
       "name": "rejected_committee_length_mismatch",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -532,7 +532,7 @@
     {
       "name": "decoded_invalid_committee_selection",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -605,7 +605,7 @@
     {
       "name": "oversized_decoded_bitlist_not_truncated",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -677,7 +677,7 @@
     {
       "name": "not_decoded_without_fabricated_metadata",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -724,7 +724,7 @@
     {
       "name": "not_exposed_without_fabricated_metadata",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -771,7 +771,7 @@
     {
       "name": "malformed_without_fabricated_metadata",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -818,7 +818,7 @@
     {
       "name": "deferred_retains_decoded_metadata",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -889,7 +889,7 @@
     {
       "name": "failed_publication_retains_constructed_object",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_published",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -958,7 +958,7 @@
     {
       "name": "no_delimiter",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1032,7 +1032,7 @@
     {
       "name": "nonzero_unused_bits",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1106,7 +1106,7 @@
     {
       "name": "padded_extra_byte",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1180,7 +1180,7 @@
     {
       "name": "short_encoding",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1254,7 +1254,7 @@
     {
       "name": "uppercase_hex",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1328,7 +1328,7 @@
     {
       "name": "odd_hex",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1402,7 +1402,7 @@
     {
       "name": "signer_popcount_mismatch",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1476,7 +1476,7 @@
     {
       "name": "signers_exceed_bit_length",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1550,7 +1550,7 @@
     {
       "name": "accepted_wrong_committee_length",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1624,7 +1624,7 @@
     {
       "name": "accepted_invalid_committee_bits",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1700,7 +1700,7 @@
     {
       "name": "missing_full_data_root",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1773,7 +1773,7 @@
     {
       "name": "missing_size_field",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1846,7 +1846,7 @@
     {
       "name": "missing_metadata_status",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1919,7 +1919,7 @@
     {
       "name": "decoded_without_vote",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1979,7 +1979,7 @@
     {
       "name": "malformed_with_decoded_fields",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2053,7 +2053,7 @@
     {
       "name": "accepted_not_decoded",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2108,7 +2108,7 @@
     {
       "name": "proof_larger_than_object",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2182,7 +2182,7 @@
     {
       "name": "compressed_size_wrong_type",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2256,7 +2256,7 @@
     {
       "name": "limit_exceeded_below_bound",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2330,7 +2330,7 @@
     {
       "name": "missing_with_encoded_prefix",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2405,7 +2405,7 @@
     {
       "name": "byte_boundary_without_extra_delimiter_byte",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2479,7 +2479,7 @@
     {
       "name": "empty_without_delimiter",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2553,7 +2553,7 @@
     {
       "name": "unbounded_bitlist_export",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2627,7 +2627,7 @@
     {
       "name": "metadata_added_to_early_receipt",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_received",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2670,7 +2670,7 @@
     {
       "name": "not_decoded_with_validation_timing",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2723,7 +2723,7 @@
     {
       "name": "decoded_with_decode_failure_reason",
       "record": {
-        "schema_version": "eth.telemetry/0.3",
+        "schema_version": "eth.telemetry/0.4",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2800,7 +2800,7 @@
       "name": "same_message_publication_receipt_processing",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2847,7 +2847,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2894,7 +2894,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2956,7 +2956,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2982,7 +2982,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3058,7 +3058,7 @@
       "name": "out_of_order_delivery",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3129,7 +3129,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3155,7 +3155,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3217,7 +3217,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3264,7 +3264,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3316,7 +3316,7 @@
       "name": "compressed_lengths_are_path_specific",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3363,7 +3363,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3410,7 +3410,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3472,7 +3472,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3498,7 +3498,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3574,7 +3574,7 @@
       "name": "state_context_may_differ",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3621,7 +3621,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3668,7 +3668,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3730,7 +3730,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3756,7 +3756,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3832,7 +3832,7 @@
       "name": "reprocess_keeps_receipt_metadata_allows_state_change",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3879,7 +3879,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -3926,7 +3926,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -3988,7 +3988,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4014,7 +4014,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4085,7 +4085,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4161,7 +4161,7 @@
       "name": "later_summary_fills_unavailable_bits",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -4208,7 +4208,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4255,7 +4255,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -4316,7 +4316,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4342,7 +4342,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4418,7 +4418,7 @@
       "name": "identical_export_retry_deduplicated",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -4465,7 +4465,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4512,7 +4512,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -4574,7 +4574,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4600,7 +4600,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4671,7 +4671,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4747,7 +4747,7 @@
       "name": "missing_local_receipt_is_gap_not_other_observer_fill",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -4794,7 +4794,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4841,7 +4841,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -4903,7 +4903,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -4980,7 +4980,7 @@
       "name": "missing_context_is_explicit_join_gap",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5042,7 +5042,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5068,7 +5068,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5147,7 +5147,7 @@
       "name": "original_vote_root_conflict",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5194,7 +5194,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5241,7 +5241,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5303,7 +5303,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5329,7 +5329,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5405,7 +5405,7 @@
       "name": "immutable_proof_size_conflict",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5452,7 +5452,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5499,7 +5499,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5561,7 +5561,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5587,7 +5587,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5663,7 +5663,7 @@
       "name": "receipt_message_mismatch",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5710,7 +5710,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5757,7 +5757,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5819,7 +5819,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5845,7 +5845,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -5921,7 +5921,7 @@
       "name": "bitlist_conflict_even_if_counts_consistent",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -5968,7 +5968,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -6015,7 +6015,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -6077,7 +6077,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -6103,7 +6103,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -6179,7 +6179,7 @@
       "name": "conflicting_export_retry_key",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -6226,7 +6226,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.context",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -6273,7 +6273,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_published",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -6335,7 +6335,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_received",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -6361,7 +6361,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",
@@ -6432,7 +6432,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.3",
+          "schema_version": "eth.telemetry/0.4",
           "event_name": "pq.aggregate_processed",
           "node_id": "node-b",
           "process_id": "22222222-2222-4222-8222-222222222222",

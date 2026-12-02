@@ -258,7 +258,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     &pq_measurement::duty::committee_key(slot.as_u64(), committee, position),
                     "no_inputs",
                     "no_inputs",
-                    false,
+                    None,
                 );
             }
             trace.emit(
