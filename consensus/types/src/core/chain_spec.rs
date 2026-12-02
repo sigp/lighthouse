@@ -334,6 +334,7 @@ pub struct ChainSpec {
      * Networking Gloas
      */
     pub max_request_payloads: u64,
+    pub min_transaction_gas: u64,
 
     /*
      * Networking Heze
@@ -1054,7 +1055,8 @@ impl ChainSpec {
         self.inclusion_list_due
     }
 
-    /// Calculate the duration into a slot for a given slot component
+    /// Calculate the duration into a slot for a given slot component, rounded to the nearest
+    /// millisecond.
     pub fn compute_slot_component_duration(
         &self,
         component_basis_points: u64,
@@ -1062,6 +1064,7 @@ impl ChainSpec {
         Ok(Duration::from_millis(
             component_basis_points
                 .safe_mul(self.slot_duration_ms)?
+                .safe_add(BASIS_POINTS.safe_div(2)?)?
                 .safe_div(BASIS_POINTS)?,
         ))
     }
@@ -1308,13 +1311,13 @@ impl ChainSpec {
             /*
              * Derived time values (set by `compute_derived_values()`)
              */
-            unaggregated_attestation_due: Duration::from_millis(3999),
+            unaggregated_attestation_due: Duration::from_millis(4000),
             unaggregated_attestation_due_gloas: Duration::from_millis(3000),
             payload_due: Duration::from_millis(6000),
             payload_attestation_due: Duration::from_millis(9000),
             aggregate_attestation_due: Duration::from_millis(8000),
             aggregate_attestation_due_gloas: Duration::from_millis(6000),
-            sync_message_due: Duration::from_millis(3999),
+            sync_message_due: Duration::from_millis(4000),
             sync_message_due_gloas: Duration::from_millis(3000),
             contribution_and_proof_due: Duration::from_millis(8000),
             contribution_and_proof_due_gloas: Duration::from_millis(6000),
@@ -1486,6 +1489,7 @@ impl ChainSpec {
             .expect("calculation does not overflow"),
             gas_limit_schedule: GasLimitSchedule::default(),
             max_request_payloads: 128,
+            min_transaction_gas: 4096,
 
             /*
              * Heze hard fork params
@@ -1655,15 +1659,15 @@ impl ChainSpec {
 
             /*
              * Derived time values (set by `compute_derived_values()`)
-             * Precomputed for 6000ms slot: 3333 bps = 1999ms, 6667 bps = 4000ms
+             * Precomputed for 6000ms slot: 3333 bps = 2000ms, 6667 bps = 4000ms
              */
-            unaggregated_attestation_due: Duration::from_millis(1999),
+            unaggregated_attestation_due: Duration::from_millis(2000),
             unaggregated_attestation_due_gloas: Duration::from_millis(1500),
             payload_due: Duration::from_millis(3000),
             payload_attestation_due: Duration::from_millis(4500),
             aggregate_attestation_due: Duration::from_millis(4000),
             aggregate_attestation_due_gloas: Duration::from_millis(3000),
-            sync_message_due: Duration::from_millis(1999),
+            sync_message_due: Duration::from_millis(2000),
             sync_message_due_gloas: Duration::from_millis(1500),
             contribution_and_proof_due: Duration::from_millis(4000),
             contribution_and_proof_due_gloas: Duration::from_millis(3000),
@@ -1762,17 +1766,17 @@ impl ChainSpec {
 
             /*
              * Derived time values (set by `compute_derived_values()`)
-             * Precomputed for 5000ms slot: 3333 bps = 1666ms, 6667 bps = 3333ms
+             * Precomputed for 5000ms slot: 3333 bps = 1667ms, 6667 bps = 3334ms
              */
-            unaggregated_attestation_due: Duration::from_millis(1666),
+            unaggregated_attestation_due: Duration::from_millis(1667),
             unaggregated_attestation_due_gloas: Duration::from_millis(1250),
             payload_due: Duration::from_millis(2500),
             payload_attestation_due: Duration::from_millis(3750),
-            aggregate_attestation_due: Duration::from_millis(3333),
+            aggregate_attestation_due: Duration::from_millis(3334),
             aggregate_attestation_due_gloas: Duration::from_millis(2500),
-            sync_message_due: Duration::from_millis(1666),
+            sync_message_due: Duration::from_millis(1667),
             sync_message_due_gloas: Duration::from_millis(1250),
-            contribution_and_proof_due: Duration::from_millis(3333),
+            contribution_and_proof_due: Duration::from_millis(3334),
             contribution_and_proof_due_gloas: Duration::from_millis(2500),
             inclusion_list_due: Duration::from_millis(3750),
 
@@ -1946,6 +1950,7 @@ impl ChainSpec {
             .expect("calculation does not overflow"),
             gas_limit_schedule: GasLimitSchedule::default(),
             max_request_payloads: 128,
+            min_transaction_gas: 4096,
 
             /*
              * Heze hard fork params
@@ -2494,6 +2499,9 @@ pub struct Config {
     #[serde(default = "default_max_request_payloads")]
     #[serde(with = "serde_utils::quoted_u64")]
     max_request_payloads: u64,
+    #[serde(default = "default_min_transaction_gas")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    min_transaction_gas: u64,
     #[serde(default = "GasLimitSchedule::default")]
     #[serde(skip_serializing_if = "GasLimitSchedule::skip_serializing")]
     pub gas_limit_schedule: GasLimitSchedule,
@@ -2871,6 +2879,10 @@ fn default_max_request_payloads() -> u64 {
     128
 }
 
+fn default_min_transaction_gas() -> u64 {
+    4096
+}
+
 impl Default for Config {
     fn default() -> Self {
         let chain_spec = MainnetEthSpec::default_spec();
@@ -3065,6 +3077,7 @@ impl Config {
             max_request_inclusion_list: spec.max_request_inclusion_list,
             min_slots_for_inclusion_lists_requests: spec.min_slots_for_inclusion_lists_requests,
             max_request_payloads: spec.max_request_payloads,
+            min_transaction_gas: spec.min_transaction_gas,
             consolidation_churn_limit_quotient: spec.consolidation_churn_limit_quotient,
             max_per_epoch_activation_churn_limit_gloas: spec
                 .max_per_epoch_activation_churn_limit_gloas,
@@ -3181,6 +3194,7 @@ impl Config {
             max_request_inclusion_list,
             min_slots_for_inclusion_lists_requests,
             max_request_payloads,
+            min_transaction_gas,
             ref gas_limit_schedule,
         } = self;
 
@@ -3335,6 +3349,7 @@ impl Config {
             max_request_inclusion_list,
             min_slots_for_inclusion_lists_requests,
             max_request_payloads,
+            min_transaction_gas,
 
             ..chain_spec.clone()
         };
@@ -4381,7 +4396,7 @@ mod yaml_tests {
 
         // Test unaggregated attestation (3333 bps = 33.33% of 12s = 4s)
         let unagg_due = spec.unaggregated_attestation_due;
-        assert_eq!(unagg_due, Duration::from_millis(3999)); // 12000 * 3333 / 10000
+        assert_eq!(unagg_due, Duration::from_millis(4000)); // 12000 * 3333 / 10000, rounded
 
         // Test aggregate attestation (6667 bps = 66.67% of 12s = 8s)
         let agg_due = spec.get_aggregate_attestation_due::<MainnetEthSpec>(Slot::new(0));
@@ -4389,7 +4404,7 @@ mod yaml_tests {
 
         // Test sync message (3333 bps = 33.33% of 12s = 4s)
         let sync_msg_due = spec.get_sync_message_due::<MainnetEthSpec>(Slot::new(0));
-        assert_eq!(sync_msg_due, Duration::from_millis(3999)); // 12000 * 3333 / 10000
+        assert_eq!(sync_msg_due, Duration::from_millis(4000)); // 12000 * 3333 / 10000, rounded
 
         // Test contribution message (6667 bps = 66.67% of 12s = 8s)
         let contribution_due = spec.get_contribution_message_due::<MainnetEthSpec>(Slot::new(0));
@@ -4428,7 +4443,7 @@ mod yaml_tests {
         custom_spec.attestation_due_bps = 3333;
         let custom_spec = custom_spec.compute_derived_values::<MainnetEthSpec>();
         let gnosis_due = custom_spec.unaggregated_attestation_due;
-        assert_eq!(gnosis_due, Duration::from_millis(1666)); // 5000 * 3333 / 10000
+        assert_eq!(gnosis_due, Duration::from_millis(1667)); // 5000 * 3333 / 10000, rounded
 
         // Test with very small slot duration
         let mut custom_spec = custom_spec;
@@ -4507,7 +4522,7 @@ mod yaml_tests {
 
         assert_eq!(
             spec.get_attestation_due::<E>(first_gloas_slot - 1),
-            Duration::from_millis(3999)
+            Duration::from_millis(4000)
         );
         assert_eq!(
             spec.get_attestation_due::<E>(first_gloas_slot),
@@ -4555,7 +4570,7 @@ mod yaml_tests {
 
         assert_eq!(
             spec.get_sync_message_due::<E>(first_gloas_slot - 1),
-            Duration::from_millis(3999)
+            Duration::from_millis(4000)
         );
         assert_eq!(
             spec.get_sync_message_due::<E>(first_gloas_slot),
@@ -4598,7 +4613,7 @@ mod yaml_tests {
         let mainnet = ChainSpec::mainnet();
         assert_eq!(
             mainnet.unaggregated_attestation_due,
-            Duration::from_millis(3999)
+            Duration::from_millis(4000)
         );
         assert_eq!(
             mainnet.get_aggregate_attestation_due::<MainnetEthSpec>(Slot::new(0)),
@@ -4606,7 +4621,7 @@ mod yaml_tests {
         );
         assert_eq!(
             mainnet.get_sync_message_due::<MainnetEthSpec>(Slot::new(0)),
-            Duration::from_millis(3999)
+            Duration::from_millis(4000)
         );
         assert_eq!(
             mainnet.get_contribution_message_due::<MainnetEthSpec>(Slot::new(0)),
@@ -4640,11 +4655,11 @@ mod yaml_tests {
             Duration::from_millis(6000)
         );
 
-        // Minimal spec: 6000ms slots, 3333 bps = 1999ms, 6667 bps = 4000ms
+        // Minimal spec: 6000ms slots, 3333 bps = 2000ms, 6667 bps = 4000ms
         let minimal = ChainSpec::minimal();
         assert_eq!(
             minimal.unaggregated_attestation_due,
-            Duration::from_millis(1999)
+            Duration::from_millis(2000)
         );
         assert_eq!(
             minimal.get_aggregate_attestation_due::<MainnetEthSpec>(Slot::new(0)),
@@ -4652,7 +4667,7 @@ mod yaml_tests {
         );
         assert_eq!(
             minimal.get_sync_message_due::<MainnetEthSpec>(Slot::new(0)),
-            Duration::from_millis(1999)
+            Duration::from_millis(2000)
         );
         assert_eq!(
             minimal.get_contribution_message_due::<MainnetEthSpec>(Slot::new(0)),
@@ -4685,23 +4700,23 @@ mod yaml_tests {
             Duration::from_millis(3000)
         );
 
-        // Gnosis spec: 5000ms slots, 3333 bps = 1666ms, 6667 bps = 3333ms
+        // Gnosis spec: 5000ms slots, 3333 bps = 1667ms, 6667 bps = 3334ms
         let gnosis = ChainSpec::gnosis();
         assert_eq!(
             gnosis.unaggregated_attestation_due,
-            Duration::from_millis(1666)
+            Duration::from_millis(1667)
         );
         assert_eq!(
             gnosis.get_aggregate_attestation_due::<MainnetEthSpec>(Slot::new(0)),
-            Duration::from_millis(3333)
+            Duration::from_millis(3334)
         );
         assert_eq!(
             gnosis.get_sync_message_due::<MainnetEthSpec>(Slot::new(0)),
-            Duration::from_millis(1666)
+            Duration::from_millis(1667)
         );
         assert_eq!(
             gnosis.get_contribution_message_due::<MainnetEthSpec>(Slot::new(0)),
-            Duration::from_millis(3333)
+            Duration::from_millis(3334)
         );
         // Gnosis payload due: 5000ms slots, 5000 bps = 2500ms
         assert_eq!(gnosis.get_payload_due(), Duration::from_millis(2500));
