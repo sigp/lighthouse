@@ -192,13 +192,20 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         let prev_light_client_update =
             self.get_light_client_update(&store, sync_period, chain_spec)?;
 
-        let should_persist_light_client_update =
-            if let Some(prev_light_client_update) = prev_light_client_update {
-                prev_light_client_update
-                    .is_better_light_client_update(&new_light_client_update, chain_spec)?
-            } else {
-                true
-            };
+        // Spec: LightClientUpdate are only considered if the attested header and the signature
+        // slot are in the same sync committee period
+        let attested_period = attested_slot
+            .epoch(T::EthSpec::slots_per_epoch())
+            .sync_committee_period(chain_spec)?;
+
+        let should_persist_light_client_update = if attested_period != sync_period {
+            false
+        } else if let Some(prev_light_client_update) = prev_light_client_update {
+            prev_light_client_update
+                .is_better_light_client_update(&new_light_client_update, chain_spec)?
+        } else {
+            true
+        };
 
         if should_persist_light_client_update {
             store.store_light_client_update(sync_period, &new_light_client_update)?;
