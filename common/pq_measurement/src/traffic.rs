@@ -49,10 +49,10 @@ pub enum Direction {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Counts {
-    payload_bytes: u64,
-    message_copies: u64,
-    lost: bool,
+pub(super) struct Counts {
+    pub(super) payload_bytes: u64,
+    pub(super) message_copies: u64,
+    pub(super) lost: bool,
 }
 
 impl Counts {
@@ -81,12 +81,12 @@ impl Counts {
 
 /// One topic/one second. All storage has a fixed bound independent of message volume.
 pub struct Window {
-    topic: String,
-    start: Point,
-    rx_scope: Scope,
-    tx_scope: Scope,
-    rx: [Counts; 10],
-    tx: [Counts; 10],
+    pub(super) topic: String,
+    pub(super) start: Point,
+    pub(super) rx_scope: Scope,
+    pub(super) tx_scope: Scope,
+    pub(super) rx: [Counts; 10],
+    pub(super) tx: [Counts; 10],
 }
 
 impl Window {

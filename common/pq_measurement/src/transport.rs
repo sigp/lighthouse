@@ -172,7 +172,9 @@ fn sdk_record(logger: &SdkLogger, record: &Record) -> SdkLogRecord {
     );
     if let Some(data) = record.data.as_object() {
         for (key, v) in data {
-            let prefix = if record.event_name.starts_with("eth.cl.") {
+            let prefix = if record.event_name.starts_with("eth.cl.traffic") {
+                "eth.cl.traffic"
+            } else if record.event_name.starts_with("eth.cl.") {
                 "eth.cl"
             } else {
                 "pq"
@@ -264,12 +266,18 @@ async fn flush(
                 }
             }
         }
-        let cl_family = context
-            .0
-            .event_name()
-            .is_some_and(|name| name.starts_with("eth.cl."));
+        let family = |name: &str| {
+            if name.starts_with("eth.cl.traffic") {
+                2
+            } else if name.starts_with("eth.cl.") {
+                1
+            } else {
+                0
+            }
+        };
+        let context_family = context.0.event_name().map(family).unwrap_or(0);
         for (name, ready) in EVENT_NAMES.iter().zip(available.iter_mut()) {
-            if name.starts_with("eth.cl.") == cl_family {
+            if family(name) == context_family {
                 *ready = context_available;
             }
         }
@@ -319,12 +327,46 @@ async fn flush(
         }
     }
 }
+// One immutable traffic context, learned when the network observer starts after the recorder.
+// Periodic announcements have fresh sequence IDs; replaced unacknowledged announcements are losses.
+fn receive_record(
+    record: Entry,
+    contexts: &mut Vec<Entry>,
+    states: &mut Vec<ContextExport>,
+    batch: &mut Vec<Entry>,
+    health: &Health,
+) {
+    if record.0.event_name() != Some("eth.cl.traffic_context") {
+        batch.push(record);
+        return;
+    }
+    if let Some(index) = contexts
+        .iter()
+        .position(|c| c.0.event_name() == Some("eth.cl.traffic_context"))
+    {
+        if states.get(index).is_some_and(|s| !s.acknowledged)
+            && let Some(family) = EVENT_NAMES
+                .iter()
+                .position(|n| *n == "eth.cl.traffic_context")
+        {
+            health.dropped(family, 1);
+        }
+        if let (Some(context), Some(state)) = (contexts.get_mut(index), states.get_mut(index)) {
+            *context = record;
+            *state = ContextExport::default();
+        }
+    } else {
+        contexts.push(record);
+        states.push(ContextExport::default());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     mut exporter: Exporter,
     config: Config,
     mut receiver: mpsc::Receiver<Entry>,
-    contexts: Vec<Entry>,
+    mut contexts: Vec<Entry>,
     health: Arc<Health>,
     stop: Arc<Notify>,
     finished: Arc<Notify>,
@@ -337,12 +379,23 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             _=stop.notified()=>{receiver.close();break},
-            record=receiver.recv()=>match record {Some(record)=>{batch.push(record);if batch.len()>=config.batch_size {flush(&mut exporter,&contexts,&mut batch,&health,&mut context_exports).await}},None=>break},
+            record=receiver.recv()=>match record {
+                Some(record)=>{
+                    receive_record(record,&mut contexts,&mut context_exports,&mut batch,&health);
+                    if batch.len()>=config.batch_size {flush(&mut exporter,&contexts,&mut batch,&health,&mut context_exports).await}
+                },None=>break
+            },
             _=interval.tick()=>{flush(&mut exporter,&contexts,&mut batch,&health,&mut context_exports).await;}
         }
     }
     while let Some(record) = receiver.recv().await {
-        batch.push(record);
+        receive_record(
+            record,
+            &mut contexts,
+            &mut context_exports,
+            &mut batch,
+            &health,
+        );
         if batch.len() >= config.batch_size {
             flush(
                 &mut exporter,

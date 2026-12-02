@@ -6,14 +6,17 @@ use std::time::Duration;
 /// Validate the common family selector without reading environment or enabling any signal.
 /// Duplicate selectors within one list are idempotent; empty/unknown selectors are errors.
 pub fn event_families(value: &str) -> Result<String, String> {
-    if value.split(',').all(|family| matches!(family, "pq" | "cl")) {
-        Ok(["pq", "cl"]
+    if value
+        .split(',')
+        .all(|family| matches!(family, "pq" | "cl" | "bandwidth"))
+    {
+        Ok(["pq", "cl", "bandwidth"]
             .into_iter()
             .filter(|family| value.split(',').any(|v| v == *family))
             .collect::<Vec<_>>()
             .join(","))
     } else {
-        Err("--telemetry-events accepts pq,cl (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
+        Err("--telemetry-events accepts pq,cl,bandwidth (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
     }
 }
 
@@ -38,6 +41,7 @@ pub fn start(
         true,
         false,
         false,
+        false,
     )
 }
 
@@ -52,6 +56,7 @@ pub fn start_families(
     prover: Option<(&str, Option<usize>)>,
     pq_enabled: bool,
     cl_enabled: bool,
+    bandwidth_enabled: bool,
     execution_enabled: bool,
 ) -> Result<(), String> {
     let bn = role == "bn";
@@ -60,6 +65,17 @@ pub fn start_families(
         tracing::warn!(
             "Ignoring configured service.instance.id for telemetry events; a fresh process UUID is required"
         );
+    }
+    if bandwidth_enabled {
+        for key in ["eth.deployment.ref", "eth.subscription_config.ref"] {
+            if let Some(value) = settings.resources.get(key)
+                && (value.is_empty() || value.len() > 256)
+            {
+                return Err(format!(
+                    "{key} must contain 1..256 bytes for bandwidth telemetry"
+                ));
+            }
+        }
     }
     let node_id = &settings.node_id;
     let mut data = json!({
@@ -115,6 +131,14 @@ pub fn start_families(
     let mut config = Config::from_settings(settings, format!("lighthouse-{role}"), data)?;
     config.pq_enabled = pq_enabled;
     config.cl_context_data = cl_context;
+    config.bandwidth_context_data = bandwidth_enabled.then(|| json!({
+        "network":network, "genesis_validators_root":genesis_root,
+        "genesis_time_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
+        "slot_duration_ns":slot_duration.as_nanos().to_string(), "client_version":if client_commit.is_empty(){"unknown"}else{client_commit},
+        "network_library_revision":"e132621dab1ee41f29f2b98e155d210b4bc7a54c", "instrumentation_revision":"lighthouse bandwidth registry0.7.0",
+        "deployment_ref": config.settings.resources.get("eth.deployment.ref").map(String::as_str).unwrap_or("unknown"),
+        "subscription_config_ref":config.settings.resources.get("eth.subscription_config.ref").map(String::as_str).unwrap_or("unknown")
+    }));
     let recorder = Recorder::start(config)?;
     install_global(recorder)
         .map_err(|_| "measurement recorder already initialized in this process".to_owned())?;
@@ -161,6 +185,11 @@ mod tests {
 
     #[test]
     fn event_family_selection_is_explicit_and_bounded() {
+        assert_eq!(
+            event_families("bandwidth,pq,cl,bandwidth").unwrap(),
+            "pq,cl,bandwidth"
+        );
+        assert_eq!(event_families("bandwidth").unwrap(), "bandwidth");
         assert_eq!(event_families("pq").unwrap(), "pq");
         assert_eq!(event_families("pq,pq").unwrap(), "pq");
         assert_eq!(event_families("cl").unwrap(), "cl");

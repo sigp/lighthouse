@@ -167,7 +167,7 @@ impl Config {
         if let Some(families) = &validator_client_config.telemetry_events {
             if pq_measurement::client::event_families(families)? != "pq" {
                 return Err(
-                    "cl events are emitted by the beacon node; use --telemetry-events=cl on the BN"
+                    "cl and bandwidth events are emitted by the beacon node; enable those profiles on the BN"
                         .into(),
                 );
             }

@@ -283,7 +283,8 @@ impl<E: EthSpec> Network<E> {
 
         let local_peer_id = network_globals.local_peer_id();
 
-        let pq_traffic = pq_traffic::PqTraffic::new(&ctx.chain_spec, &ctx.fork_context)?;
+        let pq_traffic =
+            pq_traffic::PqTraffic::new::<E>(&ctx.chain_spec, &ctx.fork_context, &config)?;
 
         let (gossipsub, update_gossipsub_scores) = {
             let thresholds = lighthouse_gossip_thresholds();
@@ -362,6 +363,9 @@ impl<E: EthSpec> Network<E> {
 
             if let Some(traffic) = &pq_traffic {
                 gossipsub = gossipsub.with_payload_observer(traffic.observer());
+                if traffic.has_bandwidth() {
+                    gossipsub = gossipsub.with_partial_payload_observer(traffic.partial_observer());
+                }
             }
 
             // If metrics are enabled for libp2p build the configuration

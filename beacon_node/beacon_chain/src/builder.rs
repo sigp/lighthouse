@@ -1015,7 +1015,10 @@ where
             canonical_head.cached_head(),
             &self.spec,
         )?;
-        if self.chain_config.telemetry_events || self.chain_config.telemetry_cl {
+        if self.chain_config.telemetry_events
+            || self.chain_config.telemetry_cl
+            || self.chain_config.telemetry_bandwidth
+        {
             let prover = self
                 .chain_config
                 .pq_prover
@@ -1036,6 +1039,7 @@ where
                 prover,
                 self.chain_config.telemetry_events,
                 self.chain_config.telemetry_cl,
+                self.chain_config.telemetry_bandwidth,
                 self.execution_layer.is_some(),
             )?;
         }

@@ -2,6 +2,7 @@
 //! OpenTelemetry global provider. Hooks capture clocks before building their JSON body and use
 //! `try_send`; collector connectivity never lies on the duty execution path.
 
+pub mod bandwidth;
 pub mod cl;
 pub mod client;
 pub mod duty;
@@ -25,7 +26,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.3";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 15] = [
+pub const EVENT_NAMES: [&str; 17] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
@@ -41,6 +42,8 @@ pub const EVENT_NAMES: [&str; 15] = [
     "eth.cl.object_received",
     "eth.cl.object_processed",
     "eth.cl.object_stage",
+    "eth.cl.traffic_context",
+    "eth.cl.traffic",
 ];
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
@@ -169,6 +172,7 @@ pub struct Config {
     pub context_data: Value,
     pub pq_enabled: bool,
     pub cl_context_data: Option<Value>,
+    pub bandwidth_context_data: Option<Value>,
     pub settings: ExportSettings,
     pub queue_capacity: usize,
     pub batch_size: usize,
@@ -204,6 +208,7 @@ impl Config {
             context_data,
             pq_enabled: true,
             cl_context_data: None,
+            bandwidth_context_data: None,
             export_timeout: settings.timeout,
             settings,
             queue_capacity: 2048,
@@ -344,6 +349,7 @@ pub struct Recorder {
     context_id: String,
     pq_enabled: bool,
     cl_context_id: Option<String>,
+    bandwidth_context_data: Option<Value>,
     origin: Instant,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
@@ -380,6 +386,7 @@ impl Recorder {
                 .cl_context_data
                 .as_ref()
                 .map(|_| format!("{}-cl", config.context_id)),
+            bandwidth_context_data: config.bandwidth_context_data.clone(),
             origin: Instant::now(),
             next_seq: AtomicU64::new(0),
             next_ref: AtomicU64::new(0),
@@ -493,7 +500,10 @@ impl Recorder {
     /// Assign a logical record identity before attempting bounded admission. False means lost.
     pub fn emit(&self, event_name: &'static str, at: &Point, mode: Mode, data: Value) -> bool {
         if (event_name.starts_with("pq.") && !self.pq_enabled)
-            || (event_name.starts_with("eth.cl.") && self.cl_context_id.is_none())
+            || (event_name.starts_with("eth.cl.traffic") && self.bandwidth_context_data.is_none())
+            || (event_name.starts_with("eth.cl.")
+                && !event_name.starts_with("eth.cl.traffic")
+                && self.cl_context_id.is_none())
         {
             return false;
         }
@@ -513,7 +523,14 @@ impl Recorder {
         if self.stopped.load(Ordering::Relaxed)
             || at.unix_ns.parse::<u64>().is_err()
             || at.process_id != self.process_id
-            || !valid_body(&data, self.max_record_bytes)
+            || !valid_body(
+                &data,
+                if event_name == "eth.cl.traffic" {
+                    self.max_record_bytes.max(262_144)
+                } else {
+                    self.max_record_bytes
+                },
+            )
         {
             self.health.dropped(index, 1);
             return false;
@@ -539,7 +556,9 @@ impl Recorder {
             service_name: self.service_name.clone(),
             process_id: self.process_id.clone(),
             event_seq,
-            context_id: if event_name.starts_with("eth.cl.") {
+            context_id: if event_name.starts_with("eth.cl.traffic") {
+                format!("{}-traffic", self.context_id)
+            } else if event_name.starts_with("eth.cl.") {
                 self.cl_context_id.clone().unwrap_or_default()
             } else {
                 self.context_id.clone()
@@ -667,4 +686,9 @@ fn valid_body(value: &Value, budget: usize) -> bool {
     }
     let mut remaining = budget;
     value.is_object() && visit(value, &mut remaining, 0)
+}
+
+/// Recorder selected for the independent bandwidth profile.
+pub fn bandwidth_global() -> Option<&'static Arc<Recorder>> {
+    GLOBAL.get().filter(|r| r.bandwidth_context_data.is_some())
 }

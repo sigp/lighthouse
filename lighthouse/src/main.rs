@@ -854,7 +854,10 @@ fn run<E: EthSpec>(
                 return Ok(());
             }
 
-            if config.chain.telemetry_events || config.chain.telemetry_cl {
+            if config.chain.telemetry_events
+                || config.chain.telemetry_cl
+                || config.chain.telemetry_bandwidth
+            {
                 let tracker = task_executor::TaskTracker::new();
                 context.executor = context.executor.with_task_tracker(tracker.clone());
                 measurement_tasks = Some(tracker);
@@ -905,6 +908,7 @@ fn run<E: EthSpec>(
                 pq_measurement::cl::shutdown();
                 let exporter_finished = match pq_measurement::global()
                     .or_else(pq_measurement::cl_global)
+                    .or_else(pq_measurement::bandwidth_global)
                 {
                     Some(recorder) => recorder.shutdown(std::time::Duration::from_secs(3)).await,
                     None => true, // Startup may have been interrupted before recorder installation.

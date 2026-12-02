@@ -230,3 +230,57 @@ optimistic envelope import, subsequent VALID and rejected EL results. This is an
 integration harness, not evidence of a deployed devnet canary. The cache acceptance
 test is ignored by the general unit suite because it installs that same process-wide
 observer and must run in isolation.
+
+## Optional bandwidth profile
+
+On the beacon node, select `--telemetry-events=bandwidth` or
+`--telemetry-events=pq,cl,bandwidth`. The bandwidth profile uses the same OTLP Logs
+settings and process identity, without enabling tracing, observer experiments or
+additional subnet subscriptions. Validator clients reject `cl` and `bandwidth`.
+Deploy receiver support for registry 0.7.0 before enablement; older receivers may
+acknowledge and discard unknown events.
+
+The profile emits `eth.cl.traffic_context` and `eth.cl.traffic` using the
+`eth.cl.traffic.*` attribute prefix. Six fixed complete-message categories cover
+attestations, aggregates, blocks, envelopes, DA and other recognized CL gossip.
+When partial columns are configured, two more descriptors count actual partial
+body and metadata fields. Empty bodies do not count as fragment units;
+empty-but-present metadata does. Reassembly does not invent complete received
+copies. The Rust libp2p dependency supplies pre-filter decoder callbacks and
+successful per-peer queue-acceptance callbacks; failed queue admission contributes
+nothing, and later expiration does not subtract accepted copies.
+
+These are encoded payload-copy bytes, not NIC bytes or physical transmission
+rate. Control/RPC/framing/encryption traffic is outside this profile. The topic
+allowlist comes from configured fork/subnet grammar, is built once, and is
+searched without per-copy allocations. No arbitrary remote topic creates a
+series. There is no telemetry-only hashing, encoding, compression or decoding.
+
+Ten 100 ms buckets form each one-second record. The network task owns callbacks
+and timer drains; callback work only updates fixed numeric arrays under a
+nonblocking try-lock. One paired observer-start UTC/monotonic anchor is retained.
+Long missed intervals, contention and counter overflow produce explicit missing
+values, not surviving partial totals. Eight completed windows are retained;
+shutdown emits only completed windows and counts the incomplete window as lost.
+Record construction/export happen after releasing the numeric lock. Existing
+bounded exporter queues and partial-success accounting apply. The conservative
+SDK-object admission budget is 256 KiB for the nested traffic event only; existing
+PQ/CL record budgets remain unchanged. This is a memory accounting bound, not a
+claimed encoded record size or measured overhead budget.
+
+When PQ and bandwidth are both enabled, the same callback, window origin and
+loss state produce legacy aggregate mirrors. New counts are decimal uint64;
+legacy values exceeding the old safe-integer range become missing. If configured
+non-PQ aggregate topics make the scopes different, context explicitly says
+`not_comparable`. Never add legacy and new aggregate totals. Use the published
+profile's canonical-source precedence and context/chain checks.
+
+Traffic configuration is immutable for this network-service lifetime. Configured
+future forks are included in the initial mapping; changing static networking
+configuration requires node restart. Deployment/subscription references (`eth.deployment.ref` and
+`eth.subscription_config.ref` in `OTEL_RESOURCE_ATTRIBUTES`) default to `unknown` and must not be treated as complete cohort metadata. Brakebear
+interface/shaper/queue collection is separate and joins by deployment node/host
+and time, not by a fabricated shared process ID.
+
+Published contract:
+<https://github.com/ethDreamer/pq-measurement-spec/blob/main/BANDWIDTH.md>.

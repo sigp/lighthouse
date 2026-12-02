@@ -828,6 +828,7 @@ pub fn get_config<E: EthSpec>(
     if let Some(families) = cli_args.get_one::<String>("telemetry-events") {
         let selected = pq_measurement::client::event_families(families)?;
         pq_measurement::Config::validate_env("lighthouse-bn")?;
+        client_config.chain.telemetry_bandwidth = selected.split(',').any(|v| v == "bandwidth");
         client_config.chain.telemetry_events = selected.split(',').any(|v| v == "pq");
         client_config.chain.telemetry_cl = selected.split(',').any(|v| v == "cl");
     }

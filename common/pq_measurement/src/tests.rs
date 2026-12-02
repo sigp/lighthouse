@@ -37,7 +37,7 @@ fn examples() -> Vec<Record> {
     );
     records
 }
-fn config(endpoint: &str) -> Config {
+pub(crate) fn config(endpoint: &str) -> Config {
     let mut c = Config::new(
         endpoint,
         "test-node",
@@ -91,7 +91,7 @@ pub(crate) fn reconstruct(request: &ExportLogsServiceRequest) -> Vec<Value> {
         resource.scope_logs.iter().flat_map(move |scope| scope.log_records.iter().map(move |record| {
             assert!(record.trace_id.is_empty());assert!(record.span_id.is_empty());
             assert!(record.body.is_none());assert_eq!(record.severity_number,9);assert!(record.severity_text.is_empty());
-            let data:serde_json::Map<String,Value>=record.attributes.iter().filter_map(|attribute|attribute.key.strip_prefix(if record.event_name.starts_with("eth.cl."){ "eth.cl." }else{ "pq." }).map(|name|(name.to_owned(),json_value(attribute.value.as_ref().unwrap())))).collect();
+            let data:serde_json::Map<String,Value>=record.attributes.iter().filter_map(|attribute|attribute.key.strip_prefix(if record.event_name.starts_with("eth.cl.traffic"){ "eth.cl.traffic." }else if record.event_name.starts_with("eth.cl."){ "eth.cl." }else{ "pq." }).map(|name|(name.to_owned(),json_value(attribute.value.as_ref().unwrap())))).collect();
             let normalized=json!({"schema_version":attribute(&record.attributes,"eth.telemetry.schema_version"),
                 "event_name":record.event_name,"node_id":attribute(attrs,"eth.node.id"),"service_name":attribute(attrs,"service.name"),"process_id":attribute(attrs,"service.instance.id"),
                 "event_seq":attribute(&record.attributes,"eth.telemetry.event_seq"),"context_id":attribute(&record.attributes,"eth.telemetry.context_id"),
@@ -263,7 +263,7 @@ async fn identities_restart_and_invalid_records_leave_sequence_gaps() {
 }
 
 #[derive(Default)]
-struct Collector {
+pub(crate) struct Collector {
     requests: Mutex<Vec<ExportLogsServiceRequest>>,
     metadata: Mutex<Vec<tonic::metadata::MetadataMap>>,
     fail: AtomicBool,
@@ -372,7 +372,7 @@ impl LogsService for CollectorService {
     }
 }
 
-async fn collector() -> (String, Arc<Collector>, tokio::sync::oneshot::Sender<()>) {
+pub(crate) async fn collector() -> (String, Arc<Collector>, tokio::sync::oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let service = Arc::new(Collector::default());
@@ -677,7 +677,7 @@ async fn wait_until(condition: impl Fn() -> bool) {
     .expect("collector condition timed out");
 }
 
-fn collector_records(collector: &Collector) -> Vec<Value> {
+pub(crate) fn collector_records(collector: &Collector) -> Vec<Value> {
     collector
         .requests
         .lock()
@@ -1898,4 +1898,66 @@ fn cl_published_examples_keep_lossless_wire_types() {
             vec![serde_json::to_value(&record).unwrap()]
         );
     }
+}
+
+#[tokio::test]
+async fn bandwidth_context_rejection_isolated_from_pq_and_cl() {
+    let (endpoint, sink, stop) = collector().await;
+    let mut cfg = config(&endpoint);
+    cfg.bandwidth_context_data = Some(json!({}));
+    cfg.cl_context_data = Some(crate::cl::context(
+        &format!("0x{:064x}", 1),
+        0,
+        Duration::from_secs(12),
+        "test",
+        "test-node",
+        true,
+    ));
+    sink.set_reply(
+        "eth.cl.traffic_context",
+        CollectorReply::Partial(1, "test rejection"),
+    );
+    let recorder = Recorder::start(cfg).unwrap();
+    recorder.emit(
+        "eth.cl.traffic_context",
+        &recorder.point(),
+        Mode::Production,
+        json!({"transport_test":true}),
+    );
+    recorder.emit(
+        "eth.cl.traffic",
+        &recorder.point(),
+        Mode::Production,
+        json!({"transport_test":true}),
+    );
+    recorder.emit(
+        "pq.aggregate_received",
+        &recorder.point(),
+        Mode::Production,
+        json!({"transport_test":true}),
+    );
+    recorder.emit(
+        "eth.cl.object_received",
+        &recorder.point(),
+        Mode::Production,
+        json!({"transport_test":true}),
+    );
+    wait_until(|| family(&recorder, "eth.cl.traffic").dropped == 1).await;
+    assert_eq!(family(&recorder, "pq.aggregate_received").dropped, 0);
+    assert_eq!(family(&recorder, "eth.cl.object_received").dropped, 0);
+    sink.set_reply("eth.cl.traffic_context", CollectorReply::Full);
+    recorder.emit(
+        "eth.cl.traffic",
+        &recorder.point(),
+        Mode::Production,
+        json!({"transport_test":true}),
+    );
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    assert_eq!(family(&recorder, "eth.cl.traffic").export_unconfirmed, 1);
+    assert_eq!(family(&recorder, "eth.cl.traffic_context").generated, 1);
+    assert_eq!(
+        family(&recorder, "eth.cl.traffic_context").export_unconfirmed,
+        1
+    );
+    let _ = stop.send(());
 }
