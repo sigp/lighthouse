@@ -49,6 +49,8 @@ macro_rules! easy_from_to {
 
 #[derive(Debug)]
 pub enum BeaconChainError {
+    /// A Heze envelope reached the execution layer without omission claims.
+    MissingOmissionClaims,
     InsufficientValidators,
     UnableToReadSlot,
     UnableToComputeTimeAtSlot,

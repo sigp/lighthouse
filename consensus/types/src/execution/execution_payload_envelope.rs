@@ -15,18 +15,14 @@ const GLOAS_FIXED_LEN: usize = 2 * BYTES_PER_LENGTH_OFFSET + 8 + 32 + 32;
 const HEZE_FIXED_LEN: usize = GLOAS_FIXED_LEN + BYTES_PER_LENGTH_OFFSET;
 
 /// The packed `active_fields` of the Gloas envelope progressive container (5 active fields).
-const GLOAS_ACTIVE_FIELDS: [u8; 32] = packed_active_fields(5);
+const GLOAS_ACTIVE_FIELDS: [u8; 32] = active_fields_chunk(0b0001_1111);
 /// The packed `active_fields` of the Heze envelope progressive container (6 active fields).
-const HEZE_ACTIVE_FIELDS: [u8; 32] = packed_active_fields(6);
+const HEZE_ACTIVE_FIELDS: [u8; 32] = active_fields_chunk(0b0011_1111);
 
-const fn packed_active_fields(count: usize) -> [u8; 32] {
-    let mut packed = [0; 32];
-    let mut i = 0;
-    while i < count {
-        packed[i / 8] |= 1 << (i % 8);
-        i += 1;
-    }
-    packed
+const fn active_fields_chunk(first_byte: u8) -> [u8; 32] {
+    let mut chunk = [0; 32];
+    chunk[0] = first_byte;
+    chunk
 }
 
 /// The execution payload envelope.

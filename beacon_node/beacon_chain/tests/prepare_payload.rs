@@ -1060,11 +1060,7 @@ async fn prepare_payload_around_heze_boundary(prepare_slot: Slot, heze_fork_epoc
         assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V4);
         let _attributes: JsonPayloadAttributesV4 =
             serde_json::from_value(payload_attributes_json.clone()).unwrap();
-        assert!(
-            payload_attributes_json
-                .get("inclusionListTransactions")
-                .is_none()
-        );
+        assert!(payload_attributes_json.get("inclusionLists").is_none());
     }
 
     // The cached payload attributes must use the matching variant
@@ -1080,8 +1076,6 @@ async fn prepare_payload_around_heze_boundary(prepare_slot: Slot, heze_fork_epoc
     }
 }
 
-/// Store one inclusion list for `slot`, holding `transactions`, from the first member of the
-/// inclusion list committee that the chain resolves for `head_root`
 /// Asserts `inclusion_lists` holds one element per inclusion list committee member, and that every
 /// non-empty one is `transactions`, the single seeded inclusion list. The seeding validator may hold
 /// several committee positions. Empty `transactions` means every element is empty.
@@ -1117,6 +1111,8 @@ fn json_inclusion_lists(attributes: &JsonPayloadAttributesV5) -> Vec<Progressive
         .collect()
 }
 
+/// Store one inclusion list for `slot`, holding `transactions`, from the first member of the
+/// inclusion list committee that the chain resolves for `head_root`
 fn seed_inclusion_list(
     harness: &TestHarness,
     head_root: Hash256,
