@@ -12,12 +12,13 @@ use ssz_types::ProgressiveVariableList;
 use state_processing::genesis::genesis_block;
 use store::{HotColdDB, StoreConfig, StoreOp};
 use types::{
-    Address, BuilderExitRequest, ChainSpec, Checkpoint, Domain, Epoch, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadBidGloas, ExecutionPayloadBidHeze, ExecutionPayloadBidRef,
-    ExecutionPayloadEnvelope, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ForkName,
-    Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    Address, BeaconState, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint,
+    Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBidGloas, ExecutionPayloadBidHeze,
+    ExecutionPayloadBidRef, ExecutionPayloadEnvelope, ExecutionPayloadHeader,
+    ExecutionPayloadHeaderFulu, ForkName, Hash256, ProposerPreferences, SignedBeaconBlock,
+    SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -186,6 +187,8 @@ impl TestContext {
             Duration::from_secs(0),
             spec.get_slot_duration(),
         );
+        // Bids for slot 1 are valid from the payload attestation deadline of slot 0.
+        slot_clock.set_current_time(spec.get_payload_attestation_due());
 
         Self {
             canonical_head,
@@ -418,7 +421,7 @@ fn no_proposer_preferences_for_slot() {
 }
 
 #[test]
-fn builder_already_seen_for_slot() {
+fn builder_bid_limit_reached() {
     if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
         return;
     }
@@ -427,20 +430,69 @@ fn builder_already_seen_for_slot() {
     let slot = Slot::new(1);
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
-    let bid = ctx.make_signed_bid(slot, 0, Address::ZERO, 30_000_000, 100, Hash256::ZERO);
-    let verified = GossipVerifiedPayloadBid {
-        signed_bid: bid.clone(),
+    let make_bid = |value| {
+        ctx.sign_bid(ExecutionPayloadBidGloas {
+            slot,
+            builder_index: 0,
+            fee_recipient: Address::ZERO,
+            gas_limit: 30_000_000,
+            value,
+            parent_block_root: ctx.genesis_block_root,
+            parent_block_hash: ctx.execution_parent_hash(),
+            prev_randao: ctx.expected_prev_randao(),
+            ..ExecutionPayloadBidGloas::default()
+        })
     };
-    ctx.bid_cache.observe_bid(verified);
 
-    let result = GossipVerifiedPayloadBid::new(bid, &gossip);
+    // A 2 ETH builder may submit two bids for the same slot and parent.
+    for value in [1, 2] {
+        let result = GossipVerifiedPayloadBid::new(make_bid(value), &gossip);
+        assert!(
+            result.is_ok(),
+            "bid under the limit should pass: {:?}",
+            result.unwrap_err()
+        );
+    }
+
+    let result = GossipVerifiedPayloadBid::new(make_bid(3), &gossip);
     assert!(matches!(
         result,
-        Err(PayloadBidError::BuilderAlreadySeen {
+        Err(PayloadBidError::BuilderBidLimitReached {
             builder_index: 0,
+            limit: 2,
             ..
         })
     ));
+}
+
+#[test]
+fn builder_bid_limit_excludes_pending_withdrawals() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    let ctx = TestContext::new();
+    let head = ctx.canonical_head.cached_head();
+    let mut state = head.snapshot.beacon_state.clone();
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 2);
+
+    let add_pending_withdrawal = |state: &mut BeaconState<E>, amount| {
+        state
+            .builder_pending_withdrawals_mut()
+            .unwrap()
+            .push(BuilderPendingWithdrawal {
+                fee_recipient: Address::ZERO,
+                amount,
+                builder_index: 0,
+            })
+            .unwrap();
+    };
+
+    add_pending_withdrawal(&mut state, 1_000_000_000);
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 1);
+
+    // Pending withdrawals above the balance give a limit of 0.
+    add_pending_withdrawal(&mut state, 5_000_000_000);
+    assert_eq!(state.get_builder_bid_limit(0).unwrap(), 0);
 }
 
 #[test]
@@ -472,15 +524,15 @@ fn same_builder_new_parent_tuple_not_blocked() {
     );
 
     // The same builder bids again at the same slot with a different parent tuple.
-    // The seen-builder rule is per (slot, parent_block_hash, parent_block_root),
-    // so this bid gets past that check and fails later on the unknown parent root.
+    // The bid limit is per (slot, parent_block_hash, parent_block_root), so this bid
+    // gets past that check and fails later on the unknown parent root.
     let unknown_root = Hash256::repeat_byte(0xff);
     let bid_2 = ctx.make_signed_bid(slot, 0, Address::ZERO, 30_000_000, 0, unknown_root);
     let result_2 = GossipVerifiedPayloadBid::new(bid_2, &gossip);
     let err = result_2.expect_err("second bid should fail on the unknown parent root");
     assert!(
         matches!(err, PayloadBidError::ParentBlockRootUnknown { .. }),
-        "expected ParentBlockRootUnknown (not BuilderAlreadySeen), got: {err:?}"
+        "expected ParentBlockRootUnknown (not BuilderBidLimitReached), got: {err:?}"
     );
 }
 
@@ -1084,6 +1136,8 @@ fn parent_block_root_not_canonical() {
     // The non-canonical fork block is at slot 1, so use slot 2 to satisfy the `bid.slot > parent
     // block slot` rule and exercise the  bid descendant from parent check specifically.
     ctx.slot_clock.set_slot(1);
+    ctx.slot_clock
+        .advance_time(ctx.spec.get_payload_attestation_due());
     let slot = Slot::new(2);
     seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
 
@@ -1191,10 +1245,7 @@ fn bad_signature() {
     let bid_parent = BidParent::from_bid(bid.message());
     let result = GossipVerifiedPayloadBid::new(bid, &gossip);
     assert!(matches!(result, Err(PayloadBidError::BadSignature)));
-    assert!(
-        !ctx.bid_cache
-            .seen_builder_bid_for_parent(&slot, bid_parent, 0)
-    );
+    assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 0), 0);
     assert!(ctx.bid_cache.get_highest_bid(slot, bid_parent).is_none());
 }
 
@@ -1240,6 +1291,8 @@ fn valid_bid_with_parent_in_previous_epoch() {
     ] {
         let ctx = TestContext::new();
         ctx.slot_clock.set_slot(current_slot);
+        ctx.slot_clock
+            .advance_time(ctx.spec.get_payload_attestation_due());
         let slot = Slot::new(bid_slot);
         seed_preferences(&ctx, slot, Address::ZERO, 30_000_000);
         let parent_state = &ctx.canonical_head.cached_head().snapshot.beacon_state;
@@ -1315,14 +1368,8 @@ fn two_builders_coexist_in_cache() {
         parent_block_hash: ctx.execution_parent_hash(),
         parent_block_root: ctx.genesis_block_root,
     };
-    assert!(
-        ctx.bid_cache
-            .seen_builder_bid_for_parent(&slot, bid_parent, 0)
-    );
-    assert!(
-        ctx.bid_cache
-            .seen_builder_bid_for_parent(&slot, bid_parent, 1)
-    );
+    assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 0), 1);
+    assert_eq!(ctx.bid_cache.builder_bid_count(&slot, bid_parent, 1), 1);
 
     let highest = ctx
         .bid_cache
