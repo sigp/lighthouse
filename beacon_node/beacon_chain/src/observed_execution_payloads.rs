@@ -1,5 +1,6 @@
 use hashlink::lru_cache::LruCache;
 use parking_lot::RwLock;
+use std::sync::OnceLock;
 use types::{ExecPayload, ExecutionBlockHash};
 
 use crate::{BeaconChain, BeaconChainError, BeaconChainTypes};
@@ -10,12 +11,16 @@ const PAYLOAD_GAS_LIMIT_CACHE_CAPACITY: usize = 1_024;
 /// Gas limits from execution payloads observed during gossip validation, import, or startup.
 pub struct ObservedExecutionPayloads {
     gas_limits: RwLock<LruCache<ExecutionBlockHash, u64>>,
+    /// The parent hash of a Gloas genesis block. Its gas limit comes from the genesis bid, not
+    /// from an observed payload.
+    gloas_genesis_parent_hash: OnceLock<ExecutionBlockHash>,
 }
 
 impl Default for ObservedExecutionPayloads {
     fn default() -> Self {
         Self {
             gas_limits: RwLock::new(LruCache::new(PAYLOAD_GAS_LIMIT_CACHE_CAPACITY)),
+            gloas_genesis_parent_hash: OnceLock::new(),
         }
     }
 }
@@ -25,11 +30,20 @@ impl ObservedExecutionPayloads {
         self.gas_limits.read().peek(&block_hash).copied()
     }
 
+    pub fn is_gloas_genesis_parent(&self, block_hash: ExecutionBlockHash) -> bool {
+        self.gloas_genesis_parent_hash.get() == Some(&block_hash)
+    }
+
     pub(crate) fn insert(&self, block_hash: ExecutionBlockHash, gas_limit: u64) {
         let mut gas_limits = self.gas_limits.write();
         if !gas_limits.contains_key(&block_hash) {
             gas_limits.insert(block_hash, gas_limit);
         }
+    }
+
+    #[cfg(feature = "ef_tests")]
+    pub fn insert_for_testing(&self, block_hash: ExecutionBlockHash, gas_limit: u64) {
+        self.insert(block_hash, gas_limit);
     }
 }
 
@@ -58,6 +72,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .message();
             self.observed_execution_payloads
                 .insert(bid.parent_block_hash(), bid.gas_limit());
+            let _ = self
+                .observed_execution_payloads
+                .gloas_genesis_parent_hash
+                .set(bid.parent_block_hash());
         } else if let Some(envelope) = head.snapshot.execution_envelope.as_ref() {
             let payload_header = &envelope.payload_header;
             self.observed_execution_payloads
