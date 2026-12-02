@@ -287,6 +287,28 @@ fn test_custody_count_change_across_fork_digest_change() {
     }
 }
 
+/// Checks that a custody group count increase before sync does not subscribe to anything, and that
+/// the new data column subnets are subscribed to once the node is synced.
+#[test]
+fn test_custody_count_change_before_sync() {
+    let slots_per_epoch = Spec::slots_per_epoch();
+    let gloas_epoch = Epoch::new(3);
+    let gloas_slot = gloas_epoch.start_slot(slots_per_epoch);
+    let mut port = 21422;
+    // Far from the fork, while we are on the topics of the next fork, across the fork.
+    for (cgc_change_slot, sync_slot) in [
+        (Slot::new(1), Slot::new(2)),
+        (gloas_slot - 2, gloas_slot - 1),
+        (gloas_slot - 1, gloas_slot + 1),
+    ] {
+        let mut spec = ForkName::Fulu.make_genesis_spec(Spec::default_spec());
+        spec.gloas_fork_epoch = Some(gloas_epoch);
+        spec.blob_schedule = BlobSchedule::new(vec![]);
+        run_fork_schedule(spec, Slot::new(0), sync_slot, Some(cgc_change_slot), port);
+        port += 2;
+    }
+}
+
 /// Runs one schedule. Sends `SubscribeCoreTopics` at `sync_slot`, and raises the custody group
 /// count to the maximum at `cgc_change_slot`.
 fn run_fork_schedule(
@@ -340,8 +362,10 @@ fn run_fork_schedule(
                     .unwrap();
             }
             if Some(slot) == cgc_change_slot {
+                settle().await;
                 let custody_group_count = beacon_chain.spec.number_of_custody_groups;
                 let sampling_subnets = network_globals.sampling_subnets().len();
+                let subscriptions = network_globals.gossipsub_subscriptions.read().clone();
                 network_senders
                     .network_send()
                     .send(NetworkMessage::CustodyCountChanged {
@@ -353,6 +377,18 @@ fn run_fork_schedule(
                 // `check_fork_topic_subscriptions` derives the expected topics from the sampling
                 // subnets, make sure that it expects the new ones.
                 assert!(network_globals.sampling_subnets().len() > sampling_subnets);
+                // Before sync, the new subnets are left to `SubscribeCoreTopics`.
+                if slot < sync_slot {
+                    let new_subscriptions = network_globals
+                        .gossipsub_subscriptions
+                        .read()
+                        .difference(&subscriptions)
+                        .count();
+                    assert_eq!(
+                        new_subscriptions, 0,
+                        "slot {slot}, sync slot {sync_slot}: subscribed before sync"
+                    );
+                }
             }
             settle().await;
             check_fork_topic_subscriptions(&beacon_chain, &network_globals, slot, sync_slot);
