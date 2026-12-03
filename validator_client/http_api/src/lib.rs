@@ -985,6 +985,11 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                             validator_pubkey
                         )));
                     }
+                    if request.ethaddress.is_zero() {
+                        return Err(warp_utils::reject::custom_bad_request(
+                            "cannot set the zero address as fee recipient".to_string(),
+                        ));
+                    }
                     validator_store
                         .initialized_validators()
                         .write()

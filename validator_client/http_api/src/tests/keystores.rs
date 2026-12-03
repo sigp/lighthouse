@@ -766,6 +766,27 @@ async fn check_get_set_fee_recipient() {
             );
         }
 
+        // the zero address is refused and leaves the fee recipient unchanged
+        tester
+            .client
+            .post_fee_recipient(
+                &all_pubkeys[1],
+                &UpdateFeeRecipientRequest {
+                    ethaddress: Address::ZERO,
+                },
+            )
+            .await
+            .expect_err("should refuse the zero fee recipient");
+        assert_eq!(
+            tester
+                .client
+                .get_fee_recipient(&all_pubkeys[1])
+                .await
+                .expect("should get fee recipient")
+                .ethaddress,
+            fee_recipient_public_key_1
+        );
+
         // should be able to override previous fee_recipient
         tester
             .client
