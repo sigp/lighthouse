@@ -178,10 +178,10 @@ int_to_bytes = { path = "consensus/int_to_bytes" }
 itertools = "0.14"
 kzg = { path = "crypto/kzg" }
 # All leanVM crates must share one protocol revision. Proving runs in process.
-# This revision matches the upstream bindings-v0.19.0 release tag.
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
-leanvm_claims = { package = "claims", git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
-lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80", features = ["cpu_tiers"] }
+# This revision matches the upstream bindings-v0.19.2 release tag.
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+leanvm_claims = { package = "claims", git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b", features = ["cpu_tiers"] }
 libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
