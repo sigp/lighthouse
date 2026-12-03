@@ -144,7 +144,7 @@ fn pq_deposits_enforce_live_preregistration_and_finalization() {
         pubkey: key,
         withdrawal_credentials: Hash256::repeat_byte(0x02),
         vrf_root: Hash256::repeat_byte(0xf0),
-        expiry_slot: Slot::new(8),
+        expiry_epoch: Epoch::new(8),
     };
     state
         .as_pq_mut()
@@ -555,5 +555,220 @@ fn pq_rotating_geometry_builds_nondefault_genesis_and_rejects_bad_setup() {
     assert!(
         initialize_pq_genesis::<E>(Hash256::repeat_byte(0x42), 1234, validators(), None, &spec)
             .is_err()
+    );
+}
+
+fn validator_binding(key: XmssPublicKey, expiry_epoch: u64) -> ValidatorPreregistration {
+    ValidatorPreregistration {
+        pubkey: key,
+        withdrawal_credentials: Hash256::repeat_byte(0x01),
+        vrf_root: Hash256::repeat_byte(0xf0),
+        expiry_epoch: Epoch::new(expiry_epoch),
+    }
+}
+
+fn builder_binding(
+    key: XmssPublicKey,
+    withdrawal_credentials: Hash256,
+    expiry_epoch: u64,
+) -> BuilderPreregistration {
+    BuilderPreregistration {
+        pubkey: key,
+        withdrawal_credentials,
+        expiry_epoch: Epoch::new(expiry_epoch),
+    }
+}
+
+fn set_latest_payload_slot(state: &mut BeaconState<E>, slot: Slot) {
+    state.latest_execution_payload_bid_gloas_mut().unwrap().slot = slot;
+}
+
+fn preregistration_counts(state: &BeaconState<E>) -> (usize, usize) {
+    let state = state.as_pq().unwrap();
+    (
+        state.validator_preregistrations.len(),
+        state.builder_preregistrations.len(),
+    )
+}
+
+/// The deadline is an epoch compared with the epoch of the latest committed payload bid. A record
+/// survives every slot of the epoch before `expiry_epoch` and is removed at equality. A slot
+/// number equal to the stored value must not expire it, which a `Slot` reading of the same
+/// eight SSZ bytes would do.
+#[test]
+fn pq_preregistration_expiry_is_an_epoch_and_removes_at_equality() {
+    let (mut state, _) = genesis(8);
+    let slots_per_epoch = E::slots_per_epoch();
+    let expiry_epoch = 3;
+    let mut credentials = Hash256::ZERO;
+    credentials.0[0] = 0x03;
+    let pq_state = state.as_pq_mut().unwrap();
+    pq_state
+        .validator_preregistrations
+        .push(validator_binding([0xa1; 32].into(), expiry_epoch))
+        .unwrap();
+    pq_state
+        .validator_preregistrations
+        .push(validator_binding([0xa2; 32].into(), expiry_epoch + 1))
+        .unwrap();
+    pq_state
+        .builder_preregistrations
+        .push(builder_binding(
+            [0xb1; 32].into(),
+            credentials,
+            expiry_epoch,
+        ))
+        .unwrap();
+    pq_state
+        .builder_preregistrations
+        .push(builder_binding(
+            [0xb2; 32].into(),
+            credentials,
+            expiry_epoch + 1,
+        ))
+        .unwrap();
+
+    // A payload slot numerically at and beyond the stored value, still in an earlier epoch.
+    for slot in [
+        expiry_epoch,
+        expiry_epoch + 1,
+        expiry_epoch * slots_per_epoch - 1,
+    ] {
+        set_latest_payload_slot(&mut state, Slot::new(slot));
+        expire_preregistrations(&mut state).unwrap();
+        assert_eq!(preregistration_counts(&state), (2, 2), "slot {slot}");
+    }
+
+    // First slot of the expiry epoch: equality removes the record.
+    set_latest_payload_slot(&mut state, Slot::new(expiry_epoch * slots_per_epoch));
+    expire_preregistrations(&mut state).unwrap();
+    assert_eq!(preregistration_counts(&state), (1, 1));
+    let pq_state = state.as_pq().unwrap();
+    assert_eq!(
+        pq_state.validator_preregistrations.get(0).unwrap().pubkey,
+        XmssPublicKey::from([0xa2; 32])
+    );
+    assert_eq!(
+        pq_state.builder_preregistrations.get(0).unwrap().pubkey,
+        XmssPublicKey::from([0xb2; 32])
+    );
+
+    // A payload several epochs later removes everything that is due.
+    set_latest_payload_slot(&mut state, Slot::new((expiry_epoch + 5) * slots_per_epoch));
+    expire_preregistrations(&mut state).unwrap();
+    assert_eq!(preregistration_counts(&state), (0, 0));
+}
+
+/// Empty epochs do not expire a record: the sweep follows the latest payload, not the clock. A
+/// parent payload committed before the deadline and applied by a child several epochs later still
+/// finds and consumes its record, for validators and builders alike.
+#[test]
+fn pq_preregistration_survives_skipped_epochs_until_delayed_parent_payload_applies() {
+    let (mut state, spec) = genesis(8);
+    let slots_per_epoch = E::slots_per_epoch();
+    let expiry_epoch = 2;
+    let validator_key = XmssPublicKey::from([0xa3; 32]);
+    let builder_key = XmssPublicKey::from([0xb3; 32]);
+    let other_key = XmssPublicKey::from([0xa4; 32]);
+    let mut builder_credentials = Hash256::ZERO;
+    builder_credentials.0[0] = spec.builder_withdrawal_prefix_byte;
+
+    let pq_state = state.as_pq_mut().unwrap();
+    pq_state
+        .validator_preregistrations
+        .push(validator_binding(validator_key, expiry_epoch))
+        .unwrap();
+    pq_state
+        .validator_preregistrations
+        .push(validator_binding(other_key, expiry_epoch))
+        .unwrap();
+    pq_state
+        .builder_preregistrations
+        .push(builder_binding(
+            builder_key,
+            builder_credentials,
+            expiry_epoch,
+        ))
+        .unwrap();
+
+    // The last payload was committed in the final slot before the deadline. No payload follows
+    // while the state crosses the deadline and three further epoch boundaries.
+    let parent_slot = Slot::new(expiry_epoch * slots_per_epoch - 1);
+    set_latest_payload_slot(&mut state, parent_slot);
+    state.latest_block_header_mut().slot = parent_slot;
+    for epoch in expiry_epoch..expiry_epoch + 4 {
+        *state.slot_mut() = Slot::new((epoch + 1) * slots_per_epoch - 1);
+        expire_preregistrations(&mut state).unwrap();
+        assert_eq!(preregistration_counts(&state), (2, 1), "epoch {epoch}");
+    }
+    let child_slot = Slot::new((expiry_epoch + 4) * slots_per_epoch + 1);
+    *state.slot_mut() = child_slot;
+    assert!(state.current_epoch() > Epoch::new(expiry_epoch));
+
+    // A deposit that contradicts the surviving record is still dropped.
+    let mut wrong = deposit(
+        encode_deposit_pubkey(validator_key).unwrap(),
+        spec.min_activation_balance,
+    );
+    wrong.withdrawal_credentials = Hash256::repeat_byte(0x02);
+    process_deposit_requests(&mut state, &[wrong], &spec).unwrap();
+    assert!(state.pending_deposits().unwrap().is_empty());
+    assert_eq!(preregistration_counts(&state), (2, 1));
+
+    // The delayed parent payload's matching requests consume their records.
+    let requests = ExecutionRequestsPq::<E> {
+        deposits: ssz_types::ProgressiveVariableList::new(vec![deposit(
+            encode_deposit_pubkey(validator_key).unwrap(),
+            spec.min_activation_balance,
+        )])
+        .unwrap(),
+        builder_deposits: ssz_types::ProgressiveVariableList::new(vec![BuilderDepositRequest {
+            pubkey: encode_deposit_pubkey(builder_key).unwrap(),
+            withdrawal_credentials: builder_credentials,
+            amount: spec.min_activation_balance,
+            signature: SignatureBytes::empty(),
+        }])
+        .unwrap(),
+        ..Default::default()
+    };
+    apply_parent_execution_payload_pq(&mut state, &requests, &spec).unwrap();
+    assert_eq!(preregistration_counts(&state), (1, 0));
+    let queued = state.pending_deposits().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued.get(0).unwrap().slot, child_slot);
+    assert!(
+        state
+            .builders()
+            .unwrap()
+            .iter()
+            .any(|builder| builder.pubkey == builder_key)
+    );
+    assert_eq!(
+        state
+            .as_pq()
+            .unwrap()
+            .validator_preregistrations
+            .get(0)
+            .unwrap()
+            .pubkey,
+        other_key
+    );
+
+    // The child's own bid moves the latest payload past the deadline. The next sweep removes
+    // the unconsumed record.
+    set_latest_payload_slot(&mut state, child_slot);
+    expire_preregistrations(&mut state).unwrap();
+    assert_eq!(preregistration_counts(&state), (0, 0));
+}
+
+#[test]
+fn pq_preregistration_expiry_presets_match_the_pinned_spec() {
+    assert_eq!(
+        MainnetEthSpec::default_spec().preregistration_expiry_epochs,
+        Epoch::new(8_192)
+    );
+    assert_eq!(
+        MinimalEthSpec::default_spec().preregistration_expiry_epochs,
+        Epoch::new(8)
     );
 }

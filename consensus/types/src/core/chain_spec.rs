@@ -295,7 +295,7 @@ pub struct ChainSpec {
     pub unregistered_validator_withdrawability_delay: Epoch,
     pub min_attestation_inclusion_delay_pq: u64,
     pub preregistrations_limit: u64,
-    pub preregistration_expiry_slots: u64,
+    pub preregistration_expiry_epochs: Epoch,
     pub attestation_subnet_count_pq: u64,
 
     /*
@@ -1607,7 +1607,7 @@ impl ChainSpec {
             unregistered_validator_withdrawability_delay: Epoch::new(16384),
             min_attestation_inclusion_delay_pq: 2,
             preregistrations_limit: 524_288,
-            preregistration_expiry_slots: 262_144,
+            preregistration_expiry_epochs: Epoch::new(8_192),
             attestation_subnet_count_pq: 16,
 
             /*
@@ -1778,7 +1778,7 @@ impl ChainSpec {
             pq_fork_version: [0xe0, 0x00, 0x00, 0x01],
             pq_fork_epoch: None,
             preregistrations_limit: 64,
-            preregistration_expiry_slots: 64,
+            preregistration_expiry_epochs: Epoch::new(8),
             // Heze
             heze_fork_version: [0x08, 0x00, 0x00, 0x01],
             heze_fork_epoch: None,
@@ -2090,7 +2090,7 @@ impl ChainSpec {
             unregistered_validator_withdrawability_delay: Epoch::new(16384),
             min_attestation_inclusion_delay_pq: 2,
             preregistrations_limit: 524_288,
-            preregistration_expiry_slots: 262_144,
+            preregistration_expiry_epochs: Epoch::new(8_192),
             attestation_subnet_count_pq: 16,
 
             /*

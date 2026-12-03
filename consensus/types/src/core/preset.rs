@@ -369,7 +369,7 @@ impl GloasPreset {
 }
 
 /// The PQ preset: the spec's `pq.yaml`, plus the two EIP-8205 preregistration values that the PQ
-/// spec uses (`PREREGISTRATIONS_LIMIT`, `PREREGISTRATION_EXPIRY_SLOTS`).
+/// spec uses (`PREREGISTRATIONS_LIMIT`, `PREREGISTRATION_EXPIRY_EPOCHS`).
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub struct PqPreset {
@@ -387,8 +387,7 @@ pub struct PqPreset {
     pub max_builder_preregistration_requests_per_payload: u64,
     #[serde(with = "serde_utils::quoted_u64")]
     pub preregistrations_limit: u64,
-    #[serde(with = "serde_utils::quoted_u64")]
-    pub preregistration_expiry_slots: u64,
+    pub preregistration_expiry_epochs: Epoch,
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_voluntary_exit_requests_per_payload: u64,
     #[serde(with = "serde_utils::quoted_u64")]
@@ -411,7 +410,7 @@ impl PqPreset {
             max_builder_preregistration_requests_per_payload:
                 E::max_builder_preregistration_requests_per_payload() as u64,
             preregistrations_limit: spec.preregistrations_limit,
-            preregistration_expiry_slots: spec.preregistration_expiry_slots,
+            preregistration_expiry_epochs: spec.preregistration_expiry_epochs,
             max_voluntary_exit_requests_per_payload: E::max_voluntary_exit_requests_per_payload()
                 as u64,
             max_signed_aggregate_and_proof_size_pq: E::max_signed_aggregate_and_proof_size_pq()

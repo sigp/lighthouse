@@ -940,12 +940,14 @@ pub fn process_deposit_requests<E: EthSpec>(
     for request in deposit_requests {
         if state.fork_name_unchecked() == ForkName::Pq {
             let pubkey = compute_deposit_pubkey(&request.pubkey);
-            let parent_slot = state.latest_execution_payload_bid()?.slot();
             let pq_state = state.as_pq_mut()?;
+            // The spec's `get_validator_preregistration` matches on the public key alone. A
+            // stored record is live until the epoch sweep removes it, so no expiry comparison
+            // belongs here.
             if let Some(binding) = pq_state
                 .validator_preregistrations
                 .iter()
-                .find(|record| record.pubkey == pubkey && parent_slot < record.expiry_slot)
+                .find(|record| record.pubkey == pubkey)
             {
                 if request.withdrawal_credentials != binding.withdrawal_credentials
                     || request.signature.serialize().first_chunk::<32>()
@@ -1011,12 +1013,13 @@ fn process_builder_deposit_request<E: EthSpec>(
     let pubkey = compute_deposit_pubkey(&builder_deposit_request.pubkey);
     let is_pq = state.fork_name_unchecked() == ForkName::Pq;
     if is_pq {
-        let parent_slot = state.latest_execution_payload_bid()?.slot();
         let pq_state = state.as_pq_mut()?;
+        // As for validators, the spec's `get_builder_preregistration` matches on the public key
+        // alone.
         if let Some(binding) = pq_state
             .builder_preregistrations
             .iter()
-            .find(|record| record.pubkey == pubkey && parent_slot < record.expiry_slot)
+            .find(|record| record.pubkey == pubkey)
         {
             if builder_deposit_request.withdrawal_credentials != binding.withdrawal_credentials {
                 return Ok(());

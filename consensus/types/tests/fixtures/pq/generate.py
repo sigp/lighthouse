@@ -80,10 +80,10 @@ def generate(spec):
     )
     builder_request = spec.BuilderPreregistrationRequest(pubkey=pubkey, withdrawal_credentials=root(25))
     validator_prereg = spec.ValidatorPreregistration(
-        pubkey=pubkey, withdrawal_credentials=root(23), vrf_root=root(24), expiry_slot=123
+        pubkey=pubkey, withdrawal_credentials=root(23), vrf_root=root(24), expiry_epoch=123
     )
     builder_prereg = spec.BuilderPreregistration(
-        pubkey=pubkey, withdrawal_credentials=root(25), expiry_slot=456
+        pubkey=pubkey, withdrawal_credentials=root(25), expiry_epoch=456
     )
     exit_request = spec.VoluntaryExitRequest(pubkey=pubkey)
     request = spec.DepositRequest(

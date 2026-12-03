@@ -292,21 +292,30 @@ pub fn process_aggregation_committee_window<E: EthSpec>(
     Ok(())
 }
 
+/// The spec's `process_preregistration_expiry`.
+///
+/// Expiry is evaluated against the epoch of the latest committed payload bid, because that
+/// payload's execution requests are applied by the next block. A record therefore survives until
+/// every payload from before its `expiry_epoch` has been checked against it, even across empty
+/// epochs. A record is kept while `latest_payload_epoch < expiry_epoch` and removed at equality.
 pub fn expire_preregistrations<E: EthSpec>(
     state: &mut BeaconState<E>,
 ) -> Result<(), BeaconStateError> {
-    let parent_slot = state.latest_execution_payload_bid()?.slot();
+    let latest_payload_epoch = state
+        .latest_execution_payload_bid()?
+        .slot()
+        .epoch(E::slots_per_epoch());
     let state = state.as_pq_mut()?;
     if state
         .validator_preregistrations
         .iter()
-        .any(|record| record.expiry_slot <= parent_slot)
+        .any(|record| record.expiry_epoch <= latest_payload_epoch)
     {
         state.validator_preregistrations = milhouse::ProgressiveList::new(
             state
                 .validator_preregistrations
                 .iter()
-                .filter(|record| record.expiry_slot > parent_slot)
+                .filter(|record| latest_payload_epoch < record.expiry_epoch)
                 .cloned()
                 .collect(),
         )?;
@@ -314,13 +323,13 @@ pub fn expire_preregistrations<E: EthSpec>(
     if state
         .builder_preregistrations
         .iter()
-        .any(|record| record.expiry_slot <= parent_slot)
+        .any(|record| record.expiry_epoch <= latest_payload_epoch)
     {
         state.builder_preregistrations = milhouse::ProgressiveList::new(
             state
                 .builder_preregistrations
                 .iter()
-                .filter(|record| record.expiry_slot > parent_slot)
+                .filter(|record| latest_payload_epoch < record.expiry_epoch)
                 .cloned()
                 .collect(),
         )?;

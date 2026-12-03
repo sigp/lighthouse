@@ -5,7 +5,7 @@ use tree_hash_derive::TreeHash;
 use xmss::XmssPublicKey;
 
 use crate::{
-    core::{Hash256, Slot},
+    core::{Epoch, Hash256},
     fork::ForkName,
 };
 
@@ -24,7 +24,8 @@ pub struct ValidatorPreregistrationRequest {
 
 /// A validator preregistration stored in the beacon state.
 ///
-/// `expiry_slot` is the absolute deadline computed when the preregistration is stored.
+/// `expiry_epoch` is the absolute deadline computed when the preregistration is stored. It is an
+/// epoch, compared against the epoch of the latest committed payload bid.
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
 #[context_deserialize(ForkName)]
@@ -32,7 +33,7 @@ pub struct ValidatorPreregistration {
     pub pubkey: XmssPublicKey,
     pub withdrawal_credentials: Hash256,
     pub vrf_root: Hash256,
-    pub expiry_slot: Slot,
+    pub expiry_epoch: Epoch,
 }
 
 /// A request, emitted by the system contract, to bind a builder's XMSS public key to withdrawal
@@ -52,7 +53,7 @@ pub struct BuilderPreregistrationRequest {
 pub struct BuilderPreregistration {
     pub pubkey: XmssPublicKey,
     pub withdrawal_credentials: Hash256,
-    pub expiry_slot: Slot,
+    pub expiry_epoch: Epoch,
 }
 
 #[cfg(test)]
