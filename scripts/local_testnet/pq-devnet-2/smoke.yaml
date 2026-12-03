@@ -1,0 +1,70 @@
+# pq-devnet-2 local smoke network: two Lighthouse BN/VC pairs with geth, minimal preset,
+# 128 validators (64 per node), PQ and Gloas from genesis, Heze unscheduled, rotating
+# committee geometry [4, 2, 1].
+#
+# For ethereum-package at 85627e652359da1fb019c4a71861c4b5eb2a3bb6 (branch `pq`). Start it with
+# `start_smoke.sh`, which pins that commit.
+#
+# The Lighthouse image must be built with FEATURES=spec-minimal.
+#
+# Telemetry is set with explicit flags instead of the package's `telemetry_events`, because at
+# this package commit `telemetry_events` passes one selector to both the beacon node and the
+# validator client, and the validator client supports the `pq` family only.
+participants:
+  - el_type: geth
+    el_image: ethereum/client-go:stable
+    cl_type: lighthouse
+    cl_image: lighthouse:pq-devnet-2-minimal
+    vc_type: lighthouse
+    vc_image: lighthouse:pq-devnet-2-minimal
+    validator_count: 64
+    supernode: true
+    cl_extra_params:
+      - --telemetry-events=pq,cl
+    cl_extra_env_vars:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://weaver:4317
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: grpc
+      OTEL_SERVICE_NAME: cl-1-lighthouse-geth
+      OTEL_RESOURCE_ATTRIBUTES: eth.node.id=1-lighthouse-geth
+    vc_extra_params:
+      - --telemetry-events=pq
+    vc_extra_env_vars:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://weaver:4317
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: grpc
+      OTEL_SERVICE_NAME: vc-1-geth-lighthouse
+      OTEL_RESOURCE_ATTRIBUTES: eth.node.id=1-lighthouse-geth
+  - el_type: geth
+    el_image: ethereum/client-go:stable
+    cl_type: lighthouse
+    cl_image: lighthouse:pq-devnet-2-minimal
+    vc_type: lighthouse
+    vc_image: lighthouse:pq-devnet-2-minimal
+    validator_count: 64
+    supernode: true
+    cl_extra_params:
+      - --telemetry-events=pq,cl
+    cl_extra_env_vars:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://weaver:4317
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: grpc
+      OTEL_SERVICE_NAME: cl-2-lighthouse-geth
+      OTEL_RESOURCE_ATTRIBUTES: eth.node.id=2-lighthouse-geth
+    vc_extra_params:
+      - --telemetry-events=pq
+    vc_extra_env_vars:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://weaver:4317
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: grpc
+      OTEL_SERVICE_NAME: vc-2-geth-lighthouse
+      OTEL_RESOURCE_ATTRIBUTES: eth.node.id=2-lighthouse-geth
+network_params:
+  preset: minimal
+  gloas_fork_epoch: 0
+  pq_fork_epoch: 0
+  x_committee_counts: [4, 2, 1]
+  genesis_delay: 120
+weaver_params:
+  # The package default pins an older registry commit. This is the eth.telemetry/0.5 spec.
+  registry: https://github.com/ethDreamer/pq-measurement-spec.git@efdd060bd5814c10c31f2d1bef6e9a2e7fa8843c[registry]
+additional_services:
+  - dora
+  - weaver
+global_log_level: debug
