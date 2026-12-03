@@ -321,6 +321,15 @@ pub enum GossipPartialDataColumnError {
         bitmap_len: usize,
         commitments_len: usize,
     },
+    /// The partial data column header conflicts with another block root that we observed for its
+    /// slot and proposer. Such headers are ignored, as an equivocating proposer could otherwise
+    /// make us fetch blobs from the EL and fill the partial assembler for any number of them. Only
+    /// the first conflicting header is verified, later ones are ignored without verifying them.
+    ///
+    /// ## Peer scoring
+    /// The peer is not penalized: honest peers may disagree on which header they saw first, and
+    /// forward a header that conflicts with the one we know.
+    SlashableHeader,
 }
 
 impl From<GossipDataColumnError> for GossipPartialDataColumnError {
@@ -667,6 +676,21 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
 
         verify_sidecar_not_from_future_slot(chain, column_slot)?;
         verify_slot_greater_than_latest_finalized_slot(chain, column_slot)?;
+
+        // Every header is slashable once conflicting block roots are known for this slot and
+        // proposer. Ignore the header before the more expensive checks, so that a flood of such
+        // headers is cheap. This is not done for a single known block root: the first conflicting
+        // header has to be verified, so that an invalid one is rejected and a valid one is observed
+        // as an equivocation below.
+        let proposer_index = header.signed_block_header.message.proposer_index;
+        if chain
+            .observed_slashable
+            .read()
+            .has_equivocation(column_slot, proposer_index)
+        {
+            return Err(GossipPartialDataColumnError::SlashableHeader);
+        }
+
         verify_partial_column_header_inclusion_proof(&header)?;
         let parent_block = verify_parent_block_and_finalized_descendant(
             header.signed_block_header.message.parent_root,
@@ -675,6 +699,18 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         )?;
         verify_slot_higher_than_parent(&parent_block, column_slot)?;
         verify_proposer_and_signature(&header.signed_block_header, &parent_block, chain)?;
+
+        // Do not cache a header that conflicts with a block root we already observed for this slot
+        // and proposer. Each cached header makes us fetch blobs from the EL and republish, and a
+        // proposer can sign any number of headers for its slot.
+        let slashable = chain
+            .observed_slashable
+            .write()
+            .observe_slashable(column_slot, proposer_index, header_hash)
+            .map_err(GossipDataColumnError::from)?;
+        if slashable {
+            return Err(GossipPartialDataColumnError::SlashableHeader);
+        }
 
         let header = Arc::new(header);
 
@@ -689,18 +725,6 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         } else {
             false
         };
-
-        if newly_cached {
-            chain
-                .observed_slashable
-                .write()
-                .observe_slashable(
-                    column_slot,
-                    header.signed_block_header.message.proposer_index,
-                    header_hash,
-                )
-                .map_err(GossipDataColumnError::from)?;
-        }
 
         Ok(Self {
             header,
@@ -2257,6 +2281,7 @@ mod test {
         partial_header_with_empty_commitments_fails(&harness).await;
         partial_header_root_mismatch_fails(&harness).await;
         partial_header_with_invalid_inclusion_proof_fails(&harness).await;
+        partial_header_equivocation_is_ignored(&harness).await;
     }
 
     /// Build a block containing 1 blob and pre-cache the header in the partial assembler.
@@ -2521,6 +2546,98 @@ mod test {
                 ))
             ),
             "Expected InvalidInclusionProof, got: {result:?}"
+        );
+    }
+
+    /// A proposer can sign any number of headers for its slot. Only the first one may be cached, as
+    /// each cached header triggers a blob fetch from the EL.
+    async fn partial_header_equivocation_is_ignored(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    ) {
+        harness.advance_slot();
+        let slot = harness.get_current_slot();
+        let fork = harness
+            .spec
+            .fork_name_at_epoch(slot.epoch(E::slots_per_epoch()));
+        let commitment = generate_blobs::<E>(1, fork).unwrap().0.commitments[0];
+
+        // Validly signed headers of the same proposer and slot, with distinct block roots.
+        let mut headers = vec![];
+        for graffiti_byte in 1..=3 {
+            let ((block, _), _) = harness
+                .make_block_with_modifier(harness.get_current_state(), slot, |block| {
+                    *block.body_mut().blob_kzg_commitments_mut().unwrap() =
+                        vec![commitment].try_into().unwrap();
+                    *block.body_mut().graffiti_mut() = types::Graffiti::from([graffiti_byte; 32]);
+                })
+                .await;
+            let header: PartialDataColumnHeader<E> = block.as_ref().try_into().unwrap();
+            headers.push((block.canonical_root(), header));
+        }
+
+        let chain = &harness.chain;
+        let assembler = chain.data_availability_checker.partial_assembler().unwrap();
+
+        let (first_root, first_header) = headers.remove(0);
+        let verified =
+            GossipVerifiedPartialDataColumnHeader::new(first_root, first_header.clone(), chain)
+                .expect("the first header should be valid");
+        assert!(!verified.was_cached(), "the first header is newly cached");
+        assert!(assembler.get_header(&first_root).is_some());
+
+        let proposer_index = first_header.signed_block_header.message.proposer_index;
+        let is_first_slashable = || {
+            chain
+                .observed_slashable
+                .read()
+                .is_slashable(slot, proposer_index, first_root)
+                .unwrap()
+        };
+
+        // An invalid conflicting header is still rejected, and is not observed as an equivocation.
+        let (second_root, second_header) = headers.remove(0);
+        let mut invalid_header = second_header.clone();
+        invalid_header.signed_block_header.signature = bls::Signature::empty();
+        let result = GossipVerifiedPartialDataColumnHeader::new(second_root, invalid_header, chain);
+        assert!(
+            matches!(
+                result,
+                Err(GossipPartialDataColumnError::GossipDataColumnError(
+                    GossipDataColumnError::ProposalSignatureInvalid
+                ))
+            ),
+            "Expected ProposalSignatureInvalid, got: {result:?}"
+        );
+        assert!(!is_first_slashable());
+
+        // The first valid conflicting header is verified and observed as an equivocation. Any
+        // further one is ignored without being verified.
+        let (third_root, mut third_header) = headers.remove(0);
+        third_header.signed_block_header.signature = bls::Signature::empty();
+        for (block_root, header) in [(second_root, second_header), (third_root, third_header)] {
+            let result = GossipVerifiedPartialDataColumnHeader::new(block_root, header, chain);
+            assert!(
+                matches!(result, Err(GossipPartialDataColumnError::SlashableHeader)),
+                "Expected SlashableHeader, got: {result:?}"
+            );
+            assert!(
+                assembler.get_header(&block_root).is_none(),
+                "a conflicting header must not be cached"
+            );
+            assert!(is_first_slashable());
+        }
+
+        // The first header remains usable for as long as it is cached.
+        let cached = chain
+            .verify_partial_data_column_header_for_gossip(first_root, first_header.clone())
+            .expect("the cached header should be accepted");
+        assert!(cached.was_cached());
+
+        // It is slashable as well if it has to be verified again.
+        let result = GossipVerifiedPartialDataColumnHeader::new(first_root, first_header, chain);
+        assert!(
+            matches!(result, Err(GossipPartialDataColumnError::SlashableHeader)),
+            "Expected SlashableHeader, got: {result:?}"
         );
     }
 
