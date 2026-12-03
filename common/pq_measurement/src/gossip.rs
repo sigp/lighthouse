@@ -84,7 +84,7 @@ impl AggregateMetadata {
 #[derive(Clone)]
 struct Attempt {
     reference: Reference,
-    queued: Option<Point>,
+    submitted: Option<Point>,
     started: Option<Point>,
     finished: Option<Point>,
     closed: bool,
@@ -153,7 +153,7 @@ fn point(value: &Option<Point>, missing: &str) -> Value {
 fn fresh(reference: Reference) -> Attempt {
     Attempt {
         reference,
-        queued: None,
+        submitted: None,
         started: None,
         finished: None,
         closed: false,
@@ -222,17 +222,18 @@ pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: P
         );
     }
 }
-/// Stamp before executor submission. If admission fails, `queue_dropped` removes this tentative
-/// stamp, preserving the contract's distinction between attempted and successful admission.
-pub fn queued(id: &str) {
+/// Stamp before executor submission. This is a submission point, never an acceptance time: a
+/// refused submission keeps it and records the refusal in `admission` (see `queue_refused`).
+pub fn submitted(id: &str) {
     let Some(recorder) = global() else { return };
     let at = recorder.point();
+    // The fixed diagnostic hook label predates the wire rename and is kept for metric continuity.
     with_state("queued", |state| {
         if let Some(receipt) = state.messages.get_mut(id) {
             if receipt.current.closed {
                 receipt.current = fresh(recorder.reference());
             }
-            receipt.current.queued = Some(at);
+            receipt.current.submitted = Some(at);
         }
     });
 }
@@ -314,52 +315,79 @@ struct Completion {
     snapshot: Option<(Receipt, &'static str)>,
 }
 
-fn complete(
-    id: &str,
-    validation: &str,
-    pool: &str,
-    stage: &'static str,
-    reason: &str,
-    usable: Option<Point>,
-    rejected_admission: bool,
-) {
-    complete_if(
-        id,
-        validation,
-        pool,
-        stage,
-        reason,
-        usable,
-        rejected_admission,
-        None,
-    );
+/// Queue disposition evidence held by the closing hook. No hook exposes an acceptance instant.
+#[derive(Clone, Copy)]
+enum Admission {
+    /// Closed before any submission, such as a failed decode.
+    NotReached,
+    /// The executor's `try_send` refused the work; captured at its error return.
+    Refused(&'static str),
+    /// The work left the queue it was submitted to.
+    Accepted,
+    /// A deferred retry discarded unexecuted: unreached before its ready callback stamped a
+    /// submission, otherwise the ready-work queue's disposition is unavailable.
+    Retry,
 }
-#[allow(clippy::too_many_arguments)]
-fn complete_if(
-    id: &str,
-    validation: &str,
-    pool: &str,
-    stage: &'static str,
-    reason: &str,
+/// One summary closure: the application decision and the independent pool resolution.
+struct Close<'a> {
+    hook: &'static str,
+    outcome: &'a str,
+    decision_stage: Option<&'static str>,
+    reason: &'a str,
+    pool: &'a str,
+    pool_reason: Option<&'a str>,
     usable: Option<Point>,
-    rejected_admission: bool,
-    expected: Option<&Reference>,
-) {
+    admission: Admission,
+}
+impl<'a> Close<'a> {
+    /// An application decision that never reached the production pool.
+    fn decision(
+        outcome: &'a str,
+        decision_stage: &'static str,
+        reason: &'a str,
+        admission: Admission,
+    ) -> Self {
+        Self {
+            hook: decision_stage,
+            outcome,
+            decision_stage: Some(decision_stage),
+            reason,
+            pool: "not_applicable",
+            pool_reason: None,
+            usable: None,
+            admission,
+        }
+    }
+    /// A pool resolution of an accepted aggregate, observed at the insertion call's return.
+    fn pool(pool: &'a str, pool_reason: Option<&'a str>, usable: Option<Point>) -> Self {
+        Self {
+            hook: "pool",
+            outcome: "accepted",
+            decision_stage: Some("validation"),
+            reason: "none",
+            pool,
+            pool_reason,
+            usable,
+            admission: Admission::Accepted,
+        }
+    }
+}
+fn complete(id: &str, close: Close) {
+    complete_if(id, close, None);
+}
+fn complete_if(id: &str, close: Close, expected: Option<&Reference>) {
     let Some(recorder) = global() else { return };
-    let terminal = recorder.point();
+    let closed = recorder.point();
     let hook = if expected.is_some() {
         "fallback"
     } else {
-        stage
+        close.hook
     };
     let captured = with_state_result(hook, |state| {
         let receipt = state.messages.get_mut(id)?;
         let attempt = &mut receipt.current;
         if attempt.closed || expected.is_some_and(|reference| reference != &attempt.reference) {
             return None;
-        }
-        if rejected_admission {
-            attempt.queued = None;
         }
         let missing = if attempt.loss_epoch != LOSS_EPOCH.load(Ordering::Relaxed) {
             "not_exposed"
@@ -387,23 +415,52 @@ fn complete_if(
     #[cfg(test)]
     before_build("processed");
     let attempt = &receipt.current;
-    let queued_missing = if attempt.started.is_some() && attempt.queued.is_none() {
-        "not_exposed"
-    } else {
-        missing
+    let unexposed = json!({"missing":"not_exposed"});
+    let unreached = json!({"missing":"not_reached"});
+    // A known disposition of a submission whose stamp is missing leaves that stamp unexposed.
+    let (admission, submitted_missing) = match close.admission {
+        Admission::NotReached => (json!({"outcome":"not_reached"}), "not_reached"),
+        Admission::Refused(reason) => (
+            json!({"outcome":"rejected","at":closed,"reason":reason}),
+            "not_exposed",
+        ),
+        Admission::Accepted => (json!({"outcome":"accepted","at":unexposed}), "not_exposed"),
+        Admission::Retry if attempt.submitted.is_some() => {
+            (json!({"outcome":"unknown"}), "not_exposed")
+        }
+        Admission::Retry => (json!({"outcome":"not_reached"}), "not_reached"),
+    };
+    let refused = matches!(close.admission, Admission::Refused(_));
+    // The pool disposition is observed by this hook, so it alone fixes the usability marker.
+    let usable = match close.pool {
+        "inserted" => point(&close.usable, "not_exposed"),
+        "already_available" => json!({"missing":"not_applicable"}),
+        _ => unreached.clone(),
     };
     let mut data = json!({
         "message":{"topic":receipt.topic,"gossip_id":id},"attempt":attempt.reference,"receipt_attempt":receipt.first,
-        "queued":point(&attempt.queued,queued_missing),"started":point(&attempt.started,missing),
-        "finished":point(&attempt.finished,missing),"usable":point(&usable,if pool=="already_available" {"not_applicable"} else {missing}),
-        "validation_outcome":validation,"pool_outcome":pool,"terminal_stage":stage,"reason":reason
+        "submitted":point(&attempt.submitted,submitted_missing),"admission":admission,
+        "started":point(&attempt.started,missing),"finished":point(&attempt.finished,missing),"usable":usable,
+        "outcome":close.outcome,"pool_outcome":close.pool,"reason":close.reason,
+        "closed":{"at":closed,"cause":"resolved"}
     });
-    if stage == "decode" {
+    if let Some(stage) = close.decision_stage {
+        data["decision_stage"] = json!(stage);
+    }
+    if let Some(pool_reason) = close.pool_reason {
+        data["pool_reason"] = json!(pool_reason);
+    }
+    if refused {
+        // Refused work never started, even if unrelated observations were lost meanwhile.
+        data["started"] = unreached.clone();
+        data["finished"] = unreached.clone();
+    }
+    if close.decision_stage == Some("decode") {
         data["metadata_status"] = json!("malformed");
         // A failed SSZ decode cannot have reached queue/validation/pool, even if
         // unrelated observations were lost elsewhere during this attempt.
-        for boundary in ["queued", "started", "finished", "usable"] {
-            data[boundary] = json!({"missing":"not_reached"});
+        for boundary in ["submitted", "started", "finished", "usable"] {
+            data[boundary] = unreached.clone();
         }
     } else if let Some(metadata) = &receipt.metadata {
         let committee =
@@ -413,7 +470,7 @@ fn complete_if(
                 attempt.committee.clone()
             };
         metadata.add_to(&mut data, Some(&committee));
-    } else if validation == "accepted" || usable.is_some() || attempt.finished.is_some() {
+    } else if close.outcome == "accepted" || close.usable.is_some() || attempt.finished.is_some() {
         AggregateMetadata::unavailable(Some(receipt.ssz_bytes)).add_to(&mut data, None);
     } else {
         data["metadata_status"] = json!(if missing == "not_exposed" {
@@ -422,86 +479,60 @@ fn complete_if(
             "not_decoded"
         });
     }
-    recorder.emit("pq.aggregate_processed", &terminal, Mode::Production, data);
+    recorder.emit("pq.aggregate_processed", &closed, Mode::Production, data);
 }
 
 pub fn decode_failed(id: &str) {
     complete(
         id,
-        "rejected",
-        "not_applicable",
-        "decode",
-        "decode_error",
-        None,
-        false,
+        Close::decision("rejected", "decode", "decode_error", Admission::NotReached),
     );
 }
-pub fn queue_dropped(id: &str) {
+/// The executor refused the submission. The application decision is unreached; `reason` is
+/// `queue_full`, or `shutdown` when the executor's channel is closed.
+pub fn queue_refused(id: &str, reason: &'static str) {
     complete(
         id,
-        "dropped",
-        "not_applicable",
-        "queue",
-        "queue_full",
-        None,
-        true,
+        Close {
+            hook: "queue",
+            outcome: "not_reached",
+            decision_stage: None,
+            reason: "none",
+            pool: "not_applicable",
+            pool_reason: None,
+            usable: None,
+            admission: Admission::Refused(reason),
+        },
     );
 }
+/// The processor discarded already admitted work at its sync gate.
 pub fn sync_dropped(id: &str) {
     complete(
         id,
-        "dropped",
-        "not_applicable",
-        "queue",
-        "early_gate",
-        None,
-        false,
+        Close::decision("dropped", "queue", "early_gate", Admission::Accepted),
     );
 }
 pub fn validation_failed(id: &str, outcome: &str, reason: &str) {
     complete(
         id,
-        outcome,
-        "not_applicable",
-        "validation",
-        reason,
-        None,
-        false,
+        Close::decision(outcome, "validation", reason, Admission::Accepted),
     );
 }
 /// Invoked directly after the production proposal-pool insertion returns.
 pub fn pool_result(id: &str, outcome: &str) {
     let Some(recorder) = global() else { return };
-    let inserted = outcome == "inserted";
-    let usable = inserted.then(|| recorder.point());
-    complete(
-        id,
-        "accepted",
-        if inserted {
-            "inserted"
-        } else if outcome == "covered" {
-            "already_available"
-        } else {
-            "not_inserted"
-        },
-        "pool",
-        if inserted {
-            "none"
-        } else {
-            match outcome {
-                "covered" => "already_covered",
-                "expired" => "deadline",
-                "capacity" => "queue_full",
-                "invalid" => "invalid",
-                _ => "other",
-            }
-        },
-        usable,
-        false,
-    );
+    let close = match outcome {
+        "inserted" => Close::pool("inserted", None, Some(recorder.point())),
+        "covered" => Close::pool("already_available", Some("already_covered"), None),
+        "expired" => Close::pool("not_inserted", Some("deadline"), None),
+        "capacity" => Close::pool("not_inserted", Some("queue_full"), None),
+        "invalid" => Close::pool("not_inserted", Some("invalid"), None),
+        _ => Close::pool("not_inserted", Some("other"), None),
+    };
+    complete(id, close);
 }
 pub fn pool_error(id: &str) {
-    complete(id, "accepted", "error", "pool", "pool_error", None, false);
+    complete(id, Close::pool("error", Some("pool_error"), None));
 }
 
 // Publication ID capture spans only the synchronous libp2p call.
@@ -548,26 +579,31 @@ pub fn publication_compressed_bytes() -> Option<usize> {
     PUBLICATION_COMPRESSED.with(|value| value.take())
 }
 
+/// One actual libp2p invocation and its synchronous networking result. Invocation-only
+/// coverage: no earlier application handoff is observed, so there is no `handoff` and no local
+/// pre-call disposition. The summary closes here, at the first opportunity with a known result.
 #[allow(clippy::too_many_arguments)]
 pub fn published(
     topic: &str,
     id: Option<&str>,
-    requested: &Point,
+    invoked: &Point,
     returned: &Point,
+    outcome: &str,
     reason: &str,
     aggregate: AggregateMetadata,
-    accepted: bool,
     metadata: Value,
 ) -> Option<Reference> {
     let recorder = global()?;
+    let closed = recorder.point();
     let publication = recorder.reference();
     let message = id.map_or_else(
         || json!({"topic":topic,"missing":"not_created"}),
         |id| json!({"topic":topic,"gossip_id":id}),
     );
     let mut data = json!({
-        "message":message,"publication":publication,"requested":requested,"returned":returned,
-        "outcome":if accepted{"accepted"}else{"failed"},"reason":reason
+        "message":message,"publication":publication,"invoked":invoked,
+        "result":{"stage":"network","outcome":outcome,"at":returned,"reason":reason},
+        "closed":{"at":closed,"cause":"resolved"}
     });
     if let (Some(data), Some(metadata)) = (data.as_object_mut(), metadata.as_object()) {
         data.extend(
@@ -577,7 +613,7 @@ pub fn published(
         );
     }
     aggregate.add_to(&mut data, None);
-    recorder.emit("pq.aggregate_published", returned, Mode::Production, data);
+    recorder.emit("pq.aggregate_publication", &closed, Mode::Production, data);
     Some(publication)
 }
 
@@ -628,12 +664,7 @@ impl Drop for RetryGuard {
         {
             complete_if(
                 &self.id,
-                "cancelled",
-                "not_applicable",
-                "queue",
-                "other",
-                None,
-                false,
+                Close::decision("cancelled", "queue", "other", Admission::Retry),
                 Some(reference),
             );
         }
@@ -647,15 +678,12 @@ pub fn attempt(id: &str) -> Option<Reference> {
     });
     result
 }
+/// An admitted package was discarded unprocessed. A refused submission is closed first by
+/// `queue_refused`, so reaching this fallback establishes that the executor accepted the work.
 pub fn abandoned(id: &str, expected: &Reference) {
     complete_if(
         id,
-        "cancelled",
-        "not_applicable",
-        "queue",
-        "other",
-        None,
-        false,
+        Close::decision("cancelled", "queue", "other", Admission::Accepted),
         Some(expected),
     );
 }
@@ -665,7 +693,7 @@ pub(crate) fn exercise_test_observation_loss() {
     let topic = "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy";
     let id = format!("0x{:040x}", 201);
     received(topic, &id, 500);
-    queued(&id);
+    submitted(&id);
     {
         let _locked = STATE.get().unwrap().lock().unwrap();
         started(&id);
@@ -675,7 +703,7 @@ pub(crate) fn exercise_test_observation_loss() {
 
     let id = format!("0x{:040x}", 202);
     received(topic, &id, 500);
-    queued(&id);
+    submitted(&id);
     started(&id);
     {
         let _locked = STATE.get().unwrap().lock().unwrap();
@@ -685,7 +713,7 @@ pub(crate) fn exercise_test_observation_loss() {
 
     let id = format!("0x{:040x}", 203);
     received(topic, &id, 500);
-    queued(&id);
+    submitted(&id);
     started(&id);
     finished(&id);
     validation_failed(&id, "deferred", "missing_state");
@@ -703,7 +731,7 @@ pub(crate) fn exercise_test_observation_loss() {
             .current
             .closed
     );
-    queued(&id);
+    submitted(&id);
     retry.executing();
     started(&id);
     finished(&id);
@@ -715,7 +743,7 @@ pub(crate) fn exercise_test_observation_loss() {
     let fallback_before = diagnostic_count("fallback_suppressed", "fallback");
     let id = format!("0x{:040x}", 204);
     received(topic, &id, 500);
-    queued(&id);
+    submitted(&id);
     started(&id);
     finished(&id);
     let reference = attempt(&id).unwrap();
@@ -751,7 +779,7 @@ pub(crate) fn exercise_test_lifecycle() {
         100,
     );
     annotate(&first, metadata.clone());
-    queued(&first);
+    submitted(&first);
     let scope = started(&first);
     committee_members(10);
     finished(&first);
@@ -759,21 +787,21 @@ pub(crate) fn exercise_test_lifecycle() {
     pool_result(&first, "inserted");
     for (number, failure) in [
         (2, decode_failed as fn(&str)),
-        (3, queue_dropped),
+        (3, |id| queue_refused(id, "queue_full")),
         (4, sync_dropped),
     ] {
         let id = format!("0x{number:040x}");
         received(topic, &id, 500);
         if number != 2 {
             annotate(&id, metadata.clone());
-            queued(&id);
+            submitted(&id);
         }
         failure(&id);
     }
     let id = format!("0x{:040x}", 5);
     received(topic, &id, 500);
     annotate(&id, metadata.clone());
-    queued(&id);
+    submitted(&id);
     let scope = started(&id);
     committee_members(11); // An actual invalid assignment can precede a failed verdict.
     finished(&id);
@@ -783,7 +811,7 @@ pub(crate) fn exercise_test_lifecycle() {
     let retry = RetryGuard::new(id.clone());
     // Dropping the old package must not cancel its new deferred retry.
     abandoned(&id, &original);
-    queued(&id);
+    submitted(&id);
     retry.executing();
     let scope = started(&id);
     committee_members(10); // Reprocessing must not retain the previous assignment.
@@ -792,7 +820,7 @@ pub(crate) fn exercise_test_lifecycle() {
     pool_result(&id, "covered");
     let cancelled = format!("0x{:040x}", 6);
     received(topic, &cancelled, 500);
-    queued(&cancelled);
+    submitted(&cancelled);
     started(&cancelled);
     finished(&cancelled);
     validation_failed(&cancelled, "deferred", "missing_state");
@@ -805,9 +833,9 @@ pub(crate) fn exercise_test_lifecycle() {
         None,
         &requested,
         &recorder.point(),
+        "failed",
         "other",
         AggregateMetadata::unavailable(Some(500)),
-        false,
         json!({}),
     );
     let requested = publication_started().expect("enabled");
@@ -819,8 +847,8 @@ pub(crate) fn exercise_test_lifecycle() {
         &requested,
         &recorder.point(),
         "duplicate_suppressed",
+        "duplicate",
         AggregateMetadata::unavailable(Some(500)),
-        false,
         json!({}),
     );
     let requested = publication_started().expect("enabled");
@@ -834,9 +862,9 @@ pub(crate) fn exercise_test_lifecycle() {
         Some(&id),
         &requested,
         &recorder.point(),
+        "accepted",
         "none",
         metadata,
-        true,
         json!({}),
     );
 }
@@ -896,7 +924,7 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
     // While the receipt's event construction is paused, duplicate receipt and actual
     // validation/completion can access the correlation entry without losing a hook.
     received_at(topic, &id, 500, global().unwrap().point());
-    queued(&id);
+    submitted(&id);
     started(&id);
     finished(&id);
     pool_result(&id, "inserted");
@@ -922,7 +950,7 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
         let state = STATE.get().unwrap().lock().unwrap();
         Arc::downgrade(state.messages[&id].metadata.as_ref().unwrap())
     };
-    queued(&id);
+    submitted(&id);
     {
         let _scope = started(&id);
         committee_members(MAX_RECORDED_AGGREGATION_BITS);
@@ -960,7 +988,7 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
     assert_eq!(retained_metadata.strong_count(), 2);
     annotate(&id, metadata);
     assert_eq!(retained_metadata.strong_count(), 1);
-    queued(&id);
+    submitted(&id);
     retry.executing();
     {
         let _scope = started(&id);
@@ -1056,8 +1084,8 @@ pub(crate) fn exercise_test_eviction_and_full_export_queue() {
     for n in [401, 402] {
         let id = format!("0x{n:040x}");
         received(topic, &id, 500);
-        queued(&id);
-        queue_dropped(&id);
+        submitted(&id);
+        queue_refused(&id, if n == 401 { "queue_full" } else { "shutdown" });
         assert_eq!(
             STATE.get().unwrap().lock().unwrap().messages.len(),
             CAPACITY
@@ -1081,8 +1109,8 @@ pub(crate) fn exercise_test_eviction_and_full_export_queue() {
         .collect();
     let id = format!("0x{:040x}", 501);
     received(topic, &id, 500);
-    queued(&id);
-    queue_dropped(&id);
+    submitted(&id);
+    queue_refused(&id, "queue_full");
     // Failed export does not reopen the attempt or create a duplicate terminal.
     pool_result(&id, "inserted");
     let reference = attempt(&id).unwrap();
@@ -1090,7 +1118,7 @@ pub(crate) fn exercise_test_eviction_and_full_export_queue() {
     {
         let state = STATE.get().unwrap().lock().unwrap();
         assert!(state.messages[&id].current.closed);
-        assert!(state.messages[&id].current.queued.is_none());
+        assert!(state.messages[&id].current.submitted.is_some());
     }
     let after = recorder.snapshot();
     for family in ["pq.aggregate_received", "pq.aggregate_processed"] {

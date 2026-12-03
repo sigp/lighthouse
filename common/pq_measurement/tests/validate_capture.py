@@ -46,7 +46,7 @@ def validate_metadata_fixtures(validator):
 
 
 def validate_duty_fixtures(validator):
-    """Check the shared 0.4 timing shapes and signed target-relative offsets."""
+    """Check the shared duty timing shapes and signed target-relative offsets."""
     cases = json.loads((Path(__file__).parent / "fixtures/conformance-duty.json").read_text())
     for case in cases["valid"]:
         schedules = {}

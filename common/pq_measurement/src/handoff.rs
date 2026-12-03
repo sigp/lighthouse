@@ -164,7 +164,7 @@ mod tests {
             schedule: serde_json::json!({"kind":"committee","slot":5,"committee_index":0,"aggregator_position":0,"committee_members":128,"committees_per_slot":16,"collection_unix_ns":"100","scheduled_publish_unix_ns":"200"}),
         };
         assert!(entry.valid());
-        // Old VC carriers must not turn old field names into a supposedly valid 0.4 schedule.
+        // Old VC carriers must not turn old field names into a supposedly valid current schedule.
         let mut legacy = entry.clone();
         let target = legacy
             .schedule
@@ -263,9 +263,9 @@ pub(crate) fn exercise_test_ownership() -> (Reference, Reference) {
         Some("0x7777777777777777777777777777777777777777"),
         &requested,
         &returned,
+        "accepted",
         "none",
         crate::gossip::AggregateMetadata::unavailable(Some(500)),
-        true,
         metadata,
     )
     .unwrap();

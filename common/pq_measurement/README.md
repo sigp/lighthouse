@@ -1,6 +1,6 @@
 # Common Ethereum telemetry events — PQ and CL families
 
-This crate exports `eth.telemetry/0.4` using the OpenTelemetry Logs SDK and OTLP protobuf types. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
+This crate exports `eth.telemetry/0.5` using the OpenTelemetry Logs SDK and OTLP protobuf types. It instruments existing work; enabling it adds no subnet subscriptions or synthetic validator duties. Ordinary logs, general tracing and local observation-node experiments remain independent.
 
 ## Enable collection
 
@@ -33,7 +33,7 @@ LogRecord EventName identifies each `pq.*` event. Generic metadata uses `eth.tel
 
 The normalized JSON representation used in fixtures retains `data` and `process_id` for schema/correlation checks; `data` is not the OTLP Body, and `process_id` is the same UUID as `service.instance.id`. Preserve exact decimal-string nanoseconds and nested process-qualified references. A referenced process need not be the emitting process.
 
-Version 0.4 separates nominal publication targets from actual duty abandonment cutoffs and removes `late` (see rollout below). Version 0.3 added required decoded aggregate metadata and bounded signer bitlists to the 0.2 event contract. The envelope layout, flags and transport settings are unchanged, but the strict schema is versioned incompatibly; route by the declared version and do not relabel old records. The earlier 0.2 transition replaced the 0.1 structured Body mapping and old PQ endpoint flags. There is no dual-format exporter.
+Version 0.5 replaces the processing and publication terminal fields with explicit submission, admission, result and closure evidence (see the 0.5 section below). Version 0.4 separated nominal publication targets from actual duty abandonment cutoffs and removed `late`. Version 0.3 added required decoded aggregate metadata and bounded signer bitlists to the 0.2 event contract. The envelope layout, flags and transport settings are unchanged, but the strict schema is versioned incompatibly; route by the declared version and do not relabel old records. The earlier 0.2 transition replaced the 0.1 structured Body mapping and old PQ endpoint flags. There is no dual-format exporter.
 
 ## Aggregate metadata and validation boundaries
 
@@ -108,7 +108,7 @@ To validate reconstructed captures independently, install `jsonschema` in a test
 python tests/validate_capture.py /tmp/pq-export.json /tmp/pq-hooks.json
 ```
 
-The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `3b9eb6b7702b2ada8410d137831d7e8492049391`. All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` checker additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
+The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `6b09fa84b6d5710bd68b567539220dc4a8394f2d` (wire 0.5, registry 0.10.0). All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` and `tests/lifecycle.py` checkers additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
 
 With the specification's Weaver 0.28.0 live-check receiver running, send all ten event families through this crate's production OTLP export path:
 
@@ -143,16 +143,16 @@ The proposal service records known failures before block submission: VRF/signing
 ## CL block and signed-envelope timing
 
 The `cl` selector implements the common CL contract at measurement-spec commit
-`3b9eb6b7702b2ada8410d137831d7e8492049391` (registry 0.9.0). It adds `eth.cl.context`,
-`eth.cl.object_published`, `eth.cl.object_received`, `eth.cl.object_processed` and
+`6b09fa84b6d5710bd68b567539220dc4a8394f2d` (registry 0.10.0). It adds `eth.cl.context`,
+`eth.cl.object_publication`, `eth.cl.object_received`, `eth.cl.object_processed` and
 `eth.cl.object_stage`
-under shared wire schema `eth.telemetry/0.4`. CL and PQ share one exporter,
+under shared wire schema `eth.telemetry/0.5`. CL and PQ share one exporter,
 process UUID, monotonic origin, sequence, queue and health counters. Separate immutable
 contexts have independent acknowledgement/reannouncement state. Deploy a receiver
 supporting these names before enabling `--telemetry-events=pq,cl`.
 
 Publication handoff is captured before the HTTP API/network-processor channel send.
-The invoked/returned points surround the actual libp2p publication, including its
+The `invoked` and `result.at` points surround the actual libp2p publication, including its
 failure result. Channel admission alone is never publication success. API submissions
 are `api_submission` by default. Operators may set resource attribute
 `eth.cl.producer.ref=deployment:<known-producer-association>` only when deployment
@@ -190,8 +190,8 @@ Stages require no new pending map: source references are explicitly `not_exposed
 when owning work does not carry an unambiguous receipt/attempt. Analysis joins decoded
 identities while retaining ambiguity (signed-envelope roots are not newly hashed).
 Stages remain valid after a gossip summary finishes/expires; no timer or exporter
-shutdown invents a native result. The original summary readiness snapshots remain
-`not_exposed`; stages need not duplicate their measurements into those snapshots.
+shutdown invents a native result. The summary `readiness_gaps` remain
+`not_exposed` (`not_applicable` for block DA/EL); stages are the measurements.
 There is no `cl-readiness` alias: `cl` selects all five events.
 RPC/API/self receipt paths and partial objects are not claimed as complete gossip receipts.
 Object roots use existing verification outputs; roots unavailable at the earlier hook are
@@ -317,16 +317,61 @@ cargo test -p lighthouse_network --test lighthouse_network_tests gossip_metrics_
 Published contract:
 <https://github.com/ethDreamer/pq-measurement-spec/blob/main/BANDWIDTH.md>.
 
-## Wire 0.4 duty timing and rollout
+## Wire 0.5 lifecycle evidence and rollout
 
-All PQ, CL and traffic-context events now declare `eth.telemetry/0.4` (spec
-`3b9eb6b7702b2ada8410d137831d7e8492049391`). Gossip metrics are unchanged.
-Deploy a receiver supporting both 0.3 and 0.4 before upgrading the client; old
+All PQ, CL and traffic-context events declare `eth.telemetry/0.5` (spec
+`6b09fa84b6d5710bd68b567539220dc4a8394f2d`, registry 0.10.0). Only 0.5 is emitted.
+Gossip metrics, duty, operation, batch, receipt, stage and traffic payloads are
+unchanged. Deploy a receiver supporting 0.5 before upgrading the client; old
 receivers may acknowledge and discard unsupported versions. Restart BN/VC to
 create new process identities and reannounce contexts. Upgrade communicating
 Lighthouse BNs/VCs together: the optional HTTP measurement carrier accepts only
 current schedule fields; a mismatched carrier is ignored, never relabelled, and
 never affects consensus requests.
+
+`eth.cl.object_published` and `pq.aggregate_published` are now
+`eth.cl.object_publication` and `pq.aggregate_publication`. The four summaries carry
+`closed.at` (the record's occurrence time) and `closed.cause`. No hook, timer, queue
+or retention bound was added or moved; each existing stamp is mapped by where it sits:
+
+| 0.5 field | Existing source |
+| --- | --- |
+| PQ `submitted` | Stamp in `send_gossip_aggregate` directly before the beacon-processor `try_send` (reprocess ready callback for a retry). Formerly `queued`; it is now kept when the send is refused. |
+| PQ `admission` | `rejected` with `at` taken at the `try_send` error return and reason `queue_full` or `shutdown` (closed channel); the decision `outcome` is then `not_reached`. Any later hook for the same attempt proves `accepted`, with `at` `not_exposed`. Decode failure and a retry discarded before its ready callback are `not_reached`; a retry discarded after it is `unknown`. |
+| PQ `outcome`, `decision_stage`, `reason` | Former `validation_outcome`, `terminal_stage` and `reason`. The pool stage is no longer a decision stage: pool paths report `decision_stage: validation`, `reason: none`. |
+| PQ `pool_outcome`, `pool_reason`, `usable` | Unchanged insertion-return hook. Former pool reasons move to `pool_reason`; `usable` is a time only for `inserted`. |
+| PQ publication `invoked`, `result` | Former `requested` and `returned`/`outcome`/`reason` around the libp2p call. `result.stage` is always `network`; no-peer failures now report `no_peers`. |
+| CL `submitted` | Former `admitted`: stamped at attempt creation after receipt and before inline decode (before the reprocessing queue for a retry). |
+| CL `admission` | Decode runs inline before the only queue. `not_reached` on decode failure; `accepted` with `at` `not_exposed` once validation ran; otherwise `unknown`. |
+| CL `readiness_gaps` | Former `readiness` snapshot, as static gap markers. |
+| CL publication `handoff`, `invoked`, `result` | Unchanged hooks. `result.at` is the former `returned`. |
+| `closed.at` | Former `terminal` point, captured where the summary is emitted. |
+
+Closure causes replace the former synthetic outcomes. The existing two-slot CL sweep
+closes an unresolved attempt or publication with an `unknown` result and cause
+`expired` (formerly `expired/timeout` and `not_observed/timeout`); shutdown closes
+them `unknown` with cause `interrupted` (formerly `cancelled` and `failed/cancelled`).
+A verifier disposition already saved for the attempt wins and closes `resolved`. A
+CL publication dropped before the networking call is a `local` `cancelled` result
+whose time is `not_exposed`; dropped after the call without a result it is `unknown`,
+`interrupted`. `pending` is never emitted. `error.type` follows the specification's
+table exactly: unknown results, expiry and plain cancellation project none, and a
+refused admission projects its reason.
+
+Declared gaps:
+
+- No acceptance instant is exposed by `try_send` or the reprocessing queue, so
+  `admission.at` is `not_exposed` on every accepted admission.
+- A CL beacon-processor refusal is not distinguished from a later discard of the
+  queued work: both close `cancelled` with `unknown` admission.
+- PQ publication has invocation-only coverage: no `handoff`, no `local` stage.
+- PQ summaries are never closed `unknown`, `pending`, `expired` or `interrupted`:
+  evicted or contention-lost attempts remain counted losses without a record.
+- Every processing summary carries a retained receipt reference; receipt-less
+  attempts are not instrumented.
+- `readiness_gaps` is fixed at attempt creation; native results are stage events.
+
+## Duty timing
 
 `scheduled_publish_unix_ns` records the nominal target: proposal slot start or the
 committee's configured aggregate due time. It is not an abandonment deadline.

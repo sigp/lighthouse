@@ -1,7 +1,9 @@
 """Semantic checks beyond JSON Schema; no proof verification or committee inference."""
 
+from lifecycle import check_summary
+
 MAX_RECORDED_BITS = 2048
-SUMMARY_EVENTS = {"pq.aggregate_processed", "pq.aggregate_published"}
+SUMMARY_EVENTS = {"pq.aggregate_processed", "pq.aggregate_publication"}
 
 
 def require(condition, message):
@@ -28,6 +30,15 @@ def check_metadata(record):
     if record["event_name"] not in SUMMARY_EVENTS:
         return
     data = record["data"]
+    publication = record["event_name"] == "pq.aggregate_publication"
+    result = data["result"] if publication else data
+    if publication:
+        check_summary(record, [data.get("handoff", {}), data["invoked"], result.get("at", {})])
+    else:
+        check_summary(record, [data["submitted"], data["admission"].get("at", {}),
+                               data["started"], data["finished"]])
+        if "mono_ns" in data["usable"]:
+            check_summary(record, [data["usable"]])
     if data["metadata_status"] != "decoded":
         return
     vote, sizes = data["vote"], data["sizes"]
@@ -39,8 +50,7 @@ def check_metadata(record):
     if positions is not None and isinstance(signers, int):
         require(signers == len(positions), "signer count does not match bitlist popcount")
     trusted_shape = (
-        data.get("outcome") == "accepted"
-        or data.get("validation_outcome") == "accepted"
+        result.get("outcome") == "accepted"
         or data.get("pool_outcome") in {"inserted", "already_available"}
     )
     if trusted_shape:
@@ -77,7 +87,7 @@ def check_metadata_sequence(records):
     from a different collector. No arbitrary row selection resolves conflicts.
     """
     contexts, receipts, messages, logical_records = {}, {}, {}, {}
-    unresolved_receipts = unresolved_contexts = 0
+    missing_receipt_ids = unresolved_receipts = unresolved_contexts = 0
     deduplicated = []
     for record in records:
         key = (record["process_id"], record["event_seq"])
@@ -102,11 +112,14 @@ def check_metadata_sequence(records):
         data = record["data"]
         if record["event_name"] == "pq.aggregate_processed":
             ref = data["receipt_attempt"]
-            rkey = (ref["process_id"], ref["id"])
-            if rkey in receipts:
-                require(receipts[rkey] == data["message"], "reprocessing receipt/message mismatch")
+            if "missing" in ref:
+                missing_receipt_ids += 1
             else:
-                unresolved_receipts += 1
+                rkey = (ref["process_id"], ref["id"])
+                if rkey in receipts:
+                    require(receipts[rkey] == data["message"], "reprocessing receipt/message mismatch")
+                else:
+                    unresolved_receipts += 1
         context = contexts.get((record["process_id"], record["context_id"]))
         if context is None:
             unresolved_contexts += 1
@@ -124,4 +137,4 @@ def check_metadata_sequence(records):
                     f"conflicting immutable metadata: {'.'.join(field)}")
             previous[field] = value
     return {"message_keys": len(messages), "unresolved_receipts": unresolved_receipts,
-            "unresolved_contexts": unresolved_contexts}
+            "unresolved_contexts": unresolved_contexts, "missing_receipt_ids": missing_receipt_ids}

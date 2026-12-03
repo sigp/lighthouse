@@ -3164,7 +3164,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             ReprocessQueueMessage::UnknownBlockAggregate(QueuedAggregate {
                                 beacon_block_root: *beacon_block_root,
                                 on_ready: retry_id.map(|id| {
-                                    Box::new(move || pq_measurement::gossip::queued(&id))
+                                    Box::new(move || pq_measurement::gossip::submitted(&id))
                                         as beacon_processor::BlockingFn
                                 }),
                                 process_fn: Box::new(move || {
@@ -3266,7 +3266,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             ReprocessQueueMessage::UnknownPayloadAggregate(QueuedAggregate {
                                 beacon_block_root: *beacon_block_root,
                                 on_ready: retry_id.map(|id| {
-                                    Box::new(move || pq_measurement::gossip::queued(&id))
+                                    Box::new(move || pq_measurement::gossip::submitted(&id))
                                         as beacon_processor::BlockingFn
                                 }),
                                 process_fn: Box::new(move || {

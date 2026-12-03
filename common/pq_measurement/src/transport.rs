@@ -100,52 +100,55 @@ pub(crate) fn value(value: &Value) -> AnyValue {
         Value::Null => AnyValue::String("invalid-null".into()), // rejected before SDK admission
     }
 }
-pub(crate) fn error_type(record: &Record) -> Option<&str> {
-    let data = &record.data;
-    let outcome = match record.event_name.as_str() {
-        "pq.aggregate_processed" => {
-            let validation = data["validation_outcome"].as_str().unwrap_or("");
-            if matches!(
-                validation,
-                "rejected" | "error" | "dropped" | "expired" | "cancelled"
-            ) {
-                Some(validation)
-            } else if data["pool_outcome"] == "error" {
-                Some("pool_error")
-            } else {
-                None
-            }
+const PROCESSING_FAILURES: &[&str] = &["rejected", "error", "dropped", "decode_error"];
+/// `(scope, outcome field, failure outcomes, reason field)`, in the specification's order.
+type FailureRule = (
+    Option<&'static str>,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+);
+fn failure_rules(event_name: &str) -> &'static [FailureRule] {
+    match event_name {
+        "eth.cl.object_stage" => &[(None, "outcome", &["invalid", "error"], "reason")],
+        "eth.cl.object_publication" | "pq.aggregate_publication" => {
+            &[(Some("result"), "outcome", &["failed"], "reason")]
         }
-        "eth.cl.object_published" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "not_observed")),
-        "eth.cl.object_processed" => data["outcome"].as_str().filter(|v| {
-            matches!(
-                *v,
-                "rejected" | "decode_error" | "error" | "dropped" | "expired" | "cancelled"
+        "eth.cl.object_processed" => &[
+            (None, "outcome", PROCESSING_FAILURES, "reason"),
+            (Some("admission"), "outcome", &["rejected"], "reason"),
+        ],
+        "pq.aggregate_processed" => &[
+            (None, "pool_outcome", &["error"], "pool_reason"),
+            (None, "outcome", PROCESSING_FAILURES, "reason"),
+            (Some("admission"), "outcome", &["rejected"], "reason"),
+        ],
+        "pq.validation_batch" => &[(None, "outcome", &["failed"], "reason")],
+        "pq.operation_completed" => &[(None, "outcome", &["failed", "expired"], "reason")],
+        "pq.duty_completed" => &[(
+            None,
+            "outcome",
+            &["failed", "unavailable", "missed_deadline"],
+            "reason",
+        )],
+        _ => &[],
+    }
+}
+/// The first matching actual failure. Observation expiry, unavailable results and plain
+/// cancellation alone project no `error.type`.
+pub(crate) fn error_type(record: &Record) -> Option<&str> {
+    failure_rules(&record.event_name)
+        .iter()
+        .find_map(|(scope, field, failures, reason_field)| {
+            let result = scope.map_or(&record.data, |scope| &record.data[scope]);
+            let outcome = result[*field].as_str().filter(|v| failures.contains(v))?;
+            Some(
+                result[*reason_field]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && *v != "none")
+                    .unwrap_or(outcome),
             )
-        }),
-        "eth.cl.object_stage" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "invalid" | "error" | "cancelled")),
-        "pq.aggregate_published" => data["outcome"].as_str().filter(|v| *v == "failed"),
-        "pq.validation_batch" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "cancelled")),
-        "pq.operation_completed" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "expired" | "cancelled" | "discarded_late")),
-        "pq.duty_completed" => data["outcome"]
-            .as_str()
-            .filter(|v| matches!(*v, "failed" | "unavailable" | "missed_deadline")),
-        _ => None,
-    }?;
-    Some(
-        data["reason"]
-            .as_str()
-            .filter(|v| *v != "none")
-            .unwrap_or(outcome),
-    )
+        })
 }
 fn sdk_record(logger: &SdkLogger, record: &Record) -> SdkLogRecord {
     let mut log = logger.create_log_record();

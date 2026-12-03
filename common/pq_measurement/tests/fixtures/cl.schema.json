@@ -1,15 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Ethereum telemetry 0.4 \u2014 CL object event family",
+  "title": "Ethereum telemetry 0.5 \u2014 CL object event family",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "eth.telemetry/0.4"
+      "const": "eth.telemetry/0.5"
     },
     "event_name": {
       "enum": [
         "eth.cl.context",
-        "eth.cl.object_published",
+        "eth.cl.object_publication",
         "eth.cl.object_received",
         "eth.cl.object_processed",
         "eth.cl.object_stage"
@@ -612,7 +612,7 @@
       ],
       "additionalProperties": false
     },
-    "object_published": {
+    "object_publication": {
       "type": "object",
       "properties": {
         "publication": {
@@ -644,39 +644,16 @@
           "$ref": "#/$defs/origin"
         },
         "handoff": {
-          "$ref": "#/$defs/time"
+          "$ref": "#/$defs/observed_point"
         },
         "invoked": {
           "$ref": "#/$defs/point"
         },
-        "returned": {
-          "$ref": "#/$defs/point"
+        "result": {
+          "$ref": "#/$defs/publication_result"
         },
-        "terminal": {
-          "$ref": "#/$defs/time"
-        },
-        "outcome": {
-          "type": "string",
-          "enum": [
-            "accepted",
-            "failed",
-            "duplicate_suppressed",
-            "not_observed"
-          ]
-        },
-        "reason": {
-          "type": "string",
-          "enum": [
-            "none",
-            "duplicate",
-            "no_peers",
-            "queue_full",
-            "encode_error",
-            "invalid",
-            "cancelled",
-            "timeout",
-            "other"
-          ]
+        "closed": {
+          "$ref": "#/$defs/closed"
         }
       },
       "required": [
@@ -688,13 +665,162 @@
         "origin",
         "handoff",
         "invoked",
-        "returned",
-        "terminal",
-        "outcome",
-        "reason"
+        "result",
+        "closed"
       ],
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "properties": {
+                  "stage": {
+                    "const": "local"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "required": [
+              "handoff"
+            ],
+            "properties": {
+              "invoked": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "properties": {
+                  "stage": {
+                    "const": "network"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "invoked": {
+                "$ref": "#/$defs/observed_point"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "invoked": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              }
+            },
+            "required": [
+              "invoked"
+            ]
+          },
+          "then": {
+            "required": [
+              "handoff"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "properties": {
+                  "outcome": {
+                    "enum": [
+                      "pending",
+                      "unknown"
+                    ]
+                  }
+                },
+                "required": [
+                  "outcome"
+                ]
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "closed": {
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "expired",
+                      "interrupted"
+                    ]
+                  }
+                },
+                "required": [
+                  "cause"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "properties": {
+                  "stage": {
+                    "enum": [
+                      "local",
+                      "network"
+                    ]
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "closed": {
+                "properties": {
+                  "cause": {
+                    "const": "resolved"
+                  }
+                },
+                "required": [
+                  "cause"
+                ]
+              }
+            }
+          }
+        },
         {
           "if": {
             "properties": {
@@ -715,97 +841,6 @@
                     ]
                   }
                 }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "outcome": {
-                "const": "accepted"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "invoked": {
-                "$ref": "#/$defs/time"
-              },
-              "returned": {
-                "$ref": "#/$defs/time"
-              },
-              "reason": {
-                "const": "none"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "outcome": {
-                "const": "duplicate_suppressed"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "reason": {
-                "const": "duplicate"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "outcome": {
-                "const": "failed"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "reason": {
-                "not": {
-                  "type": "string",
-                  "enum": [
-                    "none",
-                    "duplicate"
-                  ]
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "outcome": {
-                "const": "not_observed"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "reason": {
-                "const": "timeout"
-              },
-              "returned": {
-                "type": "object",
-                "properties": {
-                  "missing": {
-                    "type": "string",
-                    "enum": [
-                      "not_exposed"
-                    ]
-                  }
-                },
-                "required": [
-                  "missing"
-                ],
-                "additionalProperties": false
               }
             }
           }
@@ -851,38 +886,6 @@
       ],
       "additionalProperties": false
     },
-    "readiness": {
-      "type": "object",
-      "properties": {
-        "imported": {
-          "$ref": "#/$defs/point"
-        },
-        "payload_available": {
-          "$ref": "#/$defs/point"
-        },
-        "execution_validated": {
-          "$ref": "#/$defs/point"
-        },
-        "execution_status": {
-          "type": "string",
-          "enum": [
-            "valid",
-            "invalid",
-            "syncing",
-            "accepted",
-            "not_observed",
-            "not_applicable"
-          ]
-        }
-      },
-      "required": [
-        "imported",
-        "payload_available",
-        "execution_validated",
-        "execution_status"
-      ],
-      "additionalProperties": false
-    },
     "object_processed": {
       "type": "object",
       "properties": {
@@ -890,7 +893,7 @@
           "$ref": "#/$defs/ref"
         },
         "receipt": {
-          "$ref": "#/$defs/ref"
+          "$ref": "#/$defs/receipt_ref"
         },
         "object_kind": {
           "type": "string",
@@ -917,9 +920,6 @@
         "validation_finished": {
           "$ref": "#/$defs/point"
         },
-        "terminal": {
-          "$ref": "#/$defs/time"
-        },
         "outcome": {
           "type": "string",
           "enum": [
@@ -930,8 +930,10 @@
             "decode_error",
             "error",
             "dropped",
-            "expired",
-            "cancelled"
+            "cancelled",
+            "unknown",
+            "pending",
+            "not_reached"
           ]
         },
         "reason": {
@@ -948,11 +950,42 @@
             "other"
           ]
         },
-        "readiness": {
-          "$ref": "#/$defs/readiness"
+        "submitted": {
+          "$ref": "#/$defs/point"
         },
-        "admitted": {
-          "$ref": "#/$defs/time"
+        "admission": {
+          "$ref": "#/$defs/admission"
+        },
+        "closed": {
+          "$ref": "#/$defs/closed"
+        },
+        "readiness_gaps": {
+          "type": "object",
+          "properties": {
+            "import": {
+              "enum": [
+                "not_reached",
+                "not_exposed",
+                "not_applicable"
+              ]
+            },
+            "data_availability": {
+              "enum": [
+                "not_reached",
+                "not_exposed",
+                "not_applicable"
+              ]
+            },
+            "execution": {
+              "enum": [
+                "not_reached",
+                "not_exposed",
+                "not_applicable"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
         }
       },
       "required": [
@@ -965,11 +998,11 @@
         "decode_finished",
         "validation_started",
         "validation_finished",
-        "terminal",
         "outcome",
         "reason",
-        "readiness",
-        "admitted"
+        "submitted",
+        "admission",
+        "closed"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -991,10 +1024,10 @@
                 }
               },
               "validation_started": {
-                "$ref": "#/$defs/time"
+                "$ref": "#/$defs/observed_point"
               },
               "validation_finished": {
-                "$ref": "#/$defs/time"
+                "$ref": "#/$defs/observed_point"
               },
               "reason": {
                 "const": "none"
@@ -1012,7 +1045,6 @@
                   "decode_error",
                   "error",
                   "dropped",
-                  "expired",
                   "cancelled"
                 ]
               }
@@ -1023,6 +1055,215 @@
               "reason": {
                 "not": {
                   "const": "none"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "object_kind": {
+                "const": "beacon_block"
+              }
+            },
+            "required": [
+              "object_kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "readiness_gaps": {
+                "properties": {
+                  "data_availability": {
+                    "const": "not_applicable"
+                  },
+                  "execution": {
+                    "const": "not_applicable"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "outcome": {
+                    "enum": [
+                      "accepted",
+                      "rejected"
+                    ]
+                  }
+                },
+                "required": [
+                  "outcome"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "submitted": {
+                "$ref": "#/$defs/observed_point"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "outcome": {
+                    "const": "rejected"
+                  }
+                },
+                "required": [
+                  "outcome"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "not_reached"
+              },
+              "closed": {
+                "properties": {
+                  "cause": {
+                    "const": "resolved"
+                  }
+                },
+                "required": [
+                  "cause"
+                ]
+              },
+              "validation_started": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "unknown",
+                  "pending",
+                  "not_reached"
+                ]
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "validation_finished": {
+                "not": {
+                  "$ref": "#/$defs/time"
+                }
+              },
+              "reason": {
+                "const": "none"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "pending",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "closed": {
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "expired",
+                      "interrupted"
+                    ]
+                  }
+                },
+                "required": [
+                  "cause"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "closed": {
+                "properties": {
+                  "cause": {
+                    "const": "resolved"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "properties": {
+                  "outcome": {
+                    "const": "accepted"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "validation_started": {
+                    "$ref": "#/$defs/time"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "validation_finished": {
+                    "$ref": "#/$defs/time"
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "outcome": {
+                    "enum": [
+                      "accepted",
+                      "unknown",
+                      "not_applicable"
+                    ]
+                  }
                 }
               }
             }
@@ -1274,6 +1515,263 @@
           }
         }
       ]
+    },
+    "observed_point": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/time"
+        },
+        {
+          "const": {
+            "missing": "not_exposed"
+          }
+        }
+      ]
+    },
+    "receipt_ref": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ref"
+        },
+        {
+          "const": {
+            "missing": "not_exposed"
+          }
+        }
+      ]
+    },
+    "closed": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/time"
+        },
+        "cause": {
+          "enum": [
+            "resolved",
+            "expired",
+            "interrupted"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "cause"
+      ],
+      "additionalProperties": false
+    },
+    "admission": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "accepted"
+            },
+            "at": {
+              "$ref": "#/$defs/observed_point"
+            }
+          },
+          "required": [
+            "outcome",
+            "at"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "rejected"
+            },
+            "at": {
+              "$ref": "#/$defs/observed_point"
+            },
+            "reason": {
+              "enum": [
+                "queue_full",
+                "shutdown",
+                "other"
+              ]
+            }
+          },
+          "required": [
+            "outcome",
+            "at",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "unknown",
+                "pending",
+                "not_reached",
+                "not_applicable"
+              ]
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "publication_result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "pending",
+                "unknown"
+              ]
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "accepted"
+            },
+            "stage": {
+              "const": "network"
+            },
+            "at": {
+              "$ref": "#/$defs/observed_point"
+            },
+            "reason": {
+              "enum": [
+                "none",
+                "accepted_zero_recipients"
+              ]
+            }
+          },
+          "required": [
+            "outcome",
+            "stage",
+            "at"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "duplicate_suppressed"
+            },
+            "stage": {
+              "enum": [
+                "local",
+                "network"
+              ]
+            },
+            "at": {
+              "$ref": "#/$defs/observed_point"
+            },
+            "reason": {
+              "const": "duplicate"
+            }
+          },
+          "required": [
+            "outcome",
+            "stage",
+            "at",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "cancelled"
+            },
+            "stage": {
+              "enum": [
+                "local",
+                "network"
+              ]
+            },
+            "at": {
+              "$ref": "#/$defs/observed_point"
+            },
+            "reason": {
+              "const": "cancelled"
+            }
+          },
+          "required": [
+            "outcome",
+            "stage",
+            "at",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "failed"
+            },
+            "stage": {
+              "enum": [
+                "local",
+                "network"
+              ]
+            },
+            "at": {
+              "$ref": "#/$defs/observed_point"
+            },
+            "reason": {
+              "allOf": [
+                {
+                  "enum": [
+                    "none",
+                    "duplicate",
+                    "queue_full",
+                    "encode_error",
+                    "no_peers",
+                    "invalid",
+                    "cancelled",
+                    "timeout",
+                    "other",
+                    "accepted_zero_recipients",
+                    "shutdown"
+                  ]
+                },
+                {
+                  "not": {
+                    "enum": [
+                      "none",
+                      "duplicate",
+                      "cancelled",
+                      "accepted_zero_recipients"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "outcome",
+            "stage",
+            "at",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      ]
     }
   },
   "allOf": [
@@ -1297,14 +1795,14 @@
       "if": {
         "properties": {
           "event_name": {
-            "const": "eth.cl.object_published"
+            "const": "eth.cl.object_publication"
           }
         }
       },
       "then": {
         "properties": {
           "data": {
-            "$ref": "#/$defs/object_published"
+            "$ref": "#/$defs/object_publication"
           }
         }
       }

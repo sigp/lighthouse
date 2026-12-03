@@ -193,6 +193,16 @@ pub struct Network<E: EthSpec> {
     pub local_peer_id: PeerId,
 }
 
+/// Telemetry `(outcome, reason)` of one synchronous gossipsub publish return.
+fn publication_outcome<T>(result: &Result<T, PublishError>) -> (&'static str, &'static str) {
+    match result {
+        Ok(_) => ("accepted", "none"),
+        Err(PublishError::Duplicate) => ("duplicate_suppressed", "duplicate"),
+        Err(PublishError::NoPeersSubscribedToTopic) => ("failed", "no_peers"),
+        Err(_) => ("failed", "other"),
+    }
+}
+
 /// Implements the combined behaviour for the libp2p service.
 impl<E: EthSpec> Network<E> {
     pub async fn new(
@@ -898,13 +908,8 @@ impl<E: EthSpec> Network<E> {
                         .map(|recorder| recorder.point());
                     let id = pq_measurement::gossip::publication_id();
                     let compressed_bytes = pq_measurement::gossip::publication_compressed_bytes();
+                    let (outcome, reason) = publication_outcome(&publication_result);
                     if let (Some(publication), Some(returned)) = (&cl_publication, &returned) {
-                        let (outcome, reason) = match &publication_result {
-                            Ok(_) => ("accepted", "none"),
-                            Err(PublishError::Duplicate) => ("duplicate_suppressed", "duplicate"),
-                            Err(PublishError::NoPeersSubscribedToTopic) => ("failed", "no_peers"),
-                            Err(_) => ("failed", "other"),
-                        };
                         publication.finish_at(
                             Some(&topic.to_string()),
                             id.as_deref(),
@@ -913,11 +918,6 @@ impl<E: EthSpec> Network<E> {
                             returned.clone(),
                         );
                     }
-                    let reason = match &publication_result {
-                        Ok(_) => "none",
-                        Err(PublishError::Duplicate) => "duplicate_suppressed",
-                        Err(_) => "other",
-                    };
                     if let Some(returned) = returned {
                         Self::record_pq_publication(
                             &message,
@@ -925,10 +925,10 @@ impl<E: EthSpec> Network<E> {
                             &requested,
                             &returned,
                             id.as_deref(),
+                            outcome,
                             reason,
                             message_data.len(),
                             compressed_bytes,
-                            publication_result.is_ok(),
                         );
                     }
                 }
@@ -994,11 +994,12 @@ impl<E: EthSpec> Network<E> {
         requested: &pq_measurement::Point,
         returned: &pq_measurement::Point,
         id: Option<&str>,
+        outcome: &str,
         reason: &str,
         ssz_bytes: usize,
         compressed_bytes: Option<usize>,
-        accepted: bool,
     ) {
+        let accepted = outcome == "accepted";
         if let PubsubMessage::BeaconBlock(block) = message {
             if matches!(block.as_ref(), types::SignedBeaconBlock::Pq(_)) {
                 pq_measurement::duty::proposal_published(
@@ -1022,9 +1023,9 @@ impl<E: EthSpec> Network<E> {
                     id,
                     requested,
                     returned,
+                    outcome,
                     reason,
                     aggregate_metadata,
-                    accepted,
                     metadata,
                 ) {
                     pq_measurement::duty::published(
@@ -1803,17 +1804,8 @@ impl<E: EthSpec> Network<E> {
                                 .gossipsub
                                 .publish(Topic::from(topic.clone()), data);
                             let cl_returned = pq_measurement::cl_global().map(|r| r.point());
+                            let (outcome, reason) = publication_outcome(&result);
                             if let (Some(publication), Some(returned)) = (&cl_retry, cl_returned) {
-                                let (outcome, reason) = match &result {
-                                    Ok(_) => ("accepted", "none"),
-                                    Err(PublishError::Duplicate) => {
-                                        ("duplicate_suppressed", "duplicate")
-                                    }
-                                    Err(PublishError::NoPeersSubscribedToTopic) => {
-                                        ("failed", "no_peers")
-                                    }
-                                    Err(_) => ("failed", "other"),
-                                };
                                 publication.finish_at(
                                     Some(&topic.to_string()),
                                     pq_measurement::gossip::publication_id().as_deref(),
@@ -1829,21 +1821,16 @@ impl<E: EthSpec> Network<E> {
                                 let id = pq_measurement::gossip::publication_id();
                                 let compressed_bytes =
                                     pq_measurement::gossip::publication_compressed_bytes();
-                                let reason = match &result {
-                                    Ok(_) => "none",
-                                    Err(PublishError::Duplicate) => "duplicate_suppressed",
-                                    Err(_) => "other",
-                                };
                                 Self::record_pq_publication(
                                     &message,
                                     &topic,
                                     &requested,
                                     &returned,
                                     id.as_deref(),
+                                    outcome,
                                     reason,
                                     size,
                                     compressed_bytes,
-                                    result.is_ok(),
                                 );
                             }
                             match result {

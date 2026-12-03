@@ -273,7 +273,7 @@ pub fn complete(
 
 fn close(duty: &mut Duty, point: &Point, outcome: &str, reason: &str, deadline: Option<Duration>) {
     let Some(recorder) = global() else { return };
-    // Never export a fabricated cutoff or a malformed 0.4 terminal record.
+    // Never export a fabricated cutoff or a malformed terminal record.
     if (outcome == "missed_deadline") != deadline.is_some()
         || (outcome == "missed_deadline" && reason != "deadline")
     {

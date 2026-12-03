@@ -1,13 +1,6 @@
-# Pinned readiness checks from pq-measurement-spec 31f70ac.
+# Pinned readiness checks from pq-measurement-spec 6b09fa8, tools/readiness.py.
 """Additional stage-reference checks; not source-hook or clock-accuracy certification."""
-from cl_metadata import check_sequence, require
-
-
-def compatible_object(left, right):
-    for key in left.keys() & right.keys():
-        if isinstance(left[key], dict) or isinstance(right[key], dict):
-            continue  # Explicit unavailable roots do not resolve identity.
-        require(left[key] == right[key], 'Conflicting stage object identity')
+from cl_metadata import check_sequence, point, require
 
 
 def check_readiness_sequence(records):
@@ -34,7 +27,7 @@ def check_readiness_sequence(records):
             require(coverage['hooks'][hook_for_stage[d['stage']]]['status'] == 'available', 'Stage contradicts hook coverage')
         for key, table, counter, time_key in [
             ('related_receipt', receipts, 'unresolved_stage_receipts', 'received'),
-            ('related_attempt', attempts, 'unresolved_stage_attempts', 'admitted'),
+            ('related_attempt', attempts, 'unresolved_stage_attempts', 'submitted'),
         ]:
             link = d[key]
             if 'missing' in link:
@@ -44,16 +37,7 @@ def check_readiness_sequence(records):
                 result[counter] += 1
                 continue
             td = target['data']
-            require(target['node_id'] == r['node_id'], 'Stage linked to another node identity')
-            require(td['object_kind'] == d['object_kind'], 'Stage reference kind mismatch')
+            if not point(td[time_key]):
+                continue
             require(int(d['observed']['mono_ns']) >= int(td[time_key]['mono_ns']), 'Stage precedes its cause')
-            if 'gossip_id' in td['message'] and 'gossip_id' in d['message']:
-                require(td['message'] == d['message'], 'Stage reference message conflict')
-            if 'object' in td:
-                compatible_object(td['object'], d['object'])
-            target_ctx = contexts.get((target['process_id'], target['context_id']))
-            if ctx and target_ctx:
-                require(ctx['data']['chain'] == target_ctx['data']['chain'], 'Stage reference network conflict')
-            if key == 'related_attempt' and 'id' in d['related_receipt']:
-                require(td['receipt'] == d['related_receipt'], 'Stage receipt and attempt disagree')
     return result

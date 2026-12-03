@@ -1,6 +1,6 @@
 [
   {
-    "schema_version": "eth.telemetry/0.4",
+    "schema_version": "eth.telemetry/0.5",
     "event_name": "eth.cl.context",
     "node_id": "publisher",
     "service_name": "example-bn",
@@ -143,7 +143,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
+    "schema_version": "eth.telemetry/0.5",
     "event_name": "eth.cl.context",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -286,8 +286,8 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
-    "event_name": "eth.cl.object_published",
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_publication",
     "node_id": "publisher",
     "service_name": "example-bn",
     "process_id": "33333333-3333-4333-8333-333333333333",
@@ -326,22 +326,28 @@
         "unix_ns": "1800000000001000000",
         "mono_ns": "1001000000"
       },
-      "returned": {
-        "process_id": "33333333-3333-4333-8333-333333333333",
-        "unix_ns": "1800000000002000000",
-        "mono_ns": "1002000000"
+      "result": {
+        "stage": "network",
+        "outcome": "accepted",
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000000002000000",
+          "mono_ns": "1002000000"
+        },
+        "reason": "none"
       },
-      "terminal": {
-        "process_id": "33333333-3333-4333-8333-333333333333",
-        "unix_ns": "1800000000002000000",
-        "mono_ns": "1002000000"
-      },
-      "outcome": "accepted",
-      "reason": "none"
+      "closed": {
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000000002000000",
+          "mono_ns": "1002000000"
+        },
+        "cause": "resolved"
+      }
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
+    "schema_version": "eth.telemetry/0.5",
     "event_name": "eth.cl.object_received",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -369,7 +375,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
+    "schema_version": "eth.telemetry/0.5",
     "event_name": "eth.cl.object_processed",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -418,35 +424,37 @@
         "unix_ns": "1800000000330000000",
         "mono_ns": "1330000000"
       },
-      "terminal": {
-        "process_id": "44444444-4444-4444-8444-444444444444",
-        "unix_ns": "1800000000330000000",
-        "mono_ns": "1330000000"
+      "reason": "none",
+      "readiness_gaps": {
+        "import": "not_exposed",
+        "data_availability": "not_applicable",
+        "execution": "not_applicable"
       },
       "outcome": "accepted",
-      "reason": "none",
-      "readiness": {
-        "imported": {
-          "missing": "not_exposed"
-        },
-        "payload_available": {
-          "missing": "not_applicable"
-        },
-        "execution_validated": {
-          "missing": "not_applicable"
-        },
-        "execution_status": "not_applicable"
-      },
-      "admitted": {
+      "submitted": {
         "process_id": "44444444-4444-4444-8444-444444444444",
         "unix_ns": "1800000000300500000",
         "mono_ns": "1300500000"
+      },
+      "admission": {
+        "outcome": "accepted",
+        "at": {
+          "missing": "not_exposed"
+        }
+      },
+      "closed": {
+        "at": {
+          "process_id": "44444444-4444-4444-8444-444444444444",
+          "unix_ns": "1800000000330000000",
+          "mono_ns": "1330000000"
+        },
+        "cause": "resolved"
       }
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
-    "event_name": "eth.cl.object_published",
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_publication",
     "node_id": "publisher",
     "service_name": "example-bn",
     "process_id": "33333333-3333-4333-8333-333333333333",
@@ -489,22 +497,28 @@
         "unix_ns": "1800000001001000000",
         "mono_ns": "2001000000"
       },
-      "returned": {
-        "process_id": "33333333-3333-4333-8333-333333333333",
-        "unix_ns": "1800000001002000000",
-        "mono_ns": "2002000000"
+      "result": {
+        "stage": "network",
+        "outcome": "accepted",
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000001002000000",
+          "mono_ns": "2002000000"
+        },
+        "reason": "none"
       },
-      "terminal": {
-        "process_id": "33333333-3333-4333-8333-333333333333",
-        "unix_ns": "1800000001002000000",
-        "mono_ns": "2002000000"
-      },
-      "outcome": "accepted",
-      "reason": "none"
+      "closed": {
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000001002000000",
+          "mono_ns": "2002000000"
+        },
+        "cause": "resolved"
+      }
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
+    "schema_version": "eth.telemetry/0.5",
     "event_name": "eth.cl.object_received",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -532,7 +546,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.4",
+    "schema_version": "eth.telemetry/0.5",
     "event_name": "eth.cl.object_processed",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -585,29 +599,31 @@
         "unix_ns": "1800000001330000000",
         "mono_ns": "2330000000"
       },
-      "terminal": {
-        "process_id": "44444444-4444-4444-8444-444444444444",
-        "unix_ns": "1800000001330000000",
-        "mono_ns": "2330000000"
+      "reason": "none",
+      "readiness_gaps": {
+        "import": "not_exposed",
+        "data_availability": "not_exposed",
+        "execution": "not_exposed"
       },
       "outcome": "accepted",
-      "reason": "none",
-      "readiness": {
-        "imported": {
-          "missing": "not_exposed"
-        },
-        "payload_available": {
-          "missing": "not_exposed"
-        },
-        "execution_validated": {
-          "missing": "not_exposed"
-        },
-        "execution_status": "not_observed"
-      },
-      "admitted": {
+      "submitted": {
         "process_id": "44444444-4444-4444-8444-444444444444",
         "unix_ns": "1800000001300500000",
         "mono_ns": "2300500000"
+      },
+      "admission": {
+        "outcome": "accepted",
+        "at": {
+          "missing": "not_exposed"
+        }
+      },
+      "closed": {
+        "at": {
+          "process_id": "44444444-4444-4444-8444-444444444444",
+          "unix_ns": "1800000001330000000",
+          "mono_ns": "2330000000"
+        },
+        "cause": "resolved"
       }
     }
   }

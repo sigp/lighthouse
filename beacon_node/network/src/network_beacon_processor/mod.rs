@@ -214,7 +214,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let measurement_id =
             pq_measurement::global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
         if let Some(id) = &measurement_id {
-            pq_measurement::gossip::queued(id);
+            pq_measurement::gossip::submitted(id);
         }
         let result = self.try_send(BeaconWorkEvent {
             drop_during_sync: true,
@@ -239,10 +239,12 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 process_batch: Box::new(process_batch),
             },
         });
-        if result.is_err() {
-            if let Some(id) = &measurement_id {
-                pq_measurement::gossip::queue_dropped(id);
-            }
+        if let (Err(error), Some(id)) = (&result, &measurement_id) {
+            let reason = match error.as_ref() {
+                TrySendError::Full(_) => "queue_full",
+                TrySendError::Closed(_) => "shutdown",
+            };
+            pq_measurement::gossip::queue_refused(id, reason);
         }
         result
     }

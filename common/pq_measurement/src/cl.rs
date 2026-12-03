@@ -13,7 +13,7 @@ use std::{
 
 const LIMIT: usize = 4096;
 const PROCESSED: &str = "eth.cl.object_processed";
-const PUBLISHED: &str = "eth.cl.object_published";
+const PUBLICATION: &str = "eth.cl.object_publication";
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static LOSS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SLOT_NS: OnceLock<u64> = OnceLock::new();
@@ -157,7 +157,66 @@ fn mono(point: &Value) -> u64 {
 thread_local! {
     static BEFORE_EMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
-fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason: &str) {
+/// Why a summary closed. A definitive result visible at closure is always `Resolved`; the other
+/// causes record the existing observation limit or shutdown ending observation without one.
+#[derive(Clone, Copy)]
+enum Cause {
+    Resolved,
+    Expired,
+    Interrupted,
+}
+impl Cause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Expired => "expired",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+/// How an attempt's observation ended, before any saved verifier disposition is considered.
+#[derive(Clone, Copy)]
+enum Disposition<'a> {
+    Decided(&'a str, &'a str),
+    Discarded,
+    Unresolved(Cause),
+}
+fn is_point(value: &Value) -> bool {
+    value.get("mono_ns").is_some()
+}
+fn emit_attempt(r: &Recorder, mut data: Value, disposition: Disposition) {
+    // A verifier disposition saved for a path without a gossip verdict is a known result.
+    let saved = data["outcome"]
+        .as_str()
+        .map(str::to_owned)
+        .zip(data["reason"].as_str().map(str::to_owned));
+    let (outcome, reason, cause) = match (disposition, saved) {
+        (Disposition::Decided(outcome, reason), _) => {
+            (outcome.to_owned(), reason.to_owned(), Cause::Resolved)
+        }
+        (_, Some((outcome, reason))) => (outcome, reason, Cause::Resolved),
+        (Disposition::Discarded, None) => ("cancelled".into(), "cancelled".into(), Cause::Resolved),
+        (Disposition::Unresolved(cause), None) => ("unknown".into(), "none".into(), cause),
+    };
+    // An unavailable decision carries no validation finish point.
+    if outcome == "unknown" && is_point(&data["validation_finished"]) {
+        data["validation_finished"] = missing("not_exposed");
+    }
+    // The pre-decode stamp is the submission point. The only queue on this path is the beacon
+    // processor (or reprocessing) queue, whose acceptance instant is not exposed: executed
+    // validation establishes acceptance, failed inline decode never reached that queue.
+    data["admission"] = if outcome == "decode_error" {
+        json!({"outcome":"not_reached"})
+    } else if is_point(&data["validation_started"]) || is_point(&data["validation_finished"]) {
+        json!({"outcome":"accepted","at":missing("not_exposed")})
+    } else {
+        json!({"outcome":"unknown"})
+    };
+    data["outcome"] = json!(outcome);
+    data["reason"] = json!(reason);
+    emit(r, PROCESSED, data, cause);
+}
+fn emit(r: &Recorder, name: &'static str, mut data: Value, cause: Cause) {
     let epoch = data
         .as_object_mut()
         .and_then(|data| data.remove("_loss_epoch"));
@@ -170,14 +229,14 @@ fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason
     }
     // Losing a boundary must never produce a fabricated successful lifecycle. Count the
     // incomplete observation before creating a logical event and retain the receipt as a gap.
-    if outcome == "accepted"
-        && ((name == PROCESSED
-            && (data["object"].get("kind").is_none()
-                || data["validation_started"].get("mono_ns").is_none()
-                || data["validation_finished"].get("mono_ns").is_none()))
-            || (name == PUBLISHED
-                && (data["invoked"].get("mono_ns").is_none()
-                    || data["returned"].get("mono_ns").is_none())))
+    if (name == PROCESSED
+        && data["outcome"] == "accepted"
+        && (data["object"].get("kind").is_none()
+            || !is_point(&data["validation_started"])
+            || !is_point(&data["validation_finished"])))
+        || (name == PUBLICATION
+            && data["result"]["outcome"] == "accepted"
+            && (!is_point(&data["invoked"]) || !is_point(&data["result"]["at"])))
     {
         diagnostic("incomplete_accepted", name);
         r.record_summary_eviction(name);
@@ -189,11 +248,10 @@ fn emit(r: &Recorder, name: &'static str, mut data: Value, outcome: &str, reason
             hook();
         }
     });
-    let terminal = r.point();
-    data["terminal"] = json!(terminal);
-    data["outcome"] = json!(outcome);
-    data["reason"] = json!(reason);
-    r.emit(name, &terminal, Mode::Production, data);
+    // Actual summary closure, which is also the record's occurrence time.
+    let closed = r.point();
+    data["closed"] = json!({"at":closed,"cause":cause.as_str()});
+    r.emit(name, &closed, Mode::Production, data);
 }
 /// One actual native stage operation, independent of the bounded gossip attempt map.
 /// Construct only when work begins. Move it into queued work so discarding that work observes
@@ -257,11 +315,18 @@ fn emit_stage(
     r.emit("eth.cl.object_stage", &observed, Mode::Production, data);
 }
 
-fn readiness(kind: Kind) -> Value {
-    json!({"imported":missing("not_exposed"),"payload_available":missing(if matches!(kind,Kind::Block){"not_applicable"}else{"not_exposed"}),"execution_validated":missing(if matches!(kind,Kind::Block){"not_applicable"}else{"not_exposed"}),"execution_status":if matches!(kind,Kind::Block){"not_applicable"}else{"not_observed"}})
+/// Gaps already known when the attempt is created; nothing waits or watches to fill them. Actual
+/// import, DA and EL results are native stages, which carry no attempt reference here.
+fn readiness_gaps(kind: Kind) -> Value {
+    let envelope_only = if matches!(kind, Kind::Block) {
+        "not_applicable"
+    } else {
+        "not_exposed"
+    };
+    json!({"import":"not_exposed","data_availability":envelope_only,"execution":envelope_only})
 }
 fn attempt_data(r: &Recorder, receipt: &Receipt, decode: bool) -> Value {
-    json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"attempt":r.reference(),"receipt":receipt.reference,"object_kind":receipt.kind.as_str(),"object":receipt.object,"message":receipt.message,"admitted":r.point(),"decode_started":missing(if decode{"not_reached"}else{"not_applicable"}),"decode_finished":missing(if decode{"not_reached"}else{"not_applicable"}),"validation_started":missing("not_reached"),"validation_finished":missing("not_reached"),"readiness":readiness(receipt.kind)})
+    json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"attempt":r.reference(),"receipt":receipt.reference,"object_kind":receipt.kind.as_str(),"object":receipt.object,"message":receipt.message,"submitted":r.point(),"decode_started":missing(if decode{"not_reached"}else{"not_applicable"}),"decode_finished":missing(if decode{"not_reached"}else{"not_applicable"}),"validation_started":missing("not_reached"),"validation_finished":missing("not_reached"),"readiness_gaps":readiness_gaps(receipt.kind)})
 }
 /// A future owns this guard before queue submission. Discarding it closes observation only.
 #[derive(Debug)]
@@ -275,9 +340,7 @@ impl Drop for Attempt {
             let data = lock_inner("attempt_drop", false, Some(&self.closed))
                 .and_then(|mut state| take_attempt(&mut state, &self.id));
             if let (Some(r), Some(data)) = (cl_global(), data) {
-                let outcome = data["outcome"].as_str().unwrap_or("cancelled").to_owned();
-                let reason = data["reason"].as_str().unwrap_or("cancelled").to_owned();
-                emit(r, PROCESSED, data, &outcome, &reason);
+                emit_attempt(r, data, Disposition::Discarded);
             }
         }
     }
@@ -317,7 +380,7 @@ impl Attempt {
         let data = lock_inner("attempt_finish", false, Some(&self.closed))
             .and_then(|mut s| take_attempt(&mut s, &self.id));
         if let Some(data) = data {
-            emit(r, PROCESSED, data, outcome, reason);
+            emit_attempt(r, data, Disposition::Decided(outcome, reason));
         }
     }
 }
@@ -420,8 +483,25 @@ pub struct Publication {
     closed: Arc<AtomicBool>,
 }
 impl Drop for Publication {
+    /// The handed-off message was discarded without a networking result.
     fn drop(&mut self) {
-        self.finish(None, None, "failed", "cancelled");
+        let Some(r) = cl_global() else { return };
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(mut data) = self.take("publication_finish") {
+            let cause = if is_point(&data["invoked"]) {
+                // The call was made but its result was never observed.
+                data["result"] = json!({"outcome":"unknown"});
+                Cause::Interrupted
+            } else {
+                // Discarded before the networking API; only the closure time is measured.
+                data["result"] = json!({"stage":"local","outcome":"cancelled",
+                    "at":missing("not_exposed"),"reason":"cancelled"});
+                Cause::Resolved
+            };
+            emit(r, PUBLICATION, data, cause);
+        }
     }
 }
 impl Publication {
@@ -453,22 +533,27 @@ impl Publication {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if let Some(mut data) = lock_inner("publication_finish", false, Some(&self.closed))
-            .and_then(|mut state| {
-                state
-                    .publications
-                    .remove(&self.id)
-                    .map(PendingRecord::close)
-            })
-        {
-            if data["invoked"].get("mono_ns").is_some() {
-                data["returned"] = json!(returned);
+        if let Some(mut data) = self.take("publication_finish") {
+            // A networking result proves the call happened even if its start stamp is missing.
+            // An accepted result without that stamp stays suppressed as an incomplete observation.
+            if !is_point(&data["invoked"]) && outcome != "accepted" {
+                data["invoked"] = missing("not_exposed");
             }
+            data["result"] =
+                json!({"stage":"network","outcome":outcome,"at":returned,"reason":reason});
             if let (Some(topic), Some(id)) = (topic, id) {
                 data["message"] = json!({"topic":topic,"gossip_id":id});
             }
-            emit(r, PUBLISHED, data, outcome, reason);
+            emit(r, PUBLICATION, data, Cause::Resolved);
         }
+    }
+    fn take(&self, hook: &'static str) -> Option<Value> {
+        lock_inner(hook, false, Some(&self.closed)).and_then(|mut state| {
+            state
+                .publications
+                .remove(&self.id)
+                .map(PendingRecord::close)
+        })
     }
 }
 /// Application handoff before network queue/encoding. API origin needs an explicit operator link.
@@ -477,7 +562,7 @@ pub fn publication(kind: Kind, object: Value, api: bool) -> Option<Publication> 
     let handoff = r.point();
     let reference = r.reference();
     let producer = PRODUCER.get().and_then(|v| v.as_deref()).filter(|_| api);
-    let data = json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"publication":reference,"object_kind":kind.as_str(),"object":object,"message":missing("not_exposed"),"role":if producer.is_some(){"originator"}else if api{"api_submission"}else{"republication"},"origin":producer.map(|reference|json!({"basis":"configured_producer","reference":reference})).unwrap_or_else(||json!({"basis":"unknown"})),"handoff":handoff,"invoked":missing("not_reached"),"returned":missing("not_reached")});
+    let data = json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"publication":reference,"object_kind":kind.as_str(),"object":object,"message":missing("not_exposed"),"role":if producer.is_some(){"originator"}else if api{"api_submission"}else{"republication"},"origin":producer.map(|reference|json!({"basis":"configured_producer","reference":reference})).unwrap_or_else(||json!({"basis":"unknown"})),"handoff":handoff,"invoked":missing("not_reached")});
     let mut state = lock("publication")?;
     if state
         .attempts
@@ -486,7 +571,7 @@ pub fn publication(kind: Kind, object: Value, api: bool) -> Option<Publication> 
         >= LIMIT
     {
         diagnostic("capacity", "publication");
-        r.record_summary_eviction(PUBLISHED);
+        r.record_summary_eviction(PUBLICATION);
         return None;
     }
     let entry = PendingRecord::new(data);
@@ -528,7 +613,7 @@ fn expire_at(now: u64) {
         .attempts
         .iter()
         .filter(|(_, entry)| {
-            now.saturating_sub(mono(&entry.data["admitted"])) >= slot.saturating_mul(2)
+            now.saturating_sub(mono(&entry.data["submitted"])) >= slot.saturating_mul(2)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -547,7 +632,7 @@ fn expire_at(now: u64) {
         .collect();
     for id in publications {
         if let Some(entry) = state.publications.remove(&id) {
-            expired.push((PUBLISHED, entry.close()));
+            expired.push((PUBLICATION, entry.close()));
         }
     }
     state.receipts.retain(|_, receipt| {
@@ -555,12 +640,13 @@ fn expire_at(now: u64) {
             < slot.saturating_mul(64)
     });
     drop(state);
+    // Observation expiry is a closure cause, never an outcome: the result stays unknown.
     for (name, mut data) in expired {
-        if name == PUBLISHED {
-            data["returned"] = missing("not_exposed");
-            emit(r, name, data, "not_observed", "timeout");
+        if name == PUBLICATION {
+            data["result"] = json!({"outcome":"unknown"});
+            emit(r, name, data, Cause::Expired);
         } else {
-            emit(r, name, data, "expired", "timeout");
+            emit_attempt(r, data, Disposition::Unresolved(Cause::Expired));
         }
     }
 }
@@ -580,10 +666,11 @@ pub fn shutdown() {
     drop(state);
     drop(receipts);
     for (_, entry) in attempts {
-        emit(r, PROCESSED, entry.data, "cancelled", "cancelled");
+        emit_attempt(r, entry.data, Disposition::Unresolved(Cause::Interrupted));
     }
-    for (_, entry) in publications {
-        emit(r, PUBLISHED, entry.data, "failed", "cancelled");
+    for (_, mut entry) in publications {
+        entry.data["result"] = json!({"outcome":"unknown"});
+        emit(r, PUBLICATION, entry.data, Cause::Interrupted);
     }
 }
 
@@ -598,17 +685,17 @@ pub fn context(
     let hook = |status: &str, description: &str| json!({"status":status,"description":description});
     let coverage = |kind: Kind| {
         json!({"object_kind":kind.as_str(),"hooks":{
-        "handoff":hook("available","http_api::utils::publish_network_message before network channel; network processor sends distinguish republication"),
-        "network_result":hook("available","lighthouse_network::Service::publish immediately around gossipsub.publish"),
-        "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial/RPC/API ingress not instrumented"),
-        "decode":hook("available","PubsubMessage::decode start and return, including failures"),
-        "validation":hook("available","network_beacon_processor before public chain verifier through final gossip acceptance disposition; retry without gossip verdict ends at verifier return"),
+        "handoff":hook("available","http_api::utils::publish_network_message before network channel; network processor sends distinguish republication; a handed-off message discarded before the networking call closes as a local cancelled result whose time is not exposed"),
+        "network_result":hook("available","lighthouse_network::Service::publish immediately around gossipsub.publish; result time is the synchronous API return; a publication still unresolved at the two-slot sweep or at shutdown closes with an unknown result, never pending"),
+        "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial/RPC/API ingress not instrumented; submitted is stamped at attempt creation directly after receipt and before inline decode, or before the reprocessing queue for a deferred envelope retry"),
+        "decode":hook("available","PubsubMessage::decode start and return, including failures; decode runs inline before the only queue on this path, so a failed decode reports admission not_reached"),
+        "validation":hook("available","network_beacon_processor before public chain verifier through final gossip acceptance disposition; retry without gossip verdict ends at verifier return; admission is the beacon-processor or reprocessing queue disposition: accepted with unexposed time once validation ran, unknown otherwise; a queue refusal is not distinguished from a later discard and closes cancelled with unknown admission"),
         "import":hook("available","BeaconChain native block/envelope import after fork-choice/store commit and lock release, before notification; actual errors and task cancellation; gossip, HTTP and RPC; cached import replay emits no new success"),
         "payload_available":hook(if matches!(kind,Kind::Block){"not_applicable"}else{"available"},"PendingPayloadCache::check_availability first resolver result, post-EL gate; envelope-first/data-first, late gossip/RPC/engine-fetched/reconstructed columns; range-sync direct-import DA not exposed; no independent pre-EL decision"),
         "execution_validation":hook(if matches!(kind,Kind::Block) || !execution_enabled {"not_applicable"}else{"available"},"execution_payload::notify_new_payload logical envelope newPayload result before optimistic status collapse, including errors/cancellation; gossip/HTTP/RPC; no result for no-EL/local-hash/cached optimistic checks, no FCU inference")},
         "receipt_after_decompression":"yes","receipt_after_deduplication":"yes","receipt_after_validation_queue":"no","receive_sources":["gossip"],"publication_roles":["originator","api_submission","republication"]})
     };
-    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-3b9eb6b-registry-0.9.0","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
+    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-6b09fa8-registry-0.10.0","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
 }
 
 pub fn validation_started(id: &str) {
@@ -639,7 +726,7 @@ fn finish_by_message(id: &str, outcome: &str, reason: &str, finished: Option<Val
         Some(data)
     });
     if let Some(data) = data {
-        emit(r, PROCESSED, data, outcome, reason);
+        emit_attempt(r, data, Disposition::Decided(outcome, reason));
     }
 }
 pub fn block_root(id: &str, root: String) {
@@ -845,7 +932,7 @@ pub(crate) fn check_test_records(records: &[Value]) {
         8
     );
     assert_eq!(
-        cl.iter().filter(|r| r["event_name"] == PUBLISHED).count(),
+        cl.iter().filter(|r| r["event_name"] == PUBLICATION).count(),
         5
     );
     let cl_context = cl
@@ -878,6 +965,69 @@ pub(crate) fn check_test_records(records: &[Value]) {
         .find(|r| r["event_name"] == PROCESSED && r["data"]["outcome"] == "decode_error")
         .unwrap();
     assert!(failed["data"]["decode_finished"]["mono_ns"].is_string());
+    assert_eq!(
+        failed["data"]["admission"],
+        json!({"outcome":"not_reached"})
+    );
+    // Expiry and shutdown are closure causes of an unavailable result, never outcomes.
+    let closed = |name: &str, cause: &str| -> Vec<&Value> {
+        cl.iter()
+            .filter(|r| r["event_name"] == name && r["data"]["closed"]["cause"] == cause)
+            .copied()
+            .collect()
+    };
+    for cause in ["expired", "interrupted"] {
+        let processed = closed(PROCESSED, cause);
+        assert_eq!(processed.len(), 1);
+        assert_eq!(processed[0]["data"]["outcome"], "unknown");
+        assert_eq!(processed[0]["data"]["reason"], "none");
+        assert_eq!(
+            processed[0]["data"]["admission"],
+            json!({"outcome":"unknown"})
+        );
+        let publications = closed(PUBLICATION, cause);
+        assert_eq!(publications.len(), 1);
+        assert_eq!(
+            publications[0]["data"]["result"],
+            json!({"outcome":"unknown"})
+        );
+    }
+    let resolved = closed(PUBLICATION, "resolved");
+    assert_eq!(resolved.len(), 3);
+    // A message discarded before the networking call is a local result at an unexposed time.
+    let local: Vec<_> = resolved
+        .iter()
+        .filter(|r| r["data"]["result"]["stage"] == "local")
+        .collect();
+    assert_eq!(local.len(), 1);
+    assert_eq!(
+        local[0]["data"]["result"],
+        json!({"stage":"local","outcome":"cancelled","at":missing("not_exposed"),"reason":"cancelled"})
+    );
+    assert_eq!(local[0]["data"]["invoked"], missing("not_reached"));
+    for record in cl
+        .iter()
+        .filter(|r| r["event_name"] == PROCESSED || r["event_name"] == PUBLICATION)
+    {
+        assert_eq!(
+            record["timestamp_unix_ns"],
+            record["data"]["closed"]["at"]["unix_ns"]
+        );
+    }
+    for record in closed(PROCESSED, "resolved") {
+        let data = &record["data"];
+        assert!(is_point(&data["submitted"]));
+        assert_eq!(
+            data["admission"]["outcome"],
+            if data["outcome"] == "decode_error" {
+                "not_reached"
+            } else if is_point(&data["validation_started"]) {
+                "accepted"
+            } else {
+                "unknown"
+            }
+        );
+    }
     assert!(
         cl.iter()
             .any(|r| r["data"]["object"]["builder_index"].as_str() == Some("18446744073709551615"))
@@ -1135,7 +1285,7 @@ pub(crate) fn check_registry_regression_records(records: &[Value]) {
     for (n, outcome) in [
         (10_001, "accepted"),
         (10_006, "cancelled"),
-        (10_007, "expired"),
+        (10_007, "unknown"),
     ] {
         let matched: Vec<_> = events(n).collect();
         assert_eq!(matched.len(), 1);
@@ -1167,7 +1317,7 @@ pub(crate) fn check_registry_regression_records(records: &[Value]) {
         assert_eq!(receipt["data"]["message"], data["message"]);
         if data["outcome"] == "accepted" {
             assert!(mono(&data["validation_started"]) <= mono(&data["validation_finished"]));
-            assert!(mono(&data["validation_finished"]) <= mono(&data["terminal"]));
+            assert!(mono(&data["validation_finished"]) <= mono(&data["closed"]["at"]));
         }
     }
 }

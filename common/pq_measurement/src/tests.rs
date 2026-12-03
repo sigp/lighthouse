@@ -1341,7 +1341,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     crate::cl::check_test_records(&records);
     crate::cl::check_registry_regression_records(&records);
     for record in &records {
-        assert_eq!(record["schema_version"], "eth.telemetry/0.4");
+        assert_eq!(record["schema_version"], "eth.telemetry/0.5");
         if record["event_name"] == "pq.duty_completed" {
             assert!(record["data"].get("late").is_none());
             assert_eq!(
@@ -1537,11 +1537,13 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let published = records
         .iter()
         .find(|r| {
-            r["event_name"] == "pq.aggregate_published"
+            r["event_name"] == "pq.aggregate_publication"
                 && r["data"]["message"]["gossip_id"] == format!("0x{}", "0a".repeat(20))
         })
         .unwrap();
     assert_eq!(published["data"]["sizes"]["compressed_payload_bytes"], 450);
+    assert_eq!(published["data"]["result"]["outcome"], "accepted");
+    assert!(published["data"].get("handoff").is_none());
     assert_eq!(
         published["data"]["vote"]["aggregation_bits"],
         processed(1)["data"]["vote"]["aggregation_bits"]
@@ -1558,7 +1560,9 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     assert!(processed(202)["data"]["started"]["mono_ns"].is_string());
     assert_eq!(processed(202)["data"]["finished"]["missing"], "not_exposed");
     assert_eq!(processed(202)["data"]["pool_outcome"], "not_inserted");
-    assert_eq!(processed(202)["data"]["reason"], "queue_full");
+    assert_eq!(processed(202)["data"]["reason"], "none");
+    assert_eq!(processed(202)["data"]["pool_reason"], "queue_full");
+    assert_eq!(processed(202)["data"]["usable"]["missing"], "not_reached");
     let retry_records: Vec<_> = records
         .iter()
         .filter(|record| {
@@ -1642,14 +1646,65 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             ))
         );
     }
-    for number in [401, 402] {
-        assert_eq!(processed(number)["data"]["validation_outcome"], "dropped");
-        assert_eq!(
-            processed(number)["data"]["queued"]["missing"],
-            "not_reached"
-        );
-        assert_eq!(processed(number)["data"]["reason"], "queue_full");
+    // A refused submission keeps its before-send stamp and reports the refusal as admission.
+    for (number, reason) in [(3, "queue_full"), (401, "queue_full"), (402, "shutdown")] {
+        let data = &processed(number)["data"];
+        assert_eq!(data["outcome"], "not_reached");
+        assert_eq!(data["reason"], "none");
+        assert!(data.get("decision_stage").is_none());
+        assert_eq!(data["admission"]["outcome"], "rejected");
+        assert_eq!(data["admission"]["reason"], reason);
+        assert_eq!(data["admission"]["at"], data["closed"]["at"]);
+        assert!(data["submitted"]["mono_ns"].is_string());
+        assert_eq!(data["started"]["missing"], "not_reached");
+        assert_eq!(data["closed"]["cause"], "resolved");
     }
+    assert_eq!(
+        processed(1)["data"]["admission"],
+        json!({"outcome":"accepted","at":{"missing":"not_exposed"}})
+    );
+    assert_eq!(processed(1)["data"]["decision_stage"], "validation");
+    assert_eq!(
+        processed(2)["data"]["admission"],
+        json!({"outcome":"not_reached"})
+    );
+    assert_eq!(processed(2)["data"]["submitted"]["missing"], "not_reached");
+    assert_eq!(processed(4)["data"]["outcome"], "dropped");
+    assert_eq!(processed(4)["data"]["admission"]["outcome"], "accepted");
+    // A deferred retry discarded before its ready callback never reached a second submission.
+    let discarded_retry = records
+        .iter()
+        .find(|record| {
+            record["event_name"] == "pq.aggregate_processed"
+                && record["data"]["message"]["gossip_id"] == format!("0x{:040x}", 6)
+                && record["data"]["outcome"] == "cancelled"
+        })
+        .unwrap();
+    assert_eq!(
+        discarded_retry["data"]["admission"],
+        json!({"outcome":"not_reached"})
+    );
+    for record in records.iter().filter(|record| {
+        matches!(
+            record["event_name"].as_str(),
+            Some("pq.aggregate_processed" | "pq.aggregate_publication")
+        )
+    }) {
+        assert_eq!(
+            record["timestamp_unix_ns"],
+            record["data"]["closed"]["at"]["unix_ns"]
+        );
+        assert_eq!(record["data"]["closed"]["cause"], "resolved");
+    }
+    let failed_publication = records
+        .iter()
+        .find(|record| {
+            record["event_name"] == "pq.aggregate_publication"
+                && record["data"]["message"]["missing"] == "not_created"
+        })
+        .unwrap();
+    assert_eq!(failed_publication["data"]["result"]["outcome"], "failed");
+    assert_eq!(failed_publication["data"]["result"]["stage"], "network");
     if let Ok(path) = std::env::var("PQ_MEASUREMENT_HOOK_CAPTURE") {
         let pq: Vec<_> = records
             .iter()
@@ -1662,6 +1717,20 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         std::fs::write(
             format!("{path}.cl.json"),
             serde_json::to_vec_pretty(&cl).unwrap(),
+        )
+        .unwrap();
+        // The exported `error.type` of every record (asserted equal to the wire attribute in
+        // `reconstruct`), for comparison with the specification's reference projection.
+        let error_types: Vec<_> = records
+            .iter()
+            .map(|record| {
+                let parsed: Record = serde_json::from_value(record.clone()).unwrap();
+                json!({"event_seq":record["event_seq"],"error_type":transport::error_type(&parsed)})
+            })
+            .collect();
+        std::fs::write(
+            format!("{path}.error_types.json"),
+            serde_json::to_vec_pretty(&error_types).unwrap(),
         )
         .unwrap();
         std::fs::write(path, serde_json::to_vec_pretty(&pq).unwrap()).unwrap();

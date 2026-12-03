@@ -1,12 +1,12 @@
 {
-  "schema_version": "eth.telemetry/0.4",
+  "schema_version": "eth.telemetry/0.5",
   "note": "Independent synthetic duty cases; no client timing or clock-accuracy claim. Validate records before calculating signed publication offsets.",
   "valid": [
     {
       "name": "committee_before_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -37,7 +37,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -86,7 +86,7 @@
       "name": "committee_at_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -117,7 +117,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -166,7 +166,7 @@
       "name": "committee_after_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -197,7 +197,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -246,7 +246,7 @@
       "name": "committee_substantial_delay_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -277,7 +277,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -326,7 +326,7 @@
       "name": "committee_actual_abandonment_cutoff",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -357,7 +357,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -398,7 +398,7 @@
       "name": "committee_missing_schedule",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -447,7 +447,7 @@
       "name": "committee_discovered_after_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -478,7 +478,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -519,7 +519,7 @@
       "name": "proposal_before_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -545,7 +545,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -603,7 +603,7 @@
       "name": "proposal_at_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -629,7 +629,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -687,7 +687,7 @@
       "name": "proposal_after_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -713,7 +713,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -771,7 +771,7 @@
       "name": "proposal_substantial_delay_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -797,7 +797,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -855,7 +855,7 @@
       "name": "proposal_actual_abandonment_cutoff",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -881,7 +881,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -935,7 +935,7 @@
       "name": "proposal_missing_schedule",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -993,7 +993,7 @@
       "name": "proposal_discovered_after_target",
       "records": [
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_scheduled",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1019,7 +1019,7 @@
           "service_name": "example-client-bn"
         },
         {
-          "schema_version": "eth.telemetry/0.4",
+          "schema_version": "eth.telemetry/0.5",
           "event_name": "pq.duty_completed",
           "node_id": "node-a",
           "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1074,7 +1074,7 @@
     {
       "name": "committee_late_forbidden",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1121,7 +1121,7 @@
     {
       "name": "committee_deadline_forbidden_on_publication",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1168,7 +1168,7 @@
     {
       "name": "committee_deadline_required",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1205,7 +1205,7 @@
     {
       "name": "committee_deadline_not_missing_marker",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1245,7 +1245,7 @@
     {
       "name": "committee_deadline_reason_required",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1283,7 +1283,7 @@
     {
       "name": "committee_abandonment_not_publication",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1326,7 +1326,7 @@
     {
       "name": "committee_abandonment_not_publication_reference",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1368,7 +1368,7 @@
     {
       "name": "committee_target_required",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_scheduled",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1401,7 +1401,7 @@
     {
       "name": "committee_old_broadcast_unix_ns_forbidden",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_scheduled",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1436,7 +1436,7 @@
     {
       "name": "committee_old_proposal_unix_ns_forbidden",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_scheduled",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1518,7 +1518,7 @@
     {
       "name": "proposal_late_forbidden",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1574,7 +1574,7 @@
     {
       "name": "proposal_deadline_forbidden_on_publication",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1630,7 +1630,7 @@
     {
       "name": "proposal_deadline_required",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1680,7 +1680,7 @@
     {
       "name": "proposal_deadline_not_missing_marker",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1733,7 +1733,7 @@
     {
       "name": "proposal_deadline_reason_required",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1784,7 +1784,7 @@
     {
       "name": "proposal_abandonment_not_publication",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1840,7 +1840,7 @@
     {
       "name": "proposal_abandonment_not_publication_reference",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1895,7 +1895,7 @@
     {
       "name": "proposal_target_required",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_scheduled",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1923,7 +1923,7 @@
     {
       "name": "proposal_old_broadcast_unix_ns_forbidden",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_scheduled",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1953,7 +1953,7 @@
     {
       "name": "proposal_old_proposal_unix_ns_forbidden",
       "record": {
-        "schema_version": "eth.telemetry/0.4",
+        "schema_version": "eth.telemetry/0.5",
         "event_name": "pq.duty_scheduled",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
