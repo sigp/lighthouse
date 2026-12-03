@@ -1330,6 +1330,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         }
     }
 
+    crate::cl::exercise_test_queued_admission();
     assert!(recorder.shutdown(Duration::from_secs(5)).await);
     let records: Vec<_> = collector
         .requests
@@ -1339,6 +1340,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .flat_map(reconstruct)
         .collect();
     crate::cl::check_test_records(&records);
+    crate::cl::check_test_queued_admission(&records);
     crate::cl::check_registry_regression_records(&records);
     for record in &records {
         assert_eq!(record["schema_version"], "eth.telemetry/0.5");

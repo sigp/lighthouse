@@ -248,6 +248,7 @@ impl<E: EthSpec> From<ReadyWork> for WorkEvent<E> {
                 beacon_block_slot,
                 beacon_block_root,
                 process_fn,
+                measurement: _,
             }) => Self {
                 drop_during_sync: false,
                 work: Work::DelayedImportEnvelope {
@@ -284,7 +285,7 @@ impl<E: EthSpec> From<ReadyWork> for WorkEvent<E> {
             ReadyWork::Aggregate(QueuedAggregate {
                 process_fn,
                 beacon_block_root: _,
-                on_ready: _,
+                measurement: _,
             }) => Self {
                 drop_during_sync: true,
                 work: Work::UnknownBlockAggregate { process_fn },
@@ -684,7 +685,13 @@ fn send_to_reprocess_queue(
         if debounce.elapsed() {
             error!(error = ?e, "Failed to reprocess work event");
         }
-        if let ReprocessQueueMessage::RpcBlock(block) = e.into_inner() {
+        let disposition = match &e {
+            mpsc::error::TrySendError::Full(_) => pq_measurement::DeferralOutcome::Full,
+            mpsc::error::TrySendError::Closed(_) => pq_measurement::DeferralOutcome::Closed,
+        };
+        let mut message = e.into_inner();
+        message.rejected(disposition);
+        if let ReprocessQueueMessage::RpcBlock(block) = message {
             (block.ignore_fn)();
         }
     }

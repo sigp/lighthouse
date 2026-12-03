@@ -51,19 +51,28 @@ struct State {
 }
 // The registry owns the data; guards only share terminal state so a completed guard's Drop
 // does not contend with unrelated observations. No record data or queue is retained by a guard.
+#[derive(Debug, Default)]
+struct ObservationStatus {
+    closed: AtomicBool,
+    admitted: AtomicBool,
+}
+
 struct PendingRecord {
     data: Value,
-    closed: Arc<AtomicBool>,
+    status: Arc<ObservationStatus>,
 }
 impl PendingRecord {
     fn new(data: Value) -> Self {
         Self {
             data,
-            closed: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(ObservationStatus::default()),
         }
     }
-    fn close(self) -> Value {
-        self.closed.store(true, Ordering::Release);
+    fn close(mut self) -> Value {
+        self.status.closed.store(true, Ordering::Release);
+        if self.status.admitted.load(Ordering::Acquire) {
+            self.data["_admitted"] = json!(true);
+        }
         self.data
     }
 }
@@ -228,7 +237,10 @@ fn emit_attempt(r: &Recorder, mut data: Value, disposition: Disposition) {
     data["admission"] = if outcome == "decode_error" {
         data["submitted"] = missing("not_reached");
         json!({"outcome":"not_reached"})
-    } else if ran || (submitted && matches!(disposition, Disposition::Discarded)) {
+    } else if data["_admitted"] == true
+        || ran
+        || (submitted && matches!(disposition, Disposition::Discarded))
+    {
         if !submitted {
             data["submitted"] = missing("not_exposed");
         }
@@ -246,6 +258,7 @@ fn emit_attempt(r: &Recorder, mut data: Value, disposition: Disposition) {
 fn emit(r: &Recorder, name: &'static str, mut data: Value, cause: Cause) {
     let epoch = data.as_object_mut().and_then(|data| {
         data.remove("_created");
+        data.remove("_admitted");
         data.remove("_loss_epoch")
     });
     if epoch.and_then(|v| v.as_u64()) != Some(LOSS_EPOCH.load(Ordering::Relaxed)) {
@@ -370,12 +383,12 @@ fn attempt_data(r: &Recorder, receipt: &Receipt, decode: bool) -> Value {
 #[derive(Debug)]
 pub struct Attempt {
     id: String,
-    closed: Arc<AtomicBool>,
+    status: Arc<ObservationStatus>,
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if !self.id.is_empty() && !self.closed.load(Ordering::Acquire) {
-            let data = lock_inner("attempt_drop", false, Some(&self.closed))
+        if !self.id.is_empty() && !self.status.closed.load(Ordering::Acquire) {
+            let data = lock_inner("attempt_drop", false, Some(&self.status.closed))
                 .and_then(|mut state| take_attempt(&mut state, &self.id));
             if let (Some(r), Some(data)) = (cl_global(), data) {
                 emit_attempt(r, data, Disposition::Discarded);
@@ -384,6 +397,21 @@ impl Drop for Attempt {
     }
 }
 impl Attempt {
+    pub fn submission(&self) -> Submission {
+        Submission {
+            id: self.id.clone(),
+            status: Arc::clone(&self.status),
+        }
+    }
+
+    pub fn defer(self, message_id: &str) -> Option<Deferred> {
+        let receipt = Arc::clone(lock("defer")?.receipts.get(message_id)?);
+        Some(Deferred {
+            original: Some(self),
+            receipt,
+        })
+    }
+
     pub fn decode_started(&self) {
         self.set("decode_started", cl_global().map(|r| json!(r.point())));
     }
@@ -400,11 +428,11 @@ impl Attempt {
         self.set("object", Some(object));
     }
     fn set(&self, key: &'static str, value: Option<Value>) {
-        if self.closed.load(Ordering::Acquire) {
+        if self.status.closed.load(Ordering::Acquire) {
             return;
         }
         if let Some(value) = value
-            && let Some(mut state) = lock_inner(key, false, Some(&self.closed))
+            && let Some(mut state) = lock_inner(key, false, Some(&self.status.closed))
             && let Some(entry) = state.attempts.get_mut(&self.id)
         {
             entry.data[key] = value;
@@ -412,10 +440,10 @@ impl Attempt {
     }
     pub fn finish(&self, outcome: &str, reason: &str) {
         let Some(r) = cl_global() else { return };
-        if self.closed.load(Ordering::Acquire) {
+        if self.status.closed.load(Ordering::Acquire) {
             return;
         }
-        let data = lock_inner("attempt_finish", false, Some(&self.closed))
+        let data = lock_inner("attempt_finish", false, Some(&self.status.closed))
             .and_then(|mut s| take_attempt(&mut s, &self.id));
         if let Some(data) = data {
             emit_attempt(r, data, Disposition::Decided(outcome, reason));
@@ -455,13 +483,13 @@ pub fn received_at(kind: Kind, topic: &str, id: &str, received: Point) -> Option
     let attempt_id = data["attempt"]["id"].as_str()?.to_owned();
     state.receipts.insert(id.into(), Arc::clone(&receipt));
     let entry = PendingRecord::new(data);
-    let closed = Arc::clone(&entry.closed);
+    let status = Arc::clone(&entry.status);
     state.attempts.insert(attempt_id.clone(), entry);
     drop(state);
     r.emit("eth.cl.object_received",&received,Mode::Production,json!({"receipt":receipt.reference,"object_kind":kind.as_str(),"message":receipt.message,"source":"gossip","received":received}));
     Some(Attempt {
         id: attempt_id,
-        closed,
+        status,
     })
 }
 pub fn decoded(attempt: &Attempt, id: &str, object: Value) {
@@ -489,30 +517,78 @@ pub fn submit(id: &str) -> Option<Attempt> {
     let id = attempt_id(&state, id)?;
     let entry = state.attempts.get_mut(&id)?;
     entry.data["submitted"] = json!(at);
-    let closed = Arc::clone(&entry.closed);
-    Some(Attempt { id, closed })
+    let status = Arc::clone(&entry.status);
+    Some(Attempt { id, status })
 }
-/// The queue refused the submission. Call at the send's error return, while the returned error
-/// still owns the work: the attempt then closes here, before its discarded guard can report a
-/// cancellation. `reason` is `queue_full`, or `shutdown` for a closed channel.
-pub fn queue_refused(id: &str, reason: &str) {
-    let Some(r) = cl_global() else { return };
-    let at = r.point();
-    let data = lock("queue_refused").and_then(|mut state| {
-        let id = attempt_id(&state, id)?;
-        take_attempt(&mut state, &id)
-    });
-    if let Some(data) = data {
-        emit_attempt(r, data, Disposition::Refused(reason, &at));
+/// Stable ownership for the send result, even if a worker runs before try_send returns.
+pub struct Submission {
+    id: String,
+    status: Arc<ObservationStatus>,
+}
+
+impl Submission {
+    pub fn accepted(self) {
+        self.status.admitted.store(true, Ordering::Release);
+    }
+
+    /// Resolve while the send error still owns the refused work.
+    pub fn refused(self, reason: &str) {
+        let Some(r) = cl_global() else { return };
+        let at = r.point();
+        let data = lock_inner("queue_refused", false, Some(&self.status.closed))
+            .and_then(|mut state| take_attempt(&mut state, &self.id));
+        if let Some(data) = data {
+            emit_attempt(r, data, Disposition::Refused(reason, &at));
+        }
     }
 }
+
+#[cfg(test)]
+fn queue_refused(id: &str, reason: &str) {
+    let submission = lock("queue_refused").and_then(|state| {
+        let id = attempt_id(&state, id)?;
+        Some(Submission {
+            status: Arc::clone(&state.attempts.get(&id)?.status),
+            id,
+        })
+    });
+    if let Some(submission) = submission {
+        submission.refused(reason);
+    }
+}
+
 /// After handing ownership to a later queue, do not emit cancellation for the temporary guard.
 pub fn handoff(mut attempt: Attempt) {
     attempt.id.clear();
 }
-/// Reprocessing has its own admission and active-validation interval, retaining original receipt.
-/// Call directly before the retry's queue send: its creation stamp is that submission point.
-pub fn retry(id: &str) -> Option<Attempt> {
+
+/// Carries the receipt across dependency waiting without opening a retry attempt early.
+pub struct Deferred {
+    original: Option<Attempt>,
+    receipt: Arc<Receipt>,
+}
+
+impl Deferred {
+    pub fn resolve(&mut self, disposition: crate::DeferralOutcome) {
+        let Some(original) = self.original.take() else {
+            return;
+        };
+        let (outcome, reason) = match disposition {
+            crate::DeferralOutcome::Retained => ("deferred", "unknown_parent"),
+            crate::DeferralOutcome::Duplicate => ("ignored", "duplicate"),
+            crate::DeferralOutcome::Full => ("dropped", "queue_full"),
+            crate::DeferralOutcome::Closed => ("cancelled", "cancelled"),
+        };
+        original.finish(outcome, reason);
+    }
+
+    pub fn submit_retry(self) -> Option<Attempt> {
+        retry_for(&self.receipt)
+    }
+}
+
+/// Create the new attempt and stamp submission immediately before ready work is sent.
+fn retry_for(receipt: &Receipt) -> Option<Attempt> {
     let r = cl_global()?;
     let mut state = lock("retry")?;
     if state
@@ -525,25 +601,30 @@ pub fn retry(id: &str) -> Option<Attempt> {
         r.record_summary_eviction(PROCESSED);
         return None;
     }
-    let receipt = Arc::clone(state.receipts.get(id)?);
-    let data = attempt_data(r, &receipt, false);
+    let data = attempt_data(r, receipt, false);
     let id = data["attempt"]["id"].as_str()?.to_owned();
     let entry = PendingRecord::new(data);
-    let closed = Arc::clone(&entry.closed);
+    let status = Arc::clone(&entry.status);
     state.attempts.insert(id.clone(), entry);
-    Some(Attempt { id, closed })
+    Some(Attempt { id, status })
+}
+
+#[cfg(test)]
+fn retry(id: &str) -> Option<Attempt> {
+    let receipt = Arc::clone(lock("retry")?.receipts.get(id)?);
+    retry_for(&receipt)
 }
 
 #[derive(Debug)]
 pub struct Publication {
     id: String,
-    closed: Arc<AtomicBool>,
+    status: Arc<ObservationStatus>,
 }
 impl Drop for Publication {
     /// The handed-off message was discarded without a networking result.
     fn drop(&mut self) {
         let Some(r) = cl_global() else { return };
-        if self.closed.load(Ordering::Acquire) {
+        if self.status.closed.load(Ordering::Acquire) {
             return;
         }
         if let Some(mut data) = self.take("publication_finish") {
@@ -563,12 +644,13 @@ impl Drop for Publication {
 }
 impl Publication {
     pub fn invoked(&self) {
-        if self.closed.load(Ordering::Acquire) {
+        if self.status.closed.load(Ordering::Acquire) {
             return;
         }
         let invoked = cl_global().map(|r| json!(r.point()));
         if let Some(invoked) = invoked
-            && let Some(mut state) = lock_inner("publication_invoked", false, Some(&self.closed))
+            && let Some(mut state) =
+                lock_inner("publication_invoked", false, Some(&self.status.closed))
             && let Some(entry) = state.publications.get_mut(&self.id)
         {
             entry.data["invoked"] = invoked;
@@ -587,7 +669,7 @@ impl Publication {
         returned: Point,
     ) {
         let Some(r) = cl_global() else { return };
-        if self.closed.load(Ordering::Acquire) {
+        if self.status.closed.load(Ordering::Acquire) {
             return;
         }
         if let Some(mut data) = self.take("publication_finish") {
@@ -605,7 +687,7 @@ impl Publication {
         }
     }
     fn take(&self, hook: &'static str) -> Option<Value> {
-        lock_inner(hook, false, Some(&self.closed)).and_then(|mut state| {
+        lock_inner(hook, false, Some(&self.status.closed)).and_then(|mut state| {
             state
                 .publications
                 .remove(&self.id)
@@ -632,11 +714,11 @@ pub fn publication(kind: Kind, object: Value, api: bool) -> Option<Publication> 
         return None;
     }
     let entry = PendingRecord::new(data);
-    let closed = Arc::clone(&entry.closed);
+    let status = Arc::clone(&entry.status);
     state.publications.insert(reference.id.clone(), entry);
     Some(Publication {
         id: reference.id,
-        closed,
+        status,
     })
 }
 pub fn start(slot_duration: Duration, producer: Option<String>) {
@@ -726,12 +808,16 @@ pub fn shutdown() {
     let publications = std::mem::take(&mut state.publications);
     let receipts = std::mem::take(&mut state.receipts);
     for entry in attempts.values().chain(publications.values()) {
-        entry.closed.store(true, Ordering::Release);
+        entry.status.closed.store(true, Ordering::Release);
     }
     drop(state);
     drop(receipts);
     for (_, entry) in attempts {
-        emit_attempt(r, entry.data, Disposition::Unresolved(Cause::Interrupted));
+        emit_attempt(
+            r,
+            entry.close(),
+            Disposition::Unresolved(Cause::Interrupted),
+        );
     }
     for (_, mut entry) in publications {
         entry.data["result"] = json!({"outcome":"unknown"});
@@ -751,16 +837,16 @@ pub fn context(
     let coverage = |kind: Kind| {
         json!({"object_kind":kind.as_str(),"hooks":{
         "handoff":hook("available","http_api::utils::publish_network_message before network channel; network processor sends distinguish republication; a handed-off message discarded before the networking call closes as a local cancelled result whose time is not exposed"),
-        "network_result":hook("available","lighthouse_network::Service::publish immediately around gossipsub.publish; result time is the synchronous API return; a publication still unresolved at the two-slot sweep or at shutdown closes with an unknown result, never pending"),
-        "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial/RPC/API ingress not instrumented"),
+        "network_result":hook("available","lighthouse_network::Service::publish immediately around gossipsub.publish; result is the synchronous rust-libp2p gossipsub return: success requires at least one peer queue insertion and exposes an ID, without a recipient count; typed duplicate, no-peers and all-queues-full errors are preserved; a publication still unresolved at the two-slot sweep or at shutdown closes with an unknown result, never pending"),
+        "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial gossip, RPC, API, self and replay receipts are outside coverage"),
         "decode":hook("available","PubsubMessage::decode start and return, including failures; decode runs inline in the network service before the queue submission (decode-before-queue), so decode points precede submitted and a failed decode reports submitted and admission not_reached"),
-        "validation":hook("available","network_beacon_processor before public chain verifier through final gossip acceptance disposition; retry without gossip verdict ends at verifier return; submitted is stamped in network_beacon_processor::send_gossip_beacon_block/send_gossip_execution_payload(_pq) directly before the beacon-processor try_send, and for a deferred envelope retry directly before the try_send of its reprocess work to the same channel; a refused try_send is a rejected admission (queue_full, or shutdown for a closed channel) at its error return with the decision not_reached; acceptance is known once the work ran or its submitted guard was discarded, at an unexposed time; an attempt never submitted reports not_reached; one submitted but still unresolved at the two-slot sweep or shutdown reports unknown"),
+        "validation":hook("available","network_beacon_processor starts validation after inline SSZ decoding and before the public chain verifier; elapsed validation includes blocking-executor dispatch, state and snapshot access, internal lock acquisition and final gossip acceptance checks; envelope retry without a gossip verdict ends at verifier return; initial submission is the beacon-processor try_send, and envelope retry submission is the dependency scheduler ready-work try_send; dependency retention or discard closes the original envelope attempt while preserving its initial admission and validation; a refused validation send records queue_full or shutdown and leaves validation unreached; successful sends record accepted with the actual acceptance instant not exposed; early-block reprocess and RPC sync retries are outside coverage"),
         "import":hook("available","BeaconChain native block/envelope import after fork-choice/store commit and lock release, before notification; actual errors and task cancellation; gossip, HTTP and RPC; cached import replay emits no new success"),
         "payload_available":hook(if matches!(kind,Kind::Block){"not_applicable"}else{"available"},"PendingPayloadCache::check_availability first resolver result, post-EL gate; envelope-first/data-first, late gossip/RPC/engine-fetched/reconstructed columns; range-sync direct-import DA not exposed; no independent pre-EL decision"),
         "execution_validation":hook(if matches!(kind,Kind::Block) || !execution_enabled {"not_applicable"}else{"available"},"execution_payload::notify_new_payload logical envelope newPayload result before optimistic status collapse, including errors/cancellation; gossip/HTTP/RPC; no result for no-EL/local-hash/cached optimistic checks, no FCU inference")},
         "receipt_after_decompression":"yes","receipt_after_deduplication":"yes","receipt_after_validation_queue":"no","receive_sources":["gossip"],"publication_roles":["originator","api_submission","republication"]})
     };
-    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-9ff30ac-registry-0.10.0; decode-before-queue submission","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
+    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-efdd060-registry-0.10.0; decode-before-queue submission","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
 }
 
 pub fn validation_started(id: &str) {
@@ -801,6 +887,78 @@ pub fn block_root(id: &str, root: String) {
             data["object"]["beacon_block_root"] = root;
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_test_queued_admission() {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    for (suffix, cause) in [(920, Cause::Expired), (921, Cause::Interrupted)] {
+        let id = format!("0x{suffix:040x}");
+        let attempt = received(Kind::Block, REGRESSION_TOPIC, &id).unwrap();
+        attempt.decode_started();
+        attempt.decode_finished();
+        decoded(&attempt, &id, block_object(suffix, 1));
+        handoff(attempt);
+        let queued = submit(&id).unwrap();
+        let submission = queued.submission();
+        sender.try_send(queued).unwrap();
+        // Recording a successful return cannot contend with registry maintenance.
+        let state = lock("test").unwrap();
+        submission.accepted();
+        drop(state);
+
+        match cause {
+            Cause::Expired => expire_at(u64::MAX),
+            Cause::Interrupted => shutdown(),
+            Cause::Resolved => unreachable!(),
+        }
+        let queued = receiver.try_recv().unwrap();
+        assert!(queued.status.closed.load(Ordering::Acquire));
+        drop(queued);
+    }
+
+    // A late sender return belongs to the prior attempt even after a retry exists.
+    let id = format!("0x{:040x}", 922);
+    let original = received(Kind::Block, REGRESSION_TOPIC, &id).unwrap();
+    decoded(&original, &id, block_object(922, 1));
+    handoff(original);
+    let original = submit(&id).unwrap();
+    let original_submission = original.submission();
+    original.validation_started();
+    original.validation_finished();
+    original.finish("deferred", "unknown_parent");
+    let retry = retry(&id).unwrap();
+    original_submission.accepted();
+    shutdown();
+    drop(retry);
+}
+
+#[cfg(test)]
+pub(crate) fn check_test_queued_admission(records: &[Value]) {
+    for (suffix, cause) in [(920, "expired"), (921, "interrupted")] {
+        let id = format!("0x{suffix:040x}");
+        let mut processed = records.iter().filter(|record| {
+            record["event_name"] == PROCESSED && record["data"]["message"]["gossip_id"] == id
+        });
+        let data = &processed.next().unwrap()["data"];
+        assert_eq!(
+            data["admission"],
+            json!({"outcome":"accepted", "at":missing("not_exposed")})
+        );
+        assert_eq!(data["outcome"], "unknown");
+        assert_eq!(data["closed"]["cause"], cause);
+        assert!(processed.next().is_none());
+    }
+
+    let retry = records
+        .iter()
+        .find(|record| {
+            record["event_name"] == PROCESSED
+                && record["data"]["message"]["gossip_id"] == format!("0x{:040x}", 922)
+                && record["data"]["closed"]["cause"] == "interrupted"
+        })
+        .unwrap();
+    assert_eq!(retry["data"]["admission"], json!({"outcome":"unknown"}));
 }
 
 #[cfg(test)]
@@ -869,7 +1027,7 @@ pub(crate) fn exercise_test_lifecycle() {
         handoff(attempt);
         let queued = submit(&id).unwrap();
         queue_refused(&id, reason);
-        assert!(queued.closed.load(Ordering::Acquire));
+        assert!(queued.status.closed.load(Ordering::Acquire));
         drop(queued);
     }
     let unsent = publication(Kind::Block, block_object(905, 1), false).unwrap();
@@ -1249,13 +1407,13 @@ pub(crate) fn exercise_test_registry_regressions() {
     // The final verdict both stamps the actual finish and atomically closes every queued guard.
     let queued = Attempt {
         id: a.id.clone(),
-        closed: Arc::clone(&a.closed),
+        status: Arc::clone(&a.status),
     };
     let mut message_id = [0u8; 20];
     message_id[4..].copy_from_slice(&10_001u128.to_be_bytes());
     verdict(&message_id, "accepted", "none");
-    assert!(a.closed.load(Ordering::Acquire));
-    assert!(queued.closed.load(Ordering::Acquire));
+    assert!(a.status.closed.load(Ordering::Acquire));
+    assert!(queued.status.closed.load(Ordering::Acquire));
     let held = STATE.get().unwrap().lock().unwrap();
     drop(a);
     drop(queued);
@@ -1329,7 +1487,7 @@ pub(crate) fn exercise_test_registry_regressions() {
     drop(old);
     drop(held);
     assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), epoch);
-    assert!(!retried.closed.load(Ordering::Acquire));
+    assert!(!retried.status.closed.load(Ordering::Acquire));
     retried.validation_started();
     retried.validation_finished();
     retried.finish("accepted", "none");
@@ -1340,7 +1498,7 @@ pub(crate) fn exercise_test_registry_regressions() {
     drop(cancelled);
     let expired = ready(10_007);
     expire_at(r.monotonic_ns().saturating_add(25_000_000_000));
-    assert!(expired.closed.load(Ordering::Acquire));
+    assert!(expired.status.closed.load(Ordering::Acquire));
     let epoch = LOSS_EPOCH.load(Ordering::Relaxed);
     let held = STATE.get().unwrap().lock().unwrap();
     drop(expired);
@@ -1387,7 +1545,7 @@ pub(crate) fn exercise_test_registry_regressions() {
         .map(|_| r.sender.try_reserve().unwrap())
         .collect();
     a.finish("accepted", "none");
-    assert!(a.closed.load(Ordering::Acquire));
+    assert!(a.status.closed.load(Ordering::Acquire));
     drop(permits);
     drop(a);
     let after = r

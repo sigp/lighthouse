@@ -7,6 +7,16 @@ pub mod cl;
 pub mod client;
 pub mod duty;
 pub mod gossip;
+
+/// The dependency scheduler's disposition of already validated work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferralOutcome {
+    Retained,
+    Duplicate,
+    Full,
+    Closed,
+}
+
 pub mod handoff;
 pub mod proof;
 mod settings;

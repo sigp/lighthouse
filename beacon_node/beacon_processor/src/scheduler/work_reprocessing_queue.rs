@@ -19,6 +19,7 @@ use futures::{Stream, StreamExt};
 use itertools::Itertools;
 use logging::TimeLatch;
 use logging::crit;
+use pq_measurement::{DeferralOutcome, cl, gossip};
 use slot_clock::SlotClock;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +30,7 @@ use std::task::Context;
 use std::time::Duration;
 use strum::AsRefStr;
 use task_executor::TaskExecutor;
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio_util::time::delay_queue::{DelayQueue, Key as DelayKey};
 use tracing::{debug, error, trace, warn};
 use types::{EthSpec, Hash256, Slot};
@@ -177,8 +178,7 @@ pub struct QueuedUnaggregate {
 pub struct QueuedAggregate {
     pub beacon_block_root: Hash256,
     pub process_fn: BlockingFn,
-    /// Invoked when dependency waiting ends and this work becomes eligible for execution.
-    pub on_ready: Option<BlockingFn>,
+    pub measurement: Option<gossip::Deferred>,
 }
 
 /// A payload attestation message for which the corresponding block was not seen while processing,
@@ -207,6 +207,7 @@ pub struct QueuedGossipEnvelope {
     pub beacon_block_slot: Slot,
     pub beacon_block_root: Hash256,
     pub process_fn: AsyncFn,
+    pub measurement: Option<cl::Deferred>,
 }
 
 /// A block that arrived for processing when the same block was being imported over gossip.
@@ -385,15 +386,89 @@ enum AwaitingComponent {
     Payload,
 }
 
-impl QueuedAggregate {
-    fn ready(mut self) -> Self {
-        if let Some(on_ready) = self.on_ready.take() {
-            on_ready();
-        }
-        self
+fn queue_refusal_reason<T>(error: &TrySendError<T>) -> &'static str {
+    match error {
+        TrySendError::Full(_) => "queue_full",
+        TrySendError::Closed(_) => "shutdown",
     }
+}
+
+impl ReprocessQueueMessage {
+    pub fn rejected(&mut self, disposition: DeferralOutcome) {
+        match self {
+            Self::UnknownBlockForEnvelope(envelope) => {
+                if let Some(measurement) = &mut envelope.measurement {
+                    measurement.resolve(disposition);
+                }
+            }
+            Self::UnknownBlockAggregate(aggregate) | Self::UnknownPayloadAggregate(aggregate) => {
+                if let Some(measurement) = &mut aggregate.measurement {
+                    measurement.resolve(disposition);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl QueuedAggregate {
     pub fn beacon_block_root(&self) -> &Hash256 {
         &self.beacon_block_root
+    }
+}
+
+impl QueuedAttestation {
+    fn observe_deferral(&mut self, disposition: DeferralOutcome) {
+        if let Self::Aggregate(aggregate) = self
+            && let Some(measurement) = &mut aggregate.measurement
+        {
+            measurement.resolve(disposition);
+        }
+    }
+}
+
+enum RetryAdmission {
+    Aggregate(gossip::RetrySubmission),
+    Envelope(cl::Submission),
+}
+
+impl ReadyWork {
+    fn with_submission(self) -> (Self, Option<RetryAdmission>) {
+        match self {
+            Self::Aggregate(mut aggregate) => {
+                let Some(guard) = aggregate
+                    .measurement
+                    .take()
+                    .and_then(gossip::Deferred::submit_retry)
+                else {
+                    return (Self::Aggregate(aggregate), None);
+                };
+                let submission = guard.submission().map(RetryAdmission::Aggregate);
+                let process_fn = aggregate.process_fn;
+                aggregate.process_fn = Box::new(move || {
+                    guard.executing();
+                    process_fn();
+                });
+                (Self::Aggregate(aggregate), submission)
+            }
+            Self::Envelope(mut envelope) => {
+                let Some(guard) = envelope
+                    .measurement
+                    .take()
+                    .and_then(cl::Deferred::submit_retry)
+                else {
+                    return (Self::Envelope(envelope), None);
+                };
+                let submission = RetryAdmission::Envelope(guard.submission());
+                let process_fn = envelope.process_fn;
+                envelope.process_fn = Box::pin(async move {
+                    let _guard = guard;
+                    process_fn.await;
+                });
+                (Self::Envelope(envelope), Some(submission))
+            }
+            _ => (self, None),
+        }
     }
 }
 
@@ -592,12 +667,28 @@ impl<S: SlotClock> ReprocessQueue<S> {
         }
     }
 
+    fn send_ready(&self, work: ReadyWork) -> Result<(), TrySendError<ReadyWork>> {
+        let (work, observation) = work.with_submission();
+        let result = self.ready_work_tx.try_send(work);
+        match (observation, &result) {
+            (Some(RetryAdmission::Aggregate(submission)), Err(error)) => {
+                submission.refused(queue_refusal_reason(error));
+            }
+            (Some(RetryAdmission::Envelope(submission)), Err(error)) => {
+                submission.refused(queue_refusal_reason(error));
+            }
+            (Some(RetryAdmission::Envelope(submission)), Ok(())) => submission.accepted(),
+            _ => {}
+        }
+        result
+    }
+
     /// Queue an attestation for re-processing once the component it is waiting on (`awaiting`) is
     /// imported. Shared by the unknown-block and unknown-payload paths for both aggregate and
     /// unaggregate attestations.
     fn queue_awaiting_attestation(
         &mut self,
-        attestation: QueuedAttestation,
+        mut attestation: QueuedAttestation,
         awaiting: AwaitingComponent,
     ) {
         if self.attestations_delay_queue.len() >= MAXIMUM_QUEUED_ATTESTATIONS {
@@ -608,7 +699,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                     "Attestation delay queue is full"
                 );
             }
-            // Drop the attestation.
+            attestation.observe_deferral(DeferralOutcome::Full);
             return;
         }
 
@@ -640,7 +731,8 @@ impl<S: SlotClock> ReprocessQueue<S> {
         .or_default()
         .push(att_id);
 
-        // Store the attestation and its info.
+        // All prerequisites for retention are now in place.
+        attestation.observe_deferral(DeferralOutcome::Retained);
         match attestation {
             QueuedAttestation::Aggregate(queued_aggregate) => {
                 self.queued_aggregates
@@ -768,7 +860,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
             }
             // An envelope that references an unknown block. Queue it until the block is
             // imported, or until the timeout expires.
-            InboundEvent::Msg(UnknownBlockForEnvelope(queued_envelope)) => {
+            InboundEvent::Msg(UnknownBlockForEnvelope(mut queued_envelope)) => {
                 let block_root = queued_envelope.beacon_block_root;
 
                 // TODO(gloas): Perform lightweight pre-validation before queuing
@@ -781,6 +873,9 @@ impl<S: SlotClock> ReprocessQueue<S> {
                         ?block_root,
                         "Duplicate envelope for same block root, dropping"
                     );
+                    if let Some(measurement) = &mut queued_envelope.measurement {
+                        measurement.resolve(DeferralOutcome::Duplicate);
+                    }
                     return;
                 }
 
@@ -793,6 +888,9 @@ impl<S: SlotClock> ReprocessQueue<S> {
                             "Envelope delay queue is full, dropping envelope"
                         );
                     }
+                    if let Some(measurement) = &mut queued_envelope.measurement {
+                        measurement.resolve(DeferralOutcome::Full);
+                    }
                     return;
                 }
 
@@ -801,6 +899,10 @@ impl<S: SlotClock> ReprocessQueue<S> {
                     block_root,
                     self.slot_clock.slot_duration() * QUEUED_ENVELOPE_DELAY_SLOTS,
                 );
+
+                if let Some(measurement) = &mut queued_envelope.measurement {
+                    measurement.resolve(DeferralOutcome::Retained);
+                }
 
                 // Store the envelope keyed by block root.
                 self.awaiting_envelopes_per_root
@@ -942,11 +1044,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                     self.awaiting_envelopes_per_root.remove(&block_root)
                 {
                     self.envelope_delay_queue.remove(&delay_key);
-                    if self
-                        .ready_work_tx
-                        .try_send(ReadyWork::Envelope(envelope))
-                        .is_err()
-                    {
+                    if self.send_ready(ReadyWork::Envelope(envelope)).is_err() {
                         error!(
                             ?block_root,
                             "Failed to send envelope for reprocessing after block import"
@@ -969,7 +1067,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                                 .queued_aggregates
                                 .remove(&id)
                                 .map(|(aggregate, delay_key)| {
-                                    (ReadyWork::Aggregate(aggregate.ready()), delay_key)
+                                    (ReadyWork::Aggregate(aggregate), delay_key)
                                 }),
                             QueuedAttestationId::Unaggregate(id) => self
                                 .queued_unaggregates
@@ -991,7 +1089,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                             self.attestations_delay_queue.remove(&delay_key);
 
                             // Send the work.
-                            if self.ready_work_tx.try_send(work).is_err() {
+                            if self.send_ready(work).is_err() {
                                 failed_to_send_count += 1;
                             } else {
                                 sent_count += 1;
@@ -1053,7 +1151,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                                 .queued_aggregates
                                 .remove(&id)
                                 .map(|(aggregate, delay_key)| {
-                                    (ReadyWork::Aggregate(aggregate.ready()), delay_key)
+                                    (ReadyWork::Aggregate(aggregate), delay_key)
                                 }),
                             QueuedAttestationId::Unaggregate(id) => self
                                 .queued_unaggregates
@@ -1068,7 +1166,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                             self.attestations_delay_queue.remove(&delay_key);
 
                             // Send the work.
-                            if self.ready_work_tx.try_send(work).is_err() {
+                            if self.send_ready(work).is_err() {
                                 failed_to_send_count += 1;
                             }
                         } else {
@@ -1201,11 +1299,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                         ?block_root,
                         "Envelope timed out waiting for block, sending for processing"
                     );
-                    if self
-                        .ready_work_tx
-                        .try_send(ReadyWork::Envelope(envelope))
-                        .is_err()
-                    {
+                    if self.send_ready(ReadyWork::Envelope(envelope)).is_err() {
                         error!(?block_root, "Failed to send envelope after timeout");
                     }
                 }
@@ -1238,7 +1332,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
                             .map(|(aggregate, _delay_key)| {
                                 (
                                     *aggregate.beacon_block_root(),
-                                    ReadyWork::Aggregate(aggregate.ready()),
+                                    ReadyWork::Aggregate(aggregate),
                                 )
                             })
                     }
@@ -1622,6 +1716,7 @@ mod tests {
                 beacon_block_slot: envelope_slot,
                 beacon_block_root: block_root,
                 process_fn: Box::pin(async {}),
+                measurement: None,
             }))
             .unwrap();
         tokio::task::yield_now().await;
@@ -1679,6 +1774,7 @@ mod tests {
                     beacon_block_slot: envelope_slot,
                     beacon_block_root: block_root,
                     process_fn: Box::pin(async {}),
+                    measurement: None,
                 }))
                 .unwrap();
             tokio::task::yield_now().await;
@@ -1730,6 +1826,7 @@ mod tests {
                     beacon_block_slot: envelope_slot,
                     beacon_block_root: Hash256::repeat_byte(i as u8),
                     process_fn: Box::pin(async {}),
+                    measurement: None,
                 }))
                 .unwrap();
             tokio::task::yield_now().await;
@@ -2051,7 +2148,7 @@ mod tests {
         let beacon_block_root = Hash256::repeat_byte(0xaf);
 
         let att = ReprocessQueueMessage::UnknownPayloadAggregate(QueuedAggregate {
-            on_ready: None,
+            measurement: None,
             beacon_block_root,
             process_fn: Box::new(|| {}),
         });
@@ -2086,7 +2183,7 @@ mod tests {
         let beacon_block_root = Hash256::repeat_byte(0xaf);
 
         let att = ReprocessQueueMessage::UnknownPayloadAggregate(QueuedAggregate {
-            on_ready: None,
+            measurement: None,
             beacon_block_root,
             process_fn: Box::new(|| {}),
         });
@@ -2275,6 +2372,7 @@ mod tests {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
             process_fn: Box::pin(async {}),
+            measurement: None,
         });
 
         // Process the event to enter it into the delay queue.
@@ -2318,6 +2416,7 @@ mod tests {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
             process_fn: Box::pin(async {}),
+            measurement: None,
         });
 
         // Process the event to enter it into the delay queue.
@@ -2354,11 +2453,13 @@ mod tests {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
             process_fn: Box::pin(async {}),
+            measurement: None,
         });
         let msg2 = ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
             process_fn: Box::pin(async {}),
+            measurement: None,
         });
 
         // Process both events.
@@ -2368,6 +2469,148 @@ mod tests {
         // Only one should be queued.
         assert_eq!(queue.awaiting_envelopes_per_root.len(), 1);
         assert_eq!(queue.envelope_delay_queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deferred_measurement_closes_at_holding_decision_and_real_dispatch() {
+        let mut config = pq_measurement::Config::new(
+            "http://127.0.0.1:1",
+            "scheduler-test",
+            "scheduler-test",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        config.cl_context_data = Some(cl::context(
+            &format!("0x{:064x}", 1),
+            0,
+            Duration::from_secs(12),
+            "test",
+            "scheduler-test",
+            true,
+        ));
+        config.export_timeout = Duration::from_millis(50);
+        let recorder = pq_measurement::Recorder::start(config).unwrap();
+        assert!(pq_measurement::install_global(recorder.clone()).is_ok());
+        let generated = |name: &str| {
+            recorder
+                .snapshot()
+                .families
+                .into_iter()
+                .find(|(event, _)| *event == name)
+                .unwrap()
+                .1
+                .generated
+        };
+        let (ready_work_tx, mut ready_work_rx) = mpsc::channel(1);
+        let (_, reprocess_work_rx) = mpsc::channel(1);
+        let mut queue = ReprocessQueue::new(
+            ready_work_tx,
+            reprocess_work_rx,
+            Arc::new(testing_slot_clock(12)),
+        );
+
+        let aggregate = |id: &str, beacon_block_root| {
+            gossip::received(
+                "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy",
+                id,
+                1,
+            );
+            gossip::submitted(id);
+            let _scope = gossip::started(id);
+            gossip::finished(id);
+            ReprocessQueueMessage::UnknownBlockAggregate(QueuedAggregate {
+                beacon_block_root,
+                process_fn: Box::new(|| {}),
+                measurement: gossip::Deferred::new(id.to_owned()),
+            })
+        };
+        let envelope = |id: &str, beacon_block_root| {
+            let attempt = cl::received(
+                cl::Kind::Envelope,
+                "/eth2/00000000/execution_payload/ssz_snappy",
+                id,
+            )
+            .unwrap();
+            cl::handoff(attempt);
+            let attempt = cl::submit(id).unwrap();
+            attempt.submission().accepted();
+            attempt.validation_started();
+            attempt.validation_finished();
+            ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                beacon_block_slot: Slot::new(1),
+                beacon_block_root,
+                process_fn: Box::pin(async {}),
+                measurement: attempt.defer(id),
+            })
+        };
+        let root = Hash256::repeat_byte(0xc1);
+        let pq = "pq.aggregate_processed";
+        let cl = "eth.cl.object_processed";
+        let message = aggregate("0xa1", root);
+        let original = gossip::attempt("0xa1").unwrap();
+        assert_eq!(generated(pq), 0);
+        queue.handle_message(InboundEvent::Msg(message));
+        assert_eq!(generated(pq), 1);
+        assert_eq!(gossip::attempt("0xa1").unwrap(), original);
+
+        let original_envelope = envelope("0xa2", root);
+        assert_eq!(generated(cl), 0);
+        queue.handle_message(InboundEvent::Msg(original_envelope));
+        queue.handle_message(InboundEvent::Msg(envelope("0xa3", root)));
+        assert_eq!(generated(cl), 2);
+        assert_eq!(queue.awaiting_envelopes_per_root.len(), 1);
+
+        // This install fills the existing ready-work channel. The dependency release
+        // attempts both sends, rejects both, and closes each retry while its guard is owned.
+        assert!(
+            queue
+                .ready_work_tx
+                .try_send(ReadyWork::BackfillSync(QueuedBackfillBatch(Box::new(
+                    || {}
+                ))))
+                .is_ok()
+        );
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: root,
+        }));
+        assert_eq!(generated(pq), 2);
+        assert_eq!(generated(cl), 3);
+        assert_ne!(gossip::attempt("0xa1").unwrap(), original);
+        assert!(matches!(
+            ready_work_rx.try_recv(),
+            Ok(ReadyWork::BackfillSync(_))
+        ));
+        assert!(ready_work_rx.try_recv().is_err());
+
+        // The next authenticated queue refusal comes from a closed ready channel.
+        let root = Hash256::repeat_byte(0xc2);
+        queue.handle_message(InboundEvent::Msg(aggregate("0xa4", root)));
+        queue.handle_message(InboundEvent::Msg(envelope("0xa5", root)));
+        ready_work_rx.close();
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: root,
+        }));
+        assert_eq!(generated(pq), 4);
+        assert_eq!(generated(cl), 5);
+
+        // A full dependency store closes the original without opening another attempt.
+        for _ in 0..MAXIMUM_QUEUED_ATTESTATIONS {
+            queue
+                .attestations_delay_queue
+                .insert(QueuedAttestationId::Aggregate(0), QUEUED_ATTESTATION_DELAY);
+        }
+        let root = Hash256::repeat_byte(0xc3);
+        let declined = aggregate("0xa6", root);
+        let original = gossip::attempt("0xa6").unwrap();
+        queue.handle_message(InboundEvent::Msg(declined));
+        assert_eq!(generated(pq), 5);
+        assert_eq!(gossip::attempt("0xa6").unwrap(), original);
+        assert!(!queue.awaiting_attestations_per_root.contains_key(&root));
+
+        drop(queue);
+        assert_eq!(generated(pq), 5);
+        assert_eq!(generated(cl), 5);
+        assert!(recorder.shutdown(Duration::from_secs(1)).await);
     }
 
     /// Tests that a queued gossip data column is released when its block is imported.

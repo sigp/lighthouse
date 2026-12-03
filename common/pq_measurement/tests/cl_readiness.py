@@ -1,4 +1,4 @@
-# Pinned readiness checks from pq-measurement-spec 9ff30ac, tools/readiness.py.
+# Pinned readiness checks from pq-measurement-spec efdd060, tools/readiness.py.
 """Additional stage-reference checks; not source-hook or clock-accuracy certification."""
 from cl_metadata import check_sequence, point, require
 

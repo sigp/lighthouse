@@ -491,7 +491,11 @@ pub fn decode_failed(id: &str) {
 /// The executor refused the submission. The application decision is unreached; `reason` is
 /// `queue_full`, or `shutdown` when the executor's channel is closed.
 pub fn queue_refused(id: &str, reason: &'static str) {
-    complete(
+    queue_refused_if(id, reason, None);
+}
+
+fn queue_refused_if(id: &str, reason: &'static str, expected: Option<&Reference>) {
+    complete_if(
         id,
         Close {
             hook: "queue",
@@ -503,6 +507,7 @@ pub fn queue_refused(id: &str, reason: &'static str) {
             usable: None,
             admission: Admission::Refused(reason),
         },
+        expected,
     );
 }
 /// The processor discarded already admitted work at its sync gate.
@@ -628,15 +633,89 @@ pub fn annotate(id: &str, metadata: AggregateMetadata) {
     drop(previous);
 }
 
+/// Keeps the original validation attempt open until the dependency store decides.
+pub struct Deferred {
+    id: String,
+    reference: Reference,
+    unresolved: bool,
+}
+
+impl Deferred {
+    pub fn new(id: String) -> Option<Self> {
+        Some(Self {
+            reference: attempt(&id)?,
+            id,
+            unresolved: true,
+        })
+    }
+
+    pub fn resolve(&mut self, disposition: crate::DeferralOutcome) {
+        if !std::mem::take(&mut self.unresolved) {
+            return;
+        }
+        let (outcome, reason) = match disposition {
+            crate::DeferralOutcome::Retained => ("deferred", "missing_state"),
+            crate::DeferralOutcome::Duplicate => ("ignored", "duplicate"),
+            crate::DeferralOutcome::Full => ("dropped", "queue_full"),
+            crate::DeferralOutcome::Closed => ("cancelled", "other"),
+        };
+        complete_if(
+            &self.id,
+            Close::decision(outcome, "validation", reason, Admission::Accepted),
+            Some(&self.reference),
+        );
+    }
+
+    pub fn submit_retry(self) -> Option<RetryGuard> {
+        let recorder = global()?;
+        let at = recorder.point();
+        let reference = with_state_result("retry", |state| {
+            let current = &mut state.messages.get_mut(&self.id)?.current;
+            if current.reference != self.reference {
+                return None;
+            }
+            *current = fresh(recorder.reference());
+            current.submitted = Some(at);
+            Some(current.reference.clone())
+        })??;
+        Some(RetryGuard {
+            id: self.id.clone(),
+            reference: Some(reference),
+            armed: true,
+            submitted: true,
+        })
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        self.resolve(crate::DeferralOutcome::Closed);
+    }
+}
+
+/// Identifies a submitted attempt without taking ownership of its cancellation guard.
+pub struct RetrySubmission {
+    id: String,
+    reference: Reference,
+}
+
+impl RetrySubmission {
+    pub fn refused(self, reason: &'static str) {
+        queue_refused_if(&self.id, reason, Some(&self.reference));
+    }
+}
+
 /// Carries a deferred attempt through the existing dependency queue. Dropping a queued callback
 /// without executing it closes this attempt as cancelled rather than inventing validation.
 pub struct RetryGuard {
     id: String,
     reference: Option<Reference>,
     armed: bool,
+    submitted: bool,
 }
 impl RetryGuard {
-    pub fn new(id: String) -> Self {
+    #[cfg(test)]
+    fn new(id: String) -> Self {
         // Capture ownership atomically with creating the attempt. A lost capture must never
         // fall back to an unqualified cancellation of whatever later attempt occupies this ID.
         let reference = global().and_then(|recorder| {
@@ -651,8 +730,17 @@ impl RetryGuard {
             id,
             reference,
             armed: true,
+            submitted: false,
         }
     }
+
+    pub fn submission(&self) -> Option<RetrySubmission> {
+        Some(RetrySubmission {
+            id: self.id.clone(),
+            reference: self.reference.clone()?,
+        })
+    }
+
     pub fn executing(mut self) {
         self.armed = false;
     }
@@ -664,7 +752,16 @@ impl Drop for RetryGuard {
         {
             complete_if(
                 &self.id,
-                Close::decision("cancelled", "queue", "other", Admission::Retry),
+                Close::decision(
+                    "cancelled",
+                    "queue",
+                    "other",
+                    if self.submitted {
+                        Admission::Accepted
+                    } else {
+                        Admission::Retry
+                    },
+                ),
                 Some(reference),
             );
         }

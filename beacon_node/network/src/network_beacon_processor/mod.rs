@@ -11,6 +11,7 @@ use beacon_chain::partial_data_column_assembler::AssemblyColumn;
 use beacon_chain::payload_envelope_verification::EnvelopeSource;
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use beacon_chain::{AvailabilityProcessingStatus, BeaconChain, BeaconChainTypes, BlockError};
+use beacon_processor::work_reprocessing_queue::ReprocessQueueMessage;
 use beacon_processor::{
     BeaconProcessorSend, DuplicateCache, GossipAggregatePackage, GossipAttestationPackage,
     GossipSyncDrop, Work, WorkEvent as BeaconWorkEvent,
@@ -90,11 +91,36 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self.beacon_processor_send.try_send(event)
     }
 
-    /// Telemetry only: record a refused block/envelope submission at the send's error return.
-    /// `result` still owns the refused work, so this closes the attempt before its guard drops.
-    pub(crate) fn observe_cl_send(id: Option<&str>, result: &Result<(), Error<T::EthSpec>>) {
-        if let (Some(id), Err(error)) = (id, result) {
-            pq_measurement::cl::queue_refused(id, send_refusal_reason(error));
+    /// Observe the result while a refused WorkEvent still owns its closures.
+    fn observe_cl_send(
+        submission: Option<pq_measurement::cl::Submission>,
+        result: &Result<(), Error<T::EthSpec>>,
+    ) {
+        if let Some(submission) = submission {
+            match result {
+                Ok(()) => submission.accepted(),
+                Err(error) => submission.refused(send_refusal_reason(error)),
+            }
+        }
+    }
+
+    /// A refusal here is downstream of validation admission and prevents retention.
+    fn submit_reprocess(&self, message: ReprocessQueueMessage) -> bool {
+        match self.beacon_processor_send.try_send(BeaconWorkEvent {
+            drop_during_sync: false,
+            work: Work::Reprocess(message),
+        }) {
+            Ok(()) => true,
+            Err(error) => {
+                let disposition = match error.as_ref() {
+                    TrySendError::Full(_) => pq_measurement::DeferralOutcome::Full,
+                    TrySendError::Closed(_) => pq_measurement::DeferralOutcome::Closed,
+                };
+                if let Work::Reprocess(mut message) = error.into_inner().work {
+                    message.rejected(disposition);
+                }
+                false
+            }
         }
     }
 
@@ -273,6 +299,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let cl_id =
             pq_measurement::cl_global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
         let cl_guard = cl_id.as_deref().and_then(pq_measurement::cl::submit);
+        let submission = cl_guard
+            .as_ref()
+            .map(pq_measurement::cl::Attempt::submission);
         let processor = self.clone();
         let process_peer_id = peer_id;
         let process_fn = async move {
@@ -299,7 +328,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 process_fn: Box::pin(process_fn),
             },
         });
-        Self::observe_cl_send(cl_id.as_deref(), &result);
+        Self::observe_cl_send(submission, &result);
         result
     }
 
@@ -559,15 +588,18 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let cl_id =
             pq_measurement::cl_global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
         let cl_guard = cl_id.as_deref().and_then(pq_measurement::cl::submit);
+        let submission = cl_guard
+            .as_ref()
+            .map(pq_measurement::cl::Attempt::submission);
         let processor = self.clone();
         let process_fn = async move {
-            let _cl_guard = cl_guard;
             processor
                 .process_gossip_execution_payload_envelope(
                     message_id,
                     peer_id,
                     Arc::new(*execution_payload),
                     seen_timestamp,
+                    cl_guard,
                 )
                 .await
         };
@@ -576,7 +608,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             drop_during_sync: false,
             work: Work::GossipExecutionPayload(Box::pin(process_fn)),
         });
-        Self::observe_cl_send(cl_id.as_deref(), &result);
+        Self::observe_cl_send(submission, &result);
         result
     }
 
@@ -589,17 +621,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let cl_id =
             pq_measurement::cl_global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
         let cl_guard = cl_id.as_deref().and_then(pq_measurement::cl::submit);
+        let submission = cl_guard
+            .as_ref()
+            .map(pq_measurement::cl::Attempt::submission);
         let processor = Arc::clone(self);
         let result = self.try_send(BeaconWorkEvent {
             drop_during_sync: false,
             work: Work::GossipExecutionPayload(Box::pin(async move {
-                let _cl_guard = cl_guard;
                 processor
-                    .process_gossip_execution_payload_pq(message_id, peer_id, Arc::from(envelope))
+                    .process_gossip_execution_payload_pq(
+                        message_id,
+                        peer_id,
+                        Arc::from(envelope),
+                        cl_guard,
+                    )
                     .await;
             })),
         });
-        Self::observe_cl_send(cl_id.as_deref(), &result);
+        Self::observe_cl_send(submission, &result);
         result
     }
 

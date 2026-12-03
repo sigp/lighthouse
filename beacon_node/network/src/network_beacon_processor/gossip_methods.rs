@@ -295,6 +295,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             MessageAcceptance::Ignore => ("ignored", "other"),
         };
         pq_measurement::cl::verdict(&message_id.0, outcome, reason);
+        self.send_validation_result(message_id, propagation_source, validation_result);
+    }
+
+    fn send_validation_result(
+        &self,
+        message_id: MessageId,
+        propagation_source: PeerId,
+        validation_result: MessageAcceptance,
+    ) {
         self.send_network_message(NetworkMessage::ValidationResult {
             propagation_source,
             message_id,
@@ -846,14 +855,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 error,
             }) => {
                 if let Some(id) = &measurement_id {
-                    let (outcome, reason) =
-                        match pq_validation_outcome(Some(&error), reprocess_allowance) {
-                            PqValidationOutcome::Duplicate => ("ignored", "duplicate"),
-                            PqValidationOutcome::Deferred => ("deferred", "missing_state"),
-                            PqValidationOutcome::Ignored => ("ignored", "missing_state"),
-                            _ => ("rejected", "invalid"),
-                        };
-                    pq_measurement::gossip::validation_failed(id, outcome, reason);
+                    let disposition = match pq_validation_outcome(Some(&error), reprocess_allowance)
+                    {
+                        PqValidationOutcome::Duplicate => Some(("ignored", "duplicate")),
+                        PqValidationOutcome::Deferred => None,
+                        PqValidationOutcome::Ignored => Some(("ignored", "missing_state")),
+                        _ => Some(("rejected", "invalid")),
+                    };
+                    if let Some((outcome, reason)) = disposition {
+                        pq_measurement::gossip::validation_failed(id, outcome, reason);
+                    }
                 }
                 // Report the failure to gossipsub
                 self.handle_attestation_verification_failure(
@@ -3156,21 +3167,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 &metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_REQUEUED_TOTAL,
                             );
                             let processor = self.clone();
-                            let retry_id = pq_measurement::global()
-                                .map(|_| format!("0x{}", hex::encode(&message_id.0)));
-                            let retry_guard = retry_id
-                                .clone()
-                                .map(pq_measurement::gossip::RetryGuard::new);
+                            let measurement = pq_measurement::global().and_then(|_| {
+                                pq_measurement::gossip::Deferred::new(format!(
+                                    "0x{}",
+                                    hex::encode(&message_id.0)
+                                ))
+                            });
                             ReprocessQueueMessage::UnknownBlockAggregate(QueuedAggregate {
                                 beacon_block_root: *beacon_block_root,
-                                on_ready: retry_id.map(|id| {
-                                    Box::new(move || pq_measurement::gossip::submitted(&id))
-                                        as beacon_processor::BlockingFn
-                                }),
+                                measurement,
                                 process_fn: Box::new(move || {
-                                    if let Some(guard) = retry_guard {
-                                        guard.executing();
-                                    }
                                     processor.process_gossip_aggregate(
                                         message_id,
                                         peer_id,
@@ -3211,14 +3217,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         }
                     };
 
-                    if self
-                        .beacon_processor_send
-                        .try_send(WorkEvent {
-                            drop_during_sync: false,
-                            work: Work::Reprocess(msg),
-                        })
-                        .is_err()
-                    {
+                    if !self.submit_reprocess(msg) {
                         error!("Failed to send attestation for re-processing")
                     }
                 } else {
@@ -3258,21 +3257,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 &metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_REQUEUED_TOTAL,
                             );
                             let processor = self.clone();
-                            let retry_id = pq_measurement::global()
-                                .map(|_| format!("0x{}", hex::encode(&message_id.0)));
-                            let retry_guard = retry_id
-                                .clone()
-                                .map(pq_measurement::gossip::RetryGuard::new);
+                            let measurement = pq_measurement::global().and_then(|_| {
+                                pq_measurement::gossip::Deferred::new(format!(
+                                    "0x{}",
+                                    hex::encode(&message_id.0)
+                                ))
+                            });
                             ReprocessQueueMessage::UnknownPayloadAggregate(QueuedAggregate {
                                 beacon_block_root: *beacon_block_root,
-                                on_ready: retry_id.map(|id| {
-                                    Box::new(move || pq_measurement::gossip::submitted(&id))
-                                        as beacon_processor::BlockingFn
-                                }),
+                                measurement,
                                 process_fn: Box::new(move || {
-                                    if let Some(guard) = retry_guard {
-                                        guard.executing();
-                                    }
                                     processor.process_gossip_aggregate(
                                         message_id,
                                         peer_id,
@@ -3313,14 +3307,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         }
                     };
 
-                    if self
-                        .beacon_processor_send
-                        .try_send(WorkEvent {
-                            drop_during_sync: false,
-                            work: Work::Reprocess(msg),
-                        })
-                        .is_err()
-                    {
+                    if !self.submit_reprocess(msg) {
                         error!("Failed to send attestation for re-processing")
                     }
                 } else {
@@ -4084,6 +4071,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         envelope: Arc<SignedExecutionPayloadEnvelopeGloas<T::EthSpec>>,
         seen_timestamp: Duration,
+        cl_guard: Option<pq_measurement::cl::Attempt>,
     ) {
         if let Some(gossip_verified_envelope) = self
             .process_gossip_unverified_execution_payload_envelope(
@@ -4091,6 +4079,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 peer_id,
                 envelope.clone(),
                 seen_timestamp,
+                cl_guard,
             )
             .await
         {
@@ -4115,6 +4104,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         message_id: MessageId,
         peer_id: PeerId,
         envelope: Arc<types::SignedExecutionPayloadEnvelopePq<T::EthSpec>>,
+        cl_guard: Option<pq_measurement::cl::Attempt>,
     ) {
         let cl_id =
             pq_measurement::cl_global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
@@ -4125,7 +4115,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .chain
             .verify_pq_envelope_for_gossip(envelope.clone())
             .await;
-        cl_envelope_result(cl_id.as_deref(), verification_result.as_ref().map(|_| ()));
+        cl_envelope_result(
+            cl_id.as_deref(),
+            verification_result.as_ref().map(|_| ()),
+            true,
+        );
         match verification_result {
             Ok(verified) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
@@ -4134,17 +4128,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 }
             }
             Err(EnvelopeError::BlockRootUnknown { block_root }) => {
-                self.propagate_validation_result(
-                    message_id.clone(),
-                    peer_id,
-                    MessageAcceptance::Ignore,
-                );
+                self.send_validation_result(message_id.clone(), peer_id, MessageAcceptance::Ignore);
                 let slot = envelope.message.payload.slot_number;
                 let processor = Arc::clone(&self);
-                let retry_guard = cl_id.as_deref().and_then(pq_measurement::cl::retry);
-                let retry_id = retry_guard.as_ref().and(cl_id.clone());
+                let measurement = cl_guard.and_then(|attempt| attempt.defer(cl_id.as_deref()?));
                 let process_fn = Box::pin(async move {
-                    let _retry_guard = retry_guard;
                     if let Some(id) = &cl_id {
                         pq_measurement::cl::validation_started(id);
                     }
@@ -4152,7 +4140,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         .chain
                         .verify_pq_envelope_for_gossip(envelope)
                         .await;
-                    cl_envelope_result(cl_id.as_deref(), result.as_ref().map(|_| ()));
+                    cl_envelope_result(cl_id.as_deref(), result.as_ref().map(|_| ()), false);
                     if let Ok(verified) = result {
                         processor.propagate_envelope_if_timely(slot, message_id, peer_id);
                         if let Err(error) =
@@ -4162,18 +4150,14 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         }
                     }
                 });
-                let result = self.beacon_processor_send.try_send(WorkEvent {
-                    drop_during_sync: false,
-                    work: Work::Reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
-                        QueuedGossipEnvelope {
-                            beacon_block_slot: slot,
-                            beacon_block_root: block_root,
-                            process_fn,
-                        },
-                    )),
-                });
-                Self::observe_cl_send(retry_id.as_deref(), &result);
-                if result.is_err() {
+                if !self.submit_reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
+                    QueuedGossipEnvelope {
+                        beacon_block_slot: slot,
+                        beacon_block_root: block_root,
+                        process_fn,
+                        measurement,
+                    },
+                )) {
                     debug!(?block_root, "Unable to defer PQ execution payload");
                 }
             }
@@ -4246,6 +4230,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         envelope: Arc<SignedExecutionPayloadEnvelopeGloas<T::EthSpec>>,
         seen_duration: Duration,
+        cl_guard: Option<pq_measurement::cl::Attempt>,
     ) -> Option<GossipVerifiedEnvelope<T>> {
         let envelope_delay =
             get_slot_delay_ms(seen_duration, envelope.slot(), &self.chain.slot_clock);
@@ -4260,7 +4245,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .clone()
             .verify_envelope_for_gossip(envelope.clone(), EnvelopeSource::Gossip)
             .await;
-        cl_envelope_result(cl_id.as_deref(), verification_result.as_ref().map(|_| ()));
+        cl_envelope_result(
+            cl_id.as_deref(),
+            verification_result.as_ref().map(|_| ()),
+            true,
+        );
 
         let verified_envelope = match verification_result {
             Ok(verified_envelope) => {
@@ -4331,7 +4320,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             "Envelope references unknown block, deferring to reprocess queue"
                         );
 
-                        self.propagate_validation_result(
+                        self.send_validation_result(
                             message_id.clone(),
                             peer_id,
                             MessageAcceptance::Ignore,
@@ -4339,17 +4328,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
                         let inner_self = self.clone();
                         let chain = self.chain.clone();
-                        let retry_guard = cl_id.as_deref().and_then(pq_measurement::cl::retry);
-                        let retry_id = retry_guard.as_ref().and(cl_id.clone());
+                        let measurement = cl_guard.and_then(|attempt| attempt.defer(cl_id.as_deref()?));
                         let process_fn = Box::pin(async move {
-                            let _retry_guard = retry_guard;
                             if let Some(id) = &cl_id {
                                 pq_measurement::cl::validation_started(id);
                             }
                             let result = chain
                                 .verify_envelope_for_gossip(envelope, EnvelopeSource::Gossip)
                                 .await;
-                            cl_envelope_result(cl_id.as_deref(), result.as_ref().map(|_| ()));
+                            cl_envelope_result(cl_id.as_deref(), result.as_ref().map(|_| ()), false);
 
                             match result {
                                 Ok(verified_envelope) => {
@@ -4375,18 +4362,14 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             }
                         });
 
-                        let result = self.beacon_processor_send.try_send(WorkEvent {
-                            drop_during_sync: false,
-                            work: Work::Reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
-                                QueuedGossipEnvelope {
-                                    beacon_block_slot: envelope_slot,
-                                    beacon_block_root: block_root,
-                                    process_fn,
-                                },
-                            )),
-                        });
-                        Self::observe_cl_send(retry_id.as_deref(), &result);
-                        if result.is_err() {
+                        if !self.submit_reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
+                            QueuedGossipEnvelope {
+                                beacon_block_slot: envelope_slot,
+                                beacon_block_root: block_root,
+                                process_fn,
+                                measurement,
+                            },
+                        )) {
                             error!(
                                 %envelope_slot,
                                 ?block_root,
@@ -4463,6 +4446,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 beacon_block_slot: envelope_slot,
                                 beacon_block_root,
                                 process_fn,
+                                measurement: None,
                             },
                         )),
                     })
@@ -5061,12 +5045,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 }
 
 /// The public chain verifier is the CL validation boundary; import/EL work is separate.
-fn cl_envelope_result(id: Option<&str>, result: Result<(), &EnvelopeError>) {
+fn cl_envelope_result(id: Option<&str>, result: Result<(), &EnvelopeError>, can_defer: bool) {
     let Some(id) = id else { return };
     pq_measurement::cl::validation_finished(id);
     let (outcome, reason) = match result {
         Ok(()) => ("accepted", "none"),
-        Err(EnvelopeError::BlockRootUnknown { .. }) => ("deferred", "unknown_parent"),
+        Err(EnvelopeError::BlockRootUnknown { .. }) if can_defer => return,
+        Err(EnvelopeError::BlockRootUnknown { .. }) => ("ignored", "unknown_parent"),
         Err(EnvelopeError::EnvelopeAlreadySeen { .. }) => ("ignored", "duplicate"),
         Err(EnvelopeError::PriorToFinalization { .. }) => ("ignored", "other"),
         Err(
@@ -5076,11 +5061,7 @@ fn cl_envelope_result(id: Option<&str>, result: Result<(), &EnvelopeError>) {
         ) => ("error", "other"),
         Err(_) => ("rejected", "invalid"),
     };
-    if outcome == "deferred" {
-        pq_measurement::cl::finish(id, outcome, reason);
-    } else {
-        pq_measurement::cl::verifier_result(id, outcome, reason);
-    }
+    pq_measurement::cl::verifier_result(id, outcome, reason);
 }
 
 #[cfg(test)]

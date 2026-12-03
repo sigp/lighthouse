@@ -1512,17 +1512,33 @@
             }
           },
           "then": {
-            "properties": {
-              "reason": {
-                "type": "string",
-                "enum": [
-                  "storage_error",
-                  "rpc_error",
-                  "timeout",
-                  "other"
-                ]
+            "anyOf": [
+              {
+                "properties": {
+                  "reason": {
+                    "enum": [
+                      "storage_error",
+                      "rpc_error",
+                      "timeout",
+                      "other"
+                    ]
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "stage": {
+                    "enum": [
+                      "import",
+                      "data_availability"
+                    ]
+                  },
+                  "reason": {
+                    "const": "invalid_object"
+                  }
+                }
               }
-            }
+            ]
           }
         },
         {

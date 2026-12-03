@@ -199,8 +199,29 @@ fn publication_outcome<T>(result: &Result<T, PublishError>) -> (&'static str, &'
         Ok(_) => ("accepted", "none"),
         Err(PublishError::Duplicate) => ("duplicate_suppressed", "duplicate"),
         Err(PublishError::NoPeersSubscribedToTopic) => ("failed", "no_peers"),
+        Err(PublishError::AllQueuesFull(_)) => ("failed", "queue_full"),
         Err(_) => ("failed", "other"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn publication_outcome_uses_typed_gossipsub_results() {
+    for (error, expected) in [
+        (
+            PublishError::Duplicate,
+            ("duplicate_suppressed", "duplicate"),
+        ),
+        (
+            PublishError::NoPeersSubscribedToTopic,
+            ("failed", "no_peers"),
+        ),
+        (PublishError::AllQueuesFull(2), ("failed", "queue_full")),
+        (PublishError::MessageTooLarge, ("failed", "other")),
+    ] {
+        assert_eq!(publication_outcome(&Err::<(), _>(error)), expected);
+    }
+    assert_eq!(publication_outcome(&Ok(())), ("accepted", "none"));
 }
 
 /// Implements the combined behaviour for the libp2p service.

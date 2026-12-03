@@ -172,6 +172,22 @@ use types::*;
 
 pub type ForkChoiceError = fork_choice::Error<crate::ForkChoiceStoreError>;
 
+fn cl_block_import_reason(error: &BlockError) -> &'static str {
+    match error {
+        BlockError::NotFinalizedDescendant { .. } | BlockError::WeakSubjectivityConflict => {
+            "invalid_object"
+        }
+        BlockError::BeaconChainError(error) => match error.as_ref() {
+            BeaconChainError::DBError(_) => "storage_error",
+            BeaconChainError::ForkChoiceError(ForkChoiceError::InvalidBlock(
+                fork_choice::InvalidBlock::NotFinalizedDescendant { .. },
+            )) => "invalid_object",
+            _ => "other",
+        },
+        _ => "other",
+    }
+}
+
 /// Alias to appease clippy.
 type HashBlockTuple<E> = (Hash256, RangeSyncBlock<E>);
 
@@ -4682,15 +4698,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         match &result {
             Err(BlockError::DuplicateFullyImported(_)) => stage.disarm(),
             Err(error) => {
-                let reason = match error {
-                    BlockError::BeaconChainError(error)
-                        if matches!(error.as_ref(), BeaconChainError::DBError(_)) =>
-                    {
-                        "storage_error"
-                    }
-                    _ => "other",
-                };
-                stage.finish("error", reason);
+                stage.finish("error", cl_block_import_reason(error));
             }
             Ok(_) => {} // success was captured before notifications
         }
@@ -8785,6 +8793,24 @@ impl ChainSegmentResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cl_import_failure_keeps_invalid_input_distinct_from_missing_dependency() {
+        let root = Hash256::repeat_byte(1);
+        assert_eq!(
+            cl_block_import_reason(&BlockError::NotFinalizedDescendant {
+                block_parent_root: root
+            }),
+            "invalid_object",
+        );
+        assert_eq!(
+            cl_block_import_reason(&BlockError::ParentUnknown {
+                parent_root: root,
+                parent_block_hash: None,
+            }),
+            "other",
+        );
+    }
 
     #[test]
     fn zero_hash_gloas_bid_is_an_empty_parent() {

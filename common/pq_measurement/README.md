@@ -108,7 +108,7 @@ To validate reconstructed captures independently, install `jsonschema` in a test
 python tests/validate_capture.py /tmp/pq-export.json /tmp/pq-hooks.json
 ```
 
-The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `9ff30ac1ebe638e8946c03b2e3c0632a32239b5f` (wire 0.5, registry 0.10.0). All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` and `tests/lifecycle.py` checkers additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
+The schema, examples and metadata conformance cases in `tests/fixtures` are copied from `ethDreamer/pq-measurement-spec` commit `efdd060bd5814c10c31f2d1bef6e9a2e7fa8843c` (wire 0.5, registry 0.10.0). All published examples are also round-tripped losslessly through the OTLP mapping in the Rust tests. Hook tests check successful, rejected, deferred, cancelled, committee, multi-call, backend-failure and reusable/hybrid paths. The copied `tests/metadata.py` and `tests/lifecycle.py` checkers additionally validates canonical bitlist arithmetic and observed receipt/reprocessing metadata joins; missing references remain reported gaps. Networking unit tests exercise extraction from actual PQ attestation types, including invalid committee selections and the export bound. Source-hook coverage still needs a live pilot with normal host metrics and exporter-off/on comparisons.
 
 With the specification's Weaver 0.28.0 live-check receiver running, send all ten event families through this crate's production OTLP export path:
 
@@ -143,7 +143,7 @@ The proposal service records known failures before block submission: VRF/signing
 ## CL block and signed-envelope timing
 
 The `cl` selector implements the common CL contract at measurement-spec commit
-`9ff30ac1ebe638e8946c03b2e3c0632a32239b5f` (registry 0.10.0). It adds `eth.cl.context`,
+`efdd060bd5814c10c31f2d1bef6e9a2e7fa8843c` (registry 0.10.0). It adds `eth.cl.context`,
 `eth.cl.object_publication`, `eth.cl.object_received`, `eth.cl.object_processed` and
 `eth.cl.object_stage`
 under shared wire schema `eth.telemetry/0.5`. CL and PQ share one exporter,
@@ -168,12 +168,16 @@ Decode boundaries include failed decoding. Application processor guards preserve
 initial attempt across queue waits and close discarded futures. Validation starts before
 the public chain verifier and finishes at the final observed gossip verdict, including
 local acceptance gates; a retry which has no further verdict retains the verifier return.
-Deferred envelope retries have new admission/validation points with the original receipt.
+The dependency scheduler decides whether to retain an envelope. It starts a fresh
+retry summary when it presents work to the ready-work channel, keeping the original
+receipt. A retained item that never reaches dispatch has no retry summary.
 The original gossip attempt remains separate from subsequent RPC sync/import work.
 
 Native `object_stage` results cover block/envelope import after fork-choice/store commit
 and release of the import lock, before notifications; errors are observed outside those
-locks. Cached imports emit no new successful stage. Envelope execution preserves the
+locks. Known finalized-ancestry and weak-subjectivity conflicts report `error/invalid_object`.
+Receiver support for this additive reason requires the cross-client conformance update.
+Cached imports emit no new successful stage. Envelope execution preserves the
 logical `newPayload` VALID/INVALID/SYNCING/ACCEPTED result before optimistic enum
 collapse, actual RPC errors/timeouts, and cancellation of the owning execution future.
 Precomputed optimistic results and no-EL configurations generate no execution result.
@@ -320,9 +324,9 @@ Published contract:
 ## Wire 0.5 lifecycle evidence and rollout
 
 All PQ, CL and traffic-context events declare `eth.telemetry/0.5` (spec
-`9ff30ac1ebe638e8946c03b2e3c0632a32239b5f`, registry 0.10.0). Only 0.5 is emitted.
-Gossip metrics, duty, operation, batch, receipt, stage and traffic payloads are
-unchanged. Deploy a receiver supporting 0.5 before upgrading the client; old
+`efdd060bd5814c10c31f2d1bef6e9a2e7fa8843c`, registry 0.10.0). Only 0.5 is emitted.
+Gossip metrics, duty, operation, batch, receipt and traffic payloads are unchanged.
+The native stage error vocabulary includes `invalid_object` for import and availability. Deploy a receiver supporting 0.5 before upgrading the client; old
 receivers may acknowledge and discard unsupported versions. Restart BN/VC to
 create new process identities and reannounce contexts. Upgrade communicating
 Lighthouse BNs/VCs together: the optional HTTP measurement carrier accepts only
@@ -331,18 +335,18 @@ never affects consensus requests.
 
 `eth.cl.object_published` and `pq.aggregate_published` are now
 `eth.cl.object_publication` and `pq.aggregate_publication`. The four summaries carry
-`closed.at` (the record's occurrence time) and `closed.cause`. No hook, timer, queue
-or retention bound was added or moved; each existing stamp is mapped by where it sits:
+`closed.at` (the record's occurrence time) and `closed.cause`. The existing queues
+and retention bounds are unchanged. The source boundaries are:
 
 | 0.5 field | Existing source |
 | --- | --- |
-| PQ `submitted` | Stamp in `send_gossip_aggregate` directly before the beacon-processor `try_send` (reprocess ready callback for a retry). Formerly `queued`; it is now kept when the send is refused. |
-| PQ `admission` | `rejected` with `at` taken at the `try_send` error return and reason `queue_full` or `shutdown` (closed channel); the decision `outcome` is then `not_reached`. Any later hook for the same attempt proves `accepted`, with `at` `not_exposed`. Decode failure and a retry discarded before its ready callback are `not_reached`; a retry discarded after it is `unknown`. |
+| PQ `submitted` | Stamp in `send_gossip_aggregate` directly before the beacon-processor `try_send` (scheduler ready-work channel send for a retry). Formerly `queued`; it is now kept when the send is refused. |
+| PQ `admission` | `rejected` with `at` taken at the `try_send` error return and reason `queue_full` or `shutdown` (closed channel); the decision `outcome` is then `not_reached`. Admitted attempts have `at` `not_exposed`. Decode failure has admission `not_reached`. Dependency retention or discard resolves the original attempt; only ready work presented for validation opens a retry. |
 | PQ `outcome`, `decision_stage`, `reason` | Former `validation_outcome`, `terminal_stage` and `reason`. The pool stage is no longer a decision stage: pool paths report `decision_stage: validation`, `reason: none`. |
 | PQ `pool_outcome`, `pool_reason`, `usable` | Unchanged insertion-return hook. Former pool reasons move to `pool_reason`; `usable` is a time only for `inserted`. |
-| PQ publication `invoked`, `result` | Former `requested` and `returned`/`outcome`/`reason` around the libp2p call. `result.stage` is always `network`; no-peer failures now report `no_peers`. |
-| CL `submitted` | Stamped in `send_gossip_beacon_block` / `send_gossip_execution_payload(_pq)` directly before the beacon-processor `try_send`, after inline decode (decode-before-queue, so decode points precede it). A deferred envelope retry is stamped at retry creation, directly before the `try_send` of its reprocess work to the same channel. The former `admitted` stamp (attempt creation, before decode) is no longer exported. |
-| CL `admission` | `rejected` with `at` taken at the `try_send` error return and reason `queue_full` or `shutdown`; the decision `outcome` is then `not_reached`. The refusal closes the attempt while the returned error still owns the work, before its guard drops. `accepted` with `at` `not_exposed` once the work ran or its submitted guard was discarded. `not_reached` (with `submitted` `not_reached`) for a decode failure or an attempt that never reached the send. `unknown` for a submitted attempt still unresolved at the sweep or shutdown. |
+| PQ publication `invoked`, `result` | Former `requested` and `returned`/`outcome`/`reason` around the libp2p call. `result.stage` is always `network`; typed libp2p failures distinguish `no_peers`, `queue_full` and duplicate suppression. |
+| CL `submitted` | Stamped in `send_gossip_beacon_block` / `send_gossip_execution_payload(_pq)` directly before the beacon-processor `try_send`, after inline decode (decode-before-queue, so decode points precede it). A deferred envelope retry is stamped before the scheduler's ready-work channel send, after dependency waiting. The former `admitted` stamp (attempt creation, before decode) is no longer exported. |
+| CL `admission` | `rejected` with `at` taken at the `try_send` error return and reason `queue_full` or `shutdown`; the decision `outcome` is then `not_reached`. The refusal closes the attempt while the returned error still owns the work, before its guard drops. `accepted` with `at` `not_exposed` after successful send, including work still queued when measurement expires. `not_reached` (with `submitted` `not_reached`) for a decode failure or an attempt that never reached the send. `unknown` only if the queue disposition is unavailable. |
 | CL `readiness_gaps` | Former `readiness` snapshot, as static gap markers. |
 | CL publication `handoff`, `invoked`, `result` | Unchanged hooks. `result.at` is the former `returned`. |
 | `closed.at` | Former `terminal` point, captured where the summary is emitted. |
@@ -364,10 +368,8 @@ Declared gaps:
   `admission.at` is `not_exposed` on every accepted admission.
 - The existing two-slot CL sweep measures from the attempt's `submitted` stamp once it
   exists, and before that from the internal, unexported attempt-creation stamp taken at
-  delivery. A retry is created at its submission, so both coincide. The bound, the
+  delivery. Envelope retries begin as the scheduler submits the ready work. The bound, the
   one-second sweep and the retained state are unchanged.
-- A submitted attempt still unresolved at the sweep or shutdown reports `unknown`
-  admission: the send's success is not separately recorded, only its refusal.
 - The early-block reprocess send and the network-service-to-router hop are not
   separate admissions; only beacon-processor sends that carry an attempt are observed.
 - PQ publication has invocation-only coverage: no `handoff`, no `local` stage. The
