@@ -277,16 +277,16 @@ fn operations_randao() {
 
 #[test]
 #[ignore = "requires explicitly selected PQ reference artifact"]
-fn unsupported_execution_requests() {
-    for name in [
-        "validator_preregistration_request",
-        "builder_preregistration_request",
-        "voluntary_exit_request",
-    ] {
-        pq_support::unsupported_handler(
-            "operations",
-            name,
-            "The devnet client explicitly rejects this request type in apply_parent_execution_payload_pq; no standalone transition is implemented.",
-        );
-    }
+fn operations_validator_preregistration_request() {
+    pq_support::run_handler(OperationsHandler::<Spec, ValidatorPreregistrationRequest>::default());
+}
+#[test]
+#[ignore = "requires explicitly selected PQ reference artifact"]
+fn operations_builder_preregistration_request() {
+    pq_support::run_handler(OperationsHandler::<Spec, BuilderPreregistrationRequest>::default());
+}
+#[test]
+#[ignore = "requires explicitly selected PQ reference artifact"]
+fn operations_voluntary_exit_request() {
+    pq_support::run_handler(OperationsHandler::<Spec, VoluntaryExitRequest>::default());
 }

@@ -682,37 +682,42 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     mark_parent_payload_available(state, parent_slot)
 }
 
-/// Apply the PQ parent payload, checking the request types that have no devnet contract.
+/// Apply the PQ parent payload: the spec's PQ `apply_parent_execution_payload`.
+///
+/// Validator and builder preregistrations and voluntary-exit requests are processed as the spec
+/// defines them, after the inherited request types and in that order.
 pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     requests: &ExecutionRequestsPq<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
     verify_pq_execution_request_list_lengths(requests)?;
-    for (name, is_empty) in [
-        (
-            "validator_preregistrations",
-            requests.validator_preregistrations.is_empty(),
-        ),
-        (
-            "builder_preregistrations",
-            requests.builder_preregistrations.is_empty(),
-        ),
-        ("voluntary_exits", requests.voluntary_exits.is_empty()),
-    ] {
-        block_verify!(is_empty, BlockProcessingError::NonEmptyPqRequest(name));
-    }
 
     let parent_slot = state.latest_block_header().slot;
     settle_parent_payload_payment(state, parent_slot)?;
     process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
-    if !requests.withdrawals.is_empty() || !requests.consolidations.is_empty() {
+    if !requests.withdrawals.is_empty()
+        || !requests.consolidations.is_empty()
+        || !requests.validator_preregistrations.is_empty()
+        || !requests.voluntary_exits.is_empty()
+    {
         state.update_pubkey_cache()?;
     }
     process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
     process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
     process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
     process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    process_operations::process_validator_preregistration_requests(
+        state,
+        &requests.validator_preregistrations,
+        spec,
+    )?;
+    process_operations::process_builder_preregistration_requests(
+        state,
+        &requests.builder_preregistrations,
+        spec,
+    )?;
+    process_operations::process_voluntary_exit_requests(state, &requests.voluntary_exits, spec)?;
     mark_parent_payload_available(state, parent_slot)
 }
 

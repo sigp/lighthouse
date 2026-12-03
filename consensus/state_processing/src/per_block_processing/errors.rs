@@ -17,7 +17,6 @@ pub enum BlockProcessingError {
     IncorrectStateType,
     RandaoSignatureInvalid,
     InvalidAttestationProof,
-    NonEmptyPqRequest(&'static str),
     BulkSignatureVerificationFailed,
     StateRootMismatch,
     DepositCountInvalid {

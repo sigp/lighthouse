@@ -989,6 +989,110 @@ pub fn process_deposit_requests<E: EthSpec>(
     Ok(())
 }
 
+/// The spec's `process_validator_preregistration_request`, for each request in order.
+///
+/// The caller must have brought the public key cache up to date.
+pub fn process_validator_preregistration_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[ValidatorPreregistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    for request in requests {
+        let expiry_epoch = state
+            .current_epoch()
+            .safe_add(spec.preregistration_expiry_epochs)?;
+        if state.as_pq()?.validator_preregistrations.len() as u64 >= spec.preregistrations_limit
+            || state
+                .as_pq()?
+                .validator_preregistrations
+                .iter()
+                .any(|record| record.pubkey == request.pubkey)
+            || state.pubkey_cache().get(&request.pubkey).is_some()
+            || state
+                .pending_deposits()?
+                .iter()
+                .any(|deposit| compute_deposit_pubkey(&deposit.pubkey) == request.pubkey)
+        {
+            continue;
+        }
+        state
+            .as_pq_mut()?
+            .validator_preregistrations
+            .push(ValidatorPreregistration {
+                pubkey: request.pubkey,
+                withdrawal_credentials: request.withdrawal_credentials,
+                vrf_root: request.vrf_root,
+                expiry_epoch,
+            })?;
+    }
+    Ok(())
+}
+
+/// The spec's `process_builder_preregistration_request`, for each request in order.
+pub fn process_builder_preregistration_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[BuilderPreregistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    for request in requests {
+        let expiry_epoch = state
+            .current_epoch()
+            .safe_add(spec.preregistration_expiry_epochs)?;
+        if state.as_pq()?.builder_preregistrations.len() as u64 >= spec.preregistrations_limit
+            || state
+                .as_pq()?
+                .builder_preregistrations
+                .iter()
+                .any(|record| record.pubkey == request.pubkey)
+            || state
+                .builders()?
+                .iter()
+                .any(|builder| builder.pubkey == request.pubkey)
+        {
+            continue;
+        }
+        state
+            .as_pq_mut()?
+            .builder_preregistrations
+            .push(BuilderPreregistration {
+                pubkey: request.pubkey,
+                withdrawal_credentials: request.withdrawal_credentials,
+                expiry_epoch,
+            })?;
+    }
+    Ok(())
+}
+
+/// The spec's `process_voluntary_exit_request`, for each request in order.
+///
+/// The system contract verifies the exit's signature, so the request carries none. The caller
+/// must have brought the public key cache up to date.
+pub fn process_voluntary_exit_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[VoluntaryExitRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    for request in requests {
+        let Some(index) = state.pubkey_cache().get(&request.pubkey) else {
+            continue;
+        };
+        let current_epoch = state.current_epoch();
+        let validator = state.get_validator(index)?;
+        if !validator.is_active_at(current_epoch)
+            || validator.exit_epoch != spec.far_future_epoch
+            || current_epoch
+                < validator
+                    .activation_epoch
+                    .safe_add(spec.shard_committee_period)?
+            || state.get_pending_balance_to_withdraw(index)? != 0
+        {
+            continue;
+        }
+        initiate_validator_exit(state, index, spec)?;
+    }
+    Ok(())
+}
+
 pub fn process_builder_deposit_requests<E: EthSpec>(
     state: &mut BeaconState<E>,
     builder_deposit_requests: &[BuilderDepositRequest],

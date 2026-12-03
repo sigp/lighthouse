@@ -208,17 +208,83 @@ fn pq_deposits_enforce_live_preregistration_and_finalization() {
     .unwrap();
     assert_eq!(state.pending_deposits().unwrap().len(), 1);
     assert_eq!(state.get_validator_index(&key).unwrap(), None);
+}
 
-    let nonempty_stub = ExecutionRequestsPq::<E> {
-        voluntary_exits: ssz_types::ProgressiveVariableList::new(vec![VoluntaryExitRequest {
-            pubkey: key,
-        }])
+/// Nonempty preregistration and voluntary-exit request lists are applied as the spec defines.
+/// A stored record takes its deadline from the current epoch plus the preset.
+#[test]
+fn pq_parent_payload_applies_preregistration_and_voluntary_exit_requests() {
+    let (mut state, mut spec) = genesis(8);
+    spec.shard_committee_period = 0;
+    *state.slot_mut() = Slot::new(1);
+    let new_key = XmssPublicKey::from([0xc1; 32]);
+    let builder_key = XmssPublicKey::from([0xc2; 32]);
+    let registered_key = state.validators().get(2).unwrap().pubkey;
+    let exiting_key = state.validators().get(5).unwrap().pubkey;
+    let request = |pubkey| ValidatorPreregistrationRequest {
+        pubkey,
+        withdrawal_credentials: Hash256::repeat_byte(0x01),
+        vrf_root: Hash256::repeat_byte(0xf0),
+    };
+    let requests = ExecutionRequestsPq::<E> {
+        validator_preregistrations: ssz_types::ProgressiveVariableList::new(vec![
+            request(new_key),
+            // Duplicate of the record just stored, and a key already in the registry.
+            request(new_key),
+            request(registered_key),
+        ])
+        .unwrap(),
+        builder_preregistrations: ssz_types::ProgressiveVariableList::new(vec![
+            BuilderPreregistrationRequest {
+                pubkey: builder_key,
+                withdrawal_credentials: Hash256::repeat_byte(0x03),
+            },
+            BuilderPreregistrationRequest {
+                pubkey: builder_key,
+                withdrawal_credentials: Hash256::repeat_byte(0x04),
+            },
+        ])
+        .unwrap(),
+        voluntary_exits: ssz_types::ProgressiveVariableList::new(vec![
+            VoluntaryExitRequest {
+                pubkey: exiting_key,
+            },
+            VoluntaryExitRequest { pubkey: new_key },
+        ])
         .unwrap(),
         ..Default::default()
     };
+    apply_parent_execution_payload_pq(&mut state, &requests, &spec).unwrap();
+
+    let expiry_epoch = state.current_epoch() + spec.preregistration_expiry_epochs;
+    assert_eq!(expiry_epoch, Epoch::new(8));
+    let pq_state = state.as_pq().unwrap();
+    assert_eq!(pq_state.validator_preregistrations.len(), 1);
     assert_eq!(
-        apply_parent_execution_payload_pq(&mut state, &nonempty_stub, &spec),
-        Err(BlockProcessingError::NonEmptyPqRequest("voluntary_exits"))
+        *pq_state.validator_preregistrations.get(0).unwrap(),
+        ValidatorPreregistration {
+            pubkey: new_key,
+            withdrawal_credentials: Hash256::repeat_byte(0x01),
+            vrf_root: Hash256::repeat_byte(0xf0),
+            expiry_epoch,
+        }
+    );
+    assert_eq!(pq_state.builder_preregistrations.len(), 1);
+    assert_eq!(
+        *pq_state.builder_preregistrations.get(0).unwrap(),
+        BuilderPreregistration {
+            pubkey: builder_key,
+            withdrawal_credentials: Hash256::repeat_byte(0x03),
+            expiry_epoch,
+        }
+    );
+    assert_ne!(
+        state.validators().get(5).unwrap().exit_epoch,
+        spec.far_future_epoch
+    );
+    assert_eq!(
+        state.validators().get(2).unwrap().exit_epoch,
+        spec.far_future_epoch
     );
 }
 
