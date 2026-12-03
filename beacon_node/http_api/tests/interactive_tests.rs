@@ -38,7 +38,7 @@ use types::{
 
 type E = Spec;
 
-/// Slot duration for Gnosis and Chiado, where the re-org cutoff is 833ms.
+/// Slot duration for Gnosis and Chiado, where the re-org cutoff is 834ms.
 const SHORT_SLOT_DURATION_MS: u64 = 5000;
 
 // Test that the deposit_contract endpoint returns the correct chain_id and address.
@@ -356,7 +356,7 @@ pub async fn proposer_boost_re_org_short_slots_before_cutoff() {
 pub async fn proposer_boost_re_org_short_slots_on_cutoff() {
     proposer_boost_re_org_test(ReOrgTest {
         slot_duration_ms: Some(SHORT_SLOT_DURATION_MS),
-        proposal_delay: Some(Duration::from_millis(833)),
+        proposal_delay: Some(Duration::from_millis(834)),
         should_re_org: false,
         ..Default::default()
     })

@@ -245,7 +245,7 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
         let fast_confirmation = path
             .iter()
             .any(|component| component == "fast_confirmation");
-        let config = load_config(path)?;
+        let config = load_config::<E>(path, fork_name)?;
         let spec = &testing_spec_with_config::<E>(fork_name, config.as_ref())?;
 
         #[allow(clippy::type_complexity)]
@@ -440,15 +440,23 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
         // `next_sync_committee.aggregate_pubkey`, but `fake_crypto` aggregation returns the
         // infinity pubkey, so the state roots cannot match.
         const IGNORED_FAST_CONFIRMATION_CASES: &[&str] = &[
-            "is_one_confirmed_passes_with_new_validator_activated_in_head_state",
             "is_one_confirmed_fails_recently_activated_validator_voting_in_empty_slot",
+            "is_one_confirmed_fails_inactive_attester_not_in_balance_source",
+            "is_one_confirmed_passes_inactive_non_attester_not_in_balance_source",
+            "compute_committee_weight_between_slots_matches_fork_choice_weight_inactive_in_balance_source",
+            "will_current_target_be_justified_fails_with_new_validator_activated_in_head_state",
+            "will_no_conflicting_checkpoint_be_justified_fails_with_new_validator_activated_in_head_state",
         ];
         // Lighthouse permits epoch-boundary proposer re-orgs on all forks. The proposer lookahead
         // introduced in Fulu makes this consistent with the specification from Fulu onward.
         // See: https://github.com/ethereum/consensus-specs/pull/5547
         const IGNORED_PRE_FULU_CASES: &[&str] = &["epoch_boundary"];
+        // The compliance generator applies block attestations after it imports queued child
+        // blocks, so the expected checks do not match the documented step order.
+        const IGNORED_COMPLIANCE_CASES: &[&str] = &["block_tree_test_5_196133628_1"];
 
         if IGNORED_FAST_CONFIRMATION_CASES.contains(&self.description.as_str())
+            || IGNORED_COMPLIANCE_CASES.contains(&self.description.as_str())
             || (!fork_name.fulu_enabled()
                 && IGNORED_PRE_FULU_CASES.contains(&self.description.as_str()))
         {
