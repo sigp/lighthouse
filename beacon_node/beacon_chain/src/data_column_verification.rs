@@ -2023,6 +2023,8 @@ mod test {
         empty_commitments_fail_validation(&harness, &verify_publishing).await;
         commitments_exceeding_max_fail_validation(&harness, &verify_publishing).await;
         gloas_column_with_unknown_block_root_is_rejected(&harness, &verify_publishing);
+
+        gloas_column_slot_mismatch_is_rejected(&harness, &verify_gossip);
     }
 
     #[tokio::test]
@@ -2135,6 +2137,32 @@ mod test {
         assert!(
             matches!(err, Some(GossipDataColumnError::BlockRootUnknown { .. })),
             "expected BlockRootUnknown, got {err:?}"
+        );
+    }
+
+    /// A Gloas column whose slot differs from its bid's slot is rejected with `BlockSlotMismatch`.
+    fn gloas_column_slot_mismatch_is_rejected<D>(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+        verify_fn: &impl Fn(DataColumnSidecar<E>) -> Result<D, GossipDataColumnError>,
+    ) {
+        harness.advance_slot();
+        let bid_slot = Slot::new(1);
+        let column_slot = harness.get_current_slot();
+        assert_ne!(bid_slot, column_slot);
+        let block_root = Hash256::random();
+        let commitment = generate_blobs::<E>(1, ForkName::Gloas)
+            .unwrap()
+            .0
+            .commitments[0];
+        insert_gloas_bid(harness, block_root, bid_slot, vec![commitment]);
+        let err = verify_fn(empty_gloas_sidecar(column_slot, block_root)).err();
+        assert!(
+            matches!(
+                err,
+                Some(GossipDataColumnError::BlockSlotMismatch { block_slot, data_column_slot })
+                    if block_slot == bid_slot && data_column_slot == column_slot
+            ),
+            "expected BlockSlotMismatch, got {err:?}"
         );
     }
 
