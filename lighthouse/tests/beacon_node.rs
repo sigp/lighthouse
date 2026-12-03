@@ -173,6 +173,16 @@ fn wss_checkpoint_flag_short_root() {
         .run_with_zero_port();
 }
 #[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_long_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefde:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
 fn max_skip_slots_flag() {
     CommandLineTest::new()
         .flag("max-skip-slots", Some("10"))
