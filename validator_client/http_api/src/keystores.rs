@@ -45,6 +45,9 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
                         ref voting_keystore,
                         ..
                     } => (voting_keystore.path(), Some(false)),
+                    // Not reachable from a BLS definition. ERC-8519 keystores are not managed
+                    // through the keymanager API.
+                    SigningMethod::LocalPqKeystore { .. } => (None, Some(true)),
                     SigningMethod::Web3Signer { .. } => (None, Some(true)),
                 });
 

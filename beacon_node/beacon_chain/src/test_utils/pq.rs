@@ -19,7 +19,7 @@ pub(super) fn pq_genesis_keys<E: EthSpec>(
         Arc::new(
             keypairs
                 .par_iter()
-                .map(|key| PqGenesisKeys::from_bls(&key.sk))
+                .map(|key| PqGenesisKeys::legacy_from_bls(&key.sk))
                 .collect(),
         )
     })

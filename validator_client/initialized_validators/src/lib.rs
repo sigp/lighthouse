@@ -9,6 +9,7 @@
 pub mod key_cache;
 
 use account_utils::{
+    pq_validator_definitions::{PqValidatorDefinition, PqValidatorDefinitions},
     read_password, read_password_from_user, read_password_string,
     validator_definitions::{
         self, CONFIG_FILENAME, SigningDefinition, ValidatorDefinition, ValidatorDefinitions,
@@ -16,13 +17,13 @@ use account_utils::{
     },
 };
 use bls::{Keypair, PublicKey, PublicKeyBytes};
-use eth2_keystore::Keystore;
+use eth2_keystore::{Keystore, PqKeystore};
 use lockfile::{Lockfile, LockfileError};
 use metrics::set_gauge;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use reqwest::{Certificate, Client, Error as ReqwestError, Identity};
 use serde::{Deserialize, Serialize};
-use signing_method::SigningMethod;
+use signing_method::{PqSeeds, PqValidatorIdentity, SigningMethod};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -31,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use types::graffiti::GraffitiString;
-use types::{Address, Graffiti};
+use types::{Address, Graffiti, XmssPublicKey};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
 use zeroize::Zeroizing;
@@ -137,6 +138,19 @@ pub enum Error {
     UnableToSaveKeyCache(key_cache::Error),
     UnableToDecryptKeyCache(key_cache::Error),
     UnableToDeletePasswordFile(PathBuf, io::Error),
+    /// An ERC-8519 keystore could not be read or is not a valid version 5 keystore.
+    UnableToParsePqKeystore(PathBuf, eth2_keystore::PqError),
+    /// An ERC-8519 keystore could not be decrypted: a wrong password or a modified keystore.
+    UnableToDecryptPqKeystore(PathBuf, eth2_keystore::PqError),
+    /// The keystore file no longer names the public key its definition was created for.
+    PqPublicKeyMismatch {
+        definition: XmssPublicKey,
+        keystore: XmssPublicKey,
+    },
+    /// An ERC-8519 keystore has neither a password file nor an inline password.
+    MissingPqKeystorePassword(PathBuf),
+    /// Two definitions name the same leanXMSS public key.
+    DuplicatePqPublicKey(XmssPublicKey),
 }
 
 impl From<LockfileError> for Error {
@@ -163,6 +177,10 @@ impl InitializedValidator {
     pub fn keystore_lockfile(&self) -> Option<MappedMutexGuard<'_, Lockfile>> {
         match self.signing_method.as_ref() {
             SigningMethod::LocalKeystore {
+                voting_keystore_lockfile,
+                ..
+            }
+            | SigningMethod::LocalPqKeystore {
                 voting_keystore_lockfile,
                 ..
             } => MutexGuard::try_map(voting_keystore_lockfile.lock(), |option_lockfile| {
@@ -377,13 +395,89 @@ impl InitializedValidator {
         })
     }
 
-    /// Returns the voting public key for this validator.
-    pub fn voting_public_key(&self) -> &PublicKey {
+    /// Instantiate `self` from the definition of an ERC-8519 keystore.
+    ///
+    /// The keystore is decrypted and locked. Its public key remains a claim: the key generated
+    /// from the seed is checked by the validator store before any duty, because generating it
+    /// takes seconds per key and is shared with the signing tree preparation.
+    ///
+    /// The decrypted seeds are held in memory only. They are never written to the key cache.
+    async fn from_pq_definition(def: PqValidatorDefinition) -> Result<Self, Error> {
+        if !def.enabled {
+            return Err(Error::UnableToInitializeDisabledValidator);
+        }
+        let voting_keystore_path = def.voting_keystore_path.clone();
+        let password_path = def.voting_keystore_password_path.clone();
+        let inline_password = def.voting_keystore_password.clone();
+        let expected = def.xmss_public_key;
+
+        // Hold the lock before the keystore is decrypted, so that a keystore already loaded by
+        // another signer is never opened.
+        let lockfile_path = get_lockfile_path(&voting_keystore_path)
+            .ok_or_else(|| Error::BadVotingKeystorePath(voting_keystore_path.clone()))?;
+        let voting_keystore_lockfile = Mutex::new(Some(Lockfile::new(lockfile_path)?));
+
+        let keystore_path = voting_keystore_path.clone();
+        // Key derivation takes a noticeable fraction of a second, so keep it off the executor.
+        let (voting_keystore, identity, seeds) = tokio::task::spawn_blocking(move || {
+            let keystore = PqKeystore::from_json_file(&keystore_path)
+                .map_err(|error| Error::UnableToParsePqKeystore(keystore_path.clone(), error))?;
+            let identity = PqValidatorIdentity::from_keystore(&keystore);
+            if identity.xmss_public_key() != expected {
+                return Err(Error::PqPublicKeyMismatch {
+                    definition: expected,
+                    keystore: identity.xmss_public_key(),
+                });
+            }
+            let password: Zeroizing<Vec<u8>> = match (inline_password, password_path) {
+                (Some(password), _) => Zeroizing::new(password.as_bytes().to_vec()),
+                (None, Some(path)) => Zeroizing::new(
+                    read_password(path)
+                        .map_err(Error::UnableToReadVotingKeystorePassword)?
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                (None, None) => return Err(Error::MissingPqKeystorePassword(keystore_path)),
+            };
+            let account_seed = keystore
+                .decrypt(&password)
+                .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path.clone(), error))?;
+            let seeds = PqSeeds::from_validator_account_seed(&account_seed)
+                .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path, error))?;
+            Ok((keystore, identity, seeds))
+        })
+        .await
+        .map_err(Error::TokioJoin)??;
+
+        Ok(Self {
+            signing_method: Arc::new(SigningMethod::LocalPqKeystore {
+                voting_keystore_path,
+                voting_keystore_lockfile,
+                voting_keystore,
+                identity,
+                seeds: Arc::new(seeds),
+            }),
+            graffiti: def.graffiti.map(Into::into),
+            suggested_fee_recipient: def.suggested_fee_recipient,
+            gas_limit: def.gas_limit,
+            builder_proposals: def.builder_proposals,
+            builder_boost_factor: def.builder_boost_factor,
+            prefer_builder_proposals: def.prefer_builder_proposals,
+            index: None,
+        })
+    }
+
+    /// The key under which this validator is held in byte-keyed stores.
+    ///
+    /// It is the compressed BLS public key, or for an ERC-8519 keystore the store key of its
+    /// XMSS identity.
+    pub fn store_key(&self) -> PublicKeyBytes {
         match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore { voting_keypair, .. } => &voting_keypair.pk,
+            SigningMethod::LocalKeystore { voting_keypair, .. } => voting_keypair.pk.compress(),
+            SigningMethod::LocalPqKeystore { identity, .. } => identity.store_key(),
             SigningMethod::Web3Signer {
                 voting_public_key, ..
-            } => voting_public_key,
+            } => voting_public_key.compress(),
         }
     }
 }
@@ -528,9 +622,81 @@ pub struct InitializedValidators {
     /// The clients used for communications with a remote signer.
     web3_signer_client_map: Option<HashMap<Web3SignerDefinition, Client>>,
     config: Config,
+    /// The count of definitions of ERC-8519 keystores, enabled or not.
+    pq_definitions_total: usize,
 }
 
 impl InitializedValidators {
+    /// Load the validators defined by ERC-8519 keystores into the set.
+    ///
+    /// Keystores are decrypted concurrently, since a node may hold hundreds. Any keystore that
+    /// cannot be locked, parsed or decrypted fails the whole call, as for BLS keystores.
+    ///
+    /// Returns the count of validators added.
+    pub async fn add_pq_validators(
+        &mut self,
+        definitions: &PqValidatorDefinitions,
+    ) -> Result<usize, Error> {
+        use futures::{StreamExt, TryStreamExt};
+
+        self.pq_definitions_total = definitions.len();
+        let mut seen = HashSet::new();
+        let mut enabled = vec![];
+        for def in definitions.as_slice() {
+            if !seen.insert(def.xmss_public_key) {
+                return Err(Error::DuplicatePqPublicKey(def.xmss_public_key));
+            }
+            let store_key = PqValidatorIdentity::store_key_of(def.xmss_public_key);
+            if !def.enabled {
+                self.validators.remove(&store_key);
+                info!(xmss_public_key = %def.xmss_public_key, "Disabled PQ validator");
+            } else if !self.validators.contains_key(&store_key) {
+                enabled.push(def.clone());
+            }
+        }
+
+        let concurrency = std::thread::available_parallelism().map_or(1, usize::from);
+        let loaded: Vec<InitializedValidator> = futures::stream::iter(enabled)
+            .map(InitializedValidator::from_pq_definition)
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await?;
+
+        let added = loaded.len();
+        for init in loaded {
+            let existing_lockfile_path = init
+                .keystore_lockfile()
+                .as_ref()
+                .filter(|lockfile| lockfile.file_existed())
+                .map(|lockfile| lockfile.path().to_owned());
+            if let Some(lockfile_path) = existing_lockfile_path {
+                warn!(
+                    path = ?lockfile_path,
+                    "Ignored stale lockfile of a PQ keystore. Make sure no other signer \
+                     holds this keystore: a leanXMSS leaf signed twice allows forgeries"
+                );
+            }
+            self.validators.insert(init.store_key(), init);
+        }
+        if added > 0 {
+            info!(
+                count = added,
+                signing_method = "local_pq_keystore",
+                "Enabled PQ validators"
+            );
+        }
+
+        set_gauge(
+            &validator_metrics::ENABLED_VALIDATORS_COUNT,
+            self.num_enabled() as i64,
+        );
+        set_gauge(
+            &validator_metrics::TOTAL_VALIDATORS_COUNT,
+            self.num_total() as i64,
+        );
+        Ok(added)
+    }
+
     /// Instantiates `Self`, initializing all validators in `definitions`.
     pub async fn from_definitions(
         definitions: ValidatorDefinitions,
@@ -543,9 +709,28 @@ impl InitializedValidators {
             validators: HashMap::default(),
             web3_signer_client_map: None,
             config,
+            pq_definitions_total: 0,
         };
         this.update_validators().await?;
         Ok(this)
+    }
+
+    /// Refuse every ERC-8519 keystore whose recorded ERC-8517 path is for another network or is
+    /// not a validator account. A pathless keystore records neither and is not refused here.
+    pub fn check_pq_network(&self, deposit_chain_id: u64) -> Result<(), String> {
+        for validator in self.validators.values() {
+            if let SigningMethod::LocalPqKeystore {
+                identity,
+                voting_keystore_path,
+                ..
+            } = validator.signing_method.as_ref()
+            {
+                identity.check_network(deposit_chain_id).map_err(|error| {
+                    format!("PQ keystore {voting_keystore_path:?} refused: {error}")
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// The count of enabled validators contained in `self`.
@@ -555,7 +740,10 @@ impl InitializedValidators {
 
     /// The total count of enabled and disabled validators contained in `self`.
     pub fn num_total(&self) -> usize {
-        self.definitions.as_slice().len()
+        self.definitions
+            .as_slice()
+            .len()
+            .saturating_add(self.pq_definitions_total)
     }
 
     /// Iterate through all voting public keys in `self` that should be used when querying for duties.
@@ -1294,8 +1482,7 @@ impl InitializedValidators {
                                     .filter(|l| l.file_existed())
                                     .map(|l| l.path().to_owned());
 
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(init.store_key(), init);
                                 info!(
                                     signing_method = "local_keystore",
                                     voting_pubkey = format!("{:?}", def.voting_public_key),
@@ -1336,8 +1523,7 @@ impl InitializedValidators {
                         .await
                         {
                             Ok(init) => {
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(init.store_key(), init);
 
                                 info!(
                                     signing_method = "remote_signer",
@@ -1459,5 +1645,217 @@ impl InitializedValidators {
     /// definition manually may result in inconsistencies.
     pub fn as_mut_slice_testing_only(&mut self) -> &mut [ValidatorDefinition] {
         self.definitions.as_mut_slice()
+    }
+}
+
+/// Loading of ERC-8519 keystores through discovery, with the keystore vectors of the ERC.
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+    use eth2_keystore::{PqAccountSeed, PqError};
+    use tempfile::TempDir;
+
+    const SCRYPT: &str = include_str!("pq_fixtures/erc8519-scrypt.json");
+    const PBKDF2: &str = include_str!("pq_fixtures/erc8519-pbkdf2.json");
+    const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
+    const PUBKEY: &str = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+    /// The account seed both vectors encrypt, ERC-8517 path `m/5326/3600/1/0/0`.
+    const ACCOUNT_SEED: [u8; 32] = [
+        0x78, 0x89, 0x72, 0x86, 0xa4, 0x17, 0x21, 0x6b, 0x2c, 0x8f, 0xed, 0x70, 0x23, 0x49, 0x67,
+        0x67, 0xbf, 0xf0, 0x3e, 0x25, 0xce, 0x19, 0x4c, 0x3c, 0x81, 0x23, 0xab, 0x1a, 0x93, 0xfe,
+        0xae, 0xd1,
+    ];
+
+    struct Dirs {
+        _root: TempDir,
+        validators: PathBuf,
+        secrets: PathBuf,
+    }
+
+    /// Lay out one keystore the way `eth2-val-tools pq-keys` does.
+    fn dirs(keystore: &str, password: Option<&str>) -> Dirs {
+        let root = tempfile::tempdir().unwrap();
+        let validators = root.path().join("keys");
+        let secrets = root.path().join("secrets");
+        let name = format!("0x{PUBKEY}");
+        fs::create_dir_all(validators.join(&name)).unwrap();
+        fs::create_dir_all(&secrets).unwrap();
+        fs::write(
+            validators.join(&name).join("voting-keystore.json"),
+            keystore,
+        )
+        .unwrap();
+        if let Some(password) = password {
+            fs::write(secrets.join(&name), password).unwrap();
+        }
+        Dirs {
+            _root: root,
+            validators,
+            secrets,
+        }
+    }
+
+    fn discover(dirs: &Dirs) -> PqValidatorDefinitions {
+        let mut definitions = PqValidatorDefinitions::open_or_default(&dirs.validators).unwrap();
+        definitions
+            .discover_local_keystores(&dirs.validators, &dirs.secrets)
+            .unwrap();
+        definitions
+    }
+
+    async fn load(dirs: &Dirs) -> Result<InitializedValidators, Error> {
+        let definitions = discover(dirs);
+        let mut validators = InitializedValidators::from_definitions(
+            ValidatorDefinitions::open_or_create(&dirs.validators).unwrap(),
+            dirs.validators.clone(),
+            Config::default(),
+        )
+        .await?;
+        validators.add_pq_validators(&definitions).await?;
+        Ok(validators)
+    }
+
+    fn mutate(json: &str, from: &str, to: &str) -> String {
+        assert_eq!(json.matches(from).count(), 1, "{from}");
+        json.replace(from, to)
+    }
+
+    fn refused_as_modified(result: Result<InitializedValidators, Error>) -> bool {
+        matches!(
+            result,
+            Err(Error::UnableToDecryptPqKeystore(
+                _,
+                PqError::InvalidPassword
+            ))
+        )
+    }
+
+    #[tokio::test]
+    async fn pq_keystores_of_both_kdfs_load_through_discovery() {
+        for keystore in [SCRYPT, PBKDF2] {
+            let dirs = dirs(keystore, Some(PASSWORD));
+
+            // The BLS discovery leaves a version 5 keystore alone.
+            let mut bls = ValidatorDefinitions::open_or_create(&dirs.validators).unwrap();
+            assert_eq!(
+                bls.discover_local_keystores(&dirs.validators, &dirs.secrets)
+                    .unwrap(),
+                0
+            );
+
+            let definitions = discover(&dirs);
+            assert_eq!(definitions.len(), 1);
+            definitions.save(&dirs.validators).unwrap();
+            let mut reopened = PqValidatorDefinitions::open_or_default(&dirs.validators).unwrap();
+            assert!(reopened.as_slice() == definitions.as_slice());
+            // A known keystore is not defined twice.
+            assert_eq!(
+                reopened
+                    .discover_local_keystores(&dirs.validators, &dirs.secrets)
+                    .unwrap(),
+                0
+            );
+
+            let validators = load(&dirs).await.unwrap();
+            assert_eq!(validators.num_enabled(), 1);
+            assert_eq!(validators.num_total(), 1);
+            let store_key = *validators.iter_voting_pubkeys().next().unwrap();
+            let expected =
+                PqSeeds::from_validator_account_seed(&PqAccountSeed::from_bytes(ACCOUNT_SEED))
+                    .unwrap();
+            match validators.signing_method(&store_key).unwrap().as_ref() {
+                SigningMethod::LocalPqKeystore {
+                    identity, seeds, ..
+                } => {
+                    assert_eq!(identity.store_key(), store_key);
+                    assert_eq!(
+                        identity.xmss_public_key().to_string(),
+                        format!("0x{PUBKEY}")
+                    );
+                    assert_eq!(identity.account_index(), Some(0));
+                    assert_eq!(seeds.xmss_seed(), expected.xmss_seed());
+                    assert_eq!(seeds.vrf_seed(), expected.vrf_seed());
+                }
+                _ => panic!("expected a PQ keystore signing method"),
+            }
+
+            // The vectors are for chain ID 1.
+            validators.check_pq_network(1).unwrap();
+            assert!(validators.check_pq_network(3_151_908).is_err());
+
+            // The keystore stays locked while it is loaded.
+            assert!(matches!(load(&dirs).await, Err(Error::Lockfile(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn pq_keystores_with_a_wrong_password_or_modified_secret_are_refused() {
+        assert!(refused_as_modified(
+            load(&dirs(PBKDF2, Some("not the password"))).await
+        ));
+        let cipher = "8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8";
+        let modified = mutate(PBKDF2, cipher, &cipher.replacen("8e", "8f", 1));
+        assert!(refused_as_modified(
+            load(&dirs(&modified, Some(PASSWORD))).await
+        ));
+        assert!(matches!(
+            load(&dirs(PBKDF2, None)).await,
+            Err(Error::MissingPqKeystorePassword(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn pq_keystores_with_another_identity_role_or_path_are_refused() {
+        // The keystore file is swapped for one naming another public key after its definition
+        // was written.
+        let dirs_swapped = dirs(PBKDF2, Some(PASSWORD));
+        let definitions = discover(&dirs_swapped);
+        let other = mutate(PBKDF2, PUBKEY, &PUBKEY.replacen("90", "91", 1));
+        fs::write(&definitions.as_slice()[0].voting_keystore_path, other).unwrap();
+        let mut validators = InitializedValidators::from_definitions(
+            ValidatorDefinitions::open_or_create(&dirs_swapped.validators).unwrap(),
+            dirs_swapped.validators.clone(),
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            validators.add_pq_validators(&definitions).await,
+            Err(Error::PqPublicKeyMismatch { .. })
+        ));
+        assert_eq!(validators.num_enabled(), 0);
+
+        // A builder account decrypts, since the path is not covered by the checksum, and is
+        // refused by the role check.
+        let builder = mutate(PBKDF2, "m/5326/3600/1/0/0", "m/5326/3600/1/1/0");
+        let validators = load(&dirs(&builder, Some(PASSWORD))).await.unwrap();
+        assert!(validators.check_pq_network(1).is_err());
+
+        // Paths that are not ERC-8517 account paths are not valid keystores: discovery skips
+        // them, and a definition that names one fails to load.
+        for path in ["m/12381/3600/0/0/0", "m/5326/3600/1/0", "m/5326/3600/0/0/0"] {
+            let invalid = mutate(PBKDF2, "m/5326/3600/1/0/0", path);
+            let dirs_invalid = dirs(&invalid, Some(PASSWORD));
+            assert!(discover(&dirs_invalid).is_empty(), "{path}");
+            let mut definitions = discover(&dirs_swapped).as_slice().to_vec();
+            definitions[0].voting_keystore_path = dirs_invalid
+                .validators
+                .join(format!("0x{PUBKEY}"))
+                .join("voting-keystore.json");
+            let mut validators = InitializedValidators::from_definitions(
+                ValidatorDefinitions::open_or_create(&dirs_invalid.validators).unwrap(),
+                dirs_invalid.validators.clone(),
+                Config::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    validators.add_pq_validators(&definitions.into()).await,
+                    Err(Error::UnableToParsePqKeystore(..))
+                ),
+                "{path}"
+            );
+        }
     }
 }

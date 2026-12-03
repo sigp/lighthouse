@@ -8,7 +8,8 @@ use tokio::{
 use types::Hash256;
 
 pub(crate) const RECORD_SIZE: usize = 32 + 4 + VRF_TREE_DEPTH * 32;
-const MAX_DOWNLOAD: usize = RECORD_SIZE * 10_000;
+// A lookup by registered root reads the whole artifact. pq-devnet-2 has 65,536 validators.
+const MAX_DOWNLOAD: usize = RECORD_SIZE * 65_536;
 
 pub(crate) struct Record {
     pub root: Hash256,
@@ -41,7 +42,10 @@ impl Record {
     }
 }
 
-pub(crate) fn derivation_index(path: Option<&str>) -> Result<Option<u32>, String> {
+/// The artifact index of a legacy BLS keystore, from its EIP-2334 path.
+///
+/// An ERC-8519 keystore takes its index from its typed ERC-8517 path instead.
+pub(crate) fn legacy_derivation_index(path: Option<&str>) -> Result<Option<u32>, String> {
     let Some(path) = path.filter(|path| !path.is_empty()) else {
         // eth2-val-tools intentionally emits empty paths for its generated devnet keystores.
         return Ok(None);
@@ -347,15 +351,18 @@ mod tests {
 
     #[test]
     fn maps_only_voting_keystore_paths() {
-        assert_eq!(derivation_index(Some("m/12381/3600/5/0/0")), Ok(Some(5)));
-        assert_eq!(derivation_index(None), Ok(None));
-        assert_eq!(derivation_index(Some("")), Ok(None));
+        assert_eq!(
+            legacy_derivation_index(Some("m/12381/3600/5/0/0")),
+            Ok(Some(5))
+        );
+        assert_eq!(legacy_derivation_index(None), Ok(None));
+        assert_eq!(legacy_derivation_index(Some("")), Ok(None));
         for bad in [
             Some("m/12381/3600/5/0"),
             Some("m/12381/3600/-1/0/0"),
             Some("m/12381/3600/4294967296/0/0"),
         ] {
-            assert!(derivation_index(bad).is_err());
+            assert!(legacy_derivation_index(bad).is_err());
         }
     }
 

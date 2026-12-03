@@ -4,11 +4,11 @@ use super::{
     xmss_cache::{CacheLoader, CachedSigner},
     xmss_cache_source::{self, RegisteredKey, Registry},
 };
-use bls::{Keypair, PublicKeyBytes};
+use bls::PublicKeyBytes;
 use futures::{Stream, StreamExt, stream};
-use genesis::pq::{POPULATED_LEAVES, VrfTree};
+use genesis::pq::{POPULATED_LEAVES, VrfTree, legacy_vrf_seed_from_bls, legacy_xmss_seed_from_bls};
 use parking_lot::Mutex;
-use signing_method::SigningMethod;
+use signing_method::{PqSeeds, PqValidatorIdentity, SigningMethod};
 use slot_clock::SlotClock;
 use state_processing::pq;
 use std::collections::HashMap;
@@ -81,9 +81,73 @@ enum KeyLoadOutcome {
     Failed,
 }
 
+/// The PQ material of a local signing method.
+struct LocalPq {
+    seeds: Arc<PqSeeds>,
+    /// The identity an ERC-8519 keystore claims. `None` for the legacy BLS derivation, whose
+    /// identity is whatever its derived seed generates.
+    identity: Option<PqValidatorIdentity>,
+    /// The position of the key's records in the `.vrf` and `.xmss` artifacts of its mnemonic.
+    /// It is an account index, never a validator index. `None` selects the lookup by registered
+    /// identity.
+    artifact_index: Option<u32>,
+}
+
+impl LocalPq {
+    fn new(
+        pubkey: PublicKeyBytes,
+        signing_method: &SigningMethod,
+        deposit_chain_id: u64,
+    ) -> Result<Self, Error> {
+        match signing_method {
+            SigningMethod::LocalPqKeystore {
+                identity, seeds, ..
+            } => {
+                identity
+                    .check_network(deposit_chain_id)
+                    .map_err(|error| Error::Middleware(format!("PQ keystore refused: {error}")))?;
+                if identity.store_key() != pubkey {
+                    return Err(Error::UnknownPubkey(pubkey));
+                }
+                Ok(Self {
+                    seeds: Arc::clone(seeds),
+                    identity: Some(*identity),
+                    artifact_index: identity.account_index(),
+                })
+            }
+            // The pq-devnet-1 derivation from a BLS keystore. Kept for interop genesis and test
+            // harnesses that start from BLS keypairs.
+            SigningMethod::LocalKeystore {
+                voting_keypair,
+                voting_keystore,
+                ..
+            } => Ok(Self {
+                seeds: Arc::new(PqSeeds::new(
+                    legacy_xmss_seed_from_bls(&voting_keypair.sk),
+                    Some(legacy_vrf_seed_from_bls(&voting_keypair.sk)),
+                )),
+                identity: None,
+                artifact_index: vrf_state::legacy_derivation_index(
+                    voting_keystore.path().as_deref(),
+                )
+                .unwrap_or_else(|error| {
+                    debug!(?pubkey, %error, "Looking up PQ artifacts by registered identity");
+                    None
+                }),
+            }),
+            SigningMethod::Web3Signer { .. } => Err(Error::Middleware(
+                "PQ supports local validator keystores only".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Key {
     xmss: OnceLock<CachedSigner>,
+    /// The XMSS identity, set once the key generated from the seed has been checked against
+    /// the keystore. Duties resolve the validator through this value only.
+    verified_public_key: OnceLock<XmssPublicKey>,
     xmss_ready: AtomicBool,
     prepared_window: Mutex<Option<PreparationWindow>>,
     vrf: OnceCell<VrfTree>,
@@ -94,6 +158,25 @@ struct Key {
 }
 
 impl Key {
+    /// Return the signer, creating it with `load` on first use, after checking that its public
+    /// key is the identity the keystore claims. A mismatch refuses the key for good: it is
+    /// never marked ready, never resolves duties and never signs.
+    fn verified_signer(
+        &self,
+        identity: Option<PqValidatorIdentity>,
+        load: impl FnOnce() -> CachedSigner,
+    ) -> Result<&CachedSigner, Error> {
+        let signer = self.xmss.get_or_init(load);
+        let derived = signer.key.public_key();
+        if let Some(identity) = identity {
+            identity
+                .check_derived_public_key(derived)
+                .map_err(|error| Error::Middleware(format!("PQ keystore refused: {error}")))?;
+        }
+        let _ = self.verified_public_key.set(derived);
+        Ok(signer)
+    }
+
     fn mark_xmss_ready(&self, keys_changed: &Notify) {
         if !self.xmss_ready.swap(true, Ordering::Relaxed) {
             keys_changed.notify_one();
@@ -172,7 +255,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         &self,
         pubkey: PublicKeyBytes,
         signing_method: Arc<SigningMethod>,
-        work: impl FnOnce(&Key, &Keypair) -> Result<R, Error> + Send + 'static,
+        work: impl FnOnce(&Key, &LocalPq) -> Result<R, Error> + Send + 'static,
     ) -> Result<R, Error> {
         self.with_local_pq_key_at(pubkey, signing_method, None, work)
             .await
@@ -183,16 +266,12 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         pubkey: PublicKeyBytes,
         signing_method: Arc<SigningMethod>,
         validity: Option<DutyValidity>,
-        work: impl FnOnce(&Key, &Keypair) -> Result<R, Error> + Send + 'static,
+        work: impl FnOnce(&Key, &LocalPq) -> Result<R, Error> + Send + 'static,
     ) -> Result<R, Error> {
         if let Some(validity) = validity {
             validity.check(&self.slot_clock)?;
         }
-        if !matches!(&*signing_method, SigningMethod::LocalKeystore { .. }) {
-            return Err(Error::Middleware(
-                "PQ supports local validator keystores only".into(),
-            ));
-        }
+        let local = LocalPq::new(pubkey, &signing_method, self.spec.deposit_chain_id)?;
         let key = self
             .pq_keys
             .entries
@@ -231,11 +310,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                     if let Some(validity) = validity {
                         validity.check(&clock)?;
                     }
-                    let SigningMethod::LocalKeystore { voting_keypair, .. } = &*signing_method
-                    else {
-                        return Err(Error::UnknownPubkey(pubkey));
-                    };
-                    work(&key, voting_keypair)
+                    work(&key, &local)
                 },
                 "pq_validator_key",
             )
@@ -267,11 +342,11 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         ) {
             let dir = cache_dir.clone();
             let loader = self
-                .with_local_pq_key(pubkey, Arc::clone(&signing_method), move |key, bls| {
+                .with_local_pq_key(pubkey, Arc::clone(&signing_method), move |key, local| {
                     if key.xmss.get().is_some() {
                         return Ok(None);
                     }
-                    match CacheLoader::open(&bls.sk, pubkey, dir.as_deref()) {
+                    match CacheLoader::open(local.seeds.xmss_seed(), pubkey, dir.as_deref()) {
                         Ok(signer) => {
                             let _ = key.xmss.set(signer);
                             Ok(None)
@@ -281,20 +356,26 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 })
                 .await?;
             let mut imported = None;
-            if let Some(loader) = &loader
-                && let SigningMethod::LocalKeystore {
-                    voting_keystore, ..
-                } = &*signing_method
-            {
-                let index = vrf_state::derivation_index(voting_keystore.path().as_deref())
-                    .unwrap_or_else(|error| {
-                        debug!(?pubkey, %error, "Looking up PQ XMSS cache by registered identity");
-                        None
-                    });
+            if let Some(loader) = &loader {
+                let local = LocalPq::new(pubkey, &signing_method, self.spec.deposit_chain_id)?;
+                let index = local.artifact_index;
                 if let Some(key) = loader
                     .public_parameter()
                     .and_then(|parameter| registry.identify(parameter))
                 {
+                    // The registry entry was selected by the seed's own public parameter. A
+                    // keystore that claims a different key for that seed is refused here,
+                    // before any artifact is fetched for it.
+                    if let Some(identity) = local.identity
+                        && identity.xmss_public_key() != key.public_key
+                    {
+                        return Err(Error::Middleware(format!(
+                            "PQ keystore refused: its public key {} is not the key {} registered \
+                             at genesis for its seed",
+                            identity.xmss_public_key(),
+                            key.public_key
+                        )));
+                    }
                     let vrf_source = self.pq_keys.source.as_ref().ok().and_then(Option::as_ref);
                     match source.fetch(key, index, vrf_source).await {
                         Ok(record) => imported = Some(record),
@@ -316,11 +397,11 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         };
 
         let keys_changed = Arc::clone(&self.pq_keys.xmss_keys_changed);
-        self.with_local_pq_key(pubkey, signing_method, move |key, bls| {
-            let signer = key.xmss.get_or_init(|| match loader {
+        self.with_local_pq_key(pubkey, signing_method, move |key, local| {
+            let signer = key.verified_signer(local.identity, || match loader {
                 Some(loader) => loader.finish(pubkey, imported),
-                None => CachedSigner::load(&bls.sk, pubkey, cache_dir.as_deref()),
-            });
+                None => CachedSigner::load(local.seeds.xmss_seed(), pubkey, cache_dir.as_deref()),
+            })?;
             for leaf in PreparationWindow::new::<E>(slot)?.current() {
                 signer.key.prepare(leaf).map_err(pq_leaf_error)?;
             }
@@ -567,9 +648,9 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .entries
             .lock()
             .get(pubkey)?
-            .xmss
+            .verified_public_key
             .get()
-            .map(|signer| signer.key.public_key())
+            .copied()
     }
 
     pub(super) fn has_pq_vrf_root(&self, pubkey: &PublicKeyBytes) -> bool {
@@ -771,20 +852,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .map_err(|error| Error::Middleware(error.clone()))?
             .as_ref()
             .ok_or_else(|| Error::Middleware("PQ proposals require --vrf-state-url".into()))?;
-        let SigningMethod::LocalKeystore {
-            voting_keystore, ..
-        } = &*signing_method
-        else {
-            return Err(Error::Middleware(
-                "PQ VRF requires a local voting keystore".into(),
-            ));
-        };
-        let index = vrf_state::derivation_index(voting_keystore.path().as_deref()).unwrap_or_else(
-            |error| {
-                debug!(?pubkey, %error, "Looking up PQ VRF state by registered root");
-                None
-            },
-        );
+        let index =
+            LocalPq::new(pubkey, &signing_method, self.spec.deposit_chain_id)?.artifact_index;
         let key = self
             .pq_keys
             .entries
@@ -870,11 +939,15 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         validity: Option<DutyValidity>,
     ) -> Result<VrfTree, Error> {
         let record = Record::decode(bytes, root).map_err(Error::Middleware)?;
-        self.with_local_pq_key_at(pubkey, signing_method, validity, move |_, bls| {
+        self.with_local_pq_key_at(pubkey, signing_method, validity, move |_, local| {
             let _maintenance = maintenance;
             let started = Instant::now();
             info!(?pubkey, "Computing PQ RANDAO VRF subtree");
-            let tree = VrfTree::from_slot_zero_state(&bls.sk, record.root, &record.branch)
+            let seed = local
+                .seeds
+                .vrf_seed()
+                .ok_or_else(|| Error::Middleware("PQ key has no VRF seed".into()))?;
+            let tree = VrfTree::from_slot_zero_state(seed, record.root, &record.branch)
                 .map_err(|error| Error::Middleware(error.into()))?;
             info!(
                 ?pubkey,
@@ -928,8 +1001,14 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let cache_dir = self.pq_keys.xmss_cache_dir.clone();
         let keys_changed = Arc::clone(&self.pq_keys.xmss_keys_changed);
         let clock = self.slot_clock.clone();
-        self.with_local_pq_key_at(pubkey, signing_method, Some(validity), move |key, bls| {
+        self.with_local_pq_key_at(pubkey, signing_method, Some(validity), move |key, local| {
             validity.check(&clock)?;
+            // An identity that already failed verification must not reserve a leaf.
+            if let (Some(identity), Some(signer)) = (local.identity, key.xmss.get()) {
+                identity
+                    .check_derived_public_key(signer.key.public_key())
+                    .map_err(|error| Error::Middleware(format!("PQ keystore refused: {error}")))?;
+            }
             // Commit before touching the signer. A cancellation or failure after this
             // point still reserves the leaf, and only the identical message may retry.
             slashing_protection
@@ -947,9 +1026,9 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 })
                 .map_err(Error::Slashable)?;
 
-            let signer = key
-                .xmss
-                .get_or_init(|| CachedSigner::load(&bls.sk, pubkey, cache_dir.as_deref()));
+            let signer = key.verified_signer(local.identity, || {
+                CachedSigner::load(local.seeds.xmss_seed(), pubkey, cache_dir.as_deref())
+            })?;
             validity.check(&clock)?;
             let _timer = validator_metrics::start_timer(&validator_metrics::PQ_XMSS_SIGN_SECONDS);
             let result = signer.key.sign(&signing_root.0, leaf);
@@ -1132,6 +1211,159 @@ mod tests {
             previous
                 .leaves()
                 .any(|leaf| leaf == current.attestation_tree)
+        );
+    }
+}
+
+/// The check values published with the pq-devnet-2 notes for the ethereum-package default
+/// mnemonic on network 3151908. They need real leanXMSS and a 2^20-leaf VRF tree, so they run in
+/// release builds only.
+#[cfg(all(test, not(debug_assertions)))]
+mod published_vectors {
+    use super::*;
+    use eth2_keystore::{PqAccountPath, PqAccountSeed, PqRole};
+    use signing_method::PqIdentityError;
+    use xmss::XmssSecretKey;
+
+    /// The BIP-39 seed, with an empty passphrase, of the ethereum-package default mnemonic
+    /// "giant issue aisle success illegal bike spike question tent bar rely arctic volcano long
+    /// crawl hungry vocal artwork sniff fantasy very lucky have athlete".
+    const BIP39_SEED: [u8; 64] = [
+        0x9f, 0xe2, 0x0b, 0x57, 0xa5, 0xc9, 0x1b, 0x2a, 0xd0, 0x48, 0xd7, 0xd3, 0xf8, 0x17, 0x7f,
+        0x49, 0x0e, 0x7c, 0x3f, 0x5d, 0x90, 0x39, 0xb1, 0x13, 0xb6, 0xcf, 0x4a, 0x01, 0x44, 0x64,
+        0x70, 0xc6, 0x2c, 0x11, 0x10, 0xf7, 0x4e, 0x09, 0xa3, 0x8b, 0x8e, 0xca, 0x47, 0xd9, 0x0e,
+        0x0f, 0x9d, 0x5e, 0xf8, 0xf0, 0xc8, 0x2b, 0x47, 0x75, 0xa0, 0x16, 0x8d, 0x96, 0xdb, 0xf6,
+        0x59, 0x88, 0x5d, 0x5b,
+    ];
+    const NETWORK_ID: u64 = 3_151_908;
+    /// The first two records of
+    /// `https://pq-keys.ethpandaops.io/public/v2/kurtosis/1000/04b1a557269e5e1b-3151908-validator.vrf`.
+    const VRF_RECORDS: &[u8] = include_bytes!("pq_vectors/kurtosis-3151908-validator.vrf.head");
+    /// (account, leanXMSS public key, VRF root)
+    const ACCOUNTS: [(u64, &str, &str); 2] = [
+        (
+            0,
+            "7af1834ab2c0d654f5f7a262e1c7d1422a57718cb03a1a437072a22087d08da1",
+            "6f3f2b849d7f825151764bf862b1b132b80cd2b6e38b7024002c1a23aeb4c9d6",
+        ),
+        (
+            1,
+            "dbd6d5a5e0ac91de2d96f48d3b0a4811dc549e671386e6854f6d8ca73e912ba4",
+            "57f59083c25b4e982c4641a897472105cac37f1b2ac6dc3445e17ae707a7353a",
+        ),
+    ];
+
+    fn bytes32(hex: &str) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        bytes
+    }
+
+    fn seeds(account: u64) -> (PqValidatorIdentity, PqSeeds) {
+        let (_, public_key, _) = ACCOUNTS[account as usize];
+        let path = PqAccountPath::new(NETWORK_ID, PqRole::Validator, account).unwrap();
+        let account_seed = PqAccountSeed::derive(&BIP39_SEED, &path).unwrap();
+        (
+            PqValidatorIdentity::new(XmssPublicKey::from(bytes32(public_key)), Some(path)),
+            PqSeeds::from_validator_account_seed(&account_seed).unwrap(),
+        )
+    }
+
+    fn record(account: u64) -> vrf_state::Record {
+        let (_, _, root) = ACCOUNTS[account as usize];
+        let start = account as usize * vrf_state::RECORD_SIZE;
+        vrf_state::Record::decode(
+            &VRF_RECORDS[start..start + vrf_state::RECORD_SIZE],
+            Hash256::from(bytes32(root)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn default_mnemonic_accounts_match_the_published_xmss_keys_and_vrf_roots() {
+        if xmss::FAKE_CRYPTO {
+            return;
+        }
+        for (account, _, root) in ACCOUNTS {
+            let (identity, seeds) = seeds(account);
+            assert_eq!(identity.account_index(), Some(account as u32));
+            identity.check_network(NETWORK_ID).unwrap();
+            let derived = XmssSecretKey::from_seed(seeds.xmss_seed()).public_key();
+            identity.check_derived_public_key(derived).unwrap();
+
+            let record = record(account);
+            let tree = VrfTree::from_slot_zero_state(
+                seeds.vrf_seed().unwrap(),
+                record.root,
+                &record.branch,
+            )
+            .unwrap();
+            assert_eq!(tree.root(), Hash256::from(bytes32(root)));
+        }
+    }
+
+    #[test]
+    fn a_seed_is_refused_for_another_identity_network_or_vrf_record() {
+        if xmss::FAKE_CRYPTO {
+            return;
+        }
+        let (identity, seeds_zero) = seeds(0);
+        let (other, seeds_one) = seeds(1);
+
+        // The key generated from account 1 is not the identity of account 0.
+        let key = Key::default();
+        let store_key = identity.store_key();
+        let refused = key.verified_signer(Some(identity), || {
+            CachedSigner::load(seeds_one.xmss_seed(), store_key, None)
+        });
+        assert!(refused.is_err());
+        assert!(key.verified_public_key.get().is_none());
+        assert!(!key.xmss_ready.load(Ordering::Relaxed));
+        // The refusal is permanent: the mismatched signer stays in place.
+        assert!(
+            key.verified_signer(Some(identity), || unreachable!())
+                .is_err()
+        );
+
+        let key = Key::default();
+        let accepted = key
+            .verified_signer(Some(other), || {
+                CachedSigner::load(seeds_one.xmss_seed(), other.store_key(), None)
+            })
+            .unwrap();
+        assert_eq!(accepted.key.public_key(), other.xmss_public_key());
+        assert_eq!(
+            key.verified_public_key.get(),
+            Some(&other.xmss_public_key())
+        );
+
+        assert_eq!(
+            identity.check_network(1),
+            Err(PqIdentityError::WrongNetwork {
+                keystore: NETWORK_ID,
+                network: 1
+            })
+        );
+
+        // The VRF state of account 1 does not join the tree of account 0, and a record is
+        // refused for any root other than the registered one.
+        let wrong = record(1);
+        assert!(
+            VrfTree::from_slot_zero_state(
+                seeds_zero.vrf_seed().unwrap(),
+                wrong.root,
+                &wrong.branch
+            )
+            .is_err()
+        );
+        assert!(
+            vrf_state::Record::decode(
+                &VRF_RECORDS[..vrf_state::RECORD_SIZE],
+                Hash256::from(bytes32(ACCOUNTS[1].2)),
+            )
+            .is_err()
         );
     }
 }

@@ -1,0 +1,216 @@
+//! The file format that defines validators loaded from ERC-8519 keystores.
+//!
+//! These validators have a leanXMSS identity and no BLS key, so they cannot be described by
+//! `validator_definitions.yml`, whose key is a BLS public key. They are kept in a file of their
+//! own with the same role: the source of truth for which post-quantum validators the validator
+//! client should load.
+
+use crate::validator_definitions::{Error, recursively_find_voting_keystores};
+use crate::write_file_via_temporary;
+use eth2_keystore::{PqKeystore, keystore_version, pq::PQ_KEYSTORE_VERSION};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, File, create_dir_all};
+use std::path::{Path, PathBuf};
+use tracing::error;
+use types::{Address, XmssPublicKey, graffiti::GraffitiString};
+use zeroize::Zeroizing;
+
+/// The file name for the serialized `PqValidatorDefinitions` struct.
+pub const PQ_CONFIG_FILENAME: &str = "pq_validator_definitions.yml";
+
+/// The temporary file used to update `PQ_CONFIG_FILENAME` atomically.
+pub const PQ_CONFIG_TEMP_FILENAME: &str = ".pq_validator_definitions.yml.tmp";
+
+/// A validator defined by an ERC-8519 keystore on the local filesystem.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct PqValidatorDefinition {
+    pub enabled: bool,
+    /// The leanXMSS public key recorded by the keystore. It is a claim until the validator
+    /// client has generated the key from the decrypted seed.
+    pub xmss_public_key: XmssPublicKey,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graffiti: Option<GraffitiString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_fee_recipient: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_proposals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_boost_factor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_builder_proposals: Option<bool>,
+    pub voting_keystore_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voting_keystore_password_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voting_keystore_password: Option<Zeroizing<String>>,
+}
+
+/// The validators loaded from ERC-8519 keystores by this validator client.
+#[derive(Default, Serialize, Deserialize)]
+pub struct PqValidatorDefinitions(Vec<PqValidatorDefinition>);
+
+impl From<Vec<PqValidatorDefinition>> for PqValidatorDefinitions {
+    fn from(vec: Vec<PqValidatorDefinition>) -> Self {
+        Self(vec)
+    }
+}
+
+impl PqValidatorDefinitions {
+    /// Open the file in `validators_dir`. A missing file is an empty list and is not created
+    /// until there is something to save, so a directory of BLS validators is left untouched.
+    pub fn open_or_default<P: AsRef<Path>>(validators_dir: P) -> Result<Self, Error> {
+        let config_path = validators_dir.as_ref().join(PQ_CONFIG_FILENAME);
+        if !config_path.exists() {
+            return Ok(Self::default());
+        }
+        let file = File::options()
+            .read(true)
+            .create_new(false)
+            .open(config_path)
+            .map_err(Error::UnableToOpenFile)?;
+        yaml_serde::from_reader(file).map_err(Error::UnableToParseFile)
+    }
+
+    /// Search `validators_dir` recursively and add every version 5 voting keystore that is not
+    /// yet defined. Keystores of other versions are left to `ValidatorDefinitions`.
+    ///
+    /// The password of a keystore is expected at `secrets_dir/0x<pubkey>`, the layout
+    /// `eth2-val-tools pq-keys` writes.
+    ///
+    /// Returns the count of new definitions. A keystore that cannot be parsed is logged and
+    /// skipped.
+    pub fn discover_local_keystores<P: AsRef<Path>>(
+        &mut self,
+        validators_dir: P,
+        secrets_dir: P,
+    ) -> Result<usize, Error> {
+        let mut keystore_paths = vec![];
+        recursively_find_voting_keystores(validators_dir, &mut keystore_paths)
+            .map_err(Error::UnableToSearchForKeystores)?;
+        // A deterministic order keeps the definitions file stable between runs.
+        keystore_paths.sort();
+
+        let known_paths: HashSet<PathBuf> = self
+            .0
+            .iter()
+            .map(|def| def.voting_keystore_path.clone())
+            .collect();
+        let mut known_pubkeys: HashSet<XmssPublicKey> =
+            self.0.iter().map(|def| def.xmss_public_key).collect();
+
+        let mut new_defs = vec![];
+        for voting_keystore_path in keystore_paths {
+            if known_paths.contains(&voting_keystore_path) {
+                continue;
+            }
+            let Ok(json) = fs::read_to_string(&voting_keystore_path) else {
+                // The BLS discovery reports an unreadable file.
+                continue;
+            };
+            if keystore_version(&json) != Some(PQ_KEYSTORE_VERSION) {
+                continue;
+            }
+            let keystore = match PqKeystore::from_json_str(&json) {
+                Ok(keystore) => keystore,
+                Err(error) => {
+                    error!(
+                        ?error,
+                        keystore = ?voting_keystore_path,
+                        "Unable to read PQ validator keystore"
+                    );
+                    continue;
+                }
+            };
+            let xmss_public_key = XmssPublicKey::from(*keystore.pubkey());
+            if !known_pubkeys.insert(xmss_public_key) {
+                error!(
+                    keystore = ?voting_keystore_path,
+                    %xmss_public_key,
+                    "Ignoring a second PQ keystore for the same public key"
+                );
+                continue;
+            }
+            let voting_keystore_password_path = Some(default_pq_keystore_password_path(
+                &keystore,
+                secrets_dir.as_ref(),
+            ))
+            .filter(|path| path.exists());
+            new_defs.push(PqValidatorDefinition {
+                enabled: true,
+                xmss_public_key,
+                description: keystore.description().unwrap_or("").to_string(),
+                graffiti: None,
+                suggested_fee_recipient: None,
+                gas_limit: None,
+                builder_proposals: None,
+                builder_boost_factor: None,
+                prefer_builder_proposals: None,
+                voting_keystore_path,
+                voting_keystore_password_path,
+                voting_keystore_password: None,
+            });
+        }
+
+        let new_defs_count = new_defs.len();
+        self.0.append(&mut new_defs);
+        Ok(new_defs_count)
+    }
+
+    /// Write `self` atomically to `PQ_CONFIG_FILENAME` in `validators_dir`.
+    pub fn save<P: AsRef<Path>>(&self, validators_dir: P) -> Result<(), Error> {
+        create_dir_all(validators_dir.as_ref()).map_err(|_| {
+            Error::UnableToCreateValidatorDir(PathBuf::from(validators_dir.as_ref()))
+        })?;
+        let config_path = validators_dir.as_ref().join(PQ_CONFIG_FILENAME);
+        let temp_path = validators_dir.as_ref().join(PQ_CONFIG_TEMP_FILENAME);
+        let mut bytes = vec![];
+        yaml_serde::to_writer(&mut bytes, self).map_err(Error::UnableToEncodeFile)?;
+        write_file_via_temporary(&config_path, &temp_path, &bytes)
+            .map_err(Error::UnableToWriteFile)?;
+        Ok(())
+    }
+
+    pub fn as_slice(&self) -> &[PqValidatorDefinition] {
+        self.0.as_slice()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The enabled validators that have no fee recipient of their own.
+    pub fn missing_fee_recipients(&self) -> Vec<XmssPublicKey> {
+        self.0
+            .iter()
+            .filter(|def| def.enabled && def.suggested_fee_recipient.is_none())
+            .map(|def| def.xmss_public_key)
+            .collect()
+    }
+}
+
+/// The default password path of an ERC-8519 keystore: `secrets_dir/0x<pubkey>`.
+pub fn default_pq_keystore_password_path<P: AsRef<Path>>(
+    keystore: &PqKeystore,
+    secrets_dir: P,
+) -> PathBuf {
+    secrets_dir
+        .as_ref()
+        .join(format!("0x{}", hex_lower(keystore.pubkey())))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}

@@ -12,6 +12,7 @@ use sensitive_url::SensitiveUrl;
 use slashing_protection::{SLASHING_PROTECTION_FILENAME, SlashingDatabase};
 use tokio::sync::Mutex;
 
+use account_utils::pq_validator_definitions::PqValidatorDefinitions;
 use account_utils::validator_definitions::ValidatorDefinitions;
 use beacon_node_fallback::{
     BeaconNodeFallback, CandidateBeaconNode,
@@ -204,7 +205,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         // Check for all validators' fee recipient
         validator_defs.check_all_fee_recipients(config.validator_store.fee_recipient)?;
 
-        let validators = InitializedValidators::from_definitions(
+        let mut validators = InitializedValidators::from_definitions(
             validator_defs,
             config.validator_dir.clone(),
             config.initialized_validators.clone(),
@@ -220,6 +221,46 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                         format!("Unable to initialize validators: {:?}", err)}
                 }
             })?;
+
+        // Validators defined by ERC-8519 keystores have no BLS key and their own definitions
+        // file. The same directory search finds them, by keystore version.
+        let mut pq_validator_defs = PqValidatorDefinitions::open_or_default(&config.validator_dir)
+            .map_err(|e| format!("Unable to open PQ validator definitions: {:?}", e))?;
+        if !config.disable_auto_discover {
+            let new_pq_validators = pq_validator_defs
+                .discover_local_keystores(&config.validator_dir, &config.secrets_dir)
+                .map_err(|e| format!("Unable to discover local PQ validator keystores: {:?}", e))?;
+            if new_pq_validators > 0 {
+                pq_validator_defs
+                    .save(&config.validator_dir)
+                    .map_err(|e| format!("Unable to save PQ validator definitions: {:?}", e))?;
+            }
+            info!(new_pq_validators, "Completed PQ validator discovery");
+        }
+        if !pq_validator_defs.is_empty() {
+            if !context.eth2_config.spec.is_pq_scheduled() {
+                return Err(
+                    "ERC-8519 keystores were found, but this network does not schedule the PQ fork"
+                        .to_string(),
+                );
+            }
+            let missing = pq_validator_defs.missing_fee_recipients();
+            if config.validator_store.fee_recipient.is_none() && !missing.is_empty() {
+                return Err(format!(
+                    "{} PQ validator(s) are missing a `suggested_fee_recipient`, the first is {}. \
+                     Add one in `pq_validator_definitions.yml` or supply \
+                     --suggested-fee-recipient.",
+                    missing.len(),
+                    missing.first().map(ToString::to_string).unwrap_or_default(),
+                ));
+            }
+            validators
+                .add_pq_validators(&pq_validator_defs)
+                .await
+                .map_err(|e| format!("Unable to initialize PQ validators: {:?}", e))?;
+            // A keystore derived for another network or role must never reach a duty.
+            validators.check_pq_network(context.eth2_config.spec.deposit_chain_id)?;
+        }
 
         let voting_pubkeys: Vec<_> = validators.iter_voting_pubkeys().collect();
 

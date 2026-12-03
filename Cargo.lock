@@ -4917,6 +4917,7 @@ dependencies = [
  "tree_hash",
  "types",
  "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -5809,6 +5810,7 @@ dependencies = [
  "bls",
  "eth2_keystore",
  "filesystem",
+ "futures",
  "lockfile",
  "metrics",
  "p12-keystore",
@@ -5819,6 +5821,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signing_method",
+ "tempfile",
  "tokio",
  "tracing",
  "types",
@@ -6861,6 +6864,7 @@ dependencies = [
  "either",
  "environment",
  "eth2",
+ "eth2_keystore",
  "futures",
  "genesis",
  "initialized_validators",
@@ -9923,6 +9927,7 @@ dependencies = [
  "types",
  "url",
  "validator_metrics",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,8 +1,7 @@
 //! On-disk accelerator for local XMSS signing trees. Leaf reservations are in slashing protection.
 
 use super::xmss_cache_source::ImportedCache;
-use bls::{PublicKeyBytes, SecretKey};
-use genesis::pq::xmss_seed_from_bls;
+use bls::PublicKeyBytes;
 use parking_lot::Mutex;
 use ring::hmac;
 use std::{
@@ -36,8 +35,13 @@ struct DiskCache {
 }
 
 impl CachedSigner {
-    pub(super) fn load(bls_key: &SecretKey, pubkey: PublicKeyBytes, dir: Option<&Path>) -> Self {
-        match CacheLoader::open(bls_key, pubkey, dir) {
+    /// `seed` is the leanXMSS seed. `pubkey` names the validator in logs and cache file names.
+    pub(super) fn load(
+        seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
+        pubkey: PublicKeyBytes,
+        dir: Option<&Path>,
+    ) -> Self {
+        match CacheLoader::open(seed, pubkey, dir) {
             Ok(signer) => signer,
             Err(loader) => loader.finish(pubkey, None),
         }
@@ -60,12 +64,12 @@ pub(super) struct CacheLoader {
 
 impl CacheLoader {
     pub(super) fn open(
-        bls_key: &SecretKey,
+        seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
         pubkey: PublicKeyBytes,
         dir: Option<&Path>,
     ) -> Result<CachedSigner, Self> {
         let started = Instant::now();
-        let seed = Zeroizing::new(xmss_seed_from_bls(bls_key));
+        let seed = Zeroizing::new(*seed);
         let disk = dir
             .filter(|_| !xmss::FAKE_CRYPTO)
             .map(|dir| DiskCache::new(dir.join(format!("{pubkey}.cache")), &seed));
@@ -208,6 +212,8 @@ impl DiskCache {
 mod tests {
     use super::*;
     use crate::xmss_cache_source::{self, RegisteredKey, Registry};
+    use bls::SecretKey;
+    use genesis::pq::legacy_xmss_seed_from_bls;
     use types::Hash256;
 
     // The published devnet-0 testing mnemonic, voting-key derivation index 0.
@@ -225,7 +231,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bls_key = SecretKey::deserialize(&INDEX_ZERO_BLS).unwrap();
         let pubkey = PublicKeyBytes::deserialize(&bls_key.public_key().serialize()).unwrap();
-        let open = |dir: Option<&Path>| match CacheLoader::open(&bls_key, pubkey, dir) {
+        let seed = legacy_xmss_seed_from_bls(&bls_key);
+        let open = |dir: Option<&Path>| match CacheLoader::open(&seed, pubkey, dir) {
             Ok(_) => panic!("expected a cold disk cache"),
             Err(loader) => loader,
         };
@@ -257,7 +264,7 @@ mod tests {
             assert!(xmss::verify(&public_key, leaf, &[3; 32], &signature));
         }
         signer.persist(pubkey);
-        let restarted = CachedSigner::load(&bls_key, pubkey, Some(dir.path()));
+        let restarted = CachedSigner::load(&seed, pubkey, Some(dir.path()));
         assert_eq!(
             cache_tree_indices(&restarted.key.cache_to_bytes().unwrap()).unwrap(),
             [0, 24_576]
@@ -284,7 +291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bls_key = SecretKey::deserialize(&[1; 32]).unwrap();
         let pubkey = PublicKeyBytes::deserialize(&bls_key.public_key().serialize()).unwrap();
-        let seed = xmss_seed_from_bls(&bls_key);
+        let seed = legacy_xmss_seed_from_bls(&bls_key);
         let key = XmssSecretKey::from_seed(&seed);
         for leaf in [32_768, 1_610_645_504] {
             key.prepare(leaf).unwrap();
@@ -301,7 +308,7 @@ mod tests {
             vrf_root: Hash256::repeat_byte(2),
         };
         let registry = Registry::new([registered, other]);
-        let open = |dir: Option<&Path>| match CacheLoader::open(&bls_key, pubkey, dir) {
+        let open = |dir: Option<&Path>| match CacheLoader::open(&seed, pubkey, dir) {
             Ok(_) => panic!("expected a cold disk cache"),
             Err(loader) => loader,
         };
@@ -355,7 +362,7 @@ mod tests {
         let imported = source.fetch(custom, None, Some(&vrf_source)).await.unwrap();
         let signer = open(Some(dir.path())).finish(pubkey, Some(imported));
         signer.persist(pubkey);
-        let restarted = CachedSigner::load(&bls_key, pubkey, Some(dir.path()));
+        let restarted = CachedSigner::load(&seed, pubkey, Some(dir.path()));
         assert_eq!(restarted.key.cache_to_bytes().unwrap(), bytes);
 
         let wrong_index = source.fetch(custom, Some(0), None).await.unwrap();
@@ -416,8 +423,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bls_key = SecretKey::deserialize(&[1; 32]).unwrap();
         let pubkey = PublicKeyBytes::deserialize(&bls_key.public_key().serialize()).unwrap();
-        let seed = xmss_seed_from_bls(&bls_key);
-        let first = CachedSigner::load(&bls_key, pubkey, Some(dir.path()));
+        let seed = legacy_xmss_seed_from_bls(&bls_key);
+        let first = CachedSigner::load(&seed, pubkey, Some(dir.path()));
         let cache = first.disk.as_ref().unwrap();
         let leaf = xmss::SUBTREE_LEAVES;
         first.key.prepare(leaf).unwrap();
@@ -426,7 +433,7 @@ mod tests {
         assert_eq!(original.len(), 4_096 + 5_300 + 72);
 
         let started = Instant::now();
-        let restarted = CachedSigner::load(&bls_key, pubkey, Some(dir.path()));
+        let restarted = CachedSigner::load(&seed, pubkey, Some(dir.path()));
         eprintln!("authenticated cache startup took {:?}", started.elapsed());
         let restarted_disk = restarted.disk.as_ref().unwrap();
         assert_eq!(*restarted_disk.persisted_trees.lock(), Some(vec![1]));
@@ -478,7 +485,7 @@ mod tests {
                 .contains("authentication")
         );
 
-        let repaired = CachedSigner::load(&bls_key, pubkey, Some(dir.path()));
+        let repaired = CachedSigner::load(&seed, pubkey, Some(dir.path()));
         assert_eq!(
             *repaired.disk.as_ref().unwrap().persisted_trees.lock(),
             None

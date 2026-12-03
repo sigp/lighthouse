@@ -39,5 +39,6 @@ xmss = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+eth2_keystore = { workspace = true }
 futures = { workspace = true }
 logging = { workspace = true }

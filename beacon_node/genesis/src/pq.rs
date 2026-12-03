@@ -1,10 +1,16 @@
-//! Key derivation used by the ethPandaOps PQ genesis tooling.
+//! PQ key material: the VRF tree of a validator, and the legacy pq-devnet-1 derivation of both
+//! seeds from a BLS secret key.
+//!
+//! pq-devnet-2 validators take their seeds from an ERC-8517 account seed instead. The `legacy_*`
+//! functions remain only for interop genesis and the test harnesses that still start from BLS
+//! keypairs.
 
 use bls::SecretKey;
 use ethereum_hashing::hash32_concat;
 use state_processing::pq::{VRF_TREE_DEPTH, compute_vrf_leaf, compute_vrf_secret, hash_vrf_node};
 use types::{Hash256, Slot, VrfProof};
 use xmss::XmssSecretKey;
+use zeroize::Zeroizing;
 
 const POPULATED_DEPTH: usize = 20;
 pub const POPULATED_LEAVES: u64 = 1 << POPULATED_DEPTH;
@@ -12,24 +18,27 @@ pub const POPULATED_LEAVES: u64 = 1 << POPULATED_DEPTH;
 const SUBTREE_DEPTH: usize = 10;
 const SUBTREE_LEAVES: u64 = 1 << SUBTREE_DEPTH;
 
-pub fn xmss_seed_from_bls(key: &SecretKey) -> [u8; 32] {
-    hash32_concat(b"leanxmss-seed", key.serialize().as_bytes())
+/// The pq-devnet-1 leanXMSS seed, `sha256("leanxmss-seed" || bls_sk)`.
+pub fn legacy_xmss_seed_from_bls(key: &SecretKey) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(hash32_concat(b"leanxmss-seed", key.serialize().as_bytes()))
 }
 
-pub fn xmss_key_from_bls(key: &SecretKey) -> XmssSecretKey {
-    XmssSecretKey::from_seed(&xmss_seed_from_bls(key))
+/// The pq-devnet-1 VRF seed, `sha256("vrf-seed" || bls_sk)`.
+pub fn legacy_vrf_seed_from_bls(key: &SecretKey) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(hash32_concat(b"vrf-seed", key.serialize().as_bytes()))
 }
 
 /// Stores the derived first 2^20 leaves as subtree roots and optionally anchors them in the full tree.
 pub struct VrfTree {
-    seed: [u8; 32],
+    seed: Zeroizing<[u8; 32]>,
     subtree_roots: Vec<Hash256>,
     upper_branch: Option<[Hash256; VRF_TREE_DEPTH - POPULATED_DEPTH]>,
 }
 
 impl VrfTree {
-    pub fn from_bls(key: &SecretKey) -> Self {
-        let seed = hash32_concat(b"vrf-seed", key.serialize().as_bytes());
+    /// Build the populated part of the tree from a VRF seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let seed = Zeroizing::new(*seed);
         let subtree_roots = (0..POPULATED_LEAVES)
             .step_by(SUBTREE_LEAVES as usize)
             .map(|start| {
@@ -47,7 +56,7 @@ impl VrfTree {
 
     /// Join the derived first subtree to the published full tree using the slot-zero branch.
     pub fn from_slot_zero_state(
-        key: &SecretKey,
+        seed: &[u8; 32],
         root: Hash256,
         branch: &[Hash256; VRF_TREE_DEPTH],
     ) -> Result<Self, &'static str> {
@@ -61,7 +70,7 @@ impl VrfTree {
         {
             return Err("full PQ VRF state cannot use zero-padded upper siblings");
         }
-        let mut tree = Self::from_bls(key);
+        let mut tree = Self::from_seed(seed);
         tree.upper_branch = Some(upper_branch);
         let proof = tree
             .proof(Slot::new(0))
@@ -161,11 +170,19 @@ pub struct PqGenesisKeys {
 }
 
 impl PqGenesisKeys {
-    pub fn from_bls(key: &SecretKey) -> Self {
+    pub fn from_seeds(xmss_seed: &[u8; 32], vrf_seed: &[u8; 32]) -> Self {
         Self {
-            xmss: xmss_key_from_bls(key),
-            vrf: VrfTree::from_bls(key),
+            xmss: XmssSecretKey::from_seed(xmss_seed),
+            vrf: VrfTree::from_seed(vrf_seed),
         }
+    }
+
+    /// The pq-devnet-1 derivation, for interop genesis and test harnesses only.
+    pub fn legacy_from_bls(key: &SecretKey) -> Self {
+        Self::from_seeds(
+            &legacy_xmss_seed_from_bls(key),
+            &legacy_vrf_seed_from_bls(key),
+        )
     }
 }
 
@@ -179,7 +196,7 @@ mod tests {
             .parse::<Hash256>()
             .unwrap();
         let key = SecretKey::deserialize(secret.as_slice()).unwrap();
-        let keys = PqGenesisKeys::from_bls(&key);
+        let keys = PqGenesisKeys::legacy_from_bls(&key);
         assert_eq!(
             keys.xmss.public_key(),
             "0x155a29b971da2b771fdf52c768af63fa03f78f25487e3e0ed03d012b7039d88b"
@@ -245,13 +262,15 @@ mod tests {
             let start = 36 + 32 * height;
             Hash256::from_slice(&bytes[start..start + 32])
         });
-        assert!(VrfTree::from_slot_zero_state(&key, root, &branch).is_err());
+        assert!(
+            VrfTree::from_slot_zero_state(&legacy_vrf_seed_from_bls(&key), root, &branch).is_err()
+        );
     }
 
     #[test]
     fn full_tree_vrf_state_opens_secrets_and_checks_branches() {
         let key = SecretKey::deserialize(&[1; 32]).unwrap();
-        let mut original = VrfTree::from_bls(&key);
+        let mut original = VrfTree::from_seed(&legacy_vrf_seed_from_bls(&key));
         // A synthetic upper branch isolates import validation from expensive 2^31-leaf
         // generation. These are commitments, never neighboring slot secrets.
         original.upper_branch = Some(std::array::from_fn(|height| {
@@ -260,7 +279,8 @@ mod tests {
         let root = original.root();
         let initial = original.proof(Slot::new(0)).unwrap();
         let branch = std::array::from_fn(|height| initial[height + 1]);
-        let tree = VrfTree::from_slot_zero_state(&key, root, &branch).unwrap();
+        let tree =
+            VrfTree::from_slot_zero_state(&legacy_vrf_seed_from_bls(&key), root, &branch).unwrap();
         for slot in [0, 5, POPULATED_LEAVES - 1] {
             let slot = Slot::new(slot);
             let proof = tree.proof(slot).unwrap();
@@ -276,8 +296,14 @@ mod tests {
         for height in [0, POPULATED_DEPTH, VRF_TREE_DEPTH - 1] {
             let mut corrupt = branch;
             corrupt[height] = Hash256::ZERO;
-            assert!(VrfTree::from_slot_zero_state(&key, root, &corrupt).is_err());
+            assert!(
+                VrfTree::from_slot_zero_state(&legacy_vrf_seed_from_bls(&key), root, &corrupt)
+                    .is_err()
+            );
         }
-        assert!(VrfTree::from_slot_zero_state(&key, Hash256::ZERO, &branch).is_err());
+        assert!(
+            VrfTree::from_slot_zero_state(&legacy_vrf_seed_from_bls(&key), Hash256::ZERO, &branch)
+                .is_err()
+        );
     }
 }

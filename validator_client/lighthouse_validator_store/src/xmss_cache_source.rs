@@ -10,7 +10,8 @@ use types::Hash256;
 use xmss::{CACHE_BOTTOM_TREE_SIZE, CACHE_TOP_TREE_SIZE, XmssPublicKey};
 
 const RECORD_SIZE: usize = CACHE_TOP_TREE_SIZE + 2 * CACHE_BOTTOM_TREE_SIZE;
-const KEY_COUNT: usize = 10_000;
+// A lookup by registered key reads the whole metadata file. pq-devnet-2 has 65,536 validators.
+const KEY_COUNT: usize = 65_536;
 const METADATA_RECORD_SIZE: usize = 64;
 const MAX_METADATA_SIZE: usize = KEY_COUNT * METADATA_RECORD_SIZE;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);

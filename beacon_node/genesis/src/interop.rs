@@ -116,7 +116,7 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
         if spec.fork_name_at_slot::<E>(spec.genesis_slot) == types::ForkName::Pq {
             let pq_keys = keypairs
                 .par_iter()
-                .map(|key| crate::pq::PqGenesisKeys::from_bls(&key.sk))
+                .map(|key| crate::pq::PqGenesisKeys::legacy_from_bls(&key.sk))
                 .collect::<Vec<_>>();
             return build_pq_interop_state(
                 genesis_time,
