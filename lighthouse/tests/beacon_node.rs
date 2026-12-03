@@ -163,6 +163,16 @@ fn wss_checkpoint_flag() {
         .with_config(|config| assert_eq!(config.chain.weak_subjectivity_checkpoint, state));
 }
 #[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_short_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbe:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
 fn max_skip_slots_flag() {
     CommandLineTest::new()
         .flag("max-skip-slots", Some("10"))
