@@ -41,6 +41,35 @@ pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub observed_execution_payloads: &'a ObservedExecutionPayloads,
 }
 
+/// The spec's `MIN_TRANSACTION_GAS`: a lower bound on the gas one transaction uses.
+const MIN_TRANSACTION_GAS: u64 = 4_096;
+
+/// The gossip rule that the number of transactions is within the limit implied by the parent
+/// payload's gas limit.
+///
+/// `parent_gas_limit` is the gas limit of the payload the bid builds on, the spec's closest full
+/// ancestor. When it is not known the bid's own gas limit is the bound, as in the spec's
+/// `get_max_payload_gas_limit`.
+pub(crate) fn verify_payload_transaction_count(
+    transaction_count: usize,
+    bid_gas_limit: u64,
+    parent_gas_limit: Option<u64>,
+) -> Result<(), EnvelopeError> {
+    let max_gas_limit = match parent_gas_limit {
+        Some(parent) => parent.saturating_add((parent / 1024).saturating_sub(1)),
+        None => bid_gas_limit,
+    };
+    let max = usize::try_from(max_gas_limit / MIN_TRANSACTION_GAS).unwrap_or(usize::MAX);
+    if transaction_count > max {
+        return Err(EnvelopeError::OperationListTooLong {
+            kind: "transactions",
+            length: transaction_count,
+            max,
+        });
+    }
+    Ok(())
+}
+
 /// Verify that an execution payload envelope is consistent with its beacon block
 /// and execution bid.
 pub(crate) fn verify_envelope_consistency<E: EthSpec>(
@@ -208,6 +237,12 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             .message();
 
         verify_envelope_consistency(envelope, &block, execution_bid, latest_finalized_slot)?;
+        verify_payload_transaction_count(
+            envelope.payload.transactions.len(),
+            execution_bid.gas_limit(),
+            ctx.observed_execution_payloads
+                .get_gas_limit(execution_bid.parent_block_hash()),
+        )?;
 
         // Verify the envelope signature.
         //
@@ -594,6 +629,33 @@ mod tests {
             result,
             Err(EnvelopeError::BlockHashMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn test_transaction_count_bound() {
+        // With a known parent payload the bound follows the EIP-1559 gas limit rule:
+        // (30_000_000 + 30_000_000 / 1024 - 1) / 4_096 = 7_331.
+        use super::verify_payload_transaction_count;
+
+        let parent = Some(30_000_000);
+        assert!(verify_payload_transaction_count(7_331, 1, parent).is_ok());
+        assert!(matches!(
+            verify_payload_transaction_count(7_332, u64::MAX, parent),
+            Err(EnvelopeError::OperationListTooLong {
+                kind: "transactions",
+                length: 7_332,
+                max: 7_331,
+            })
+        ));
+        // A gas limit below 1024 cannot grow.
+        assert!(verify_payload_transaction_count(0, 0, Some(1_023)).is_ok());
+        assert!(verify_payload_transaction_count(1, 0, Some(4_000)).is_err());
+        assert!(verify_payload_transaction_count(1, 0, Some(4_096)).is_ok());
+        // Without a known parent payload the bid's gas limit is the bound.
+        assert!(verify_payload_transaction_count(2, 8_192, None).is_ok());
+        assert!(verify_payload_transaction_count(3, 8_192, None).is_err());
+        assert!(verify_payload_transaction_count(0, 0, None).is_ok());
+        assert!(verify_payload_transaction_count(usize::MAX, u64::MAX, Some(u64::MAX)).is_err());
     }
 
     #[test]

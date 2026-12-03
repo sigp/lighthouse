@@ -75,6 +75,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             if chain.spec.fork_name_at_slot::<T::EthSpec>(slot) != ForkName::Pq || slot != block.message.slot {
                 return Err(EnvelopeError::SlotMismatch { block: block.message.slot, envelope: slot });
             }
+            if source == EnvelopeSource::Gossip {
+                let bid = &block.message.body.signed_execution_payload_bid.message;
+                super::gossip_verified_envelope::verify_payload_transaction_count(
+                    message.payload.transactions.len(),
+                    bid.gas_limit,
+                    chain.observed_execution_payloads.get_gas_limit(bid.parent_block_hash),
+                )?;
+            }
             let snapshot = load_snapshot_from_state_root::<T>(block_root, block.message.state_root, &chain.store)?;
             state_processing::per_block_processing::verify_pq_execution_request_list_lengths(&message.execution_requests)
                 .map_err(|error| EnvelopeError::InvalidPqExecutionRequests(format!("{error:?}")))?;
