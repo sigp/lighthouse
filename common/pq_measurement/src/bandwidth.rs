@@ -323,7 +323,16 @@ mod tests {
         let (endpoint, sink, stop) = crate::tests::collector().await;
         let mut cfg = crate::tests::config(&endpoint);
         cfg.pq_enabled = false;
-        cfg.bandwidth_context_data = Some(json!({}));
+        // The production body, as `client::start_families` builds it.
+        cfg.bandwidth_context_data = Some(crate::client::bandwidth_context(
+            "test-network",
+            &format!("0x{:064x}", 1),
+            1_800_000_000,
+            std::time::Duration::from_secs(12),
+            "test-commit",
+            "unknown",
+            "unknown",
+        ));
         let recorder = Recorder::start(cfg).unwrap();
         let exporter = InMemoryMetricExporterBuilder::new().build();
         let provider = SdkMeterProvider::builder()
@@ -466,6 +475,10 @@ mod tests {
         assert_eq!(descriptors[3]["rx"]["status"], "not_applicable");
         assert_eq!(descriptors[6]["representation"], "partial_body");
         assert!(context["data"].get("legacy_aggregate").is_none());
+        // Opt-in capture permits external validation against the traffic-context schema.
+        if let Ok(path) = std::env::var("PQ_MEASUREMENT_BANDWIDTH_CAPTURE") {
+            std::fs::write(path, serde_json::to_vec_pretty(&[&context]).unwrap()).unwrap();
+        }
         let _ = stop.send(());
     }
 }

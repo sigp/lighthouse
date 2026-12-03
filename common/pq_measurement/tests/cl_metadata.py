@@ -1,4 +1,4 @@
-# Pinned CL checks from pq-measurement-spec 6b09fa8 (registry 0.10.0), tools/cl.py.
+# Pinned CL checks from pq-measurement-spec 9ff30ac (registry 0.10.0), tools/cl.py.
 """CL lifecycle semantic checks; neither signature verification nor a production router."""
 import json
 from pathlib import Path
@@ -13,9 +13,12 @@ VALIDATOR = Draft202012Validator(SCHEMA, format_checker=FormatChecker())
 EVENTS = set(SCHEMA['properties']['event_name']['enum'])
 
 
-def processing_points(data):
-    return [data['submitted'], data['admission'].get('at', {}), data['decode_started'],
-            data['decode_finished'], data['validation_started'], data['validation_finished']]
+def processing_chains(data):
+    validation = (data['validation_started'], data['validation_finished'])
+    return (
+        (data['submitted'], data['admission'].get('at', {}), *validation),
+        (data['decode_started'], data['decode_finished'], *validation),
+    )
 
 
 def check(record):
@@ -42,24 +45,26 @@ def check(record):
     if 'kind' in obj:
         require(obj['kind'] == data['object_kind'], 'Object kind mismatch')
     if name.endswith('publication'):
-        boundaries = [data['handoff'], data['invoked'], data['result'].get('at', {})]
+        chains = ((data['handoff'], data['invoked'], data['result'].get('at', {})),)
         require(data['object'] != {'missing':'not_decoded'}, 'Publication already has a signed object')
         if data['role'] != 'originator':
             require(data['origin'] == {'basis':'unknown'}, 'Non-originator must not claim origin evidence')
     elif name.endswith('processed'):
-        boundaries = processing_points(data)
+        chains = processing_chains(data)
         if data['outcome'] == 'decode_error':
             require(data['object'] == {'missing':'not_decoded'}, 'Decode failure cannot claim decoded identity')
-            require(not point(data['validation_started']) and not point(data['validation_finished']), 'Decode failure cannot claim validation execution')
+            require(data['validation_started'] == data['validation_finished'] == {'missing':'not_reached'},
+                    'Decode failure cannot claim validation execution')
     else:
         occurrence = data.get('received', data.get('observed'))
         require(occurrence['process_id'] == pid, 'Mixed source clock origins')
         require(record['timestamp_unix_ns'] == occurrence['unix_ns'], 'Source event time differs from occurrence')
         return
-    for boundary in boundaries:
-        if point(boundary):
-            require(boundary['process_id'] == pid, 'Mixed source clock origins')
-    check_summary(record, boundaries)
+    for chain in chains:
+        for boundary in chain:
+            if point(boundary):
+                require(boundary['process_id'] == pid, 'Mixed source clock origins')
+    check_summary(record, *chains)
 
 
 def check_sequence(records):
@@ -115,8 +120,9 @@ def check_sequence(records):
                 continue
             received = int(rec['data']['received']['mono_ns'])
             require(int(d['closed']['at']['mono_ns']) >= received, 'Terminal before receipt')
-            for boundary in processing_points(d):
-                if point(boundary):
-                    require(int(boundary['mono_ns']) >= received, 'Processing before receipt')
+            for chain in processing_chains(d):
+                for boundary in chain:
+                    if point(boundary):
+                        require(int(boundary['mono_ns']) >= received, 'Processing before receipt')
     check_partial_identity(unique, contexts)
     return result

@@ -180,16 +180,17 @@ def observe_delivery(
     return ObservationDecision(binding, True, incomplete_until_slot)
 
 
-def bind_attempt(observation: Observation | None, scope: ObservationScope, attempt_id: str, submitted: Point):
+def bind_attempt(observation: Observation | None, scope: ObservationScope, attempt_id: str, submitted: Boundary):
     """Bind a real attempt to a carried first observation under compatible hooks."""
     if observation is None or observation.scope != scope:
         return None
-    require(submitted.process_id == observation.process_id, "Submission uses a foreign source clock")
+    if isinstance(submitted, Point):
+        require(submitted.process_id == observation.process_id, "Submission uses a foreign source clock")
     return {
         "context_id": observation.context_id,
         "attempt": {"process_id": observation.process_id, "id": attempt_id},
         "receipt": observation.receipt(),
-        "submitted": submitted._asdict(),
+        "submitted": submitted._asdict() if isinstance(submitted, Point) else {"missing": submitted},
     }
 
 

@@ -1386,14 +1386,14 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             .iter()
             .filter(|r| r["event_name"] == "pq.aggregate_received")
             .count(),
-        14
+        15
     );
     assert_eq!(
         records
             .iter()
             .filter(|r| r["event_name"] == "pq.aggregate_processed")
             .count(),
-        17
+        18
     );
     let processed = |number| {
         records
@@ -1670,6 +1670,15 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     );
     assert_eq!(processed(2)["data"]["submitted"]["missing"], "not_reached");
     assert_eq!(processed(4)["data"]["outcome"], "dropped");
+    assert_eq!(processed(7)["data"]["outcome"], "accepted");
+    assert_eq!(processed(7)["data"]["pool_outcome"], "error");
+    assert_eq!(processed(7)["data"]["pool_reason"], "pool_error");
+    assert_eq!(processed(7)["data"]["usable"]["missing"], "not_reached");
+    assert!(records.iter().any(|record| {
+        record["event_name"] == "pq.aggregate_publication"
+            && record["data"]["result"]["outcome"] == "failed"
+            && record["data"]["result"]["reason"] == "no_peers"
+    }));
     assert_eq!(processed(4)["data"]["admission"]["outcome"], "accepted");
     // A deferred retry discarded before its ready callback never reached a second submission.
     let discarded_retry = records

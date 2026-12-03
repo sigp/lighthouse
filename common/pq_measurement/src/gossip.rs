@@ -825,7 +825,27 @@ pub(crate) fn exercise_test_lifecycle() {
     finished(&cancelled);
     validation_failed(&cancelled, "deferred", "missing_state");
     drop(RetryGuard::new(cancelled));
+    let failed_pool = format!("0x{:040x}", 7);
+    received(topic, &failed_pool, 500);
+    submitted(&failed_pool);
+    let scope = started(&failed_pool);
+    finished(&failed_pool);
+    drop(scope);
+    pool_error(&failed_pool);
     let recorder = global().expect("test installs recorder");
+    let requested = publication_started().expect("enabled");
+    observe_message_id(&[11; 20]);
+    let id = publication_id().expect("observed existing ID");
+    published(
+        topic,
+        Some(&id),
+        &requested,
+        &recorder.point(),
+        "failed",
+        "no_peers",
+        AggregateMetadata::unavailable(Some(500)),
+        json!({}),
+    );
     let requested = publication_started().expect("enabled");
     assert!(publication_id().is_none());
     published(

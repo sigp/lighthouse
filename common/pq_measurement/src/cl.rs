@@ -178,6 +178,8 @@ impl Cause {
 #[derive(Clone, Copy)]
 enum Disposition<'a> {
     Decided(&'a str, &'a str),
+    /// The queue refused the submission: `(reason, error return of the send)`.
+    Refused(&'a str, &'a Point),
     Discarded,
     Unresolved(Cause),
 }
@@ -185,6 +187,19 @@ fn is_point(value: &Value) -> bool {
     value.get("mono_ns").is_some()
 }
 fn emit_attempt(r: &Recorder, mut data: Value, disposition: Disposition) {
+    if let Disposition::Refused(reason, at) = disposition {
+        // Refused work never ran: the application decision and validation are unreached.
+        if !is_point(&data["submitted"]) {
+            data["submitted"] = missing("not_exposed");
+        }
+        data["admission"] = json!({"outcome":"rejected","at":at,"reason":reason});
+        data["validation_started"] = missing("not_reached");
+        data["validation_finished"] = missing("not_reached");
+        data["outcome"] = json!("not_reached");
+        data["reason"] = json!("none");
+        emit(r, PROCESSED, data, Cause::Resolved);
+        return;
+    }
     // A verifier disposition saved for a path without a gossip verdict is a known result.
     let saved = data["outcome"]
         .as_str()
@@ -195,31 +210,44 @@ fn emit_attempt(r: &Recorder, mut data: Value, disposition: Disposition) {
             (outcome.to_owned(), reason.to_owned(), Cause::Resolved)
         }
         (_, Some((outcome, reason))) => (outcome, reason, Cause::Resolved),
-        (Disposition::Discarded, None) => ("cancelled".into(), "cancelled".into(), Cause::Resolved),
         (Disposition::Unresolved(cause), None) => ("unknown".into(), "none".into(), cause),
+        (_, None) => ("cancelled".into(), "cancelled".into(), Cause::Resolved),
     };
     // An unavailable decision carries no validation finish point.
     if outcome == "unknown" && is_point(&data["validation_finished"]) {
         data["validation_finished"] = missing("not_exposed");
     }
-    // The pre-decode stamp is the submission point. The only queue on this path is the beacon
-    // processor (or reprocessing) queue, whose acceptance instant is not exposed: executed
-    // validation establishes acceptance, failed inline decode never reached that queue.
+    // `submitted` is stamped directly before the queue send, after inline decode. The queue's
+    // acceptance instant is never exposed. A refusal closes the attempt before its work guard
+    // drops, so a decision, executed validation or a discarded submitted guard each establish
+    // that the queue accepted the work.
+    let submitted = is_point(&data["submitted"]);
+    let ran = is_point(&data["validation_started"])
+        || is_point(&data["validation_finished"])
+        || (matches!(disposition, Disposition::Decided(..)) && outcome != "decode_error");
     data["admission"] = if outcome == "decode_error" {
+        data["submitted"] = missing("not_reached");
         json!({"outcome":"not_reached"})
-    } else if is_point(&data["validation_started"]) || is_point(&data["validation_finished"]) {
+    } else if ran || (submitted && matches!(disposition, Disposition::Discarded)) {
+        if !submitted {
+            data["submitted"] = missing("not_exposed");
+        }
         json!({"outcome":"accepted","at":missing("not_exposed")})
-    } else {
+    } else if submitted {
+        // Still unresolved at the observation limit: the send's result was not yet observed.
         json!({"outcome":"unknown"})
+    } else {
+        json!({"outcome":"not_reached"})
     };
     data["outcome"] = json!(outcome);
     data["reason"] = json!(reason);
     emit(r, PROCESSED, data, cause);
 }
 fn emit(r: &Recorder, name: &'static str, mut data: Value, cause: Cause) {
-    let epoch = data
-        .as_object_mut()
-        .and_then(|data| data.remove("_loss_epoch"));
+    let epoch = data.as_object_mut().and_then(|data| {
+        data.remove("_created");
+        data.remove("_loss_epoch")
+    });
     if epoch.and_then(|v| v.as_u64()) != Some(LOSS_EPOCH.load(Ordering::Relaxed)) {
         // A failed nonblocking hook cannot tell its in-flight attempt that a point was lost.
         // Conservatively discard summaries spanning that failure rather than claim not_reached.
@@ -325,8 +353,18 @@ fn readiness_gaps(kind: Kind) -> Value {
     };
     json!({"import":"not_exposed","data_availability":envelope_only,"execution":envelope_only})
 }
+/// `_created` is the attempt-creation stamp. It is never exported and only bounds observation of
+/// an attempt that has not reached its queue submission (see `expire_at`). A first attempt is
+/// created at delivery, before inline decode, and is not yet submitted; a retry is created
+/// directly before its queue send, which is its submission.
 fn attempt_data(r: &Recorder, receipt: &Receipt, decode: bool) -> Value {
-    json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"attempt":r.reference(),"receipt":receipt.reference,"object_kind":receipt.kind.as_str(),"object":receipt.object,"message":receipt.message,"submitted":r.point(),"decode_started":missing(if decode{"not_reached"}else{"not_applicable"}),"decode_finished":missing(if decode{"not_reached"}else{"not_applicable"}),"validation_started":missing("not_reached"),"validation_finished":missing("not_reached"),"readiness_gaps":readiness_gaps(receipt.kind)})
+    let created = json!(r.point());
+    let submitted = if decode {
+        missing("not_reached")
+    } else {
+        created.clone()
+    };
+    json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"_created":created,"attempt":r.reference(),"receipt":receipt.reference,"object_kind":receipt.kind.as_str(),"object":receipt.object,"message":receipt.message,"submitted":submitted,"decode_started":missing(if decode{"not_reached"}else{"not_applicable"}),"decode_finished":missing(if decode{"not_reached"}else{"not_applicable"}),"validation_started":missing("not_reached"),"validation_finished":missing("not_reached"),"readiness_gaps":readiness_gaps(receipt.kind)})
 }
 /// A future owns this guard before queue submission. Discarding it closes observation only.
 #[derive(Debug)]
@@ -442,19 +480,38 @@ pub fn decoded(attempt: &Attempt, id: &str, object: Value) {
 pub fn decode_failed(attempt: &Attempt) {
     attempt.finish("decode_error", "decode_error");
 }
-/// Transfer the initial decoding attempt to its queued processor without changing its admission.
-pub fn resume(id: &str) -> Option<Attempt> {
-    cl_global()?;
-    let state = lock("resume")?;
+/// Stamp the queue submission and transfer the attempt to its queued processor. Call directly
+/// before the beacon-processor `try_send`; this is a submission point, never an acceptance time.
+pub fn submit(id: &str) -> Option<Attempt> {
+    let r = cl_global()?;
+    let at = r.point();
+    let mut state = lock("submit")?;
     let id = attempt_id(&state, id)?;
-    let closed = Arc::clone(&state.attempts.get(&id)?.closed);
+    let entry = state.attempts.get_mut(&id)?;
+    entry.data["submitted"] = json!(at);
+    let closed = Arc::clone(&entry.closed);
     Some(Attempt { id, closed })
+}
+/// The queue refused the submission. Call at the send's error return, while the returned error
+/// still owns the work: the attempt then closes here, before its discarded guard can report a
+/// cancellation. `reason` is `queue_full`, or `shutdown` for a closed channel.
+pub fn queue_refused(id: &str, reason: &str) {
+    let Some(r) = cl_global() else { return };
+    let at = r.point();
+    let data = lock("queue_refused").and_then(|mut state| {
+        let id = attempt_id(&state, id)?;
+        take_attempt(&mut state, &id)
+    });
+    if let Some(data) = data {
+        emit_attempt(r, data, Disposition::Refused(reason, &at));
+    }
 }
 /// After handing ownership to a later queue, do not emit cancellation for the temporary guard.
 pub fn handoff(mut attempt: Attempt) {
     attempt.id.clear();
 }
 /// Reprocessing has its own admission and active-validation interval, retaining original receipt.
+/// Call directly before the retry's queue send: its creation stamp is that submission point.
 pub fn retry(id: &str) -> Option<Attempt> {
     let r = cl_global()?;
     let mut state = lock("retry")?;
@@ -613,7 +670,15 @@ fn expire_at(now: u64) {
         .attempts
         .iter()
         .filter(|(_, entry)| {
-            now.saturating_sub(mono(&entry.data["submitted"])) >= slot.saturating_mul(2)
+            // Two slots from the actual queue submission once reached, otherwise from the
+            // start of the current attempt (delivery for its inline decode).
+            let submitted = &entry.data["submitted"];
+            let start = if is_point(submitted) {
+                submitted
+            } else {
+                &entry.data["_created"]
+            };
+            now.saturating_sub(mono(start)) >= slot.saturating_mul(2)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -687,15 +752,15 @@ pub fn context(
         json!({"object_kind":kind.as_str(),"hooks":{
         "handoff":hook("available","http_api::utils::publish_network_message before network channel; network processor sends distinguish republication; a handed-off message discarded before the networking call closes as a local cancelled result whose time is not exposed"),
         "network_result":hook("available","lighthouse_network::Service::publish immediately around gossipsub.publish; result time is the synchronous API return; a publication still unresolved at the two-slot sweep or at shutdown closes with an unknown result, never pending"),
-        "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial/RPC/API ingress not instrumented; submitted is stamped at attempt creation directly after receipt and before inline decode, or before the reprocessing queue for a deferred envelope retry"),
-        "decode":hook("available","PubsubMessage::decode start and return, including failures; decode runs inline before the only queue on this path, so a failed decode reports admission not_reached"),
-        "validation":hook("available","network_beacon_processor before public chain verifier through final gossip acceptance disposition; retry without gossip verdict ends at verifier return; admission is the beacon-processor or reprocessing queue disposition: accepted with unexposed time once validation ran, unknown otherwise; a queue refusal is not distinguished from a later discard and closes cancelled with unknown admission"),
+        "receipt":hook("available","lighthouse_network::inject_gs_event Event::Message before SSZ decode; partial/RPC/API ingress not instrumented"),
+        "decode":hook("available","PubsubMessage::decode start and return, including failures; decode runs inline in the network service before the queue submission (decode-before-queue), so decode points precede submitted and a failed decode reports submitted and admission not_reached"),
+        "validation":hook("available","network_beacon_processor before public chain verifier through final gossip acceptance disposition; retry without gossip verdict ends at verifier return; submitted is stamped in network_beacon_processor::send_gossip_beacon_block/send_gossip_execution_payload(_pq) directly before the beacon-processor try_send, and for a deferred envelope retry directly before the try_send of its reprocess work to the same channel; a refused try_send is a rejected admission (queue_full, or shutdown for a closed channel) at its error return with the decision not_reached; acceptance is known once the work ran or its submitted guard was discarded, at an unexposed time; an attempt never submitted reports not_reached; one submitted but still unresolved at the two-slot sweep or shutdown reports unknown"),
         "import":hook("available","BeaconChain native block/envelope import after fork-choice/store commit and lock release, before notification; actual errors and task cancellation; gossip, HTTP and RPC; cached import replay emits no new success"),
         "payload_available":hook(if matches!(kind,Kind::Block){"not_applicable"}else{"available"},"PendingPayloadCache::check_availability first resolver result, post-EL gate; envelope-first/data-first, late gossip/RPC/engine-fetched/reconstructed columns; range-sync direct-import DA not exposed; no independent pre-EL decision"),
         "execution_validation":hook(if matches!(kind,Kind::Block) || !execution_enabled {"not_applicable"}else{"available"},"execution_payload::notify_new_payload logical envelope newPayload result before optimistic status collapse, including errors/cancellation; gossip/HTTP/RPC; no result for no-EL/local-hash/cached optimistic checks, no FCU inference")},
         "receipt_after_decompression":"yes","receipt_after_deduplication":"yes","receipt_after_validation_queue":"no","receive_sources":["gossip"],"publication_roles":["originator","api_submission","republication"]})
     };
-    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-6b09fa8-registry-0.10.0","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
+    json!({"chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},"client_revision":revision,"instrumentation_revision":"lighthouse-cl/spec-9ff30ac-registry-0.10.0; decode-before-queue submission","protocol":"gossipsub","protocol_variant":"whole-object-default","gossip_id_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex","deployment_ref":format!("deployment:{node}"),"clock":{"source_process_id":"initialized-at-start","wall_resolution_ns":"1","monotonic_resolution_ns":"1","monotonic_origin":"Recorder process start Instant"},"coverage":[coverage(Kind::Block),coverage(Kind::Envelope)],"limits":{"dedup_slots":64,"max_tracked_receipts":4096,"summary_timeout_slots":2}})
 }
 
 pub fn validation_started(id: &str) {
@@ -761,6 +826,9 @@ pub(crate) fn exercise_test_lifecycle() {
         attempt.decode_finished();
         decoded(&attempt, &id, object);
         assert!(received(kind, &topic, &id).is_none());
+        // Inline decode precedes the queue submission, as in the network service.
+        handoff(attempt);
+        let attempt = submit(&id).unwrap();
         attempt.validation_started();
         attempt.validation_finished();
         attempt.finish("deferred", "unknown_parent");
@@ -781,6 +849,38 @@ pub(crate) fn exercise_test_lifecycle() {
     malformed.decode_finished();
     decode_failed(&malformed);
     drop(malformed);
+    // A refused queue submission closes before the refused work's guard is dropped.
+    for (kind, n, reason) in [
+        (Kind::Block, 903, "queue_full"),
+        (Kind::Envelope, 904, "shutdown"),
+    ] {
+        let topic = format!("/eth2/00000000/{}/ssz_snappy", kind.as_str());
+        let id = format!("0x{n:040x}");
+        let attempt = received(kind, &topic, &id).unwrap();
+        attempt.decode_started();
+        attempt.decode_finished();
+        let object = match kind {
+            Kind::Block => block_object(n, 1),
+            Kind::Envelope => {
+                envelope_object(n, 7, format!("0x{n:064x}"), format!("0x{:064x}", n + 1))
+            }
+        };
+        decoded(&attempt, &id, object);
+        handoff(attempt);
+        let queued = submit(&id).unwrap();
+        queue_refused(&id, reason);
+        assert!(queued.closed.load(Ordering::Acquire));
+        drop(queued);
+    }
+    let unsent = publication(Kind::Block, block_object(905, 1), false).unwrap();
+    unsent.invoked();
+    unsent.finish(
+        Some("/eth2/00000000/beacon_block/ssz_snappy"),
+        Some(&format!("0x{:040x}", 905)),
+        "failed",
+        "no_peers",
+    );
+    drop(unsent);
     let cancelled = received(
         Kind::Block,
         "/eth2/00000000/beacon_block/ssz_snappy",
@@ -827,7 +927,7 @@ pub(crate) fn exercise_test_lifecycle() {
     incomplete.validation_finished();
     incomplete.finish("accepted", "none");
     drop(incomplete);
-    assert!(resume("0xcccc").is_none());
+    assert!(submit("0xcccc").is_none());
 
     // Pending publication and processing summaries share a single fixed memory budget.
     {
@@ -925,15 +1025,15 @@ pub(crate) fn check_test_records(records: &[Value]) {
         cl.iter()
             .filter(|r| r["event_name"] == "eth.cl.object_received")
             .count(),
-        6
-    );
-    assert_eq!(
-        cl.iter().filter(|r| r["event_name"] == PROCESSED).count(),
         8
     );
     assert_eq!(
+        cl.iter().filter(|r| r["event_name"] == PROCESSED).count(),
+        10
+    );
+    assert_eq!(
         cl.iter().filter(|r| r["event_name"] == PUBLICATION).count(),
-        5
+        6
     );
     let cl_context = cl
         .iter()
@@ -965,10 +1065,13 @@ pub(crate) fn check_test_records(records: &[Value]) {
         .find(|r| r["event_name"] == PROCESSED && r["data"]["outcome"] == "decode_error")
         .unwrap();
     assert!(failed["data"]["decode_finished"]["mono_ns"].is_string());
+    // Decode failed inline, before any queue submission.
     assert_eq!(
         failed["data"]["admission"],
         json!({"outcome":"not_reached"})
     );
+    assert_eq!(failed["data"]["submitted"], missing("not_reached"));
+    assert!(is_point(&failed["data"]["decode_started"]));
     // Expiry and shutdown are closure causes of an unavailable result, never outcomes.
     let closed = |name: &str, cause: &str| -> Vec<&Value> {
         cl.iter()
@@ -976,14 +1079,20 @@ pub(crate) fn check_test_records(records: &[Value]) {
             .copied()
             .collect()
     };
-    for cause in ["expired", "interrupted"] {
+    // The expired attempt never reached its queue submission; the interrupted retry had been
+    // submitted, with the send's result not yet observed.
+    for (cause, admission) in [("expired", "not_reached"), ("interrupted", "unknown")] {
         let processed = closed(PROCESSED, cause);
         assert_eq!(processed.len(), 1);
         assert_eq!(processed[0]["data"]["outcome"], "unknown");
         assert_eq!(processed[0]["data"]["reason"], "none");
         assert_eq!(
             processed[0]["data"]["admission"],
-            json!({"outcome":"unknown"})
+            json!({"outcome":admission})
+        );
+        assert_eq!(
+            is_point(&processed[0]["data"]["submitted"]),
+            admission == "unknown"
         );
         let publications = closed(PUBLICATION, cause);
         assert_eq!(publications.len(), 1);
@@ -993,7 +1102,9 @@ pub(crate) fn check_test_records(records: &[Value]) {
         );
     }
     let resolved = closed(PUBLICATION, "resolved");
-    assert_eq!(resolved.len(), 3);
+    assert_eq!(resolved.len(), 4);
+    assert!(resolved.iter().any(|r| r["data"]["result"]
+        == json!({"stage":"network","outcome":"failed","at":r["data"]["result"]["at"],"reason":"no_peers"})));
     // A message discarded before the networking call is a local result at an unexposed time.
     let local: Vec<_> = resolved
         .iter()
@@ -1014,20 +1125,36 @@ pub(crate) fn check_test_records(records: &[Value]) {
             record["data"]["closed"]["at"]["unix_ns"]
         );
     }
+    let mut refusals = vec![];
     for record in closed(PROCESSED, "resolved") {
         let data = &record["data"];
-        assert!(is_point(&data["submitted"]));
+        let admission = data["admission"]["outcome"].as_str().unwrap();
         assert_eq!(
-            data["admission"]["outcome"],
-            if data["outcome"] == "decode_error" {
-                "not_reached"
+            admission,
+            if data["outcome"] == "not_reached" {
+                "rejected"
             } else if is_point(&data["validation_started"]) {
                 "accepted"
             } else {
-                "unknown"
+                // Decode failure, or a receipt guard discarded before any submission.
+                "not_reached"
             }
         );
+        assert_eq!(is_point(&data["submitted"]), admission != "not_reached");
+        if is_point(&data["decode_finished"]) && is_point(&data["submitted"]) {
+            // Decode-before-queue: the submission stamp follows inline decode.
+            assert!(mono(&data["decode_finished"]) <= mono(&data["submitted"]));
+        }
+        if admission == "rejected" {
+            assert_eq!(data["reason"], "none");
+            assert_eq!(data["validation_started"], missing("not_reached"));
+            assert!(is_point(&data["decode_finished"]));
+            assert!(mono(&data["submitted"]) <= mono(&data["admission"]["at"]));
+            refusals.push(data["admission"]["reason"].as_str().unwrap());
+        }
     }
+    refusals.sort_unstable();
+    assert_eq!(refusals, ["queue_full", "shutdown"]);
     assert!(
         cl.iter()
             .any(|r| r["data"]["object"]["builder_index"].as_str() == Some("18446744073709551615"))
@@ -1086,6 +1213,8 @@ pub(crate) fn exercise_test_registry_regressions() {
         a.decode_started();
         a.decode_finished();
         decoded(&a, &id, block_object(n, 1));
+        handoff(a);
+        let a = submit(&id).unwrap();
         validation_started(&id);
         validation_finished(&id);
         a
@@ -1118,7 +1247,10 @@ pub(crate) fn exercise_test_registry_regressions() {
         1
     );
     // The final verdict both stamps the actual finish and atomically closes every queued guard.
-    let queued = resume(&id(10_001)).unwrap();
+    let queued = Attempt {
+        id: a.id.clone(),
+        closed: Arc::clone(&a.closed),
+    };
     let mut message_id = [0u8; 20];
     message_id[4..].copy_from_slice(&10_001u128.to_be_bytes());
     verdict(&message_id, "accepted", "none");
@@ -1170,7 +1302,7 @@ pub(crate) fn exercise_test_registry_regressions() {
     drop(held);
     drop(a);
     assert_eq!(generated(), initial);
-    assert!(resume(&id(10_003)).is_none());
+    assert!(submit(&id(10_003)).is_none());
 
     // Missing required accepted boundaries still suppress the record without export admission.
     let a = received(Kind::Block, REGRESSION_TOPIC, &id(10_004)).unwrap();
@@ -1267,7 +1399,7 @@ pub(crate) fn exercise_test_registry_regressions() {
         .1;
     assert_eq!(after.generated, initial.generated + 1);
     assert_eq!(after.dropped, initial.dropped + 1);
-    assert!(resume(&id(10_009)).is_none());
+    assert!(submit(&id(10_009)).is_none());
 }
 
 #[cfg(test)]

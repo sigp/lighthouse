@@ -1,6 +1,6 @@
 //! Shared BN/VC configuration. Deployment identity is independent of process identity.
 use crate::{Config, ExportSettings, Recorder, install_global};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Validate the common family selector without reading environment or enabling any signal.
@@ -84,7 +84,7 @@ pub fn start_families(
         "hardware_ref":std::env::var("PQ_MEASUREMENT_HARDWARE_REF").unwrap_or_else(|_|"unavailable:CPU model, allocation, quota, affinity, memory limit and execution environment; deployment must supply host metadata".into()),
         "metrics_node_ref":format!("deployment:{node_id}"),"schedule_ref":"per-duty collection/broadcast/proposal timestamps",
         "gossip_id_algorithm":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
-        "instrumentation_revision":"lighthouse-eth.telemetry/0.5 (spec 6b09fa8, registry 0.10.0); aggregate submitted is stamped before the beacon-processor try_send, whose refusal is a rejected admission at its error return while acceptance time is not exposed; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
+        "instrumentation_revision":"lighthouse-eth.telemetry/0.5 (spec 9ff30ac, registry 0.10.0); aggregate submitted is stamped before the beacon-processor try_send, whose refusal is a rejected admission at its error return while acceptance time is not exposed; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
         "hooks":{
             "receipt":{"code_location":if bn{"lighthouse_network::service::inject_gs_event before SSZ decode"}else{"not_exposed: validator client has no gossip stack"},"decompression":"before","deduplication":"before"},
             "validation_start":if bn{"network_beacon_processor::process_gossip_aggregate and per-item PQ batch callback; submission stamped in send_gossip_aggregate before try_send, or in the reprocess ready callback for a deferred retry"}else{"not_exposed"},
@@ -131,14 +131,24 @@ pub fn start_families(
     let mut config = Config::from_settings(settings, format!("lighthouse-{role}"), data)?;
     config.pq_enabled = pq_enabled;
     config.cl_context_data = cl_context;
-    config.bandwidth_context_data = bandwidth_enabled.then(|| json!({
-        "network":network, "genesis_validators_root":genesis_root,
-        "genesis_time_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
-        "slot_duration_ns":slot_duration.as_nanos().to_string(), "client_version":if client_commit.is_empty(){"unknown"}else{client_commit},
-        "network_library_revision":"e132621dab1ee41f29f2b98e155d210b4bc7a54c", "instrumentation_revision":"lighthouse gossip metrics registry 0.8.0",
-        "deployment_ref": config.settings.resources.get("eth.deployment.ref").map(String::as_str).unwrap_or("unknown"),
-        "subscription_config_ref":config.settings.resources.get("eth.subscription_config.ref").map(String::as_str).unwrap_or("unknown")
-    }));
+    config.bandwidth_context_data = bandwidth_enabled.then(|| {
+        let resource = |key: &str| {
+            config
+                .settings
+                .resources
+                .get(key)
+                .map_or("unknown", String::as_str)
+        };
+        bandwidth_context(
+            network,
+            &genesis_root,
+            genesis_time,
+            slot_duration,
+            client_commit,
+            resource("eth.deployment.ref"),
+            resource("eth.subscription_config.ref"),
+        )
+    });
     let recorder = Recorder::start(config)?;
     install_global(recorder)
         .map_err(|_| "measurement recorder already initialized in this process".to_owned())?;
@@ -146,6 +156,25 @@ pub fn start_families(
         crate::cl::start(slot_duration, producer);
     }
     Ok(())
+}
+
+/// The traffic-context body before the gossip observer adds its series descriptors.
+pub(crate) fn bandwidth_context(
+    network: &str,
+    genesis_root: &str,
+    genesis_time: u64,
+    slot_duration: Duration,
+    client_commit: &str,
+    deployment_ref: &str,
+    subscription_config_ref: &str,
+) -> Value {
+    json!({
+        "network":network, "genesis_validators_root":genesis_root,
+        "genesis_time_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
+        "slot_duration_ns":slot_duration.as_nanos().to_string(), "client_version":if client_commit.is_empty(){"unknown"}else{client_commit},
+        "network_library_revision":"e132621dab1ee41f29f2b98e155d210b4bc7a54c", "instrumentation_revision":"lighthouse gossip metrics registry 0.8.0",
+        "deployment_ref":deployment_ref,"subscription_config_ref":subscription_config_ref
+    })
 }
 
 #[cfg(test)]

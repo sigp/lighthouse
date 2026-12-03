@@ -1089,6 +1089,28 @@
         {
           "if": {
             "properties": {
+              "submitted": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "outcome": {
+                    "const": "not_reached"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "admission": {
                 "properties": {
                   "outcome": {
@@ -1149,6 +1171,11 @@
                 ]
               },
               "validation_started": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              },
+              "validation_finished": {
                 "const": {
                   "missing": "not_reached"
                 }

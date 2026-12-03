@@ -4142,6 +4142,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 let slot = envelope.message.payload.slot_number;
                 let processor = Arc::clone(&self);
                 let retry_guard = cl_id.as_deref().and_then(pq_measurement::cl::retry);
+                let retry_id = retry_guard.as_ref().and(cl_id.clone());
                 let process_fn = Box::pin(async move {
                     let _retry_guard = retry_guard;
                     if let Some(id) = &cl_id {
@@ -4161,20 +4162,18 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         }
                     }
                 });
-                if self
-                    .beacon_processor_send
-                    .try_send(WorkEvent {
-                        drop_during_sync: false,
-                        work: Work::Reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
-                            QueuedGossipEnvelope {
-                                beacon_block_slot: slot,
-                                beacon_block_root: block_root,
-                                process_fn,
-                            },
-                        )),
-                    })
-                    .is_err()
-                {
+                let result = self.beacon_processor_send.try_send(WorkEvent {
+                    drop_during_sync: false,
+                    work: Work::Reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
+                        QueuedGossipEnvelope {
+                            beacon_block_slot: slot,
+                            beacon_block_root: block_root,
+                            process_fn,
+                        },
+                    )),
+                });
+                Self::observe_cl_send(retry_id.as_deref(), &result);
+                if result.is_err() {
                     debug!(?block_root, "Unable to defer PQ execution payload");
                 }
             }
@@ -4341,6 +4340,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         let inner_self = self.clone();
                         let chain = self.chain.clone();
                         let retry_guard = cl_id.as_deref().and_then(pq_measurement::cl::retry);
+                        let retry_id = retry_guard.as_ref().and(cl_id.clone());
                         let process_fn = Box::pin(async move {
                             let _retry_guard = retry_guard;
                             if let Some(id) = &cl_id {
@@ -4375,22 +4375,18 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             }
                         });
 
-                        if self
-                            .beacon_processor_send
-                            .try_send(WorkEvent {
-                                drop_during_sync: false,
-                                work: Work::Reprocess(
-                                    ReprocessQueueMessage::UnknownBlockForEnvelope(
-                                        QueuedGossipEnvelope {
-                                            beacon_block_slot: envelope_slot,
-                                            beacon_block_root: block_root,
-                                            process_fn,
-                                        },
-                                    ),
-                                ),
-                            })
-                            .is_err()
-                        {
+                        let result = self.beacon_processor_send.try_send(WorkEvent {
+                            drop_during_sync: false,
+                            work: Work::Reprocess(ReprocessQueueMessage::UnknownBlockForEnvelope(
+                                QueuedGossipEnvelope {
+                                    beacon_block_slot: envelope_slot,
+                                    beacon_block_root: block_root,
+                                    process_fn,
+                                },
+                            )),
+                        });
+                        Self::observe_cl_send(retry_id.as_deref(), &result);
+                        if result.is_err() {
                             error!(
                                 %envelope_slot,
                                 ?block_root,
