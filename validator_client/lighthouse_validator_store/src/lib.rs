@@ -278,8 +278,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
 
     fn signing_context(&self, domain: Domain, signing_epoch: Epoch) -> SigningContext {
         if domain == Domain::VoluntaryExit {
-            if self.spec.fork_name_at_epoch(signing_epoch).deneb_enabled() {
-                // EIP-7044
+            // EIP-7044: from Deneb on, an exit of any epoch is verified with the Capella fork
+            // version. An exit for an earlier epoch is included in a state of the current fork,
+            // so decide by the later of the exit epoch and the current epoch.
+            let fork_epoch = self.current_epoch().map_or(signing_epoch, |current_epoch| {
+                std::cmp::max(signing_epoch, current_epoch)
+            });
+            if self.spec.fork_name_at_epoch(fork_epoch).deneb_enabled() {
                 SigningContext {
                     domain,
                     epoch: signing_epoch,
@@ -1694,6 +1699,32 @@ mod tests {
         assert_eq!(
             store.get_gas_limit_defaulting(None, Some(Epoch::new(LATER_SCHEDULE_EPOCH))),
             LATER_SCHEDULED_GAS_LIMIT
+        );
+    }
+
+    #[tokio::test]
+    async fn voluntary_exit_for_an_earlier_epoch_uses_capella_version_after_deneb() {
+        let mut spec = E::default_spec();
+        spec.altair_fork_epoch = Some(Epoch::new(0));
+        spec.bellatrix_fork_epoch = Some(Epoch::new(0));
+        spec.capella_fork_epoch = Some(Epoch::new(1));
+        spec.deneb_fork_epoch = Some(Epoch::new(2));
+        let capella_fork_version = spec.capella_fork_version;
+        let bellatrix_fork_version = spec.bellatrix_fork_version;
+        let clock = slot_clock_at_epoch(3);
+        let (store, _dir) = build_store(spec, None, clock.clone()).await;
+
+        // The chain is in Deneb: an exit for an epoch before Capella uses the Capella version.
+        let context = store.signing_context(Domain::VoluntaryExit, Epoch::new(0));
+        assert_eq!(context.fork.current_version, capella_fork_version);
+        assert_eq!(context.fork.previous_version, capella_fork_version);
+
+        // Before Deneb, the exit epoch's fork version is kept.
+        clock.set_slot(Epoch::new(1).start_slot(E::slots_per_epoch()).as_u64());
+        let context = store.signing_context(Domain::VoluntaryExit, Epoch::new(0));
+        assert_eq!(
+            context.fork.get_fork_version(Epoch::new(0)),
+            bellatrix_fork_version
         );
     }
 
