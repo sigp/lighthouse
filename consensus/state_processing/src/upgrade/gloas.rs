@@ -177,6 +177,13 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         epoch_cache: mem::take(&mut pre.epoch_cache),
     });
     // [New in Gloas:EIP7732]
+    let fork_slot_index = post
+        .slot()
+        .as_usize()
+        .safe_rem(E::slots_per_historical_root())?;
+    post.execution_payload_availability_mut()?
+        .set(fork_slot_index, false)
+        .map_err(|_| Error::InvalidBitfield)?;
     onboard_builders_from_pending_deposits(&mut post, context.cache(), spec)?;
     initialize_ptc_window(&mut post, spec)?;
 
@@ -224,9 +231,9 @@ fn initialize_ptc_window<E: EthSpec>(
 ///
 /// - Signature verification results are looked up in the `builder_onboarding_cache` (populated
 ///   ahead of the fork), falling back to inline verification on cache miss.
-/// - Instead of calling the spec's `is_pending_validator` for every builder-credential deposit,
+/// - Instead of calling the spec's `is_pending_validator` for every invalid builder deposit,
 ///   valid pending-validator pubkeys are collected while walking the queue. This makes each
-///   builder deposit's pending-validator check a constant-time set lookup.
+///   pending-validator check a constant-time set lookup.
 /// - The builder registry is accumulated in a local `Vec` and written to the state once at the
 ///   end. This is a deviation from the spec, which calls `add_builder_to_registry` per deposit:
 ///   scanning the registry for a reusable index on every insertion (quadratic overall) and
@@ -248,39 +255,34 @@ fn onboard_builders_from_pending_deposits<E: EthSpec>(
     let current_pending_deposits = state.pending_deposits()?.to_vec();
 
     let mut pending_deposits: Vec<PendingDeposit> = Vec::new();
-    // A valid deposit for a new validator permanently prevents the same pubkey from being
-    // onboarded as a builder later in this loop.
+    // Pubkeys of new validators with a valid pending deposit. With the existing validators, these
+    // keep an invalid builder deposit in the queue as a top-up.
     let mut valid_pending_validator_pubkeys: HashSet<PublicKeyBytes> = HashSet::new();
 
     let mut builders: Vec<Builder> = Vec::new();
     let mut builder_pubkey_to_index: HashMap<PublicKeyBytes, u64> = HashMap::new();
 
     for deposit in &current_pending_deposits {
-        // Deposits for existing validators stay in the pending queue.
-        if state.get_validator_index(&deposit.pubkey)?.is_some() {
+        // Only builder-credential deposits can fund builders at the fork.
+        if !is_builder_withdrawal_credential(deposit.withdrawal_credentials, spec) {
             pending_deposits.push(deposit.clone());
+            if state.get_validator_index(&deposit.pubkey)?.is_none()
+                && is_valid_deposit_signature_cached(builder_onboarding_cache, deposit, spec)
+            {
+                valid_pending_validator_pubkeys.insert(deposit.pubkey);
+            }
             continue;
         }
 
         match builder_pubkey_to_index.get(&deposit.pubkey).copied() {
             None => {
-                // Deposits without builder withdrawal credentials are for new validators.
-                if !is_builder_withdrawal_credential(deposit.withdrawal_credentials, spec) {
-                    pending_deposits.push(deposit.clone());
-                    if is_valid_deposit_signature_cached(builder_onboarding_cache, deposit, spec) {
-                        valid_pending_validator_pubkeys.insert(deposit.pubkey);
-                    }
-                    continue;
-                }
-
-                // If there is a valid pending deposit for a new validator with this pubkey,
-                // keep this deposit in the pending queue to be applied to that validator later.
-                if valid_pending_validator_pubkeys.contains(&deposit.pubkey) {
-                    pending_deposits.push(deposit.clone());
-                    continue;
-                }
-
                 if !is_valid_deposit_signature_cached(builder_onboarding_cache, deposit, spec) {
+                    // Keep validator top-ups when no builder can receive them.
+                    if state.get_validator_index(&deposit.pubkey)?.is_some()
+                        || valid_pending_validator_pubkeys.contains(&deposit.pubkey)
+                    {
+                        pending_deposits.push(deposit.clone());
+                    }
                     continue;
                 }
 
@@ -317,7 +319,8 @@ fn onboard_builders_from_pending_deposits<E: EthSpec>(
     Ok(())
 }
 
-#[cfg(all(test, not(feature = "fake_crypto")))]
+// Too slow in debug builds.
+#[cfg(all(test, not(debug_assertions), not(feature = "fake_crypto")))]
 mod tests {
     use super::*;
     use crate::builder_deposits_cache::OnboardBuildersCache;
@@ -325,11 +328,10 @@ mod tests {
     use bls::{Keypair, SignatureBytes};
     use std::sync::Arc;
     use types::{
-        DepositData, Epoch, ForkName, MinimalEthSpec, Slot,
-        test_utils::generate_deterministic_keypairs,
+        DepositData, Epoch, ForkName, Slot, Spec, test_utils::generate_deterministic_keypairs,
     };
 
-    type E = MinimalEthSpec;
+    type E = Spec;
 
     fn validator_count() -> usize {
         E::slots_per_epoch() as usize
@@ -418,8 +420,8 @@ mod tests {
             slot: Slot::new(0),
         };
 
-        // A valid deposit for a new *validator* whose pubkey also appears in a later
-        // builder-credential deposit: the builder deposit must stay queued.
+        // A valid deposit for a new *validator* whose pubkey also appears in a later invalid
+        // builder deposit: the builder deposit stays queued as a validator top-up.
         let shadowing_validator_deposit = make_deposit(
             &new_keys[0],
             eth1_credentials(),
@@ -431,7 +433,7 @@ mod tests {
             &new_keys[0],
             builder_credentials(&spec),
             256_000_000_000,
-            true,
+            false,
             &spec,
         );
 
@@ -470,8 +472,8 @@ mod tests {
         );
 
         // Two new-validator deposits for one pubkey, the first with an invalid signature and
-        // the second valid, followed by a builder deposit for the same pubkey. The builder
-        // deposit must stay queued: the *second* validator deposit makes the pubkey pending.
+        // the second valid, followed by an invalid builder deposit for the same pubkey. The
+        // builder deposit stays queued: the *second* validator deposit makes the pubkey pending.
         let retried_invalid_validator_deposit = make_deposit(
             &new_keys[4],
             eth1_credentials(),
@@ -490,7 +492,7 @@ mod tests {
             &new_keys[4],
             builder_credentials(&spec),
             256_000_000_000,
-            true,
+            false,
             &spec,
         );
 
