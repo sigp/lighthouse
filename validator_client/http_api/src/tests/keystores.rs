@@ -604,6 +604,52 @@ async fn import_invalid_slashing_protection() {
 }
 
 #[tokio::test]
+async fn set_and_delete_settings_of_unknown_key_are_not_found() {
+    run_test(|tester: ApiTester| async move {
+        let _ = &tester;
+        let pubkey = keystore_pubkey(&new_keystore(random_password_string()));
+        let not_found = Some(404);
+
+        let err = tester
+            .client
+            .post_fee_recipient(
+                &pubkey,
+                &UpdateFeeRecipientRequest {
+                    ethaddress: Address::repeat_byte(1),
+                },
+            )
+            .await
+            .expect_err("should not set the fee recipient of an unknown key");
+        assert_eq!(err.status().map(|status| status.as_u16()), not_found);
+        let err = tester
+            .client
+            .delete_fee_recipient(&pubkey)
+            .await
+            .expect_err("should not delete the fee recipient of an unknown key");
+        assert_eq!(err.status().map(|status| status.as_u16()), not_found);
+
+        let err = tester
+            .client
+            .post_gas_limit(
+                &pubkey,
+                &UpdateGasLimitRequest {
+                    gas_limit: 30_000_000,
+                },
+            )
+            .await
+            .expect_err("should not set the gas limit of an unknown key");
+        assert_eq!(err.status().map(|status| status.as_u16()), not_found);
+        let err = tester
+            .client
+            .delete_gas_limit(&pubkey)
+            .await
+            .expect_err("should not delete the gas limit of an unknown key");
+        assert_eq!(err.status().map(|status| status.as_u16()), not_found);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn check_get_set_fee_recipient() {
     run_test(|tester: ApiTester| async move {
         let _ = &tester;
@@ -719,6 +765,27 @@ async fn check_get_set_fee_recipient() {
                 }
             );
         }
+
+        // the zero address is refused and leaves the fee recipient unchanged
+        tester
+            .client
+            .post_fee_recipient(
+                &all_pubkeys[1],
+                &UpdateFeeRecipientRequest {
+                    ethaddress: Address::ZERO,
+                },
+            )
+            .await
+            .expect_err("should refuse the zero fee recipient");
+        assert_eq!(
+            tester
+                .client
+                .get_fee_recipient(&all_pubkeys[1])
+                .await
+                .expect("should get fee recipient")
+                .ethaddress,
+            fee_recipient_public_key_1
+        );
 
         // should be able to override previous fee_recipient
         tester
