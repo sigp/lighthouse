@@ -631,7 +631,7 @@ pub fn get_config<E: EthSpec>(
             );
         }
 
-        if !root_str.chars().count() == 66 {
+        if root_str.len() != 66 {
             return Err(
                 "Unable to parse weak subjectivity checkpoint root, must have 32 bytes".to_string(),
             );
