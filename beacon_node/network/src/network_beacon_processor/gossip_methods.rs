@@ -4072,6 +4072,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     // The following variants are produced during envelope import, not gossip
                     // verification, so they cannot be reached here. Ignore them to be safe.
                     | EnvelopeError::BlockRootNotInForkChoice(_)
+                    | EnvelopeError::DuplicateFullyImported(_)
                     | EnvelopeError::InternalError(_) => {
                         self.propagate_validation_result(
                             message_id,
