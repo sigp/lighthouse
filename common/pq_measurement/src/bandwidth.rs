@@ -1,5 +1,9 @@
-//! Gossip payload-copy accounting exported as cumulative `eth.cl.gossip.*` OpenTelemetry counters.
+//! Gossip payload copies and P2P stream bytes exported as cumulative OpenTelemetry counters.
 //! Hooks add to fixed atomics; the SDK reads them at each `OTEL_METRIC_EXPORT_INTERVAL`.
+mod p2p;
+
+pub use p2p::{IoBytes, P2pBandwidth, RpcIo};
+
 use crate::{Mode, Recorder};
 use opentelemetry::{
     KeyValue,
@@ -99,7 +103,7 @@ pub struct Gossip {
     enabled: [bool; SERIES],
     context: Value,
     next_context_ns: AtomicU64,
-    _instruments: [ObservableCounter<u64>; 2],
+    _instruments: Vec<ObservableCounter<u64>>,
 }
 impl Gossip {
     /// One process-wide instance: the SDK keeps a single value per series, so every network
@@ -109,6 +113,7 @@ impl Gossip {
         partials: bool,
         envelope: bool,
         da: bool,
+        p2p: P2pBandwidth,
     ) -> Result<Arc<Self>, String> {
         let mut installed = GOSSIP
             .lock()
@@ -121,7 +126,7 @@ impl Gossip {
             .as_ref()
             .ok_or("bandwidth metrics disabled")?
             .meter("lighthouse.eth.telemetry");
-        let gossip = Self::new(recorder, &meter, partials, envelope, da)?;
+        let gossip = Self::new(recorder, &meter, partials, envelope, da, p2p)?;
         gossip.emit_context();
         *installed = Some(gossip.clone());
         Ok(gossip)
@@ -132,6 +137,7 @@ impl Gossip {
         partials: bool,
         envelope: bool,
         da: bool,
+        p2p: P2pBandwidth,
     ) -> Result<Arc<Self>, String> {
         let mut context = recorder
             .bandwidth_context_data
@@ -190,7 +196,13 @@ impl Gossip {
                 .with_description("Gossip payload copies or partial units at the RX/TX boundary")
                 .with_callback(move |observer| units.observe(1, observer))
                 .build(),
-        ];
+        ]
+        .into_iter()
+        .chain(p2p.install(meter, &mut context))
+        .collect();
+        if !recorder.valid_record_body("eth.cl.traffic_context", &context) {
+            return Err("bandwidth context exceeds bounded export limits".into());
+        }
         Ok(Arc::new(Self {
             next_context_ns: AtomicU64::new(
                 recorder.monotonic_ns().saturating_add(CONTEXT_INTERVAL_NS),
@@ -261,11 +273,16 @@ impl Gossip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry_proto::tonic::{
+        collector::metrics::v1::ExportMetricsServiceRequest,
+        metrics::v1::{AggregationTemporality, metric::Data, number_data_point},
+    };
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, InMemoryMetricExporterBuilder, Temporality,
         data::{AggregatedMetrics, MetricData},
     };
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     type Points = BTreeMap<(String, String, String, String), u64>;
 
@@ -319,6 +336,186 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn p2p_sdk_exports_exact_cumulative_bytes_and_context() {
+        use prost::Message;
+
+        // Canonical method keys from bandwidth_metrics.yaml in registry 0.11.0.
+        let rpc = RpcIo::new([
+            "status",
+            "goodbye",
+            "ping",
+            "metadata",
+            "beacon_blocks_by_range",
+            "beacon_blocks_by_root",
+            "beacon_blocks_by_head",
+            "blob_sidecars_by_range",
+            "blob_sidecars_by_root",
+            "data_column_sidecars_by_range",
+            "data_column_sidecars_by_root",
+            "execution_payload_envelopes_by_range",
+            "execution_payload_envelopes_by_root",
+            "light_client_bootstrap",
+            "light_client_optimistic_update",
+            "light_client_finality_update",
+            "light_client_updates_by_range",
+        ]);
+        let stream = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let read_stream = stream.clone();
+        let (endpoint, sink, stop) = crate::tests::collector().await;
+        let mut cfg = crate::tests::config(&endpoint);
+        cfg.pq_enabled = false;
+        cfg.bandwidth_context_data = Some(crate::client::bandwidth_context(
+            "test-network",
+            &format!("0x{:064x}", 1),
+            1_800_000_000,
+            Duration::from_secs(12),
+            "test-commit",
+            "unknown",
+            "unknown",
+        ));
+        let recorder = Recorder::start(cfg.clone()).unwrap();
+        let exporter = InMemoryMetricExporterBuilder::new().build();
+        let provider = SdkMeterProvider::builder()
+            .with_resource(crate::transport::resource(&cfg, recorder.process_id()))
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let meter = provider.meter("lighthouse.eth.telemetry");
+        let gossip = Gossip::new(
+            recorder.clone(),
+            &meter,
+            true,
+            true,
+            true,
+            P2pBandwidth {
+                stream: Some(Box::new(move || {
+                    read_stream
+                        .each_ref()
+                        .map(|bytes| bytes.load(Ordering::Relaxed))
+                })),
+                rpc: Some(rpc.clone()),
+            },
+        )
+        .unwrap();
+        gossip.emit_context();
+
+        let collect = || {
+            provider.force_flush().unwrap();
+            let result = ExportMetricsServiceRequest::from(
+                exporter.get_finished_metrics().unwrap().last().unwrap(),
+            );
+            exporter.reset();
+            result
+        };
+        fn p2p_metrics(
+            request: &ExportMetricsServiceRequest,
+        ) -> impl Iterator<Item = &opentelemetry_proto::tonic::metrics::v1::Metric> {
+            request
+                .resource_metrics
+                .iter()
+                .flat_map(|resource| &resource.scope_metrics)
+                .flat_map(|scope| &scope.metrics)
+                .filter(|metric| metric.name.starts_with("eth.cl.p2p."))
+        }
+        let idle = collect();
+        assert_eq!(p2p_metrics(&idle).count(), 2);
+        let large = (1_u64 << 53) + 1;
+        stream[0].store(large, Ordering::Relaxed);
+        stream[1].store(i64::MAX as u64, Ordering::Relaxed);
+        rpc.method(2).unwrap().add(Direction::Rx, 3);
+        let transferred = collect();
+        for (name, expected_len, expected_keys) in [
+            ("eth.cl.p2p.stream.io", 2, &["network.io.direction"][..]),
+            (
+                "eth.cl.p2p.rpc.io",
+                34,
+                &["eth.cl.p2p.rpc.method", "network.io.direction"],
+            ),
+        ] {
+            let initial = p2p_metrics(&idle)
+                .find(|metric| metric.name == name)
+                .unwrap();
+            let next = p2p_metrics(&transferred)
+                .find(|metric| metric.name == name)
+                .unwrap();
+            assert_eq!(next.unit, "By");
+            let (Some(Data::Sum(initial)), Some(Data::Sum(next))) = (&initial.data, &next.data)
+            else {
+                panic!("expected cumulative Sum");
+            };
+            assert!(next.is_monotonic);
+            assert_eq!(
+                next.aggregation_temporality,
+                AggregationTemporality::Cumulative as i32
+            );
+            assert_eq!(initial.data_points.len(), expected_len);
+            assert_eq!(next.data_points.len(), expected_len);
+            for point in &initial.data_points {
+                assert_eq!(point.value, Some(number_data_point::Value::AsInt(0)));
+            }
+            for point in &next.data_points {
+                let mut keys: Vec<_> = point
+                    .attributes
+                    .iter()
+                    .map(|attr| attr.key.as_str())
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(keys, expected_keys);
+                assert_eq!(
+                    point.start_time_unix_nano,
+                    initial.data_points[0].start_time_unix_nano
+                );
+                assert!(point.start_time_unix_nano > 0);
+                assert!(point.time_unix_nano >= initial.data_points[0].time_unix_nano);
+                assert!(point.time_unix_nano >= point.start_time_unix_nano);
+                assert_eq!(point.flags, 0);
+            }
+            let mut values: Vec<_> = next
+                .data_points
+                .iter()
+                .filter_map(|point| match point.value {
+                    Some(number_data_point::Value::AsInt(value)) if value > 0 => Some(value),
+                    _ => None,
+                })
+                .collect();
+            values.sort_unstable();
+            if expected_len == 2 {
+                assert_eq!(values, [large as i64, i64::MAX]);
+            } else {
+                assert_eq!(values, [3]);
+            }
+        }
+
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+        let context = crate::tests::collector_records(&sink)
+            .into_iter()
+            .find(|row| row["event_name"] == "eth.cl.traffic_context")
+            .unwrap();
+        assert_eq!(context["data"]["stream_io"]["rx"]["status"], "observed");
+        assert_eq!(
+            context["data"]["rpc_io"]["methods"]
+                .as_array()
+                .unwrap()
+                .len(),
+            17
+        );
+        if let Ok(path) = std::env::var("PQ_MEASUREMENT_P2P_CAPTURE_DIR") {
+            let path = std::path::Path::new(&path);
+            std::fs::write(
+                path.join("context.json"),
+                serde_json::to_vec_pretty(&[context]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(path.join("idle-metrics.pb"), idle.encode_to_vec()).unwrap();
+            std::fs::write(
+                path.join("transferred-metrics.pb"),
+                transferred.encode_to_vec(),
+            )
+            .unwrap();
+        }
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
     async fn cumulative_counters_cover_only_observed_series() {
         let (endpoint, sink, stop) = crate::tests::collector().await;
         let mut cfg = crate::tests::config(&endpoint);
@@ -338,8 +535,15 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        let gossip =
-            Gossip::new(recorder.clone(), &provider.meter("test"), true, false, true).unwrap();
+        let gossip = Gossip::new(
+            recorder.clone(),
+            &provider.meter("test"),
+            true,
+            false,
+            true,
+            P2pBandwidth::default(),
+        )
+        .unwrap();
         gossip.emit_context();
         gossip.observe(Direction::Rx, 1, 600);
         gossip.observe(Direction::Rx, 1, 400);
@@ -475,6 +679,8 @@ mod tests {
         assert_eq!(descriptors[3]["rx"]["status"], "not_applicable");
         assert_eq!(descriptors[6]["representation"], "partial_body");
         assert!(context["data"].get("legacy_aggregate").is_none());
+        assert!(context["data"].get("stream_io").is_none());
+        assert!(context["data"].get("rpc_io").is_none());
         // Opt-in capture permits external validation against the traffic-context schema.
         if let Ok(path) = std::env::var("PQ_MEASUREMENT_BANDWIDTH_CAPTURE") {
             std::fs::write(path, serde_json::to_vec_pretty(&[&context]).unwrap()).unwrap();

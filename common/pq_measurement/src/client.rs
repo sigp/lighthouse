@@ -172,7 +172,7 @@ pub(crate) fn bandwidth_context(
         "network":network, "genesis_validators_root":genesis_root,
         "genesis_time_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
         "slot_duration_ns":slot_duration.as_nanos().to_string(), "client_version":if client_commit.is_empty(){"unknown"}else{client_commit},
-        "network_library_revision":"e132621dab1ee41f29f2b98e155d210b4bc7a54c", "instrumentation_revision":"lighthouse gossip metrics registry 0.8.0",
+        "network_library_revision":"aa5941408ea7a96d5b0beb2f9051cd53a2397746", "instrumentation_revision":"lighthouse bandwidth metrics registry 0.11.0 (spec d1dad19)",
         "deployment_ref":deployment_ref,"subscription_config_ref":subscription_config_ref
     })
 }

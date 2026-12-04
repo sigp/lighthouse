@@ -182,8 +182,8 @@ kzg = { path = "crypto/kzg" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
 leanvm_claims = { package = "claims", git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
 lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b", features = ["cpu_tiers"] }
-libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
-libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c" }
+libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "aa5941408ea7a96d5b0beb2f9051cd53a2397746", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
+libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "aa5941408ea7a96d5b0beb2f9051cd53a2397746" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
 lighthouse_validator_store = { path = "validator_client/lighthouse_validator_store" }
 lighthouse_version = { path = "common/lighthouse_version" }

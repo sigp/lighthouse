@@ -539,7 +539,7 @@ impl Recorder {
         if self.stopped.load(Ordering::Relaxed)
             || at.unix_ns.parse::<u64>().is_err()
             || at.process_id != self.process_id
-            || !valid_body(&data, self.max_record_bytes)
+            || !self.valid_record_body(event_name, &data)
         {
             self.health.dropped(index, 1);
             return false;
@@ -548,6 +548,18 @@ impl Recorder {
             &self.logger,
             &self.record(event_name, sequence, at, mode, data),
         )
+    }
+
+    fn valid_record_body(&self, event_name: &str, data: &Value) -> bool {
+        if event_name == "eth.cl.traffic_context" && data.get("rpc_io").is_some() {
+            // Each of the 17 method coverage entries adds several containers and keys to the
+            // conservative traversal budget. Preserve the configured serialized size limit.
+            valid_body(data, self.max_record_bytes.saturating_add(32_768))
+                && serde_json::to_vec(data)
+                    .is_ok_and(|encoded| encoded.len() <= self.max_record_bytes)
+        } else {
+            valid_body(data, self.max_record_bytes)
+        }
     }
 
     fn record(

@@ -1,4 +1,4 @@
-use super::methods::*;
+use super::{bandwidth::CountingStream, methods::*};
 use crate::rpc::codec::SSZSnappyInboundCodec;
 use futures::future::BoxFuture;
 use futures::prelude::{AsyncRead, AsyncWrite};
@@ -258,7 +258,9 @@ fn rpc_light_client_bootstrap_limits_by_fork(current_fork: ForkName) -> RpcLimit
 }
 
 /// Protocol names to be used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, AsRefStr, Display)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, AsRefStr, Display, EnumIter, IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
 pub enum Protocol {
     /// The Status protocol name.
@@ -501,6 +503,7 @@ pub struct RPCProtocol<E: EthSpec> {
     pub fork_context: Arc<ForkContext>,
     pub max_rpc_size: usize,
     pub enable_light_client_server: bool,
+    pub(super) bandwidth: Option<pq_measurement::bandwidth::RpcIo>,
     pub phantom: PhantomData<E>,
 }
 
@@ -774,7 +777,7 @@ pub fn rpc_data_column_limits<E: EthSpec>(
 
 pub type InboundOutput<TSocket, E> = (RequestType<E>, InboundFramed<TSocket, E>);
 pub type InboundFramed<TSocket, E> =
-    Framed<std::pin::Pin<Box<Compat<TSocket>>>, SSZSnappyInboundCodec<E>>;
+    Framed<std::pin::Pin<Box<Compat<CountingStream<TSocket>>>>, SSZSnappyInboundCodec<E>>;
 
 impl<TSocket, E> InboundUpgrade<TSocket> for RPCProtocol<E>
 where
@@ -789,7 +792,12 @@ where
         async move {
             let versioned_protocol = protocol.versioned_protocol;
             // convert the socket to tokio compatible socket
-            let socket = socket.compat();
+            let socket = CountingStream::new(
+                socket,
+                self.bandwidth.as_ref(),
+                versioned_protocol.protocol(),
+            )
+            .compat();
             let codec = match protocol.encoding {
                 Encoding::SSZSnappy => SSZSnappyInboundCodec::new(
                     protocol,
@@ -1269,6 +1277,7 @@ mod tests {
                 fork_context: fork_context.clone(),
                 max_rpc_size: spec.max_payload_size as usize,
                 enable_light_client_server: true,
+                bandwidth: None,
                 phantom: PhantomData,
             };
             let protocol_info: HashSet<SupportedProtocol> = rpc_protocol

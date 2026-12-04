@@ -1,5 +1,6 @@
 use super::RPCError;
 use super::RequestType;
+use super::bandwidth::CountingStream;
 use super::protocol::ProtocolId;
 use crate::rpc::codec::SSZSnappyOutboundCodec;
 use crate::rpc::protocol::Encoding;
@@ -23,6 +24,7 @@ pub struct OutboundRequestContainer<E: EthSpec> {
     pub req: RequestType<E>,
     pub fork_context: Arc<ForkContext>,
     pub max_rpc_size: usize,
+    pub(super) bandwidth: Option<pq_measurement::bandwidth::RpcIo>,
 }
 
 impl<E: EthSpec> UpgradeInfo for OutboundRequestContainer<E> {
@@ -39,7 +41,8 @@ impl<E: EthSpec> UpgradeInfo for OutboundRequestContainer<E> {
 
 /* Outbound upgrades */
 
-pub type OutboundFramed<TSocket, E> = Framed<Compat<TSocket>, SSZSnappyOutboundCodec<E>>;
+pub type OutboundFramed<TSocket, E> =
+    Framed<Compat<CountingStream<TSocket>>, SSZSnappyOutboundCodec<E>>;
 
 impl<TSocket, E> OutboundUpgrade<TSocket> for OutboundRequestContainer<E>
 where
@@ -52,7 +55,12 @@ where
 
     fn upgrade_outbound(self, socket: TSocket, protocol: Self::Info) -> Self::Future {
         // convert to a tokio compatible socket
-        let socket = socket.compat();
+        let socket = CountingStream::new(
+            socket,
+            self.bandwidth.as_ref(),
+            protocol.versioned_protocol.protocol(),
+        )
+        .compat();
         let codec = match protocol.encoding {
             Encoding::SSZSnappy => {
                 SSZSnappyOutboundCodec::new(protocol, self.max_rpc_size, self.fork_context.clone())

@@ -251,7 +251,7 @@ observer and must run in isolation.
 On the beacon node, select `--telemetry-events=bandwidth` or
 `--telemetry-events=pq,cl,bandwidth`. Validator clients reject `cl` and `bandwidth`.
 The profile emits the immutable `eth.cl.traffic_context` event through the OTLP Logs
-exporter above and two OpenTelemetry counters through the standard OTLP metrics
+exporter above and four OpenTelemetry counters through the standard OTLP metrics
 exporter, without enabling tracing, observer experiments or additional subnet
 subscriptions:
 
@@ -259,10 +259,14 @@ subscriptions:
 | --- | --- | --- |
 | `eth.cl.gossip.io` | `By` | Encoded payload bytes at the RX/TX boundary |
 | `eth.cl.gossip.messages` | `{message}` | Payload copies or partial units at the same boundary |
+| `eth.cl.p2p.stream.io` | `By` | Plaintext bytes read or accepted for writing by P2P mux streams, including protocol selection |
+| `eth.cl.p2p.rpc.io` | `By` | Framed consensus Req/Resp bytes crossing those streams after method selection |
 
-Both carry `eth.cl.gossip.category`, `eth.cl.gossip.representation` and
-`network.io.direction` (`receive`/`transmit`), with cumulative temporality (the SDK
-default). Configure the
+All four are cumulative and carry `network.io.direction` (`receive`/`transmit`).
+The gossip counters also carry `eth.cl.gossip.category` and
+`eth.cl.gossip.representation`. The Req/Resp counter adds
+`eth.cl.p2p.rpc.method` with the registered method name across protocol versions.
+Configure the
 metrics exporter with `OTEL_EXPORTER_OTLP_METRICS_*` (general `OTEL_EXPORTER_OTLP_*`
 fallback; protocol `grpc` or `http/protobuf`) and the resolution with
 `OTEL_METRIC_EXPORT_INTERVAL` (default 60000 ms; pilots use 100). The metrics share
@@ -285,21 +289,25 @@ callbacks; failed queue admission contributes nothing, and later expiration does
 subtract accepted copies. Paths absent from the configured forks export no series and
 are declared `not_applicable` in the context.
 
-These are encoded payload-copy bytes, not NIC bytes or physical transmission
-rate. Control/RPC/framing/encryption traffic is outside this profile. The topic
-allowlist comes from configured fork/subnet grammar, is built once, and is
-searched without per-copy allocations. No arbitrary remote topic creates a
-series. There is no telemetry-only hashing, encoding, compression or decoding.
+Gossip counts encoded payload copies. Its fork and subnet topic allowlist is built
+once and searched without per-copy allocations. The stream counter shares the
+libp2p bandwidth counters across TCP/Yamux, optional TCP/Mplex and optional QUIC.
+It runs with the bandwidth selector even when Prometheus is disabled. The Req/Resp
+wrapper counts each successful read and accepted write below the codec, including
+short operations and error response bytes. A later failure leaves transferred bytes
+counted. Both counters exclude transport headers, transport retransmissions and
+non-stream traffic. Compare levels or differences directly because they overlap.
+There is no telemetry-only hashing, encoding, compression or decoding.
 
-Each callback adds to two fixed relaxed atomics. The counters are asynchronous: the
-SDK reads the atomic totals at each export, so every observed series exports a point
-per interval, including when idle. Each point is the total since the meter provider
-started; consumers take differences between consecutive points, and a new start time
-(process restart) is a reset. Nothing on the hook path can drop an increment, so
-`eth.cl.gossip.capture.dropped` is not emitted. A failed export loses resolution only:
-the next point's total still includes those copies.
-The context is re-emitted at most once per minute. `pq.aggregate_traffic` keeps its
-own independent collector when `pq` is enabled; the two are never mirrored or added.
+The SDK reads the atomic totals at each export, including idle zeroes. Each point
+covers the counter epoch. Consumers difference consecutive points and start a new
+epoch when the start time changes. A failed export loses interval resolution, and
+the next point retains the cumulative totals. Gossip capture has no bounded handoff
+queue, so it omits `eth.cl.gossip.capture.dropped`.
+The context is re-emitted at most once per minute and includes the `stream_io` and
+`rpc_io` capabilities from [bandwidth registry 0.11.0](https://github.com/ethDreamer/pq-measurement-spec/blob/d1dad191fcf5c50bc1eddf3e9942eafc94163f1f/spec/bandwidth.md).
+Update strict receivers before deploying a producer that emits these fields.
+`pq.aggregate_traffic` keeps its own independent collector when `pq` is enabled.
 
 Traffic configuration is immutable for the process lifetime. Configured future forks
 are included in the initial mapping; changing static networking configuration
