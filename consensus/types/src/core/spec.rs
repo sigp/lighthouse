@@ -73,7 +73,6 @@ macro_rules! all_spec_consts {
             MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16384,
             MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD = 64,
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD = 16,
-            INCLUSION_LIST_COMMITTEE_SIZE = 16,
         );
     };
 }
