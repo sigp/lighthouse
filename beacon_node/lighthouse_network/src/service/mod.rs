@@ -64,7 +64,7 @@ pub mod api_types;
 mod gossip_cache;
 pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
-mod pq_metadata;
+pub mod pq_metadata;
 mod pq_traffic;
 pub mod utils;
 
@@ -569,14 +569,28 @@ impl<E: EthSpec> Network<E> {
                 .flatten()
                 .map(|topic| topic.to_string().into_bytes())
                 .collect::<HashSet<_>>();
-            waggle::behaviour::Behaviour::new(
-                waggle::config::Config::default()
-                    .set_max_topic_subscription(topic_whitelist.len())
-                    .set_topic_whitelist(Some(topic_whitelist))
-                    .set_max_protobuf_size(max_waggle_message_size::<E>())
-                    .set_max_send_queue_limit(WAGGLE_QUEUE_LEN)
-                    .set_max_receive_queue_len(WAGGLE_QUEUE_LEN),
-            )
+            let active = pq_measurement::bandwidth::waggle::WaggleIo::active();
+            let mut config = waggle::config::Config::default()
+                .set_max_topic_subscription(topic_whitelist.len())
+                .set_topic_whitelist(Some(topic_whitelist))
+                .set_max_protobuf_size(max_waggle_message_size::<E>())
+                .set_max_send_queue_limit(WAGGLE_QUEUE_LEN)
+                .set_max_receive_queue_len(WAGGLE_QUEUE_LEN);
+            if active.is_some() {
+                config = config.set_receive_observer(|topic, pieces, metadata, object_id| {
+                    if topic.ends_with(b"/beacon_aggregate_and_proof/ssz_snappy")
+                        && let Some(io) = pq_measurement::bandwidth::waggle::WaggleIo::active()
+                    {
+                        io.observe(
+                            pq_measurement::bandwidth::Direction::Rx,
+                            pieces,
+                            metadata,
+                            object_id,
+                        );
+                    }
+                });
+            }
+            waggle::behaviour::Behaviour::new(config)
         };
 
         let behaviour = {
@@ -1030,9 +1044,13 @@ impl<E: EthSpec> Network<E> {
                             id.as_deref(),
                             pq_measurement::gossip::Publication {
                                 handoff: pq_handoff.as_ref(),
+                                handoff_admission: pq_handoff
+                                    .as_ref()
+                                    .map(|_| pq_measurement::gossip::HandoffAdmission::Accepted),
                                 invoked: Some(&requested),
                                 returned: &returned,
                                 dispatch: dispatch.as_ref(),
+                                observes_dispatch: false,
                                 outcome,
                                 reason,
                             },
@@ -1113,9 +1131,13 @@ impl<E: EthSpec> Network<E> {
                 None,
                 pq_measurement::gossip::Publication {
                     handoff: Some(handoff),
+                    handoff_admission: Some(pq_measurement::gossip::HandoffAdmission::Refused(
+                        "shutdown",
+                    )),
                     invoked: None,
                     returned: &returned,
                     dispatch: None,
+                    observes_dispatch: false,
                     outcome: "failed",
                     reason: "shutdown",
                 },
@@ -1170,7 +1192,6 @@ impl<E: EthSpec> Network<E> {
                 pq_measurement::duty::published(
                     slot,
                     validator,
-                    proof,
                     &publication,
                     requested,
                     returned,
@@ -1970,9 +1991,11 @@ impl<E: EthSpec> Network<E> {
                                     id.as_deref(),
                                     pq_measurement::gossip::Publication {
                                         handoff: None,
+                                        handoff_admission: None,
                                         invoked: Some(&requested),
                                         returned: &returned,
                                         dispatch: dispatch.as_ref(),
+                                        observes_dispatch: false,
                                         outcome,
                                         reason,
                                     },

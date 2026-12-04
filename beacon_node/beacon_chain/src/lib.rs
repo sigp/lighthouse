@@ -61,6 +61,7 @@ mod persisted_fast_confirmation;
 mod persisted_fork_choice;
 mod pq;
 pub use pq::measurement::{GossipKind as PqGossipKind, ValidationOutcome as PqValidationOutcome};
+pub use pq::{WAGGLE_PUSH_PHASE, WAGGLE_REQUEST_DELAY};
 mod pre_finalization_cache;
 pub mod proposer_preferences_verification;
 pub mod proposer_prep_service;

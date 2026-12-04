@@ -908,10 +908,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             }
         }
 
-        if let Err(e) = self
-            .chain
-            .add_gossip_to_block_inclusion_pool(verified_aggregate, gossip_id)
-        {
+        if let Err(e) = self.chain.add_gossip_to_block_inclusion_pool(
+            verified_aggregate,
+            gossip_id,
+            measurement_id,
+        ) {
             if let Some(id) = measurement_id {
                 pq_measurement::gossip::pool_error(id);
             }
@@ -985,15 +986,22 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         aggregate: Box<SignedAggregateAndProof<T::EthSpec>>,
         reprocess_allowance: ReprocessAllowance,
         seen_timestamp: Duration,
+        measurement: Option<pq_measurement::gossip::WaggleReceipt>,
         outcome_tx: oneshot::Sender<WaggleAggregateOutcome>,
     ) {
         let beacon_block_root = aggregate.message().aggregate().data().beacon_block_root;
 
-        let error = match self
+        let measurement_id = measurement.as_ref().map(|receipt| receipt.key());
+        let scope = measurement_id.and_then(pq_measurement::gossip::started);
+        let verified = self
             .chain
-            .verify_aggregated_attestation_for_gossip(&aggregate)
-            .map(VerifiedAggregatedAttestation::into_verified_parts)
-        {
+            .verify_aggregated_attestation_for_gossip(&aggregate);
+        if let Some(id) = measurement_id {
+            pq_measurement::gossip::finished(id);
+        }
+        drop(scope);
+
+        let error = match verified.map(VerifiedAggregatedAttestation::into_verified_parts) {
             Ok((indexed_attestation, pq_statement)) => {
                 let verified_aggregate = VerifiedAggregate {
                     signed_aggregate: aggregate,
@@ -1005,7 +1013,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     peer_id,
                     beacon_block_root,
                     seen_timestamp,
-                    None,
+                    measurement_id,
                     || hex::encode(aggregate_id.as_ssz_bytes()),
                 );
                 // Nothing to do on error: the dissemination service stopped.
@@ -1050,7 +1058,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             let processor = self.clone();
             let message = requeue(QueuedAggregate {
                 beacon_block_root,
-                measurement: None,
+                measurement: measurement_id
+                    .and_then(|id| pq_measurement::gossip::Deferred::new(id.to_owned())),
                 process_fn: Box::new(move || {
                     processor.process_waggle_aggregate(
                         aggregate_id,
@@ -1058,6 +1067,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         aggregate,
                         reprocess_allowance.next_requeue(),
                         seen_timestamp,
+                        measurement,
                         outcome_tx,
                     )
                 }),
@@ -1096,6 +1106,19 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             ?beacon_block_root,
             "Reassembled aggregate failed validation"
         );
+        if let Some(id) = measurement_id {
+            let (outcome, reason) = match outcome {
+                WaggleAggregateOutcome::Invalid => ("rejected", "invalid"),
+                WaggleAggregateOutcome::Ignored => {
+                    match pq_validation_outcome(Some(&error), reprocess_allowance) {
+                        PqValidationOutcome::Duplicate => ("ignored", "duplicate"),
+                        _ => ("ignored", "missing_state"),
+                    }
+                }
+                WaggleAggregateOutcome::Valid => ("accepted", "none"),
+            };
+            pq_measurement::gossip::validation_failed(id, outcome, reason);
+        }
         // Nothing to do on error: the dissemination service stopped.
         let _ = outcome_tx.send(outcome);
     }

@@ -363,7 +363,6 @@ pub fn publication_metadata(slot: u64, aggregator_index: Option<u64>, proof: &[u
 pub fn published(
     slot: u64,
     aggregator_index: Option<u64>,
-    _proof: &[u8],
     publication: &Reference,
     requested: &Point,
     returned: &Point,

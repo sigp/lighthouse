@@ -2132,6 +2132,7 @@ async fn pq_waggle_aggregates_reach_proposal_pool() {
                 Box::new(SignedAggregateAndProof::Pq(aggregate)),
                 ReprocessAllowance::BlockAndPayload,
                 seen,
+                None,
                 outcome_tx,
             );
             outcome_rx

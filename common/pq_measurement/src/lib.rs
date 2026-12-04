@@ -24,6 +24,7 @@ mod settings;
 mod tests;
 pub mod traffic;
 mod transport;
+pub mod waggle;
 pub use settings::{ExportSettings, Protocol};
 
 use serde::{Deserialize, Serialize};

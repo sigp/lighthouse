@@ -48,3 +48,7 @@ impl<E: EthSpec> Provers<E> {
         }
     }
 }
+
+// The native WOOF topic service and its measurement context use the same effective policy.
+pub const WAGGLE_PUSH_PHASE: std::time::Duration = std::time::Duration::from_millis(250);
+pub const WAGGLE_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_millis(100);

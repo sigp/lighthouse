@@ -17,6 +17,7 @@ use beacon_chain::BeaconChainTypes;
 use lighthouse_network::PeerId;
 use lighthouse_network::libp2p::swarm::ConnectionId;
 use lighthouse_network::types::WaggleKind;
+use pq_measurement::gossip::HandoffAdmission;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -55,6 +56,7 @@ pub struct AggregateDisseminationSenders<E: EthSpec> {
     /// applies from. `None` for the fork digests without a topic, whose aggregates are not
     /// disseminated over waggle.
     topics: Arc<BTreeMap<Epoch, Option<Topic<E>>>>,
+    fork_digests: Arc<BTreeMap<Epoch, ForkDigest>>,
 }
 
 /// The receiving ends of `AggregateDisseminationSenders`, by the fork digest of their topic. Each
@@ -72,8 +74,12 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
         let current_fork_epoch = fork_context.current_fork_epoch();
 
         let mut topics = BTreeMap::new();
+        let mut fork_digests = BTreeMap::new();
         let mut receivers = HashMap::new();
         for epoch in spec.all_digest_epochs() {
+            if pq_measurement::global().is_some() {
+                fork_digests.insert(epoch, fork_context.context_bytes(epoch));
+            }
             if epoch < current_fork_epoch {
                 continue;
             }
@@ -90,6 +96,7 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
         (
             Self {
                 topics: Arc::new(topics),
+                fork_digests: Arc::new(fork_digests),
             },
             AggregateDisseminationReceivers { receivers },
         )
@@ -99,6 +106,7 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
     pub fn disabled() -> Self {
         Self {
             topics: Arc::new(BTreeMap::new()),
+            fork_digests: Arc::new(BTreeMap::new()),
         }
     }
 
@@ -110,15 +118,61 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
 
     /// Publishes `aggregate` through the service of the topic it is disseminated on, which is the
     /// one of the fork digest at its slot.
-    pub fn publish(&self, aggregate: NewAggregate<E>) -> Result<(), AggregateDisseminationError> {
+    pub fn publish(
+        &self,
+        mut aggregate: NewAggregate<E>,
+    ) -> Result<(), AggregateDisseminationError> {
+        let handoff = pq_measurement::point();
         let epoch = aggregate.slot().epoch(E::slots_per_epoch());
-        let (_, sender) = self
-            .topic(epoch)
-            .ok_or(AggregateDisseminationError::NoTopic)?;
-        try_send(
-            sender,
-            AggregateDisseminationMessage::NewAggregate(aggregate),
-        )
+        let topic = self.topic(epoch);
+        let fork_digest = topic.map(|(digest, _)| *digest).or_else(|| {
+            handoff.as_ref()?;
+            self.fork_digests
+                .range(..=epoch)
+                .next_back()
+                .map(|(_, digest)| *digest)
+        });
+        let mut publication = handoff
+            .zip(fork_digest)
+            .and_then(|(handoff, digest)| aggregate.observe_publication(digest, handoff));
+
+        let Some((_, sender)) = topic else {
+            if let Some(publication) = &mut publication {
+                publication.finish(None, None, None, "failed", "no_topic");
+            }
+            return Err(AggregateDisseminationError::NoTopic);
+        };
+
+        sender
+            .try_send(AggregateDisseminationMessage::NewAggregate {
+                aggregate,
+                publication,
+            })
+            .map_err(|error| {
+                let (result, reason) = match &error {
+                    TrySendError::Closed(_) => {
+                        (AggregateDisseminationError::Unsubscribed, "shutdown")
+                    }
+                    TrySendError::Full(_) => {
+                        warn!("Aggregate dissemination queue is full");
+                        (AggregateDisseminationError::QueueFull, "queue_full")
+                    }
+                };
+                if let AggregateDisseminationMessage::NewAggregate {
+                    publication: Some(mut publication),
+                    ..
+                } = error.into_inner()
+                {
+                    publication.finish(
+                        Some(HandoffAdmission::Refused(reason)),
+                        None,
+                        None,
+                        "failed",
+                        reason,
+                    );
+                }
+                result
+            })
     }
 
     /// Returns the topic of the fork digest at `epoch`, if it has one.
@@ -369,7 +423,7 @@ mod tests {
         let mut slots = vec![];
         while let Ok(message) = receiver.try_recv() {
             match message {
-                AggregateDisseminationMessage::NewAggregate(aggregate) => {
+                AggregateDisseminationMessage::NewAggregate { aggregate, .. } => {
                     slots.push(aggregate.slot())
                 }
                 AggregateDisseminationMessage::PeerSubscribed { .. } => {

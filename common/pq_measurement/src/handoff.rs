@@ -265,9 +265,11 @@ pub(crate) fn exercise_test_ownership() -> (Reference, Reference) {
         ),
         crate::gossip::Publication {
             handoff: None,
+            handoff_admission: None,
             invoked: Some(&requested),
             returned: &returned,
             dispatch: None,
+            observes_dispatch: false,
             outcome: "accepted",
             reason: "none",
         },
@@ -275,15 +277,7 @@ pub(crate) fn exercise_test_ownership() -> (Reference, Reference) {
         metadata,
     )
     .unwrap();
-    duty::published(
-        900,
-        Some(42),
-        b"handoff-proof",
-        &publication,
-        &requested,
-        &returned,
-        true,
-    );
+    duty::published(900, Some(42), &publication, &requested, &returned, true);
     assert!(duty::get(&key).is_none());
     (owner.0, operation)
 }

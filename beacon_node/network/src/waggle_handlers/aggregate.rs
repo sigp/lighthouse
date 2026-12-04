@@ -5,17 +5,26 @@
 //! before the proof is complete. Once every chunk is valid, the aggregate is handed to the beacon
 //! processor, which verifies the proof and imports the aggregate.
 
+use super::telemetry::{self, OriginMetadata, OriginPublication};
 use crate::NetworkBeaconProcessor;
 use crate::metrics;
 use crate::network_beacon_processor::{AggregateHeaderVerdict, WaggleAggregateOutcome};
 use crate::service::NetworkMessage;
-use beacon_chain::BeaconChainTypes;
+use beacon_chain::{
+    BeaconChainTypes, WAGGLE_PUSH_PHASE as PUSH_PHASE, WAGGLE_REQUEST_DELAY as REQUEST_DELAY,
+};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use lighthouse_network::libp2p::swarm::ConnectionId;
 use lighthouse_network::{PeerAction, PeerId, ReportSource};
+use pq_measurement::{
+    Point,
+    bandwidth::{Direction, waggle::WaggleIo},
+    gossip::{HandoffAdmission, WaggleReceipt},
+    waggle::Reception,
+};
 use rand::seq::SliceRandom;
 use slot_clock::SlotClock;
 use ssz::{Decode, DecodeError, Encode};
@@ -45,16 +54,6 @@ use waggle::handler::{ObjectPieces, PieceSender, TopicEvent};
 /// A peer need not have told us about the aggregate: the first chunk it gets brings the header.
 const PUSH_PEERS: usize = 2;
 
-/// How long after the first chunk of an aggregate arrived we push its chunks on. Later ones are
-/// only announced, and peers request them. An aggregate we publish is pushed whenever.
-///
-/// Pushes are what gets an aggregate to its first chunks everywhere, and what peers that withhold
-/// chunks can't stop. Later, most of what is pushed arrives where it was requested already.
-///
-/// This diverges from the value EIP-8529 recommends, which is no push phase: only the aggregator
-/// then pushes chunks, and every other node announces the chunks it holds.
-const PUSH_PHASE: Duration = Duration::from_millis(250);
-
 /// How many times its share of our pushes of an aggregate a peer may get at most, where its share
 /// is what it would get if the pushes were spread evenly over our peers, see
 /// `max_pushes_per_peer`.
@@ -62,14 +61,6 @@ const PUSH_PHASE: Duration = Duration::from_millis(250);
 /// Without a limit, the peers with the shortest send queues would get all of the chunks of an
 /// aggregate we publish from us, and the others none.
 const MAX_PUSH_SHARE: usize = 2;
-
-/// How long to wait after starting to track an aggregate before requesting the chunks we lack.
-/// Chunks are still being pushed to us in the meantime, and requesting them would waste the
-/// bandwidth of our peers.
-///
-/// This diverges from the value EIP-8529 recommends, which is no delay, as it recommends no push
-/// phase either.
-const REQUEST_DELAY: Duration = Duration::from_millis(100);
 
 /// How long to wait for a requested chunk before requesting it again, possibly from another peer,
 /// not counting the time it takes to send the chunk, see `REQUEST_TIMEOUT_PER_BYTE`.
@@ -137,6 +128,7 @@ pub(crate) trait AggregateProcessor<E: EthSpec>: Send + Sync + 'static {
         aggregate_id: AggregateId,
         peer_id: PeerId,
         aggregate: SignedAggregateAndProof<E>,
+        measurement: Option<WaggleReceipt>,
         outcome_tx: oneshot::Sender<WaggleAggregateOutcome>,
     );
 
@@ -169,13 +161,19 @@ impl<T: BeaconChainTypes> AggregateProcessor<T::EthSpec> for Arc<NetworkBeaconPr
         aggregate_id: AggregateId,
         peer_id: PeerId,
         aggregate: SignedAggregateAndProof<T::EthSpec>,
+        measurement: Option<WaggleReceipt>,
         outcome_tx: oneshot::Sender<WaggleAggregateOutcome>,
     ) {
         let seen_timestamp = self.chain.slot_clock.now_duration().unwrap_or_default();
         // On error the outcome channel is dropped, which tells the service.
-        if let Err(err) =
-            self.send_waggle_aggregate(aggregate_id, peer_id, aggregate, seen_timestamp, outcome_tx)
-        {
+        if let Err(err) = self.send_waggle_aggregate(
+            aggregate_id,
+            peer_id,
+            aggregate,
+            seen_timestamp,
+            measurement,
+            outcome_tx,
+        ) {
             warn!(
                 %err,
                 ?aggregate_id,
@@ -205,7 +203,10 @@ pub(crate) enum AggregateDisseminationMessage<E: EthSpec> {
         connection_id: ConnectionId,
         sender: PieceSender,
     },
-    NewAggregate(NewAggregate<E>),
+    NewAggregate {
+        aggregate: NewAggregate<E>,
+        publication: Option<Box<OriginPublication>>,
+    },
 }
 
 /// An aggregate to publish: its header and every chunk of its proof. It is disseminated on the
@@ -215,6 +216,7 @@ pub struct NewAggregate<E: EthSpec> {
     signed_header: Arc<SignedAggregateHeader<E>>,
     /// The chunks of the proof, in order.
     chunks: Vec<Arc<ProofChunk<E>>>,
+    origin_metadata: Option<Box<OriginMetadata>>,
 }
 
 impl<E: EthSpec> NewAggregate<E> {
@@ -235,7 +237,21 @@ impl<E: EthSpec> NewAggregate<E> {
         Ok(Self {
             signed_header: Arc::new(signed_header),
             chunks: chunks.into_iter().map(Arc::new).collect(),
+            origin_metadata: OriginMetadata::new(aggregate),
         })
+    }
+
+    pub(super) fn observe_publication(
+        &mut self,
+        fork_digest: ForkDigest,
+        handoff: Point,
+    ) -> Option<Box<OriginPublication>> {
+        Some(OriginPublication::new(
+            AggregateId::from_header(&self.signed_header.message),
+            fork_digest,
+            handoff,
+            *self.origin_metadata.take()?,
+        ))
     }
 
     /// The slot of the aggregate.
@@ -419,6 +435,10 @@ fn remove_peer_on_connection(peers: &mut TopicPeers, peer_id: PeerId, connection
 /// if it arrived with a valid chunk, and a chunk can only be verified against the header.
 struct Aggregate<E: EthSpec> {
     id: AggregateId,
+    reception: Option<Box<Reception>>,
+    bandwidth: Option<&'static WaggleIo>,
+    observe_origin_dispatch: bool,
+    origin_dispatch: Option<Point>,
     /// The ID as the object ID of our messages about the aggregate, which share it.
     object_id: Bytes,
     header: Header<E>,
@@ -733,6 +753,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                 error!(%err, "Error in aggregate dissemination");
             }
         }
+        for aggregate in self.aggregates.values_mut() {
+            aggregate.close_reception("cancelled", "cancelled");
+        }
         // Dropping `self.topic_events` unsubscribes from the topic.
         debug!(fork_digest, "Aggregate dissemination service shutting down");
     }
@@ -778,23 +801,55 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                 }
                 Ok(())
             }
-            AggregateDisseminationMessage::NewAggregate(aggregate) => self.publish(aggregate),
+            AggregateDisseminationMessage::NewAggregate {
+                aggregate,
+                mut publication,
+            } => {
+                let invoked = publication.as_ref().and_then(|_| pq_measurement::point());
+                let id = publication.as_ref().map(|observation| observation.id);
+                let result = self.publish(aggregate, id);
+                if let Some(publication) = &mut publication {
+                    let (outcome, reason, dispatch) = match &result {
+                        Ok(PublishDisposition::Accepted(dispatch)) => {
+                            ("accepted", "none", dispatch.as_ref())
+                        }
+                        Ok(PublishDisposition::Stale) => ("suppressed", "stale", None),
+                        Ok(PublishDisposition::Duplicate) => {
+                            ("duplicate_suppressed", "duplicate", None)
+                        }
+                        Err(_) => ("failed", "invalid", None),
+                    };
+                    publication.finish(
+                        Some(HandoffAdmission::Accepted),
+                        invoked.as_ref(),
+                        dispatch,
+                        outcome,
+                        reason,
+                    );
+                }
+                result.map(|_| ())
+            }
         }
     }
 
     /// Starts to disseminate `new_aggregate`, which we publish: we hold its header and every
     /// chunk of its proof.
-    fn publish(&mut self, new_aggregate: NewAggregate<E>) -> Result<(), Error> {
+    fn publish(
+        &mut self,
+        new_aggregate: NewAggregate<E>,
+        observed_id: Option<AggregateId>,
+    ) -> Result<PublishDisposition, Error> {
         let NewAggregate {
             signed_header,
             chunks,
+            ..
         } = new_aggregate;
-        let id = AggregateId::from_header(&signed_header.message);
+        let id = observed_id.unwrap_or_else(|| AggregateId::from_header(&signed_header.message));
 
         // We only track aggregates during their tracking window, and on their topic.
         if !self.is_tracked_slot(id.slot) || !self.is_topic_of(id.slot) {
             debug!(?id, "Not publishing aggregate outside its tracking window");
-            return Ok(());
+            return Ok(PublishDisposition::Stale);
         }
         if chunks.len() != E::total_proof_chunks() {
             return Err(Error::UnexpectedPiecesLen(chunks.len()));
@@ -819,6 +874,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
             Aggregate::new(id)
         });
+        aggregate.close_reception("cancelled", "cancelled");
         // A peer may have sent us the header already, which is still being verified. Ours is
         // valid, so what was held back can be handled now.
         let deferred = match std::mem::replace(&mut aggregate.header, Header::Unknown) {
@@ -836,8 +892,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         self.hold_header(id, signed_header);
 
         let Some(aggregate) = self.aggregates.get_mut(&id) else {
-            return Ok(());
+            return Ok(PublishDisposition::Stale);
         };
+        let was_complete = aggregate.complete;
         let mut new_chunks = vec![];
         for (index, (chunk, new_chunk)) in aggregate.chunks.iter_mut().zip(chunks).enumerate() {
             if let Chunk::Valid { .. } = chunk {
@@ -858,17 +915,24 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         }
 
         let peers = &self.peers;
+        aggregate.observe_origin_dispatch = observed_id.is_some() && !was_complete;
         aggregate.push_chunks(new_chunks, peers);
         // Tell our peers what we have, so that they request the chunks we don't push to them.
         // This is important, so we do it immediately.
         aggregate.announce(peers, Instant::now());
+        aggregate.observe_origin_dispatch = false;
+        let dispatch = aggregate.origin_dispatch.take();
 
         for (peer_id, message) in deferred {
             self.handle_message(peer_id, message);
         }
         // The aggregates that ours supersedes need not be requested.
         self.update_superseded(id.slot);
-        Ok(())
+        Ok(if was_complete {
+            PublishDisposition::Duplicate
+        } else {
+            PublishDisposition::Accepted(dispatch)
+        })
     }
 
     fn handle_waggle_event(&mut self, event: TopicEvent) {
@@ -1079,7 +1143,15 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         };
         if known != Some(true) {
             header_roots.push(id.header_root);
-            self.aggregates.insert(id, Aggregate::new(id));
+            let mut aggregate = Aggregate::new(id);
+            if pq_measurement::global().is_some() {
+                aggregate.reception = Reception::new(
+                    telemetry::message(self.fork_digest, id),
+                    &aggregate.object_id,
+                    E::total_proof_chunks(),
+                );
+            }
+            self.aggregates.insert(id, aggregate);
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
         }
 
@@ -1101,6 +1173,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             // An aggregate whose header is being verified is kept until the verdict is in.
             let keep = !other.peers.is_empty() || matches!(other.header, Header::Verifying { .. });
             if !keep {
+                other.close_reception("expired", "evicted");
                 aggregates.remove(&other_id);
             }
             keep
@@ -1280,6 +1353,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             .processor
             .is_superset_known(&signed_header.message.aggregate);
         aggregate.header = Header::Held(signed_header);
+        if let Some(reception) = &mut aggregate.reception {
+            reception.header();
+        }
 
         let previous = self.aggregators.insert(
             (id.slot, id.aggregator_index),
@@ -1287,8 +1363,11 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         );
         if let Some(TrackedAggregates::Announced(header_roots)) = previous {
             for header_root in header_roots {
-                if header_root != id.header_root {
-                    self.aggregates.remove(&AggregateId { header_root, ..id });
+                if header_root != id.header_root
+                    && let Some(mut aggregate) =
+                        self.aggregates.remove(&AggregateId { header_root, ..id })
+                {
+                    aggregate.close_reception("expired", "evicted");
                 }
             }
         }
@@ -1352,6 +1431,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             Err(err) => {
                 debug!(?err, ?id, "Proof of aggregate is not split into its chunks");
                 aggregate.invalid = true;
+                aggregate.close_reception("failed", "assembly_error");
                 metrics::inc_counter_vec(
                     &metrics::AGGREGATE_DISSEMINATION_AGGREGATES_COMPLETED,
                     &["non_canonical"],
@@ -1359,17 +1439,27 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                 return;
             }
         };
+        let signed_aggregate =
+            SignedAggregateHeader::clone(signed_header).into_signed_aggregate_and_proof(proof);
+        let measurement = aggregate.reception.take().and_then(|reception| {
+            let received = pq_measurement::point()?;
+            let metadata =
+                lighthouse_network::service::pq_metadata::decoded(&signed_aggregate, None);
+            reception.complete(received, metadata)
+        });
         metrics::inc_counter_vec(
             &metrics::AGGREGATE_DISSEMINATION_AGGREGATES_COMPLETED,
             &["reassembled"],
         );
-        let signed_aggregate = SignedAggregateAndProof::Pq(
-            SignedAggregateHeader::clone(signed_header).into_signed_aggregate_and_proof(proof),
-        );
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
-        self.processor
-            .process_aggregate(id, peer_id, signed_aggregate, outcome_tx);
+        self.processor.process_aggregate(
+            id,
+            peer_id,
+            SignedAggregateAndProof::Pq(signed_aggregate),
+            measurement,
+            outcome_tx,
+        );
         self.aggregate_outcomes
             .push(async move { (id, outcome_rx.await.ok()) }.boxed());
     }
@@ -1543,6 +1633,14 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         };
         self.aggregates.retain(|id, aggregate| {
             let tracked = is_tracked(&id.slot);
+            if !tracked {
+                let reason = if tracked_slots.is_some() {
+                    "timeout"
+                } else {
+                    "evicted"
+                };
+                aggregate.close_reception("expired", reason);
+            }
             // The aggregates we never held the header of may not exist.
             if !tracked
                 && !aggregate.complete
@@ -1711,6 +1809,10 @@ impl<E: EthSpec> Aggregate<E> {
     fn new(id: AggregateId) -> Self {
         Aggregate {
             id,
+            reception: None,
+            bandwidth: WaggleIo::active(),
+            observe_origin_dispatch: false,
+            origin_dispatch: None,
             object_id: Bytes::from(id.as_ssz_bytes()),
             header: Header::Unknown,
             announcement: None,
@@ -1726,6 +1828,14 @@ impl<E: EthSpec> Aggregate<E> {
             complete_announced: false,
             first_chunk_at: None,
             request_retry_at: None,
+        }
+    }
+
+    fn close_reception(&mut self, outcome: &'static str, reason: &'static str) {
+        if let Some(reception) = self.reception.take()
+            && let Some(terminal) = pq_measurement::point()
+        {
+            reception.incomplete(&terminal, outcome, reason);
         }
     }
 
@@ -1830,15 +1940,18 @@ impl<E: EthSpec> Aggregate<E> {
     /// whether it completes the aggregate, which is then to be handed to the beacon processor.
     fn on_chunk_valid(&mut self, index: usize, peers: &TopicPeers) -> bool {
         self.first_chunk_at.get_or_insert_with(Instant::now);
+        let completes =
+            !self.complete && self.chunks.iter().all(|c| matches!(c, Chunk::Valid { .. }));
+        if let Some(reception) = &mut self.reception {
+            reception.retain(index, completes);
+        }
         self.push_chunk(index, peers);
         self.announcement_pending = true;
 
-        if !self.complete && self.chunks.iter().all(|c| matches!(c, Chunk::Valid { .. })) {
+        if completes {
             self.complete = true;
-            true
-        } else {
-            false
         }
+        completes
     }
 
     /// Returns the valid chunk at `index`, encoded with `encode_piece`, along with the header if
@@ -1934,10 +2047,8 @@ impl<E: EthSpec> Aggregate<E> {
             // Nothing to tell the peer.
             return true;
         }
-        let sent_bytes = [&metadata, &encoded_piece]
-            .into_iter()
-            .flatten()
-            .fold(0usize, |bytes, data| bytes.saturating_add(data.len()));
+        let metadata_bytes = metadata.as_ref().map_or(0, Bytes::len);
+        let pieces_bytes = encoded_piece.as_ref().map_or(0, Bytes::len);
         let message = ObjectPieces {
             object_id: self.object_id.clone(),
             metadata,
@@ -1948,7 +2059,18 @@ impl<E: EthSpec> Aggregate<E> {
             metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_SEND_ERRORS, &[kind]);
             return false;
         }
-        count_sent_bytes(sent_bytes);
+        if self.observe_origin_dispatch && self.origin_dispatch.is_none() {
+            self.origin_dispatch = pq_measurement::point();
+        }
+        if let Some(bandwidth) = self.bandwidth {
+            bandwidth.observe(
+                Direction::Tx,
+                pieces_bytes,
+                metadata_bytes,
+                self.object_id.len(),
+            );
+        }
+        count_sent_bytes(metadata_bytes.saturating_add(pieces_bytes));
 
         if let Some(index) = chunk {
             let _ = aggregate_peer.sent_to.set(index, true);
@@ -2376,6 +2498,12 @@ fn count_sent_bytes(bytes: usize) {
 }
 
 /// This is just named error as it is private to this module.
+enum PublishDisposition {
+    Accepted(Option<Point>),
+    Stale,
+    Duplicate,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 enum Error {
     #[error("unexpected number of pieces: {0}")]
@@ -2564,6 +2692,7 @@ mod tests {
             let NewAggregate {
                 signed_header,
                 chunks,
+                ..
             } = NewAggregate::new(&signed_aggregate).unwrap();
             Self {
                 id: AggregateId::from_header(&signed_header.message),
@@ -2591,6 +2720,7 @@ mod tests {
             NewAggregate {
                 signed_header: self.signed_header.clone(),
                 chunks: self.chunks.clone(),
+                origin_metadata: None,
             }
         }
 
@@ -3532,6 +3662,7 @@ mod tests {
             aggregate_id: AggregateId,
             _peer_id: PeerId,
             aggregate: SignedAggregateAndProof<E>,
+            _measurement: Option<WaggleReceipt>,
             outcome_tx: oneshot::Sender<WaggleAggregateOutcome>,
         ) {
             self.aggregates
@@ -4348,7 +4479,9 @@ mod tests {
             rig.receive(peer_id, aggregate.id, Some(metadata(&[1], &[])), None);
             assert!(!rig.tracks(aggregate.id));
             // We don't publish on it either.
-            rig.service.publish(aggregate.new_aggregate()).unwrap();
+            rig.service
+                .publish(aggregate.new_aggregate(), None)
+                .unwrap();
             assert!(!rig.tracks(aggregate.id));
         }
         assert!(rig.reports().is_empty());
@@ -4541,7 +4674,9 @@ mod tests {
         let chunk_count = E::total_proof_chunks();
         let peers = (0..3).map(|_| rig.add_peer()).collect::<Vec<_>>();
 
-        rig.service.publish(aggregate.new_aggregate()).unwrap();
+        rig.service
+            .publish(aggregate.new_aggregate(), None)
+            .unwrap();
         assert!(rig.holds_header(id));
         assert!(rig.aggregate(id).complete);
         // The application gave us the aggregate, so there is nothing to hand over or verify.
@@ -4586,14 +4721,16 @@ mod tests {
         assert_eq!(sent_chunks(receiver), vec![lacking]);
 
         // Publishing it again changes nothing.
-        rig.service.publish(aggregate.new_aggregate()).unwrap();
+        rig.service
+            .publish(aggregate.new_aggregate(), None)
+            .unwrap();
         assert!(peers.iter().all(|(_, receiver)| receiver.is_empty()));
 
         // We hold one header per slot and aggregator, so we can't publish another aggregate of
         // the aggregator.
         let other = TestAggregate::new(SLOT, AGGREGATOR, &[5]);
         assert!(matches!(
-            rig.service.publish(other.new_aggregate()),
+            rig.service.publish(other.new_aggregate(), None),
             Err(Error::OtherHeaderHeld(_))
         ));
         assert!(rig.reports().is_empty());
@@ -4610,7 +4747,9 @@ mod tests {
         // ours, before the validator gives it to us.
         rig.receive(peer_id, id, None, Some(aggregate.piece(3, true)));
         rig.receive(peer_id, id, Some(metadata(&[3, 4], &[])), None);
-        rig.service.publish(aggregate.new_aggregate()).unwrap();
+        rig.service
+            .publish(aggregate.new_aggregate(), None)
+            .unwrap();
 
         // We know the header to be valid, so what was held back is handled.
         assert!(rig.holds_header(id) && rig.aggregate(id).complete);
@@ -4790,7 +4929,7 @@ mod tests {
         nodes[0]
             .rig
             .service
-            .publish(aggregate.new_aggregate())
+            .publish(aggregate.new_aggregate(), None)
             .unwrap();
 
         let mut headers_sent = 0;
