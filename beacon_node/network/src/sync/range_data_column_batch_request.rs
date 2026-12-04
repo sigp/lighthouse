@@ -409,13 +409,25 @@ mod tests {
     use lighthouse_network::service::api_types::{
         CustodyBackFillBatchRequestId, CustodyBackfillBatchId, DataColumnsByRangeRequester,
     };
-    use types::{ForkName, Hash256, Spec};
+    use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+    use types::{
+        DataColumnSidecarFulu, DataColumnSidecarGloas, ForkName, Hash256, SignedBlindedBeaconBlock,
+        Spec,
+    };
 
     type E = Spec;
     type Harness = BeaconChainHarness<EphemeralHarnessType<E>>;
 
     fn gloas_harness() -> Harness {
-        let spec = Arc::new(ForkName::Gloas.make_genesis_spec(E::default_spec()));
+        genesis_fork_harness(ForkName::Gloas)
+    }
+
+    fn fulu_harness() -> Harness {
+        genesis_fork_harness(ForkName::Fulu)
+    }
+
+    fn genesis_fork_harness(fork_name: ForkName) -> Harness {
+        let spec = Arc::new(fork_name.make_genesis_spec(E::default_spec()));
         let harness = BeaconChainHarness::builder(E::default())
             .spec(spec)
             .deterministic_keypairs(8)
@@ -475,13 +487,105 @@ mod tests {
         assert_eq!(child.is_parent_block_full(bid.message().block_hash()), full);
     }
 
+    fn blinded_block(harness: &Harness, block_root: Hash256) -> SignedBlindedBeaconBlock<E> {
+        harness
+            .chain
+            .get_blinded_block(&block_root)
+            .expect("should read block")
+            .expect("should store block")
+    }
+
     fn data_columns(harness: &Harness, block_root: Hash256) -> DataColumnSidecarList<E> {
+        let fork_name = blinded_block(harness, block_root).fork_name_unchecked();
         harness
             .chain
             .store
-            .get_data_columns(&block_root, ForkName::Gloas)
+            .get_data_columns(&block_root, fork_name)
             .expect("should read data columns")
             .expect("should store data columns")
+    }
+
+    /// Re-encodes a Gloas column as the Fulu variant. It carries the header of the column's own
+    /// block, so its slot, block root and block signature all match and only the variant is wrong.
+    fn to_fulu_variant(harness: &Harness, column: &DataColumnSidecar<E>) -> DataColumnSidecar<E> {
+        let block = blinded_block(harness, column.block_root());
+        let kzg_commitments = block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+            .expect("should be a Gloas block")
+            .message()
+            .blob_kzg_commitments()
+            .to_vec();
+        DataColumnSidecar::Fulu(DataColumnSidecarFulu {
+            index: *column.index(),
+            column: VariableList::new(column.column().as_slice().to_vec()).unwrap(),
+            kzg_commitments: VariableList::new(kzg_commitments).unwrap(),
+            kzg_proofs: VariableList::new(column.kzg_proofs().as_slice().to_vec()).unwrap(),
+            signed_block_header: block.signed_block_header(),
+            kzg_commitments_inclusion_proof: FixedVector::default(),
+        })
+    }
+
+    /// Re-encodes a Fulu column as the Gloas variant with the same slot and block root, so only
+    /// the variant is wrong.
+    fn to_gloas_variant(column: &DataColumnSidecar<E>) -> DataColumnSidecar<E> {
+        DataColumnSidecar::Gloas(DataColumnSidecarGloas {
+            index: *column.index(),
+            column: ProgressiveVariableList::new(column.column().as_slice().to_vec()).unwrap(),
+            kzg_proofs: ProgressiveVariableList::new(column.kzg_proofs().as_slice().to_vec())
+                .unwrap(),
+            slot: column.slot(),
+            beacon_block_root: column.block_root(),
+        })
+    }
+
+    /// Adds a block with columns, then runs a custody backfill where an honest peer serves one of
+    /// its columns and a faulty peer serves another, re-encoded with `to_unexpected_variant`.
+    /// Asserts that only the faulty peer is blamed.
+    async fn assert_unexpected_variant_blames_only_the_serving_peer(
+        harness: &Harness,
+        to_unexpected_variant: impl Fn(&DataColumnSidecar<E>) -> DataColumnSidecar<E>,
+    ) {
+        let columns = extend_with_columns(harness).await;
+        let epoch = Epoch::new(0);
+        finalize_past(harness, epoch).await;
+
+        let honest_column = columns[0].clone();
+        let faulty_column = Arc::new(to_unexpected_variant(&columns[1]));
+        assert_ne!(
+            std::mem::discriminant(faulty_column.as_ref()),
+            std::mem::discriminant(honest_column.as_ref())
+        );
+        // Apart from its variant, the faulty column passes for the block's own.
+        assert_eq!(faulty_column.index(), columns[1].index());
+        assert_eq!(faulty_column.slot(), honest_column.slot());
+        assert_eq!(faulty_column.block_root(), honest_column.block_root());
+
+        let honest_request_id = backfill_request_id(PeerId::random(), epoch);
+        let faulty_request_id = backfill_request_id(PeerId::random(), epoch);
+        let mut request = RangeDataColumnBatchRequest::new(
+            vec![
+                (honest_request_id, vec![*honest_column.index()]),
+                (faulty_request_id, vec![*faulty_column.index()]),
+            ],
+            harness.chain.clone(),
+            epoch,
+        );
+        request
+            .add_custody_columns(honest_request_id, vec![honest_column])
+            .expect("should complete honest request");
+        request
+            .add_custody_columns(faulty_request_id, vec![faulty_column.clone()])
+            .expect("should complete faulty request");
+
+        match request.responses() {
+            Some(Err(CouplingError::DataColumnPeerFailure { faulty_peers, .. })) => assert_eq!(
+                faulty_peers,
+                vec![(*faulty_column.index(), faulty_request_id.peer)]
+            ),
+            response => panic!("expected a peer failure, got {response:?}"),
+        }
     }
 
     fn column_indices(columns: &DataColumnSidecarList<E>) -> Vec<ColumnIndex> {
@@ -859,5 +963,28 @@ mod tests {
         };
 
         assert_eq!(faulty_peers, vec![(faulty_column, faulty_request_id.peer)]);
+    }
+
+    // The Fulu column carries the Gloas block's own header, so nothing but its variant is wrong.
+    #[tokio::test]
+    async fn gloas_block_with_fulu_column_blames_only_the_serving_peer() {
+        let harness = gloas_harness();
+        assert_unexpected_variant_blames_only_the_serving_peer(&harness, |column| {
+            assert!(matches!(column, DataColumnSidecar::Gloas(_)));
+            to_fulu_variant(&harness, column)
+        })
+        .await;
+    }
+
+    // The honest peer's Fulu column supplies the block signature, so the Gloas column is not
+    // caught by the missing signed block header check.
+    #[tokio::test]
+    async fn fulu_block_with_gloas_column_blames_only_the_serving_peer() {
+        let harness = fulu_harness();
+        assert_unexpected_variant_blames_only_the_serving_peer(&harness, |column| {
+            assert!(matches!(column, DataColumnSidecar::Fulu(_)));
+            to_gloas_variant(column)
+        })
+        .await;
     }
 }
