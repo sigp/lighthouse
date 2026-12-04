@@ -718,6 +718,36 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn import_builder_boost_factor_and_prefer_builder_proposals() {
+        let test_result = TestBuilder::new()
+            .await
+            .mutate_import_config(|config| {
+                config.builder_boost_factor = Some(42);
+                config.prefer_builder_proposals = Some(true);
+            })
+            .create_validators(1, 0)
+            .await
+            .run_test()
+            .await;
+
+        let keystores = test_result.vc.client.get_keystores().await.unwrap().data;
+        assert_eq!(keystores.len(), 1);
+        let pubkey = keystores[0].validating_pubkey;
+        let initialized_validators = test_result.vc.initialized_validators.read();
+        assert_eq!(
+            initialized_validators.builder_boost_factor(&pubkey),
+            Some(42)
+        );
+        assert_eq!(
+            initialized_validators.prefer_builder_proposals(&pubkey),
+            Some(true)
+        );
+        drop(initialized_validators);
+
+        test_result.assert_ok();
+    }
+
+    #[tokio::test]
     async fn import_duplicates_when_disallowed() {
         TestBuilder::new()
             .await
