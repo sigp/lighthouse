@@ -951,8 +951,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 new_view.finalized_checkpoint.root,
                 new_forkchoice_update_parameters.finalized_hash,
             );
-            let (confirmed_root, confirmed_block_hash) = if new_head_proto_block.slot.as_u64()
-                + MAX_ADVANCE_DISTANCE
+            // The lookahead moves fork choice to the next slot before that slot starts. FCR
+            // must not run until the wall clock gets there, so keep the root sent last time.
+            let fork_choice_ahead = self.slot().is_ok_and(|wall_clock_slot| {
+                std::cmp::max(
+                    current_slot,
+                    fork_choice_read_lock.fc_store().get_current_slot(),
+                ) > wall_clock_slot
+            });
+            let (confirmed_root, confirmed_block_hash) = if fork_choice_ahead {
+                let announced_root = roots.announced_root;
+                match fork_choice_read_lock
+                    .get_block(&announced_root)
+                    .and_then(|node| match node.checkpoint_payload_block_hash() {
+                        PayloadBlockHash::Hash(hash) => Some(hash),
+                        PayloadBlockHash::PreMerge => None,
+                    }) {
+                    Some(hash) => (announced_root, Some(hash)),
+                    None => finalized,
+                }
+            } else if new_head_proto_block.slot.as_u64() + MAX_ADVANCE_DISTANCE
                 >= current_slot.as_u64()
             {
                 match Self::run_fcr(
