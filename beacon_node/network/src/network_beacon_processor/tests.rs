@@ -1769,7 +1769,8 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
     use std::borrow::Cow;
     use tree_hash::TreeHash;
     use types::{
-        AggregateAndProofPq, Attestation, ForkName, MinimalEthSpec, SignedAggregateAndProofPq,
+        AggregateAndProofPq, AggregateHeader, Attestation, ForkName, MinimalEthSpec,
+        SignedAggregateAndProofPq,
     };
 
     type PqSpec = MinimalEthSpec;
@@ -1842,11 +1843,15 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
             state.genesis_validators_root(),
         );
         let leaf = pq::slot_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        // [Modified in EIP-8529] The aggregator signs the header, which commits to the chunks
+        // of the proof.
         let sign = |message: AggregateAndProofPq<PqSpec>| {
             let signature = harness.sign_pq_test_message(
                 validator,
                 leaf,
-                message.tree_hash_root().signing_root(domain),
+                AggregateHeader::from_aggregate_and_proof(&message)
+                    .tree_hash_root()
+                    .signing_root(domain),
             );
             Box::new(SignedAggregateAndProof::Pq(SignedAggregateAndProofPq {
                 message,
@@ -1958,6 +1963,244 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
             })
         );
     }
+}
+
+/// The aggregates of the PQ fork that are disseminated over waggle (EIP-8529): their headers are
+/// verified as received with a chunk, and the aggregates once their proof is reassembled.
+#[cfg(feature = "spec-minimal")]
+#[tokio::test]
+async fn pq_waggle_aggregates_reach_proposal_pool() {
+    use super::gossip_methods::ReprocessAllowance;
+    use super::{AggregateHeaderVerdict, WaggleAggregateOutcome};
+    use pq_prover::{ProverBackend, ReferenceBackend};
+    use state_processing::pq::{self, LEAF_OFFSET_AGGREGATE_AND_PROOF};
+    use std::borrow::Cow;
+    use tokio::sync::oneshot;
+    use tree_hash::TreeHash;
+    use types::{
+        AggregateAndProofPq, AggregateHeader, AggregateId, Attestation, ForkName, MinimalEthSpec,
+        ProofChunk, SignedAggregateAndProofPq, SignedAggregateHeader, proof_from_chunks,
+    };
+
+    type PqSpec = MinimalEthSpec;
+    let spec = Arc::new(ForkName::Pq.make_genesis_spec(PqSpec::default_spec()));
+    let harness = BeaconChainHarness::<EphemeralHarnessType<PqSpec>>::builder(PqSpec::default())
+        .spec(spec.clone())
+        .deterministic_keypairs(PqSpec::slots_per_epoch() as usize)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    let network_globals = Arc::new(NetworkGlobals::new_test_globals(
+        vec![],
+        Arc::new(NetworkConfig::default()),
+        spec.clone(),
+    ));
+    let (sync_tx, _sync_rx) = mpsc::unbounded_channel();
+    let (processor, mut work_rx, mut network_rx) =
+        NetworkBeaconProcessor::null_for_testing_with_network_receiver(
+            network_globals,
+            sync_tx,
+            harness.chain.clone(),
+            harness.runtime.task_executor.clone(),
+        );
+    let processor = Arc::new(processor);
+    let mut state = harness.get_current_state();
+    let peer = junk_peer_id();
+
+    for slot in (1..=2).map(Slot::new) {
+        harness.set_current_slot(slot);
+        let (block, next_state) = harness.make_pq_block(state, slot, &[]).await;
+        state = next_state;
+        let block_root = block.0.canonical_root();
+        let Attestation::Pq(mut attestation) = harness
+            .produce_unaggregated_attestation_for_block(
+                slot,
+                0,
+                block_root,
+                Cow::Borrowed(&state),
+                block.0.state_root(),
+                Some(false),
+            )
+            .unwrap()
+        else {
+            panic!("expected a PQ attestation");
+        };
+        let committee = state.get_beacon_committee(slot, 0).unwrap();
+        let validator = *committee.committee.first().unwrap();
+        attestation.aggregation_bits.set(0, true).unwrap();
+        let statement =
+            pq::attestation_statement(&state, &attestation.data, &[validator as u64], &spec)
+                .unwrap();
+        let signature = harness.sign_pq_test_message(
+            validator,
+            statement.leaf_index,
+            Hash256::from(statement.message),
+        );
+        let proof = ReferenceBackend
+            .prove(std::slice::from_ref(&statement), &[vec![signature]])
+            .unwrap();
+        let aggregate = AggregateAndProofPq {
+            aggregator_index: validator as u64,
+            aggregate: attestation,
+            proof: proof.into_bytes().try_into().unwrap(),
+        };
+        let domain = spec.get_domain(
+            state.current_epoch(),
+            Domain::AggregateAndProof,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let leaf = pq::slot_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        // The aggregator signs the header, which commits to the chunks of the proof.
+        let sign = |message: AggregateAndProofPq<PqSpec>, leaf| SignedAggregateAndProofPq {
+            signature: harness.sign_pq_test_message(
+                validator,
+                leaf,
+                AggregateHeader::from_aggregate_and_proof(&message)
+                    .tree_hash_root()
+                    .signing_root(domain),
+            ),
+            message,
+        };
+        let signed = sign(aggregate.clone(), leaf);
+        let seen = harness.chain.slot_clock.now_duration().unwrap();
+        // The first slot's block is imported before its aggregate arrives, the second one's
+        // after.
+        let mut missing_block = Some(block);
+        if slot == Slot::new(1) {
+            harness
+                .process_block(slot, block_root, missing_block.take().unwrap())
+                .await
+                .unwrap();
+        }
+
+        // The header is verified as it arrives with the first chunk, by the beacon processor.
+        // Its block need not be known.
+        let signed_header = Arc::new(SignedAggregateHeader::from_signed_aggregate_and_proof(
+            &signed,
+        ));
+        let id = AggregateId::from_header(&signed_header.message);
+        let (verdict_tx, mut verdict_rx) = oneshot::channel();
+        processor
+            .send_waggle_aggregate_header(signed_header.clone(), verdict_tx)
+            .unwrap();
+        let Work::WaggleAggregateHeader(process_fn) = work_rx.try_recv().unwrap().work else {
+            panic!("expected an aggregate header to verify");
+        };
+        process_fn();
+        assert_eq!(verdict_rx.try_recv(), Ok(AggregateHeaderVerdict::Valid));
+        // A header that is not signed by its aggregator is rejected.
+        let forged = SignedAggregateHeader::from_signed_aggregate_and_proof(&sign(
+            aggregate.clone(),
+            leaf + 1,
+        ));
+        assert_eq!(
+            processor.process_waggle_aggregate_header(&forged),
+            AggregateHeaderVerdict::Rejected
+        );
+        // As is one of a validator that is no aggregator of the committee.
+        let mut not_aggregator = (*signed_header).clone();
+        not_aggregator.message.aggregator_index = (0..state.validators().len() as u64)
+            .find(|index| !committee.committee.contains(&(*index as usize)))
+            .unwrap();
+        assert_eq!(
+            processor.process_waggle_aggregate_header(&not_aggregator),
+            AggregateHeaderVerdict::Rejected
+        );
+
+        // The aggregate is disseminated as its header and the chunks of its proof, and
+        // reassembled from them.
+        let (chunks, proof_chunks_root) =
+            ProofChunk::<PqSpec>::build_proof_chunks(&signed.message.proof).unwrap();
+        assert_eq!(proof_chunks_root, signed_header.message.proof_chunks_root);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.verify_inclusion_proof(proof_chunks_root))
+        );
+        let proof = proof_from_chunks::<PqSpec>(chunks.iter().map(|chunk| &chunk.chunk)).unwrap();
+        let reassembled = (*signed_header)
+            .clone()
+            .into_signed_aggregate_and_proof(proof);
+        assert_eq!(reassembled, signed);
+
+        let process = |aggregate: SignedAggregateAndProofPq<PqSpec>| {
+            let (outcome_tx, outcome_rx) = oneshot::channel();
+            processor.clone().process_waggle_aggregate(
+                id,
+                peer,
+                Box::new(SignedAggregateAndProof::Pq(aggregate)),
+                ReprocessAllowance::BlockAndPayload,
+                seen,
+                outcome_tx,
+            );
+            outcome_rx
+        };
+
+        if missing_block.is_none() {
+            // A proof other than the one the header commits to makes the aggregate invalid, as
+            // does an invalid proof that the aggregator committed to. Nobody is penalized.
+            let mut other_proof = signed.clone();
+            other_proof.message.proof[0] ^= 1;
+            let invalid_proof = sign(other_proof.message.clone(), leaf);
+            for invalid in [other_proof, invalid_proof] {
+                assert_eq!(
+                    process(invalid).try_recv(),
+                    Ok(WaggleAggregateOutcome::Invalid)
+                );
+            }
+            assert!(
+                harness
+                    .chain
+                    .op_pool
+                    .pq_attestation_candidates(slot)
+                    .is_empty()
+            );
+        }
+
+        let mut outcome_rx = process(reassembled);
+        if let Some(block) = missing_block {
+            // The aggregate waits for its block, which is looked up.
+            assert!(outcome_rx.try_recv().is_err());
+            let Work::Reprocess(ReprocessQueueMessage::UnknownBlockAggregate(queued)) =
+                work_rx.try_recv().unwrap().work
+            else {
+                panic!("expected an aggregate deferred until block import");
+            };
+            assert_eq!(queued.beacon_block_root, block_root);
+            harness
+                .process_block(slot, block_root, block)
+                .await
+                .unwrap();
+            (queued.process_fn)();
+        }
+        assert_eq!(outcome_rx.try_recv(), Ok(WaggleAggregateOutcome::Valid));
+
+        let candidates = harness.chain.op_pool.pq_attestation_candidates(slot);
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.attestation.data.slot == slot)
+            .expect("verified PQ aggregate should be a proposal candidate");
+        assert_eq!(candidate.statement, statement);
+        assert_eq!(candidate.attestation, aggregate.aggregate);
+        assert_eq!(candidate.proof, aggregate.proof);
+        assert_eq!(candidate.attesting_indices, vec![validator as u64]);
+
+        // The aggregate is known by now, so it is ignored if it is reassembled again, and the
+        // chunks of an aggregate with the same attesters need not be requested.
+        assert_eq!(
+            process(signed.clone()).try_recv(),
+            Ok(WaggleAggregateOutcome::Ignored)
+        );
+        assert!(
+            harness
+                .chain
+                .is_pq_aggregate_superset_known(&aggregate.aggregate)
+        );
+    }
+
+    // Nothing is propagated on gossipsub, and no peer is reported.
+    assert!(network_rx.try_recv().is_err());
 }
 
 #[tokio::test]

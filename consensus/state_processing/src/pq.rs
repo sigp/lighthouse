@@ -132,6 +132,33 @@ pub fn aggregator_position<E: EthSpec>(
     committee_index: u64,
     validator_index: u64,
 ) -> Result<Option<u64>, BeaconStateError> {
+    Ok(aggregation_committees_at_slot(state, slot)?
+        .get(committee_index as usize)
+        .and_then(|committee| committee.iter().position(|index| *index == validator_index))
+        .map(|position| position as u64))
+}
+
+/// Whether `validator_index` is an aggregator of any beacon committee of `slot`.
+///
+/// This is all a node can check of an aggregate before it holds its header, which names the
+/// committee (EIP-8529).
+pub fn is_aggregator_at_slot<E: EthSpec>(
+    state: &BeaconState<E>,
+    slot: Slot,
+    validator_index: u64,
+) -> Result<bool, BeaconStateError> {
+    Ok(aggregation_committees_at_slot(state, slot)?
+        .iter()
+        .any(|committee| committee.contains(&validator_index)))
+}
+
+/// Returns the aggregation committees of the beacon committees of `slot`, in committee order.
+///
+/// Errors if `slot` is not in the window of `state`: the previous, current and lookahead epochs.
+pub fn aggregation_committees_at_slot<E: EthSpec>(
+    state: &BeaconState<E>,
+    slot: Slot,
+) -> Result<&AggregationCommittees, BeaconStateError> {
     let window_start = state
         .current_epoch()
         .saturating_sub(1u64)
@@ -146,14 +173,11 @@ pub fn aggregator_position<E: EthSpec>(
         .safe_sub(window_start.as_u64())?
         .as_u64()
         .safe_add(genesis_padding)?;
-    Ok(state
+    state
         .as_pq()?
         .aggregation_committee_window
         .get(position as usize)
-        .ok_or(BeaconStateError::SlotOutOfBounds)?
-        .get(committee_index as usize)
-        .and_then(|committee| committee.iter().position(|index| *index == validator_index))
-        .map(|position| position as u64))
+        .ok_or(BeaconStateError::SlotOutOfBounds)
 }
 
 /// Attesters in each selected committee's shuffle order, with committees in increasing order.

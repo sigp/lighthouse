@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use task_executor::TaskExecutor;
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::oneshot;
 use tracing::{Instrument, Span, debug, error, instrument, trace, warn};
 use types::*;
 use {
@@ -47,6 +48,7 @@ use {
 pub use sync_methods::{BlockProcessingResult, ChainSegmentProcessId};
 
 pub use gossip_methods::ReprocessAllowance;
+pub(crate) use gossip_methods::{AggregateHeaderVerdict, WaggleAggregateOutcome};
 
 pub type Error<T> = Box<TrySendError<BeaconWorkEvent<T>>>;
 
@@ -285,6 +287,61 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             pq_measurement::gossip::queue_refused(id, send_refusal_reason(error));
         }
         result
+    }
+
+    /// Create a new `Work` event to verify the header of an aggregate, as received over waggle
+    /// with a chunk of its proof (EIP-8529).
+    ///
+    /// The verdict is sent on `verdict_tx`, which is dropped if the header is not verified, as the
+    /// beacon processor is busy or we are syncing.
+    pub fn send_waggle_aggregate_header(
+        self: &Arc<Self>,
+        signed_header: Arc<SignedAggregateHeader<T::EthSpec>>,
+        verdict_tx: oneshot::Sender<AggregateHeaderVerdict>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            let verdict = processor.process_waggle_aggregate_header(&signed_header);
+            // Nothing to do on error: the dissemination service stopped.
+            let _ = verdict_tx.send(verdict);
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::WaggleAggregateHeader(Box::new(process_fn)),
+        })
+    }
+
+    /// Create a new `Work` event for an aggregate whose proof was reassembled from the chunks
+    /// received over waggle (EIP-8529), each of which has a valid inclusion proof against the
+    /// `proof_chunks_root` of its header.
+    ///
+    /// `peer_id` is a peer that holds the aggregate. The outcome is sent on `outcome_tx`, which is
+    /// dropped if there is none.
+    pub fn send_waggle_aggregate(
+        self: &Arc<Self>,
+        aggregate_id: AggregateId,
+        peer_id: PeerId,
+        aggregate: SignedAggregateAndProof<T::EthSpec>,
+        seen_timestamp: Duration,
+        outcome_tx: oneshot::Sender<WaggleAggregateOutcome>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_waggle_aggregate(
+                aggregate_id,
+                peer_id,
+                Box::new(aggregate),
+                ReprocessAllowance::BlockAndPayload,
+                seen_timestamp,
+                outcome_tx,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::WaggleAggregate(Box::new(process_fn)),
+        })
     }
 
     /// Create a new `Work` event for some block.

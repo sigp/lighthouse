@@ -512,17 +512,33 @@ fn check_pq_gossip(
         state.genesis_validators_root(),
     );
     let leaf = pq::slot_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+    // [Modified in EIP-8529] The aggregator signs the header, which commits to the chunks of the
+    // proof.
     let sign = |message: AggregateAndProofPq<E>, validator: usize, leaf: u64| {
-        let root = message.tree_hash_root().signing_root(proposer_domain);
+        let root = AggregateHeader::from_aggregate_and_proof(&message)
+            .tree_hash_root()
+            .signing_root(proposer_domain);
         SignedAggregateAndProof::Pq(SignedAggregateAndProofPq {
             message,
             signature: harness.sign_pq_test_message(validator, leaf, root),
         })
     };
+    let signed_header = |aggregate: &SignedAggregateAndProof<E>| {
+        let SignedAggregateAndProof::Pq(aggregate) = aggregate else {
+            panic!("expected PQ aggregate");
+        };
+        SignedAggregateHeader::from_signed_aggregate_and_proof(aggregate)
+    };
+    // What can be told from the header is told from it alone, before any of the proof is known.
     let mut bad_committee = aggregate.clone();
     bad_committee.aggregate.committee_bits.set(1, true).unwrap();
+    let bad_committee = sign(bad_committee, index, leaf);
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(bad_committee, index, leaf)),
+        chain.verify_aggregate_header_for_gossip(&signed_header(&bad_committee)),
+        Err(Error::NotExactlyOneCommitteeBitSet(2))
+    ));
+    assert!(matches!(
+        chain.verify_aggregated_attestation_for_gossip(&bad_committee),
         Err(Error::NotExactlyOneCommitteeBitSet(2))
     ));
     let outsider = (0..state.validators().len())
@@ -530,21 +546,116 @@ fn check_pq_gossip(
         .unwrap();
     let mut bad_aggregator = aggregate.clone();
     bad_aggregator.aggregator_index = outsider as u64;
+    let bad_aggregator = sign(bad_aggregator, outsider, leaf);
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(bad_aggregator, outsider, leaf)),
+        chain.verify_aggregate_header_for_gossip(&signed_header(&bad_aggregator)),
         Err(Error::AggregatorNotInCommittee { .. })
     ));
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(aggregate.clone(), index, leaf + 1)),
+        chain.verify_aggregated_attestation_for_gossip(&bad_aggregator),
+        Err(Error::AggregatorNotInCommittee { .. })
+    ));
+    let bad_leaf = sign(aggregate.clone(), index, leaf + 1);
+    assert!(matches!(
+        chain.verify_aggregate_header_for_gossip(&signed_header(&bad_leaf)),
         Err(Error::InvalidSignature)
     ));
+    assert!(matches!(
+        chain.verify_aggregated_attestation_for_gossip(&bad_leaf),
+        Err(Error::InvalidSignature)
+    ));
+    let mut wrong_target = aggregate.clone();
+    wrong_target.aggregate.data.target.epoch += 1;
+    assert!(matches!(
+        chain.verify_aggregate_header_for_gossip(&signed_header(&sign(wrong_target, index, leaf))),
+        Err(Error::InvalidTargetEpoch { .. })
+    ));
+    let mut no_attesters = aggregate.clone();
+    no_attesters
+        .aggregate
+        .aggregation_bits
+        .set(0, false)
+        .unwrap();
+    assert!(matches!(
+        chain.verify_aggregate_header_for_gossip(&signed_header(&sign(no_attesters, index, leaf))),
+        Err(Error::EmptyAggregationBitfield)
+    ));
+    let mut wrong_bits = aggregate.clone();
+    wrong_bits.aggregate.aggregation_bits =
+        ssz::ProgressiveBitList::with_capacity(committee.committee.len() + 1);
+    wrong_bits.aggregate.aggregation_bits.set(0, true).unwrap();
+    assert!(matches!(
+        chain.verify_aggregate_header_for_gossip(&signed_header(&sign(wrong_bits, index, leaf))),
+        Err(Error::Invalid(_))
+    ));
+    // The signature is over the header: one over the `AggregateAndProof`, as before EIP-8529,
+    // is invalid.
+    let aggregate_and_proof_root = aggregate.tree_hash_root().signing_root(proposer_domain);
+    let signed_aggregate_and_proof = SignedAggregateAndProof::Pq(SignedAggregateAndProofPq {
+        message: aggregate.clone(),
+        signature: harness.sign_pq_test_message(index, leaf, aggregate_and_proof_root),
+    });
+    assert!(matches!(
+        chain.verify_aggregate_header_for_gossip(&signed_header(&signed_aggregate_and_proof)),
+        Err(Error::InvalidSignature)
+    ));
+    assert!(matches!(
+        chain.verify_aggregated_attestation_for_gossip(&signed_aggregate_and_proof),
+        Err(Error::InvalidSignature)
+    ));
+
+    // A proof that is invalid, or not the one the header commits to, is only found once it is
+    // complete: the header itself is valid.
     let mut bad_proof = aggregate.clone();
     bad_proof.proof[0] ^= 1;
+    let bad_proof = sign(bad_proof, index, leaf);
+    assert!(
+        chain
+            .verify_aggregate_header_for_gossip(&signed_header(&bad_proof))
+            .is_ok()
+    );
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(bad_proof, index, leaf)),
+        chain.verify_aggregated_attestation_for_gossip(&bad_proof),
         Err(Error::InvalidSignature)
     ));
+    let mut other_proof = aggregate.clone();
+    other_proof.proof[0] ^= 1;
+    let other_proof = SignedAggregateAndProof::Pq(
+        signed_header(&sign(aggregate.clone(), index, leaf))
+            .into_signed_aggregate_and_proof(other_proof.proof),
+    );
+    assert!(matches!(
+        chain.verify_aggregated_attestation_for_gossip(&other_proof),
+        Err(Error::InvalidSignature)
+    ));
+
+    // Before a node holds a header, all it checks of an aggregate is that its aggregator is one
+    // of the slot.
+    assert_eq!(
+        chain.is_pq_aggregator_at_slot(slot, index as u64),
+        Some(true)
+    );
+    let non_aggregator = (0..state.validators().len() as u64)
+        .find(|candidate| !pq::is_aggregator_at_slot(state, slot, *candidate).unwrap())
+        .unwrap();
+    assert_eq!(
+        chain.is_pq_aggregator_at_slot(slot, non_aggregator),
+        Some(false)
+    );
+    // The head state doesn't know the aggregators beyond its lookahead.
+    let beyond_lookahead = slot + E::slots_per_epoch() * 3;
+    assert_eq!(
+        chain.is_pq_aggregator_at_slot(beyond_lookahead, index as u64),
+        None
+    );
+
     let aggregate = sign(aggregate, index, leaf);
+    assert!(
+        chain
+            .verify_aggregate_header_for_gossip(&signed_header(&aggregate))
+            .is_ok()
+    );
+    // Verifying the header observed nothing, so the aggregate is new.
     let verified = chain
         .verify_aggregated_attestation_for_gossip(&aggregate)
         .unwrap();

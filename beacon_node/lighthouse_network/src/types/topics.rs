@@ -54,12 +54,15 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
 ) -> Vec<GossipKind> {
     let mut topics = vec![
         GossipKind::BeaconBlock,
-        GossipKind::BeaconAggregateAndProof,
         GossipKind::ProposerSlashing,
         GossipKind::AttesterSlashing,
     ];
     let is_pq = fork_name == ForkName::Pq;
     if !is_pq {
+        // [Modified in Pq:EIP8529] Aggregates are disseminated as their header and the chunks of
+        // their proof over waggle (`WaggleKind::BeaconAggregateAndProof`), the gossipsub topic is
+        // removed.
+        topics.push(GossipKind::BeaconAggregateAndProof);
         topics.push(GossipKind::VoluntaryExit);
     }
 
@@ -390,7 +393,7 @@ impl std::fmt::Display for GossipTopic {
 
 /// A waggle topic, named like gossipsub topics: `/eth2/{fork_digest}/{kind}/ssz_snappy`.
 ///
-/// Like the data of gossipsub messages, payload chunks are snappy compressed SSZ. The metadata, like
+/// Like the data of gossipsub messages, the pieces are snappy compressed SSZ. The metadata, like
 /// gossipsub control messages, is not compressed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WaggleTopic {
@@ -403,12 +406,19 @@ pub struct WaggleTopic {
 /// The kinds of waggle topics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, EnumIter, EnumString)]
 #[strum(serialize_all = "snake_case")]
-pub enum WaggleKind {}
+pub enum WaggleKind {
+    /// The aggregates of the PQ fork, each disseminated as its signed header and the chunks of
+    /// its proof (EIP-8529). Replaces the gossipsub topic of the same name.
+    BeaconAggregateAndProof,
+}
 
 impl WaggleKind {
     /// Returns whether the topic exists at `fork_name`.
-    pub fn exists_at(self, _fork_name: ForkName) -> bool {
-        match self {}
+    pub fn exists_at(self, fork_name: ForkName) -> bool {
+        match self {
+            // Match `Pq` exactly: `Heze` orders after `Pq`, but its aggregates have no proof.
+            WaggleKind::BeaconAggregateAndProof => fork_name == ForkName::Pq,
+        }
     }
 }
 
@@ -661,6 +671,92 @@ mod tests {
                 core_topics_to_subscribe::<E>(fork, &topic_config, &spec,)
                     .contains(&GossipKind::BeaconBlock)
             );
+        }
+    }
+
+    #[test]
+    fn test_waggle_topic_roundtrip() {
+        for kind in WaggleKind::iter() {
+            let topic = WaggleTopic::new(kind, [1, 2, 3, 4]);
+            assert_eq!(WaggleTopic::decode(&topic.to_string()), Ok(topic));
+        }
+        // The waggle topic of aggregates has the name of the gossipsub topic it replaces.
+        let topic = WaggleTopic::new(WaggleKind::BeaconAggregateAndProof, [1, 2, 3, 4]);
+        assert_eq!(
+            topic.to_string(),
+            "/eth2/01020304/beacon_aggregate_and_proof/ssz_snappy"
+        );
+        assert_eq!(
+            topic.to_string(),
+            GossipTopic::new(
+                GossipKind::BeaconAggregateAndProof,
+                GossipEncoding::SSZSnappy,
+                [1, 2, 3, 4]
+            )
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn test_waggle_topic_decode_malicious() {
+        const KIND: &str = "beacon_aggregate_and_proof";
+        for topic in [
+            create_topic(
+                BAD_PREFIX,
+                GOOD_FORK_DIGEST,
+                KIND,
+                SSZ_SNAPPY_ENCODING_POSTFIX,
+            ),
+            create_topic(
+                TOPIC_PREFIX,
+                BAD_FORK_DIGEST,
+                KIND,
+                SSZ_SNAPPY_ENCODING_POSTFIX,
+            ),
+            create_topic(
+                TOPIC_PREFIX,
+                GOOD_FORK_DIGEST,
+                BAD_KIND,
+                SSZ_SNAPPY_ENCODING_POSTFIX,
+            ),
+            // A gossipsub topic that is no waggle topic.
+            create_topic(
+                TOPIC_PREFIX,
+                GOOD_FORK_DIGEST,
+                "beacon_block",
+                SSZ_SNAPPY_ENCODING_POSTFIX,
+            ),
+            create_topic(TOPIC_PREFIX, GOOD_FORK_DIGEST, KIND, "ssz"),
+            format!("{TOPIC_PREFIX}/{GOOD_FORK_DIGEST}/{KIND}/ssz_snappy"),
+            format!("/{TOPIC_PREFIX}/{GOOD_FORK_DIGEST}/{KIND}/ssz_snappy/"),
+            KIND.to_string(),
+        ] {
+            assert!(WaggleTopic::decode(&topic).is_err(), "{topic}");
+        }
+    }
+
+    #[test]
+    fn aggregates_are_on_gossipsub_or_on_waggle() {
+        let spec = get_spec();
+        let s = get_sampling_subnets();
+        let topic_config = get_topic_config(&s);
+        for fork in ForkName::list_all() {
+            let topics = core_topics_to_subscribe::<E>(fork, &topic_config, &spec);
+            let on_waggle = WaggleKind::BeaconAggregateAndProof.exists_at(fork);
+            // In the PQ fork, aggregates are on waggle.
+            assert_eq!(on_waggle, fork == ForkName::Pq, "{fork}");
+            assert_eq!(
+                topics.contains(&GossipKind::BeaconAggregateAndProof),
+                !on_waggle,
+                "{fork}"
+            );
+            assert_eq!(
+                WaggleTopic::all_at_fork(fork, [1, 2, 3, 4]).count(),
+                usize::from(on_waggle),
+                "{fork}"
+            );
+            // Blocks stay on gossipsub.
+            assert!(topics.contains(&GossipKind::BeaconBlock), "{fork}");
         }
     }
 

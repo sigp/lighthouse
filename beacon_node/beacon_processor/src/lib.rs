@@ -519,6 +519,12 @@ pub enum Work<E: EthSpec> {
     GossipPayloadAttestation(BlockingFn),
     GossipProposerPreferences(BlockingFn),
     GossipInclusionList(BlockingFn),
+    /// Verifies the header of an aggregate, as received with a chunk of its proof over waggle
+    /// (EIP-8529).
+    WaggleAggregateHeader(BlockingFn),
+    /// Verifies and imports an aggregate whose proof was reassembled from the chunks received
+    /// over waggle (EIP-8529).
+    WaggleAggregate(BlockingFn),
     LightClientBootstrapRequest(BlockingFn),
     LightClientOptimisticUpdateRequest(BlockingFn),
     LightClientFinalityUpdateRequest(BlockingFn),
@@ -583,6 +589,8 @@ pub enum WorkType {
     GossipPayloadAttestation,
     GossipProposerPreferences,
     GossipInclusionList,
+    WaggleAggregateHeader,
+    WaggleAggregate,
     LightClientBootstrapRequest,
     LightClientOptimisticUpdateRequest,
     LightClientFinalityUpdateRequest,
@@ -625,6 +633,8 @@ impl<E: EthSpec> Work<E> {
             Work::GossipPayloadAttestation(_) => WorkType::GossipPayloadAttestation,
             Work::GossipProposerPreferences(_) => WorkType::GossipProposerPreferences,
             Work::GossipInclusionList(_) => WorkType::GossipInclusionList,
+            Work::WaggleAggregateHeader(_) => WorkType::WaggleAggregateHeader,
+            Work::WaggleAggregate(_) => WorkType::WaggleAggregate,
             Work::RpcBlock { .. } => WorkType::RpcBlock,
             Work::RpcBlobs { .. } => WorkType::RpcBlobs,
             Work::RpcCustodyColumn { .. } => WorkType::RpcCustodyColumn,
@@ -1006,6 +1016,11 @@ impl<E: EthSpec> BeaconProcessor<E> {
                         // Check the priority 0 API requests after blocks and blobs, but before attestations.
                         } else if let Some(item) = work_queues.api_request_p0_queue.pop() {
                             Some(item)
+                        // Check the headers of the aggregates disseminated over waggle before
+                        // the aggregates: a header is cheap to verify, and until it is verified
+                        // none of the chunks of its proof are kept or served.
+                        } else if let Some(item) = work_queues.waggle_aggregate_header_queue.pop() {
+                            Some(item)
                         // Check the aggregates, *then* the unaggregates since we assume that
                         // aggregates are more valuable to local validators and effectively give us
                         // more information with less signature verification time.
@@ -1072,6 +1087,9 @@ impl<E: EthSpec> BeaconProcessor<E> {
                                     None
                                 }
                             }
+                        // Check the aggregates reassembled from the chunks received over waggle.
+                        } else if let Some(item) = work_queues.waggle_aggregate_queue.pop() {
+                            Some(item)
                         // Check the unaggregated attestation queue.
                         //
                         // Potentially use batching.
@@ -1504,6 +1522,12 @@ impl<E: EthSpec> BeaconProcessor<E> {
                             Work::GossipInclusionList { .. } => {
                                 work_queues.gossip_inclusion_list_queue.push(work, work_id)
                             }
+                            Work::WaggleAggregateHeader { .. } => work_queues
+                                .waggle_aggregate_header_queue
+                                .push(work, work_id),
+                            Work::WaggleAggregate { .. } => {
+                                work_queues.waggle_aggregate_queue.push(work)
+                            }
                             Work::BlobsByRootsRequest { .. } => {
                                 work_queues.blob_broots_queue.push(work, work_id)
                             }
@@ -1621,6 +1645,10 @@ impl<E: EthSpec> BeaconProcessor<E> {
                         WorkType::GossipInclusionList => {
                             work_queues.gossip_inclusion_list_queue.len()
                         }
+                        WorkType::WaggleAggregateHeader => {
+                            work_queues.waggle_aggregate_header_queue.len()
+                        }
+                        WorkType::WaggleAggregate => work_queues.waggle_aggregate_queue.len(),
                         WorkType::LightClientBootstrapRequest => {
                             work_queues.lc_bootstrap_queue.len()
                         }
@@ -1831,6 +1859,8 @@ impl<E: EthSpec> BeaconProcessor<E> {
             | Work::GossipPayloadAttestation(process_fn)
             | Work::GossipProposerPreferences(process_fn)
             | Work::GossipInclusionList(process_fn)
+            | Work::WaggleAggregateHeader(process_fn)
+            | Work::WaggleAggregate(process_fn)
             | Work::LightClientBootstrapRequest(process_fn)
             | Work::LightClientOptimisticUpdateRequest(process_fn)
             | Work::LightClientFinalityUpdateRequest(process_fn)

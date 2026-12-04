@@ -51,8 +51,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, info, trace, warn};
 use types::{
-    ChainSpec, DataColumnSubnetId, EnrForkId, EthSpec, ForkContext, ForkName, PartialDataColumn,
-    PartialDataColumnRef, Slot, SubnetId, consts::altair::SYNC_COMMITTEE_SUBNET_COUNT,
+    AggregatePiece, ChainSpec, DataColumnSubnetId, EnrForkId, EthSpec, ForkContext, ForkName,
+    PartialDataColumn, PartialDataColumnRef, Slot, SubnetId,
+    consts::altair::SYNC_COMMITTEE_SUBNET_COUNT,
 };
 use utils::{
     Context as ServiceContext, build_transport, instrument_stream_transport, strip_peer_id,
@@ -71,6 +72,29 @@ pub mod utils;
 pub const TARGET_SUBNET_PEERS: usize = 3;
 
 const MAX_IDENTIFY_ADDRESSES: usize = 10;
+
+/// Room for everything in a waggle message besides the piece: the object ID, the pieces metadata,
+/// and the framing.
+const WAGGLE_MESSAGE_OVERHEAD: usize = 1024;
+
+/// The largest waggle message we accept, which is the limit EIP-8529 sets for the
+/// `beacon_aggregate_and_proof` topic: a message carrying the largest valid `AggregatePiece`,
+/// compressed as badly as snappy can.
+///
+/// The limit is one for all topics, of which this is the only one.
+fn max_waggle_message_size<E: EthSpec>() -> usize {
+    snap::raw::max_compress_len(AggregatePiece::<E>::max_ssz_len())
+        .saturating_add(WAGGLE_MESSAGE_OVERHEAD)
+}
+
+/// The number of waggle messages that may be queued for one peer on one topic, and that may be
+/// buffered for the service of one topic.
+///
+/// A slot has up to `MAX_COMMITTEES_PER_SLOT_PQ * AGGREGATORS_PER_COMMITTEE` (64) aggregates, all
+/// of which are published at the same time and tracked for three slots. Of each of them, a peer
+/// is sent an announcement, a request and a chunk at a time. The messages share their content,
+/// so a queue takes little memory unless it is filled with chunks.
+const WAGGLE_QUEUE_LEN: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 is non-zero");
 
 /// The types of events than can be obtained from polling the behaviour.
 #[derive(Debug)]
@@ -548,7 +572,10 @@ impl<E: EthSpec> Network<E> {
             waggle::behaviour::Behaviour::new(
                 waggle::config::Config::default()
                     .set_max_topic_subscription(topic_whitelist.len())
-                    .set_topic_whitelist(Some(topic_whitelist)),
+                    .set_topic_whitelist(Some(topic_whitelist))
+                    .set_max_protobuf_size(max_waggle_message_size::<E>())
+                    .set_max_send_queue_limit(WAGGLE_QUEUE_LEN)
+                    .set_max_receive_queue_len(WAGGLE_QUEUE_LEN),
             )
         };
 

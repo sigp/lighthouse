@@ -453,6 +453,24 @@ pub async fn serve<T: BeaconChainTypes>(
         })
         .boxed();
 
+    // Create a `warp` filter that provides access to the aggregate dissemination services.
+    let aggregate_dissemination = ctx
+        .network_senders
+        .as_ref()
+        .map(|senders| senders.aggregate_dissemination());
+    let aggregate_dissemination_filter = warp::any()
+        .map(move || aggregate_dissemination.clone())
+        .and_then(|aggregate_dissemination| async move {
+            match aggregate_dissemination {
+                Some(aggregate_dissemination) => Ok(aggregate_dissemination),
+                None => Err(warp_utils::reject::custom_not_found(
+                    "The networking stack has not yet started (aggregate_dissemination)."
+                        .to_string(),
+                )),
+            }
+        })
+        .boxed();
+
     // Create a `warp` filter that provides access to the network attestation subscription channel.
     let validator_subscriptions_tx = ctx
         .network_senders
@@ -2802,6 +2820,7 @@ pub async fn serve<T: BeaconChainTypes>(
         any_version.clone(),
         chain_filter.clone(),
         network_tx_filter.clone(),
+        aggregate_dissemination_filter.clone(),
         not_while_syncing_filter.clone(),
         task_spawner_filter.clone(),
     );

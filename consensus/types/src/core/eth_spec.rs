@@ -6,9 +6,9 @@ use std::{
 use safe_arith::{ArithError, SafeArith};
 use serde::{Deserialize, Serialize};
 use typenum::{
-    U0, U1, U2, U4, U8, U16, U17, U24, U32, U48, U64, U96, U128, U256, U512, U625, U1024, U2048,
-    U4096, U8192, U16384, U65536, U131072, U262144, U1048576, U16777216, U33554432, U134217728,
-    U1073741824, U1099511627776, UInt, Unsigned, bit::B0,
+    U0, U1, U2, U4, U6, U8, U16, U17, U24, U32, U48, U64, U96, U128, U256, U512, U625, U1024,
+    U2048, U4096, U8192, U16384, U65536, U131072, U262144, U1048576, U16777216, U33554432,
+    U134217728, U1073741824, U1099511627776, UInt, Unsigned, bit::B0,
 };
 
 use crate::core::{ChainSpec, Epoch};
@@ -202,6 +202,11 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     ///
     /// Must be set to `(MIN_SEED_LOOKAHEAD + 2) * SlotsPerEpoch`
     type AggregationCommitteeWindowLength: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    // [New in Pq:EIP8529]
+    type TotalProofChunks: Unsigned + Clone + Sync + Send + Debug + PartialEq + Eq;
+    type ProofChunkInclusionProofDepth: Unsigned + Clone + Sync + Send + Debug + PartialEq + Eq;
+    /// Must be set to `MAX_STARK_PROOF_SIZE // TOTAL_PROOF_CHUNKS`.
+    type MaxProofChunkSize: Unsigned + Clone + Sync + Send + Debug + PartialEq + Eq;
 
     /*
      * New in Heze
@@ -547,8 +552,33 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::AggregationCommitteeWindowLength::to_usize()
     }
 
+    /// Returns the `TOTAL_PROOF_CHUNKS` constant for this specification.
+    fn total_proof_chunks() -> usize {
+        Self::TotalProofChunks::to_usize()
+    }
+
+    /// Returns the `PROOF_CHUNK_INCLUSION_PROOF_DEPTH` constant for this specification.
+    fn proof_chunk_inclusion_proof_depth() -> usize {
+        Self::ProofChunkInclusionProofDepth::to_usize()
+    }
+
+    /// Returns the `MAX_PROOF_CHUNK_SIZE` constant for this specification.
+    fn max_proof_chunk_size() -> usize {
+        Self::MaxProofChunkSize::to_usize()
+    }
+
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ` constant for this specification.
     fn max_signed_aggregate_and_proof_size_pq() -> usize;
+
+    /// Returns the `MAX_SIGNED_AGGREGATE_HEADER_SIZE` constant for this specification: the bound
+    /// of a `SignedAggregateAndProof`, less the proof and its offset, plus the root that commits
+    /// to the chunks of the proof.
+    fn max_signed_aggregate_header_size() -> usize {
+        Self::max_signed_aggregate_and_proof_size_pq()
+            .saturating_sub(Self::max_stark_proof_size())
+            .saturating_sub(ssz::BYTES_PER_LENGTH_OFFSET)
+            .saturating_add(32)
+    }
 
     /// Returns the `MAX_ATTESTER_SLASHING_SIZE_PQ` constant for this specification.
     fn max_attester_slashing_size_pq() -> usize;
@@ -656,6 +686,9 @@ impl EthSpec for MainnetEthSpec {
     type MaxBuilderPreregistrationRequestsPerPayload = U4;
     type MaxVoluntaryExitRequestsPerPayload = U16;
     type AggregationCommitteeWindowLength = U96; // (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH
+    type TotalProofChunks = U64;
+    type ProofChunkInclusionProofDepth = U6;
+    type MaxProofChunkSize = U16384;
     type InclusionListCommitteeSize = U16;
 
     fn default_spec() -> ChainSpec {
@@ -774,6 +807,9 @@ impl EthSpec for MinimalEthSpec {
         MaxValidatorPreregistrationRequestsPerPayload,
         MaxBuilderPreregistrationRequestsPerPayload,
         MaxVoluntaryExitRequestsPerPayload,
+        TotalProofChunks,
+        ProofChunkInclusionProofDepth,
+        MaxProofChunkSize,
         InclusionListCommitteeSize
     });
 
@@ -891,6 +927,9 @@ impl EthSpec for GnosisEthSpec {
     type MaxBuilderPreregistrationRequestsPerPayload = U4;
     type MaxVoluntaryExitRequestsPerPayload = U16;
     type AggregationCommitteeWindowLength = U48; // (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH
+    type TotalProofChunks = U64;
+    type ProofChunkInclusionProofDepth = U6;
+    type MaxProofChunkSize = U16384;
     type InclusionListCommitteeSize = U16;
 
     fn default_spec() -> ChainSpec {
@@ -957,6 +996,16 @@ mod test {
             E::aggregation_committee_window_length(),
             (spec.min_seed_lookahead.as_usize() + 2) * E::slots_per_epoch() as usize,
             "AggregationCommitteeWindowLength must equal (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH"
+        );
+        assert_eq!(
+            E::max_proof_chunk_size(),
+            E::max_stark_proof_size() / E::total_proof_chunks(),
+            "MaxProofChunkSize must equal MAX_STARK_PROOF_SIZE // TOTAL_PROOF_CHUNKS"
+        );
+        assert_eq!(
+            1 << E::proof_chunk_inclusion_proof_depth(),
+            E::total_proof_chunks(),
+            "ProofChunkInclusionProofDepth must equal log2(TOTAL_PROOF_CHUNKS)"
         );
     }
 

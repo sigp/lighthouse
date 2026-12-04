@@ -3,8 +3,8 @@ use crate::produce_block::{
 };
 use crate::task_spawner::{Priority, TaskSpawner};
 use crate::utils::{
-    AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter, NotWhileSyncingFilter,
-    ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter,
+    AggregateDisseminationFilter, AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter,
+    NotWhileSyncingFilter, ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter,
     publish_network_message_with_fork,
 };
 use crate::version::{V1, V2, V3, add_ssz_content_type_header, unsupported_version_rejection};
@@ -25,7 +25,9 @@ use eth2::types::{
 };
 use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER};
 use lighthouse_network::PubsubMessage;
-use network::{NetworkMessage, ValidatorSubscriptionMessage};
+use network::{
+    AggregateDisseminationSenders, NetworkMessage, NewAggregate, ValidatorSubscriptionMessage,
+};
 use reqwest::StatusCode;
 use slot_clock::SlotClock;
 use ssz::{Decode, Encode};
@@ -1270,6 +1272,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
     any_version: AnyVersionFilter,
     chain_filter: ChainFilter<T>,
     network_tx_filter: NetworkTxFilter<T>,
+    aggregate_dissemination_filter: AggregateDisseminationFilter<T>,
     not_while_syncing_filter: NotWhileSyncingFilter,
     task_spawner_filter: TaskSpawnerFilter<T>,
 ) -> ResponseFilter {
@@ -1283,6 +1286,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
         .and(warp_utils::json::json())
         .and(warp::header::optional::<ForkName>(CONSENSUS_VERSION_HEADER))
         .and(network_tx_filter.clone())
+        .and(aggregate_dissemination_filter.clone())
         .and(warp::header::headers_cloned())
         .then(
             // V1 and V2 are identical except V2 has a consensus version header in the request.
@@ -1297,6 +1301,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
              aggregates_json: serde_json::Value,
              consensus_version: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
+             aggregate_dissemination: AggregateDisseminationSenders<T::EthSpec>,
              measurement_headers: warp::http::HeaderMap| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
@@ -1330,15 +1335,42 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                     }
                     let mut verified_aggregates = Vec::with_capacity(aggregates.len());
                     let mut messages = Vec::with_capacity(aggregates.len());
+                    let mut new_aggregates = Vec::new();
                     let mut failures = Vec::new();
 
                     // Verify that all messages in the post are valid before processing further
                     for (index, aggregate) in aggregates.iter().enumerate() {
                         match chain.verify_aggregated_attestation_for_gossip(aggregate) {
                             Ok(verified_aggregate) => {
-                                messages.push(PubsubMessage::AggregateAndProofAttestation(Box::new(
-                                    verified_aggregate.aggregate().clone(),
-                                )));
+                                match verified_aggregate.aggregate() {
+                                    // [Modified in Pq:EIP8529] The aggregates of the PQ fork are
+                                    // disseminated over waggle, as their header and the chunks of
+                                    // their proof. The signature that was just verified is over
+                                    // that header.
+                                    SignedAggregateAndProof::Pq(aggregate) => {
+                                        match NewAggregate::new(aggregate) {
+                                            Ok(new_aggregate) => {
+                                                new_aggregates.push((index, new_aggregate))
+                                            }
+                                            Err(e) => {
+                                                error!(
+                                                    error = ?e,
+                                                    request_index = index,
+                                                    "Failure splitting the proof of an aggregate into chunks"
+                                                );
+                                                failures.push(Failure::new(
+                                                    index,
+                                                    format!("Chunking: {:?}", e),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    aggregate => {
+                                        messages.push(PubsubMessage::AggregateAndProofAttestation(
+                                            Box::new(aggregate.clone()),
+                                        ))
+                                    }
+                                }
 
                                 // Notify the validator monitor.
                                 chain
@@ -1401,6 +1433,16 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                             NetworkMessage::Publish { messages },
                             pq_measurement::global().map(|_| chain.enr_fork_id().fork_digest),
                         )?;
+                    }
+                    for (index, new_aggregate) in new_aggregates {
+                        if let Err(e) = aggregate_dissemination.publish(new_aggregate) {
+                            error!(
+                                error = ?e,
+                                request_index = index,
+                                "Failure publishing aggregate"
+                            );
+                            failures.push(Failure::new(index, format!("Publication: {:?}", e)));
+                        }
                     }
 
                     // Import aggregate attestations

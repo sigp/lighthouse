@@ -274,8 +274,11 @@ mod tests {
         let categories = configured_categories::<MainnetEthSpec>(&spec, &forks);
         assert!(categories.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for category in 0..6 {
-            assert!(
+            // [Modified in Pq:EIP8529] Aggregates are disseminated over waggle, so they have no
+            // gossipsub topic whose payload copies could be accounted for.
+            assert_eq!(
                 categories.iter().any(|(_, c)| *c == category),
+                category != 1,
                 "category{category}"
             );
         }

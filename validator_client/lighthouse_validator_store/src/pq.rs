@@ -27,7 +27,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 use types::{
-    AggregateAndProof, AggregateAndProofPq, Attestation, AttestationData, AttestationProof,
+    AggregateAndProofPq, AggregateHeader, Attestation, AttestationData, AttestationProof,
     BeaconState, Domain, EthSpec, ForkName, Hash256, SignedAggregateAndProof,
     SignedAggregateAndProofPq, SignedRoot, SingleAttestation, SingleAttestationPq, Slot, VrfProof,
     XmssPublicKey, XmssSignature,
@@ -1127,27 +1127,27 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let domain = self
             .signing_context(Domain::AggregateAndProof, epoch)
             .domain_hash(&self.spec);
-        let message = AggregateAndProof::Pq(AggregateAndProofPq {
+        let message = AggregateAndProofPq {
             aggregator_index,
             aggregate,
             proof,
-        });
+        };
+        // [Modified in EIP-8529] The aggregator signs the `AggregateHeader`, which holds the root
+        // of the chunks of the proof in place of the proof, at the leaf and under the domain of
+        // the `AggregateAndProof`. This one signature thereby commits to every chunk the beacon
+        // node disseminates.
+        let header = AggregateHeader::from_aggregate_and_proof(&message);
         let leaf = pq::slot_leaf_index(slot, pq::LEAF_OFFSET_AGGREGATE_AND_PROOF)
             .map_err(pq_leaf_error)?;
         let signature = self
             .sign_pq(
                 pubkey,
                 leaf,
-                message.signing_root(domain),
+                header.signing_root(domain),
                 None,
                 DutyValidity::CurrentSlot(slot),
             )
             .await?;
-        let AggregateAndProof::Pq(message) = message else {
-            return Err(Error::Middleware(
-                "Expected a PQ aggregate-and-proof".into(),
-            ));
-        };
         validator_metrics::inc_counter_vec(
             &validator_metrics::SIGNED_AGGREGATES_TOTAL,
             &[validator_metrics::SUCCESS],
