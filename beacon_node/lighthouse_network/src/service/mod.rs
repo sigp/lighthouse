@@ -51,7 +51,9 @@ use types::{
     ChainSpec, DataColumnSubnetId, EnrForkId, EthSpec, ForkContext, ForkName, PartialDataColumn,
     PartialDataColumnRef, Slot, SubnetId, consts::altair::SYNC_COMMITTEE_SUBNET_COUNT,
 };
-use utils::{Context as ServiceContext, build_transport, strip_peer_id};
+use utils::{
+    Context as ServiceContext, build_transport, instrument_stream_transport, strip_peer_id,
+};
 
 pub mod api_types;
 mod gossip_cache;
@@ -436,13 +438,17 @@ impl<E: EthSpec> Network<E> {
             (gossipsub, update_gossipsub_scores)
         };
 
-        let eth2_rpc = RPC::new(
+        let mut eth2_rpc = RPC::new(
             ctx.fork_context.clone(),
             config.enable_light_client_server,
             config.inbound_rate_limiter_config.clone(),
             config.outbound_rate_limiter_config.clone(),
             seq_number,
         );
+        let p2p_io = pq_traffic.as_ref().and_then(|traffic| traffic.p2p());
+        if let Some(io) = p2p_io {
+            eth2_rpc.set_bandwidth(io.rpc.clone());
+        }
 
         let discovery = {
             // Build and start the discovery sub-behaviour
@@ -530,6 +536,11 @@ impl<E: EthSpec> Network<E> {
             config.enable_mplex,
         )
         .map_err(|e| format!("Failed to build transport: {:?}", e))?;
+        let transport = instrument_stream_transport(
+            transport,
+            ctx.libp2p_registry,
+            p2p_io.map(|io| io.stream.clone()),
+        );
 
         // use the executor for libp2p
         struct Executor(task_executor::TaskExecutor);
@@ -548,26 +559,14 @@ impl<E: EthSpec> Network<E> {
                 .with_idle_connection_timeout(Duration::from_secs(10)) // Other clients can timeout
                 .with_smart_dial();
 
-            let builder = SwarmBuilder::with_existing_identity(local_keypair)
+            SwarmBuilder::with_existing_identity(local_keypair)
                 .with_tokio()
                 .with_other_transport(|_key| transport)
-                .expect("infalible");
-
-            // NOTE: adding bandwidth metrics changes the generics of the swarm, so types diverge
-            if let Some(libp2p_registry) = ctx.libp2p_registry {
-                builder
-                    .with_bandwidth_metrics(libp2p_registry)
-                    .with_behaviour(|_| behaviour)
-                    .expect("infalible")
-                    .with_swarm_config(|_| config)
-                    .build()
-            } else {
-                builder
-                    .with_behaviour(|_| behaviour)
-                    .expect("infalible")
-                    .with_swarm_config(|_| config)
-                    .build()
-            }
+                .expect("infalible")
+                .with_behaviour(|_| behaviour)
+                .expect("infalible")
+                .with_swarm_config(|_| config)
+                .build()
         };
 
         let mut network = Network {

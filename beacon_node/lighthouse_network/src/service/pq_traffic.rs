@@ -2,19 +2,51 @@
 //! the owning network task. No traffic is inferred from publication recipient estimates.
 
 use crate::NetworkConfig;
+use crate::rpc::Protocol;
 use crate::types::{GossipEncoding, GossipKind, GossipTopic};
 use libp2p::gossipsub::{PayloadDirection, TopicHash};
-use pq_measurement::bandwidth::{self, Gossip};
+use libp2p::metrics::StreamByteCounters;
+use pq_measurement::bandwidth::{self, Gossip, P2pBandwidth, RpcIo};
 use pq_measurement::traffic::{Collector, CopyBasis, Direction, Encoding, Limits, Scope, Topic};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use strum::IntoEnumIterator;
 use types::{ChainSpec, EthSpec, ForkContext, ForkName};
 
 pub(super) struct PqTraffic {
     collector: Option<Arc<Collector>>,
     gossip: Option<Arc<Gossip>>,
+    p2p: Option<&'static P2pIo>,
     categories: Arc<Vec<(String, usize)>>,
     interval: tokio::time::Interval,
+}
+
+pub(super) struct P2pIo {
+    pub(super) stream: StreamByteCounters,
+    pub(super) rpc: RpcIo,
+}
+
+impl P2pIo {
+    fn global() -> &'static Self {
+        static COUNTERS: OnceLock<P2pIo> = OnceLock::new();
+        COUNTERS.get_or_init(|| Self {
+            stream: StreamByteCounters::default(),
+            // Inbound protocol advertisement depends on the fork and light-client server.
+            // The outbound RPC upgrade supports all these methods.
+            rpc: RpcIo::new(Protocol::iter().map(|protocol| <&'static str>::from(protocol))),
+        })
+    }
+
+    fn profile(&self) -> P2pBandwidth {
+        let counters = self.stream.clone();
+        P2pBandwidth {
+            stream: Some(Box::new(move || {
+                let totals = counters.totals();
+                [totals.received, totals.transmitted]
+            })),
+            rpc: Some(self.rpc.clone()),
+        }
+    }
 }
 
 impl PqTraffic {
@@ -53,17 +85,20 @@ impl PqTraffic {
             Some(_) => configured_categories::<E>(spec, forks),
             None => vec![],
         });
-        let gossip = match pq_measurement::bandwidth_global() {
+        let (gossip, p2p) = match pq_measurement::bandwidth_global() {
             Some(recorder) => {
                 let da = categories.iter().any(|(_, c)| *c == 4);
-                Some(Gossip::install(
+                let p2p = P2pIo::global();
+                let gossip = Gossip::install(
                     recorder.clone(),
                     config.enable_partial_columns && da,
                     categories.iter().any(|(_, c)| *c == 3),
                     da,
-                )?)
+                    p2p.profile(),
+                )?;
+                (Some(gossip), Some(p2p))
             }
-            None => None,
+            None => (None, None),
         };
         if collector.is_none() && gossip.is_none() {
             return Ok(None);
@@ -76,6 +111,7 @@ impl PqTraffic {
         Ok(Some(Self {
             collector,
             gossip,
+            p2p,
             categories,
             interval,
         }))
@@ -108,6 +144,10 @@ impl PqTraffic {
 
     pub(super) fn has_bandwidth(&self) -> bool {
         self.gossip.is_some()
+    }
+
+    pub(super) fn p2p(&self) -> Option<&P2pIo> {
+        self.p2p
     }
 
     pub(super) fn partial_observer(

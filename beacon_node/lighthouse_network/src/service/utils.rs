@@ -5,7 +5,7 @@ use crate::{GossipTopic, NetworkConfig};
 use futures::future::Either;
 use libp2p::core::{multiaddr::Multiaddr, muxing::StreamMuxerBox, transport::Boxed};
 use libp2p::identity::{Keypair, secp256k1};
-use libp2p::metrics::Registry;
+use libp2p::metrics::{BandwidthTransport, Registry, StreamByteCounters};
 use libp2p::{PeerId, Transport, core, gossipsub, noise, yamux};
 use ssz::Decode;
 use std::collections::HashSet;
@@ -88,6 +88,23 @@ pub fn build_transport(
     let transport = libp2p::dns::tokio::Transport::system(transport)?.boxed();
 
     Ok(transport)
+}
+
+pub(crate) fn instrument_stream_transport(
+    transport: BoxedTransport,
+    registry: Option<&mut Registry>,
+    counters: Option<StreamByteCounters>,
+) -> BoxedTransport {
+    let instrumented = match (counters, registry) {
+        (Some(counters), registry) => {
+            BandwidthTransport::with_stream_byte_counters(transport, counters, registry)
+        }
+        (None, Some(registry)) => BandwidthTransport::new(transport, registry),
+        (None, None) => return transport,
+    };
+    instrumented
+        .map(|(peer_id, muxer), _| (peer_id, StreamMuxerBox::new(muxer)))
+        .boxed()
 }
 
 fn keypair_from_hex(hex_bytes: &str) -> Result<Keypair, String> {
