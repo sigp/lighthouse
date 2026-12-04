@@ -322,6 +322,8 @@ pub struct BeaconProcessorQueueLengths {
     gossip_payload_attestation_queue: usize,
     gossip_proposer_preferences_queue: usize,
     gossip_inclusion_list_queue: usize,
+    waggle_aggregate_header_queue: usize,
+    waggle_aggregate_queue: usize,
     lc_bootstrap_queue: usize,
     lc_rpc_optimistic_update_queue: usize,
     lc_rpc_finality_update_queue: usize,
@@ -410,6 +412,10 @@ impl BeaconProcessorQueueLengths {
             gossip_proposer_preferences_queue: 1024,
             // TODO(heze): verify if this is preferable queue length
             gossip_inclusion_list_queue: 1024,
+            // A slot has at most `MAX_COMMITTEES_PER_SLOT_PQ * AGGREGATORS_PER_COMMITTEE` (64)
+            // aggregates, each of which has one header to verify and is reassembled once.
+            waggle_aggregate_header_queue: 1024,
+            waggle_aggregate_queue: 1024,
             lc_gossip_finality_update_queue: 1024,
             lc_gossip_optimistic_update_queue: 1024,
             lc_bootstrap_queue: 1024,
@@ -466,6 +472,8 @@ pub struct WorkQueues<E: EthSpec> {
     pub gossip_payload_attestation_queue: FifoQueue<Work<E>>,
     pub gossip_proposer_preferences_queue: FifoQueue<Work<E>>,
     pub gossip_inclusion_list_queue: FifoQueue<Work<E>>,
+    pub waggle_aggregate_header_queue: FifoQueue<Work<E>>,
+    pub waggle_aggregate_queue: LifoQueue<Work<E>>,
     pub lc_gossip_finality_update_queue: FifoQueue<Work<E>>,
     pub lc_gossip_optimistic_update_queue: FifoQueue<Work<E>>,
     pub lc_bootstrap_queue: FifoQueue<Work<E>>,
@@ -561,6 +569,9 @@ impl<E: EthSpec> WorkQueues<E> {
         let gossip_proposer_preferences_queue =
             FifoQueue::new(queue_lengths.gossip_proposer_preferences_queue);
         let gossip_inclusion_list_queue = FifoQueue::new(queue_lengths.gossip_inclusion_list_queue);
+        let waggle_aggregate_header_queue =
+            FifoQueue::new(queue_lengths.waggle_aggregate_header_queue);
+        let waggle_aggregate_queue = LifoQueue::new(queue_lengths.waggle_aggregate_queue);
 
         let lc_gossip_optimistic_update_queue =
             FifoQueue::new(queue_lengths.lc_gossip_optimistic_update_queue);
@@ -621,6 +632,8 @@ impl<E: EthSpec> WorkQueues<E> {
             gossip_payload_attestation_queue,
             gossip_proposer_preferences_queue,
             gossip_inclusion_list_queue,
+            waggle_aggregate_header_queue,
+            waggle_aggregate_queue,
             lc_gossip_optimistic_update_queue,
             lc_gossip_finality_update_queue,
             lc_bootstrap_queue,

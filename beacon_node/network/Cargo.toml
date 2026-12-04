@@ -20,6 +20,7 @@ anyhow = { workspace = true }
 async-channel = { workspace = true }
 beacon_chain = { workspace = true }
 beacon_processor = { workspace = true }
+bytes = { workspace = true }
 delay_map = { workspace = true }
 educe = { workspace = true }
 enr = { workspace = true }
@@ -44,10 +45,12 @@ rand = { workspace = true }
 serde_json = { workspace = true }
 slot_clock = { workspace = true }
 smallvec = { workspace = true }
+snap = { workspace = true }
 ssz_types = { workspace = true }
 store = { workspace = true }
 strum = { workspace = true }
 task_executor = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
@@ -55,6 +58,7 @@ tracing-subscriber = { workspace = true }
 tree_hash = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
+waggle = { workspace = true }
 
 [dev-dependencies]
 arbitrary = { workspace = true }
@@ -62,10 +66,12 @@ beacon_chain = { workspace = true, features = ["arbitrary"] }
 bls = { workspace = true }
 eth2 = { workspace = true }
 eth2_network_config = { workspace = true }
+ethereum_hashing = { workspace = true }
 genesis = { workspace = true }
 kzg = { workspace = true }
 libp2p = { workspace = true }
 matches = "0.1.8"
+merkle_proof = { workspace = true }
 paste = { workspace = true }
 rand_08 = { package = "rand", version = "0.8.5" }
 rand_chacha = "0.9.0"
