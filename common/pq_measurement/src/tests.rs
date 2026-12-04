@@ -1545,7 +1545,19 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .unwrap();
     assert_eq!(published["data"]["sizes"]["compressed_payload_bytes"], 450);
     assert_eq!(published["data"]["result"]["outcome"], "accepted");
-    assert!(published["data"].get("handoff").is_none());
+    assert_eq!(
+        published["data"]["handoff_admission"]["outcome"],
+        "accepted"
+    );
+    let publication_ns = |field: &str| {
+        published["data"][field]["mono_ns"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert!(publication_ns("handoff") <= publication_ns("invoked"));
+    assert!(publication_ns("invoked") <= publication_ns("origin_dispatch"));
     assert_eq!(
         published["data"]["vote"]["aggregation_bits"],
         processed(1)["data"]["vote"]["aggregation_bits"]
