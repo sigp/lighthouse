@@ -293,14 +293,33 @@ pub struct AggregateDisseminationService<E: EthSpec, S: SlotClock, P: AggregateP
     peers: TopicPeers,
     /// The aggregates we track, by ID.
     aggregates: HashMap<AggregateId, Aggregate<E>>,
-    /// Which aggregates we track of each aggregator, by the slot and the index of the aggregator.
-    aggregators: HashMap<(Slot, u64), TrackedAggregates>,
+    /// What we know about the aggregates of each aggregator, by the slot and the index of the
+    /// aggregator.
+    aggregators: HashMap<(Slot, u64), Aggregator>,
     /// The verdicts on the headers the beacon processor is verifying, see `Header::Verifying`.
     header_verdicts: FuturesUnordered<BoxFuture<'static, (AggregateId, AggregateHeaderVerdict)>>,
     /// The outcomes of the reassembled aggregates the beacon processor is processing. `None` if
     /// there is none, as the aggregate was not processed.
     aggregate_outcomes:
         FuturesUnordered<BoxFuture<'static, (AggregateId, Option<WaggleAggregateOutcome>)>>,
+}
+
+/// What we know about the aggregates of an aggregator at a slot.
+struct Aggregator {
+    /// Which of its aggregates we track.
+    tracked: TrackedAggregates,
+    /// The aggregates of the aggregator that each peer named, i.e. sent us a message about,
+    /// whether we track them or not.
+    named_by: HashMap<PeerId, NamedAggregate>,
+}
+
+impl Default for Aggregator {
+    fn default() -> Self {
+        Self {
+            tracked: TrackedAggregates::Announced(vec![]),
+            named_by: HashMap::new(),
+        }
+    }
 }
 
 /// The aggregates we track of an aggregator at a slot.
@@ -314,9 +333,22 @@ enum TrackedAggregates {
     /// The aggregates that peers announced, by header root, none of whose headers we hold. An
     /// honest aggregator signed at most one of them.
     ///
-    /// Each peer has a part in at most one of them, the latest it told us about, which bounds
-    /// them by the number of our peers, see `AggregateDisseminationService::track`.
+    /// Each peer names at most one of them, which bounds them by the number of our peers, see
+    /// `AggregateDisseminationService::track`.
     Announced(Vec<Hash256>),
+}
+
+/// The aggregates of an aggregator at a slot that a peer named.
+///
+/// A node holds the header of one aggregate per slot and aggregator, and only asks the peers
+/// that announced an aggregate for it, so an honest peer names one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NamedAggregate {
+    /// One aggregate, by its header root.
+    One(Hash256),
+    /// More than one. The peer was penalized for it, and nothing it tells us about the aggregator
+    /// at the slot is used anymore.
+    Several,
 }
 
 /// A peer on the topic, as of its newest connection.
@@ -556,6 +588,9 @@ struct AggregatePeer<E: EthSpec> {
     /// The number of chunks we pushed to the peer, i.e. sent without it requesting them, which is
     /// limited, see `max_pushes_per_peer`.
     pushes: usize,
+    /// Whether we are done with the peer as to the aggregate: what it tells us about it is
+    /// dropped, and nothing about it is sent to the peer. So once the peer was penalized for a
+    /// message about the aggregate, or named another aggregate of its slot and aggregator.
     banned: bool,
 }
 
@@ -861,8 +896,10 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         {
             return Err(Error::ChunkIndexMismatch);
         }
-        if let Some(TrackedAggregates::Held(header_root)) =
-            self.aggregators.get(&(id.slot, id.aggregator_index))
+        if let Some(Aggregator {
+            tracked: TrackedAggregates::Held(header_root),
+            ..
+        }) = self.aggregators.get(&(id.slot, id.aggregator_index))
             && *header_root != id.header_root
         {
             // The aggregator signed two headers for the slot, and its other aggregate reached us
@@ -1084,9 +1121,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     /// dropped.
     ///
     /// Until we hold a header, peers can announce several aggregates of an aggregator at a slot,
-    /// of which an honest one signed at most one. What we keep about them is bounded by letting
-    /// each peer have a part in one of them only, the latest it sent a message about. A peer that
-    /// makes up aggregates can so make us request a chunk of one of them at a time, from itself.
+    /// of which an honest one signed at most one. What we keep about them is bounded, as each
+    /// peer may name one of them only. A peer that makes up an aggregate can so make us request
+    /// chunks of that one, from itself.
     fn track(&mut self, peer_id: PeerId, id: AggregateId) -> bool {
         // [IGNORE] The slot is not from the future, and the tracking window has not ended.
         // [IGNORE] The message arrived on the topic of the fork digest of the epoch of the slot.
@@ -1096,16 +1133,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         }
 
         let key = (id.slot, id.aggregator_index);
-        let known = match self.aggregators.get(&key) {
-            // [IGNORE] We do not hold the header of another aggregate of the slot and aggregator.
-            Some(TrackedAggregates::Held(header_root)) => return *header_root == id.header_root,
-            Some(TrackedAggregates::Announced(header_roots)) => {
-                Some(header_roots.contains(&id.header_root))
-            }
-            None => None,
-        };
-
-        if known.is_none() {
+        if !self.aggregators.contains_key(&key) {
             // [REJECT] The aggregator is in the aggregation committee of one of the committees
             // of the slot. Checked once for all aggregates of the slot and aggregator.
             match self
@@ -1132,16 +1160,60 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             }
         }
 
-        let header_roots = match self
-            .aggregators
-            .entry(key)
-            .or_insert_with(|| TrackedAggregates::Announced(vec![]))
-        {
+        let aggregator = self.aggregators.entry(key).or_default();
+
+        // [REJECT] The peer named no other aggregate of the slot and aggregator. An aggregate
+        // counts as named from here on, whatever becomes of the message below: also if we hold
+        // the header of another one.
+        let named = aggregator
+            .named_by
+            .entry(peer_id)
+            .or_insert(NamedAggregate::One(id.header_root));
+        match *named {
+            NamedAggregate::One(header_root) if header_root == id.header_root => {}
+            NamedAggregate::One(header_root) => {
+                *named = NamedAggregate::Several;
+                debug!(%peer_id, ?id, "Message about second aggregate of an aggregator");
+                // A protocol violation that might be caused by a bug rather than by malice: a
+                // node that requested chunks of one aggregate from a peer, and then got the
+                // header of another one, must take care not to tell that peer about it, see
+                // `hold_header`. The peer is penalized once, and we are done with it as to the
+                // aggregate it named first too.
+                let first_id = AggregateId { header_root, ..id };
+                self.penalize_peer(
+                    peer_id,
+                    Some(first_id),
+                    PeerAction::MidToleranceError,
+                    "waggle_second_aggregate_id",
+                );
+                return false;
+            }
+            NamedAggregate::Several => {
+                debug!(%peer_id, ?id, "Ignoring peer that named several aggregates of an aggregator");
+                return false;
+            }
+        }
+
+        let header_roots = match &mut aggregator.tracked {
+            // [IGNORE] We do not hold the header of another aggregate of the slot and aggregator.
+            TrackedAggregates::Held(header_root) => {
+                if *header_root == id.header_root {
+                    return true;
+                }
+                // The peer has no use for the aggregate we hold the header of, as it holds
+                // another header, so nothing more about ours is sent to it.
+                let held_id = AggregateId {
+                    header_root: *header_root,
+                    ..id
+                };
+                if let Some(held) = self.aggregates.get_mut(&held_id) {
+                    held.peers.entry(peer_id).or_default().banned = true;
+                }
+                return false;
+            }
             TrackedAggregates::Announced(header_roots) => header_roots,
-            // Not reachable, we returned above.
-            TrackedAggregates::Held(_) => return false,
         };
-        if known != Some(true) {
+        if !header_roots.contains(&id.header_root) {
             header_roots.push(id.header_root);
             let mut aggregate = Aggregate::new(id);
             if pq_measurement::global().is_some() {
@@ -1154,30 +1226,6 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             self.aggregates.insert(id, aggregate);
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
         }
-
-        // The peer has a part in the latest aggregate of the slot and aggregator it told us
-        // about only. The aggregates no peer has a part in anymore are forgotten.
-        let aggregates = &mut self.aggregates;
-        header_roots.retain(|header_root| {
-            if *header_root == id.header_root {
-                return true;
-            }
-            let other_id = AggregateId {
-                header_root: *header_root,
-                ..id
-            };
-            let Some(other) = aggregates.get_mut(&other_id) else {
-                return false;
-            };
-            other.forget_peer(peer_id);
-            // An aggregate whose header is being verified is kept until the verdict is in.
-            let keep = !other.peers.is_empty() || matches!(other.header, Header::Verifying { .. });
-            if !keep {
-                other.close_reception("expired", "evicted");
-                aggregates.remove(&other_id);
-            }
-            keep
-        });
         true
     }
 
@@ -1305,8 +1353,21 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     return;
                 }
             };
+        // Whether we are done with the peer by now, as it named another aggregate of the
+        // aggregator while its header was being verified.
+        let sender_banned = aggregate
+            .peers
+            .get(&peer_id)
+            .is_some_and(|peer| peer.banned);
 
         match verdict {
+            AggregateHeaderVerdict::Valid if sender_banned => {
+                // Nothing the peer told us about the aggregate is used anymore, so neither the
+                // header nor its chunk is kept. We get them from another peer.
+                debug!(%peer_id, ?id, "Dropping aggregate header of banned peer");
+                count_received_header("ignored");
+                count_received_chunk("ignored");
+            }
             AggregateHeaderVerdict::Valid => {
                 count_received_header("valid");
                 self.hold_header(id, signed_header);
@@ -1343,7 +1404,8 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     }
 
     /// Keeps `signed_header` as the header of the aggregate `id`, which is valid, and stops
-    /// tracking the other aggregates of its slot and aggregator.
+    /// tracking the other aggregates of its slot and aggregator. The peers that named one of
+    /// those are told nothing about the aggregate.
     fn hold_header(&mut self, id: AggregateId, signed_header: Arc<SignedAggregateHeader<E>>) {
         let Some(aggregate) = self.aggregates.get_mut(&id) else {
             return;
@@ -1357,11 +1419,24 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             reception.header();
         }
 
-        let previous = self.aggregators.insert(
-            (id.slot, id.aggregator_index),
+        let aggregator = self
+            .aggregators
+            .entry((id.slot, id.aggregator_index))
+            .or_default();
+        // Nothing about the aggregate is sent to the peers that named another one of its slot
+        // and aggregator. We may have requested chunks of that one from them, so they would
+        // reject what we tell them about this one, as we do in `track`. Nor have they any use
+        // for it: they hold another header.
+        for (peer_id, named) in &aggregator.named_by {
+            if *named != NamedAggregate::One(id.header_root) {
+                aggregate.peers.entry(*peer_id).or_default().banned = true;
+            }
+        }
+        let previous = std::mem::replace(
+            &mut aggregator.tracked,
             TrackedAggregates::Held(id.header_root),
         );
-        if let Some(TrackedAggregates::Announced(header_roots)) = previous {
+        if let TrackedAggregates::Announced(header_roots) = previous {
             for header_root in header_roots {
                 if header_root != id.header_root
                     && let Some(mut aggregate) =
@@ -1836,21 +1911,6 @@ impl<E: EthSpec> Aggregate<E> {
             && let Some(terminal) = pq_measurement::point()
         {
             reception.incomplete(&terminal, outcome, reason);
-        }
-    }
-
-    /// Forgets what we know about `peer_id` and the aggregate, as the peer told us about another
-    /// aggregate of the slot and aggregator since.
-    fn forget_peer(&mut self, peer_id: PeerId) {
-        if self.peers.remove(&peer_id).is_none() {
-            return;
-        }
-        for chunk in &mut self.chunks {
-            if let Chunk::Unknown { requested } = chunk
-                && requested.is_some_and(|(requested_from, _)| requested_from == peer_id)
-            {
-                *requested = None;
-            }
         }
     }
 
@@ -3762,7 +3822,10 @@ mod tests {
             self.service.aggregates.insert(id, held);
             self.service.aggregators.insert(
                 (id.slot, id.aggregator_index),
-                TrackedAggregates::Held(id.header_root),
+                Aggregator {
+                    tracked: TrackedAggregates::Held(id.header_root),
+                    ..Aggregator::default()
+                },
             );
         }
 
@@ -4566,43 +4629,168 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_peer_has_a_part_in_one_announced_aggregate_per_slot_and_aggregator() {
+    async fn a_peer_may_name_one_aggregate_per_slot_and_aggregator() {
         let mut rig = Rig::new();
         let real = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1]);
         let (liar, liar_receiver) = rig.add_peer();
-        let (honest, _honest_receiver) = rig.add_peer();
+        let (honest, honest_receiver) = rig.add_peer();
         let made_up = |byte| AggregateId {
             header_root: Hash256::repeat_byte(byte),
             ..real.id
         };
 
-        // A peer makes up aggregates of an eligible aggregator. We can't tell before we hold a
-        // header, so we track the latest one it told us about.
-        for byte in 1..=5 {
-            rig.receive(liar, made_up(byte), Some(metadata(&[1], &[])), None);
-        }
-        assert_eq!(rig.service.aggregates.len(), 1);
-        assert!(rig.tracks(made_up(5)));
-        // And request a chunk of it, from the peer.
+        // A peer makes up an aggregate of an eligible aggregator. We can't tell before we hold a
+        // header, so we track it, and request a chunk of it, from the peer.
+        rig.receive(liar, made_up(1), Some(metadata(&[1], &[])), None);
+        assert!(rig.tracks(made_up(1)));
         tokio::time::advance(REQUEST_DELAY).await;
         rig.service.request_missing_chunks(false);
         assert_eq!(requested_chunks(&liar_receiver), vec![1]);
+        // Announcing an aggregate that doesn't exist is not penalized: we can't tell.
+        assert!(rig.reports().is_empty());
+
+        // It may not name another one, whatever the message carries.
+        rig.receive(liar, made_up(2), Some(metadata(&[1], &[])), None);
+        assert_eq!(rig.reports(), vec![(liar, "waggle_second_aggregate_id")]);
+        assert!(!rig.tracks(made_up(2)));
+        // From then on, nothing it tells us about the aggregator is used: not about the one it
+        // named first either. It is penalized once.
+        rig.receive(liar, made_up(3), Some(metadata(&[1], &[])), None);
+        rig.receive(liar, made_up(1), Some(metadata(&[1, 2], &[])), None);
+        rig.receive(liar, real.id, None, Some(real.piece(4, true)));
+        assert_eq!(rig.service.aggregates.len(), 1);
+        assert_eq!(rig.headers_to_verify(), 0);
+        assert!(rig.reports().is_empty());
+        // Nor is it asked for the chunks of the one it named first anymore.
+        let now = Instant::now() + REQUEST_TIMEOUT * 100;
+        for aggregate in rig.service.aggregates.values_mut() {
+            aggregate.request_missing_chunks(&mut rig.service.peers, now);
+        }
+        assert!(sent(&liar_receiver).is_empty());
 
         // The aggregate that honest peers announce is tracked along with it.
         rig.receive(honest, real.id, Some(metadata(&[3], &[])), None);
         assert_eq!(rig.service.aggregates.len(), 2);
-        // An aggregate is tracked for as long as a peer has a part in it.
-        rig.receive(liar, real.id, Some(metadata(&[4], &[])), None);
-        assert_eq!(rig.service.aggregates.len(), 1);
-        rig.receive(liar, made_up(6), Some(metadata(&[1], &[])), None);
-        assert_eq!(rig.service.aggregates.len(), 2);
-        assert!(rig.tracks(real.id));
-        assert!(!rig.aggregate(real.id).peers.contains_key(&liar));
+        assert!(rig.reports().is_empty());
 
-        // Once we hold a header, the made up ones are dropped.
+        // Once we hold a header, the made up one is dropped. The peer that made it up is told
+        // nothing about the one we hold.
         rig.receive_first_chunk(honest, &real, 3).await;
         assert_eq!(rig.service.aggregates.len(), 1);
-        // Announcing aggregates that don't exist is not penalized: we can't tell.
+        rig.service.flush_announcements();
+        assert!(!sent(&honest_receiver).is_empty());
+        assert!(sent(&liar_receiver).is_empty());
+
+        // The aggregates of the other aggregators and slots are not affected.
+        for other in [
+            TestAggregate::new(SLOT, AGGREGATOR + 1, &[0]),
+            TestAggregate::new(SLOT - 1, AGGREGATOR, &[0]),
+        ] {
+            rig.receive(liar, other.id, Some(metadata(&[1], &[])), None);
+            assert!(rig.tracks(other.id));
+        }
+        assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_aggregate_is_rejected_even_if_we_hold_another_header() {
+        let mut rig = Rig::new();
+        // The aggregator signed two headers for the slot.
+        let first = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1]);
+        let second = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1, 2]);
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+
+        // We hold the header of the first one. The second one counts as named by the peer that
+        // told us about it, though its message is ignored.
+        rig.receive_first_chunk(peer_a, &first, 3).await;
+        rig.receive(peer_b, second.id, Some(metadata(&[1], &[])), None);
+        assert!(!rig.tracks(second.id));
+        assert!(rig.reports().is_empty());
+
+        // So that peer may not name the first one.
+        rig.receive(peer_b, first.id, Some(metadata(&[], &[3])), None);
+        assert_eq!(rig.reports(), vec![(peer_b, "waggle_second_aggregate_id")]);
+        // Neither may the peer that sent us the first one name the second one. It is done with
+        // the first one too.
+        rig.receive(peer_a, second.id, Some(metadata(&[1], &[])), None);
+        assert_eq!(rig.reports(), vec![(peer_a, "waggle_second_aggregate_id")]);
+        rig.receive(peer_a, first.id, None, Some(first.piece(4, false)));
+        assert!(!rig.holds_chunk(first.id, 4));
+        assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_about_an_aggregate_to_peers_that_named_another_one() {
+        let mut rig = Rig::new();
+        // The aggregator signed two headers for the slot.
+        let first = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1]);
+        let second = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1, 2]);
+        let (peer_a, receiver_a) = rig.add_peer();
+        let (peer_b, _receiver_b) = rig.add_peer();
+        let (_peer_c, receiver_c) = rig.add_peer();
+
+        // A peer announces the first one, and we request a chunk of it from the peer: we named
+        // the first one to it.
+        rig.receive(peer_a, first.id, Some(metadata(&[1], &[])), None);
+        tokio::time::advance(REQUEST_DELAY).await;
+        rig.service.request_missing_chunks(false);
+        assert_eq!(requested_chunks(&receiver_a), vec![1]);
+
+        // The header of the second one reaches us before the chunk does. The peer would reject
+        // what we tell it about the second one, so it is told nothing, unlike the other peers.
+        rig.receive_first_chunk(peer_b, &second, 3).await;
+        rig.service.flush_announcements();
+        assert!(sent(&receiver_a).is_empty());
+        assert!(!sent(&receiver_c).is_empty());
+
+        // Neither is a peer that names the first one only now: it holds another header.
+        let (peer_d, receiver_d) = rig.add_peer();
+        rig.receive(peer_d, first.id, Some(metadata(&[1], &[])), None);
+        rig.receive(peer_b, second.id, None, Some(second.piece(4, false)));
+        assert!(rig.holds_chunk(second.id, 4));
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        rig.service.flush_announcements();
+        assert!(sent(&receiver_a).is_empty());
+        assert!(sent(&receiver_d).is_empty());
+        assert!(!sent(&receiver_c).is_empty());
+
+        // Nor are they told about the one we publish, if we hold no header yet.
+        let other = TestAggregate::new(SLOT, AGGREGATOR + 1, &[0, 1]);
+        let published = TestAggregate::new(SLOT, AGGREGATOR + 1, &[0, 1, 2]);
+        rig.receive(peer_a, other.id, Some(metadata(&[1], &[])), None);
+        rig.service
+            .publish(published.new_aggregate(), None)
+            .unwrap();
+        assert!(sent(&receiver_a).is_empty());
+        assert!(!sent(&receiver_c).is_empty());
+
+        // The peers hold what an aggregator signed, so none of them is penalized.
+        assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_header_of_a_peer_that_names_a_second_aggregate_meanwhile_is_dropped() {
+        let mut rig = Rig::new();
+        let first = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1]);
+        let second = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1, 2]);
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+
+        // While the header a peer sent is being verified, the peer names another aggregate of
+        // the aggregator.
+        rig.receive(peer_a, first.id, None, Some(first.piece(3, true)));
+        assert_eq!(rig.headers_to_verify(), 1);
+        rig.receive(peer_a, second.id, Some(metadata(&[1], &[])), None);
+        assert_eq!(rig.reports(), vec![(peer_a, "waggle_second_aggregate_id")]);
+
+        // Nothing it told us is used, so neither the header nor its chunk is kept.
+        rig.verdict(Some(AggregateHeaderVerdict::Valid)).await;
+        assert!(rig.tracks(first.id));
+        assert!(!rig.holds_header(first.id));
+        assert!(!rig.holds_chunk(first.id, 3));
+        assert!(rig.reports().is_empty());
+
+        // Another peer brings them.
+        rig.receive_first_chunk(peer_b, &first, 3).await;
         assert!(rig.reports().is_empty());
     }
 
