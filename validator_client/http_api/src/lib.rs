@@ -1245,13 +1245,20 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
         .and(warp::path("graffiti"))
         .and(warp::path::end())
         .and(validator_store_filter.clone())
+        .and(graffiti_file_filter.clone())
         .and(graffiti_flag_filter)
         .then(
             |pubkey: PublicKey,
              validator_store: Arc<LighthouseValidatorStore<T, E>>,
+             graffiti_file: Option<GraffitiFile>,
              graffiti_flag: Option<Graffiti>| {
                 blocking_json_task(move || {
-                    let graffiti = get_graffiti(pubkey.clone(), validator_store, graffiti_flag)?;
+                    let graffiti = get_graffiti(
+                        pubkey.clone(),
+                        validator_store,
+                        graffiti_file,
+                        graffiti_flag,
+                    )?;
                     Ok(GenericResponse::from(GetGraffitiResponse {
                         pubkey: pubkey.into(),
                         graffiti: graffiti.as_utf8_lossy(),
