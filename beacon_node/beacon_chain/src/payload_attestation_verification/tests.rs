@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use bls::Signature;
 use slot_clock::{SlotClock, TestingSlotClock};
+use ssz_types::FixedVector;
 use types::{
-    Domain, Epoch, EthSpec, ForkName, Hash256, PayloadAttestationData, PayloadAttestationMessage,
-    SignedRoot, Slot, Spec,
+    AttestationShufflingId, Domain, Epoch, EthSpec, ForkName, Hash256, PTC, PayloadAttestationData,
+    PayloadAttestationMessage, RelativeEpoch, SignedRoot, Slot, Spec,
 };
 
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
             GossipVerificationContext, VerifiedPayloadAttestationMessage,
         },
     },
+    shuffling_cache::{CachedPTCs, CachedShuffling},
     test_utils::{
         BeaconChainHarness, EphemeralHarnessType, MakePayloadAttestationOptions,
         PayloadAttestationVote, fork_name_from_env, test_spec,
@@ -552,6 +554,108 @@ async fn ptc_cache_is_primed_at_gloas_fork_boundary() {
             result.unwrap_err()
         );
     }
+}
+
+/// The PTCs of the Gloas fork epoch are drawn at the upgrade, from the state at the start of that
+/// epoch, so they depend on the blocks of the epoch before it. The shuffling cache keys the fork
+/// epoch by the block at the end of the epoch two before, which another branch can share. Check
+/// that gossip verification at the fork epoch uses the PTC of the attested block's own state even
+/// when the cache already holds other PTCs under that key.
+#[tokio::test]
+async fn gloas_fork_epoch_payload_attestation_uses_block_state_ptc() {
+    // Only run this test once, when FORK_NAME=gloas exactly.
+    let mut spec = test_spec::<E>();
+    if spec.fork_name_at_epoch(Epoch::new(0)) != ForkName::Gloas {
+        return;
+    }
+
+    let gloas_fork_epoch = Epoch::new(2);
+    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+    let slots_per_epoch = E::slots_per_epoch();
+    let fork_boundary_slot = gloas_fork_epoch.start_slot(slots_per_epoch);
+
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(Arc::new(spec))
+        .deterministic_keypairs(NUM_VALIDATORS)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+
+    // Given a head at the last slot before the fork, and a cache entry for the fork epoch, under
+    // the head's key for that epoch, whose PTCs hold only validator 0 (as a branch whose last
+    // pre-fork epoch differs could have left there).
+    harness.extend_to_slot(fork_boundary_slot - 1).await;
+    let mut pre_fork_state = harness.chain.head_snapshot().beacon_state.clone();
+    let shuffling_id = AttestationShufflingId::new(
+        harness.chain.head_snapshot().beacon_block_root,
+        &pre_fork_state,
+        RelativeEpoch::Next,
+    )
+    .expect("should get shuffling id");
+    assert_eq!(shuffling_id.shuffling_epoch, gloas_fork_epoch);
+    pre_fork_state
+        .build_committee_cache(RelativeEpoch::Next, &harness.spec)
+        .expect("should build committee cache");
+    let committee_cache = pre_fork_state
+        .committee_cache(RelativeEpoch::Next)
+        .expect("should get committee cache")
+        .clone();
+    let other_ptcs = (0..slots_per_epoch)
+        .map(|_| PTC(FixedVector::new(vec![0; E::ptc_size()]).expect("should build PTC")))
+        .collect();
+    harness
+        .chain
+        .shuffling_cache
+        .write()
+        .insert_committee_cache(
+            shuffling_id.clone(),
+            CachedShuffling::new(
+                committee_cache,
+                CachedPTCs::PostGloas(other_ptcs, gloas_fork_epoch),
+            ),
+        );
+
+    // When the first block of the fork epoch is imported, the entry is kept.
+    harness.extend_to_slot(fork_boundary_slot).await;
+    let head = harness.chain.canonical_head.cached_head();
+    let state = &head.snapshot.beacon_state;
+    assert!(harness.chain.shuffling_cache.read().contains(&shuffling_id));
+
+    // Then a member of the block's PTC other than validator 0 is accepted.
+    let ptc = state
+        .get_ptc(fork_boundary_slot, &harness.spec)
+        .expect("should get PTC");
+    let validator_index =
+        *ptc.0
+            .iter()
+            .find(|&&index| index != 0)
+            .expect("precondition: the PTC should hold a validator other than 0") as u64;
+    let data = PayloadAttestationData {
+        beacon_block_root: head.head_block_root(),
+        slot: fork_boundary_slot,
+        payload_present: true,
+        blob_data_available: true,
+    };
+    let domain = harness.spec.get_domain(
+        gloas_fork_epoch,
+        Domain::PTCAttester,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    let signature = harness.validator_keypairs[validator_index as usize]
+        .sk
+        .sign(data.signing_root(domain));
+    let msg = PayloadAttestationMessage {
+        validator_index,
+        data,
+        signature,
+    };
+
+    let verified = harness
+        .chain
+        .verify_payload_attestation_message_for_gossip(msg)
+        .expect("a member of the block's PTC should verify");
+    assert_eq!(verified.ptc(), &ptc);
 }
 
 /// Check that a payload attestation whose assigned slot is empty is ignored.
