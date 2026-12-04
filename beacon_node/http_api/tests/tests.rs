@@ -2433,6 +2433,38 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_beacon_headers_orphaned_parent(self) -> Self {
+        let orphan_root = self.next_block.signed_block().canonical_root();
+
+        self.client
+            .post_beacon_blocks_v2(&self.next_block, None)
+            .await
+            .unwrap();
+        self.harness.advance_slot();
+        self.client
+            .post_beacon_blocks_v2(&self.reorg_block, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            self.chain.head_snapshot().beacon_block_root,
+            self.reorg_block.signed_block().canonical_root(),
+            "precondition: the reorg block is the head"
+        );
+
+        // The orphaned block has no child, so no header matches its root as `parent_root`.
+        let result = self
+            .client
+            .get_beacon_headers(None, Some(orphan_root))
+            .await
+            .unwrap()
+            .map(|res| res.data);
+
+        assert_eq!(result, None);
+
+        self
+    }
+
     pub async fn test_beacon_headers_block_id(self) -> Self {
         for block_id in self.interesting_block_ids() {
             let result = self
@@ -11252,6 +11284,14 @@ async fn beacon_state_builders_pre_gloas() {
         .test_beacon_state_builders_pre_gloas()
         .await
         .test_beacon_states_builder_pending_pre_gloas()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_get_headers_orphaned_parent() {
+    ApiTester::new()
+        .await
+        .test_beacon_headers_orphaned_parent()
         .await;
 }
 
