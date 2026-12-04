@@ -11,7 +11,8 @@ use serde::{
     Serialize,
     ser::{SerializeStruct, Serializer},
 };
-use std::collections::HashSet;
+use smallvec::SmallVec;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Instant;
 use strum::AsRefStr;
@@ -39,8 +40,11 @@ pub struct PeerInfo<E: EthSpec> {
     /// The ENR subnet bitfield of the peer. This may be determined after it's initial
     /// connection.
     meta_data: Option<MetaData<E>>,
-    /// Subnets the peer is connected to.
-    subnets: HashSet<Subnet>,
+    /// Subnets the peer is subscribed to via gossipsub, along with the fork digests of the topics
+    /// it is subscribed through. A peer is subscribed to the same subnet on several fork digests
+    /// around fork boundaries.
+    #[serde(serialize_with = "serialize_subnets")]
+    subnets: HashMap<Subnet, SmallVec<[[u8; 4]; 2]>>,
     /// Subnets the peer is connected to, requesting partial messages.
     partial_message_subnets: HashSet<Subnet>,
     /// This is computed from either metadata or the ENR, and contains the subnets that the peer
@@ -69,7 +73,7 @@ impl<E: EthSpec> Default for PeerInfo<E> {
             connection_status: Default::default(),
             listening_addresses: Vec::new(),
             seen_multiaddrs: HashSet::new(),
-            subnets: HashSet::new(),
+            subnets: HashMap::new(),
             partial_message_subnets: HashSet::new(),
             custody_subnets: HashSet::new(),
             sync_status: SyncStatus::Unknown,
@@ -174,7 +178,7 @@ impl<E: EthSpec> PeerInfo<E> {
 
     /// An iterator over all the subnets this peer is subscribed to.
     pub fn subnets(&self) -> impl Iterator<Item = &Subnet> {
-        self.subnets.iter()
+        self.subnets.keys()
     }
 
     /// Returns an iterator over the long-lived subnets if it has any.
@@ -224,7 +228,19 @@ impl<E: EthSpec> PeerInfo<E> {
 
     /// Returns if the peer is subscribed to a given `Subnet` from the gossipsub subscriptions.
     pub fn on_subnet_gossipsub(&self, subnet: &Subnet) -> bool {
-        self.subnets.contains(subnet)
+        self.subnets.contains_key(subnet)
+    }
+
+    /// Returns if the peer is subscribed to the gossipsub topic of a given `Subnet` with the given
+    /// fork digest.
+    pub fn on_subnet_gossipsub_with_fork_digest(
+        &self,
+        subnet: &Subnet,
+        fork_digest: [u8; 4],
+    ) -> bool {
+        self.subnets
+            .get(subnet)
+            .is_some_and(|fork_digests| fork_digests.contains(&fork_digest))
     }
 
     /// Returns if the peer is assigned to a given `DataColumnSubnetId`.
@@ -269,7 +285,7 @@ impl<E: EthSpec> PeerInfo<E> {
         // its custody subnets
         self.custody_subnets
             .iter()
-            .any(|subnet_id| self.subnets.contains(&Subnet::DataColumn(*subnet_id)))
+            .any(|subnet_id| self.subnets.contains_key(&Subnet::DataColumn(*subnet_id)))
     }
 
     /// Returns the seen addresses of the peer.
@@ -410,6 +426,12 @@ impl<E: EthSpec> PeerInfo<E> {
         self.meta_data = Some(meta_data);
     }
 
+    /// Forgets the meta data of the peer, along with the custody subnets derived from it.
+    pub(super) fn clear_meta_data(&mut self) {
+        self.meta_data = None;
+        self.custody_subnets.clear();
+    }
+
     /// Sets the connection status of the peer.
     pub(super) fn set_connection_status(&mut self, connection_status: PeerConnectionStatus) {
         self.connection_status = connection_status
@@ -432,18 +454,34 @@ impl<E: EthSpec> PeerInfo<E> {
         self.min_ttl = Some(min_ttl)
     }
 
-    /// Adds a known subnet for the peer.
-    pub(super) fn insert_subnet(&mut self, subnet: Subnet, supports_partials: bool) {
-        self.subnets.insert(subnet);
+    /// Adds a known subnet for the peer, subscribed to through the topic with the given fork
+    /// digest.
+    pub(super) fn insert_subnet(
+        &mut self,
+        subnet: Subnet,
+        fork_digest: [u8; 4],
+        supports_partials: bool,
+    ) {
+        let fork_digests = self.subnets.entry(subnet).or_default();
+        if !fork_digests.contains(&fork_digest) {
+            fork_digests.push(fork_digest);
+        }
         if supports_partials {
             self.partial_message_subnets.insert(subnet);
         }
     }
 
-    /// Removes a subnet from the peer.
-    pub(super) fn remove_subnet(&mut self, subnet: &Subnet) {
-        self.subnets.remove(subnet);
-        self.partial_message_subnets.remove(subnet);
+    /// Removes the subscription to the topic of a subnet with the given fork digest from the peer.
+    ///
+    /// The peer remains on the subnet if it is still subscribed to it through another fork digest.
+    pub(super) fn remove_subnet(&mut self, subnet: &Subnet, fork_digest: [u8; 4]) {
+        if let Some(fork_digests) = self.subnets.get_mut(subnet) {
+            fork_digests.retain(|digest| *digest != fork_digest);
+            if fork_digests.is_empty() {
+                self.subnets.remove(subnet);
+                self.partial_message_subnets.remove(subnet);
+            }
+        }
     }
 
     /// Removes all subnets from the peer.
@@ -548,6 +586,14 @@ impl<E: EthSpec> PeerInfo<E> {
     pub fn set_gossipsub_score(&mut self, score: f64) {
         self.score.set_gossipsub_score(score);
     }
+}
+
+/// Serializes the subscribed subnets as a list, omitting the fork digests.
+fn serialize_subnets<S: Serializer>(
+    subnets: &HashMap<Subnet, SmallVec<[[u8; 4]; 2]>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(subnets.keys())
 }
 
 /// Connection Direction of connection.
@@ -709,14 +755,42 @@ mod tests {
         peer_info.custody_subnets.insert(DataColumnSubnetId::new(2));
         peer_info.custody_subnets.insert(DataColumnSubnetId::new(3));
 
-        peer_info
-            .subnets
-            .insert(Subnet::DataColumn(DataColumnSubnetId::new(1)));
-        peer_info
-            .subnets
-            .insert(Subnet::DataColumn(DataColumnSubnetId::new(2)));
+        peer_info.insert_subnet(
+            Subnet::DataColumn(DataColumnSubnetId::new(1)),
+            [0; 4],
+            false,
+        );
+        peer_info.insert_subnet(
+            Subnet::DataColumn(DataColumnSubnetId::new(2)),
+            [0; 4],
+            false,
+        );
         // Missing DataColumnSubnetId::new(3) - but peer is subscribed to some custody subnets
         // Peer is subscribed to any custody subnets - return true
         assert!(peer_info.has_long_lived_subnet());
+    }
+
+    #[test]
+    fn test_subnet_subscriptions_are_tracked_per_fork_digest() {
+        let mut peer_info = create_test_peer_info();
+        let subnet = Subnet::DataColumn(DataColumnSubnetId::new(1));
+        let old_fork_digest = [0; 4];
+        let new_fork_digest = [1; 4];
+
+        // The peer subscribes to the topics of the next fork ahead of the fork.
+        peer_info.insert_subnet(subnet, old_fork_digest, false);
+        peer_info.insert_subnet(subnet, new_fork_digest, false);
+        assert!(peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, old_fork_digest));
+        assert!(peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, new_fork_digest));
+
+        // Unsubscribing from the topic of the old fork must keep the peer on the subnet.
+        peer_info.remove_subnet(&subnet, old_fork_digest);
+        assert!(peer_info.on_subnet_gossipsub(&subnet));
+        assert!(!peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, old_fork_digest));
+        assert!(peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, new_fork_digest));
+
+        peer_info.remove_subnet(&subnet, new_fork_digest);
+        assert!(!peer_info.on_subnet_gossipsub(&subnet));
+        assert_eq!(peer_info.subnets().count(), 0);
     }
 }
