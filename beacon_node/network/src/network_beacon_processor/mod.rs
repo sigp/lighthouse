@@ -324,24 +324,35 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         aggregate: SignedAggregateAndProof<T::EthSpec>,
         seen_timestamp: Duration,
+        measurement: Option<pq_measurement::gossip::WaggleReceipt>,
         outcome_tx: oneshot::Sender<WaggleAggregateOutcome>,
     ) -> Result<(), Error<T::EthSpec>> {
         let processor = self.clone();
+        let worker_receipt = measurement.clone();
+        let observation = measurement.as_ref().and_then(|receipt| receipt.submitted());
         let process_fn = move || {
+            if let Some(observation) = observation {
+                observation.executing();
+            }
             processor.process_waggle_aggregate(
                 aggregate_id,
                 peer_id,
                 Box::new(aggregate),
                 ReprocessAllowance::BlockAndPayload,
                 seen_timestamp,
+                worker_receipt,
                 outcome_tx,
             )
         };
 
-        self.try_send(BeaconWorkEvent {
+        let result = self.try_send(BeaconWorkEvent {
             drop_during_sync: true,
             work: Work::WaggleAggregate(Box::new(process_fn)),
-        })
+        });
+        if let (Err(error), Some(receipt)) = (&result, measurement) {
+            pq_measurement::gossip::queue_refused(receipt.key(), send_refusal_reason(error));
+        }
+        result
     }
 
     /// Create a new `Work` event for some block.

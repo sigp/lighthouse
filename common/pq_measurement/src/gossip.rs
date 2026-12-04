@@ -25,6 +25,12 @@ pub struct AggregateMessage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 enum AggregateIdentity {
+    Waggle {
+        slot: u64,
+        aggregator_index: u64,
+        woof_header_root: String,
+    },
+
     Gossipsub {
         #[serde(skip_serializing_if = "Option::is_none")]
         gossip_message_id: Option<String>,
@@ -34,6 +40,22 @@ enum AggregateIdentity {
 }
 
 impl AggregateMessage {
+    pub fn waggle(
+        topic: String,
+        slot: u64,
+        aggregator_index: u64,
+        woof_header_root: String,
+    ) -> Self {
+        Self {
+            topic,
+            identity: AggregateIdentity::Waggle {
+                slot,
+                aggregator_index,
+                woof_header_root,
+            },
+        }
+    }
+
     pub fn gossipsub(topic: &str, gossip_message_id: Option<&str>) -> Self {
         Self {
             topic: topic.into(),
@@ -125,12 +147,12 @@ struct Attempt {
 }
 #[derive(Clone)]
 struct Receipt {
-    topic: String,
+    message: Arc<AggregateMessage>,
     first: Reference,
     current: Attempt,
     // Terminal snapshots share immutable decoded claims; deep copies belong outside STATE.
     metadata: Option<Arc<AggregateMetadata>>,
-    ssz_bytes: usize,
+    ssz_bytes: Option<usize>,
 }
 #[derive(Default)]
 struct State {
@@ -200,7 +222,96 @@ pub fn received(topic: &str, id: &str, uncompressed_bytes: usize) {
     received_at(topic, id, uncompressed_bytes, received);
 }
 pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: Point) {
-    let Some(recorder) = global() else { return };
+    let _ = register_receipt(
+        id,
+        AggregateMessage::gossipsub(topic, Some(id)),
+        received,
+        Some(uncompressed_bytes),
+        None,
+        json!({}),
+    );
+}
+
+/// The native receive reference handed to the worker. The bounded correlation entry
+/// preserves the original first attempt and the transport-native message across retries.
+#[derive(Clone, Debug)]
+pub struct WaggleReceipt(Arc<str>);
+
+impl WaggleReceipt {
+    pub fn key(&self) -> &str {
+        &self.0
+    }
+
+    pub fn submitted(&self) -> Option<WaggleSubmission> {
+        submitted(self.key());
+        Some(WaggleSubmission {
+            receipt: self.clone(),
+            attempt: Some(attempt(self.key())?),
+        })
+    }
+}
+
+/// Dropping an admitted WOOF job before execution closes its attempt. Refused work is
+/// resolved by the send result while the returned WorkEvent still owns this guard.
+pub struct WaggleSubmission {
+    receipt: WaggleReceipt,
+    attempt: Option<Reference>,
+}
+
+impl WaggleSubmission {
+    pub fn executing(mut self) {
+        self.attempt.take();
+    }
+}
+
+impl Drop for WaggleSubmission {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.attempt {
+            abandoned(self.receipt.key(), attempt);
+        }
+    }
+}
+
+pub(crate) enum ReceiptGap {
+    Duplicate,
+    ObservationLost,
+}
+
+pub(crate) fn waggle_received(
+    message: AggregateMessage,
+    received: Point,
+    metadata: AggregateMetadata,
+    extra: Value,
+) -> Result<WaggleReceipt, ReceiptGap> {
+    let AggregateIdentity::Waggle {
+        slot,
+        aggregator_index,
+        woof_header_root,
+    } = &message.identity
+    else {
+        return Err(ReceiptGap::ObservationLost);
+    };
+    let key = format!(
+        "waggle:{}:{slot}:{aggregator_index}:{woof_header_root}",
+        message.topic
+    );
+    register_receipt(&key, message, received, None, Some(metadata), extra)?;
+    Ok(WaggleReceipt(key.into()))
+}
+
+fn register_receipt(
+    id: &str,
+    message: AggregateMessage,
+    received: Point,
+    ssz_bytes: Option<usize>,
+    metadata: Option<AggregateMetadata>,
+    mut data: Value,
+) -> Result<(), ReceiptGap> {
+    let Some(recorder) = global() else {
+        return Err(ReceiptGap::ObservationLost);
+    };
+    let message = Arc::new(message);
+    let metadata = metadata.map(Arc::new);
     // Install correlation atomically, but serialize/export after releasing the lock.
     // Concurrent processing can finish first; the original clock/IDs still join.
     let captured = with_state_result("received", |state| {
@@ -220,39 +331,44 @@ pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: P
         state.messages.insert(
             id.to_owned(),
             Receipt {
-                topic: topic.to_owned(),
+                message: message.clone(),
                 first: attempt.clone(),
                 current: fresh(attempt.clone()),
-                metadata: None,
-                ssz_bytes: uncompressed_bytes,
+                metadata,
+                ssz_bytes,
             },
         );
         Some((attempt, evicted))
-    })
-    .flatten();
-    if let Some((attempt, evicted)) = captured {
-        if let Some(evicted) = evicted {
-            recorder.record_summary_eviction("pq.aggregate_received");
-            diagnostic(
-                if evicted.current.closed {
-                    "closed_eviction"
-                } else {
-                    "open_eviction"
-                },
-                "received",
-            );
+    });
+    let (attempt, evicted) = match captured {
+        Some(Some(entry)) => entry,
+        Some(None) => {
+            diagnostic("duplicate_receipt", "received");
+            return Err(ReceiptGap::Duplicate);
         }
-        #[cfg(test)]
-        before_build("received");
-        recorder.emit(
-            "pq.aggregate_received",
-            &received,
-            Mode::Production,
-            json!({
-                "message":AggregateMessage::gossipsub(topic,Some(id)),"attempt":attempt,"received":received
-            }),
+        None => {
+            recorder.record_summary_eviction("pq.aggregate_received");
+            return Err(ReceiptGap::ObservationLost);
+        }
+    };
+    if let Some(evicted) = evicted {
+        recorder.record_summary_eviction("pq.aggregate_received");
+        diagnostic(
+            if evicted.current.closed {
+                "closed_eviction"
+            } else {
+                "open_eviction"
+            },
+            "received",
         );
     }
+    #[cfg(test)]
+    before_build("received");
+    data["message"] = json!(message.as_ref());
+    data["received"] = json!(received);
+    data["attempt"] = json!(attempt);
+    recorder.emit("pq.aggregate_received", &received, Mode::Production, data);
+    Ok(())
 }
 /// Stamp before executor submission. This is a submission point, never an acceptance time: a
 /// refused submission keeps it and records the refusal in `admission` (see `queue_refused`).
@@ -280,9 +396,8 @@ pub fn started(id: &str) -> Option<ValidationScope> {
             receipt.current.started = Some(at);
             // The verifier consumes a decoded object even if its enrichment hook was lost.
             if receipt.metadata.is_none() {
-                receipt.metadata = Some(Arc::new(AggregateMetadata::unavailable(Some(
-                    receipt.ssz_bytes,
-                ))));
+                receipt.metadata =
+                    Some(Arc::new(AggregateMetadata::unavailable(receipt.ssz_bytes)));
             }
             return Some(receipt.current.reference.clone());
         }
@@ -470,7 +585,7 @@ fn complete_if(id: &str, close: Close, expected: Option<&Reference>) {
         _ => unreached.clone(),
     };
     let mut data = json!({
-        "message":AggregateMessage::gossipsub(&receipt.topic,Some(id)),"attempt":attempt.reference,"receipt_attempt":receipt.first,
+        "message":receipt.message.as_ref(),"attempt":attempt.reference,"receipt_attempt":receipt.first,
         "submitted":point(&attempt.submitted,submitted_missing),"admission":admission,
         "started":point(&attempt.started,missing),"finished":point(&attempt.finished,missing),"usable":usable,
         "outcome":close.outcome,"pool_outcome":close.pool,"reason":close.reason,
@@ -503,7 +618,7 @@ fn complete_if(id: &str, close: Close, expected: Option<&Reference>) {
             };
         metadata.add_to(&mut data, Some(&committee));
     } else if close.outcome == "accepted" || close.usable.is_some() || attempt.finished.is_some() {
-        AggregateMetadata::unavailable(Some(receipt.ssz_bytes)).add_to(&mut data, None);
+        AggregateMetadata::unavailable(receipt.ssz_bytes).add_to(&mut data, None);
     } else {
         data["metadata_status"] = json!(if missing == "not_exposed" {
             "not_exposed"
@@ -639,12 +754,19 @@ pub fn publication_compressed_bytes() -> Option<usize> {
     PUBLICATION_COMPRESSED.with(|value| value.take())
 }
 
+pub enum HandoffAdmission {
+    Accepted,
+    Refused(&'static str),
+}
+
 /// Boundaries of a whole-object publication, closed at the deciding hook.
 pub struct Publication<'a> {
     pub handoff: Option<&'a Point>,
+    pub handoff_admission: Option<HandoffAdmission>,
     pub invoked: Option<&'a Point>,
     pub returned: &'a Point,
     pub dispatch: Option<&'a Point>,
+    pub observes_dispatch: bool,
     pub outcome: &'static str,
     pub reason: &'static str,
 }
@@ -661,10 +783,15 @@ pub fn published(
     let unreached = json!({"missing":"not_reached"});
     if let Some(handoff) = publication.handoff {
         metadata["handoff"] = json!(handoff);
-        metadata["handoff_admission"] = if publication.invoked.is_some() {
-            json!({"outcome":"accepted","at":{"missing":"not_exposed"}})
-        } else {
-            json!({"outcome":"rejected","at":publication.returned,"reason":publication.reason})
+    }
+    if let Some(admission) = publication.handoff_admission {
+        metadata["handoff_admission"] = match admission {
+            HandoffAdmission::Accepted => {
+                json!({"outcome":"accepted","at":{"missing":"not_exposed"}})
+            }
+            HandoffAdmission::Refused(reason) => {
+                json!({"outcome":"rejected","at":publication.returned,"reason":reason})
+            }
         };
     }
     metadata["message"] = json!(message);
@@ -674,7 +801,7 @@ pub fn published(
         .map_or_else(|| unreached.clone(), |point| json!(point));
     metadata["origin_dispatch"] = publication.dispatch.map_or_else(
         || {
-            if publication.outcome == "accepted" && publication.invoked.is_some() {
+            if publication.outcome == "accepted" && !publication.observes_dispatch {
                 json!({"missing":"not_exposed"})
             } else {
                 unreached.clone()
@@ -1012,9 +1139,11 @@ pub(crate) fn exercise_test_lifecycle() {
         AggregateMessage::gossipsub(topic, Some(&id)),
         Publication {
             handoff: None,
+            handoff_admission: None,
             invoked: Some(&requested),
             returned: &recorder.point(),
             dispatch: None,
+            observes_dispatch: false,
             outcome: "failed",
             reason: "no_peers",
         },
@@ -1027,9 +1156,11 @@ pub(crate) fn exercise_test_lifecycle() {
         AggregateMessage::gossipsub(topic, None),
         Publication {
             handoff: None,
+            handoff_admission: None,
             invoked: Some(&requested),
             returned: &recorder.point(),
             dispatch: None,
+            observes_dispatch: false,
             outcome: "failed",
             reason: "other",
         },
@@ -1043,9 +1174,11 @@ pub(crate) fn exercise_test_lifecycle() {
         AggregateMessage::gossipsub(topic, Some(&id)),
         Publication {
             handoff: None,
+            handoff_admission: None,
             invoked: Some(&requested),
             returned: &recorder.point(),
             dispatch: None,
+            observes_dispatch: false,
             outcome: "duplicate_suppressed",
             reason: "duplicate",
         },
@@ -1066,9 +1199,11 @@ pub(crate) fn exercise_test_lifecycle() {
         AggregateMessage::gossipsub(topic, Some(&id)),
         Publication {
             handoff: Some(&handoff),
+            handoff_admission: Some(HandoffAdmission::Accepted),
             invoked: Some(&requested),
             returned: &recorder.point(),
             dispatch: dispatch.as_ref(),
+            observes_dispatch: true,
             outcome: "accepted",
             reason: "none",
         },
@@ -1079,12 +1214,15 @@ pub(crate) fn exercise_test_lifecycle() {
 
 /// Resolve an already-observed message without recomputing its identity or retaining payloads.
 pub fn message(id: &str) -> Option<Value> {
-    let topic = with_state_result("message", |state| {
-        state.messages.get(id).map(|receipt| receipt.topic.clone())
+    let message = with_state_result("message", |state| {
+        state
+            .messages
+            .get(id)
+            .map(|receipt| receipt.message.clone())
     })??;
     #[cfg(test)]
     before_build("message");
-    Some(json!(AggregateMessage::gossipsub(&topic, Some(id))))
+    Some(json!(message.as_ref()))
 }
 
 // Pause only the calling test thread after capture, before JSON construction/export.
@@ -1277,13 +1415,13 @@ pub(crate) fn exercise_test_eviction_and_full_export_queue() {
             current.closed = n == 0;
             state.order.push_back(id.clone());
             state.messages.insert(
-                id,
+                id.clone(),
                 Receipt {
-                    topic: topic.into(),
+                    message: Arc::new(AggregateMessage::gossipsub(topic, Some(&id))),
                     first: reference,
                     current,
                     metadata: None,
-                    ssz_bytes: 500,
+                    ssz_bytes: Some(500),
                 },
             );
         }

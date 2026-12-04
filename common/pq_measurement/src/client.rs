@@ -3,6 +3,20 @@ use crate::{Config, ExportSettings, Recorder, install_global};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+pub struct AggregateTransports {
+    pub gossipsub: bool,
+    pub waggle: Option<(Duration, Duration)>,
+}
+
+impl Default for AggregateTransports {
+    fn default() -> Self {
+        Self {
+            gossipsub: true,
+            waggle: None,
+        }
+    }
+}
+
 /// Validate the common family selector without reading environment or enabling any signal.
 /// Duplicate selectors within one list are idempotent; empty/unknown selectors are errors.
 pub fn event_families(value: &str) -> Result<String, String> {
@@ -44,6 +58,7 @@ pub fn start(
         false,
         false,
         false,
+        AggregateTransports::default(),
     )
 }
 
@@ -60,6 +75,7 @@ pub fn start_families(
     cl_enabled: bool,
     bandwidth_enabled: bool,
     execution_enabled: bool,
+    transports: AggregateTransports,
 ) -> Result<(), String> {
     start_with_votes(
         role,
@@ -74,6 +90,7 @@ pub fn start_families(
         bandwidth_enabled,
         execution_enabled,
         Default::default(),
+        transports,
     )
 }
 
@@ -91,6 +108,7 @@ pub fn start_with_votes(
     bandwidth_enabled: bool,
     execution_enabled: bool,
     votes: crate::cl_votes::Profiles,
+    transports: AggregateTransports,
 ) -> Result<(), String> {
     let bn = role == "bn";
     let settings = ExportSettings::from_env(&format!("lighthouse-{role}"))?;
@@ -111,33 +129,20 @@ pub fn start_with_votes(
         }
     }
     let node_id = &settings.node_id;
-    let aggregate_transports = if bn {
-        json!({"gossipsub":{
-            "identity_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
-            "receipt":{"code_location":"lighthouse_network::service::inject_gs_event before SSZ decode","decompression":"before","deduplication":"before"},
-            "incomplete_receive":{"coverage":"not_applicable","code_location":"GossipSub delivers complete payloads without a native partial-object tracker"},
-            "publish":{
-                "code_location":"network::observe_publication before the network channel send; lighthouse_network::Service::publish_observed around the libp2p publish API; cache retries expose invocation only",
-                "acceptance":"peer_queue",
-                "origin_dispatch":"first gossipsub payload observer TX callback during the native whole-object publish invocation, after the peer queue accepts the payload"
-            }
-        }})
-    } else {
-        json!({})
-    };
+    let aggregate_transports = aggregate_context(bn, transports);
     let mut data = json!({
         "network":network,"genesis_root":genesis_root,"genesis_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
         "slot_ns":slot_duration.as_nanos().to_string(),"client_commit":if client_commit.is_empty(){"unavailable"}else{client_commit},
         "hardware_ref":std::env::var("PQ_MEASUREMENT_HARDWARE_REF").unwrap_or_else(|_|"unavailable:CPU model, allocation, quota, affinity, memory limit and execution environment; deployment must supply host metadata".into()),
         "metrics_node_ref":format!("deployment:{node_id}"),"schedule_ref":"per-duty collection/broadcast/proposal timestamps",
         "aggregate_transports":aggregate_transports,
-        "instrumentation_revision":"lighthouse-eth.telemetry/0.6 (spec 2644078, registry 0.12.0); aggregate submissions use the beacon-processor ingress or the scheduler ready-work send, whose refusal is a rejected admission at its return while acceptance time is not exposed; dependency holds are reported at retention or discard; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
+        "instrumentation_revision":"lighthouse-eth.telemetry/0.6 (spec 2644078, registry 0.12.0); aggregate submissions use the beacon-processor ingress or the scheduler ready-work send, whose refusal is a rejected admission at its return while acceptance time is not exposed; dependency holds are reported at retention or discard; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; WOOF sizes omit GossipSub representations and retain reconstructed proof length; WOOF metadata-only identities can remain unbound; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
         "hooks":{
-            "validation_start":if bn{"network_beacon_processor::process_gossip_aggregate and per-item PQ batch callback; after inline SSZ decode and queue admission; submitted is stamped before send_gossip_aggregate try_send, or at the reprocess scheduler ready-work send for a retry"}else{"not_exposed"},
+            "validation_start":if bn{"network_beacon_processor::process_gossip_aggregate, process_waggle_aggregate and per-item PQ batch callback; after inline SSZ decode and queue admission; submitted is stamped before send_gossip_aggregate try_send, or at the reprocess scheduler ready-work send for a retry"}else{"not_exposed"},
             "validation_batching":if bn{"individual"}else{"not_applicable"},
-            "validation_batch":if bn{"attestation_verification::batch_verify_aggregated_attestations_observed detects PQ inputs and loops over VerifiedAggregatedAttestation::verify with per-item start/finish callbacks; single/reprocess gossip and HTTP aggregate submission also verify individually; no inseparable PQ batch invocation"}else{"not_applicable: validator client submits to the beacon node and has no aggregate gossip validation"},
+            "validation_batch":if bn{"attestation_verification::batch_verify_aggregated_attestations_observed detects PQ inputs and loops over VerifiedAggregatedAttestation::verify with per-item start/finish callbacks; single/reprocess gossip, WOOF reconstructed aggregates and HTTP aggregate submission also verify individually; no inseparable PQ batch invocation"}else{"not_applicable: validator client submits to the beacon node and has no aggregate gossip validation"},
             "validation_finish":if bn{"single/reprocess: public chain verifier returns including SSE registration; PQ executor batch: per-item lower-level verifier returns before SSE registration; both before fork-choice/proposal-pool insertion; elapsed validation includes state and committee lookup, internal lock waiting, and proof verification"}else{"not_exposed"},
-            "usable":if bn{"BeaconChain::add_to_block_inclusion_pool_with_origin after production op_pool.insert_pq_attestation"}else{"not_exposed"},
+            "usable":if bn{"BeaconChain::add_to_block_inclusion_pool_with_origin after production op_pool.insert_pq_attestation_with_outcome"}else{"not_exposed"},
             "backend_start":if bn{"pq_prover::in_process::aggregate immediately before lean_vm::aggregate"}else{"not_exposed: aggregation backend is in BN"},
             "backend_finish":if bn{"pq_prover::in_process::aggregate immediately after lean_vm::aggregate returns"}else{"not_exposed"},
             "backend_scope":"one synchronous lean_vm::aggregate call; native internal lock waiting included; child decoding, caller gathering, output serialization and final policy checks excluded; fixed native inputs admitted on existing blocking worker; no additional queue introduced",
@@ -221,6 +226,52 @@ pub fn start_with_votes(
         crate::cl::start(slot_duration, producer);
     }
     Ok(())
+}
+
+pub(crate) fn aggregate_context(bn: bool, transports: AggregateTransports) -> Value {
+    let mut aggregate_transports = if bn && transports.gossipsub {
+        json!({"gossipsub":{
+            "identity_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
+            "receipt":{"code_location":"lighthouse_network::service::inject_gs_event before SSZ decode","decompression":"before","deduplication":"before"},
+            "incomplete_receive":{"coverage":"not_applicable","code_location":"GossipSub delivers complete payloads without a native partial-object tracker"},
+            "publish":{
+                "code_location":"network::observe_publication before the network channel send; lighthouse_network::Service::publish_observed around the libp2p publish API; cache retries expose invocation only",
+                "acceptance":"peer_queue",
+                "origin_dispatch":"first gossipsub payload observer TX callback during the native whole-object publish invocation, after the peer queue accepts the payload"
+            }
+        }})
+    } else {
+        json!({})
+    };
+    if bn && let Some((push_phase, request_delay)) = transports.waggle {
+        let duration = |value: Duration| {
+            u32::try_from(value.as_millis())
+                .map_or_else(|_| json!({"missing":"not_exposed"}), |ms| json!(ms))
+        };
+        aggregate_transports["waggle"] = json!({
+            "identity_rule":"woof-aggregate-id-v1",
+            "receipt":{"code_location":"AggregateDisseminationService::process_complete after signed aggregate assembly before beacon processor admission","decompression":"before","deduplication":"before"},
+            "incomplete_receive":{"coverage":"observed","code_location":"native tracker removal, local origin takeover, canonical assembly failure and graceful topic shutdown; abrupt task loss is counted if the tracker drops"},
+            "publish":{
+                "code_location":"AggregateDisseminationSenders::publish before topic routing/try_send, then AggregateDisseminationService::publish native origin result; queue acceptance timestamp is unavailable",
+                "acceptance":"origin_admission",
+                "origin_dispatch":"first successful Aggregate::send peer queue admission during the initial local push/announcement; closes at native return, later dispatch outside coverage"
+            },
+            "reconstruction":{
+                "coverage":"observed", "code_location":"Aggregate::on_chunk_valid before push and proof assembly",
+                "condition":"native retention of the validated signed header and every required inclusion-validated proof chunk"
+            },
+            "piece_progress":{
+                "coverage":"observed","format":"woof_all_64_v1",
+                "code_location":"validated header retention and first validated index insertion in the native remote tracker",
+                "sampling_policy":crate::waggle::SAMPLING_POLICY
+            },
+            "dissemination_policy":{
+                "push_phase_ms":duration(push_phase), "request_delay_ms":duration(request_delay)
+            }
+        });
+    }
+    aggregate_transports
 }
 
 /// The traffic-context body before the gossip observer adds its series descriptors.

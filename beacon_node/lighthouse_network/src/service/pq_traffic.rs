@@ -63,7 +63,7 @@ impl PqTraffic {
         config: &NetworkConfig,
     ) -> Result<Option<Self>, String> {
         let names = match pq_measurement::global() {
-            Some(_) => configured_topics(spec, forks),
+            Some(_) => configured_topics::<E>(spec, forks),
             None => vec![],
         };
         let collector = match pq_measurement::global() {
@@ -105,6 +105,14 @@ impl PqTraffic {
                     categories.iter().any(|(_, c)| *c == 3),
                     da,
                     p2p.profile(vec![protocol]),
+                    bandwidth::AggregateCoverage {
+                        gossipsub: categories.iter().any(|(_, category)| *category == 1),
+                        waggle: spec.all_digest_epochs().any(|epoch| {
+                            epoch >= forks.current_fork_epoch()
+                                && crate::types::WaggleKind::BeaconAggregateAndProof
+                                    .exists_at(spec.fork_name_at_epoch(epoch))
+                        }),
+                    },
                 )?;
                 let observer = gossip
                     .protocol(Family::Gossipsub)
@@ -243,10 +251,15 @@ fn configured_categories<E: EthSpec>(
     result
 }
 
-fn configured_topics(spec: &ChainSpec, forks: &ForkContext) -> Vec<String> {
+fn configured_topics<E: EthSpec>(spec: &ChainSpec, forks: &ForkContext) -> Vec<String> {
     let mut names = spec
         .all_digest_epochs()
-        .filter(|epoch| spec.fork_name_at_epoch(*epoch) == ForkName::Pq)
+        .filter(|epoch| {
+            let fork = spec.fork_name_at_epoch(*epoch);
+            fork == ForkName::Pq
+                && crate::types::all_topics_at_fork::<E>(fork, spec)
+                    .contains(&GossipKind::BeaconAggregateAndProof)
+        })
         .map(|epoch| {
             GossipTopic::new(
                 GossipKind::BeaconAggregateAndProof,
@@ -319,29 +332,19 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_traffic_allowlist_uses_configured_pq_digest_only() {
+    fn aggregate_traffic_allowlist_does_not_observe_a_removed_gossipsub_topic() {
         let mut spec = ChainSpec::mainnet();
-        let forks = ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::ZERO, &spec);
-        assert!(configured_topics(&spec, &forks).is_empty());
         spec.pq_fork_epoch = Some(Epoch::new(0));
         let forks = ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::ZERO, &spec);
-        let topics = configured_topics(&spec, &forks);
-        assert!(!topics.is_empty());
-        assert!(topics.iter().all(|topic| {
-            topic.contains("/beacon_aggregate_and_proof/") && topic.ends_with("/ssz_snappy")
-        }));
-        let mut unique = topics.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique, topics);
-        // A different genesis root has a different valid topic set: arbitrary remote topics
-        // cannot extend this allowlist or allocate measurement state.
-        let other =
-            ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::repeat_byte(1), &spec);
+        assert!(configured_topics::<MainnetEthSpec>(&spec, &forks).is_empty());
+
+        let spec = ChainSpec::mainnet();
+        let forks = ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::ZERO, &spec);
         assert!(
-            topics
+            configured_categories::<MainnetEthSpec>(&spec, &forks)
                 .iter()
-                .all(|topic| !configured_topics(&spec, &other).contains(topic))
+                .any(|(_, category)| *category == 1)
         );
+        assert!(configured_topics::<MainnetEthSpec>(&spec, &forks).is_empty());
     }
 }

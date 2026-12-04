@@ -50,8 +50,8 @@ use tracing::{debug, error, info, warn};
 use tree_hash::TreeHash;
 use types::data::CustodyIndex;
 use types::{
-    BeaconState, BlobSidecarList, ChainSpec, ColumnIndex, DataColumnSidecarList, EthSpec, Hash256,
-    SignedBeaconBlock, Slot,
+    BeaconState, BlobSidecarList, ChainSpec, ColumnIndex, DataColumnSidecarList, EthSpec, ForkName,
+    Hash256, SignedBeaconBlock, Slot,
 };
 
 /// An empty struct used to "witness" all the `BeaconChainTypes` traits. It has no user-facing
@@ -1045,6 +1045,17 @@ where
                 self.chain_config.telemetry_bandwidth,
                 self.execution_layer.is_some(),
                 self.chain_config.telemetry_votes,
+                pq_measurement::client::AggregateTransports {
+                    gossipsub: self
+                        .spec
+                        .all_digest_epochs()
+                        .any(|epoch| self.spec.fork_name_at_epoch(epoch) != ForkName::Pq),
+                    waggle: self
+                        .spec
+                        .all_digest_epochs()
+                        .any(|epoch| self.spec.fork_name_at_epoch(epoch) == ForkName::Pq)
+                        .then_some((crate::WAGGLE_PUSH_PHASE, crate::WAGGLE_REQUEST_DELAY)),
+                },
             )?;
         }
         let beacon_chain = BeaconChain {

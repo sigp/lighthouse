@@ -34,6 +34,7 @@ fn gossip_metrics_from_real_hooks() {
             false,
             true,
             false,
+            pq_measurement::client::AggregateTransports::default(),
         )
         .unwrap();
         let (mut sender, mut receiver) = common::build_node_pair(

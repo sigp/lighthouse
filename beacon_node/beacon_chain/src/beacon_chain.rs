@@ -2815,24 +2815,30 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     where
         A: VerifiedAttestation<T>,
     {
-        self.add_to_block_inclusion_pool_with_origin(verified_attestation, None)
+        self.add_to_block_inclusion_pool_with_origin(verified_attestation, None, None)
     }
 
     pub fn add_gossip_to_block_inclusion_pool<A>(
         &self,
         verified_attestation: A,
         gossip_id: impl Fn() -> String,
+        measurement_id: Option<&str>,
     ) -> Result<(), AttestationError>
     where
         A: VerifiedAttestation<T>,
     {
-        self.add_to_block_inclusion_pool_with_origin(verified_attestation, Some(&gossip_id))
+        self.add_to_block_inclusion_pool_with_origin(
+            verified_attestation,
+            Some(&gossip_id),
+            measurement_id,
+        )
     }
 
     fn add_to_block_inclusion_pool_with_origin<A>(
         &self,
         verified_attestation: A,
         gossip_id: Option<&dyn Fn() -> String>,
+        measurement_id: Option<&str>,
     ) -> Result<(), AttestationError>
     where
         A: VerifiedAttestation<T>,
@@ -2860,27 +2866,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     observer.offer(&self.slot_clock, &entry);
                 }
                 let changed = insertion.changed;
-                if pq_measurement::global().is_some() {
-                    if let Some(gossip_id) = gossip_id {
-                        let id = format!("0x{}", gossip_id());
-                        pq_measurement::gossip::pool_result(
-                            &id,
-                            match insertion.outcome {
-                                operation_pool::PqAttestationInsertOutcome::Inserted => "inserted",
-                                operation_pool::PqAttestationInsertOutcome::Covered => "covered",
-                                operation_pool::PqAttestationInsertOutcome::Expired => "expired",
-                                operation_pool::PqAttestationInsertOutcome::Capacity => "capacity",
-                                operation_pool::PqAttestationInsertOutcome::Invalid => "invalid",
-                            },
-                        );
-                        if insertion.outcome == operation_pool::PqAttestationInsertOutcome::Inserted
-                        {
-                            if let Some(message) = pq_measurement::gossip::message(&id) {
-                                pq_measurement::duty::remember_message(
-                                    entry.proof.as_ref(),
-                                    message,
-                                );
-                            }
+                if let Some(id) = measurement_id {
+                    pq_measurement::gossip::pool_result(
+                        id,
+                        match insertion.outcome {
+                            operation_pool::PqAttestationInsertOutcome::Inserted => "inserted",
+                            operation_pool::PqAttestationInsertOutcome::Covered => "covered",
+                            operation_pool::PqAttestationInsertOutcome::Expired => "expired",
+                            operation_pool::PqAttestationInsertOutcome::Capacity => "capacity",
+                            operation_pool::PqAttestationInsertOutcome::Invalid => "invalid",
+                        },
+                    );
+                    if insertion.outcome == operation_pool::PqAttestationInsertOutcome::Inserted {
+                        if let Some(message) = pq_measurement::gossip::message(id) {
+                            pq_measurement::duty::remember_message(entry.proof.as_ref(), message);
                         }
                     }
                 }

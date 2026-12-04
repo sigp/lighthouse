@@ -1164,6 +1164,13 @@ async fn exporter_health_initializes_registered_series_at_startup() {
 async fn global_hook_lifecycles_export_real_canonical_records() {
     let (endpoint, collector, stop) = collector().await;
     let mut c = config(&endpoint);
+    c.context_data["aggregate_transports"] = crate::client::aggregate_context(
+        true,
+        crate::client::AggregateTransports {
+            gossipsub: true,
+            waggle: Some((Duration::from_millis(250), Duration::from_millis(100))),
+        },
+    );
     c.cl_context_data = Some(crate::cl::context(
         &format!("0x{:064x}", 1),
         0,
@@ -1185,6 +1192,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let captured_received = crate::gossip::exercise_test_unlocked_emission();
     crate::gossip::exercise_test_eviction_and_full_export_queue();
     let (handoff_owner, handoff_operation) = crate::handoff::exercise_test_ownership();
+    crate::waggle::exercise_export();
 
     let proposal_key = duty::proposal_key(100);
     let deadline = recorder.point().unix_ns.parse::<u64>().unwrap() + 1_000_000_000;
@@ -1214,7 +1222,6 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     duty::published(
         100,
         None,
-        &[],
         &recorder.reference(),
         &selection,
         &recorder.point(),
@@ -1365,6 +1372,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     crate::cl::check_test_records(&records);
     crate::cl::check_test_queued_admission(&records);
     crate::cl::check_registry_regression_records(&records);
+    crate::waggle::check_export(&records);
     for record in &records {
         assert_eq!(record["schema_version"], "eth.telemetry/0.6");
         if record["event_name"] == "pq.duty_completed" {
@@ -1410,6 +1418,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         records
             .iter()
             .filter(|r| r["event_name"] == "pq.aggregate_received")
+            .filter(|r| r["data"]["message"]["transport"] == "gossipsub")
             .count(),
         15
     );
@@ -1417,6 +1426,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         records
             .iter()
             .filter(|r| r["event_name"] == "pq.aggregate_processed")
+            .filter(|r| r["data"]["message"]["transport"] == "gossipsub")
             .count(),
         18
     );

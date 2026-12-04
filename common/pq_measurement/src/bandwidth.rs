@@ -2,6 +2,7 @@
 //! Hooks add to fixed atomics; the SDK reads them at each `OTEL_METRIC_EXPORT_INTERVAL`.
 mod p2p;
 pub mod protocol;
+pub mod waggle;
 
 pub use p2p::{IoBytes, P2pBandwidth, RpcIo};
 
@@ -168,6 +169,12 @@ impl Counts {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct AggregateCoverage {
+    pub gossipsub: bool,
+    pub waggle: bool,
+}
+
 struct GossipCoverage {
     partials: bool,
     envelope: bool,
@@ -192,6 +199,7 @@ impl Gossip {
         envelope: bool,
         da: bool,
         p2p: P2pBandwidth,
+        aggregates: AggregateCoverage,
     ) -> Result<Arc<Self>, String> {
         let mut installed = GOSSIP
             .lock()
@@ -214,6 +222,7 @@ impl Gossip {
                 da,
             },
             p2p,
+            aggregates,
             snapshots.as_deref(),
         )?;
         gossip.emit_context();
@@ -230,6 +239,7 @@ impl Gossip {
         meter: &Meter,
         coverage: GossipCoverage,
         p2p: P2pBandwidth,
+        aggregates: AggregateCoverage,
         snapshots: Option<&protocol::export::ProtocolMetrics>,
     ) -> Result<Arc<Self>, String> {
         let GossipCoverage {
@@ -241,7 +251,16 @@ impl Gossip {
             .bandwidth_context_data
             .clone()
             .ok_or("bandwidth profile disabled")?;
-        let enabled = [true, true, true, envelope, da, true, partials, partials];
+        let enabled = [
+            true,
+            aggregates.gossipsub,
+            true,
+            envelope,
+            da,
+            true,
+            partials,
+            partials,
+        ];
         let count = if partials { SERIES } else { 6 };
         let capability = |on, rx| {
             json!({"status":if on{"observed"}else{"not_applicable"},
@@ -281,6 +300,7 @@ impl Gossip {
             series,
         });
         let (bytes, units) = (counts.clone(), counts.clone());
+        let waggle = waggle::WaggleIo::install(meter, &mut context, aggregates.waggle);
         let protocols = p2p.protocols.clone();
         if snapshots.is_none()
             && protocols
@@ -305,6 +325,7 @@ impl Gossip {
         ]
         .into_iter()
         .chain(p2p.install(meter, &mut context))
+        .chain(waggle)
         .collect();
         if !recorder.valid_record_body("eth.cl.traffic_context", &context) {
             return Err("bandwidth context exceeds bounded export limits".into());
@@ -556,6 +577,10 @@ mod tests {
                 rpc: Some(rpc.clone()),
                 protocols: vec![mesh.clone(), waggle.clone()],
             },
+            AggregateCoverage {
+                gossipsub: true,
+                waggle: true,
+            },
             Some(&snapshots),
         )
         .unwrap();
@@ -607,6 +632,10 @@ mod tests {
                 (Rest(Remainder::UncoveredTopic), 8),
             ],
         );
+        let waggle_fields = waggle::WaggleIo::active().unwrap();
+        waggle_fields.observe(Direction::Rx, 11, 0, 48);
+        waggle_fields.observe(Direction::Rx, 0, 3, 48);
+        waggle_fields.observe(Direction::Tx, 13, 5, 48);
         let transferred = collect();
         mesh_partition.record(Direction::Rx, 0, [(Rest(Remainder::UnclassifiedIo), 18)]);
         let settled = collect();
@@ -704,6 +733,58 @@ mod tests {
             assert_eq!(values, expected_values);
         }
 
+        for (name, series, expected) in [
+            ("eth.cl.waggle.io", 6, &[3, 5, 11, 13, 48, 96][..]),
+            ("eth.cl.waggle.messages", 2, &[1, 2][..]),
+        ] {
+            let metric = |request: &ExportMetricsServiceRequest| {
+                request
+                    .resource_metrics
+                    .iter()
+                    .flat_map(|resource| &resource.scope_metrics)
+                    .flat_map(|scope| &scope.metrics)
+                    .find(|metric| metric.name == name)
+                    .unwrap()
+                    .data
+                    .clone()
+            };
+            let Some(Data::Sum(initial)) = metric(&idle) else {
+                panic!("expected Sum")
+            };
+            let Some(Data::Sum(next)) = metric(&transferred) else {
+                panic!("expected Sum")
+            };
+            assert_eq!(initial.data_points.len(), series);
+            assert!(
+                initial
+                    .data_points
+                    .iter()
+                    .all(|point| point.value == Some(number_data_point::Value::AsInt(0)))
+            );
+            assert!(next.is_monotonic);
+            assert_eq!(
+                next.aggregation_temporality,
+                AggregationTemporality::Cumulative as i32
+            );
+            let mut values = next
+                .data_points
+                .iter()
+                .map(|point| {
+                    assert_eq!(
+                        point.start_time_unix_nano,
+                        initial.data_points[0].start_time_unix_nano
+                    );
+                    assert!(point.start_time_unix_nano > 0);
+                    match point.value {
+                        Some(number_data_point::Value::AsInt(value)) => value,
+                        _ => panic!("expected exact signed integer"),
+                    }
+                })
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, expected);
+        }
+
         let make_key = |kind, name: &str, id| {
             let topic = format!("/eth2/aabbccdd/{name}/ssz_snappy");
             Key::new(kind, topic.as_bytes(), id).unwrap()
@@ -799,6 +880,8 @@ mod tests {
             mesh_rx["objects"]["kinds"]["aggregate"]["reference_control"],
             "not_exposed"
         );
+        assert_eq!(context["data"]["waggle_io"]["rx"]["status"], "observed");
+        assert_eq!(context["data"]["waggle_io"]["tx"]["status"], "observed");
         assert_eq!(
             context["data"]["rpc_io"]["methods"]
                 .as_array()
@@ -864,6 +947,10 @@ mod tests {
                 da: true,
             },
             P2pBandwidth::default(),
+            AggregateCoverage {
+                gossipsub: true,
+                waggle: false,
+            },
             None,
         )
         .unwrap();

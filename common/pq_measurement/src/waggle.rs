@@ -1,0 +1,386 @@
+//! Receive observations owned by the native WOOF tracker.
+use crate::{
+    Mode, Point, Reference, global,
+    gossip::{AggregateMessage, AggregateMetadata, ReceiptGap, WaggleReceipt},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{
+    LazyLock, OnceLock,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+const PIECES: usize = 64;
+const NEVER_RETAINED: u32 = u32::MAX;
+const SAMPLE_CAPACITY: usize = 256;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static SAMPLE_NODE_OFFSET: OnceLock<u8> = OnceLock::new();
+static PROGRESS: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
+    metrics::try_create_int_counter_vec(
+        "pq_measurement_waggle_progress_total",
+        "Native receive trackers and the disposition of their sampled Waggle progress",
+        &["outcome"],
+    )
+});
+
+pub(crate) const SAMPLING_POLICY: &str = "One sixteenth of remote native trackers: the low nibble of the first SHA-256 byte of the 48-byte AggregateID equals the corresponding nibble of SHA-256(eth.node.id). At most 256 active vectors across the process. Progress health reports candidate trackers, selected, attached, lost and duplicate complete observations. Origin-only tracking and duplicate complete delivery are excluded.";
+
+fn progress(outcome: &'static str) {
+    metrics::inc_counter_vec(&PROGRESS, &[outcome]);
+}
+
+#[derive(Debug)]
+struct PieceProgress {
+    header_ready: Option<Point>,
+    first_piece: Option<Point>,
+    offsets: [u32; PIECES],
+    valid: bool,
+}
+
+impl PieceProgress {
+    fn new() -> Option<Box<Self>> {
+        ACTIVE
+            .try_update(Relaxed, Relaxed, |count| {
+                (count < SAMPLE_CAPACITY).then(|| count.saturating_add(1))
+            })
+            .ok()?;
+        Some(Box::new(Self {
+            header_ready: None,
+            first_piece: None,
+            offsets: [NEVER_RETAINED; PIECES],
+            valid: true,
+        }))
+    }
+
+    fn retain(&mut self, index: usize, at: &Point) {
+        let Some(offset) = self.offsets.get_mut(index) else {
+            self.valid = false;
+            return;
+        };
+        if *offset != NEVER_RETAINED {
+            return;
+        }
+        let first = self.first_piece.get_or_insert_with(|| at.clone());
+        if let Some(elapsed) = at.elapsed_ns_since(first)
+            && let Ok(value) = u32::try_from(elapsed / 1000)
+            && value != NEVER_RETAINED
+        {
+            *offset = value;
+        } else {
+            self.valid = false;
+        }
+    }
+
+    fn data(&self) -> Option<Value> {
+        self.valid.then(|| {
+            json!({
+                "format": "woof_all_64_v1",
+                "header_ready": point(&self.header_ready, "not_reached"),
+                "first_valid_piece": point(&self.first_piece, "not_reached"),
+                "piece_offsets_us": self.offsets.as_slice()
+            })
+        })
+    }
+}
+
+impl Drop for PieceProgress {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Relaxed);
+    }
+}
+
+pub struct Reception {
+    message: AggregateMessage,
+    tracking: Option<Reference>,
+    ready: Option<Point>,
+    progress: Option<Box<PieceProgress>>,
+}
+
+impl Reception {
+    pub fn new(message: AggregateMessage, object_id: &[u8], chunks: usize) -> Option<Box<Self>> {
+        let recorder = global()?;
+        progress("tracker");
+        let node_offset =
+            *SAMPLE_NODE_OFFSET.get_or_init(|| Sha256::digest(recorder.node_id())[0] & 0x0f);
+        let selected = chunks == PIECES && Sha256::digest(object_id)[0] & 0x0f == node_offset;
+        let sample = selected.then(PieceProgress::new).flatten();
+        if selected {
+            progress("selected");
+            if sample.is_none() {
+                progress("capacity");
+            }
+        }
+        Some(Box::new(Self {
+            message,
+            tracking: Some(recorder.reference()),
+            ready: None,
+            progress: sample,
+        }))
+    }
+
+    pub fn header(&mut self) {
+        if let Some(sample) = &mut self.progress {
+            sample.header_ready = crate::point();
+        }
+    }
+
+    /// Called once per newly retained, validated index. The final index and readiness
+    /// share the timestamp and are captured before forwarding or assembly.
+    pub fn retain(&mut self, index: usize, completes: bool) {
+        if (completes || self.progress.is_some())
+            && let Some(at) = crate::point()
+        {
+            if let Some(sample) = &mut self.progress {
+                sample.retain(index, &at);
+            }
+            if completes {
+                self.ready = Some(at);
+            }
+        }
+    }
+
+    pub fn complete(
+        mut self,
+        received: Point,
+        metadata: AggregateMetadata,
+    ) -> Option<WaggleReceipt> {
+        let tracking = self.tracking.take()?;
+        let sample = self.progress.take();
+        let progress_data = sample.as_ref().and_then(|sample| sample.data());
+        let mut data = json!({
+            "tracking": tracking, "reconstruction_ready": point(&self.ready, "not_exposed")
+        });
+        if let Some(value) = progress_data {
+            data["waggle_progress"] = value;
+        }
+        let receipt =
+            crate::gossip::waggle_received(self.message.clone(), received, metadata, data);
+        if let Some(sample) = sample {
+            progress(match (sample.valid, &receipt) {
+                (false, _) => "invalid_capture",
+                (true, Ok(_)) => "attached",
+                (true, Err(ReceiptGap::Duplicate)) => "duplicate_complete",
+                (true, Err(ReceiptGap::ObservationLost)) => "state_lost",
+            });
+        }
+        receipt.ok()
+    }
+
+    pub fn incomplete(mut self, terminal: &Point, outcome: &'static str, reason: &'static str) {
+        let Some(tracking) = self.tracking.take() else {
+            return;
+        };
+        let mut data = json!({
+            "message":self.message, "tracking":tracking, "terminal":terminal,
+            "outcome":outcome, "reason":reason,
+            "reconstruction_ready":point(&self.ready, if reason == "assembly_error" {"not_exposed"} else {"not_reached"}),
+        });
+        if let Some(sample) = self.progress.take() {
+            if let Some(value) = sample.data() {
+                data["waggle_progress"] = value;
+                progress("attached");
+            } else {
+                progress("invalid_capture");
+            }
+        }
+        crate::emit(
+            "pq.aggregate_receive_incomplete",
+            terminal,
+            Mode::Production,
+            data,
+        );
+    }
+}
+
+impl Drop for Reception {
+    fn drop(&mut self) {
+        if self.tracking.is_some()
+            && let Some(recorder) = global()
+        {
+            recorder.record_summary_eviction("pq.aggregate_receive_incomplete");
+            if self.progress.is_some() {
+                progress("state_lost");
+            }
+        }
+    }
+}
+
+fn point(at: &Option<Point>, missing: &str) -> Value {
+    at.as_ref()
+        .map_or_else(|| json!({"missing":missing}), |point| json!(point))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_offsets_preserve_first_retention_and_zero() {
+        let mut progress = PieceProgress::new().unwrap();
+        let point = |ns: u64| Point {
+            process_id: "process".into(),
+            unix_ns: ns.to_string(),
+            mono_ns: ns.to_string(),
+        };
+        assert_eq!(
+            progress.data().unwrap()["first_valid_piece"]["missing"],
+            "not_reached"
+        );
+        progress.retain(63, &point(100));
+        progress.retain(1, &point(1099));
+        progress.retain(0, &point(1100));
+        progress.retain(63, &point(1400));
+        assert_eq!(progress.offsets[63], 0);
+        assert_eq!(progress.offsets[1], 0);
+        assert_eq!(progress.offsets[0], 1);
+        assert_eq!(progress.offsets[62], NEVER_RETAINED);
+        progress.retain(62, &point(u64::from(NEVER_RETAINED) * 1000 + 100));
+        assert!(progress.data().is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_export() {
+    use crate::gossip;
+
+    let recorder = global().unwrap();
+    let node_offset = Sha256::digest(recorder.node_id())[0] & 0x0f;
+    let new = |slot: u64| {
+        let mut object_id = [0_u8; 48];
+        object_id[..8].copy_from_slice(&slot.to_le_bytes());
+        object_id[8..16].copy_from_slice(&42_u64.to_le_bytes());
+        for value in 0..=u8::MAX {
+            object_id[16] = value;
+            if Sha256::digest(object_id)[0] & 0x0f == node_offset {
+                let root = object_id[16..]
+                    .iter()
+                    .fold(String::from("0x"), |mut text, value| {
+                        use std::fmt::Write;
+                        write!(&mut text, "{value:02x}").unwrap();
+                        text
+                    });
+                let message = AggregateMessage::waggle(
+                    "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy".into(),
+                    slot,
+                    42,
+                    root,
+                );
+                let tracker = Reception::new(message.clone(), &object_id, 64).unwrap();
+                assert!(tracker.progress.is_some());
+                return (message, tracker);
+            }
+        }
+        panic!("test identity selection failed");
+    };
+
+    let (_, empty) = new(3100);
+    empty.incomplete(&recorder.point(), "expired", "timeout");
+
+    let (_, mut failed) = new(3101);
+    failed.header();
+    for index in (0..PIECES).rev() {
+        failed.retain(index, index == 0);
+    }
+    failed.incomplete(&recorder.point(), "failed", "assembly_error");
+
+    let metadata = || {
+        AggregateMetadata::decoded(
+            3102,
+            Some(3),
+            format!("0x{:064x}", 4),
+            2,
+            3,
+            Some(vec![0x0b]),
+            None,
+            85,
+        )
+    };
+    let (message, mut received) = new(3102);
+    received.header();
+    for index in (0..PIECES).rev() {
+        received.retain(index, index == 0);
+    }
+    let receipt = received.complete(recorder.point(), metadata()).unwrap();
+    let retry_observation = receipt.submitted().unwrap();
+    retry_observation.executing();
+    gossip::started(receipt.key());
+    gossip::finished(receipt.key());
+    let mut deferred = gossip::Deferred::new(receipt.key().into()).unwrap();
+    deferred.resolve(crate::DeferralOutcome::Retained);
+    let retry = deferred.submit_retry().unwrap();
+    retry.executing();
+    gossip::started(receipt.key());
+    gossip::finished(receipt.key());
+    gossip::pool_result(receipt.key(), "capacity");
+
+    let handoff = recorder.point();
+    let invoked = recorder.point();
+    gossip::published(
+        message,
+        gossip::Publication {
+            handoff: Some(&handoff),
+            handoff_admission: Some(gossip::HandoffAdmission::Accepted),
+            invoked: Some(&invoked),
+            returned: &recorder.point(),
+            dispatch: None,
+            observes_dispatch: true,
+            outcome: "accepted",
+            reason: "none",
+        },
+        metadata(),
+        json!({}),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn check_export(records: &[Value]) {
+    let waggle = |name, slot| {
+        records
+            .iter()
+            .filter(move |event| {
+                event["event_name"] == name
+                    && event["data"]["message"]["transport"] == "waggle"
+                    && event["data"]["message"]["slot"] == slot
+            })
+            .map(|record| &record["data"])
+    };
+    let expiry = waggle("pq.aggregate_receive_incomplete", 3100)
+        .next()
+        .unwrap();
+    assert_eq!(expiry["reconstruction_ready"]["missing"], "not_reached");
+    assert!(
+        expiry["waggle_progress"]["piece_offsets_us"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|offset| offset == NEVER_RETAINED)
+    );
+    let failure = waggle("pq.aggregate_receive_incomplete", 3101)
+        .next()
+        .unwrap();
+    assert!(failure["reconstruction_ready"]["mono_ns"].is_string());
+    assert!(
+        failure["waggle_progress"]["piece_offsets_us"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|offset| offset.as_u64().unwrap() < u64::from(NEVER_RETAINED))
+    );
+    let receipt = waggle("pq.aggregate_received", 3102).next().unwrap();
+    let attempts = waggle("pq.aggregate_processed", 3102).collect::<Vec<_>>();
+    assert_eq!(attempts.len(), 2);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt["receipt_attempt"] == receipt["attempt"])
+    );
+    assert_ne!(attempts[0]["attempt"], attempts[1]["attempt"]);
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt["pool_outcome"] == "not_inserted")
+    );
+    let publication = waggle("pq.aggregate_publication", 3102).next().unwrap();
+    assert_eq!(publication["result"]["outcome"], "accepted");
+    assert_eq!(publication["origin_dispatch"]["missing"], "not_reached");
+}

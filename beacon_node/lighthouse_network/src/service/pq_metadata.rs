@@ -4,7 +4,7 @@ use ssz::Encode;
 use tree_hash::TreeHash;
 use types::{AttestationPq, EthSpec, SignedAggregateAndProofPq};
 
-pub(super) fn decoded<E: EthSpec>(
+pub fn decoded<E: EthSpec>(
     signed: &SignedAggregateAndProofPq<E>,
     ssz_bytes: impl Into<Option<usize>>,
 ) -> AggregateMetadata {

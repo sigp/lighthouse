@@ -2,3 +2,4 @@
 
 pub mod aggregate;
 pub mod aggregate_topics;
+mod telemetry;
