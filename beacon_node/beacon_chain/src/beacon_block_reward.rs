@@ -73,8 +73,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let sync_aggregate_reward =
             self.compute_beacon_block_sync_aggregate_reward(block, state)?;
 
+        // A validator slashed by an earlier slashing of the block is not slashable again.
+        let mut slashed_indices = HashSet::new();
+
         let proposer_slashing_reward = self
-            .compute_beacon_block_proposer_slashing_reward(block, state)
+            .compute_beacon_block_proposer_slashing_reward(block, state, &mut slashed_indices)
             .map_err(|e| {
                 error!(
                 error = ?e,
@@ -84,7 +87,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             })?;
 
         let attester_slashing_reward = self
-            .compute_beacon_block_attester_slashing_reward(block, state)
+            .compute_beacon_block_attester_slashing_reward(block, state, &mut slashed_indices)
             .map_err(|e| {
                 error!(
                     error = ?e,
@@ -146,12 +149,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
         state: &BeaconState<T::EthSpec>,
+        slashed_indices: &mut HashSet<u64>,
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
         let proposer_slashings = block.body().proposer_slashings();
 
         for proposer_slashing in proposer_slashings {
+            slashed_indices.insert(proposer_slashing.proposer_index());
             proposer_slashing_reward.safe_add_assign(
                 state
                     .get_validator(proposer_slashing.proposer_index() as usize)?
@@ -167,6 +172,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
         state: &BeaconState<T::EthSpec>,
+        slashed_indices: &mut HashSet<u64>,
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut attester_slashing_reward = 0;
 
@@ -174,6 +180,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         for attester_slashing in attester_slashings {
             for attester_index in get_slashable_indices(state, attester_slashing)? {
+                if !slashed_indices.insert(attester_index) {
+                    continue;
+                }
                 attester_slashing_reward.safe_add_assign(
                     state
                         .get_validator(attester_index as usize)?
