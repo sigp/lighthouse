@@ -70,32 +70,31 @@ const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 
 /// Capture application handoff before enqueue without touching payload bytes.
 pub fn observe_publication<E: EthSpec>(message: NetworkMessage<E>, api: bool) -> NetworkMessage<E> {
-    if pq_measurement::cl_global().is_none() && pq_measurement::global().is_none() {
+    let cl = pq_measurement::cl_global().is_some();
+    let pq = pq_measurement::global().is_some();
+    if !cl && !pq {
         return message;
     }
+    let pq_aggregate = |message: &PubsubMessage<E>| {
+        pq && matches!(message, PubsubMessage::AggregateAndProofAttestation(aggregate)
+            if matches!(aggregate.as_ref(), types::SignedAggregateAndProof::Pq(_)))
+    };
     match message {
-        NetworkMessage::Publish { messages } => NetworkMessage::PublishObserved {
-            messages: messages
-                .into_iter()
-                .map(|message| {
-                    let observation = message.cl_metadata().and_then(|(kind, object)| {
-                        pq_measurement::cl::publication(kind, object, api)
-                    });
-                    let pq_handoff = match &message {
-                        PubsubMessage::AggregateAndProofAttestation(aggregate)
-                            if matches!(
-                                aggregate.as_ref(),
-                                types::SignedAggregateAndProof::Pq(_)
-                            ) =>
-                        {
-                            pq_measurement::point()
-                        }
-                        _ => None,
-                    };
-                    (message, observation, pq_handoff)
-                })
-                .collect(),
-        },
+        NetworkMessage::Publish { messages } if cl || messages.iter().any(pq_aggregate) => {
+            NetworkMessage::PublishObserved {
+                messages: messages
+                    .into_iter()
+                    .map(|message| {
+                        let observation = message.cl_metadata().and_then(|(kind, object)| {
+                            pq_measurement::cl::publication(kind, object, api)
+                        });
+                        let pq_handoff =
+                            pq_aggregate(&message).then(pq_measurement::point).flatten();
+                        (message, observation, pq_handoff)
+                    })
+                    .collect(),
+            }
+        }
         other => other,
     }
 }
