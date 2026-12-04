@@ -7281,7 +7281,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         match forkchoice_updated_response {
             Ok(status) => match status {
-                PayloadStatus::Valid => {
+                PayloadStatus::Valid { .. } => {
                     // Ensure that fork choice knows that the payload is no longer optimistic. The
                     // EL judged `head_hash`, which for a Gloas head on its `EMPTY` node is an
                     // ancestor's payload, not the head block's.
@@ -7731,6 +7731,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 only_timely,
             )
             .map_err(Into::into)
+    }
+
+    /// Provides the timely inclusion list transactions for a payload built on `parent_root` at
+    /// `slot + 1`.
+    pub fn payload_inclusion_list_transactions(
+        &self,
+        parent_root: Hash256,
+        slot: Slot,
+    ) -> Result<ProgressiveTransactions, Error> {
+        self.get_inclusion_list_transactions(parent_root, slot, true)
+            .and_then(|transactions| ProgressiveTransactions::new(transactions).map_err(Into::into))
     }
 
     /// Provides the inclusion list transactions for a
