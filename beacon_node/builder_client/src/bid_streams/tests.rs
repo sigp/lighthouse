@@ -3,8 +3,8 @@ use crate::{BuilderHttpClient, Builders};
 use bls::Signature;
 use eth2::types::beacon_response::EmptyMetadata;
 use eth2::types::{
-    BuilderPubkeys, ExecutionBlockHash, ExecutionPayloadBidGloas, ForkVersionedResponse, Hash256,
-    RequestAuth, RequestAuthData, SignedExecutionPayloadBidGloas,
+    BuilderPubkeys, ExecutionBlockHash, ExecutionPayloadBid, ForkVersionedResponse, Hash256,
+    RequestAuth, RequestAuthData, SignedExecutionPayloadBid,
 };
 use eth2::{CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
 use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -244,14 +244,14 @@ fn builder_entry(preference: &BuilderPreferenceEntry) -> BuilderEntry {
     }
 }
 
-fn signed_bid(ctx: &BidRequestContext, value: u64) -> SignedExecutionPayloadBidGloas<E> {
-    SignedExecutionPayloadBidGloas {
-        message: ExecutionPayloadBidGloas {
+fn signed_bid(ctx: &BidRequestContext, value: u64) -> SignedExecutionPayloadBid<E> {
+    SignedExecutionPayloadBid {
+        message: ExecutionPayloadBid {
             slot: ctx.slot,
             parent_block_hash: ctx.executed_ancestor_hash,
             parent_block_root: ctx.parent_root,
             value,
-            ..ExecutionPayloadBidGloas::default()
+            ..ExecutionPayloadBid::default()
         },
         signature: Signature::empty(),
     }
@@ -291,7 +291,7 @@ fn clock_starting(slot: Slot, slot_start: Instant) -> SystemTimeSlotClock {
 fn bid_value(bid_ssz: &[u8]) -> u64 {
     decode_bid_message::<E>(bid_ssz, ForkName::Gloas)
         .unwrap()
-        .value()
+        .value
 }
 
 async fn wait_for(mut condition: impl FnMut() -> bool) {
@@ -383,7 +383,7 @@ fn http_bid_body(ctx: &BidRequestContext, value: u64) -> String {
     serde_json::to_string(&ForkVersionedResponse {
         version: ForkName::Gloas,
         metadata: EmptyMetadata {},
-        data: SignedExecutionPayloadBid::<E>::Gloas(signed_bid(ctx, value)),
+        data: signed_bid(ctx, value),
     })
     .unwrap()
 }
@@ -459,7 +459,7 @@ impl Case {
                 ctx,
                 std::slice::from_ref(&self.entry),
                 |bid: Arc<SignedExecutionPayloadBid<E>>, _pubkeys| {
-                    let value = bid.message().value();
+                    let value = bid.message.value;
                     validated.lock().push(value);
                     let result = if valid.contains(&value) {
                         Ok(())
@@ -472,7 +472,7 @@ impl Case {
             .await;
         let values = bids
             .iter()
-            .map(|bid| bid.signed_bid.message().value())
+            .map(|bid| bid.signed_bid.message.value)
             .collect();
         (values, validated.into_inner())
     }
@@ -916,7 +916,7 @@ async fn take_bids_returns_the_stored_bid() {
         .decode_bid(bid.bid_ssz, ForkName::Gloas)
         .await
         .unwrap();
-    assert_eq!(signed_bid.message().value(), STREAM_VALUE);
+    assert_eq!(signed_bid.message.value, STREAM_VALUE);
 }
 
 /// At most `MAX_BUILDER_ENTRIES` entries are stored and streamed per proposal.

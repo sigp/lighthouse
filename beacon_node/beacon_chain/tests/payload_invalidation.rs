@@ -96,8 +96,8 @@ impl InvalidPayloadRig {
             .body()
             .signed_execution_payload_bid()
             .unwrap()
-            .message()
-            .block_hash()
+            .message
+            .block_hash
     }
 
     fn execution_status(&self, block_root: Hash256) -> ExecutionStatus {
@@ -1142,7 +1142,6 @@ async fn payload_preparation() {
             .get_randao_mix(head.beacon_state.current_epoch())
             .unwrap(),
         fee_recipient,
-        None,
         None,
         None,
         None,

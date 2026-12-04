@@ -39,7 +39,6 @@ pub enum Domain {
     PTCAttester,
     ProposerPreferences,
     BuilderDeposit,
-    InclusionListCommittee,
     ExecutionProof,
     ApplicationMask(ApplicationDomain),
 }
@@ -120,7 +119,6 @@ pub struct ChainSpec {
     pub sync_message_due_bps_gloas: u64,
     pub contribution_due_bps: u64,
     pub contribution_due_bps_gloas: u64,
-    pub inclusion_list_due_bps: u64,
 
     /*
      * Derived time values (computed at startup via `compute_derived_values()`)
@@ -135,7 +133,6 @@ pub struct ChainSpec {
     sync_message_due_gloas: Duration,
     contribution_and_proof_due: Duration,
     contribution_and_proof_due_gloas: Duration,
-    inclusion_list_due: Duration,
 
     /*
      * Reward and penalty quotients
@@ -160,7 +157,6 @@ pub struct ChainSpec {
     pub(crate) domain_ptc_attester: u32,
     pub(crate) domain_proposer_preferences: u32,
     pub(crate) domain_builder_deposit: u32,
-    pub(crate) domain_inclusion_list_committee: u32,
     pub(crate) domain_execution_proof: u32,
 
     /*
@@ -335,13 +331,6 @@ pub struct ChainSpec {
      */
     pub max_request_payloads: u64,
     pub min_transaction_gas: u64,
-
-    /*
-     * Networking Heze
-     */
-    pub max_transactions_bytes_per_inclusion_list: u64,
-    pub max_request_inclusion_list: u64,
-    pub min_slots_for_inclusion_lists_requests: u64,
 
     /*
      * Networking Derived
@@ -576,7 +565,6 @@ impl ChainSpec {
             Domain::PTCAttester => self.domain_ptc_attester,
             Domain::ProposerPreferences => self.domain_proposer_preferences,
             Domain::BuilderDeposit => self.domain_builder_deposit,
-            Domain::InclusionListCommittee => self.domain_inclusion_list_committee,
             Domain::ExecutionProof => self.domain_execution_proof,
             Domain::SyncCommittee => self.domain_sync_committee,
             Domain::ContributionAndProof => self.domain_contribution_and_proof,
@@ -1050,11 +1038,6 @@ impl ChainSpec {
         }
     }
 
-    /// Spec: `get_inclusion_list_due_ms`.
-    pub fn get_inclusion_list_due(&self) -> Duration {
-        self.inclusion_list_due
-    }
-
     /// Calculate the duration into a slot for a given slot component, rounded to the nearest
     /// millisecond.
     pub fn compute_slot_component_duration(
@@ -1137,11 +1120,6 @@ impl ChainSpec {
             "invalid chain spec: payload_attestation_due_bps ({}) exceeds slot duration",
             self.payload_attestation_due_bps
         );
-        assert!(
-            self.inclusion_list_due_bps <= BASIS_POINTS,
-            "invalid chain spec: inclusion_list_due_bps ({}) exceeds slot duration",
-            self.inclusion_list_due_bps
-        );
 
         self.unaggregated_attestation_due = self
             .compute_slot_component_duration(self.attestation_due_bps)
@@ -1173,9 +1151,6 @@ impl ChainSpec {
         self.contribution_and_proof_due_gloas = self
             .compute_slot_component_duration(self.contribution_due_bps_gloas)
             .expect("invalid chain spec: cannot compute contribution_and_proof_due_gloas");
-        self.inclusion_list_due = self
-            .compute_slot_component_duration(self.inclusion_list_due_bps)
-            .expect("invalid chain spec: cannot compute inclusion_list_due");
 
         self.attestation_subnet_prefix_bits = compute_attestation_subnet_prefix_bits(
             self.attestation_subnet_count,
@@ -1306,7 +1281,6 @@ impl ChainSpec {
             sync_message_due_bps_gloas: 2500,
             contribution_due_bps: 6667,
             contribution_due_bps_gloas: 5000,
-            inclusion_list_due_bps: 7500,
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -1321,7 +1295,6 @@ impl ChainSpec {
             sync_message_due_gloas: Duration::from_millis(3000),
             contribution_and_proof_due: Duration::from_millis(8000),
             contribution_and_proof_due_gloas: Duration::from_millis(6000),
-            inclusion_list_due: Duration::from_millis(9000),
 
             /*
              * Reward and penalty quotients
@@ -1347,7 +1320,6 @@ impl ChainSpec {
             domain_ptc_attester: 0x0C,
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
-            domain_inclusion_list_committee: 0x10,
             domain_execution_proof: 0x0F,
 
             /*
@@ -1496,9 +1468,6 @@ impl ChainSpec {
              */
             heze_fork_version: [0x08, 0x00, 0x00, 0x00],
             heze_fork_epoch: None,
-            max_transactions_bytes_per_inclusion_list: 8192,
-            max_request_inclusion_list: 16,
-            min_slots_for_inclusion_lists_requests: 1,
 
             /*
              * Network specific
@@ -1671,7 +1640,6 @@ impl ChainSpec {
             sync_message_due_gloas: Duration::from_millis(1500),
             contribution_and_proof_due: Duration::from_millis(4000),
             contribution_and_proof_due_gloas: Duration::from_millis(3000),
-            inclusion_list_due: Duration::from_millis(4500),
 
             // Networking Fulu
             blob_schedule: BlobSchedule::default(),
@@ -1778,7 +1746,6 @@ impl ChainSpec {
             sync_message_due_gloas: Duration::from_millis(1250),
             contribution_and_proof_due: Duration::from_millis(3334),
             contribution_and_proof_due_gloas: Duration::from_millis(2500),
-            inclusion_list_due: Duration::from_millis(3750),
 
             /*
              * Reward and penalty quotients
@@ -1804,7 +1771,6 @@ impl ChainSpec {
             domain_ptc_attester: 0x0C,
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
-            domain_inclusion_list_committee: 0x10,
             domain_execution_proof: 0x0F,
 
             /*
@@ -1860,7 +1826,6 @@ impl ChainSpec {
             sync_message_due_bps_gloas: 2500,
             contribution_due_bps: 6667,
             contribution_due_bps_gloas: 5000,
-            inclusion_list_due_bps: 7500,
 
             /*
              * Bellatrix hard fork params
@@ -1957,9 +1922,6 @@ impl ChainSpec {
              */
             heze_fork_version: [0x08, 0x00, 0x00, 0x64],
             heze_fork_epoch: None,
-            max_transactions_bytes_per_inclusion_list: 8192,
-            max_request_inclusion_list: 16,
-            min_slots_for_inclusion_lists_requests: 1,
 
             /*
              * Network specific
@@ -2469,9 +2431,6 @@ pub struct Config {
     #[serde(default = "default_contribution_due_bps_gloas")]
     #[serde(with = "serde_utils::quoted_u64")]
     contribution_due_bps_gloas: u64,
-    #[serde(default = "default_inclusion_list_due_bps")]
-    #[serde(with = "serde_utils::quoted_u64")]
-    inclusion_list_due_bps: u64,
 
     #[serde(default = "default_min_builder_withdrawability_delay")]
     #[serde(with = "serde_utils::quoted_u64")]
@@ -2487,15 +2446,6 @@ pub struct Config {
     #[serde(with = "serde_utils::quoted_u64")]
     max_per_epoch_activation_churn_limit_gloas: u64,
 
-    #[serde(default = "default_max_transactions_bytes_per_inclusion_list")]
-    #[serde(with = "serde_utils::quoted_u64")]
-    max_transactions_bytes_per_inclusion_list: u64,
-    #[serde(default = "default_max_request_inclusion_list")]
-    #[serde(with = "serde_utils::quoted_u64")]
-    max_request_inclusion_list: u64,
-    #[serde(default = "default_min_slots_for_inclusion_lists_requests")]
-    #[serde(with = "serde_utils::quoted_u64")]
-    min_slots_for_inclusion_lists_requests: u64,
     #[serde(default = "default_max_request_payloads")]
     #[serde(with = "serde_utils::quoted_u64")]
     max_request_payloads: u64,
@@ -2747,10 +2697,6 @@ const fn default_aggregate_due_bps_gloas() -> u64 {
     5000
 }
 
-const fn default_inclusion_list_due_bps() -> u64 {
-    7500
-}
-
 const fn default_sync_message_due_bps() -> u64 {
     3333
 }
@@ -2793,18 +2739,6 @@ const fn default_reorg_parent_weight_threshold() -> u64 {
 
 const fn default_reorg_max_epochs_since_finalization() -> u64 {
     2
-}
-
-const fn default_max_transactions_bytes_per_inclusion_list() -> u64 {
-    8192
-}
-
-const fn default_max_request_inclusion_list() -> u64 {
-    16
-}
-
-const fn default_min_slots_for_inclusion_lists_requests() -> u64 {
-    1
 }
 
 fn max_blocks_by_root_request_common(max_request_blocks: u64) -> usize {
@@ -3067,15 +3001,10 @@ impl Config {
             sync_message_due_bps_gloas: spec.sync_message_due_bps_gloas,
             contribution_due_bps: spec.contribution_due_bps,
             contribution_due_bps_gloas: spec.contribution_due_bps_gloas,
-            inclusion_list_due_bps: spec.inclusion_list_due_bps,
 
             min_builder_withdrawability_delay: spec.min_builder_withdrawability_delay.as_u64(),
 
             churn_limit_quotient_gloas: spec.churn_limit_quotient_gloas,
-            max_transactions_bytes_per_inclusion_list: spec
-                .max_transactions_bytes_per_inclusion_list,
-            max_request_inclusion_list: spec.max_request_inclusion_list,
-            min_slots_for_inclusion_lists_requests: spec.min_slots_for_inclusion_lists_requests,
             max_request_payloads: spec.max_request_payloads,
             min_transaction_gas: spec.min_transaction_gas,
             consolidation_churn_limit_quotient: spec.consolidation_churn_limit_quotient,
@@ -3185,14 +3114,10 @@ impl Config {
             contribution_due_bps,
             contribution_due_bps_gloas,
             confirmation_byzantine_threshold,
-            inclusion_list_due_bps,
             min_builder_withdrawability_delay,
             churn_limit_quotient_gloas,
             consolidation_churn_limit_quotient,
             max_per_epoch_activation_churn_limit_gloas,
-            max_transactions_bytes_per_inclusion_list,
-            max_request_inclusion_list,
-            min_slots_for_inclusion_lists_requests,
             max_request_payloads,
             min_transaction_gas,
             ref gas_limit_schedule,
@@ -3336,7 +3261,6 @@ impl Config {
             sync_message_due_bps_gloas,
             contribution_due_bps,
             contribution_due_bps_gloas,
-            inclusion_list_due_bps,
 
             min_builder_withdrawability_delay: Epoch::new(min_builder_withdrawability_delay),
 
@@ -3345,9 +3269,6 @@ impl Config {
             max_per_epoch_activation_churn_limit_gloas,
             gas_limit_schedule: gas_limit_schedule.clone(),
 
-            max_transactions_bytes_per_inclusion_list,
-            max_request_inclusion_list,
-            min_slots_for_inclusion_lists_requests,
             max_request_payloads,
             min_transaction_gas,
 
@@ -3419,11 +3340,6 @@ mod tests {
         test_domain(Domain::BeaconBuilder, spec.domain_beacon_builder, &spec);
         test_domain(Domain::PTCAttester, spec.domain_ptc_attester, &spec);
         test_domain(Domain::ExecutionProof, spec.domain_execution_proof, &spec);
-        test_domain(
-            Domain::InclusionListCommittee,
-            spec.domain_inclusion_list_committee,
-            &spec,
-        );
         test_domain(
             Domain::ProposerPreferences,
             spec.domain_proposer_preferences,
@@ -4770,6 +4686,11 @@ mod yaml_tests {
         // Forks not yet implemented
         "EIP7928_FORK_VERSION",
         "EIP7928_FORK_EPOCH",
+        // Heze inclusion lists (EIP-7805) are not implemented
+        "INCLUSION_LIST_DUE_BPS",
+        "MAX_REQUEST_INCLUSION_LIST",
+        "MIN_SLOTS_FOR_INCLUSION_LISTS_REQUESTS",
+        "MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST",
     ];
 
     /// Compare a `ChainSpec` against an upstream consensus-specs config YAML file.
