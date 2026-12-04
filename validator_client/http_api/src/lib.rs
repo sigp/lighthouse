@@ -134,6 +134,15 @@ impl Default for Config {
     }
 }
 
+/// Sets the status of a successful response, and keeps the status of an error response.
+fn with_success_status(reply: Response, status: warp::http::StatusCode) -> Response {
+    if reply.status().is_success() {
+        warp::Reply::into_response(warp::reply::with_status(reply, status))
+    } else {
+        reply
+    }
+}
+
 /// Creates a server that will serve requests using information from `ctx`.
 ///
 /// The server will shut down gracefully when the `shutdown` future resolves.
@@ -989,7 +998,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED));
+        .map(|reply| with_success_status(reply, warp::http::StatusCode::ACCEPTED));
 
     // DELETE /eth/v1/validator/{pubkey}/feerecipient
     let delete_fee_recipient = eth_v1
@@ -1025,7 +1034,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT));
+        .map(|reply| with_success_status(reply, warp::http::StatusCode::NO_CONTENT));
 
     // GET /eth/v1/validator/{pubkey}/builder_config
     let get_builder_config = eth_v1
@@ -1165,7 +1174,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED));
+        .map(|reply| with_success_status(reply, warp::http::StatusCode::ACCEPTED));
 
     // DELETE /eth/v1/validator/{pubkey}/gas_limit
     let delete_gas_limit = eth_v1
@@ -1201,7 +1210,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT));
+        .map(|reply| with_success_status(reply, warp::http::StatusCode::NO_CONTENT));
 
     // POST /eth/v1/validator/{pubkey}/voluntary_exit
     let post_validators_voluntary_exits = eth_v1
@@ -1285,7 +1294,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::ACCEPTED));
+        .map(|reply| with_success_status(reply, warp::http::StatusCode::ACCEPTED));
 
     // DELETE /eth/v1/validator/{pubkey}/graffiti
     let delete_graffiti = eth_v1
@@ -1310,7 +1319,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                 })
             },
         )
-        .map(|reply| warp::reply::with_status(reply, warp::http::StatusCode::NO_CONTENT));
+        .map(|reply| with_success_status(reply, warp::http::StatusCode::NO_CONTENT));
 
     // GET /eth/v1/keystores
     let get_std_keystores = std_keystores.and(validator_store_filter.clone()).then(
