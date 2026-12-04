@@ -34,7 +34,8 @@ use mockall_double::double;
 use ssz_types::{ProgressiveVariableList, VariableList};
 use state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash;
 use std::sync::Arc;
-use tracing::{debug, instrument, warn};
+use std::time::Instant;
+use tracing::{debug, error, instrument, warn};
 use types::data::{
     BlobSidecarError, CellBitmap, ColumnIndex, DataColumnSidecarError, PartialDataColumn,
     PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnHeader,
@@ -184,6 +185,74 @@ async fn fetch_and_process_engine_blobs_inner<T: BeaconChainTypes>(
             "fetch blobs v1 no longer supported".to_owned(),
         ))
     }
+}
+
+#[instrument(skip_all)]
+pub async fn fetch_engine_blob_availability<T: BeaconChainTypes>(
+    chain: Arc<BeaconChain<T>>,
+    header_or_bid: &PartialHeaderOrBid<T::EthSpec>,
+) -> Result<Option<CellBitmap<T::EthSpec>>, FetchEngineBlobError> {
+    fetch_engine_blob_availability_inner(FetchBlobsBeaconAdapter::new(chain), header_or_bid).await
+}
+
+async fn fetch_engine_blob_availability_inner<T: BeaconChainTypes>(
+    chain_adapter: FetchBlobsBeaconAdapter<T>,
+    header_or_bid: &PartialHeaderOrBid<T::EthSpec>,
+) -> Result<Option<CellBitmap<T::EthSpec>>, FetchEngineBlobError> {
+    let versioned_hashes = header_or_bid
+        .kzg_commitments()
+        .iter()
+        .map(kzg_commitment_to_versioned_hash)
+        .collect::<Vec<_>>();
+    if versioned_hashes.is_empty() {
+        debug!("Fetch blobs not triggered - none required");
+        return Ok(None);
+    };
+    let num_expected_blobs = versioned_hashes.len();
+
+    if !chain_adapter.supports_has_blobs().await? {
+        return Ok(None);
+    }
+    debug!(num_expected_blobs, "Fetching blob availability from the EL");
+
+    inc_counter(&metrics::BEACON_ENGINE_HAS_BLOBS_REQUESTS_TOTAL);
+    // The caller drops this future if the blob fetch finishes first. A drop timer would then record
+    // the time until that drop as a request duration, so only observe requests that returned.
+    let request_start = Instant::now();
+    let response = chain_adapter.has_blobs(versioned_hashes).await;
+    metrics::observe_duration(
+        &metrics::BEACON_ENGINE_HAS_BLOBS_REQUEST_DURATION_SECONDS,
+        request_start.elapsed(),
+    );
+    let blobs = response?;
+
+    let Some(blobs) = blobs else {
+        debug!(num_expected_blobs, "engine_hasBlobs returned null");
+        inc_counter(&metrics::HAS_BLOBS_FROM_EL_MISS_TOTAL);
+        return Ok(None);
+    };
+
+    if num_expected_blobs != blobs.len() {
+        error!(
+            num_expected_blobs,
+            len = blobs.len(),
+            "engine_hasBlobs: Blob len mismatch"
+        );
+        return Ok(None);
+    }
+
+    let mut bitmap = CellBitmap::<T::EthSpec>::with_capacity(num_expected_blobs).map_err(|_| {
+        FetchEngineBlobError::InternalError(
+            "num_expected_blobs is bounded by MaxBlobCommitmentsPerBlock".to_string(),
+        )
+    })?;
+    for (idx, present) in blobs.into_iter().enumerate() {
+        bitmap.set(idx, present).map_err(|_| {
+            FetchEngineBlobError::InternalError("idx is bounded by bitmap.len()".to_string())
+        })?
+    }
+
+    Ok(Some(bitmap))
 }
 
 #[instrument(skip_all, level = "debug")]
