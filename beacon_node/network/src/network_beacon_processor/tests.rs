@@ -44,11 +44,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use types::{
-    AttesterSlashing, ChainSpec, DataColumnSidecarList, DataColumnSubnetId, Domain, Epoch, EthSpec,
-    Hash256, InclusionList, PayloadAttestationData, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-    SignedInclusionList, SignedRoot, SignedVoluntaryExit, SingleAttestation, Slot, Spec, SubnetId,
-    data::BlobIdentifier,
+    AttesterSlashing, ChainSpec, DataColumnSidecar, DataColumnSidecarList, DataColumnSubnetId,
+    Domain, Epoch, EthSpec, Hash256, InclusionList, PayloadAttestationData,
+    PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, SignedInclusionList, SignedRoot, SignedVoluntaryExit,
+    SingleAttestation, Slot, Spec, SubnetId, data::BlobIdentifier,
 };
 
 type E = Spec;
@@ -483,18 +483,64 @@ impl TestRig {
 
     pub fn enqueue_gossip_data_columns(&self, col_index: usize) {
         if let Some(data_columns) = self.next_data_columns.as_ref() {
-            let data_column = data_columns.get(col_index).unwrap();
-            self.network_beacon_processor
-                .send_gossip_data_column_sidecar(
-                    junk_message_id(),
-                    junk_peer_id(),
-                    DataColumnSubnetId::from_column_index(*data_column.index(), &self.chain.spec),
-                    data_column.clone(),
-                    Duration::from_secs(0),
-                    true,
-                )
-                .unwrap();
+            self.enqueue_gossip_data_column(data_columns.get(col_index).unwrap().clone());
         }
+    }
+
+    pub fn enqueue_gossip_data_column(&self, data_column: Arc<DataColumnSidecar<E>>) {
+        self.network_beacon_processor
+            .send_gossip_data_column_sidecar(
+                junk_message_id(),
+                junk_peer_id(),
+                DataColumnSubnetId::from_column_index(*data_column.index(), &self.chain.spec),
+                data_column,
+                Duration::from_secs(0),
+                true,
+            )
+            .unwrap();
+    }
+
+    /// The data columns of `next_block` that this node samples. Post-Gloas the harness does not
+    /// return the blobs with the block, so the columns are built from the blobs held by the mock
+    /// EL.
+    pub fn next_block_sampling_columns(&self) -> DataColumnSidecarList<E> {
+        let Ok(bid) = self
+            .next_block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+        else {
+            return self.next_data_columns.clone().unwrap_or_default();
+        };
+        let blobs = self
+            ._harness
+            .execution_block_generator()
+            .blobs_bundles
+            .values()
+            .find(|bundle| {
+                bundle
+                    .commitments
+                    .iter()
+                    .eq(bid.message().blob_kzg_commitments().iter())
+            })
+            .expect("the mock EL should hold the blobs of the next block")
+            .blobs
+            .clone();
+        let sampling_indices = self
+            .chain
+            .custody_context
+            .sampling_columns_for_epoch(self.next_block.epoch());
+        blobs_to_data_column_sidecars_gloas(
+            &blobs.iter().collect::<Vec<_>>(),
+            self.next_block.canonical_root(),
+            self.next_block.slot(),
+            &self.chain.kzg,
+            &self.chain.spec,
+        )
+        .expect("should build Gloas data columns")
+        .into_iter()
+        .filter(|column| sampling_indices.contains(column.index()))
+        .collect()
     }
 
     pub fn enqueue_lookup_block(&self) {
@@ -1847,6 +1893,175 @@ async fn engine_blobs_import_with_partial_columns_disabled() {
         record_network_message(message);
     }
     assert_eq!(published_indices, expected_indices);
+}
+
+/// Deliver every sampled column of the next block as a full column over gossip. Each one must be
+/// accepted, and together they must complete the import. A column is republished as a partial if
+/// and only if partial columns are enabled.
+async fn import_gossip_data_columns(enable_partial_columns: bool) {
+    use beacon_chain::{AvailabilityProcessingStatus, NotifyExecutionLayer};
+    use lighthouse_network::PubsubPartialMessage;
+    use types::block::BlockImportSource;
+
+    // There are no data columns before Fulu.
+    let mut spec = test_spec::<E>();
+    if spec.fulu_fork_epoch.is_none() {
+        return;
+    }
+    let is_gloas = spec.gloas_fork_epoch.is_some();
+    spec.shard_committee_period = 2;
+
+    let mut rig = TestRig::new_parametric(TestRigParams {
+        chain_length: SMALL_CHAIN,
+        beacon_processor_config: BeaconProcessorConfig::default(),
+        node_custody_type: NodeCustodyType::Fullnode,
+        generate_blobs: true,
+        enable_partial_columns,
+        spec,
+    })
+    .await;
+    assert_eq!(
+        rig.chain
+            .data_availability_checker
+            .partial_assembler()
+            .is_some(),
+        enable_partial_columns,
+        "the partial assembler should exist only if partial columns are enabled"
+    );
+
+    // Process the block directly, without starting the network processor's concurrent EL fetch, so
+    // that the columns can only come from gossip.
+    let block_root = rig.next_block.canonical_root();
+    let result = rig
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+    if is_gloas {
+        // The block is imported on its own, the columns belong to the payload envelope. Execute the
+        // envelope so that it is only waiting for its columns, like the block is before Gloas.
+        assert_matches!(result, AvailabilityProcessingStatus::Imported(..));
+        rig.network_beacon_processor
+            .clone()
+            .process_lookup_envelope(
+                block_root,
+                rig.next_block_envelope
+                    .clone()
+                    .expect("the next block should have an envelope post-Gloas"),
+                BlockProcessType::SinglePayloadEnvelope(1),
+            )
+            .await;
+        assert!(
+            rig.chain
+                .get_payload_envelope(&block_root)
+                .unwrap()
+                .is_none(),
+            "the envelope should await its columns"
+        );
+    } else {
+        assert_matches!(result, AvailabilityProcessingStatus::MissingComponents(..));
+    }
+    assert!(!rig.chain.is_block_data_imported(block_root));
+    // Only messages caused by the gossip columns are of interest below.
+    while rig.network_rx.try_recv().is_ok() {}
+
+    let data_columns = rig.next_block_sampling_columns();
+    let expected_indices = rig
+        .chain
+        .custody_context
+        .sampling_columns_for_epoch(rig.next_block.epoch())
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        data_columns
+            .iter()
+            .map(|column| *column.index())
+            .collect::<HashSet<_>>(),
+        expected_indices,
+        "precondition: there is a column for every sampled index"
+    );
+    for data_column in data_columns {
+        rig.enqueue_gossip_data_column(data_column);
+        rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+            .await;
+    }
+
+    if is_gloas {
+        assert!(
+            rig.chain
+                .get_payload_envelope(&block_root)
+                .unwrap()
+                .is_some(),
+            "the payload envelope should be imported using the columns from gossip"
+        );
+    } else {
+        rig.wait_for_head_root(block_root).await;
+    }
+    assert!(rig.chain.is_block_data_imported(block_root));
+
+    // All messages were sent before the last column finished processing.
+    let mut accepted = 0;
+    let mut republished_indices = HashSet::new();
+    while let Ok(message) = rig.network_rx.try_recv() {
+        match message {
+            NetworkMessage::ValidationResult {
+                validation_result, ..
+            } => {
+                assert_matches!(validation_result, MessageAcceptance::Accept);
+                accepted += 1;
+            }
+            NetworkMessage::PublishPartialColumns { messages } => {
+                for message in messages {
+                    let index = match message {
+                        PubsubPartialMessage::DataColumnFulu { column, .. } => column.index,
+                        PubsubPartialMessage::DataColumnGloas { column, .. } => column.index,
+                    };
+                    assert!(
+                        republished_indices.insert(index),
+                        "column {index} was republished as a partial more than once"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        accepted,
+        expected_indices.len(),
+        "every gossip column should be accepted for propagation"
+    );
+    if enable_partial_columns {
+        assert_eq!(
+            republished_indices, expected_indices,
+            "every gossip column should be republished as a partial"
+        );
+    } else {
+        assert!(
+            republished_indices.is_empty(),
+            "partial columns must not be published when disabled"
+        );
+    }
+}
+
+/// With partial columns disabled, full columns received over gossip must still be accepted and
+/// imported, and none of them is republished as a partial.
+#[tokio::test]
+async fn gossip_data_columns_import_with_partial_columns_disabled() {
+    import_gossip_data_columns(false).await
+}
+
+/// The counterpart of the test above: the same columns are republished as partials if partial
+/// columns are enabled, so the absence of partials above is due to the setting.
+#[tokio::test]
+async fn gossip_data_columns_import_with_partial_columns_enabled() {
+    import_gossip_data_columns(true).await
 }
 
 /// Ensure that attestations that reference an unknown block get properly re-queued and
