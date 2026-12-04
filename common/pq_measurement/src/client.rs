@@ -78,21 +78,33 @@ pub fn start_families(
         }
     }
     let node_id = &settings.node_id;
+    let aggregate_transports = if bn {
+        json!({"gossipsub":{
+            "identity_rule":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
+            "receipt":{"code_location":"lighthouse_network::service::inject_gs_event before SSZ decode","decompression":"before","deduplication":"before"},
+            "incomplete_receive":{"coverage":"not_applicable","code_location":"GossipSub delivers complete payloads without a native partial-object tracker"},
+            "publish":{
+                "code_location":"network::observe_publication before the network channel send; lighthouse_network::Service::publish_observed around the libp2p publish API; cache retries expose invocation only",
+                "acceptance":"peer_queue",
+                "origin_dispatch":"first gossipsub payload observer TX callback during the native whole-object publish invocation, after the peer queue accepts the payload"
+            }
+        }})
+    } else {
+        json!({})
+    };
     let mut data = json!({
         "network":network,"genesis_root":genesis_root,"genesis_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
         "slot_ns":slot_duration.as_nanos().to_string(),"client_commit":if client_commit.is_empty(){"unavailable"}else{client_commit},
         "hardware_ref":std::env::var("PQ_MEASUREMENT_HARDWARE_REF").unwrap_or_else(|_|"unavailable:CPU model, allocation, quota, affinity, memory limit and execution environment; deployment must supply host metadata".into()),
         "metrics_node_ref":format!("deployment:{node_id}"),"schedule_ref":"per-duty collection/broadcast/proposal timestamps",
-        "gossip_id_algorithm":"ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20]",
-        "instrumentation_revision":"lighthouse-eth.telemetry/0.5 (spec efdd060, registry 0.10.0); aggregate submissions use the beacon-processor ingress or the scheduler ready-work send, whose refusal is a rejected admission at its return while acceptance time is not exposed; dependency holds are reported at retention or discard; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
+        "aggregate_transports":aggregate_transports,
+        "instrumentation_revision":"lighthouse-eth.telemetry/0.6 (spec 2644078, registry 0.12.0); aggregate submissions use the beacon-processor ingress or the scheduler ready-work send, whose refusal is a rejected admission at its return while acceptance time is not exposed; dependency holds are reported at retention or discard; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
         "hooks":{
-            "receipt":{"code_location":if bn{"lighthouse_network::service::inject_gs_event before SSZ decode"}else{"not_exposed: validator client has no gossip stack"},"decompression":"before","deduplication":"before"},
             "validation_start":if bn{"network_beacon_processor::process_gossip_aggregate and per-item PQ batch callback; after inline SSZ decode and queue admission; submitted is stamped before send_gossip_aggregate try_send, or at the reprocess scheduler ready-work send for a retry"}else{"not_exposed"},
             "validation_batching":if bn{"individual"}else{"not_applicable"},
             "validation_batch":if bn{"attestation_verification::batch_verify_aggregated_attestations_observed detects PQ inputs and loops over VerifiedAggregatedAttestation::verify with per-item start/finish callbacks; single/reprocess gossip and HTTP aggregate submission also verify individually; no inseparable PQ batch invocation"}else{"not_applicable: validator client submits to the beacon node and has no aggregate gossip validation"},
             "validation_finish":if bn{"single/reprocess: public chain verifier returns including SSE registration; PQ executor batch: per-item lower-level verifier returns before SSE registration; both before fork-choice/proposal-pool insertion; elapsed validation includes state and committee lookup, internal lock waiting, and proof verification"}else{"not_exposed"},
             "usable":if bn{"BeaconChain::add_to_block_inclusion_pool_with_origin after production op_pool.insert_pq_attestation"}else{"not_exposed"},
-            "publish":if bn{"lighthouse_network::Service::publish immediately around existing libp2p publish invocation; invocation-only coverage: no application handoff or local pre-call disposition is observed, result is the synchronous rust-libp2p gossipsub return: success requires at least one peer queue insertion and exposes an ID, without a recipient count; typed duplicate, no-peers and all-queues-full errors are preserved"}else{"not_exposed: HTTP submission is not network publication"},
             "backend_start":if bn{"pq_prover::in_process::aggregate immediately before lean_vm::aggregate"}else{"not_exposed: aggregation backend is in BN"},
             "backend_finish":if bn{"pq_prover::in_process::aggregate immediately after lean_vm::aggregate returns"}else{"not_exposed"},
             "backend_scope":"one synchronous lean_vm::aggregate call; native internal lock waiting included; child decoding, caller gathering, output serialization and final policy checks excluded; fixed native inputs admitted on existing blocking worker; no additional queue introduced",
@@ -172,7 +184,7 @@ pub(crate) fn bandwidth_context(
         "network":network, "genesis_validators_root":genesis_root,
         "genesis_time_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
         "slot_duration_ns":slot_duration.as_nanos().to_string(), "client_version":if client_commit.is_empty(){"unknown"}else{client_commit},
-        "network_library_revision":"aa5941408ea7a96d5b0beb2f9051cd53a2397746", "instrumentation_revision":"lighthouse bandwidth metrics registry 0.11.0 (spec d1dad19)",
+        "network_library_revision":"aa5941408ea7a96d5b0beb2f9051cd53a2397746", "instrumentation_revision":"lighthouse bandwidth metrics registry 0.12.0 (spec 2644078)",
         "deployment_ref":deployment_ref,"subscription_config_ref":subscription_config_ref
     })
 }

@@ -1,6 +1,7 @@
 //! Bounded correlation for application aggregate processing. This is independent of observer
 //! experiments. No networking/consensus locks may be held while calling these helpers.
 use crate::{Mode, Point, Reference, global};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,6 +13,37 @@ use std::{
 
 const CAPACITY: usize = 16_384;
 pub const MAX_RECORDED_AGGREGATION_BITS: usize = 2_048;
+
+/// A transport-native aggregate identity, qualified by its full fork topic.
+#[derive(Clone, Debug, Serialize)]
+pub struct AggregateMessage {
+    topic: String,
+    #[serde(flatten)]
+    identity: AggregateIdentity,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+enum AggregateIdentity {
+    Gossipsub {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gossip_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missing: Option<&'static str>,
+    },
+}
+
+impl AggregateMessage {
+    pub fn gossipsub(topic: &str, gossip_message_id: Option<&str>) -> Self {
+        Self {
+            topic: topic.into(),
+            identity: AggregateIdentity::Gossipsub {
+                gossip_message_id: gossip_message_id.map(str::to_owned),
+                missing: gossip_message_id.is_none().then_some("not_created"),
+            },
+        }
+    }
+}
 
 /// Decoded claims only: authentication and committee interpretation belong to validation.
 /// This never retains proof bytes, and its bitlist input is bounded by the caller.
@@ -29,7 +61,7 @@ impl AggregateMetadata {
         signers: usize,
         bit_length: usize,
         bitlist_ssz: Option<Vec<u8>>,
-        ssz_bytes: usize,
+        ssz_bytes: impl Into<Option<usize>>,
         proof_bytes: usize,
     ) -> Self {
         let bits = if bit_length > MAX_RECORDED_AGGREGATION_BITS {
@@ -49,7 +81,7 @@ impl AggregateMetadata {
                 ||json!({"missing":"invalid_committee_bits"}), |index|json!(index)),
                 "attestation_data_root":data_root,"signers":signers,"aggregation_bits":bits,
                 "committee":{"missing":"not_checked"}}),
-            sizes: json!({"ssz_bytes":ssz_bytes,"proof_bytes":proof_bytes,
+            sizes: json!({"ssz_bytes":ssz_bytes.into().map_or_else(||json!({"missing":"not_exposed"}), |n|json!(n)),"proof_bytes":proof_bytes,
                 "compressed_payload_bytes":{"missing":"not_exposed"}}),
         }
     }
@@ -217,7 +249,7 @@ pub fn received_at(topic: &str, id: &str, uncompressed_bytes: usize, received: P
             &received,
             Mode::Production,
             json!({
-                "message":{"topic":topic,"gossip_id":id},"attempt":attempt,"received":received
+                "message":AggregateMessage::gossipsub(topic,Some(id)),"attempt":attempt,"received":received
             }),
         );
     }
@@ -438,7 +470,7 @@ fn complete_if(id: &str, close: Close, expected: Option<&Reference>) {
         _ => unreached.clone(),
     };
     let mut data = json!({
-        "message":{"topic":receipt.topic,"gossip_id":id},"attempt":attempt.reference,"receipt_attempt":receipt.first,
+        "message":AggregateMessage::gossipsub(&receipt.topic,Some(id)),"attempt":attempt.reference,"receipt_attempt":receipt.first,
         "submitted":point(&attempt.submitted,submitted_missing),"admission":admission,
         "started":point(&attempt.started,missing),"finished":point(&attempt.finished,missing),"usable":usable,
         "outcome":close.outcome,"pool_outcome":close.pool,"reason":close.reason,
@@ -543,15 +575,35 @@ pub fn pool_error(id: &str) {
 // Publication ID capture spans only the synchronous libp2p call.
 thread_local! {
     static PUBLICATION_ID: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+    // Active only within the synchronous GossipSub publish invocation.
+    static ORIGIN_DISPATCH: std::cell::RefCell<Option<Option<Point>>> = const { std::cell::RefCell::new(None) };
     static PUBLICATION_COMPRESSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
-pub fn publication_started() -> Option<Point> {
+pub fn publication_started(pq_aggregate: bool) -> Option<Point> {
     let recorder = global().or_else(crate::cl_global)?;
     let point = recorder.point();
     PUBLICATION_ID.with(|value| *value.borrow_mut() = Some(None));
+    ORIGIN_DISPATCH
+        .with(|value| *value.borrow_mut() = (pq_aggregate && global().is_some()).then_some(None));
     PUBLICATION_COMPRESSED.with(|value| value.set(None));
     Some(point)
 }
+/// GossipSub calls its payload observer only after queue acceptance. Publish is synchronous
+/// and can enqueue only the current full object and control messages in this scope.
+pub fn observe_origin_dispatch() {
+    ORIGIN_DISPATCH.with(|value| {
+        if let Some(at @ None) = value.borrow_mut().as_mut()
+            && let Some(recorder) = global()
+        {
+            *at = Some(recorder.point());
+        }
+    });
+}
+
+pub fn publication_dispatch() -> Option<Point> {
+    ORIGIN_DISPATCH.with(|value| value.borrow_mut().take().flatten())
+}
+
 /// Observe the ID already computed by the configured libp2p callback, without hashing again.
 /// This synchronous scope also retains IDs when publication fails after ID creation.
 pub fn observe_message_id(id: &[u8]) {
@@ -584,42 +636,62 @@ pub fn publication_compressed_bytes() -> Option<usize> {
     PUBLICATION_COMPRESSED.with(|value| value.take())
 }
 
-/// One actual libp2p invocation and its synchronous networking result. Invocation-only
-/// coverage: no earlier application handoff is observed, so there is no `handoff` and no local
-/// pre-call disposition. The summary closes here, at the first opportunity with a known result.
-#[allow(clippy::too_many_arguments)]
+/// Boundaries of a whole-object publication, closed at the deciding hook.
+pub struct Publication<'a> {
+    pub handoff: Option<&'a Point>,
+    pub invoked: Option<&'a Point>,
+    pub returned: &'a Point,
+    pub dispatch: Option<&'a Point>,
+    pub outcome: &'static str,
+    pub reason: &'static str,
+}
+
 pub fn published(
-    topic: &str,
-    id: Option<&str>,
-    invoked: &Point,
-    returned: &Point,
-    outcome: &str,
-    reason: &str,
+    message: AggregateMessage,
+    publication: Publication<'_>,
     aggregate: AggregateMetadata,
-    metadata: Value,
+    mut metadata: Value,
 ) -> Option<Reference> {
     let recorder = global()?;
     let closed = recorder.point();
-    let publication = recorder.reference();
-    let message = id.map_or_else(
-        || json!({"topic":topic,"missing":"not_created"}),
-        |id| json!({"topic":topic,"gossip_id":id}),
-    );
-    let mut data = json!({
-        "message":message,"publication":publication,"invoked":invoked,
-        "result":{"stage":"network","outcome":outcome,"at":returned,"reason":reason},
-        "closed":{"at":closed,"cause":"resolved"}
-    });
-    if let (Some(data), Some(metadata)) = (data.as_object_mut(), metadata.as_object()) {
-        data.extend(
-            metadata
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+    let reference = recorder.reference();
+    let unreached = json!({"missing":"not_reached"});
+    if let Some(handoff) = publication.handoff {
+        metadata["handoff"] = json!(handoff);
+        metadata["handoff_admission"] = if publication.invoked.is_some() {
+            json!({"outcome":"accepted","at":{"missing":"not_exposed"}})
+        } else {
+            json!({"outcome":"rejected","at":publication.returned,"reason":publication.reason})
+        };
     }
-    aggregate.add_to(&mut data, None);
-    recorder.emit("pq.aggregate_publication", &closed, Mode::Production, data);
-    Some(publication)
+    metadata["message"] = json!(message);
+    metadata["publication"] = json!(reference);
+    metadata["invoked"] = publication
+        .invoked
+        .map_or_else(|| unreached.clone(), |point| json!(point));
+    metadata["origin_dispatch"] = publication.dispatch.map_or_else(
+        || {
+            if publication.outcome == "accepted" && publication.invoked.is_some() {
+                json!({"missing":"not_exposed"})
+            } else {
+                unreached.clone()
+            }
+        },
+        |point| json!(point),
+    );
+    metadata["result"] = json!({
+        "stage":if publication.invoked.is_some() {"network"} else {"local"},
+        "outcome":publication.outcome,"at":publication.returned,"reason":publication.reason
+    });
+    metadata["closed"] = json!({"at":closed,"cause":"resolved"});
+    aggregate.add_to(&mut metadata, None);
+    recorder.emit(
+        "pq.aggregate_publication",
+        &closed,
+        Mode::Production,
+        metadata,
+    );
+    Some(reference)
 }
 
 /// Metadata enrichment is deliberately after the receipt timestamp and does not delay it.
@@ -930,57 +1002,73 @@ pub(crate) fn exercise_test_lifecycle() {
     drop(scope);
     pool_error(&failed_pool);
     let recorder = global().expect("test installs recorder");
-    let requested = publication_started().expect("enabled");
+    let requested = publication_started(true).expect("enabled");
     observe_message_id(&[11; 20]);
     let id = publication_id().expect("observed existing ID");
     published(
-        topic,
-        Some(&id),
-        &requested,
-        &recorder.point(),
-        "failed",
-        "no_peers",
+        AggregateMessage::gossipsub(topic, Some(&id)),
+        Publication {
+            handoff: None,
+            invoked: Some(&requested),
+            returned: &recorder.point(),
+            dispatch: None,
+            outcome: "failed",
+            reason: "no_peers",
+        },
         AggregateMetadata::unavailable(Some(500)),
         json!({}),
     );
-    let requested = publication_started().expect("enabled");
+    let requested = publication_started(true).expect("enabled");
     assert!(publication_id().is_none());
     published(
-        topic,
-        None,
-        &requested,
-        &recorder.point(),
-        "failed",
-        "other",
+        AggregateMessage::gossipsub(topic, None),
+        Publication {
+            handoff: None,
+            invoked: Some(&requested),
+            returned: &recorder.point(),
+            dispatch: None,
+            outcome: "failed",
+            reason: "other",
+        },
         AggregateMetadata::unavailable(Some(500)),
         json!({}),
     );
-    let requested = publication_started().expect("enabled");
+    let requested = publication_started(true).expect("enabled");
     observe_message_id(&[9; 20]);
     let id = publication_id().expect("observed existing ID");
     published(
-        topic,
-        Some(&id),
-        &requested,
-        &recorder.point(),
-        "duplicate_suppressed",
-        "duplicate",
+        AggregateMessage::gossipsub(topic, Some(&id)),
+        Publication {
+            handoff: None,
+            invoked: Some(&requested),
+            returned: &recorder.point(),
+            dispatch: None,
+            outcome: "duplicate_suppressed",
+            reason: "duplicate",
+        },
         AggregateMetadata::unavailable(Some(500)),
         json!({}),
     );
-    let requested = publication_started().expect("enabled");
+    let handoff = recorder.point();
+    let requested = publication_started(true).expect("enabled");
     observe_message_id(&[10; 20]);
+    observe_origin_dispatch();
+    observe_origin_dispatch();
+    let dispatch = publication_dispatch();
     observe_compressed_payload(450);
     let id = publication_id().expect("observed existing ID");
     let mut metadata = metadata;
     metadata.compressed_bytes(publication_compressed_bytes());
     published(
-        topic,
-        Some(&id),
-        &requested,
-        &recorder.point(),
-        "accepted",
-        "none",
+        AggregateMessage::gossipsub(topic, Some(&id)),
+        Publication {
+            handoff: Some(&handoff),
+            invoked: Some(&requested),
+            returned: &recorder.point(),
+            dispatch: dispatch.as_ref(),
+            outcome: "accepted",
+            reason: "none",
+        },
         metadata,
         json!({}),
     );
@@ -993,7 +1081,7 @@ pub fn message(id: &str) -> Option<Value> {
     })??;
     #[cfg(test)]
     before_build("message");
-    Some(json!({"topic":topic,"gossip_id":id}))
+    Some(json!(AggregateMessage::gossipsub(&topic, Some(id))))
 }
 
 // Pause only the calling test thread after capture, before JSON construction/export.
@@ -1153,7 +1241,7 @@ pub(crate) fn exercise_test_unlocked_emission() -> Point {
     resume.send(()).unwrap();
     assert_eq!(
         handoff.join().unwrap(),
-        Some(json!({"topic":topic,"gossip_id":id}))
+        Some(json!(AggregateMessage::gossipsub(&topic, Some(&id))))
     );
     assert!(message(&id).is_none());
     assert_eq!(LOSS_EPOCH.load(Ordering::Relaxed), loss_before);

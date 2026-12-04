@@ -897,14 +897,20 @@ impl<E: EthSpec> Network<E> {
 
     /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
     pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
-        self.publish_observed(messages.into_iter().map(|message| (message, None)));
+        self.publish_observed(messages.into_iter().map(|message| (message, None, None)));
     }
 
     pub fn publish_observed(
         &mut self,
-        messages: impl IntoIterator<Item = (PubsubMessage<E>, Option<pq_measurement::cl::Publication>)>,
+        messages: impl IntoIterator<
+            Item = (
+                PubsubMessage<E>,
+                Option<pq_measurement::cl::Publication>,
+                Option<pq_measurement::Point>,
+            ),
+        >,
     ) {
-        for (message, cl_publication) in messages {
+        for (message, cl_publication, pq_handoff) in messages {
             for topic in message.topics(GossipEncoding::default(), self.enr_fork_id.fork_digest) {
                 let message_data = message.encode(GossipEncoding::default());
                 let payload = message_data.clone();
@@ -914,7 +920,11 @@ impl<E: EthSpec> Network<E> {
                         | GossipKind::BeaconBlock
                         | GossipKind::ExecutionPayload
                 )
-                .then(pq_measurement::gossip::publication_started)
+                .then(|| {
+                    pq_measurement::gossip::publication_started(
+                        *topic.kind() == GossipKind::BeaconAggregateAndProof,
+                    )
+                })
                 .flatten();
                 if let Some(publication) = &cl_publication {
                     publication.invoked();
@@ -928,6 +938,7 @@ impl<E: EthSpec> Network<E> {
                         .map(|recorder| recorder.point());
                     let id = pq_measurement::gossip::publication_id();
                     let compressed_bytes = pq_measurement::gossip::publication_compressed_bytes();
+                    let dispatch = pq_measurement::gossip::publication_dispatch();
                     let (outcome, reason) = publication_outcome(&publication_result);
                     if let (Some(publication), Some(returned)) = (&cl_publication, &returned) {
                         publication.finish_at(
@@ -942,11 +953,15 @@ impl<E: EthSpec> Network<E> {
                         Self::record_pq_publication(
                             &message,
                             &topic,
-                            &requested,
-                            &returned,
                             id.as_deref(),
-                            outcome,
-                            reason,
+                            pq_measurement::gossip::Publication {
+                                handoff: pq_handoff.as_ref(),
+                                invoked: Some(&requested),
+                                returned: &returned,
+                                dispatch: dispatch.as_ref(),
+                                outcome,
+                                reason,
+                            },
                             message_data.len(),
                             compressed_bytes,
                         );
@@ -1007,57 +1022,86 @@ impl<E: EthSpec> Network<E> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A closed handoff channel refused the complete object before native invocation.
+    pub fn refuse_pq_publication(
+        message: &PubsubMessage<E>,
+        handoff: &pq_measurement::Point,
+        fork_digest: [u8; 4],
+    ) {
+        let Some(recorder) = pq_measurement::global() else {
+            return;
+        };
+        let returned = recorder.point();
+        for topic in message.topics(GossipEncoding::default(), fork_digest) {
+            Self::record_pq_publication(
+                message,
+                &topic,
+                None,
+                pq_measurement::gossip::Publication {
+                    handoff: Some(handoff),
+                    invoked: None,
+                    returned: &returned,
+                    dispatch: None,
+                    outcome: "failed",
+                    reason: "shutdown",
+                },
+                None,
+                None,
+            );
+        }
+    }
+
     fn record_pq_publication(
         message: &PubsubMessage<E>,
         topic: &GossipTopic,
-        requested: &pq_measurement::Point,
-        returned: &pq_measurement::Point,
         id: Option<&str>,
-        outcome: &str,
-        reason: &str,
-        ssz_bytes: usize,
+        timing: pq_measurement::gossip::Publication<'_>,
+        ssz_bytes: impl Into<Option<usize>>,
         compressed_bytes: Option<usize>,
     ) {
-        let accepted = outcome == "accepted";
+        let accepted = timing.outcome == "accepted";
         if let PubsubMessage::BeaconBlock(block) = message {
-            if matches!(block.as_ref(), types::SignedBeaconBlock::Pq(_)) {
+            if matches!(block.as_ref(), types::SignedBeaconBlock::Pq(_))
+                && let Some(requested) = timing.invoked
+            {
                 pq_measurement::duty::proposal_published(
                     block.slot().as_u64(),
                     requested,
-                    returned,
+                    timing.returned,
                     accepted,
                 );
             }
         }
-        if let PubsubMessage::AggregateAndProofAttestation(signed) = message {
-            if let types::SignedAggregateAndProof::Pq(signed) = signed.as_ref() {
-                let slot = signed.message.aggregate.data.slot.as_u64();
-                let validator = Some(signed.message.aggregator_index);
-                let proof = signed.message.proof.as_ref();
-                let metadata = pq_measurement::duty::publication_metadata(slot, validator, proof);
-                let mut aggregate_metadata = pq_metadata::decoded(signed, ssz_bytes);
-                aggregate_metadata.compressed_bytes(compressed_bytes);
-                if let Some(publication) = pq_measurement::gossip::published(
-                    &topic.to_string(),
-                    id,
+        if let PubsubMessage::AggregateAndProofAttestation(signed) = message
+            && let types::SignedAggregateAndProof::Pq(signed) = signed.as_ref()
+            && pq_measurement::global().is_some()
+        {
+            let slot = signed.message.aggregate.data.slot.as_u64();
+            let validator = Some(signed.message.aggregator_index);
+            let proof = signed.message.proof.as_ref();
+            let metadata = pq_measurement::duty::publication_metadata(slot, validator, proof);
+            let ssz_bytes = ssz_bytes
+                .into()
+                .unwrap_or_else(|| ssz::Encode::ssz_bytes_len(signed));
+            let mut aggregate_metadata = pq_metadata::decoded(signed, ssz_bytes);
+            aggregate_metadata.compressed_bytes(compressed_bytes);
+            let topic = topic.to_string();
+            let message = pq_measurement::gossip::AggregateMessage::gossipsub(&topic, id);
+            let requested = timing.invoked.or(timing.handoff);
+            let returned = timing.returned;
+            if let Some(publication) =
+                pq_measurement::gossip::published(message, timing, aggregate_metadata, metadata)
+                && let Some(requested) = requested
+            {
+                pq_measurement::duty::published(
+                    slot,
+                    validator,
+                    proof,
+                    &publication,
                     requested,
                     returned,
-                    outcome,
-                    reason,
-                    aggregate_metadata,
-                    metadata,
-                ) {
-                    pq_measurement::duty::published(
-                        slot,
-                        validator,
-                        proof,
-                        &publication,
-                        requested,
-                        returned,
-                        accepted,
-                    );
-                }
+                    accepted,
+                );
             }
         }
     }
@@ -1813,7 +1857,11 @@ impl<E: EthSpec> Network<E> {
                                 )
                             });
                             let requested = (decoded.is_some() || cl_retry.is_some())
-                                .then(pq_measurement::gossip::publication_started)
+                                .then(|| {
+                                    pq_measurement::gossip::publication_started(
+                                        *topic.kind() == GossipKind::BeaconAggregateAndProof,
+                                    )
+                                })
                                 .flatten();
                             if let Some(publication) = &cl_retry {
                                 publication.invoked();
@@ -1824,11 +1872,15 @@ impl<E: EthSpec> Network<E> {
                                 .gossipsub
                                 .publish(Topic::from(topic.clone()), data);
                             let cl_returned = pq_measurement::cl_global().map(|r| r.point());
+                            let id = pq_measurement::gossip::publication_id();
+                            let compressed_bytes =
+                                pq_measurement::gossip::publication_compressed_bytes();
+                            let dispatch = pq_measurement::gossip::publication_dispatch();
                             let (outcome, reason) = publication_outcome(&result);
                             if let (Some(publication), Some(returned)) = (&cl_retry, cl_returned) {
                                 publication.finish_at(
                                     Some(&topic.to_string()),
-                                    pq_measurement::gossip::publication_id().as_deref(),
+                                    id.as_deref(),
                                     outcome,
                                     reason,
                                     returned,
@@ -1838,17 +1890,18 @@ impl<E: EthSpec> Network<E> {
                                 (decoded, requested, pq_measurement::global())
                             {
                                 let returned = recorder.point();
-                                let id = pq_measurement::gossip::publication_id();
-                                let compressed_bytes =
-                                    pq_measurement::gossip::publication_compressed_bytes();
                                 Self::record_pq_publication(
                                     &message,
                                     &topic,
-                                    &requested,
-                                    &returned,
                                     id.as_deref(),
-                                    outcome,
-                                    reason,
+                                    pq_measurement::gossip::Publication {
+                                        handoff: None,
+                                        invoked: Some(&requested),
+                                        returned: &returned,
+                                        dispatch: dispatch.as_ref(),
+                                        outcome,
+                                        reason,
+                                    },
                                     size,
                                     compressed_bytes,
                                 );

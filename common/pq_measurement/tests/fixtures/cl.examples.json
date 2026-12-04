@@ -1,6 +1,6 @@
 [
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.context",
     "node_id": "publisher",
     "service_name": "example-bn",
@@ -143,7 +143,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.context",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -286,7 +286,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.object_publication",
     "node_id": "publisher",
     "service_name": "example-bn",
@@ -347,7 +347,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.object_received",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -375,7 +375,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.object_processed",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -453,7 +453,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.object_publication",
     "node_id": "publisher",
     "service_name": "example-bn",
@@ -518,7 +518,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.object_received",
     "node_id": "receiver",
     "service_name": "example-bn",
@@ -546,7 +546,7 @@
     }
   },
   {
-    "schema_version": "eth.telemetry/0.5",
+    "schema_version": "eth.telemetry/0.6",
     "event_name": "eth.cl.object_processed",
     "node_id": "receiver",
     "service_name": "example-bn",

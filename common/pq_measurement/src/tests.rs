@@ -160,7 +160,7 @@ async fn measure_hook_path_overhead() {
     for _ in 0..16_384 {
         let received = recorder.point();
         black_box(recorder.emit("pq.aggregate_received",&received,Mode::Production,json!({
-            "message":{"topic":"/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123456789012345678901234567890123456789"},
+            "message":{"topic":"/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy","transport":"gossipsub","gossip_message_id":"0x0123456789012345678901234567890123456789"},
             "attempt":recorder.reference(),"received":received
         })));
     }
@@ -170,7 +170,7 @@ async fn measure_hook_path_overhead() {
     for _ in 0..16_384 {
         let received = recorder.point();
         black_box(recorder.emit("pq.aggregate_received",&received,Mode::Production,json!({
-            "message":{"topic":"/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123456789012345678901234567890123456789"},
+            "message":{"topic":"/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy","transport":"gossipsub","gossip_message_id":"0x0123456789012345678901234567890123456789"},
             "attempt":recorder.reference(),"received":received
         })));
     }
@@ -799,7 +799,7 @@ async fn grpc_export_survives_outage_preserves_identity_and_structured_data() {
     collector.fail.store(false, Ordering::Relaxed);
     let received = recorder.point();
     let attempt = recorder.reference();
-    let data = json!({"message":{"topic":"/eth2/test/beacon_aggregate_and_proof/ssz_snappy","gossip_id":"0x0123"},"attempt":attempt,"received":received});
+    let data = json!({"message":{"topic":"/eth2/test/beacon_aggregate_and_proof/ssz_snappy","transport":"gossipsub","gossip_message_id":"0x0123"},"attempt":attempt,"received":received});
     assert!(recorder.emit(
         "pq.aggregate_received",
         &received,
@@ -1343,7 +1343,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     crate::cl::check_test_queued_admission(&records);
     crate::cl::check_registry_regression_records(&records);
     for record in &records {
-        assert_eq!(record["schema_version"], "eth.telemetry/0.5");
+        assert_eq!(record["schema_version"], "eth.telemetry/0.6");
         if record["event_name"] == "pq.duty_completed" {
             assert!(record["data"].get("late").is_none());
             assert_eq!(
@@ -1402,7 +1402,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             .iter()
             .find(|record| {
                 record["event_name"] == "pq.aggregate_processed"
-                    && record["data"]["message"]["gossip_id"] == format!("0x{number:040x}")
+                    && record["data"]["message"]["gossip_message_id"] == format!("0x{number:040x}")
             })
             .unwrap()
     };
@@ -1428,7 +1428,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .iter()
         .filter(|r| {
             r["event_name"] == "pq.aggregate_processed"
-                && r["data"]["message"]["gossip_id"] == format!("0x{:040x}", 5)
+                && r["data"]["message"]["gossip_message_id"] == format!("0x{:040x}", 5)
         })
         .collect();
     assert_eq!(reprocessed.len(), 2);
@@ -1448,14 +1448,14 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             .iter()
             .filter(|r| {
                 r["event_name"] == "pq.aggregate_received"
-                    && r["data"]["message"]["gossip_id"] == id
+                    && r["data"]["message"]["gossip_message_id"] == id
             })
             .collect();
         let terminals: Vec<_> = records
             .iter()
             .filter(|r| {
                 r["event_name"] == "pq.aggregate_processed"
-                    && r["data"]["message"]["gossip_id"] == id
+                    && r["data"]["message"]["gossip_message_id"] == id
             })
             .collect();
         assert_eq!(receipts.len(), 1);
@@ -1540,7 +1540,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .iter()
         .find(|r| {
             r["event_name"] == "pq.aggregate_publication"
-                && r["data"]["message"]["gossip_id"] == format!("0x{}", "0a".repeat(20))
+                && r["data"]["message"]["gossip_message_id"] == format!("0x{}", "0a".repeat(20))
         })
         .unwrap();
     assert_eq!(published["data"]["sizes"]["compressed_payload_bytes"], 450);
@@ -1569,7 +1569,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .iter()
         .filter(|record| {
             record["event_name"] == "pq.aggregate_processed"
-                && record["data"]["message"]["gossip_id"] == format!("0x{:040x}", 203)
+                && record["data"]["message"]["gossip_message_id"] == format!("0x{:040x}", 203)
         })
         .collect();
     assert_eq!(retry_records.len(), 2);
@@ -1582,7 +1582,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         !records
             .iter()
             .any(|record| record["event_name"] == "pq.aggregate_processed"
-                && record["data"]["message"]["gossip_id"] == format!("0x{:040x}", 204))
+                && record["data"]["message"]["gossip_message_id"] == format!("0x{:040x}", 204))
     );
     let suppressed: Vec<_> = records
         .iter()
@@ -1687,7 +1687,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         .iter()
         .find(|record| {
             record["event_name"] == "pq.aggregate_processed"
-                && record["data"]["message"]["gossip_id"] == format!("0x{:040x}", 6)
+                && record["data"]["message"]["gossip_message_id"] == format!("0x{:040x}", 6)
                 && record["data"]["outcome"] == "cancelled"
         })
         .unwrap();

@@ -68,9 +68,9 @@ const UNSUBSCRIBE_DELAY_EPOCHS: u64 = 2;
 /// able to run tens of thousands of validators on one BN.
 const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 
-/// Capture CL application handoff before enqueue without touching payload bytes.
+/// Capture application handoff before enqueue without touching payload bytes.
 pub fn observe_publication<E: EthSpec>(message: NetworkMessage<E>, api: bool) -> NetworkMessage<E> {
-    if pq_measurement::cl_global().is_none() {
+    if pq_measurement::cl_global().is_none() && pq_measurement::global().is_none() {
         return message;
     }
     match message {
@@ -81,11 +81,33 @@ pub fn observe_publication<E: EthSpec>(message: NetworkMessage<E>, api: bool) ->
                     let observation = message.cl_metadata().and_then(|(kind, object)| {
                         pq_measurement::cl::publication(kind, object, api)
                     });
-                    (message, observation)
+                    let pq_handoff = match &message {
+                        PubsubMessage::AggregateAndProofAttestation(aggregate)
+                            if matches!(
+                                aggregate.as_ref(),
+                                types::SignedAggregateAndProof::Pq(_)
+                            ) =>
+                        {
+                            pq_measurement::point()
+                        }
+                        _ => None,
+                    };
+                    (message, observation, pq_handoff)
                 })
                 .collect(),
         },
         other => other,
+    }
+}
+
+/// Record a closed channel for PQ aggregates whose intended fork topic is known.
+pub fn refuse_pq_publications<E: EthSpec>(message: &NetworkMessage<E>, fork_digest: [u8; 4]) {
+    if let NetworkMessage::PublishObserved { messages } = message {
+        for (message, _, handoff) in messages {
+            if let Some(handoff) = handoff {
+                Network::<E>::refuse_pq_publication(message, handoff, fork_digest);
+            }
+        }
     }
 }
 
@@ -117,9 +139,13 @@ pub enum NetworkMessage<E: EthSpec> {
     },
     /// Publish a list of messages to the gossipsub protocol.
     Publish { messages: Vec<PubsubMessage<E>> },
-    /// CL publication lifecycles captured before the network channel.
+    /// Publication lifecycles captured before the network channel.
     PublishObserved {
-        messages: Vec<(PubsubMessage<E>, Option<pq_measurement::cl::Publication>)>,
+        messages: Vec<(
+            PubsubMessage<E>,
+            Option<pq_measurement::cl::Publication>,
+            Option<pq_measurement::Point>,
+        )>,
     },
     /// Publish partial data column sidecars via the partial gossipsub protocol.
     PublishPartialColumns {
@@ -735,7 +761,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             }
             NetworkMessage::PublishObserved { messages } => {
                 let mut topic_kinds = Vec::new();
-                for (message, _) in &messages {
+                for (message, _, _) in &messages {
                     let kind = message.kind();
                     if !topic_kinds.contains(&kind) {
                         topic_kinds.push(kind);

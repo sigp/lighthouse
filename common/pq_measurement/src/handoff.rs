@@ -259,12 +259,18 @@ pub(crate) fn exercise_test_ownership() -> (Reference, Reference) {
     let requested = recorder.point();
     let returned = recorder.point();
     let publication = crate::gossip::published(
-        "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy",
-        Some("0x7777777777777777777777777777777777777777"),
-        &requested,
-        &returned,
-        "accepted",
-        "none",
+        crate::gossip::AggregateMessage::gossipsub(
+            "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy",
+            Some("0x7777777777777777777777777777777777777777"),
+        ),
+        crate::gossip::Publication {
+            handoff: None,
+            invoked: Some(&requested),
+            returned: &returned,
+            dispatch: None,
+            outcome: "accepted",
+            reason: "none",
+        },
         crate::gossip::AggregateMetadata::unavailable(Some(500)),
         metadata,
     )

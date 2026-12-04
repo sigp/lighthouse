@@ -6,18 +6,18 @@ use types::{AttestationPq, EthSpec, SignedAggregateAndProofPq};
 
 pub(super) fn decoded<E: EthSpec>(
     signed: &SignedAggregateAndProofPq<E>,
-    ssz_bytes: usize,
+    ssz_bytes: impl Into<Option<usize>>,
 ) -> AggregateMetadata {
     decoded_attestation(
         &signed.message.aggregate,
-        ssz_bytes,
+        ssz_bytes.into(),
         signed.message.proof.len(),
     )
 }
 
 fn decoded_attestation<E: EthSpec>(
     aggregate: &AttestationPq<E>,
-    ssz_bytes: usize,
+    ssz_bytes: impl Into<Option<usize>>,
     proof_bytes: usize,
 ) -> AggregateMetadata {
     let bits = &aggregate.aggregation_bits;
@@ -41,7 +41,7 @@ fn decoded_attestation<E: EthSpec>(
         bits.num_set_bits(),
         bits.len(),
         (bits.len() <= MAX_RECORDED_AGGREGATION_BITS).then(|| bits.as_ssz_bytes()),
-        ssz_bytes,
+        ssz_bytes.into(),
         proof_bytes,
     )
 }

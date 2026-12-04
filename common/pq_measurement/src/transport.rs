@@ -123,6 +123,7 @@ fn failure_rules(event_name: &str) -> &'static [FailureRule] {
             (None, "outcome", PROCESSING_FAILURES, "reason"),
             (Some("admission"), "outcome", &["rejected"], "reason"),
         ],
+        "pq.aggregate_receive_incomplete" => &[(None, "outcome", &["failed", "expired"], "reason")],
         "pq.validation_batch" => &[(None, "outcome", &["failed"], "reason")],
         "pq.operation_completed" => &[(None, "outcome", &["failed", "expired"], "reason")],
         "pq.duty_completed" => &[(
