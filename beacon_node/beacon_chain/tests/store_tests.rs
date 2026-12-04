@@ -393,6 +393,57 @@ async fn light_client_updates_test() {
     assert_eq!(lc_updates.len(), 2);
 }
 
+/// Before the chain finalizes, the finalized checkpoint root is zero. The store aliases genesis
+/// under the zero root, so the update must not pick up the genesis block from that lookup: the
+/// spec requires the default header, because the finality branch proves a zero leaf.
+/// Regression test for https://github.com/sigp/lighthouse/issues/10693
+#[tokio::test]
+async fn light_client_update_before_finalization_has_default_finalized_header() {
+    let spec = test_spec::<E>();
+    let Some(_) = spec.altair_fork_epoch else {
+        // No-op prior to Altair.
+        return;
+    };
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
+
+    // One epoch of blocks is not enough to justify or finalize anything.
+    harness.advance_slot();
+    harness
+        .extend_chain_with_light_client_data(
+            E::slots_per_epoch() as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+    assert!(
+        harness
+            .get_current_state()
+            .finalized_checkpoint()
+            .root
+            .is_zero()
+    );
+
+    let light_client_update = harness
+        .chain
+        .get_light_client_updates(0, 1)
+        .unwrap()
+        .pop()
+        .expect("light client update exists for period 0");
+
+    let finalized_beacon_header = match &light_client_update {
+        LightClientUpdate::Altair(update) => &update.finalized_header.beacon,
+        LightClientUpdate::Capella(update) => &update.finalized_header.beacon,
+        LightClientUpdate::Deneb(update) => &update.finalized_header.beacon,
+        LightClientUpdate::Electra(update) => &update.finalized_header.beacon,
+        LightClientUpdate::Fulu(update) => &update.finalized_header.beacon,
+        LightClientUpdate::Gloas(update) => &update.finalized_header.beacon,
+    };
+    assert_eq!(finalized_beacon_header, &BeaconBlockHeader::empty());
+}
+
 /// After a fork the finalized block is still from the previous fork. The finality update must
 /// carry that block as a header upgraded to the next fork.
 #[tokio::test]
