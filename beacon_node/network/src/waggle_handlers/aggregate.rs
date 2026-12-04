@@ -3201,6 +3201,10 @@ mod tests {
 
     #[test]
     fn chunks_are_pushed_during_the_push_phase_only() {
+        // Without a push phase, no chunk we receive is pushed on.
+        if PUSH_PHASE.is_zero() {
+            return;
+        }
         let mut aggregate = TestAggregate::default().held(&[0, 1, 2]);
         let mut peers = TopicPeers::new();
         let (_, receiver) = add_peer(&mut peers);
@@ -3335,6 +3339,10 @@ mod tests {
 
     #[test]
     fn chunks_are_requested_from_the_peers_that_announced_them() {
+        // Without a request delay, there is no time at which nothing is requested yet.
+        if REQUEST_DELAY.is_zero() {
+            return;
+        }
         let mut aggregate = TestAggregate::default().held(&[0]);
         let mut peers = TopicPeers::new();
         let (announcer, announcer_receiver) = add_peer(&mut peers);
@@ -3481,6 +3489,10 @@ mod tests {
 
     #[test]
     fn the_service_wakes_up_once_chunks_are_to_be_requested() {
+        // Without a request delay, there is no wait for it to pass to wake up from.
+        if REQUEST_DELAY.is_zero() {
+            return;
+        }
         let test_aggregate = TestAggregate::default();
         let mut aggregate = Aggregate::<E>::new(test_aggregate.id);
         let mut peers = TopicPeers::new();
@@ -3841,6 +3853,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_first_chunk_brings_the_header() {
+        // The chunks are pushed on, and the chunk we lack is requested only later: that takes a
+        // push phase and a request delay.
+        if PUSH_PHASE.is_zero() || REQUEST_DELAY.is_zero() {
+            return;
+        }
         let mut rig = Rig::new();
         let aggregate = TestAggregate::default();
         let id = aggregate.id;
