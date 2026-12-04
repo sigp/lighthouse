@@ -4659,10 +4659,29 @@ impl ApiTester {
             .unwrap()
             .data
             .into_iter()
-            .map(|head| (head.root, head.slot))
+            .map(|head| (head.root, head.slot, head.payload_status))
             .collect::<Vec<_>>();
 
-        let expected = self.chain.heads();
+        let expected = {
+            let fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+            fork_choice
+                .proto_array()
+                .heads_descended_from_finalization::<E>(fork_choice.finalized_checkpoint())
+                .into_iter()
+                .flat_map(|proto_node| {
+                    let payload_statuses = if !proto_node.is_gloas() {
+                        vec![PayloadStatus::Full]
+                    } else if proto_node.has_full_node() {
+                        vec![PayloadStatus::Empty, PayloadStatus::Full]
+                    } else {
+                        vec![PayloadStatus::Empty]
+                    };
+                    payload_statuses.into_iter().map(|payload_status| {
+                        (proto_node.root(), proto_node.slot(), Some(payload_status))
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
 
         assert_eq!(result, expected);
 

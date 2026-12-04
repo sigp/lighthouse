@@ -82,7 +82,7 @@ use logging::{SSELoggingComponents, crit};
 use network::{NetworkMessage, NetworkSenders};
 use network_utils::enr_ext::EnrExt;
 use parking_lot::RwLock;
-use proto_array::PayloadBlockHash;
+use proto_array::{PayloadBlockHash, PayloadStatus};
 pub use publish_blocks::{
     ProvenancedBlock, publish_blinded_block, publish_block, reconstruct_block,
 };
@@ -2233,29 +2233,52 @@ pub async fn serve<T: BeaconChainTypes>(
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    let heads = chain
-                        .heads()
+                    let fork_choice = chain.canonical_head.fork_choice_read_lock();
+                    let heads = fork_choice
+                        .proto_array()
+                        .heads_descended_from_finalization::<T::EthSpec>(
+                            fork_choice.finalized_checkpoint(),
+                        )
                         .into_iter()
-                        .map(|(root, slot)| {
+                        .map(|proto_node| {
+                            let slot = proto_node.slot();
+                            let root = proto_node.root();
+
                             let execution_optimistic = if endpoint_version == V1 {
                                 None
                             } else if endpoint_version == V2 {
-                                chain
-                                    .canonical_head
-                                    .fork_choice_read_lock()
+                                fork_choice
                                     .is_optimistic_or_invalid_block_assuming_full(&root)
                                     .ok()
                             } else {
                                 return Err(unsupported_version_rejection(endpoint_version));
                             };
-                            Ok(api_types::ChainHeadData {
-                                slot,
-                                root,
-                                execution_optimistic,
-                            })
+
+                            let payload_statuses = if endpoint_version == V1 {
+                                vec![None]
+                            } else if !proto_node.is_gloas() {
+                                vec![Some(PayloadStatus::Full)]
+                            } else if proto_node.has_full_node() {
+                                vec![Some(PayloadStatus::Empty), Some(PayloadStatus::Full)]
+                            } else {
+                                vec![Some(PayloadStatus::Empty)]
+                            };
+
+                            Ok(payload_statuses
+                                .into_iter()
+                                .map(|payload_status| api_types::ChainHeadData {
+                                    slot,
+                                    root,
+                                    execution_optimistic,
+                                    payload_status,
+                                })
+                                .collect::<Vec<_>>())
                         })
-                        .collect::<Result<Vec<_>, warp::Rejection>>();
-                    Ok(api_types::GenericResponse::from(heads?))
+                        .collect::<Result<Vec<_>, warp::Rejection>>()?
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    Ok(api_types::GenericResponse::from(heads))
                 })
             },
         );
