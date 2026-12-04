@@ -82,9 +82,20 @@ pub fn publish_network_message<E: EthSpec>(
     network_tx: &UnboundedSender<NetworkMessage<E>>,
     message: NetworkMessage<E>,
 ) -> Result<(), warp::Rejection> {
+    publish_network_message_with_fork(network_tx, message, None)
+}
+
+pub fn publish_network_message_with_fork<E: EthSpec>(
+    network_tx: &UnboundedSender<NetworkMessage<E>>,
+    message: NetworkMessage<E>,
+    fork_digest: Option<[u8; 4]>,
+) -> Result<(), warp::Rejection> {
     network_tx
         .send(network::observe_publication(message, true))
         .map_err(|e| {
+            if let Some(fork_digest) = fork_digest {
+                network::refuse_pq_publications(&e.0, fork_digest);
+            }
             warp_utils::reject::custom_server_error(format!(
                 "unable to publish to network channel: {}",
                 e

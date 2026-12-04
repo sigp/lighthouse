@@ -4,7 +4,8 @@ use crate::produce_block::{
 use crate::task_spawner::{Priority, TaskSpawner};
 use crate::utils::{
     AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter, NotWhileSyncingFilter,
-    ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter, publish_network_message,
+    ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter,
+    publish_network_message_with_fork,
 };
 use crate::version::{V1, V2, V3, add_ssz_content_type_header, unsupported_version_rejection};
 use crate::{StateId, attester_duties, metrics, proposer_duties, ptc_duties, sync_committees};
@@ -1395,7 +1396,11 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
 
                     // Publish aggregate attestations to the libp2p network
                     if !messages.is_empty() {
-                        publish_network_message(&network_tx, NetworkMessage::Publish { messages })?;
+                        publish_network_message_with_fork(
+                            &network_tx,
+                            NetworkMessage::Publish { messages },
+                            pq_measurement::global().map(|_| chain.enr_fork_id().fork_digest),
+                        )?;
                     }
 
                     // Import aggregate attestations

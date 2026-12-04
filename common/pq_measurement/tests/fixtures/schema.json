@@ -1,16 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Ethereum telemetry 0.5 \u2014 PQ event family",
+  "title": "Ethereum telemetry 0.6 \u2014 PQ event family",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "eth.telemetry/0.5"
+      "const": "eth.telemetry/0.6"
     },
     "event_name": {
       "type": "string",
       "enum": [
         "pq.context",
         "pq.aggregate_received",
+        "pq.aggregate_receive_incomplete",
         "pq.aggregate_processed",
         "pq.aggregate_publication",
         "pq.validation_batch",
@@ -91,22 +92,66 @@
       "additionalProperties": false
     },
     "message": {
-      "type": "object",
-      "properties": {
-        "topic": {
-          "type": "string",
-          "minLength": 1
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "topic": {
+              "type": "string",
+              "minLength": 1
+            },
+            "transport": {
+              "const": "gossipsub"
+            },
+            "gossip_message_id": {
+              "type": "string",
+              "pattern": "^0x(?:[0-9a-f]{2})+(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "topic",
+            "transport",
+            "gossip_message_id"
+          ],
+          "additionalProperties": false
         },
-        "gossip_id": {
-          "type": "string",
-          "pattern": "^0x(?:[0-9a-f]{2})+$"
+        {
+          "type": "object",
+          "properties": {
+            "topic": {
+              "type": "string",
+              "minLength": 1
+            },
+            "transport": {
+              "const": "waggle"
+            },
+            "woof_header_root": {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$",
+              "minLength": 66,
+              "maxLength": 66
+            },
+            "slot": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "aggregator_index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "topic",
+            "transport",
+            "woof_header_root",
+            "slot",
+            "aggregator_index"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "topic",
-        "gossip_id"
-      ],
-      "additionalProperties": false
+      ]
     },
     "time": {
       "type": "object",
@@ -496,9 +541,17 @@
           "type": "string",
           "minLength": 1
         },
-        "gossip_id_algorithm": {
-          "type": "string",
-          "minLength": 1
+        "aggregate_transports": {
+          "type": "object",
+          "properties": {
+            "gossipsub": {
+              "$ref": "#/$defs/aggregate_transport"
+            },
+            "waggle": {
+              "$ref": "#/$defs/waggle_transport"
+            }
+          },
+          "additionalProperties": false
         },
         "instrumentation_revision": {
           "type": "string",
@@ -507,37 +560,6 @@
         "hooks": {
           "type": "object",
           "properties": {
-            "receipt": {
-              "type": "object",
-              "properties": {
-                "code_location": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "decompression": {
-                  "type": "string",
-                  "enum": [
-                    "before",
-                    "after",
-                    "unknown"
-                  ]
-                },
-                "deduplication": {
-                  "type": "string",
-                  "enum": [
-                    "before",
-                    "after",
-                    "unknown"
-                  ]
-                }
-              },
-              "required": [
-                "code_location",
-                "decompression",
-                "deduplication"
-              ],
-              "additionalProperties": false
-            },
             "validation_start": {
               "type": "string",
               "minLength": 1
@@ -547,10 +569,6 @@
               "minLength": 1
             },
             "usable": {
-              "type": "string",
-              "minLength": 1
-            },
-            "publish": {
               "type": "string",
               "minLength": 1
             },
@@ -590,11 +608,9 @@
             }
           },
           "required": [
-            "receipt",
             "validation_start",
             "validation_finish",
             "usable",
-            "publish",
             "backend_start",
             "backend_finish",
             "backend_scope",
@@ -626,10 +642,107 @@
         "hardware_ref",
         "metrics_node_ref",
         "schedule_ref",
-        "gossip_id_algorithm",
+        "aggregate_transports",
         "instrumentation_revision",
         "hooks",
         "unavailable"
+      ],
+      "additionalProperties": false
+    },
+    "aggregate_transport": {
+      "type": "object",
+      "properties": {
+        "identity_rule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receipt": {
+          "type": "object",
+          "properties": {
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            },
+            "decompression": {
+              "type": "string",
+              "enum": [
+                "before",
+                "after",
+                "unknown"
+              ]
+            },
+            "deduplication": {
+              "type": "string",
+              "enum": [
+                "before",
+                "after",
+                "unknown"
+              ]
+            }
+          },
+          "required": [
+            "code_location",
+            "decompression",
+            "deduplication"
+          ],
+          "additionalProperties": false
+        },
+        "incomplete_receive": {
+          "type": "object",
+          "properties": {
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "observed",
+                "not_exposed",
+                "not_applicable"
+              ]
+            },
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "coverage",
+            "code_location"
+          ],
+          "additionalProperties": false
+        },
+        "publish": {
+          "type": "object",
+          "properties": {
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            },
+            "acceptance": {
+              "type": "string",
+              "enum": [
+                "origin_admission",
+                "peer_queue",
+                "unknown",
+                "not_applicable"
+              ]
+            },
+            "origin_dispatch": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "code_location",
+            "acceptance",
+            "origin_dispatch"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "identity_rule",
+        "receipt",
+        "incomplete_receive",
+        "publish"
       ],
       "additionalProperties": false
     },
@@ -644,6 +757,15 @@
         },
         "received": {
           "$ref": "#/$defs/time"
+        },
+        "reconstruction_ready": {
+          "$ref": "#/$defs/observed_point"
+        },
+        "waggle_progress": {
+          "$ref": "#/$defs/waggle_progress"
+        },
+        "tracking": {
+          "$ref": "#/$defs/ref"
         }
       },
       "required": [
@@ -651,7 +773,190 @@
         "attempt",
         "received"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "message": {
+                "properties": {
+                  "transport": {
+                    "const": "waggle"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reconstruction_ready",
+              "tracking"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "reconstruction_ready"
+                  ]
+                },
+                {
+                  "required": [
+                    "tracking"
+                  ]
+                },
+                {
+                  "required": [
+                    "waggle_progress"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "aggregate_receive_incomplete": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/message"
+        },
+        "tracking": {
+          "$ref": "#/$defs/ref"
+        },
+        "terminal": {
+          "$ref": "#/$defs/time"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "failed",
+            "expired",
+            "cancelled"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "assembly_error",
+            "invalid",
+            "evicted",
+            "timeout",
+            "cancelled",
+            "other"
+          ]
+        },
+        "reconstruction_ready": {
+          "$ref": "#/$defs/receive_progress_point"
+        },
+        "waggle_progress": {
+          "$ref": "#/$defs/waggle_progress"
+        }
+      },
+      "required": [
+        "message",
+        "tracking",
+        "terminal",
+        "outcome",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "failed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "assembly_error",
+                  "invalid",
+                  "other"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "expired"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "evicted",
+                  "timeout",
+                  "other"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "cancelled"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "cancelled"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "message": {
+                "properties": {
+                  "transport": {
+                    "const": "waggle"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reconstruction_ready"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "reconstruction_ready"
+                  ]
+                },
+                {
+                  "required": [
+                    "waggle_progress"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "aggregate_processed": {
       "type": "object",
@@ -1366,12 +1671,20 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "transport": {
+                  "type": "string",
+                  "enum": [
+                    "gossipsub",
+                    "waggle"
+                  ]
+                },
                 "missing": {
                   "const": "not_created"
                 }
               },
               "required": [
                 "topic",
+                "transport",
                 "missing"
               ],
               "additionalProperties": false
@@ -1418,16 +1731,75 @@
           ]
         },
         "result": {
-          "$ref": "#/$defs/publication_result"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/publication_result"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "suppressed"
+                },
+                "stage": {
+                  "const": "network"
+                },
+                "at": {
+                  "$ref": "#/$defs/observed_point"
+                },
+                "reason": {
+                  "const": "stale"
+                }
+              },
+              "required": [
+                "outcome",
+                "stage",
+                "at",
+                "reason"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "failed"
+                },
+                "stage": {
+                  "const": "local"
+                },
+                "at": {
+                  "$ref": "#/$defs/observed_point"
+                },
+                "reason": {
+                  "const": "no_topic"
+                }
+              },
+              "required": [
+                "outcome",
+                "stage",
+                "at",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "closed": {
           "$ref": "#/$defs/closed"
+        },
+        "origin_dispatch": {
+          "$ref": "#/$defs/point"
+        },
+        "handoff_admission": {
+          "$ref": "#/$defs/admission"
         }
       },
       "required": [
         "message",
         "publication",
         "invoked",
+        "origin_dispatch",
         "metadata_status",
         "result",
         "closed"
@@ -1458,6 +1830,11 @@
             ],
             "properties": {
               "invoked": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              },
+              "origin_dispatch": {
                 "const": {
                   "missing": "not_reached"
                 }
@@ -1507,7 +1884,14 @@
           "then": {
             "required": [
               "handoff"
-            ]
+            ],
+            "properties": {
+              "origin_dispatch": {
+                "const": {
+                  "missing": "not_reached"
+                }
+              }
+            }
           }
         },
         {
@@ -1568,7 +1952,31 @@
             },
             "required": [
               "result"
-            ]
+            ],
+            "not": {
+              "properties": {
+                "result": {
+                  "properties": {
+                    "outcome": {
+                      "const": "accepted"
+                    }
+                  }
+                },
+                "origin_dispatch": {
+                  "properties": {
+                    "missing": {
+                      "enum": [
+                        "not_reached",
+                        "not_exposed"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "missing"
+                  ]
+                }
+              }
+            }
           },
           "then": {
             "properties": {
@@ -1673,6 +2081,54 @@
                   ]
                 }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "handoff_admission"
+            ]
+          },
+          "then": {
+            "required": [
+              "handoff"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "handoff_admission"
+            ],
+            "properties": {
+              "handoff_admission": {
+                "properties": {
+                  "outcome": {
+                    "const": "rejected"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "result": {
+                "required": [
+                  "stage"
+                ],
+                "properties": {
+                  "stage": {
+                    "const": "local"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "failed",
+                      "cancelled"
+                    ]
+                  }
+                }
+              }
             }
           }
         }
@@ -3146,6 +3602,279 @@
           "additionalProperties": false
         }
       ]
+    },
+    "waggle_transport": {
+      "type": "object",
+      "properties": {
+        "identity_rule": {
+          "const": "woof-aggregate-id-v1"
+        },
+        "receipt": {
+          "type": "object",
+          "properties": {
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            },
+            "decompression": {
+              "type": "string",
+              "enum": [
+                "before",
+                "after",
+                "unknown"
+              ]
+            },
+            "deduplication": {
+              "type": "string",
+              "enum": [
+                "before",
+                "after",
+                "unknown"
+              ]
+            }
+          },
+          "required": [
+            "code_location",
+            "decompression",
+            "deduplication"
+          ],
+          "additionalProperties": false
+        },
+        "incomplete_receive": {
+          "type": "object",
+          "properties": {
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "observed",
+                "not_exposed",
+                "not_applicable"
+              ]
+            },
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "coverage",
+            "code_location"
+          ],
+          "additionalProperties": false
+        },
+        "publish": {
+          "type": "object",
+          "properties": {
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            },
+            "acceptance": {
+              "type": "string",
+              "enum": [
+                "origin_admission",
+                "peer_queue",
+                "unknown",
+                "not_applicable"
+              ]
+            },
+            "origin_dispatch": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "code_location",
+            "acceptance",
+            "origin_dispatch"
+          ],
+          "additionalProperties": false
+        },
+        "reconstruction": {
+          "type": "object",
+          "properties": {
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "observed",
+                "not_exposed"
+              ]
+            },
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            },
+            "condition": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "coverage",
+            "code_location",
+            "condition"
+          ],
+          "additionalProperties": false
+        },
+        "piece_progress": {
+          "type": "object",
+          "properties": {
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "observed",
+                "not_exposed",
+                "disabled"
+              ]
+            },
+            "code_location": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sampling_policy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "format": {
+              "const": "woof_all_64_v1"
+            }
+          },
+          "required": [
+            "coverage",
+            "code_location",
+            "sampling_policy"
+          ],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "coverage": {
+                    "const": "observed"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "format"
+                ]
+              },
+              "else": {
+                "not": {
+                  "required": [
+                    "format"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "dissemination_policy": {
+          "$ref": "#/$defs/waggle_dissemination_policy"
+        }
+      },
+      "required": [
+        "identity_rule",
+        "receipt",
+        "incomplete_receive",
+        "publish",
+        "reconstruction",
+        "piece_progress",
+        "dissemination_policy"
+      ],
+      "additionalProperties": false
+    },
+    "receive_progress_point": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/time"
+        },
+        {
+          "const": {
+            "missing": "not_reached"
+          }
+        },
+        {
+          "const": {
+            "missing": "not_exposed"
+          }
+        }
+      ]
+    },
+    "waggle_progress": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": "woof_all_64_v1"
+        },
+        "header_ready": {
+          "$ref": "#/$defs/receive_progress_point"
+        },
+        "first_valid_piece": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/time"
+            },
+            {
+              "const": {
+                "missing": "not_reached"
+              }
+            }
+          ]
+        },
+        "piece_offsets_us": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "minItems": 64,
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "format",
+        "header_ready",
+        "first_valid_piece",
+        "piece_offsets_us"
+      ],
+      "additionalProperties": false
+    },
+    "waggle_dissemination_policy": {
+      "type": "object",
+      "properties": {
+        "push_phase_ms": {
+          "$ref": "#/$defs/waggle_policy_duration_ms"
+        },
+        "request_delay_ms": {
+          "$ref": "#/$defs/waggle_policy_duration_ms"
+        }
+      },
+      "required": [
+        "push_phase_ms",
+        "request_delay_ms"
+      ],
+      "additionalProperties": false
+    },
+    "waggle_policy_duration_ms": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        {
+          "const": {
+            "missing": "not_exposed"
+          }
+        },
+        {
+          "const": {
+            "missing": "not_applicable"
+          }
+        }
+      ]
     }
   },
   "allOf": [
@@ -3177,6 +3906,22 @@
         "properties": {
           "data": {
             "$ref": "#/$defs/aggregate_received"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "pq.aggregate_receive_incomplete"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/aggregate_receive_incomplete"
           }
         }
       }

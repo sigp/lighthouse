@@ -125,6 +125,9 @@ impl PqTraffic {
         let categories = self.categories.clone();
         move |direction, topic, bytes| {
             if let Some(collector) = &collector {
+                if matches!(direction, PayloadDirection::Outbound) {
+                    pq_measurement::gossip::observe_origin_dispatch();
+                }
                 collector.observe(
                     match direction {
                         PayloadDirection::Inbound => Direction::Rx,

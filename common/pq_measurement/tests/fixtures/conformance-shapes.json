@@ -1,11 +1,11 @@
 {
-  "schema_version": "eth.telemetry/0.5",
+  "schema_version": "eth.telemetry/0.6",
   "note": "Independent structural test records, not a joined event stream. Lifecycle cases remain in conformance-cases.json.",
   "valid": [
     {
       "name": "hybrid",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -93,7 +93,7 @@
     {
       "name": "raw_only_proposal",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -181,7 +181,7 @@
     {
       "name": "async_caller",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -275,7 +275,7 @@
     {
       "name": "intermediate_plan_call",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -358,7 +358,7 @@
     {
       "name": "final_plan_call",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -446,7 +446,7 @@
     {
       "name": "decode_failure",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -457,7 +457,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "attempt": {
             "process_id": "22222222-2222-4222-8222-222222222222",
@@ -504,7 +505,7 @@
     {
       "name": "queue_drop",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -515,7 +516,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "attempt": {
             "process_id": "22222222-2222-4222-8222-222222222222",
@@ -584,7 +586,7 @@
     {
       "name": "deferred_pool_failure",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -595,7 +597,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "attempt": {
             "process_id": "22222222-2222-4222-8222-222222222222",
@@ -671,7 +674,7 @@
     {
       "name": "publication_without_id",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_publication",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -682,7 +685,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "missing": "not_created"
+            "missing": "not_created",
+            "transport": "gossipsub"
           },
           "publication": {
             "process_id": "11111111-1111-4111-8111-111111111111",
@@ -741,6 +745,9 @@
               "mono_ns": "7201000000"
             },
             "cause": "resolved"
+          },
+          "origin_dispatch": {
+            "missing": "not_exposed"
           }
         },
         "service_name": "example-client-bn"
@@ -749,7 +756,7 @@
     {
       "name": "duplicate_suppression",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_publication",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -760,7 +767,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "publication": {
             "process_id": "11111111-1111-4111-8111-111111111111",
@@ -818,6 +826,9 @@
               "mono_ns": "7201000000"
             },
             "cause": "resolved"
+          },
+          "origin_dispatch": {
+            "missing": "not_exposed"
           }
         },
         "service_name": "example-client-bn"
@@ -826,7 +837,7 @@
     {
       "name": "verification_caller_scope",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -837,7 +848,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "attempt": {
             "process_id": "22222222-2222-4222-8222-222222222222",
@@ -914,7 +926,7 @@
     {
       "name": "retained_not_input",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1006,7 +1018,7 @@
     {
       "name": "native_failure",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1089,7 +1101,7 @@
     {
       "name": "reusable_without_duty",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1171,7 +1183,7 @@
     {
       "name": "proposal_raw_committee_call",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1239,7 +1251,7 @@
     {
       "name": "deferred_but_pool_available",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1250,7 +1262,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "attempt": {
             "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1327,7 +1340,7 @@
     {
       "name": "traffic_window",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_traffic",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1462,7 +1475,7 @@
     {
       "name": "submission_snapshot",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_admitted",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1511,7 +1524,7 @@
     {
       "name": "partial_traffic_bucket",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_traffic",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1645,7 +1658,7 @@
     {
       "name": "actual_shared_batch_api_one_member",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.validation_batch",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1688,7 +1701,7 @@
     {
       "name": "failed_shared_batch",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.validation_batch",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -1733,7 +1746,7 @@
     {
       "name": "empty_merge",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1821,7 +1834,7 @@
     {
       "name": "missing_raw_count",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1908,7 +1921,7 @@
     {
       "name": "missing_caller_finish",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -1997,7 +2010,7 @@
     {
       "name": "accepted_without_id",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_publication",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2008,7 +2021,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "missing": "not_created"
+            "missing": "not_created",
+            "transport": "gossipsub"
           },
           "publication": {
             "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2067,6 +2081,9 @@
               "mono_ns": "7201000000"
             },
             "cause": "resolved"
+          },
+          "origin_dispatch": {
+            "missing": "not_exposed"
           }
         },
         "service_name": "example-client-bn"
@@ -2075,7 +2092,7 @@
     {
       "name": "missing_verification_scope",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_processed",
         "node_id": "node-b",
         "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2086,7 +2103,8 @@
         "data": {
           "message": {
             "topic": "/eth2/12345678/beacon_aggregate_and_proof/ssz_snappy",
-            "gossip_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "transport": "gossipsub",
+            "gossip_message_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "attempt": {
             "process_id": "22222222-2222-4222-8222-222222222222",
@@ -2162,7 +2180,7 @@
     {
       "name": "proposal_without_duty_or_slot",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2244,7 +2262,7 @@
     {
       "name": "revision_without_duty",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_completed",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2327,7 +2345,7 @@
     {
       "name": "wrong_bucket_count",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_traffic",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2452,7 +2470,7 @@
     {
       "name": "wrong_bucket_width",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_traffic",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2587,7 +2605,7 @@
     {
       "name": "negative_traffic",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.aggregate_traffic",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",
@@ -2722,7 +2740,7 @@
     {
       "name": "missing_snapshot_pool",
       "record": {
-        "schema_version": "eth.telemetry/0.5",
+        "schema_version": "eth.telemetry/0.6",
         "event_name": "pq.operation_admitted",
         "node_id": "node-a",
         "process_id": "11111111-1111-4111-8111-111111111111",

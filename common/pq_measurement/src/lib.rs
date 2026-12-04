@@ -34,11 +34,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use url::Url;
 
-pub const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
+pub const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 16] = [
+pub const EVENT_NAMES: [&str; 17] = [
     "pq.context",
     "pq.aggregate_received",
+    "pq.aggregate_receive_incomplete",
     "pq.aggregate_processed",
     "pq.aggregate_publication",
     "pq.validation_batch",
