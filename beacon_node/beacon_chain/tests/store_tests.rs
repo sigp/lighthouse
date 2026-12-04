@@ -393,6 +393,70 @@ async fn light_client_updates_test() {
     assert_eq!(lc_updates.len(), 2);
 }
 
+/// An update whose attested header is in the previous sync committee period is not a candidate
+/// for the best update of the signature slot's period.
+#[tokio::test]
+async fn light_client_update_requires_attested_and_signature_slots_in_same_period() {
+    let spec = test_spec::<E>();
+    let Some(_) = spec.altair_fork_epoch else {
+        // No-op prior to Altair.
+        return;
+    };
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_period = E::slots_per_epoch() * u64::from(spec.epochs_per_sync_committee_period);
+
+    // Fill the first sync committee period, so the head is its last slot.
+    let slots: Vec<Slot> = (1..slots_per_period).map(Slot::new).collect();
+    harness
+        .add_attested_blocks_at_slots(harness.get_current_state(), &slots, &all_validators)
+        .await;
+    let last_slot = Slot::new(slots_per_period - 1);
+    let last_block_root = harness.chain.head_snapshot().beacon_block_root;
+    let parent_block_root = harness
+        .chain
+        .block_root_at_slot(last_slot - 1, WhenSlotSkipped::None)
+        .unwrap()
+        .unwrap();
+
+    // A block in the next period that attests to the last block of the first period.
+    let next_period = 1;
+    harness
+        .chain
+        .light_client_server_cache
+        .recompute_and_cache_updates(
+            store.clone(),
+            Slot::new(slots_per_period),
+            &last_block_root,
+            &SyncAggregate::new(),
+            &spec,
+        )
+        .unwrap();
+    assert!(
+        store
+            .get_light_client_update(next_period)
+            .unwrap()
+            .is_none()
+    );
+
+    // A block in the first period that attests to a block of the same period.
+    harness
+        .chain
+        .light_client_server_cache
+        .recompute_and_cache_updates(
+            store.clone(),
+            last_slot,
+            &parent_block_root,
+            &SyncAggregate::new(),
+            &spec,
+        )
+        .unwrap();
+    assert!(store.get_light_client_update(0).unwrap().is_some());
+}
+
 /// After a fork the finalized block is still from the previous fork. The finality update must
 /// carry that block as a header upgraded to the next fork.
 #[tokio::test]
