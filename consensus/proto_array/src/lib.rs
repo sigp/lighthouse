@@ -8,6 +8,7 @@ mod ssz_container;
 pub use crate::justified_balances::JustifiedBalances;
 pub use crate::proto_array::{
     InvalidationOperation, ParentPayloadStatus, calculate_committee_fraction,
+    head_weight_for_re_org,
 };
 pub use crate::proto_array_fork_choice::{
     Block, DoNotReOrg, ExecutionStatus, ExecutionVerdict, ForkChoiceNode, LatestMessage,

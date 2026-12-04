@@ -3,7 +3,7 @@ use crate::{
     error::Error,
     proto_array::{
         InvalidationOperation, Iter, NodeDelta, ParentPayloadStatus, ProtoArray, ProtoNode,
-        calculate_committee_fraction,
+        calculate_committee_fraction, head_weight_for_re_org,
     },
     ssz_container::SszContainer,
 };
@@ -605,6 +605,7 @@ impl ProtoArrayForkChoice {
             nodes: Vec::with_capacity(1),
             indices: HashMap::with_capacity(1),
             children: Vec::with_capacity(1),
+            equivocating_committee_weight: None,
         };
 
         let block = Block {
@@ -817,6 +818,12 @@ impl ProtoArrayForkChoice {
             .map_err(|e| format!("find_head failed: {:?}", e))
     }
 
+    /// Set the equivocating committee weight of `block_root`. Used only if `block_root` is the
+    /// boost parent.
+    pub fn set_equivocating_committee_weight(&mut self, block_root: Hash256, weight: u64) {
+        self.proto_array.equivocating_committee_weight = Some((block_root, weight));
+    }
+
     /// Get the block to propose on during `current_slot`.
     ///
     /// This function returns a *definitive* result which should be acted on.
@@ -824,6 +831,7 @@ impl ProtoArrayForkChoice {
         &self,
         current_slot: Slot,
         canonical_head: Hash256,
+        head_equivocating_committee_weight: u64,
         justified_balances: &JustifiedBalances,
         spec: &ChainSpec,
     ) -> Result<ProposerHeadInfo, ProposerHeadError<Error>> {
@@ -841,7 +849,8 @@ impl ProtoArrayForkChoice {
         }
 
         // Only re-org if the head's weight is less than the heads configured committee fraction.
-        let head_weight = info.head_node.weight();
+        let head_weight =
+            head_weight_for_re_org(&info.head_node, head_equivocating_committee_weight);
         let re_org_head_weight_threshold = info.re_org_head_weight_threshold;
         let weak_head = head_weight < re_org_head_weight_threshold;
         if !weak_head {
@@ -2560,5 +2569,219 @@ mod test_find_head {
             assert_eq!(fork_choice.get_weight(&checkpoint.root), Some(64));
             assert_eq!(fork_choice.balances, balances);
         }
+    }
+}
+
+#[cfg(test)]
+mod test_equivocating_committee_weight {
+    use super::*;
+    use fixed_bytes::FixedBytesExtended;
+    use types::MainnetEthSpec;
+
+    fn hash_from_index(i: usize) -> Hash256 {
+        Hash256::from_low_u64_be(i as u64 + 1)
+    }
+
+    fn genesis_checkpoint() -> Checkpoint {
+        Checkpoint {
+            epoch: Epoch::new(0),
+            root: hash_from_index(0),
+        }
+    }
+
+    fn gloas_fork_choice(spec: &ChainSpec) -> ProtoArrayForkChoice {
+        let shuffling_id = AttestationShufflingId::from_components(Epoch::new(0), Hash256::zero());
+        ProtoArrayForkChoice::new::<MainnetEthSpec>(
+            Slot::new(0),
+            Slot::new(0),
+            Hash256::zero(),
+            genesis_checkpoint(),
+            genesis_checkpoint(),
+            shuffling_id.clone(),
+            shuffling_id,
+            ExecutionStatus::Optimistic(ExecutionBlockHash::zero()),
+            Some(ExecutionBlockHash::zero()),
+            Some(ExecutionBlockHash::from_root(hash_from_index(0))),
+            0,
+            spec,
+        )
+        .unwrap()
+    }
+
+    fn add_block(
+        fork_choice: &mut ProtoArrayForkChoice,
+        slot: u64,
+        root: Hash256,
+        parent_root: Hash256,
+        proposer_index: u64,
+        spec: &ChainSpec,
+    ) {
+        let shuffling_id = AttestationShufflingId::from_components(Epoch::new(0), Hash256::zero());
+        let block = Block {
+            slot: Slot::new(slot),
+            root,
+            parent_root: Some(parent_root),
+            state_root: Hash256::zero(),
+            target_root: hash_from_index(0),
+            current_epoch_shuffling_id: shuffling_id.clone(),
+            next_epoch_shuffling_id: shuffling_id,
+            justified_checkpoint: genesis_checkpoint(),
+            finalized_checkpoint: genesis_checkpoint(),
+            execution_status: ExecutionStatus::Optimistic(ExecutionBlockHash::from_root(root)),
+            unrealized_justified_checkpoint: Some(genesis_checkpoint()),
+            unrealized_finalized_checkpoint: Some(genesis_checkpoint()),
+            execution_payload_parent_hash: Some(ExecutionBlockHash::from_root(hash_from_index(99))),
+            execution_payload_block_hash: Some(ExecutionBlockHash::from_root(root)),
+            proposer_index: Some(proposer_index),
+            payload_received: false,
+        };
+        fork_choice
+            .process_block::<MainnetEthSpec>(block, Slot::new(slot), spec, Duration::ZERO)
+            .unwrap();
+    }
+
+    fn find_head(
+        fork_choice: &mut ProtoArrayForkChoice,
+        justified_balances: &JustifiedBalances,
+        proposer_boost_root: Hash256,
+        current_slot: u64,
+        spec: &ChainSpec,
+    ) -> Hash256 {
+        fork_choice
+            .find_head::<MainnetEthSpec>(
+                genesis_checkpoint(),
+                genesis_checkpoint(),
+                justified_balances,
+                proposer_boost_root,
+                &BTreeSet::new(),
+                Slot::new(current_slot),
+                spec,
+            )
+            .unwrap()
+            .root()
+    }
+
+    #[test]
+    fn equivocating_committee_weight_prevents_reorg() {
+        let mut spec = MainnetEthSpec::default_spec();
+        spec.gloas_fork_epoch = Some(Epoch::new(0));
+
+        let genesis_root = hash_from_index(0);
+        let parent_root = hash_from_index(1);
+        let head_root = hash_from_index(2);
+
+        let mut fork_choice = gloas_fork_choice(&spec);
+        add_block(&mut fork_choice, 1, parent_root, genesis_root, 0, &spec);
+        add_block(&mut fork_choice, 2, head_root, parent_root, 0, &spec);
+
+        for validator in 0..2 {
+            fork_choice
+                .process_attestation(validator, parent_root, Slot::new(1), false)
+                .unwrap();
+        }
+
+        let justified_balances = JustifiedBalances::from_effective_balances(vec![32; 32]).unwrap();
+        assert_eq!(
+            find_head(
+                &mut fork_choice,
+                &justified_balances,
+                Hash256::zero(),
+                3,
+                &spec
+            ),
+            head_root
+        );
+
+        let info = fork_choice
+            .get_proposer_head::<MainnetEthSpec>(
+                Slot::new(3),
+                head_root,
+                0,
+                &justified_balances,
+                &spec,
+            )
+            .expect("head is weak with no equivocating committee weight");
+        assert_eq!(info.parent_node.root(), parent_root);
+
+        match fork_choice.get_proposer_head::<MainnetEthSpec>(
+            Slot::new(3),
+            head_root,
+            32,
+            &justified_balances,
+            &spec,
+        ) {
+            Err(ProposerHeadError::DoNotReOrg(DoNotReOrg::HeadNotWeak { head_weight, .. })) => {
+                assert_eq!(head_weight, 32);
+            }
+            other => panic!("expected HeadNotWeak, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn equivocating_committee_weight_prevents_boost_invalidation() {
+        let mut spec = MainnetEthSpec::default_spec();
+        spec.gloas_fork_epoch = Some(Epoch::new(0));
+
+        let genesis_root = hash_from_index(0);
+        let parent_root = hash_from_index(1);
+        let equivocating_root = hash_from_index(2);
+        let boosted_root = hash_from_index(3);
+        let competing_root = hash_from_index(4);
+
+        let mut fork_choice = gloas_fork_choice(&spec);
+        add_block(&mut fork_choice, 1, parent_root, genesis_root, 0, &spec);
+        add_block(
+            &mut fork_choice,
+            1,
+            equivocating_root,
+            genesis_root,
+            0,
+            &spec,
+        );
+        add_block(&mut fork_choice, 2, boosted_root, parent_root, 1, &spec);
+        add_block(&mut fork_choice, 2, competing_root, parent_root, 2, &spec);
+
+        fork_choice
+            .process_attestation(0, competing_root, Slot::new(2), false)
+            .unwrap();
+
+        let mut balances = vec![32; 32];
+        balances[0] = 4;
+        let justified_balances = JustifiedBalances::from_effective_balances(balances).unwrap();
+
+        assert_eq!(
+            find_head(
+                &mut fork_choice,
+                &justified_balances,
+                boosted_root,
+                2,
+                &spec
+            ),
+            competing_root
+        );
+
+        fork_choice.set_equivocating_committee_weight(equivocating_root, 32);
+        assert_eq!(
+            find_head(
+                &mut fork_choice,
+                &justified_balances,
+                boosted_root,
+                2,
+                &spec
+            ),
+            competing_root
+        );
+
+        fork_choice.set_equivocating_committee_weight(parent_root, 32);
+        assert_eq!(
+            find_head(
+                &mut fork_choice,
+                &justified_balances,
+                boosted_root,
+                2,
+                &spec
+            ),
+            boosted_root
+        );
     }
 }
