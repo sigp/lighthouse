@@ -583,6 +583,7 @@ mod tests {
                 builder_index: 42,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
+                omission_claims: None,
             },
             signature: Signature::empty(),
         };

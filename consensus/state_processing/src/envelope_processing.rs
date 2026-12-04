@@ -77,6 +77,12 @@ pub enum EnvelopeProcessingError {
         committed_bid: Hash256,
         envelope: Hash256,
     },
+    /// The envelope's omission claims do not match the bid's `omission_claims_root`. `None` on
+    /// either side means it is a Gloas bid or envelope, which has no omission claims.
+    OmissionClaimsRootMismatch {
+        committed_bid: Option<Hash256>,
+        envelope: Option<Hash256>,
+    },
     /// The envelope was deemed invalid by the execution engine.
     ExecutionInvalid,
 }
@@ -225,6 +231,18 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
         EnvelopeProcessingError::ExecutionRequestsRootMismatch {
             committed_bid: committed_bid.execution_requests_root(),
             envelope: execution_requests_root,
+        }
+    );
+
+    // [New in Heze:EIP7805] Verify the omission claims root matches the committed bid. A Gloas bid
+    // and envelope have no omission claims, so the variants must also match.
+    let committed_omission_claims_root = committed_bid.omission_claims_root().ok();
+    let envelope_omission_claims_root = envelope.omission_claims_root();
+    envelope_verify!(
+        committed_omission_claims_root == envelope_omission_claims_root,
+        EnvelopeProcessingError::OmissionClaimsRootMismatch {
+            committed_bid: committed_omission_claims_root,
+            envelope: envelope_omission_claims_root,
         }
     );
 

@@ -176,6 +176,7 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
      * New in Heze
      */
     type InclusionListCommitteeSize: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxOmissionClaims: Unsigned + Clone + Sync + Send + Debug + PartialEq;
 
     fn default_spec() -> ChainSpec;
 
@@ -473,6 +474,11 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     fn inclusion_list_committee_size() -> usize {
         Self::InclusionListCommitteeSize::to_usize()
     }
+
+    /// Returns the `MAX_OMISSION_CLAIMS` constant for this specification.
+    fn max_omission_claims() -> usize {
+        Self::MaxOmissionClaims::to_usize()
+    }
 }
 
 /// Sets each typenum type from its preset const (the values are in `spec.rs`).
@@ -541,6 +547,7 @@ macro_rules! preset_types {
             U<{ $spec::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
         type MaxBuilderExitRequestsPerPayload = U<{ $spec::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD }>;
         type InclusionListCommitteeSize = U<{ $spec::INCLUSION_LIST_COMMITTEE_SIZE }>;
+        type MaxOmissionClaims = U<{ $spec::MAX_OMISSION_CLAIMS }>;
     };
 }
 
@@ -573,7 +580,7 @@ impl EthSpec for MainnetEthSpec {
     }
 
     fn max_signed_execution_payload_bid_size_heze() -> usize {
-        196934
+        196966
     }
 
     fn max_signed_inclusion_list_size() -> usize {
@@ -610,7 +617,7 @@ impl EthSpec for MinimalEthSpec {
     }
 
     fn max_signed_execution_payload_bid_size_heze() -> usize {
-        196934
+        196966
     }
 
     fn max_signed_inclusion_list_size() -> usize {
@@ -647,7 +654,7 @@ impl EthSpec for GnosisEthSpec {
     }
 
     fn max_signed_execution_payload_bid_size_heze() -> usize {
-        196934
+        196966
     }
 
     fn max_signed_inclusion_list_size() -> usize {

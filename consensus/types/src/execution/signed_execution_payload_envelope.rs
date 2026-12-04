@@ -1,8 +1,8 @@
 use crate::{
     Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
     ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadGloas, ExecutionRequestsGloas,
-    Fork, ForkName, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
-    Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    Fork, ForkName, Hash256, OmissionClaims, ProgressiveTransactions, ProgressiveWithdrawals,
+    SignedRoot, Slot, Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 use bls::{PublicKey, Signature};
 use context_deserialize::context_deserialize;
@@ -234,7 +234,11 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 ///
 /// The execution payload body is stored separately and can be pruned after finalization. The
 /// summary retains enough information to reconstruct the envelope from a body returned by the EL.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+///
+/// Like the envelope, the summary of a Heze envelope appends its `omission_claims`, and decoding
+/// picks the variant from the length of the fixed part, so Gloas summaries stay readable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound = "E: EthSpec")]
 pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub payload_header: ExecutionPayloadHeaderGloas<E>,
     pub execution_requests: ExecutionRequestsGloas<E>,
@@ -242,6 +246,99 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub beacon_block_root: Hash256,
     pub parent_beacon_block_root: Hash256,
     pub signature: Signature,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omission_claims: Option<OmissionClaims<E>>,
+}
+
+/// Length of the fixed part of a Gloas summary: two offsets, `builder_index`, two roots and the
+/// signature.
+const SUMMARY_GLOAS_FIXED_LEN: usize = 2 * ssz::BYTES_PER_LENGTH_OFFSET + 8 + 32 + 32 + 96;
+/// Length of the fixed part of a Heze summary, which adds the `omission_claims` offset.
+const SUMMARY_HEZE_FIXED_LEN: usize = SUMMARY_GLOAS_FIXED_LEN + ssz::BYTES_PER_LENGTH_OFFSET;
+
+impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
+    fn fixed_len(&self) -> usize {
+        if self.omission_claims.is_some() {
+            SUMMARY_HEZE_FIXED_LEN
+        } else {
+            SUMMARY_GLOAS_FIXED_LEN
+        }
+    }
+}
+
+impl<E: EthSpec> Encode for SignedExecutionPayloadEnvelopeSummary<E> {
+    fn is_ssz_fixed_len() -> bool {
+        false
+    }
+
+    fn ssz_bytes_len(&self) -> usize {
+        self.fixed_len()
+            .saturating_add(self.payload_header.ssz_bytes_len())
+            .saturating_add(self.execution_requests.ssz_bytes_len())
+            .saturating_add(
+                self.omission_claims
+                    .as_ref()
+                    .map_or(0, |claims| claims.ssz_bytes_len()),
+            )
+    }
+
+    fn ssz_append(&self, buf: &mut Vec<u8>) {
+        let mut encoder = ssz::SszEncoder::container(buf, self.fixed_len());
+        encoder.append(&self.payload_header);
+        encoder.append(&self.execution_requests);
+        encoder.append(&self.builder_index);
+        encoder.append(&self.beacon_block_root);
+        encoder.append(&self.parent_beacon_block_root);
+        encoder.append(&self.signature);
+        if let Some(omission_claims) = &self.omission_claims {
+            encoder.append(omission_claims);
+        }
+        encoder.finalize();
+    }
+}
+
+impl<E: EthSpec> ssz::Decode for SignedExecutionPayloadEnvelopeSummary<E> {
+    fn is_ssz_fixed_len() -> bool {
+        false
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
+        let is_heze = match ssz::read_offset(bytes)? {
+            SUMMARY_GLOAS_FIXED_LEN => false,
+            SUMMARY_HEZE_FIXED_LEN => true,
+            offset => {
+                return Err(ssz::DecodeError::BytesInvalid(format!(
+                    "invalid SignedExecutionPayloadEnvelopeSummary fixed length: {offset}"
+                )));
+            }
+        };
+
+        let mut builder = ssz::SszDecoderBuilder::new(bytes);
+        builder.register_type::<ExecutionPayloadHeaderGloas<E>>()?;
+        builder.register_type::<ExecutionRequestsGloas<E>>()?;
+        builder.register_type::<u64>()?;
+        builder.register_type::<Hash256>()?;
+        builder.register_type::<Hash256>()?;
+        builder.register_type::<Signature>()?;
+        if is_heze {
+            builder.register_type::<OmissionClaims<E>>()?;
+        }
+        let mut decoder = builder.build()?;
+
+        Ok(Self {
+            payload_header: decoder.decode_next()?,
+            execution_requests: decoder.decode_next()?,
+            builder_index: decoder.decode_next()?,
+            beacon_block_root: decoder.decode_next()?,
+            parent_beacon_block_root: decoder.decode_next()?,
+            signature: decoder.decode_next()?,
+            omission_claims: if is_heze {
+                Some(decoder.decode_next()?)
+            } else {
+                None
+            },
+        })
+    }
 }
 
 impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
@@ -255,6 +352,7 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
             beacon_block_root: envelope.message.beacon_block_root,
             parent_beacon_block_root: envelope.message.parent_beacon_block_root,
             signature: envelope.signature.clone(),
+            omission_claims: envelope.message.omission_claims.clone(),
         }
     }
 }
@@ -284,6 +382,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
                 builder_index: self.builder_index,
                 beacon_block_root: self.beacon_block_root,
                 parent_beacon_block_root: self.parent_beacon_block_root,
+                omission_claims: self.omission_claims,
             },
             signature: self.signature,
         }

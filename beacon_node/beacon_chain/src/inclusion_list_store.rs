@@ -7,11 +7,12 @@
 //! against.
 
 use crate::inclusion_list_verification::gossip_verified_inclusion_list::GossipVerifiedInclusionList;
-use ssz_types::{BitVector, ProgressiveVariableList};
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use tree_hash::TreeHash;
-use types::{ChainSpec, EthSpec, Hash256, InclusionListCommittee, SignedInclusionList, Slot};
+use types::{
+    ChainSpec, EthSpec, Hash256, InclusionListBits, InclusionListCommittee, InclusionLists,
+    ProgressiveTransactions, SignedInclusionList, Slot,
+};
 
 /// The shuffling `dependent_root` an inclusion list was produced against.
 pub type DependentRoot = Hash256;
@@ -60,6 +61,25 @@ pub struct InclusionListStore<E: EthSpec> {
     /// envelope reads the slot `S-1` lists, and might not be processed until the clock is at `S+1`.
     slots_retained: u64,
     _phantom: PhantomData<E>,
+}
+
+/// One empty inclusion list per inclusion list committee member, as sent to the execution engine
+/// when no inclusion lists are known.
+pub fn empty_inclusion_lists<E: EthSpec>() -> InclusionLists {
+    vec![ProgressiveTransactions::empty(); E::inclusion_list_committee_size()]
+}
+
+/// Returns whether `bits` is inclusive of `local`: every bit set in `local` is also set in `bits`.
+pub fn inclusion_list_bits_are_inclusive<E: EthSpec>(
+    local: &InclusionListBits<E>,
+    bits: &InclusionListBits<E>,
+) -> Result<bool, Error> {
+    for i in 0..local.len() {
+        if local.get(i)? && !bits.get(i)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl<E: EthSpec> InclusionListStore<E> {
@@ -170,38 +190,36 @@ impl<E: EthSpec> InclusionListStore<E> {
             .collect()
     }
 
-    /// The union of transactions from all valid, non-equivocating inclusion lists for
-    /// `(slot, dependent_root)`, deduplicated. Timely-filtered when `only_timely` is set.
-    pub fn get_inclusion_list_transactions(
+    /// The inclusion lists stored for `(slot, dependent_root)`, one per member of `il_committee`
+    /// in committee order, per the spec's `get_inclusion_lists`.
+    ///
+    /// A member with no stored inclusion list, an equivocator, or (when `only_timely`) a member
+    /// whose inclusion list was untimely gets an empty element.
+    pub fn get_inclusion_lists(
         &self,
+        il_committee: &InclusionListCommittee<E>,
         slot: Slot,
         dependent_root: DependentRoot,
         only_timely: bool,
-    ) -> Vec<ProgressiveVariableList<u8>> {
-        let Some(entry) = self.slots.get(&slot) else {
-            return Vec::new();
-        };
-        let Some(stored) = entry.by_dependent_root.get(&dependent_root) else {
-            return Vec::new();
-        };
-        let equivocators = entry.equivocators.get(&dependent_root);
+    ) -> InclusionLists {
+        let entry = self.slots.get(&slot);
+        let stored = entry.and_then(|entry| entry.by_dependent_root.get(&dependent_root));
+        let equivocators = entry.and_then(|entry| entry.equivocators.get(&dependent_root));
 
-        let mut seen = HashSet::new();
-        let mut transactions = Vec::new();
-        for (validator, (il, is_timely)) in stored.iter() {
-            if only_timely && !is_timely {
-                continue;
-            }
-            if equivocators.is_some_and(|set| set.contains(validator)) {
-                continue;
-            }
-            for tx in il.message.transactions.iter() {
-                if seen.insert(tx.tree_hash_root()) {
-                    transactions.push(tx.clone());
+        il_committee
+            .iter()
+            .map(|validator| {
+                let Some((il, is_timely)) = stored.and_then(|stored| stored.get(validator)) else {
+                    return ProgressiveTransactions::empty();
+                };
+                if equivocators.is_some_and(|set| set.contains(validator))
+                    || (only_timely && !is_timely)
+                {
+                    return ProgressiveTransactions::empty();
                 }
-            }
-        }
-        transactions
+                il.message.transactions.clone()
+            })
+            .collect()
     }
 
     /// The committee bits for `(slot, dependent_root)`: bit `i` is set iff `il_committee[i]`
@@ -215,10 +233,10 @@ impl<E: EthSpec> InclusionListStore<E> {
         dependent_root: DependentRoot,
         il_committee: &InclusionListCommittee<E>,
         only_timely: bool,
-    ) -> Result<BitVector<E::InclusionListCommitteeSize>, Error> {
+    ) -> Result<InclusionListBits<E>, Error> {
         let submitted = self.submitted_validators(slot, dependent_root, only_timely);
 
-        let mut bits = BitVector::new();
+        let mut bits = InclusionListBits::<E>::new();
         for (i, validator) in il_committee.iter().enumerate() {
             if submitted.contains(validator) {
                 bits.set(i, true)?;
@@ -234,17 +252,19 @@ impl<E: EthSpec> InclusionListStore<E> {
         slot: Slot,
         dependent_root: DependentRoot,
         il_committee: &InclusionListCommittee<E>,
-        bits: &BitVector<E::InclusionListCommitteeSize>,
+        bits: &InclusionListBits<E>,
         only_timely: bool,
     ) -> Result<bool, Error> {
         let local =
             self.get_inclusion_list_bits(slot, dependent_root, il_committee, only_timely)?;
-        for i in 0..local.len() {
-            if local.get(i)? && !bits.get(i)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        inclusion_list_bits_are_inclusive::<E>(&local, bits)
+    }
+
+    /// Whether any inclusion list is stored for `(slot, dependent_root)`.
+    pub fn has_inclusion_lists(&self, slot: Slot, dependent_root: DependentRoot) -> bool {
+        self.slots
+            .get(&slot)
+            .is_some_and(|entry| entry.by_dependent_root.contains_key(&dependent_root))
     }
 
     /// The stored signed inclusion lists for the given `validators`, used to serve
@@ -392,18 +412,63 @@ mod tests {
         assert!(store.seen_twice(Slot::new(10), root(1), 1));
     }
 
+    /// The committee used by the read tests: validators `0..16` in order, so a validator's
+    /// committee position is its index.
+    fn committee() -> InclusionListCommittee<E> {
+        FixedVector::new((0..16).collect()).unwrap()
+    }
+
+    /// The number of transactions across the inclusion lists stored for `(slot, dr)`.
+    fn transaction_count(
+        store: &InclusionListStore<E>,
+        slot: u64,
+        dr: Hash256,
+        only_timely: bool,
+    ) -> usize {
+        store
+            .get_inclusion_lists(&committee(), Slot::new(slot), dr, only_timely)
+            .iter()
+            .map(|inclusion_list| inclusion_list.len())
+            .sum()
+    }
+
     #[test]
-    fn transactions_are_deduplicated_and_timely_filtered() {
+    fn inclusion_lists_are_in_committee_order_and_timely_filtered() {
         let mut store = new_store();
         let dr = root(1);
         store.process_inclusion_list(verified(signed_il(10, 1, dr, &[0xaa, 0xbb]), true));
         store.process_inclusion_list(verified(signed_il(10, 2, dr, &[0xbb, 0xcc]), false));
 
-        let all = store.get_inclusion_list_transactions(Slot::new(10), dr, false);
-        assert_eq!(all.len(), 3);
+        // Duplicate transactions across inclusion lists are kept.
+        let all = store.get_inclusion_lists(&committee(), Slot::new(10), dr, false);
+        assert_eq!(all.len(), 16);
+        assert_eq!(all[1].to_vec(), vec![tx(0xaa), tx(0xbb)]);
+        assert_eq!(all[2].to_vec(), vec![tx(0xbb), tx(0xcc)]);
+        assert!(
+            all.iter()
+                .enumerate()
+                .all(|(i, inclusion_list)| i == 1 || i == 2 || inclusion_list.is_empty())
+        );
 
-        let timely = store.get_inclusion_list_transactions(Slot::new(10), dr, true);
-        assert_eq!(timely.len(), 2);
+        // The untimely inclusion list is an empty element.
+        let timely = store.get_inclusion_lists(&committee(), Slot::new(10), dr, true);
+        assert_eq!(timely.len(), 16);
+        assert_eq!(timely[1].to_vec(), vec![tx(0xaa), tx(0xbb)]);
+        assert!(timely[2].is_empty());
+    }
+
+    #[test]
+    fn inclusion_lists_follow_the_committee_order() {
+        let mut store = new_store();
+        let dr = root(1);
+        store.process_inclusion_list(verified(signed_il(10, 5, dr, &[0xaa]), true));
+        store.process_inclusion_list(verified(signed_il(10, 9, dr, &[0xbb]), true));
+
+        let reversed: InclusionListCommittee<E> =
+            FixedVector::new((0..16).rev().collect()).unwrap();
+        let lists = store.get_inclusion_lists(&reversed, Slot::new(10), dr, true);
+        assert_eq!(lists[15 - 5].to_vec(), vec![tx(0xaa)]);
+        assert_eq!(lists[15 - 9].to_vec(), vec![tx(0xbb)]);
     }
 
     #[test]
@@ -412,11 +477,7 @@ mod tests {
         let dr = root(1);
         store.process_inclusion_list(verified(signed_il(10, 1, dr, &[0xaa]), true));
         store.process_inclusion_list(verified(signed_il(10, 1, dr, &[0xbb]), true));
-        assert!(
-            store
-                .get_inclusion_list_transactions(Slot::new(10), dr, false)
-                .is_empty()
-        );
+        assert_eq!(transaction_count(&store, 10, dr, false), 0);
     }
 
     #[test]
@@ -465,12 +526,7 @@ mod tests {
         );
 
         for dr in [root(1), root(2)] {
-            assert_eq!(
-                store
-                    .get_inclusion_list_transactions(Slot::new(10), dr, false)
-                    .len(),
-                1
-            );
+            assert_eq!(transaction_count(&store, 10, dr, false), 1);
         }
 
         // Each dependent root is counted separately.
@@ -499,18 +555,10 @@ mod tests {
         store.process_inclusion_list(verified(signed_il(12, 1, dr, &[0xbb]), true));
 
         store.prune(Slot::new(12));
-        assert!(
-            !store
-                .get_inclusion_list_transactions(Slot::new(10), dr, false)
-                .is_empty()
-        );
+        assert_ne!(transaction_count(&store, 10, dr, false), 0);
 
         store.prune(Slot::new(13));
-        assert!(
-            store
-                .get_inclusion_list_transactions(Slot::new(10), dr, false)
-                .is_empty()
-        );
+        assert_eq!(transaction_count(&store, 10, dr, false), 0);
     }
 
     /// A devnet may raise `MIN_SLOTS_FOR_INCLUSION_LISTS_REQUESTS`, which must widen the window.
@@ -523,18 +571,10 @@ mod tests {
         store.process_inclusion_list(verified(signed_il(10, 1, dr, &[0xaa]), true));
 
         store.prune(Slot::new(15));
-        assert!(
-            !store
-                .get_inclusion_list_transactions(Slot::new(10), dr, false)
-                .is_empty()
-        );
+        assert_ne!(transaction_count(&store, 10, dr, false), 0);
 
         store.prune(Slot::new(16));
-        assert!(
-            store
-                .get_inclusion_list_transactions(Slot::new(10), dr, false)
-                .is_empty()
-        );
+        assert_eq!(transaction_count(&store, 10, dr, false), 0);
     }
 
     #[test]

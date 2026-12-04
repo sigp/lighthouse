@@ -58,6 +58,7 @@ pub const DEFAULT_ENGINE_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     get_payload_v4: true,
     get_payload_v5: true,
     get_payload_v6: true,
+    get_payload_v7: true,
     get_client_version_v1: true,
     get_blobs_v2: true,
     // The mock server has no `engine_getBlobsV3` handler, so it must not advertise it: nodes
@@ -167,6 +168,7 @@ impl<E: EthSpec> MockServer<E> {
             previous_request: <_>::default(),
             preloaded_responses,
             static_new_payload_response: <_>::default(),
+            new_payload_inclusion_list_satisfied: Arc::new(Mutex::new(true)),
             static_forkchoice_updated_response: <_>::default(),
             hook: <_>::default(),
             new_payload_statuses: <_>::default(),
@@ -264,6 +266,10 @@ impl<E: EthSpec> MockServer<E> {
 
     pub fn set_new_payload_response(&self, response: StaticNewPayloadResponse) {
         *self.ctx.static_new_payload_response.lock() = Some(response)
+    }
+
+    pub fn set_new_payload_inclusion_list_satisfied(&self, satisfied: bool) {
+        *self.ctx.new_payload_inclusion_list_satisfied.lock() = satisfied;
     }
 
     pub fn set_forkchoice_updated_response(&self, status: PayloadStatusV1) {
@@ -535,6 +541,8 @@ pub struct Context<E: EthSpec> {
     pub preloaded_responses: Arc<Mutex<Vec<serde_json::Value>>>,
     pub previous_request: Arc<Mutex<Option<serde_json::Value>>>,
     pub static_new_payload_response: Arc<Mutex<Option<StaticNewPayloadResponse>>>,
+    /// `inclusionListSatisfied` for VALID `engine_newPayloadV6` responses that don't set it.
+    pub new_payload_inclusion_list_satisfied: Arc<Mutex<bool>>,
     pub static_forkchoice_updated_response: Arc<Mutex<Option<PayloadStatusV1>>>,
     pub hook: Arc<Mutex<Hook>>,
 

@@ -6,8 +6,8 @@ use crate::http::{
     ENGINE_GET_INCLUSION_LIST_V1, ENGINE_GET_PAYLOAD_BODIES_BY_HASH_V1,
     ENGINE_GET_PAYLOAD_BODIES_BY_HASH_V2, ENGINE_GET_PAYLOAD_V1, ENGINE_GET_PAYLOAD_V2,
     ENGINE_GET_PAYLOAD_V3, ENGINE_GET_PAYLOAD_V4, ENGINE_GET_PAYLOAD_V5, ENGINE_GET_PAYLOAD_V6,
-    ENGINE_NEW_PAYLOAD_V1, ENGINE_NEW_PAYLOAD_V2, ENGINE_NEW_PAYLOAD_V3, ENGINE_NEW_PAYLOAD_V4,
-    ENGINE_NEW_PAYLOAD_V5, ENGINE_NEW_PAYLOAD_V6,
+    ENGINE_GET_PAYLOAD_V7, ENGINE_NEW_PAYLOAD_V1, ENGINE_NEW_PAYLOAD_V2, ENGINE_NEW_PAYLOAD_V3,
+    ENGINE_NEW_PAYLOAD_V4, ENGINE_NEW_PAYLOAD_V5, ENGINE_NEW_PAYLOAD_V6,
 };
 use eth2::types::{
     BlobsBundle, SsePayloadAttributes, SsePayloadAttributesV1, SsePayloadAttributesV2,
@@ -28,7 +28,8 @@ pub use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionRequests, KzgProofs, ProgressiveTransactions, ProgressiveWithdrawals,
+    ExecutionRequests, InclusionLists, KzgProofs, OmissionClaims, ProgressiveTransactions,
+    ProgressiveWithdrawals,
 };
 use types::{GRAFFITI_BYTES_LEN, Graffiti};
 
@@ -181,7 +182,7 @@ pub struct PayloadAttributes {
     #[superstruct(only(V4, V5), partial_getter(copy))]
     pub target_gas_limit: u64,
     #[superstruct(only(V5))]
-    pub inclusion_list_transactions: ProgressiveTransactions,
+    pub inclusion_lists: InclusionLists,
 }
 
 impl PayloadAttributes {
@@ -194,21 +195,21 @@ impl PayloadAttributes {
         parent_beacon_block_root: Option<Hash256>,
         slot_number: Option<u64>,
         target_gas_limit: Option<u64>,
-        inclusion_list_transactions: Option<ProgressiveTransactions>,
+        inclusion_lists: Option<InclusionLists>,
     ) -> Self {
         match (
             withdrawals,
             parent_beacon_block_root,
             slot_number,
             target_gas_limit,
-            inclusion_list_transactions,
+            inclusion_lists,
         ) {
             (
                 Some(withdrawals),
                 Some(parent_beacon_block_root),
                 Some(slot_number),
                 Some(target_gas_limit),
-                Some(inclusion_list_transactions),
+                Some(inclusion_lists),
             ) => PayloadAttributes::V5(PayloadAttributesV5 {
                 timestamp,
                 prev_randao,
@@ -217,7 +218,7 @@ impl PayloadAttributes {
                 parent_beacon_block_root,
                 slot_number,
                 target_gas_limit,
-                inclusion_list_transactions,
+                inclusion_lists,
             }),
             (
                 Some(withdrawals),
@@ -318,7 +319,7 @@ impl From<PayloadAttributes> for SsePayloadAttributes {
                 parent_beacon_block_root,
                 slot_number: _,
                 target_gas_limit: _,
-                inclusion_list_transactions: _,
+                inclusion_lists: _,
             }) => Self::V3(SsePayloadAttributesV3 {
                 timestamp,
                 prev_randao,
@@ -389,6 +390,9 @@ pub struct GetPayloadResponse<E: EthSpec> {
     pub requests: types::ExecutionRequestsElectra<E>,
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
     pub requests: types::ExecutionRequestsGloas<E>,
+    // [New in Heze:EIP7805]
+    #[superstruct(only(Heze))]
+    pub omission_claims: OmissionClaims<E>,
 }
 
 impl<E: EthSpec> GetPayloadResponse<E> {
@@ -667,6 +671,7 @@ pub struct EngineCapabilities {
     pub get_payload_v4: bool,
     pub get_payload_v5: bool,
     pub get_payload_v6: bool,
+    pub get_payload_v7: bool,
     pub get_client_version_v1: bool,
     pub get_blobs_v2: bool,
     pub get_blobs_v3: bool,
@@ -733,6 +738,9 @@ impl EngineCapabilities {
         }
         if self.get_payload_v6 {
             response.push(ENGINE_GET_PAYLOAD_V6);
+        }
+        if self.get_payload_v7 {
+            response.push(ENGINE_GET_PAYLOAD_V7);
         }
         if self.get_client_version_v1 {
             response.push(ENGINE_GET_CLIENT_VERSION_V1);

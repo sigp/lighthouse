@@ -87,6 +87,7 @@ mod tests {
                 builder_index,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::ZERO,
+                omission_claims: None,
             },
             signature: Signature::empty(),
         };

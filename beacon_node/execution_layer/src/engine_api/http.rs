@@ -49,6 +49,7 @@ pub const ENGINE_GET_PAYLOAD_V3: &str = "engine_getPayloadV3";
 pub const ENGINE_GET_PAYLOAD_V4: &str = "engine_getPayloadV4";
 pub const ENGINE_GET_PAYLOAD_V5: &str = "engine_getPayloadV5";
 pub const ENGINE_GET_PAYLOAD_V6: &str = "engine_getPayloadV6";
+pub const ENGINE_GET_PAYLOAD_V7: &str = "engine_getPayloadV7";
 pub const ENGINE_GET_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub const ENGINE_FORKCHOICE_UPDATED_V1: &str = "engine_forkchoiceUpdatedV1";
@@ -95,6 +96,7 @@ pub static LIGHTHOUSE_CAPABILITIES: &[&str] = &[
     ENGINE_GET_PAYLOAD_V4,
     ENGINE_GET_PAYLOAD_V5,
     ENGINE_GET_PAYLOAD_V6,
+    ENGINE_GET_PAYLOAD_V7,
     ENGINE_FORKCHOICE_UPDATED_V1,
     ENGINE_FORKCHOICE_UPDATED_V2,
     ENGINE_FORKCHOICE_UPDATED_V3,
@@ -953,7 +955,7 @@ impl HttpJsonRpc {
         new_payload_request_heze: NewPayloadRequestHeze<'_, E>,
     ) -> Result<PayloadStatusV1, Error> {
         let params = json!([
-            JsonExecutionPayload::Heze(
+            JsonExecutionPayload::Gloas(
                 new_payload_request_heze
                     .execution_payload
                     .clone()
@@ -963,7 +965,17 @@ impl HttpJsonRpc {
             new_payload_request_heze.parent_beacon_block_root,
             types::ExecutionRequestsRef::Gloas(new_payload_request_heze.execution_requests)
                 .get_execution_requests_list(),
-            JsonInclusionListV1(new_payload_request_heze.inclusion_list_transactions),
+            new_payload_request_heze
+                .inclusion_lists
+                .into_iter()
+                .map(JsonInclusionListV1)
+                .collect::<Vec<_>>(),
+            new_payload_request_heze
+                .omission_claims
+                .iter()
+                .copied()
+                .map(JsonOmissionClaimV1::from)
+                .collect::<Vec<_>>(),
         ]);
         let response: JsonPayloadStatusV2 = self
             .rpc_request(
@@ -1126,9 +1138,7 @@ impl HttpJsonRpc {
         let params = json!([JsonPayloadIdRequest::from(payload_id)]);
 
         match fork_name {
-            // TODO(heze): deliberately reusing the Gloas response containers while the Heze
-            // payload is identical to the Gloas one. Switch to the Heze types if it diverges
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas => {
                 let response: JsonGetPayloadResponseGloas<E> = self
                     .rpc_request(
                         ENGINE_GET_PAYLOAD_V6,
@@ -1142,6 +1152,33 @@ impl HttpJsonRpc {
             }
             _ => Err(Error::UnsupportedForkVariant(format!(
                 "called get_payload_v6 with {}",
+                fork_name
+            ))),
+        }
+    }
+
+    pub async fn get_payload_v7<E: EthSpec>(
+        &self,
+        fork_name: ForkName,
+        payload_id: PayloadId,
+    ) -> Result<GetPayloadResponse<E>, Error> {
+        let params = json!([JsonPayloadIdRequest::from(payload_id)]);
+
+        match fork_name {
+            ForkName::Heze => {
+                let response: JsonGetPayloadResponseHeze<E> = self
+                    .rpc_request(
+                        ENGINE_GET_PAYLOAD_V7,
+                        params,
+                        ENGINE_GET_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+                    )
+                    .await?;
+                JsonGetPayloadResponse::Heze(response)
+                    .try_into()
+                    .map_err(Error::BadResponse)
+            }
+            _ => Err(Error::UnsupportedForkVariant(format!(
+                "called get_payload_v7 with {}",
                 fork_name
             ))),
         }
@@ -1360,6 +1397,7 @@ impl HttpJsonRpc {
             get_payload_v4: capabilities.contains(ENGINE_GET_PAYLOAD_V4),
             get_payload_v5: capabilities.contains(ENGINE_GET_PAYLOAD_V5),
             get_payload_v6: capabilities.contains(ENGINE_GET_PAYLOAD_V6),
+            get_payload_v7: capabilities.contains(ENGINE_GET_PAYLOAD_V7),
             get_client_version_v1: capabilities.contains(ENGINE_GET_CLIENT_VERSION_V1),
             get_blobs_v2: capabilities.contains(ENGINE_GET_BLOBS_V2),
             get_blobs_v3: capabilities.contains(ENGINE_GET_BLOBS_V3),
@@ -1560,11 +1598,18 @@ impl HttpJsonRpc {
                     Err(Error::RequiredMethodUnsupported("engine_getPayloadv5"))
                 }
             }
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas => {
                 if engine_capabilities.get_payload_v6 {
                     self.get_payload_v6(fork_name, payload_id).await
                 } else {
                     Err(Error::RequiredMethodUnsupported("engine_getPayloadV6"))
+                }
+            }
+            ForkName::Heze => {
+                if engine_capabilities.get_payload_v7 {
+                    self.get_payload_v7(fork_name, payload_id).await
+                } else {
+                    Err(Error::RequiredMethodUnsupported("engine_getPayloadV7"))
                 }
             }
             ForkName::Base | ForkName::Altair => Err(Error::UnsupportedForkVariant(format!(
@@ -2048,10 +2093,13 @@ mod test {
                 parent_beacon_block_root: Hash256::zero(),
                 slot_number: 7,
                 target_gas_limit: 30_000_000,
-                inclusion_list_transactions: ProgressiveVariableList::new(vec![
-                    ProgressiveVariableList::new(vec![0x02, 0xf8, 0x6f]).unwrap(),
-                ])
-                .unwrap(),
+                inclusion_lists: vec![
+                    ProgressiveVariableList::new(vec![
+                        ProgressiveVariableList::new(vec![0x02, 0xf8, 0x6f]).unwrap(),
+                    ])
+                    .unwrap(),
+                    ProgressiveVariableList::empty(),
+                ],
             }))
         };
 
@@ -2090,7 +2138,7 @@ mod test {
                         "parentBeaconBlockRoot": HASH_00,
                         "slotNumber": "0x7",
                         "targetGasLimit": "0x1c9c380",
-                        "inclusionListTransactions": ["0x02f86f"],
+                        "inclusionLists": [["0x02f86f"], []],
                     },
                     "0x81010000000000000000000000000080"]
                 }),

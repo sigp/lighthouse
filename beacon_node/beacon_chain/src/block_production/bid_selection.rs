@@ -47,6 +47,8 @@ pub struct ExecutionPayloadData<E: EthSpec> {
     pub builder_index: u64,
     pub slot: Slot,
     pub blobs_and_proofs: (types::BlobsList<E>, types::KzgProofs<E>),
+    /// The omission claims for the payload, set from Heze (EIP-7805).
+    pub omission_claims: Option<types::OmissionClaims<E>>,
 }
 
 /// Where a payload bid came from, and the per-source data the winner needs (plus each source's
@@ -362,6 +364,7 @@ mod tests {
                 builder_index: LOCAL_BUILDER,
                 slot: Slot::new(0),
                 blobs_and_proofs: (VariableList::empty(), VariableList::empty()),
+                omission_claims: None,
             },
             gwei(block_value_gwei),
             should_override_builder,

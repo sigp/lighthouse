@@ -74,6 +74,7 @@ macro_rules! all_spec_consts {
             MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD = 64,
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD = 16,
             INCLUSION_LIST_COMMITTEE_SIZE = 16,
+            MAX_OMISSION_CLAIMS = 4096,
         );
     };
 }

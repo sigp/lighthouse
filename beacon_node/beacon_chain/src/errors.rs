@@ -3,6 +3,7 @@ use crate::beacon_chain::ForkChoiceError;
 use crate::beacon_fork_choice_store::Error as ForkChoiceStoreError;
 use crate::data_availability_checker::AvailabilityCheckError;
 use crate::inclusion_list_store::Error as InclusionListStoreError;
+use crate::inclusion_list_verification::InclusionListTransactionsError;
 use crate::migrate::PruningError;
 use crate::naive_aggregation_pool::Error as NaiveAggregationError;
 use crate::observed_aggregates::Error as ObservedAttestationsError;
@@ -48,6 +49,8 @@ macro_rules! easy_from_to {
 
 #[derive(Debug)]
 pub enum BeaconChainError {
+    /// A Heze envelope reached the execution layer without omission claims.
+    MissingOmissionClaims,
     InsufficientValidators,
     UnableToReadSlot,
     UnableToComputeTimeAtSlot,
@@ -155,6 +158,8 @@ pub enum BeaconChainError {
     BlockVariantLacksExecutionPayload(Hash256),
     ExecutionLayerErrorPayloadReconstruction(ExecutionBlockHash, Box<execution_layer::Error>),
     ExecutionLayerGetBlockByNumberFailed(Box<execution_layer::Error>),
+    ExecutionLayerGetInclusionListFailed(Box<execution_layer::Error>),
+    InvalidInclusionListFromExecutionLayer(InclusionListTransactionsError),
     BlockHashMissingFromExecutionLayer(ExecutionBlockHash),
     InconsistentPayloadReconstructed {
         slot: Slot,
@@ -332,6 +337,8 @@ pub enum BlockProductionError {
     TokioJoin(JoinError),
     BeaconChain(Box<BeaconChainError>),
     InvalidPayloadFork,
+    /// The execution engine returned a Heze payload without omission claims.
+    MissingOmissionClaims,
     InvalidBlockVariant(String),
     KzgError(kzg::Error),
     FailedToBuildBlobSidecars(String),

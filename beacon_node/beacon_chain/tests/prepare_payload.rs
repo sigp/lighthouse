@@ -116,9 +116,22 @@ fn get_harness_generic(
     chain_config: ChainConfig,
     node_custody_type: NodeCustodyType,
 ) -> TestHarness {
-    let harness = TestHarness::builder(Spec::default())
-        .spec(store.get_chain_spec().clone())
-        .keypairs(KEYPAIRS[0..validator_count].to_vec())
+    let spec = store.get_chain_spec().clone();
+    let mut builder = TestHarness::builder(Spec::default())
+        .spec(spec.clone())
+        .keypairs(KEYPAIRS[0..validator_count].to_vec());
+    if spec
+        .heze_fork_epoch
+        .is_some_and(|epoch| epoch > E::genesis_epoch())
+        && spec.fork_name_at_slot::<E>(Slot::new(0)).electra_enabled()
+    {
+        builder = builder.with_genesis_state_builder(|genesis_builder| {
+            genesis_builder
+                .set_alternating_eth1_withdrawal_credentials()
+                .set_deposit_requests_start_index(validator_count as u64)
+        });
+    }
+    let harness = builder
         .fresh_disk_store(store)
         .mock_execution_layer()
         .chain_config(chain_config)
@@ -628,7 +641,7 @@ async fn prepare_payload_generic(
         Some(target_gas_limit),
         spec.fork_name_at_slot::<E>(prepare_slot)
             .heze_enabled()
-            .then(ProgressiveTransactions::default),
+            .then(|| vec![ProgressiveTransactions::default(); E::inclusion_list_committee_size()]),
     );
 
     assert_eq!(
@@ -839,6 +852,8 @@ async fn prepare_payload_on_fork_boundary(
         return;
     }
     spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+    // This test covers the Gloas transition only, so Heze must not activate before it
+    spec.heze_fork_epoch = None;
     let spec = Arc::new(spec);
 
     // Pre-Gloas blocks are always considered Empty.
@@ -1037,16 +1052,15 @@ async fn prepare_payload_around_heze_boundary(prepare_slot: Slot, heze_fork_epoc
         let attributes: JsonPayloadAttributesV5 =
             serde_json::from_value(payload_attributes_json.clone()).unwrap();
         // We are currently sending the V5 shape with an empty inclusion list
-        assert!(attributes.inclusion_list_transactions.is_empty());
+        assert_inclusion_lists(
+            &json_inclusion_lists(&attributes),
+            &ProgressiveTransactions::empty(),
+        );
     } else {
         assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V4);
         let _attributes: JsonPayloadAttributesV4 =
             serde_json::from_value(payload_attributes_json.clone()).unwrap();
-        assert!(
-            payload_attributes_json
-                .get("inclusionListTransactions")
-                .is_none()
-        );
+        assert!(payload_attributes_json.get("inclusionLists").is_none());
     }
 
     // The cached payload attributes must use the matching variant
@@ -1060,6 +1074,41 @@ async fn prepare_payload_around_heze_boundary(prepare_slot: Slot, heze_fork_epoc
     } else {
         assert!(matches!(attributes, PayloadAttributes::V4(_)));
     }
+}
+
+/// Asserts `inclusion_lists` holds one element per inclusion list committee member, and that every
+/// non-empty one is `transactions`, the single seeded inclusion list. The seeding validator may hold
+/// several committee positions. Empty `transactions` means every element is empty.
+fn assert_inclusion_lists(
+    inclusion_lists: &[ProgressiveTransactions],
+    transactions: &ProgressiveTransactions,
+) {
+    assert_eq!(inclusion_lists.len(), E::inclusion_list_committee_size());
+    let non_empty = inclusion_lists
+        .iter()
+        .filter(|inclusion_list| !inclusion_list.is_empty())
+        .collect::<Vec<_>>();
+    if transactions.is_empty() {
+        assert!(
+            non_empty.is_empty(),
+            "expected no inclusion lists, got {non_empty:?}"
+        );
+    } else {
+        assert!(!non_empty.is_empty(), "expected the seeded inclusion list");
+        assert!(
+            non_empty
+                .iter()
+                .all(|inclusion_list| *inclusion_list == transactions)
+        );
+    }
+}
+
+fn json_inclusion_lists(attributes: &JsonPayloadAttributesV5) -> Vec<ProgressiveTransactions> {
+    attributes
+        .inclusion_lists
+        .iter()
+        .map(|inclusion_list| inclusion_list.0.clone())
+        .collect()
 }
 
 /// Store one inclusion list for `slot`, holding `transactions`, from the first member of the
@@ -1207,10 +1256,7 @@ async fn prepare_payload_inclusion_lists_around_heze_boundary(
     assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V5);
     let attributes: JsonPayloadAttributesV5 =
         serde_json::from_value(payload_attributes_json.clone()).unwrap();
-    assert_eq!(
-        attributes.inclusion_list_transactions,
-        expected_transactions
-    );
+    assert_inclusion_lists(&json_inclusion_lists(&attributes), &expected_transactions);
 
     // The cached payload attributes must carry the same inclusion list as the fcU
     let attributes = el
@@ -1220,7 +1266,7 @@ async fn prepare_payload_inclusion_lists_around_heze_boundary(
     let PayloadAttributes::V5(cached) = attributes else {
         panic!("expected V5 payload attributes, got {attributes:?}");
     };
-    assert_eq!(cached.inclusion_list_transactions, expected_transactions);
+    assert_inclusion_lists(&cached.inclusion_lists, &expected_transactions);
 }
 
 #[tokio::test]
@@ -1301,7 +1347,7 @@ async fn prepare_payload_inclusion_lists_used_in_block_production() {
     let [PayloadAttributes::V5(attributes)] = captured.as_slice() else {
         panic!("expected one V5 fcU with payload attributes, got {captured:?}");
     };
-    assert_eq!(attributes.inclusion_list_transactions, il_transactions);
+    assert_inclusion_lists(&attributes.inclusion_lists, &il_transactions);
 }
 
 #[tokio::test]
@@ -1412,8 +1458,8 @@ async fn prepare_payload_inclusion_lists_late_list_reaches_block_production() {
     else {
         panic!("expected two V5 fcUs with payload attributes, got {captured:?}");
     };
-    assert!(warm_up.inclusion_list_transactions.is_empty());
-    assert_eq!(production.inclusion_list_transactions, il_transactions);
+    assert_inclusion_lists(&warm_up.inclusion_lists, &ProgressiveTransactions::empty());
+    assert_inclusion_lists(&production.inclusion_lists, &il_transactions);
 }
 
 #[tokio::test]
@@ -1515,8 +1561,8 @@ async fn prepare_payload_inclusion_lists_late_list_reaches_proposer_preparation(
     else {
         panic!("expected two V5 fcUs with payload attributes, got {captured:?}");
     };
-    assert!(warm_up.inclusion_list_transactions.is_empty());
-    assert_eq!(refreshed.inclusion_list_transactions, il_transactions);
+    assert_inclusion_lists(&warm_up.inclusion_lists, &ProgressiveTransactions::empty());
+    assert_inclusion_lists(&refreshed.inclusion_lists, &il_transactions);
 }
 
 #[tokio::test]
@@ -1643,8 +1689,8 @@ async fn prepare_payload_inclusion_lists_late_list_reaches_empty_build_parent() 
         else {
             panic!("expected two V5 fcUs with payload attributes, got {captured:?}");
         };
-        assert!(warm_up.inclusion_list_transactions.is_empty());
-        assert_eq!(refreshed.inclusion_list_transactions, il_transactions);
+        assert_inclusion_lists(&warm_up.inclusion_lists, &ProgressiveTransactions::empty());
+        assert_inclusion_lists(&refreshed.inclusion_lists, &il_transactions);
     }
 
     // The refreshed attributes replaced the ones cached under the Empty build payload status,
@@ -1655,7 +1701,7 @@ async fn prepare_payload_inclusion_lists_late_list_reaches_empty_build_parent() 
     else {
         panic!("attributes should be cached under the Empty build payload status");
     };
-    assert_eq!(cached.inclusion_list_transactions, il_transactions);
+    assert_inclusion_lists(&cached.inclusion_lists, &il_transactions);
 }
 
 #[tokio::test]
@@ -1959,10 +2005,10 @@ async fn prepare_payload_gas_limit_generic(
         )
         .await
         .unwrap();
-    let PayloadAttributes::V4(attributes) = attributes else {
-        panic!("expected V4 payload attributes, got {attributes:?}");
-    };
-    assert_eq!(attributes.target_gas_limit, expected_gas_limit);
+    let target_gas_limit = attributes
+        .target_gas_limit()
+        .unwrap_or_else(|_| panic!("expected V4 or V5 payload attributes, got {attributes:?}"));
+    assert_eq!(target_gas_limit, expected_gas_limit);
 }
 
 /// A builder serving bid streams and bid requests on one address. It records the path of each

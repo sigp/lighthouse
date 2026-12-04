@@ -1,8 +1,9 @@
 use ssz_types::BitVector;
 use std::mem;
+use tree_hash::TreeHash;
 use types::{
     BeaconState, BeaconStateError as Error, BeaconStateHeze, ChainSpec, EthSpec,
-    ExecutionPayloadBidHeze, Fork,
+    ExecutionPayloadBidHeze, Fork, OmissionClaims,
 };
 
 /// Transform a `Gloas` state into a `Heze` state.
@@ -23,6 +24,13 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
 ) -> Result<BeaconState<E>, Error> {
     let epoch = pre_state.current_epoch();
     let pre = pre_state.as_gloas_mut()?;
+    // EIP-8015 may only discard the legacy deposit fields once EIP-6110 has finalized.
+    if pre.eth1_deposit_index != pre.deposit_requests_start_index {
+        return Err(Error::LegacyDepositMigrationIncomplete {
+            deposit_index: pre.eth1_deposit_index,
+            deposit_requests_start_index: pre.deposit_requests_start_index,
+        });
+    }
     // Where possible, use something like `mem::take` to move fields from behind the &mut
     // reference. For other fields that don't have a good default value, use `clone`.
     //
@@ -43,10 +51,6 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         block_roots: pre.block_roots.clone(),
         state_roots: pre.state_roots.clone(),
         historical_roots: mem::take(&mut pre.historical_roots),
-        // Eth1
-        eth1_data: pre.eth1_data.clone(),
-        eth1_data_votes: mem::take(&mut pre.eth1_data_votes),
-        eth1_deposit_index: pre.eth1_deposit_index,
         // Registry
         validators: mem::take(&mut pre.validators),
         balances: mem::take(&mut pre.balances),
@@ -68,8 +72,9 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         current_sync_committee: pre.current_sync_committee.clone(),
         next_sync_committee: pre.next_sync_committee.clone(),
         // Execution Bid
-        // [New in Heze:EIP7805] the bid gains `inclusion_list_bits`; carry the shared Gloas
-        // fields forward and default the new field to empty (no bits computed at upgrade).
+        // [New in Heze:EIP7805] the bid gains `inclusion_list_bits` and `omission_claims_root`;
+        // carry the shared Gloas fields forward, default the bits to empty and the root to that of
+        // empty omission claims.
         latest_execution_payload_bid: {
             let pre_bid = &pre.latest_execution_payload_bid;
             ExecutionPayloadBidHeze {
@@ -86,6 +91,7 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
                 blob_kzg_commitments: pre_bid.blob_kzg_commitments.clone(),
                 execution_requests_root: pre_bid.execution_requests_root,
                 inclusion_list_bits: BitVector::new(),
+                omission_claims_root: OmissionClaims::<E>::default().tree_hash_root(),
             }
         },
         // Capella
@@ -93,7 +99,6 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
         historical_summaries: pre.historical_summaries.clone(),
         // Electra
-        deposit_requests_start_index: pre.deposit_requests_start_index,
         deposit_balance_to_consume: pre.deposit_balance_to_consume,
         exit_balance_to_consume: pre.exit_balance_to_consume,
         earliest_exit_epoch: pre.earliest_exit_epoch,

@@ -30,7 +30,7 @@ use bls::{
 use eth2::types::{GraffitiPolicy, SignedBlockContentsTuple};
 use execution_layer::test_utils::generate_genesis_header;
 use execution_layer::{
-    ExecutionLayer, NewPayloadRequest, NewPayloadRequestGloas,
+    ExecutionLayer, NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestHeze,
     auth::JwtKey,
     test_utils::{DEFAULT_JWT_SECRET, ExecutionBlockGenerator, MockBuilder, MockExecutionLayer},
 };
@@ -1376,6 +1376,7 @@ where
                 // Commit to empty execution requests so an envelope answering this bid can exist.
                 execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
                 inclusion_list_bits: BitVector::new(),
+                omission_claims_root: OmissionClaims::<E>::default().tree_hash_root(),
             }),
             _ => ExecutionPayloadBid::Gloas(ExecutionPayloadBidGloas {
                 parent_block_hash,
@@ -1466,6 +1467,11 @@ where
             builder_index: bid.builder_index(),
             beacon_block_root: block.canonical_root(),
             parent_beacon_block_root: post_state.latest_block_header().parent_root,
+            // A Heze bid from `make_signed_gossip_bid` commits to empty omission claims.
+            omission_claims: bid
+                .omission_claims_root()
+                .is_ok()
+                .then(OmissionClaims::<E>::default),
         };
 
         let builder_pubkey = post_state
@@ -1774,25 +1780,33 @@ where
     /// Only works for a builder registered from `validator_keypairs[builder_index]`.
     pub fn sign_payload_bid(
         &self,
-        bid: ExecutionPayloadBidGloas<E>,
+        bid: ExecutionPayloadBid<E>,
         state: &BeaconState<E>,
     ) -> Arc<SignedExecutionPayloadBid<E>> {
         let domain = self.spec.get_domain(
-            bid.slot.epoch(E::slots_per_epoch()),
+            bid.slot().epoch(E::slots_per_epoch()),
             Domain::BeaconBuilder,
             &state.fork(),
             state.genesis_validators_root(),
         );
-        let signature = self.validator_keypairs[bid.builder_index as usize]
+        let signature = self.validator_keypairs[bid.builder_index() as usize]
             .sk
-            .sign(ExecutionPayloadBidRef::Gloas(&bid).signing_root(domain));
+            .sign(bid.signing_root(domain));
 
-        Arc::new(SignedExecutionPayloadBid::Gloas(
-            SignedExecutionPayloadBidGloas {
-                message: bid,
-                signature,
-            },
-        ))
+        Arc::new(match bid {
+            ExecutionPayloadBid::Gloas(message) => {
+                SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas {
+                    message,
+                    signature,
+                })
+            }
+            ExecutionPayloadBid::Heze(message) => {
+                SignedExecutionPayloadBid::Heze(SignedExecutionPayloadBidHeze {
+                    message,
+                    signature,
+                })
+            }
+        })
     }
 
     /// Sign a beacon block using the proposer's key.
@@ -1844,7 +1858,7 @@ where
             state_root: Hash256::zero(),
             body: BeaconBlockBodyBellatrix {
                 randao_reveal,
-                eth1_data: state.eth1_data().clone(),
+                eth1_data: state.eth1_data().unwrap().clone(),
                 graffiti: Graffiti::default(),
                 proposer_slashings: VariableList::empty(),
                 attester_slashings: VariableList::empty(),
@@ -3301,9 +3315,9 @@ where
         let deposit_data_list = VariableList::<_, U4294967296>::try_from(leaves.clone()).unwrap();
 
         // Setting the deposit_root to be the tree_hash_root of the VarList
-        state.eth1_data_mut().deposit_root = deposit_data_list.tree_hash_root();
-        state.eth1_data_mut().deposit_count = num_deposits as u64;
-        *state.eth1_deposit_index_mut() = 0;
+        state.eth1_data_mut().unwrap().deposit_root = deposit_data_list.tree_hash_root();
+        state.eth1_data_mut().unwrap().deposit_count = num_deposits as u64;
+        *state.eth1_deposit_index_mut().unwrap() = 0;
 
         // Building the merkle tree used for generating proofs
         let tree = MerkleTree::create(&leaves[..], self.spec.deposit_contract_tree_depth as usize);
@@ -3477,20 +3491,52 @@ where
             .map(kzg_commitment_to_versioned_hash)
             .collect();
 
-        let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &signed_envelope.message.payload,
-            versioned_hashes,
-            parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &signed_envelope.message.execution_requests,
-        });
+        let request = if self
+            .spec
+            .fork_name_at_slot::<E>(block.slot())
+            .heze_enabled()
+        {
+            NewPayloadRequest::Heze(NewPayloadRequestHeze {
+                execution_payload: &signed_envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: block.message().parent_root(),
+                execution_requests: &signed_envelope.message.execution_requests,
+                inclusion_lists: self
+                    .chain
+                    .payload_inclusion_lists(
+                        block.parent_root(),
+                        block.slot().saturating_sub(1_u64),
+                    )
+                    .expect("should read inclusion lists"),
+                omission_claims: signed_envelope
+                    .message
+                    .omission_claims
+                    .as_ref()
+                    .expect("Heze envelope should have omission claims"),
+            })
+        } else {
+            NewPayloadRequest::Gloas(NewPayloadRequestGloas {
+                execution_payload: &signed_envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: block.message().parent_root(),
+                execution_requests: &signed_envelope.message.execution_requests,
+            })
+        };
 
-        self.chain
+        let payload_status = self
+            .chain
             .execution_layer
             .as_ref()
             .expect("harness should have execution layer")
             .notify_new_payload(request)
             .await
             .expect("newPayload should succeed");
+        let inclusion_list_satisfied = match payload_status {
+            execution_layer::PayloadStatus::Valid {
+                inclusion_list_satisfied,
+            } => inclusion_list_satisfied.unwrap_or(true),
+            _ => true,
+        };
 
         // Store the envelope and the data columns derived from the block.
         //
@@ -3537,6 +3583,7 @@ where
                 block_root,
                 PayloadVerificationStatus::Verified,
                 payload_block_hash,
+                inclusion_list_satisfied,
             )
             .expect("should update fork choice with envelope");
 

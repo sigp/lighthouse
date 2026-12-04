@@ -22,7 +22,7 @@ pub const EXECUTION_PAYLOAD_BID_GLOAS_ACTIVE_FIELDS: [bool; 12] = [true; 12];
 /// The `active_fields` of the Heze `ExecutionPayloadBid` progressive container (EIP-7688).
 ///
 /// Must match the `active_fields` attribute on the Heze variant.
-pub const EXECUTION_PAYLOAD_BID_HEZE_ACTIVE_FIELDS: [bool; 13] = [true; 13];
+pub const EXECUTION_PAYLOAD_BID_HEZE_ACTIVE_FIELDS: [bool; 14] = [true; 14];
 
 #[superstruct(
     variants(Gloas, Heze),
@@ -59,7 +59,7 @@ pub const EXECUTION_PAYLOAD_BID_HEZE_ACTIVE_FIELDS: [bool; 13] = [true; 13];
         Heze(
             tree_hash(
                 struct_behaviour = "progressive_container",
-                active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+                active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
             ),
             metastruct(mappings(map_execution_payload_bid_heze_fields()))
         )
@@ -117,6 +117,9 @@ pub struct ExecutionPayloadBid<E: EthSpec> {
     // [New in Heze:EIP7805]
     #[superstruct(only(Heze))]
     pub inclusion_list_bits: BitVector<E::InclusionListCommitteeSize>,
+    // [New in Heze:EIP7805]
+    #[superstruct(only(Heze), partial_getter(copy))]
+    pub omission_claims_root: Hash256,
 }
 
 impl<E: EthSpec> SignedRoot for ExecutionPayloadBid<E> {}

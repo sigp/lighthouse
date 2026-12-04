@@ -1214,6 +1214,7 @@ impl<E: EthSpec> GossipTester<E> {
                 block_root,
                 PayloadVerificationStatus::Verified,
                 execution_payload.block_hash,
+                true,
             )
             .map_err(|e| {
                 Error::InternalError(format!(
