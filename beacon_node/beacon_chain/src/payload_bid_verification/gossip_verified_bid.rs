@@ -7,6 +7,7 @@ use crate::{
     payload_bid_verification::{
         PayloadBidError,
         payload_bid_cache::{BidParent, GossipVerifiedPayloadBidCache},
+        verify_bid_signature,
     },
     proposer_preferences_verification::proposer_preference_cache::GossipVerifiedProposerPreferenceCache,
 };
@@ -14,9 +15,6 @@ use educe::Educe;
 use eth2::types::{EventKind, ForkVersionedResponse};
 use proto_array::{Block as ProtoBlock, PayloadBlockHash};
 use slot_clock::SlotClock;
-use state_processing::signature_sets::{
-    execution_payload_bid_signature_set, get_bls_builder_pubkey_from_state,
-};
 use tracing::debug;
 use types::{
     BeaconState, Builder, ChainSpec, EthSpec, ExecutionPayloadBidRef, ExecutionRequestsGloas,
@@ -460,17 +458,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             });
         }
 
-        execution_payload_bid_signature_set(
-            head_state,
-            |i| get_bls_builder_pubkey_from_state(head_state, i),
-            signed_bid.to_ref(),
-            ctx.spec,
-        )
-        .map_err(|_| PayloadBidError::BadSignature)?
-        .ok_or(PayloadBidError::BadSignature)?
-        .verify()
-        .then_some(())
-        .ok_or(PayloadBidError::BadSignature)?;
+        verify_bid_signature(head_state, &signed_bid, ctx.spec)?;
 
         let gossip_verified_bid = GossipVerifiedPayloadBid { signed_bid };
 

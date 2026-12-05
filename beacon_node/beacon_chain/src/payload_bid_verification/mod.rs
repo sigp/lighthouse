@@ -10,7 +10,15 @@
 //!    GossipVerifiedPayloadBid -------> Insert into GossipVerifiedPayloadBidCache
 //! ```
 
-use types::{BeaconStateError, ExecutionBlockHash, Hash256, InconsistentFork, Slot};
+use state_processing::pq;
+use state_processing::signature_sets::{
+    execution_payload_bid_signature_set, get_bls_builder_pubkey_from_state,
+};
+use types::{
+    BeaconState, BeaconStateError, ChainSpec, Domain, EthSpec, ExecutionBlockHash, Hash256,
+    InconsistentFork, SignedExecutionPayloadBid, SignedRoot, Slot,
+    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+};
 
 pub mod direct_verified_bid;
 pub mod gossip_verified_bid;
@@ -18,6 +26,61 @@ pub mod payload_bid_cache;
 
 #[cfg(test)]
 mod tests;
+
+/// Verify the builder's signature of a bid, under the domain of the bid's epoch.
+///
+/// A PQ bid is signed with leanXMSS at one of the leaves reserved for bids.
+/// Bids of other forks are verified as a BLS signature set.
+pub(crate) fn verify_bid_signature<E: EthSpec>(
+    state: &BeaconState<E>,
+    signed_bid: &SignedExecutionPayloadBid<E>,
+    spec: &ChainSpec,
+) -> Result<(), PayloadBidError> {
+    // Before PQ, the bid carries a BLS signature.
+    let SignedExecutionPayloadBid::Pq(pq_bid) = signed_bid else {
+        return execution_payload_bid_signature_set(
+            state,
+            |i| get_bls_builder_pubkey_from_state(state, i),
+            signed_bid.to_ref(),
+            spec,
+        )
+        .map_err(|_| PayloadBidError::BadSignature)?
+        .ok_or(PayloadBidError::BadSignature)?
+        .verify()
+        .then_some(())
+        .ok_or(PayloadBidError::BadSignature);
+    };
+    let bid = signed_bid.message();
+    // A self-build has no builder key to verify against, so it is rejected as the BLS path does.
+    if bid.builder_index() == BUILDER_INDEX_SELF_BUILD {
+        return Err(PayloadBidError::BadSignature);
+    }
+    // An unknown builder index cannot carry a valid signature.
+    let builder = state
+        .get_builder(bid.builder_index())
+        .map_err(|_| PayloadBidError::BadSignature)?;
+    // The domain follows the fork of the bid's slot, not of the head state.
+    let bid_epoch = bid.slot().epoch(E::slots_per_epoch());
+    let domain = spec.get_domain(
+        bid_epoch,
+        Domain::BeaconBuilder,
+        &spec.fork_at_epoch(bid_epoch),
+        state.genesis_validators_root(),
+    );
+    // The leaf travels inside the signature.
+    let leaf = u64::from(pq_bid.signature.leaf_index());
+    // Invariant: a bid signed at a leaf outside the bid range would reuse a leaf kept for
+    // attestations or blocks, which exposes the one-time key.
+    (pq::is_builder_bid_leaf_index(leaf)
+        && pq::verify_signature(
+            &builder.pubkey,
+            leaf,
+            bid.signing_root(domain),
+            &pq_bid.signature,
+        ))
+    .then_some(())
+    .ok_or(PayloadBidError::BadSignature)
+}
 
 #[derive(Debug)]
 pub enum PayloadBidError {

@@ -37,6 +37,7 @@ use crate::{
             verify_bid_state_conditions,
         },
         payload_bid_cache::{BidParent, GossipVerifiedPayloadBidCache},
+        verify_bid_signature,
     },
     proposer_preferences_verification::{
         gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences,
@@ -1377,5 +1378,68 @@ fn bid_equal_to_cached_value_rejected() {
             cached_value: 100,
             incoming_value: 100,
         })
+    ));
+}
+
+#[test]
+fn pq_bid_signature_must_use_a_bid_leaf() {
+    // The leaf rule only exists for PQ bids.
+    if fork_name_from_env() != Some(ForkName::Pq) {
+        return;
+    }
+    let ctx = TestContext::new();
+    let mut state = ctx
+        .canonical_head
+        .cached_head()
+        .snapshot
+        .beacon_state
+        .clone();
+
+    // Fixture state: builder 0 holds the leanXMSS key derived from the first interop keypair.
+    let key = genesis::pq::PqGenesisKeys::legacy_from_bls(&ctx.keypairs[0].sk);
+    state.builders_mut().unwrap().get_mut(0).unwrap().pubkey = key.xmss.public_key();
+
+    // A bid from builder 0 for slot 1.
+    let message = ExecutionPayloadBidGloas::<E> {
+        slot: Slot::new(1),
+        builder_index: 0,
+        ..ExecutionPayloadBidGloas::default()
+    };
+
+    // The builder domain at the bid's epoch, as the verifier computes it.
+    let epoch = message.slot.epoch(E::slots_per_epoch());
+    let domain = ctx.spec.get_domain(
+        epoch,
+        Domain::BeaconBuilder,
+        &ctx.spec.fork_at_epoch(epoch),
+        state.genesis_validators_root(),
+    );
+    let signing_root = ExecutionPayloadBidRef::Gloas(&message).signing_root(domain);
+
+    // Sign the same bid at any chosen leaf.
+    let signed_at = |leaf: u64| {
+        SignedExecutionPayloadBid::Pq(SignedExecutionPayloadBidPq {
+            message: message.clone(),
+            signature: key
+                .xmss
+                .sign(&signing_root.0, leaf.try_into().unwrap())
+                .unwrap(),
+        })
+    };
+
+    // Leaf layout:
+    //
+    //     2^15 + 2^29        first leaf reserved for bids  -> accepted
+    //     proposer leaf      leaf of slot 1 for blocks     -> rejected
+    let bid_leaf = (1 << 15) + (1 << 29);
+    let slot_leaf = state_processing::pq::slot_leaf_index(message.slot, 0).unwrap();
+
+    // A bid signed at a bid leaf verifies.
+    assert!(verify_bid_signature(&state, &signed_at(bid_leaf), &ctx.spec).is_ok());
+
+    // The same bid signed at the proposer leaf has a valid signature but the wrong leaf.
+    assert!(matches!(
+        verify_bid_signature(&state, &signed_at(slot_leaf), &ctx.spec),
+        Err(PayloadBidError::BadSignature)
     ));
 }
