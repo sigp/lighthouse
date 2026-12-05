@@ -32,6 +32,10 @@ impl<E: EthSpec> Provers<E> {
                     pq_prover::InProcessBackend::new(*threads, 2)
                         .map_err(|error| format!("Unable to initialize leanVM: {error}"))?,
                 );
+                // Attester slashings carry this backend's proofs too.
+                if state_processing::pq::set_attestation_proof_backend(backend.clone()).is_err() {
+                    tracing::debug!("Attestation proof backend already set in this process");
+                }
                 tracing::info!(
                     leanvm_revision = pq_prover::LEANVM_REV,
                     protocol_version = backend.protocol_version(),

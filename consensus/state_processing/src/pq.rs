@@ -4,6 +4,7 @@ use crate::per_block_processing::errors::BlockProcessingError;
 use alloy_primitives::keccak256_uncached;
 use pq_prover::{Proof, ProverBackend, ReferenceBackend, Statement};
 use safe_arith::{ArithError, SafeArith};
+use std::sync::{Arc, OnceLock};
 use types::*;
 
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: u64 = 2;
@@ -225,14 +226,36 @@ pub fn attestation_statements<E: EthSpec>(
         .collect()
 }
 
-/// The pinned specification uses concatenated XMSS signatures as its reference proof format.
+/// The backend that verifies attestation proofs, when the node uses one other than the reference.
+static ATTESTATION_PROOF_BACKEND: OnceLock<Arc<dyn ProverBackend>> = OnceLock::new();
+
+/// Verify attestation proofs in this process with the backend that blocks and aggregates use.
+///
+/// The first backend set is kept.
+/// A later call fails and returns the backend it was given.
+pub fn set_attestation_proof_backend(
+    backend: Arc<dyn ProverBackend>,
+) -> Result<(), Arc<dyn ProverBackend>> {
+    ATTESTATION_PROOF_BACKEND.set(backend)
+}
+
+/// Verify an attestation proof of the given statements with the node's backend.
+///
+/// Without one, the reference backend reads the proof as concatenated XMSS signatures.
+/// That is the reference proof format of the pinned specification.
 pub fn verify_attestation_proof<E: EthSpec>(
     statements: &[Statement],
     proof: &AttestationProof<E>,
 ) -> bool {
-    ReferenceBackend
-        .verify(statements, &Proof::from_bytes(proof.to_vec()))
-        .unwrap_or(false)
+    let proof = Proof::from_bytes(proof.to_vec());
+    // Blocks and aggregates carry leanVM proofs when the node runs the leanVM prover.
+    // Attester slashings must be read the same way, or nodes disagree on the block.
+    match ATTESTATION_PROOF_BACKEND.get() {
+        Some(backend) => backend.verify(statements, &proof),
+        None => ReferenceBackend.verify(statements, &proof),
+    }
+    // A malformed proof is an invalid proof.
+    .unwrap_or(false)
 }
 
 pub(crate) fn process_stark<E: EthSpec, Payload: AbstractExecPayload<E>>(
