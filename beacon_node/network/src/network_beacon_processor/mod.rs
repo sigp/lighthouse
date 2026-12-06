@@ -341,6 +341,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         column_sidecar: Arc<DataColumnSidecar<T::EthSpec>>,
         seen_timestamp: Duration,
         allow_reprocess: bool,
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
     ) -> Result<(), Error<T::EthSpec>> {
         let processor = self.clone();
         let process_fn = async move {
@@ -352,6 +353,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     column_sidecar,
                     seen_timestamp,
                     allow_reprocess,
+                    object_key,
                 )
                 .await
         };
@@ -369,6 +371,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         column_sidecar: Box<PartialDataColumn<T::EthSpec>>,
         seen_timestamp: Duration,
         topic: GossipTopic,
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
     ) -> Result<(), Error<T::EthSpec>> {
         let processor = self.clone();
         let process_fn = async move {
@@ -378,6 +381,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     column_sidecar,
                     seen_timestamp,
                     topic,
+                    object_key,
                 )
                 .await
         };

@@ -1,12 +1,17 @@
 //! Complete and partial gossip payload-copy accounting. All observer callbacks and timer drains run on
 //! the owning network task. No traffic is inferred from publication recipient estimates.
 
+use super::protocol_bandwidth::ProtocolTopics;
 use crate::NetworkConfig;
 use crate::rpc::Protocol;
 use crate::types::{GossipEncoding, GossipKind, GossipTopic};
+use libp2p::core::protocol_io::Observer;
 use libp2p::gossipsub::{PayloadDirection, TopicHash};
 use libp2p::metrics::StreamByteCounters;
-use pq_measurement::bandwidth::{self, Gossip, P2pBandwidth, RpcIo};
+use pq_measurement::bandwidth::{
+    self, Gossip, P2pBandwidth, RpcIo,
+    protocol::{Family, Protocol as ProtocolIo},
+};
 use pq_measurement::traffic::{Collector, CopyBasis, Direction, Encoding, Limits, Scope, Topic};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -17,6 +22,7 @@ pub(super) struct PqTraffic {
     collector: Option<Arc<Collector>>,
     gossip: Option<Arc<Gossip>>,
     p2p: Option<&'static P2pIo>,
+    gossipsub_protocol: Option<Observer>,
     categories: Arc<Vec<(String, usize)>>,
     interval: tokio::time::Interval,
 }
@@ -37,7 +43,7 @@ impl P2pIo {
         })
     }
 
-    fn profile(&self) -> P2pBandwidth {
+    fn profile(&self, protocols: Vec<ProtocolIo>) -> P2pBandwidth {
         let counters = self.stream.clone();
         P2pBandwidth {
             stream: Some(Box::new(move || {
@@ -45,6 +51,7 @@ impl P2pIo {
                 [totals.received, totals.transmitted]
             })),
             rpc: Some(self.rpc.clone()),
+            protocols,
         }
     }
 }
@@ -85,20 +92,26 @@ impl PqTraffic {
             Some(_) => configured_categories::<E>(spec, forks),
             None => vec![],
         });
-        let (gossip, p2p) = match pq_measurement::bandwidth_global() {
+        let (gossip, p2p, gossipsub_protocol) = match pq_measurement::bandwidth_global() {
             Some(recorder) => {
                 let da = categories.iter().any(|(_, c)| *c == 4);
                 let p2p = P2pIo::global();
+                let topics =
+                    ProtocolTopics::gossipsub::<E>(spec, forks, config.enable_partial_columns);
+                let protocol = topics.start::<E>(recorder, spec);
                 let gossip = Gossip::install(
                     recorder.clone(),
                     config.enable_partial_columns && da,
                     categories.iter().any(|(_, c)| *c == 3),
                     da,
-                    p2p.profile(),
+                    p2p.profile(vec![protocol]),
                 )?;
-                (Some(gossip), Some(p2p))
+                let observer = gossip
+                    .protocol(Family::Gossipsub)
+                    .map(|protocol| topics.observer(protocol));
+                (Some(gossip), Some(p2p), observer)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         if collector.is_none() && gossip.is_none() {
             return Ok(None);
@@ -112,9 +125,14 @@ impl PqTraffic {
             collector,
             gossip,
             p2p,
+            gossipsub_protocol,
             categories,
             interval,
         }))
+    }
+
+    pub(super) fn protocol_observer(&self) -> Option<Observer> {
+        self.gossipsub_protocol.clone()
     }
 
     pub(super) fn observer(

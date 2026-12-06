@@ -253,7 +253,7 @@ observer and must run in isolation.
 On the beacon node, select `--telemetry-events=bandwidth` or
 `--telemetry-events=pq,cl,bandwidth`. Validator clients reject `cl` and `bandwidth`.
 The profile emits the immutable `eth.cl.traffic_context` event through the OTLP Logs
-exporter above and four OpenTelemetry counters through the standard OTLP metrics
+exporter above and OpenTelemetry counters through the standard OTLP metrics
 exporter, without enabling tracing, observer experiments or additional subnet
 subscriptions:
 
@@ -306,10 +306,47 @@ covers the counter epoch. Consumers difference consecutive points and start a ne
 epoch when the start time changes. A failed export loses interval resolution, and
 the next point retains the cumulative totals. Gossip capture has no bounded handoff
 queue, so it omits `eth.cl.gossip.capture.dropped`.
-The context is re-emitted at most once per minute and includes the `stream_io` and
-`rpc_io` capabilities from [bandwidth registry 0.11.0](https://github.com/ethDreamer/pq-measurement-spec/blob/d1dad191fcf5c50bc1eddf3e9942eafc94163f1f/spec/bandwidth.md).
-Update strict receivers before deploying a producer that emits these fields.
-`pq.aggregate_traffic` keeps its own independent collector when `pq` is enabled.
+The context is re-emitted at most once per minute. Its optional capabilities and
+event family follow [bandwidth registry 0.13.0](https://github.com/ethDreamer/pq-measurement-spec/blob/51beb1f1eec2b21ee5f71b7ff9007c5fa9963c07/spec/bandwidth.md).
+The receiver must recognize the expanded context, metrics and typed object
+records before enabling the corresponding producer.
+
+### Selected protocol and native object bytes
+
+`eth.cl.p2p.protocol.io` counts positive accepted or delivered plaintext I/O on
+selected MeshSub and, in Waggle builds, Waggle substreams. It starts after
+protocol selection in either role and includes frame prefixes, protocol control,
+and any Waggle subscription exchange. Local writes measure acceptance by the
+stream. Queue admission and peer receipt are separate boundaries. FloodSub,
+multiplexing, encryption, interface and Engine API bytes remain outside this
+metric.
+
+Set `LIGHTHOUSE_TELEMETRY_BANDWIDTH_OBJECTS=1` alongside
+`--telemetry-events=bandwidth` on each chosen beacon node to enable
+`eth.cl.traffic_object_bytes`. The object observer uses only the bandwidth
+selector. It accounts for MeshSub aggregate, payload attestation (PTC),
+individual attestation, block, execution payload envelope and full or partial
+data-column frames on configured topics. Waggle builds also cover WOOF aggregate
+piece entries, including metadata-only entries. Object RX, topic partitions and
+GossipSub standalone reference-control bytes are unavailable. Proposer
+preferences have no object-row representation in registry 0.13.0.
+
+The logger coalesces prefix deltas for each scoped native key in nominal one-second
+windows. Each protocol has up to four live windows, 4,096 rows per window, an
+8,192-entry prefixed-write/evidence queue and at most 16 rows per batch.
+A bounded loss or clock disturbance censors affected coverage. A seal may be
+missing if export or the process ends before the closing record is delivered.
+The follow-up horizon is two configured epochs. Verified full and partial
+sidecar bindings may map a native key to the same beacon block root, slot and
+column index. Partial aliases require a checked one-column-per-subnet mapping
+and verified cells. Native byte rows remain available where semantic evidence
+is absent.
+
+Use independently collected eligible publication handoffs to define an origin
+cohort, including zero-send handoffs. The bandwidth observer tracks native
+writes and does not replace the PQ publication records when those records
+are needed for the origin denominator. `pq.aggregate_traffic` retains its
+independent collector when `pq` is selected.
 
 Traffic configuration is immutable for the process lifetime. Configured future forks
 are included in the initial mapping; changing static networking configuration

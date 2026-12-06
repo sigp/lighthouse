@@ -61,6 +61,7 @@ pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
 mod pq_metadata;
 mod pq_traffic;
+mod protocol_bandwidth;
 pub mod utils;
 
 /// The number of peers we target per subnet for discovery queries.
@@ -112,6 +113,8 @@ pub enum NetworkEvent<E: EthSpec> {
         topic: TopicHash,
         /// The message itself.
         message: PubsubMessage<E>,
+        /// Native object key for a later verified binding, when capture is selected.
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
         received_at: Instant,
         received_wall: SystemTime,
         decoded_bytes: usize,
@@ -122,6 +125,8 @@ pub enum NetworkEvent<E: EthSpec> {
         source: PeerId,
         /// The partial column data.
         column: Box<PartialDataColumn<E>>,
+        /// Native group key for a later verified binding, when capture is selected.
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
         /// The topic that this message was sent on.
         topic: GossipTopic,
     },
@@ -285,7 +290,7 @@ impl<E: EthSpec> Network<E> {
             message_domain_valid_snappy: ctx.chain_spec.message_domain_valid_snappy,
             gossipsub_max_transmit_size: ctx.chain_spec.max_message_size(),
         };
-        let gs_config = gossipsub_config(
+        let mut gs_config = gossipsub_config(
             config.network_load,
             ctx.fork_context.clone(),
             gossipsub_config_params,
@@ -318,6 +323,12 @@ impl<E: EthSpec> Network<E> {
 
         let pq_traffic =
             pq_traffic::PqTraffic::new::<E>(&ctx.chain_spec, &ctx.fork_context, &config)?;
+        if let Some(observer) = pq_traffic
+            .as_ref()
+            .and_then(|traffic| traffic.protocol_observer())
+        {
+            gs_config.set_protocol_io_observer(observer);
+        }
 
         let (gossipsub, update_gossipsub_scores) = {
             let thresholds = lighthouse_gossip_thresholds();
@@ -1744,9 +1755,22 @@ impl<E: EthSpec> Network<E> {
                                 pq_metadata::decoded(signed, decoded_bytes),
                             );
                         }
-                        // Notify the network
+                        use pq_measurement::bandwidth::protocol::{Key, Kind, gossipsub_capture};
+                        let object_key = if gossipsub_capture().is_some()
+                            && matches!(&msg, PubsubMessage::DataColumnSidecar(_))
+                        {
+                            Key::new(
+                                Kind::DataColumnFull,
+                                gs_msg.topic.as_str().as_bytes(),
+                                &id.0,
+                            )
+                            .map(Box::new)
+                        } else {
+                            None
+                        };
                         return Some(NetworkEvent::PubsubMessage {
                             id,
+                            object_key,
                             source: propagation_source,
                             topic: gs_msg.topic,
                             message: msg,
@@ -1797,9 +1821,20 @@ impl<E: EthSpec> Network<E> {
                                 cells_present = %column.sidecar().cells_present_bitmap(),
                                 "Decoded partial message"
                             );
-                            // Notify the network
+                            use pq_measurement::bandwidth::protocol::{
+                                Key, Kind, gossipsub_capture,
+                            };
+                            let object_key = gossipsub_capture().and_then(|_| {
+                                Key::new(
+                                    Kind::DataColumnPartial,
+                                    topic_hash.as_str().as_bytes(),
+                                    &group_id,
+                                )
+                                .map(Box::new)
+                            });
                             return Some(NetworkEvent::PartialDataColumnSidecar {
                                 source: peer_id,
+                                object_key,
                                 column: Box::new(column),
                                 topic,
                             });
