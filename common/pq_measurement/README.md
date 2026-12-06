@@ -264,7 +264,7 @@ subscriptions:
 | `eth.cl.p2p.stream.io` | `By` | Plaintext bytes read or accepted for writing by P2P mux streams, including protocol selection |
 | `eth.cl.p2p.rpc.io` | `By` | Framed consensus Req/Resp bytes crossing those streams after method selection |
 
-All four are cumulative and carry `network.io.direction` (`receive`/`transmit`).
+These metrics are cumulative and carry `network.io.direction` (`receive`/`transmit`).
 The gossip counters also carry `eth.cl.gossip.category` and
 `eth.cl.gossip.representation`. The Req/Resp counter adds
 `eth.cl.p2p.rpc.method` with the registered method name across protocol versions.
@@ -299,7 +299,19 @@ wrapper counts each successful read and accepted write below the codec, includin
 short operations and error response bytes. A later failure leaves transferred bytes
 counted. Both counters exclude transport headers, transport retransmissions and
 non-stream traffic. Compare levels or differences directly because they overlap.
-There is no telemetry-only hashing, encoding, compression or decoding.
+The payload and stream counters reuse encoded payload sizes and native I/O results.
+
+Selected MeshSub streams and, on Waggle builds, Waggle streams report positive plaintext I/O through
+`eth.cl.p2p.protocol.io`. With the bandwidth selector,
+`LIGHTHOUSE_TELEMETRY_BANDWIDTH_PARTITION=1` also adds
+`eth.cl.p2p.protocol.topic.io` and `eth.cl.p2p.protocol.remainder.io`.
+The partition uses the original encoded field spans and includes maintenance,
+reference controls, shared framing and explicitly classified remainders. RX bytes
+can remain pending until decode, reference resolution or stream abandonment.
+Compare matched, settled cumulative endpoints for exact conservation. A nonzero
+capture-loss increment censors attribution for the affected interval. The
+partition flag does not enable native object logs. Those have the independent
+`LIGHTHOUSE_TELEMETRY_BANDWIDTH_OBJECTS=1` opt-in.
 
 The SDK reads the atomic totals at each export, including idle zeroes. Each point
 covers the counter epoch. Consumers difference consecutive points and start a new
