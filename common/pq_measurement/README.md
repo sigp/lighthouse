@@ -346,11 +346,16 @@ column index. Partial aliases require a checked one-column-per-subnet mapping
 and verified cells. Native byte rows remain available where semantic evidence
 is absent.
 
-Use independently collected eligible publication handoffs to define an origin
-cohort, including zero-send handoffs. The bandwidth observer tracks native
-writes and does not replace the PQ publication records when those records
-are needed for the origin denominator. `pq.aggregate_traffic` retains its
-independent collector when `pq` is selected.
+Native TX rows describe accepted writes for established native keys. An exact
+eligible-origin cohort requires a separate inventory of publication handoffs,
+including failures and objects with no recipients. PQ publication logs can
+identify no-peer handoffs that reached native identity creation. A refused
+GossipSub handoff or failure before MessageId creation may leave an unjoinable
+handoff. WOOF proof chunking can fail before its publication observer opens a
+record. Treat these gaps as incomplete origin coverage. A receive-cache
+admission or absent native byte row cannot supply the missing
+origin identity. `pq.aggregate_traffic` retains its independent collector
+when `pq` is selected.
 
 Traffic configuration is immutable for the process lifetime. Configured future forks
 are included in the initial mapping; changing static networking configuration
