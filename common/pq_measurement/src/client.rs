@@ -233,7 +233,7 @@ pub(crate) fn bandwidth_context(
         "network":network, "genesis_validators_root":genesis_root,
         "genesis_time_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
         "slot_duration_ns":slot_duration.as_nanos().to_string(), "client_version":if client_commit.is_empty(){"unknown"}else{client_commit},
-        "network_library_revision":"7246bc3b8c04aebb9cfe489fe8baa15806ec231d", "instrumentation_revision":"lighthouse bandwidth registry 0.13.0 (spec 51beb1f); selected I/O, coherent optional topic partition and native TX frames",
+        "network_library_revision":"dc4d0e43e4cf90fa241cc73120752a60e4209936", "instrumentation_revision":"lighthouse bandwidth registry 0.13.0 (spec 51beb1f); selected I/O, coherent optional topic partition and native TX frames",
         "deployment_ref":deployment_ref,"subscription_config_ref":subscription_config_ref
     })
 }
