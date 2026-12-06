@@ -330,7 +330,7 @@ pub(crate) mod test_support {
 
         let midpoint = Barrier::new(4);
         let resume = Barrier::new(4);
-        std::thread::scope(|scope| {
+        let during = std::thread::scope(|scope| {
             for (direction, accepted, owned, rest) in [
                 (Direction::Tx, 13, 10, 3),
                 (Direction::Tx, 8, 5, 3),
@@ -369,6 +369,7 @@ pub(crate) mod test_support {
             assert_eq!(totals(&during, "gossipsub", "transmit"), None);
             assert_eq!(totals(&during, "gossipsub", "receive"), None);
             assert_eq!(totals(&during, "waggle", "transmit").unwrap().0, [4, 4, 0]);
+            during
         });
         let after = collect();
         assert_eq!(
@@ -382,6 +383,17 @@ pub(crate) mod test_support {
         assert_eq!(previous.0, interval.0);
         assert!(totals(&idle, "gossipsub", "receive").unwrap().1.1 < previous.1);
         assert!(previous.1 < interval.1);
+        if let Some(path) = std::env::var_os("PQ_MEASUREMENT_P2P_CAPTURE_DIR") {
+            for (name, request) in [
+                ("idle", idle),
+                ("before", before),
+                ("during", during),
+                ("after", after),
+            ] {
+                let path = std::path::Path::new(&path).join(format!("overlap-{name}-metrics.pb"));
+                std::fs::write(path, request.encode_to_vec()).unwrap();
+            }
+        }
         provider.shutdown().unwrap();
     }
 }
