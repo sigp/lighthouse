@@ -43,6 +43,7 @@ use lighthouse_network::{
 };
 use logging::crit;
 use operation_pool::ReceivedPreCapella;
+use pq_measurement::bandwidth::protocol::{Alias, gossipsub_capture};
 use pq_prover::Statement;
 use slot_clock::SlotClock;
 use ssz::Encode;
@@ -909,21 +910,21 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             &metrics::BEACON_DATA_COLUMN_GOSSIP_SLOT_START_DELAY_TIME,
             delay,
         );
-        match self
+        let verification = self
             .chain
             .verify_data_column_sidecar_for_gossip(column_sidecar.clone(), subnet_id)
-            .await
+            .await;
+        let mut object_key = object_key;
+        if let Some(capture) = gossipsub_capture()
+            && object_key.is_some()
+            && let Some(alias) = verified_full_column_alias(&verification)
+            && let Some(key) = object_key.take()
         {
+            capture.alias(*key, alias);
+        }
+
+        match verification {
             Ok(gossip_verified_data_column) => {
-                if let Some(key) = object_key {
-                    record_verified_column(
-                        *key,
-                        gossip_verified_data_column.block_root(),
-                        gossip_verified_data_column.slot(),
-                        gossip_verified_data_column.index(),
-                        false,
-                    );
-                }
                 metrics::inc_counter(
                     &metrics::BEACON_PROCESSOR_GOSSIP_DATA_COLUMN_SIDECAR_VERIFIED_TOTAL,
                 );
@@ -1274,6 +1275,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .verify_partial_data_column_sidecar_for_gossip(column, seen_duration)
             .await;
 
+        if let Some(key) = object_key
+            && let Some(capture) = gossipsub_capture()
+            && let Some(alias) = verified_partial_column_alias(&result, &self.chain.spec)
+        {
+            capture.alias(*key, alias);
+        }
+
         // Tracks the slot + (optional) Fulu header so we can:
         //   - run delay metrics after error handling
         //   - trigger `getBlobs` if we just learned about a Fulu header
@@ -1282,23 +1290,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let post_processing = match result {
             PartialColumnVerificationResult::Ok(column) => {
                 let slot = column.slot();
-                if let Some(key) = object_key {
-                    let partial = column.as_partial_column();
-                    // Decode uses the subnet as its column candidate. Require the one-column
-                    // mapping and actual KZG-verified cells before binding that candidate.
-                    if usize::try_from(self.chain.spec.data_column_sidecar_subnet_count).ok()
-                        == Some(T::EthSpec::number_of_columns())
-                        && !partial.sidecar().column().is_empty()
-                    {
-                        record_verified_column(
-                            *key,
-                            *partial.block_root(),
-                            slot,
-                            *partial.index(),
-                            true,
-                        );
-                    }
-                }
                 metrics::inc_counter(
                     &metrics::BEACON_PROCESSOR_GOSSIP_PARTIAL_DATA_COLUMN_SIDECAR_VERIFIED_TOTAL,
                 );
@@ -5093,9 +5084,214 @@ fn cl_envelope_result(id: Option<&str>, result: Result<(), &EnvelopeError>, can_
     pq_measurement::cl::verifier_result(id, outcome, reason);
 }
 
+fn verified_full_column_alias<T: BeaconChainTypes>(
+    verification: &Result<GossipVerifiedDataColumn<T>, GossipDataColumnError>,
+) -> Option<Alias> {
+    let verified = verification.as_ref().ok()?;
+    Some(Alias {
+        rule: "da-column-v1",
+        commitment: verified.block_root().0,
+        slot: verified.slot().as_u64(),
+        column_index: Some(verified.index()),
+        provenance: "gossip-verified full sidecar with original MessageId",
+        native_binding: false,
+    })
+}
+
+fn verified_partial_column_alias<E: EthSpec>(
+    verification: &PartialColumnVerificationResult<E>,
+    spec: &types::ChainSpec,
+) -> Option<Alias> {
+    let PartialColumnVerificationResult::Ok(verified) = verification else {
+        return None;
+    };
+    let partial = verified.as_partial_column();
+    // Decode uses the subnet as its column candidate. Require the one-column
+    // mapping and actual KZG-verified cells before binding that candidate.
+    if usize::try_from(spec.data_column_sidecar_subnet_count).ok() != Some(E::number_of_columns())
+        || partial.sidecar().column().is_empty()
+    {
+        return None;
+    }
+    Some(Alias {
+        rule: "da-column-v1",
+        commitment: partial.block_root().0,
+        slot: verified.slot().as_u64(),
+        column_index: Some(*partial.index()),
+        provenance: "gossip-verified partial sidecar with original group, checked preset and KZG-verified cells",
+        native_binding: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::ReprocessAllowance::{BlockAndPayload, BlockOnly, None, PayloadOnly};
+
+    #[tokio::test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "builds PQ genesis keys and real KZG columns"
+    )]
+    async fn data_column_aliases_require_actual_gossip_verification() {
+        use super::{verified_full_column_alias, verified_partial_column_alias};
+        use beacon_chain::{
+            ChainConfig, kzg_utils::blobs_to_data_column_sidecars_gloas,
+            test_utils::BeaconChainHarness,
+        };
+        use execution_layer::test_utils::generate_blobs;
+        use lighthouse_network::types::{GossipEncoding, GossipKind, GossipTopic, decode_partial};
+        use ssz::Encode;
+        use std::{sync::Arc, time::Duration};
+        use types::{
+            CellBitmap, DataColumnSubnetId, EthSpec, ForkContext, ForkName, Hash256,
+            MinimalEthSpec, PartialDataColumn, PartialDataColumnGroupId, Slot,
+        };
+
+        type E = MinimalEthSpec;
+        let fork = ForkName::Pq;
+        let spec = Arc::new(fork.make_genesis_spec(E::default_spec()));
+        let harness = BeaconChainHarness::builder(E::default())
+            .spec(spec.clone())
+            .deterministic_keypairs(E::slots_per_epoch() as usize)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .chain_config(ChainConfig {
+                enable_partial_columns: true,
+                pq_prover: Some(beacon_chain::chain_config::PqProverConfig::Reference),
+                verify_envelope_payload_hash_on_cl: false,
+                ..Default::default()
+            })
+            .build();
+        let slot = Slot::new(1);
+        harness.set_current_slot(slot);
+        let bundle = generate_blobs::<E>(1, fork).unwrap().0;
+        let (contents, _) = harness
+            .make_pq_block_with_bid(
+                harness.get_current_state(),
+                slot,
+                &[],
+                Option::None,
+                bundle.commitments.to_vec().try_into().unwrap(),
+            )
+            .await;
+        let root = contents.0.canonical_root();
+        harness.process_block(slot, root, contents).await.unwrap();
+        let forks = ForkContext::new::<E>(slot, Hash256::ZERO, &spec);
+        let columns = blobs_to_data_column_sidecars_gloas(
+            &bundle.blobs.iter().collect::<Vec<_>>(),
+            root,
+            slot,
+            &harness.chain.kzg,
+            &spec,
+        )
+        .unwrap();
+        assert!(columns.len() > 1);
+        let mut indices = Vec::new();
+
+        for full in columns.into_iter().take(2) {
+            let index = *full.index();
+            let subnet = DataColumnSubnetId::from_column_index(index, &spec);
+            let wrong_subnet =
+                DataColumnSubnetId::from_column_index(index.saturating_add(1), &spec);
+            let failed_full = harness
+                .chain
+                .verify_data_column_sidecar_for_gossip(full.clone(), wrong_subnet)
+                .await;
+            assert!(matches!(
+                failed_full,
+                Err(super::GossipDataColumnError::InvalidSubnetId { .. })
+            ));
+            assert!(verified_full_column_alias(&failed_full).is_none());
+            let verified_full = harness
+                .chain
+                .verify_data_column_sidecar_for_gossip(full.clone(), subnet)
+                .await;
+            let full_alias = verified_full_column_alias(&verified_full).unwrap_or_else(|| {
+                panic!("full DA verification failed: {:?}", verified_full.err())
+            });
+
+            let PartialDataColumn::Gloas(partial) = full.to_partial().unwrap() else {
+                panic!("post-Gloas fixture")
+            };
+            let topic = GossipTopic::new(
+                GossipKind::DataColumnSidecar(subnet),
+                GossipEncoding::default(),
+                forks.current_fork_digest(),
+            );
+            let mut group = vec![1]; // Post-Gloas native group version.
+            group.extend(
+                PartialDataColumnGroupId {
+                    beacon_block_root: root,
+                    slot,
+                }
+                .as_ssz_bytes(),
+            );
+            let decoded =
+                decode_partial::<E>(&topic, &group, &partial.sidecar.as_ssz_bytes(), &forks)
+                    .unwrap();
+            let verified_partial = harness
+                .chain
+                .verify_partial_data_column_sidecar_for_gossip(Box::new(decoded), Duration::ZERO)
+                .await;
+            let partial_alias = verified_partial_column_alias(&verified_partial, &spec)
+                .expect("valid partial with cells");
+            assert_eq!(full_alias.commitment, root.0);
+            assert_eq!(full_alias.commitment, partial_alias.commitment);
+            assert_eq!(full_alias.slot, slot.as_u64());
+            assert_eq!(full_alias.slot, partial_alias.slot);
+            assert_eq!(full_alias.column_index, Some(index));
+            assert_eq!(full_alias.column_index, partial_alias.column_index);
+            assert!(!full_alias.native_binding);
+            assert!(partial_alias.native_binding);
+            indices.push(index);
+
+            let mut wrong_preset = (*spec).clone();
+            wrong_preset.data_column_sidecar_subnet_count = wrong_preset
+                .data_column_sidecar_subnet_count
+                .saturating_sub(1);
+            assert!(verified_partial_column_alias(&verified_partial, &wrong_preset).is_none());
+
+            let mut bad_cell = partial.clone();
+            bad_cell.sidecar.kzg_proofs = vec![types::KzgProof::empty()].try_into().unwrap();
+            let failed_partial = harness
+                .chain
+                .verify_partial_data_column_sidecar_for_gossip(
+                    Box::new(bad_cell.into()),
+                    Duration::ZERO,
+                )
+                .await;
+            assert!(matches!(
+                failed_partial,
+                super::PartialColumnVerificationResult::Err(
+                    super::GossipPartialDataColumnError::GossipDataColumnError(
+                        super::GossipDataColumnError::InvalidKzgProof(_)
+                    )
+                )
+            ));
+            assert!(verified_partial_column_alias(&failed_partial, &spec).is_none());
+
+            let mut empty = partial;
+            empty.sidecar.cells_present_bitmap =
+                CellBitmap::<E>::with_capacity(empty.sidecar.column.len()).unwrap();
+            empty.sidecar.column = Default::default();
+            empty.sidecar.kzg_proofs = Default::default();
+            let no_cells = harness
+                .chain
+                .verify_partial_data_column_sidecar_for_gossip(
+                    Box::new(empty.into()),
+                    Duration::ZERO,
+                )
+                .await;
+            assert!(matches!(
+                no_cells,
+                super::PartialColumnVerificationResult::Err(
+                    super::GossipPartialDataColumnError::EmptyMessage
+                )
+            ));
+            assert!(verified_partial_column_alias(&no_cells, &spec).is_none());
+        }
+        assert_eq!(indices, [0, 1]);
+    }
 
     #[test]
     fn reprocess_allowance_gates() {
@@ -5132,30 +5328,5 @@ mod tests {
                 "re-queuing twice from {start:?} should be terminal"
             );
         }
-    }
-}
-
-fn record_verified_column(
-    key: pq_measurement::bandwidth::protocol::Key,
-    block_root: Hash256,
-    slot: Slot,
-    column_index: ColumnIndex,
-    partial: bool,
-) {
-    use pq_measurement::bandwidth::protocol::{Alias, gossipsub_capture};
-
-    if let Some(capture) = gossipsub_capture() {
-        capture.alias(key, Alias {
-            rule: "da-column-v1",
-            commitment: block_root.0,
-            slot: slot.as_u64(),
-            column_index: Some(column_index),
-            provenance: if partial {
-                "gossip-verified partial sidecar; original group, checked one-column-per-subnet preset and KZG-verified cells"
-            } else {
-                "gossip-verified full sidecar; original MessageId and typed sidecar root and index"
-            },
-            native_binding: partial,
-        });
     }
 }
