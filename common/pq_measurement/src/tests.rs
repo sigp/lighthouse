@@ -677,6 +677,16 @@ async fn wait_until(condition: impl Fn() -> bool) {
     .expect("collector condition timed out");
 }
 
+pub(crate) fn collector_protobuf(collector: &Collector) -> Vec<Vec<u8>> {
+    collector
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(prost::Message::encode_to_vec)
+        .collect()
+}
+
 pub(crate) fn collector_records(collector: &Collector) -> Vec<Value> {
     collector
         .requests

@@ -557,14 +557,23 @@ impl Recorder {
     }
 
     fn valid_record_body(&self, event_name: &str, data: &Value) -> bool {
-        if event_name == "eth.cl.traffic_object_bytes" {
-            valid_body_with_integer_limit(data, self.max_record_bytes, i64::MAX as u64)
-        } else if event_name == "eth.cl.traffic_context" && data.get("rpc_io").is_some() {
-            // Each of the 17 method coverage entries adds several containers and keys to the
-            // conservative traversal budget. Preserve the configured serialized size limit.
-            valid_body(data, self.max_record_bytes.saturating_add(32_768))
-                && serde_json::to_vec(data)
-                    .is_ok_and(|encoded| encoded.len() <= self.max_record_bytes)
+        let object_record = event_name == "eth.cl.traffic_object_bytes";
+        let expanded_context = event_name == "eth.cl.traffic_context"
+            && (data.get("rpc_io").is_some() || data.get("protocol_io").is_some());
+        if object_record || expanded_context {
+            // The closed protocol/context maps and bounded object batches contain many small
+            // nested values. Allow a larger traversal budget but keep the serialized limit.
+            let integer_limit = if object_record {
+                i64::MAX as u64
+            } else {
+                MAX_COUNT
+            };
+            valid_body_with_integer_limit(
+                data,
+                self.max_record_bytes.saturating_add(196_608),
+                integer_limit,
+            ) && serde_json::to_vec(data)
+                .is_ok_and(|encoded| encoded.len() <= self.max_record_bytes)
         } else {
             valid_body(data, self.max_record_bytes)
         }

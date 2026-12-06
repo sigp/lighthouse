@@ -576,3 +576,87 @@ impl Driver {
         activity.finished.notify_one();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: u64) -> Key {
+        Key::new(
+            Kind::Aggregate,
+            b"/eth2/01020304/beacon_aggregate_and_proof/ssz_snappy",
+            &id.to_le_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn row_limit_preserves_existing_deltas_and_marks_overflow() {
+        let mut window = Window::default();
+        for id in 0..MAX_ROWS_PER_WINDOW as u64 {
+            window.add(Sample::Bytes(key(id), [1, 0, 2]));
+        }
+        assert!(!window.lost);
+        window.add(Sample::Bytes(key(MAX_ROWS_PER_WINDOW as u64), [10, 0, 5]));
+        assert!(window.lost);
+        window.add(Sample::Bytes(key(0), [0, 7, 0]));
+        assert_eq!(window.rows.get(&key(0)).unwrap().bytes, Some([1, 7, 2]));
+        assert_eq!(window.row_count, MAX_ROWS_PER_WINDOW);
+    }
+
+    #[test]
+    fn conflicting_aliases_preserve_one_delta_and_distinct_evidence() {
+        let mut window = Window::default();
+        let key = key(1);
+        let alias = Alias {
+            rule: "test-signed-object",
+            commitment: [1; 32],
+            slot: 2,
+            column_index: None,
+            provenance: "test valid typed object",
+            native_binding: false,
+        };
+        window.add(Sample::Alias(key.clone(), alias));
+        window.add(Sample::Bytes(key.clone(), [(1 << 53) + 1, 0, 2]));
+        window.add(Sample::Alias(key.clone(), alias));
+        window.add(Sample::Alias(
+            key.clone(),
+            Alias {
+                commitment: [2; 32],
+                ..alias
+            },
+        ));
+        let row = window.rows.get(&key).unwrap();
+        assert_eq!(row.bytes, Some([(1 << 53) + 1, 0, 2]));
+        assert_eq!(row.aliases.len(), 2);
+        assert_eq!(window.row_count, 2);
+        assert!(!window.lost);
+        assert!(sum_bytes([i64::MAX as u64, 0, 0], [0, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn backward_clock_step_preserves_open_bounds_and_skips_overlap() {
+        let mut driver = Driver::new(
+            Family::Gossipsub,
+            Start {
+                mono: WINDOW_NS,
+                wall: 10 * WINDOW_NS,
+            },
+        );
+        driver.open_through(1);
+        driver.observe_clock(2 * WINDOW_NS, 8 * WINDOW_NS);
+        assert_eq!(driver.windows.get(&1).unwrap().start, 11 * WINDOW_NS);
+        assert_eq!(driver.windows.get(&1).unwrap().end, 12 * WINDOW_NS);
+        assert!(driver.windows.get(&1).unwrap().uncertain_since.is_some());
+        driver.open_through(2);
+        assert!(!driver.windows.contains_key(&2));
+
+        driver.observe_clock(3 * WINDOW_NS, 9 * WINDOW_NS);
+        driver.open_through(2);
+        assert!(!driver.windows.contains_key(&2));
+        driver.open_through(5);
+        let resumed = driver.windows.get(&5).unwrap();
+        assert_eq!(resumed.start, 12 * WINDOW_NS);
+        assert!(resumed.uncertain_since.unwrap() <= 8 * WINDOW_NS);
+    }
+}

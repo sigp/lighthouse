@@ -648,6 +648,12 @@ mod tests {
                 serde_json::to_vec_pretty(&records).unwrap(),
             )
             .unwrap();
+            for (index, request) in crate::tests::collector_protobuf(&sink)
+                .into_iter()
+                .enumerate()
+            {
+                std::fs::write(path.join(format!("logs-{index}.pb")), request).unwrap();
+            }
             std::fs::write(path.join("idle-metrics.pb"), idle.encode_to_vec()).unwrap();
             std::fs::write(
                 path.join("transferred-metrics.pb"),
