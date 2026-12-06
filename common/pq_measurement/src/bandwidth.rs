@@ -70,12 +70,15 @@ pub(crate) async fn shutdown(recorder: &Recorder, timeout: std::time::Duration) 
 }
 
 fn stop_object_admission(captures: &[Arc<protocol::Capture>], recorder: &Recorder) {
-    for capture in captures {
-        capture.prepare_shutdown();
-    }
-    let (mono, wall) = recorder.source_times();
-    for capture in captures {
-        capture.finish_admission(mono, wall);
+    let prepared: Vec<_> = captures
+        .iter()
+        .filter(|capture| capture.prepare_shutdown())
+        .collect();
+    if !prepared.is_empty() {
+        let (mono, wall) = recorder.source_times();
+        for capture in prepared {
+            capture.finish_admission(mono, wall);
+        }
     }
 }
 
