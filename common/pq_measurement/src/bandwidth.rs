@@ -1,6 +1,7 @@
 //! Gossip payload copies and P2P stream bytes exported as cumulative OpenTelemetry counters.
 //! Hooks add to fixed atomics; the SDK reads them at each `OTEL_METRIC_EXPORT_INTERVAL`.
 mod p2p;
+pub mod protocol;
 pub mod waggle;
 
 pub use p2p::{IoBytes, P2pBandwidth, RpcIo};
@@ -39,6 +40,32 @@ static GOSSIP: Mutex<Option<Arc<Gossip>>> = Mutex::new(None);
 pub enum Direction {
     Rx = 0,
     Tx = 1,
+}
+
+pub(crate) async fn shutdown(recorder: &Recorder, timeout: std::time::Duration) -> bool {
+    let captures = GOSSIP
+        .lock()
+        .ok()
+        .and_then(|installed| {
+            installed
+                .as_ref()
+                .filter(|gossip| std::ptr::eq(gossip.recorder.as_ref(), recorder))
+                .map(|gossip| {
+                    gossip
+                        .protocols
+                        .iter()
+                        .filter_map(|protocol| protocol.capture.clone())
+                        .collect::<Vec<_>>()
+                })
+        })
+        .unwrap_or_default();
+    tokio::time::timeout(timeout, async {
+        for capture in captures {
+            capture.shutdown().await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 fn category(series: usize) -> &'static str {
@@ -110,6 +137,7 @@ pub struct Gossip {
     enabled: [bool; SERIES],
     context: Value,
     next_context_ns: AtomicU64,
+    protocols: Vec<protocol::Protocol>,
     _instruments: Vec<ObservableCounter<u64>>,
 }
 impl Gossip {
@@ -136,6 +164,11 @@ impl Gossip {
             .meter("lighthouse.eth.telemetry");
         let gossip = Self::new(recorder, &meter, partials, envelope, da, p2p, aggregates)?;
         gossip.emit_context();
+        for protocol in &gossip.protocols {
+            if let Some(capture) = &protocol.capture {
+                protocol::register_alias_capture(capture);
+            }
+        }
         *installed = Some(gossip.clone());
         Ok(gossip)
     }
@@ -202,6 +235,7 @@ impl Gossip {
         });
         let (bytes, units) = (counts.clone(), counts.clone());
         let waggle = waggle::WaggleIo::install(meter, &mut context, aggregates.waggle);
+        let protocols = p2p.protocols.clone();
         let instruments = [
             meter
                 .u64_observable_counter("eth.cl.gossip.io")
@@ -231,9 +265,17 @@ impl Gossip {
             counts,
             enabled,
             context,
+            protocols,
             _instruments: instruments,
         }))
     }
+    pub fn protocol(&self, family: protocol::Family) -> Option<protocol::Protocol> {
+        self.protocols
+            .iter()
+            .find(|protocol| protocol.family == family)
+            .cloned()
+    }
+
     fn emit_context(&self) {
         self.recorder.emit(
             "eth.cl.traffic_context",
@@ -400,6 +442,25 @@ mod tests {
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
         let meter = provider.meter("lighthouse.eth.telemetry");
+        use protocol::{Alias, Family, Key, Kind, Protocol};
+        let mesh = Protocol::new(
+            Family::Gossipsub,
+            &recorder,
+            Kind::ALL,
+            true,
+            true,
+            120_000_000_000,
+        );
+        let waggle = Protocol::new(
+            Family::Waggle,
+            &recorder,
+            [Kind::Aggregate],
+            true,
+            true,
+            120_000_000_000,
+        );
+        let mesh_capture = mesh.capture.clone().unwrap();
+        let waggle_capture = waggle.capture.clone().unwrap();
         let gossip = Gossip::new(
             recorder.clone(),
             &meter,
@@ -413,6 +474,7 @@ mod tests {
                         .map(|bytes| bytes.load(Ordering::Relaxed))
                 })),
                 rpc: Some(rpc.clone()),
+                protocols: vec![mesh.clone(), waggle.clone()],
             },
             AggregateCoverage {
                 gossipsub: true,
@@ -441,15 +503,17 @@ mod tests {
                 .filter(|metric| metric.name.starts_with("eth.cl.p2p."))
         }
         let idle = collect();
-        assert_eq!(p2p_metrics(&idle).count(), 2);
+        assert_eq!(p2p_metrics(&idle).count(), 3);
         let large = (1_u64 << 53) + 1;
         stream[0].store(large, Ordering::Relaxed);
         stream[1].store(i64::MAX as u64, Ordering::Relaxed);
         rpc.method(2).unwrap().add(Direction::Rx, 3);
-        let waggle = waggle::WaggleIo::active().unwrap();
-        waggle.observe(Direction::Rx, 11, 0, 48);
-        waggle.observe(Direction::Rx, 0, 3, 48);
-        waggle.observe(Direction::Tx, 13, 5, 48);
+        mesh.totals.add(Direction::Tx, 14);
+        waggle.totals.add(Direction::Rx, 19);
+        let waggle_fields = waggle::WaggleIo::active().unwrap();
+        waggle_fields.observe(Direction::Rx, 11, 0, 48);
+        waggle_fields.observe(Direction::Rx, 0, 3, 48);
+        waggle_fields.observe(Direction::Tx, 13, 5, 48);
         let transferred = collect();
         for (name, expected_len, expected_keys) in [
             ("eth.cl.p2p.stream.io", 2, &["network.io.direction"][..]),
@@ -457,6 +521,11 @@ mod tests {
                 "eth.cl.p2p.rpc.io",
                 34,
                 &["eth.cl.p2p.rpc.method", "network.io.direction"],
+            ),
+            (
+                "eth.cl.p2p.protocol.io",
+                4,
+                &["eth.cl.p2p.protocol.family", "network.io.direction"],
             ),
         ] {
             let initial = p2p_metrics(&idle)
@@ -508,6 +577,8 @@ mod tests {
             values.sort_unstable();
             if expected_len == 2 {
                 assert_eq!(values, [large as i64, i64::MAX]);
+            } else if expected_len == 4 {
+                assert_eq!(values, [14, 19]);
             } else {
                 assert_eq!(values, [3]);
             }
@@ -565,9 +636,76 @@ mod tests {
             assert_eq!(values, expected);
         }
 
+        let make_key = |kind, name: &str, id| {
+            let topic = format!("/eth2/aabbccdd/{name}/ssz_snappy");
+            Key::new(kind, topic.as_bytes(), id).unwrap()
+        };
+        let aggregate_topic = "beacon_aggregate_and_proof";
+        let column_topic = "data_column_sidecar_10";
+        let full = make_key(Kind::DataColumnFull, column_topic, &[3; 20]);
+        let partial = make_key(Kind::DataColumnPartial, column_topic, &[4; 41]);
+        let other_column = make_key(Kind::DataColumnFull, "data_column_sidecar_11", &[5; 20]);
+        let aggregate = make_key(Kind::Aggregate, aggregate_topic, &[6; 20]);
+        mesh_capture.bytes(aggregate.clone(), [large, 0, 1]);
+        mesh_capture.bytes(aggregate, [1, 0, 1]);
+        mesh_capture.bytes(full.clone(), [30, 0, 3]);
+        mesh_capture.bytes(partial.clone(), [10, 41, 3]);
+        mesh_capture.bytes(other_column.clone(), [40, 0, 3]);
+        waggle_capture.bytes(
+            make_key(Kind::Aggregate, aggregate_topic, &[7; 48]),
+            [0, 51, 5],
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        for (key, index, partial) in [
+            (full, 10, false),
+            (partial, 10, true),
+            (other_column, 11, false),
+        ] {
+            mesh_capture.alias(
+                key,
+                Alias {
+                    rule: "da-column-v1",
+                    commitment: [7; 32],
+                    slot: 1,
+                    column_index: Some(index),
+                    provenance: "test verified typed sidecar binding",
+                    native_binding: partial,
+                },
+            );
+        }
+        for (kind, topic) in [
+            (Kind::Ptc, "payload_attestation_message"),
+            (Kind::Attestation, "beacon_attestation_10"),
+            (Kind::BeaconBlock, "beacon_block"),
+            (Kind::ExecutionPayloadEnvelope, "execution_payload"),
+        ] {
+            mesh_capture.bytes(make_key(kind, topic, &[8; 20]), [7, 0, 5]);
+        }
+        mesh_capture.shutdown().await;
+        waggle_capture.shutdown().await;
+
         assert!(recorder.shutdown(Duration::from_secs(2)).await);
-        let context = crate::tests::collector_records(&sink)
-            .into_iter()
+        let records = crate::tests::collector_records(&sink);
+        let rows: Vec<_> = records
+            .iter()
+            .filter_map(|row| row["data"]["batch"]["rows"].as_array())
+            .flatten()
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["native_id"] == format!("0x{}", "06".repeat(20)))
+                .filter_map(|r| r["bytes"]["data_bytes"].as_u64())
+                .sum::<u64>(),
+            large + 1,
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.get("alias").is_some()).count(),
+            3
+        );
+        assert!(rows.iter().any(|r| r["kind"] == "ptc"));
+        let context = records
+            .iter()
             .find(|row| row["event_name"] == "eth.cl.traffic_context")
             .unwrap();
         assert_eq!(context["data"]["stream_io"]["rx"]["status"], "observed");
@@ -587,6 +725,17 @@ mod tests {
                 serde_json::to_vec_pretty(&[context]).unwrap(),
             )
             .unwrap();
+            std::fs::write(
+                path.join("records.json"),
+                serde_json::to_vec_pretty(&records).unwrap(),
+            )
+            .unwrap();
+            for (index, request) in crate::tests::collector_protobuf(&sink)
+                .into_iter()
+                .enumerate()
+            {
+                std::fs::write(path.join(format!("logs-{index}.pb")), request).unwrap();
+            }
             std::fs::write(path.join("idle-metrics.pb"), idle.encode_to_vec()).unwrap();
             std::fs::write(
                 path.join("transferred-metrics.pb"),

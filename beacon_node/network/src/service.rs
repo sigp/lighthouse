@@ -659,6 +659,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 id,
                 source,
                 message,
+                object_key,
                 received_at,
                 received_wall,
                 decoded_bytes,
@@ -679,6 +680,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                             id,
                             source,
                             message,
+                            object_key,
                             should_process,
                             received_at,
                             received_wall,
@@ -691,6 +693,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                             id,
                             source,
                             message,
+                            object_key,
                             true,
                             received_at,
                             received_wall,
@@ -702,9 +705,10 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             NetworkEvent::PartialDataColumnSidecar {
                 source,
                 column,
+                object_key,
                 topic,
             } => {
-                self.handle_partial_data_column_sidecar(source, column, topic);
+                self.handle_partial_data_column_sidecar(source, column, topic, object_key);
             }
             NetworkEvent::WaggleSubscribe {
                 topic,
@@ -1548,6 +1552,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         peer_id: PeerId,
         column: Box<PartialDataColumn<T::EthSpec>>,
         topic: GossipTopic,
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
     ) {
         self.handle_beacon_processor_send_result(
             self.network_beacon_processor
@@ -1559,6 +1564,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         .now_duration()
                         .unwrap_or_default(),
                     topic,
+                    object_key,
                 ),
         )
     }
@@ -1572,6 +1578,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         message_id: MessageId,
         peer_id: PeerId,
         gossip_message: PubsubMessage<T::EthSpec>,
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
         should_process: bool,
         received_at: Instant,
         received_wall: SystemTime,
@@ -1697,6 +1704,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                             column_sidecar,
                             seen_timestamp,
                             true,
+                            object_key,
                         ),
                 )
             }

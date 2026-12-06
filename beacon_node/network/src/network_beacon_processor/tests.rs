@@ -482,6 +482,7 @@ impl TestRig {
                     data_column.clone(),
                     Duration::from_secs(0),
                     true,
+                    None,
                 )
                 .unwrap();
         }
