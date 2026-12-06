@@ -1,5 +1,6 @@
 //! Fixed selected-protocol totals, optional partitions and bounded native TX accounting.
 
+pub(crate) mod export;
 mod objects;
 
 use super::{Direction, IoBytes};
@@ -9,7 +10,13 @@ use opentelemetry::{
     metrics::{Meter, ObservableCounter},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub use objects::{Alias, Capture, Key, MAX_ROWS_PER_WINDOW, WINDOW_NS};
 
@@ -128,17 +135,105 @@ impl Remainder {
     }
 }
 
-/// Fixed counters with no topic strings or native IDs at the reporting boundary.
+/// A topic category or remainder in one settled measurement update.
+#[derive(Clone, Copy)]
+pub enum ByteClass {
+    Topic(Category),
+    Remainder(Remainder),
+}
+
+const SNAPSHOT_ATTEMPTS: usize = 4;
+
 #[derive(Default)]
+struct Counts {
+    active: AtomicUsize,
+    completed: AtomicU64,
+    total: AtomicU64,
+    categories: [AtomicU64; Category::ALL.len()],
+    remainders: [AtomicU64; Remainder::ALL.len()],
+    last_sample: AtomicU64,
+}
+
+struct Update<'a>(&'a Counts);
+
+impl Drop for Update<'_> {
+    fn drop(&mut self) {
+        self.0.completed.fetch_add(1, SeqCst);
+        self.0.active.fetch_sub(1, SeqCst);
+    }
+}
+
+impl Counts {
+    fn begin(&self) -> Update<'_> {
+        self.active.fetch_add(1, SeqCst);
+        Update(self)
+    }
+
+    fn sample(&self, epoch: u64) -> Option<Snapshot> {
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let completed = self.completed.load(SeqCst);
+            if self.active.load(SeqCst) != 0 {
+                continue;
+            }
+            let point = Snapshot {
+                total: self.total.load(SeqCst),
+                categories: self
+                    .categories
+                    .each_ref()
+                    .map(|counter| counter.load(SeqCst)),
+                remainders: self
+                    .remainders
+                    .each_ref()
+                    .map(|counter| counter.load(SeqCst)),
+                end: unix_ns()?,
+            };
+            // A single ordering across all counters and update markers excludes any
+            // writer that overlaps the copy, including concurrent writers and settlement.
+            if self.active.load(SeqCst) == 0 && self.completed.load(SeqCst) == completed {
+                if epoch == 0
+                    || point.end < epoch
+                    || point.total > i64::MAX as u64
+                    || point.end <= self.last_sample.fetch_max(point.end, SeqCst)
+                {
+                    return None;
+                }
+                return Some(point);
+            }
+        }
+        None
+    }
+}
+
+fn unix_ns() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+struct Snapshot {
+    total: u64,
+    categories: [u64; Category::ALL.len()],
+    remainders: [u64; Remainder::ALL.len()],
+    end: u64,
+}
+
+/// Fixed counters with no topic strings or native IDs at the reporting boundary.
 pub struct Partition {
-    categories: [IoBytes; Category::ALL.len()],
-    remainders: [IoBytes; Remainder::ALL.len()],
+    directions: [Counts; 2],
     observed: [bool; Category::ALL.len()],
+    epoch: u64,
 }
 
 impl Partition {
     fn new(categories: impl IntoIterator<Item = Category>) -> Self {
-        let mut state = Self::default();
+        let mut state = Self {
+            directions: Default::default(),
+            observed: [false; Category::ALL.len()],
+            epoch: unix_ns().unwrap_or_default(),
+        };
         for category in categories {
             if let Some(observed) = state.observed.get_mut(category as usize) {
                 *observed = true;
@@ -151,20 +246,39 @@ impl Partition {
         self.observed.get(category as usize) == Some(&true)
     }
 
-    pub fn topic(&self, direction: Direction, category: Category, bytes: usize) {
-        if self.observes(category)
-            && let Some(counter) = self.categories.get(category as usize)
-        {
-            counter.add(direction, bytes);
-        } else {
-            self.remainder(direction, Remainder::UncoveredTopic, bytes);
+    /// A write supplies its accepted total and all runs together. A read supplies its
+    /// accepted total first, and each subsequent settlement has a zero accepted total.
+    pub fn record(
+        &self,
+        direction: Direction,
+        accepted: usize,
+        spans: impl IntoIterator<Item = (ByteClass, usize)>,
+    ) {
+        let Some(counts) = self.directions.get(direction as usize) else {
+            return;
+        };
+        let _update = counts.begin();
+        if accepted != 0 {
+            counts.total.fetch_add(accepted as u64, SeqCst);
+        }
+        for (class, bytes) in spans {
+            let counter = match class {
+                ByteClass::Topic(category) if self.observes(category) => {
+                    counts.categories.get(category as usize)
+                }
+                ByteClass::Topic(_) => counts.remainders.get(Remainder::UncoveredTopic as usize),
+                ByteClass::Remainder(reason) => counts.remainders.get(reason as usize),
+            };
+            if bytes != 0
+                && let Some(counter) = counter
+            {
+                counter.fetch_add(bytes as u64, SeqCst);
+            }
         }
     }
 
-    pub fn remainder(&self, direction: Direction, reason: Remainder, bytes: usize) {
-        if let Some(counter) = self.remainders.get(reason as usize) {
-            counter.add(direction, bytes);
-        }
+    fn sample(&self, direction: Direction) -> Option<Snapshot> {
+        self.directions.get(direction as usize)?.sample(self.epoch)
     }
 }
 
@@ -280,6 +394,15 @@ impl Protocol {
         self
     }
 
+    /// Positive raw I/O for a totals-only direction, or an unsettled receive.
+    pub fn record_total(&self, direction: Direction, bytes: usize) {
+        if let Some(partition) = &self.partition {
+            partition.record(direction, bytes, []);
+        } else {
+            self.totals.add(direction, bytes);
+        }
+    }
+
     fn coverage(&self, direction: Direction) -> Value {
         let tx = matches!(direction, Direction::Tx);
         let partition = if let Some(partition) = &self.partition {
@@ -302,9 +425,9 @@ impl Protocol {
             json!({
                 "status": "observed",
                 "hook": if tx {
-                    "actual encoded protobuf spans intersected with successful selected plaintext write prefixes"
+                    "actual encoded protobuf spans and successful selected plaintext write prefixes; contended snapshots omitted together"
                 } else {
-                    "original protobuf spans on selected plaintext reads, with terminal settlement of undecoded read-ahead"
+                    "original protobuf spans on selected plaintext reads and terminal settlement; contended snapshots omitted together"
                 },
                 "dispatch_before_hook": match (self.family, tx) {
                     (_, true) => "native peer queues and framing",
@@ -377,9 +500,9 @@ impl Protocol {
                 "max_entries": if tx { bounds.tx_entries } else { bounds.rx_entries },
                 "max_age_ns": bounds.age_ns.to_string(),
                 "evidence": if tx {
-                    "same-peer IHAVE provenance in final shuffled, truncated IWANT order; native topic at IDONTWANT generation"
+                    "same-peer original IHAVE topic agreement in final shuffled, truncated IWANT order; native topic at IDONTWANT generation"
                 } else {
-                    "same-process native complete-message ID and topic from local production and accepted pubsub inputs; conflicting or expired evidence is unresolved"
+                    "same-process native ID and topic from local production and accepted pubsub inputs; bounded ID-hash loss buckets, with conflicts and expiry unresolved"
                 }
             });
         }
@@ -410,8 +533,6 @@ pub(super) fn install(
     }
     let mut scope = serde_json::Map::new();
     let mut series = Vec::new();
-    let mut topics = Vec::new();
-    let mut remainders = Vec::new();
     for protocol in protocols {
         scope.insert(
             protocol.family.name().into(),
@@ -421,45 +542,27 @@ pub(super) fn install(
                 "tx": protocol.coverage(Direction::Tx)
             }),
         );
+        if protocol.partition.is_some() {
+            continue;
+        }
         for (dir, name) in [(Direction::Rx, "receive"), (Direction::Tx, "transmit")] {
-            let family = || KeyValue::new("eth.cl.p2p.protocol.family", protocol.family.name());
-            let direction = || KeyValue::new("network.io.direction", name);
-            series.push((protocol.totals.clone(), dir, [family(), direction()]));
-            if let Some(partition) = &protocol.partition {
-                for category in Category::ALL
-                    .into_iter()
-                    .filter(|category| partition.observes(*category))
-                {
-                    topics.push((
-                        partition.clone(),
-                        category,
-                        dir,
-                        [
-                            family(),
-                            direction(),
-                            KeyValue::new("eth.cl.p2p.protocol.category", category.name()),
-                        ],
-                    ));
-                }
-                for reason in Remainder::ALL {
-                    remainders.push((
-                        partition.clone(),
-                        reason,
-                        dir,
-                        [
-                            family(),
-                            direction(),
-                            KeyValue::new("eth.cl.p2p.protocol.remainder", reason.name()),
-                        ],
-                    ));
-                }
-            }
+            series.push((
+                protocol.totals.clone(),
+                dir,
+                [
+                    KeyValue::new("eth.cl.p2p.protocol.family", protocol.family.name()),
+                    KeyValue::new("network.io.direction", name),
+                ],
+            ));
         }
     }
     context["protocol_io"] = Value::Object(scope);
-    let mut instruments = vec![
+    if series.is_empty() {
+        return Vec::new();
+    }
+    vec![
         meter
-            .u64_observable_counter("eth.cl.p2p.protocol.io")
+            .u64_observable_counter(export::TOTAL)
             .with_unit("By")
             .with_description("Positive plaintext I/O on selected dissemination protocol streams")
             .with_callback(move |observer| {
@@ -468,48 +571,5 @@ pub(super) fn install(
                 }
             })
             .build(),
-    ];
-    if !topics.is_empty() {
-        instruments.push(
-            meter
-                .u64_observable_counter("eth.cl.p2p.protocol.topic.io")
-                .with_unit("By")
-                .with_description(
-                    "Settled selected protocol bytes with one established topic owner",
-                )
-                .with_callback(move |observer| {
-                    for (partition, category, direction, attributes) in &topics {
-                        if let Some(counter) = partition.categories.get(*category as usize) {
-                            super::p2p::observe_bytes(
-                                observer,
-                                counter.get(*direction),
-                                attributes,
-                            );
-                        }
-                    }
-                })
-                .build(),
-        );
-    }
-    if !remainders.is_empty() {
-        instruments.push(
-            meter
-                .u64_observable_counter("eth.cl.p2p.protocol.remainder.io")
-                .with_unit("By")
-                .with_description("Settled selected protocol bytes by disjoint remainder reason")
-                .with_callback(move |observer| {
-                    for (partition, reason, direction, attributes) in &remainders {
-                        if let Some(counter) = partition.remainders.get(*reason as usize) {
-                            super::p2p::observe_bytes(
-                                observer,
-                                counter.get(*direction),
-                                attributes,
-                            );
-                        }
-                    }
-                })
-                .build(),
-        );
-    }
-    instruments
+    ]
 }
