@@ -65,6 +65,7 @@ pub struct P2pBandwidth {
     /// Snapshot of received and transmitted bytes, in that order.
     pub stream: Option<Box<dyn Fn() -> [u64; 2] + Send + Sync>>,
     pub rpc: Option<RpcIo>,
+    pub protocols: Vec<super::protocol::Protocol>,
 }
 
 impl P2pBandwidth {
@@ -133,11 +134,16 @@ impl P2pBandwidth {
                 })
                 .build()
         });
-        stream.into_iter().chain(rpc)
+        let protocols = super::protocol::install(meter, context, self.protocols);
+        stream.into_iter().chain(rpc).chain(protocols)
     }
 }
 
-fn observe_bytes(observer: &dyn AsyncInstrument<u64>, bytes: u64, attributes: &[KeyValue]) {
+pub(super) fn observe_bytes(
+    observer: &dyn AsyncInstrument<u64>,
+    bytes: u64,
+    attributes: &[KeyValue],
+) {
     // OTLP has a signed integer field. The SDK would otherwise encode an out-of-range count as zero.
     if i64::try_from(bytes).is_ok() {
         observer.observe(bytes, attributes);
