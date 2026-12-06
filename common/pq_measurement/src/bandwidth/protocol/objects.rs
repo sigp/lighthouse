@@ -3,10 +3,12 @@ use crate::{Mode, Recorder};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
+    future::poll_fn,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::sync::{Notify, mpsc};
@@ -15,6 +17,9 @@ pub const WINDOW_NS: u64 = 1_000_000_000;
 pub const MAX_ROWS_PER_WINDOW: usize = 4_096;
 pub(super) const MAX_PENDING_WINDOWS: usize = 4;
 const QUEUE_CAPACITY: usize = 8_192;
+const DRAIN_CHUNK: usize = 64;
+const TICK: Duration = Duration::from_millis(100);
+const STOP_DRAIN_NS: u64 = 250_000_000;
 const BATCH_ROWS: usize = 16;
 const CLOCK_TOLERANCE_NS: u64 = 50_000_000;
 const EVENT: &str = "eth.cl.traffic_object_bytes";
@@ -95,9 +100,9 @@ struct Timed {
 #[derive(Default)]
 struct Activity {
     active: AtomicUsize,
-    loss_through: AtomicU64, // one-based maximum index, with conservative earlier-window censoring
+    loss_through: AtomicU64, // latest lost monotonic timestamp plus one
     stopping: AtomicBool,
-    cutoff: OnceLock<Start>,
+    cutoff: OnceLock<ClockSample>,
     done: AtomicBool,
     wake: Notify,
     finished: Notify,
@@ -117,34 +122,31 @@ pub struct Capture {
     sender: mpsc::Sender<Timed>,
     activity: Arc<Activity>,
     recorder: Arc<Recorder>,
-    clock: Start,
 }
 
 #[derive(Clone, Copy)]
-struct Start {
+struct ClockSample {
     mono: u64,
     wall: u64,
 }
 
-impl Start {
-    fn index(self, mono: u64) -> u64 {
-        mono.saturating_sub(self.mono)
-            .saturating_add(self.wall % WINDOW_NS)
-            / WINDOW_NS
+impl ClockSample {
+    fn offset(self) -> i128 {
+        i128::from(self.wall) - i128::from(self.mono)
     }
 
-    // Monotonic source time of the nominal UTC boundary at the original clock mapping.
-    fn mono_boundary(self, index: u64) -> u64 {
-        self.mono
-            .saturating_add(index.saturating_mul(WINDOW_NS))
-            .saturating_sub(self.wall % WINDOW_NS)
+    fn advance(self, duration: u64) -> Self {
+        Self {
+            mono: self.mono.saturating_add(duration),
+            wall: self.wall.saturating_add(duration),
+        }
     }
 }
 
 impl Capture {
     pub(super) fn start(family: Family, recorder: Arc<Recorder>) -> Arc<Self> {
         let (mono, wall) = recorder.source_times();
-        let clock = Start { mono, wall };
+        let clock = ClockSample { mono, wall };
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let activity = Arc::new(Activity::default());
         let driver = Driver::new(family, clock);
@@ -154,7 +156,6 @@ impl Capture {
             sender,
             activity,
             recorder,
-            clock,
         })
     }
 
@@ -176,6 +177,9 @@ impl Capture {
     }
 
     fn submit(&self, sample: Sample) {
+        if self.activity.cutoff.get().is_some() {
+            return;
+        }
         // Register before assigning time. A drain that sees no active submitter after
         // a boundary can close that window after draining all previously queued items.
         self.activity.active.fetch_add(1, Ordering::SeqCst);
@@ -192,7 +196,7 @@ impl Capture {
         if self.sender.try_send(Timed { mono, sample }).is_err() {
             self.activity
                 .loss_through
-                .fetch_max(self.clock.index(mono).saturating_add(1), Ordering::SeqCst);
+                .fetch_max(mono.saturating_add(1), Ordering::SeqCst);
         }
     }
 
@@ -203,7 +207,7 @@ impl Capture {
     }
 
     pub(in crate::bandwidth) fn finish_admission(&self, mono: u64, wall: u64) {
-        let _ = self.activity.cutoff.set(Start { mono, wall });
+        let _ = self.activity.cutoff.set(ClockSample { mono, wall });
         self.activity.wake.notify_one();
     }
 
@@ -226,6 +230,7 @@ struct Window {
     row_count: usize,
     start: u64,
     end: u64,
+    mono_end: u64,
     unresolved: u64,
     lost: bool,
     uncertain_since: Option<u64>,
@@ -290,8 +295,8 @@ impl Window {
         }
     }
 
-    fn emit(self, recorder: &Recorder, family: Family, clock_lost: Option<u64>) {
-        let mut clock_marker = self.uncertain_since.or(clock_lost);
+    async fn emit(self, recorder: &Recorder, family: Family) {
+        let mut clock_marker = self.uncertain_since;
         let bounds = json!({
             "protocol": family.name(),
             "direction": "transmit",
@@ -328,6 +333,7 @@ impl Window {
                 batch.push(value);
                 if batch.len() == BATCH_ROWS {
                     export(&mut batch);
+                    tokio::task::yield_now().await;
                 }
             }
             for alias in aliases {
@@ -336,6 +342,7 @@ impl Window {
                 }));
                 if batch.len() == BATCH_ROWS {
                     export(&mut batch);
+                    tokio::task::yield_now().await;
                 }
             }
         }
@@ -412,175 +419,216 @@ fn hex(bytes: &[u8]) -> String {
 
 struct Driver {
     family: Family,
-    start: Start,
+    // The key and mono_end are the original monotonic bounds. Wall bounds survive a step.
     windows: BTreeMap<u64, Window>,
-    next: u64,
-    last_end: u64,
-    wall_offset: i128,
-    reanchor: bool,
+    next: Option<ClockSample>,
+    last_end: ClockSample,
+    reference: ClockSample,
+    last_sample: ClockSample,
     mark_resumed: Option<u64>,
-    last_wall_sample: u64,
+    settled_through: u64,
+    pending: Option<Timed>,
+    // Clock-step detection consumes the captured cutoff once even if shutdown needs more turns.
+    observed_stop: bool,
 }
 
 impl Driver {
-    fn new(family: Family, start: Start) -> Self {
-        let wall_offset = i128::from(start.wall) - i128::from(start.mono);
+    fn new(family: Family, start: ClockSample) -> Self {
+        let phase = start.wall % WINDOW_NS;
+        let end = start.advance(WINDOW_NS.saturating_sub(phase));
+        let windows = BTreeMap::from([(
+            start.mono,
+            Window {
+                start: start.wall.saturating_sub(phase),
+                end: end.wall,
+                mono_end: end.mono,
+                lost: phase != 0,
+                ..Window::default()
+            },
+        )]);
         Self {
             family,
-            start,
-            windows: BTreeMap::new(),
-            next: 0,
-            last_end: 0,
-            wall_offset,
-            reanchor: false,
+            windows,
+            next: Some(end),
+            last_end: end,
+            reference: start,
+            last_sample: start,
             mark_resumed: None,
-            last_wall_sample: start.wall,
+            settled_through: start.mono,
+            pending: None,
+            observed_stop: false,
         }
     }
 
-    fn wall_start(&self, index: u64) -> Option<u64> {
-        if index == 0 && self.last_end == 0 {
-            return Some(self.start.wall.saturating_sub(self.start.wall % WINDOW_NS));
-        }
-        u64::try_from(i128::from(self.start.mono_boundary(index)) + self.wall_offset).ok()
-    }
-
-    fn observe_clock(&mut self, mono: u64, wall: u64) {
-        let actual_offset = i128::from(wall) - i128::from(mono);
-        if actual_offset.abs_diff(self.wall_offset) > u128::from(CLOCK_TOLERANCE_NS) {
+    fn observe_clock(&mut self, now: ClockSample) {
+        if now.offset().abs_diff(self.reference.offset()) > u128::from(CLOCK_TOLERANCE_NS) {
             let since = self
-                .last_wall_sample
+                .last_sample
+                .wall
                 .saturating_sub(CLOCK_TOLERANCE_NS)
-                .min(wall);
+                .min(now.wall);
+            if self.windows.is_empty() {
+                self.mark_resumed = Some(self.mark_resumed.map_or(since, |old| old.min(since)));
+            }
             for window in self.windows.values_mut() {
                 window.uncertain_since =
                     Some(window.uncertain_since.map_or(since, |old| old.min(since)));
             }
-            self.wall_offset = actual_offset;
-            self.reanchor = true;
-            self.mark_resumed = Some(self.mark_resumed.map_or(since, |old| old.min(since)));
-        } else if self.reanchor {
-            // A second consistent paired reading is required before opening new bounds.
-            self.reanchor = false;
+            self.next = None;
+            self.reference = now;
+        } else if self.next.is_none()
+            && now.mono.saturating_sub(self.reference.mono) >= CLOCK_TOLERANCE_NS
+        {
+            // Wait for a second consistent reading. Align to a future whole UTC second
+            // that is disjoint in both clocks from every interval already assigned.
+            let earliest_wall = now
+                .wall
+                .saturating_add(self.last_end.mono.saturating_sub(now.mono).max(1))
+                .max(self.last_end.wall);
+            let phase = earliest_wall % WINDOW_NS;
+            let wall = if phase == 0 {
+                earliest_wall
+            } else {
+                earliest_wall.saturating_add(WINDOW_NS.saturating_sub(phase))
+            };
+            self.next = Some(now.advance(wall.saturating_sub(now.wall)));
+            self.reference = now;
         }
-        self.last_wall_sample = wall;
+        self.last_sample = now;
     }
 
-    fn open_through(&mut self, current: u64) {
-        if self.reanchor || current < self.next {
+    fn open_through(&mut self, mono: u64) {
+        let Some(mut next) = self.next else { return };
+        if next.mono > mono {
             return;
         }
-        if current.saturating_sub(self.next) >= MAX_PENDING_WINDOWS as u64 {
-            // Scheduler stall. Skip uncovered old intervals instead of manufacturing zeros.
-            self.next = current.saturating_sub((MAX_PENDING_WINDOWS as u64).saturating_sub(1));
+        let intervals = mono.saturating_sub(next.mono) / WINDOW_NS + 1;
+        if intervals > MAX_PENDING_WINDOWS as u64 {
+            // A long scheduler/collector pause leaves a gap. Bound catch-up before allocation.
+            next = next.advance(
+                intervals
+                    .saturating_sub(MAX_PENDING_WINDOWS as u64)
+                    .saturating_mul(WINDOW_NS),
+            );
         }
-        while self.next <= current && self.windows.len() < MAX_PENDING_WINDOWS {
-            let index = self.next;
-            self.next = self.next.saturating_add(1);
-            let Some(start) = self
-                .wall_start(index)
-                .filter(|&start| start >= self.last_end)
-            else {
-                // A backward step overlaps bounds already assigned to older windows.
-                continue;
-            };
-            let end = start.saturating_add(WINDOW_NS);
-            self.last_end = end;
+        while next.mono <= mono && self.windows.len() < MAX_PENDING_WINDOWS {
+            let end = next.advance(WINDOW_NS);
             self.windows.insert(
-                index,
+                next.mono,
                 Window {
-                    start,
-                    end,
-                    lost: index == 0 && !self.start.wall.is_multiple_of(WINDOW_NS),
+                    start: next.wall,
+                    end: end.wall,
+                    mono_end: end.mono,
                     uncertain_since: self.mark_resumed.take(),
                     ..Window::default()
                 },
             );
+            self.last_end = end;
+            next = end;
         }
+        self.next = Some(next);
     }
 
-    fn drain(
+    async fn drain(
         &mut self,
         receiver: &mut mpsc::Receiver<Timed>,
         activity: &Activity,
-        cutoff: Option<Start>,
+        horizon: u64,
+        stopped: bool,
     ) {
-        for _ in 0..QUEUE_CAPACITY {
-            let Ok(Timed { mono, sample }) = receiver.try_recv() else {
-                break;
+        // No producer registered before this observation may still be publishing if the
+        // active count is zero. Queue occupancy then upper-bounds the prefix to settle.
+        // Reservations by newer producers may delay a claim, but cannot advance it.
+        let fence = (activity.active.load(Ordering::SeqCst) == 0).then(|| {
+            receiver.max_capacity().saturating_sub(receiver.capacity())
+                + usize::from(self.pending.is_some())
+        });
+        let mut consumed = 0usize;
+        for _ in 0..=QUEUE_CAPACITY {
+            let timed = if let Some(timed) = self.pending.take() {
+                timed
+            } else {
+                // A reserved queue slot may still be unpublished. poll_recv yields
+                // Pending across that hole; Tokio's try_recv parks the OS thread.
+                let poll = poll_fn(|cx| Poll::Ready(receiver.poll_recv(cx))).await;
+                let Poll::Ready(Some(timed)) = poll else {
+                    break;
+                };
+                timed
             };
-            if cutoff.is_some_and(|cutoff| mono >= cutoff.mono) {
-                continue;
+            if timed.mono >= horizon {
+                if !stopped {
+                    self.pending = Some(timed);
+                    break;
+                }
+                // Including a producer that raced the cutoff publication.
+            } else if let Some((_, window)) = self.windows.range_mut(..=timed.mono).next_back()
+                && timed.mono < window.mono_end
+            {
+                window.add(timed.sample);
+            } else if self.next.is_some_and(|next| timed.mono >= next.mono) {
+                // Window allocation was capped. Preserve the sample until closure
+                // frees space, or report a partial window at the drain deadline.
+                self.pending = Some(timed);
+                break;
             }
-            let index = self.start.index(mono);
-            // A write at the new boundary may arrive while the tick is draining.
-            if index >= self.next && cutoff.is_none() {
-                self.open_through(index);
+            // A clock/scheduler gap has no window or implied zero.
+            consumed = consumed.saturating_add(1);
+            if consumed.is_multiple_of(DRAIN_CHUNK) {
+                tokio::task::yield_now().await;
             }
-            if let Some(window) = self.windows.get_mut(&index) {
-                window.add(sample);
-            } else if index >= self.next {
-                activity
-                    .loss_through
-                    .fetch_max(index.saturating_add(1), Ordering::SeqCst);
-            }
+        }
+        if fence.is_some_and(|fence| consumed >= fence) {
+            self.settled_through = self.settled_through.max(horizon);
         }
     }
 
-    fn close(
+    async fn close(
         &mut self,
         recorder: &Recorder,
         activity: &Activity,
-        observation: Start,
-        quiescent: bool,
-        shutting_down: bool,
+        horizon: ClockSample,
+        stop_done: bool,
     ) {
-        let Start { mono, wall } = observation;
-        let current = self.start.index(mono);
-        while let Some((&index, window)) = self.windows.first_key_value() {
-            if !shutting_down
-                && (index >= current
+        while let Some((&start, window)) = self.windows.first_key_value() {
+            if !stop_done
+                && (window.mono_end > horizon.mono
                     || (window.uncertain_since.is_none()
-                        && mono
-                            < self
-                                .start
-                                .mono_boundary(index.saturating_add(1))
-                                .saturating_add(CLOCK_TOLERANCE_NS))
-                    || (!quiescent && current.saturating_sub(index) < 3))
+                        && horizon.mono < window.mono_end.saturating_add(CLOCK_TOLERANCE_NS))
+                    || (self.settled_through < window.mono_end
+                        && horizon.mono.saturating_sub(window.mono_end)
+                            < (MAX_PENDING_WINDOWS as u64)
+                                .saturating_sub(1)
+                                .saturating_mul(WINDOW_NS)))
             {
                 break;
             }
             if let Some((_, mut window)) = self.windows.pop_first() {
-                if shutting_down && self.start.mono_boundary(index) >= mono {
+                if start >= horizon.mono {
                     continue;
                 }
-                let straddles_stop =
-                    shutting_down && self.start.mono_boundary(index.saturating_add(1)) > mono;
-                window.lost |= !quiescent
-                    || straddles_stop
-                    || index < activity.loss_through.load(Ordering::SeqCst);
+                let straddles_stop = stop_done && window.mono_end > horizon.mono;
+                window.lost |= self.settled_through < window.mono_end
+                    || start < activity.loss_through.load(Ordering::SeqCst)
+                    || straddles_stop;
                 if straddles_stop && window.uncertain_since.is_none() {
-                    if wall <= window.start {
+                    let missing = window.mono_end.saturating_sub(horizon.mono);
+                    window.end = window.end.saturating_sub(missing);
+                    if window.end <= window.start {
                         continue;
                     }
-                    // Only the observed part of an otherwise aligned shutdown tail has bounds.
-                    window.end = window.end.min(wall);
                 }
-                window.emit(
-                    recorder,
-                    self.family,
-                    self.mark_resumed.filter(|_| self.reanchor),
-                );
+                window.emit(recorder, self.family).await;
             }
         }
     }
 
-    fn turn(
+    async fn turn(
         &mut self,
         receiver: &mut mpsc::Receiver<Timed>,
         activity: &Activity,
         recorder: &Recorder,
-        arrival: Start,
+        arrival: ClockSample,
     ) -> bool {
         // Sample before checking the stop gate. A live turn can only close at
         // an observation made before a concurrently requested cutoff.
@@ -592,13 +640,25 @@ impl Driver {
         } else {
             None
         };
-        let observation = cutoff.unwrap_or(arrival);
-        self.observe_clock(observation.mono, observation.wall);
-        self.open_through(self.start.index(observation.mono));
-        let quiescent = activity.active.load(Ordering::SeqCst) == 0;
-        self.drain(receiver, activity, cutoff);
-        self.close(recorder, activity, observation, quiescent, cutoff.is_some());
-        cutoff.is_some() || receiver.is_closed()
+        let horizon = cutoff.unwrap_or(arrival);
+        if !self.observed_stop {
+            self.observe_clock(horizon);
+            self.observed_stop = cutoff.is_some();
+        }
+        if let Some(open_through) = if cutoff.is_some() {
+            horizon.mono.checked_sub(1)
+        } else {
+            Some(horizon.mono)
+        } {
+            self.open_through(open_through);
+        }
+        self.drain(receiver, activity, horizon.mono, cutoff.is_some())
+            .await;
+        let stop_done = cutoff.is_some()
+            && (self.settled_through >= horizon.mono
+                || arrival.mono.saturating_sub(horizon.mono) >= STOP_DRAIN_NS);
+        self.close(recorder, activity, horizon, stop_done).await;
+        stop_done || receiver.is_closed()
     }
 
     async fn run(
@@ -607,7 +667,7 @@ impl Driver {
         activity: Arc<Activity>,
         recorder: Arc<Recorder>,
     ) {
-        let mut timer = tokio::time::interval(Duration::from_millis(100));
+        let mut timer = tokio::time::interval(TICK);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -615,7 +675,15 @@ impl Driver {
                 _ = activity.wake.notified() => {}
             }
             let (mono, wall) = recorder.source_times();
-            if self.turn(&mut receiver, &activity, &recorder, Start { mono, wall }) {
+            if self
+                .turn(
+                    &mut receiver,
+                    &activity,
+                    &recorder,
+                    ClockSample { mono, wall },
+                )
+                .await
+            {
                 break;
             }
         }
@@ -627,6 +695,53 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WALL: u64 = 1_700_000_000 * WINDOW_NS;
+    const MS: u64 = 1_000_000;
+
+    fn save_replay(sink: &crate::tests::Collector, case: &str) {
+        if let Some(dir) = std::env::var_os("LIGHTHOUSE_OBJECT_REVIEW_CAPTURE_DIR") {
+            let dir = std::path::Path::new(&dir).join(case);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (index, request) in crate::tests::collector_protobuf(sink)
+                .into_iter()
+                .enumerate()
+            {
+                std::fs::write(dir.join(format!("{index}.pb")), request).unwrap();
+            }
+        }
+    }
+
+    fn elapsed(ms: u64, offset_ms: i64) -> ClockSample {
+        ClockSample {
+            mono: ms * MS,
+            wall: (WALL + ms * MS)
+                .checked_add_signed(offset_ms * MS as i64)
+                .unwrap(),
+        }
+    }
+
+    fn bounds(logs: &[Value]) -> Vec<(u64, u64, &str)> {
+        logs.iter()
+            .filter(|record| record["data"].get("seal").is_some())
+            .map(|record| {
+                let data = &record["data"];
+                (
+                    data["window_start_unix_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                    data["window_end_unix_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                    data["seal"]["status"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
 
     fn key(id: u64) -> Key {
         Key::new(
@@ -683,7 +798,6 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_shutdown_seals_at_admission_cutoff() {
-        const WALL: u64 = 1_700_000_000 * WINDOW_NS;
         let (endpoint, sink, stop) = crate::tests::collector().await;
         let mut cfg = crate::tests::config(&endpoint);
         cfg.pq_enabled = false;
@@ -693,13 +807,13 @@ mod tests {
         let activity = Activity::default();
         let mut driver = Driver::new(
             Family::Gossipsub,
-            Start {
+            ClockSample {
                 mono: 0,
                 wall: WALL,
             },
         );
-        let cutoff_mono = 1900 * 1_000_000;
-        for mono in [100 * 1_000_000, 1500 * 1_000_000, 2000 * 1_000_000] {
+        let cutoff_mono = 1900 * MS;
+        for mono in [100 * MS, 1500 * MS, 2000 * MS] {
             sender
                 .try_send(Timed {
                     mono,
@@ -707,51 +821,34 @@ mod tests {
                 })
                 .unwrap();
         }
+        activity.active.fetch_add(1, Ordering::SeqCst);
+        let in_flight = InFlight(&activity.active);
+        let reserved = sender.try_reserve().unwrap();
         activity.stopping.store(true, Ordering::SeqCst);
-        assert!(
-            activity
-                .cutoff
-                .set(Start {
-                    mono: cutoff_mono,
-                    wall: WALL + cutoff_mono
-                })
-                .is_ok()
-        );
+        assert!(activity.cutoff.set(elapsed(1900, 0)).is_ok());
 
-        let wake_mono = 2100 * 1_000_000;
-        assert!(driver.turn(
-            &mut receiver,
-            &activity,
-            &recorder,
-            Start {
-                mono: wake_mono,
-                wall: WALL + wake_mono
-            }
-        ));
+        // The first shutdown turn happens after the next boundary and before the
+        // last pre-stop write is published. The late write belongs to the old interval.
+        assert!(
+            !driver
+                .turn(&mut receiver, &activity, &recorder, elapsed(2100, 0))
+                .await
+        );
+        assert_eq!(driver.windows.len(), 2);
+        reserved.send(Timed {
+            mono: 800 * MS,
+            sample: Sample::Bytes(key(1), [4, 0, 1]),
+        });
+        drop(in_flight);
+        assert!(
+            driver
+                .turn(&mut receiver, &activity, &recorder, elapsed(2125, 0))
+                .await
+        );
         assert!(recorder.shutdown(Duration::from_secs(2)).await);
         let logs = crate::tests::collector_records(&sink);
-        let bounds: Vec<_> = logs
-            .iter()
-            .filter(|record| record["data"].get("seal").is_some())
-            .map(|record| {
-                let data = &record["data"];
-                (
-                    data["window_start_unix_ns"]
-                        .as_str()
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap(),
-                    data["window_end_unix_ns"]
-                        .as_str()
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap(),
-                    data["seal"]["status"].as_str().unwrap(),
-                )
-            })
-            .collect();
         assert_eq!(
-            bounds,
+            bounds(&logs),
             [
                 (WALL, WALL + WINDOW_NS, "complete"),
                 (WALL + WINDOW_NS, WALL + cutoff_mono, "partial"),
@@ -763,34 +860,239 @@ mod tests {
                 .flatten()
                 .map(|row| row["bytes"]["data_bytes"].as_u64().unwrap())
                 .sum::<u64>(),
-            14,
+            18,
         );
+        save_replay(&sink, "shutdown");
         let _ = stop.send(());
     }
 
-    #[test]
-    fn backward_clock_step_preserves_open_bounds_and_skips_overlap() {
-        let mut driver = Driver::new(
-            Family::Gossipsub,
-            Start {
-                mono: WINDOW_NS,
-                wall: 10 * WINDOW_NS,
-            },
-        );
-        driver.open_through(1);
-        driver.observe_clock(2 * WINDOW_NS, 8 * WINDOW_NS);
-        assert_eq!(driver.windows.get(&1).unwrap().start, 11 * WINDOW_NS);
-        assert_eq!(driver.windows.get(&1).unwrap().end, 12 * WINDOW_NS);
-        assert!(driver.windows.get(&1).unwrap().uncertain_since.is_some());
-        driver.open_through(2);
-        assert!(!driver.windows.contains_key(&2));
+    #[tokio::test]
+    async fn fractional_clock_steps_recover_whole_slot_boundaries() {
+        for (step, first_resumed, case) in [(250, 3, "clock-forward"), (-250, 2, "clock-backward")]
+        {
+            let (endpoint, sink, stop) = crate::tests::collector().await;
+            let mut cfg = crate::tests::config(&endpoint);
+            cfg.pq_enabled = false;
+            cfg.bandwidth_context_data = Some(json!({}));
+            let recorder = Recorder::start(cfg).unwrap();
+            let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+            let activity = Activity::default();
+            let mut driver = Driver::new(Family::Gossipsub, elapsed(0, 0));
+            driver
+                .turn(&mut receiver, &activity, &recorder, elapsed(1100, 0))
+                .await;
+            driver
+                .turn(&mut receiver, &activity, &recorder, elapsed(1300, step))
+                .await;
+            assert!(driver.next.is_none());
+            sender
+                .try_send(Timed {
+                    mono: 1450 * MS,
+                    sample: Sample::Bytes(key(1), [3, 0, 0]),
+                })
+                .unwrap();
+            driver
+                .turn(&mut receiver, &activity, &recorder, elapsed(1400, step))
+                .await;
+            assert_eq!(driver.next.unwrap().wall, WALL + first_resumed * WINDOW_NS);
+            assert_eq!(
+                driver.next.unwrap().mono as i64,
+                (first_resumed * WINDOW_NS) as i64 - step * MS as i64
+            );
 
-        driver.observe_clock(3 * WINDOW_NS, 9 * WINDOW_NS);
-        driver.open_through(2);
-        assert!(!driver.windows.contains_key(&2));
-        driver.open_through(5);
-        let resumed = driver.windows.get(&5).unwrap();
-        assert_eq!(resumed.start, 12 * WINDOW_NS);
-        assert!(resumed.uncertain_since.unwrap() <= 8 * WINDOW_NS);
+            let step_adjusted = |utc_ms: i64| elapsed((utc_ms - step) as u64, step);
+            for utc_ms in [3200, 4200, 5200, 6200] {
+                if utc_ms == 4200 {
+                    sender
+                        .try_send(Timed {
+                            mono: step_adjusted(4000).mono,
+                            sample: Sample::Bytes(key(1), [19, 0, 2]),
+                        })
+                        .unwrap();
+                }
+                driver
+                    .turn(&mut receiver, &activity, &recorder, step_adjusted(utc_ms))
+                    .await;
+            }
+            assert!(recorder.shutdown(Duration::from_secs(2)).await);
+            let logs = crate::tests::collector_records(&sink);
+            let emitted = bounds(&logs);
+            assert_eq!(emitted[0], (WALL, WALL + WINDOW_NS, "complete"));
+            assert_eq!(
+                emitted[1],
+                (WALL + WINDOW_NS, WALL + 2 * WINDOW_NS, "partial")
+            );
+            assert_eq!(emitted[2].0, WALL + first_resumed * WINDOW_NS);
+            assert!(
+                emitted
+                    .iter()
+                    .all(|(start, end, _)| start.is_multiple_of(WINDOW_NS)
+                        && end.is_multiple_of(WINDOW_NS))
+            );
+            assert!(emitted.contains(&(WALL + 4 * WINDOW_NS, WALL + 5 * WINDOW_NS, "complete")));
+            assert!(emitted.contains(&(WALL + 5 * WINDOW_NS, WALL + 6 * WINDOW_NS, "complete")));
+            assert!(logs.iter().any(|record| {
+                let data = &record["data"];
+                data.get("clock_uncertain_since_unix_ns").is_some()
+                    && data["batch"]["rows"][0]["bytes"]["data_bytes"] == 3
+            }));
+            assert!(logs.iter().all(|record| {
+                let time = record["timestamp_unix_ns"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let end = record["data"]["window_end_unix_ns"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                time >= end
+                    || record["data"]
+                        .get("clock_uncertain_since_unix_ns")
+                        .is_some()
+            }));
+            save_replay(&sink, case);
+            let _ = stop.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn both_families_stop_before_waiting_for_either_worker() {
+        let (endpoint, _sink, stop) = crate::tests::collector().await;
+        let recorder = Recorder::start(crate::tests::config(&endpoint)).unwrap();
+        let make = |family| {
+            let (sender, receiver) = mpsc::channel(2);
+            let activity = Arc::new(Activity::default());
+            (
+                Arc::new(Capture {
+                    family,
+                    sender,
+                    activity,
+                    recorder: recorder.clone(),
+                }),
+                receiver,
+            )
+        };
+        let (mesh, mut mesh_events) = make(Family::Gossipsub);
+        let (waggle, mut waggle_events) = make(Family::Waggle);
+        mesh.bytes(key(1), [8, 0, 1]);
+        waggle.bytes(key(2), [4, 0, 1]);
+
+        // Both workers remain unstarted until after this call.
+        crate::bandwidth::stop_object_admission(&[mesh.clone(), waggle.clone()], &recorder);
+        let mesh_cut = *mesh.activity.cutoff.get().unwrap();
+        let waggle_cut = *waggle.activity.cutoff.get().unwrap();
+        assert_eq!(
+            (mesh_cut.mono, mesh_cut.wall),
+            (waggle_cut.mono, waggle_cut.wall)
+        );
+        for (capture, receiver) in [(mesh, &mut mesh_events), (waggle, &mut waggle_events)] {
+            assert!(!capture.activity.done.load(Ordering::Acquire));
+            capture.bytes(key(3), [8, 0, 1]);
+            assert_eq!(receiver.len(), 1);
+            assert!(receiver.recv().await.unwrap().mono < mesh_cut.mono);
+        }
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn full_queue_with_inflight_publisher_yields_to_network_and_export() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (endpoint, sink, stop) = crate::tests::collector().await;
+        let mut cfg = crate::tests::config(&endpoint);
+        cfg.bandwidth_context_data = Some(json!({}));
+        let recorder = Recorder::start(cfg).unwrap();
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let activity = Arc::new(Activity::default());
+        let capture = Capture {
+            family: Family::Gossipsub,
+            sender: sender.clone(),
+            activity: activity.clone(),
+            recorder: recorder.clone(),
+        };
+        let mut driver = Driver::new(Family::Gossipsub, elapsed(0, 0));
+        activity.active.fetch_add(1, Ordering::SeqCst);
+        let in_flight = InFlight(&activity.active);
+        let reservation = sender.try_reserve().unwrap();
+        for _ in 1..QUEUE_CAPACITY {
+            sender
+                .try_send(Timed {
+                    mono: 100 * MS,
+                    sample: Sample::Bytes(key(1), [1, 0, 0]),
+                })
+                .unwrap();
+        }
+        assert_eq!(sender.capacity(), 0);
+        capture.bytes(key(2), [7, 0, 1]);
+        assert!(activity.loss_through.load(Ordering::SeqCst) > 0);
+
+        let ready = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ready.local_addr().unwrap();
+        let network_progress = tokio::spawn(async move {
+            let (mut stream, _) = ready.accept().await.unwrap();
+            let mut byte = [0];
+            stream.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [42]);
+        });
+        let client = tokio::spawn(async move {
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .unwrap()
+                .write_all(&[42])
+                .await
+                .unwrap();
+        });
+        assert!(recorder.emit(
+            "pq.aggregate_received",
+            &recorder.point(),
+            Mode::Production,
+            json!({"review_progress": true})
+        ));
+        driver
+            .turn(&mut receiver, &activity, &recorder, elapsed(1100, 0))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            network_progress.await.unwrap();
+            client.await.unwrap();
+            while !crate::tests::collector_records(&sink)
+                .iter()
+                .any(|r| r["data"]["review_progress"] == true)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(bounds(&crate::tests::collector_records(&sink)).is_empty());
+        reservation.send(Timed {
+            mono: 100 * MS,
+            sample: Sample::Bytes(key(1), [1, 0, 0]),
+        });
+        drop(in_flight);
+        driver
+            .turn(&mut receiver, &activity, &recorder, elapsed(1200, 0))
+            .await;
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+        let logs = crate::tests::collector_records(&sink);
+        assert_eq!(bounds(&logs), [(WALL, WALL + WINDOW_NS, "partial")]);
+        let seal = logs
+            .iter()
+            .find(|r| r["data"].get("seal").is_some())
+            .unwrap();
+        assert!(seal["data"]["seal"].get("capture_lost_bytes").is_none());
+        let batch = logs
+            .iter()
+            .find(|r| r["data"].get("batch").is_some())
+            .unwrap();
+        assert_eq!(
+            batch["data"]["batch"]["rows"][0]["bytes"]["data_bytes"],
+            QUEUE_CAPACITY
+        );
+        save_replay(&sink, "queue");
+        let _ = stop.send(());
     }
 }
