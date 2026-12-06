@@ -96,10 +96,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     block.body.eth1_data = state.eth1_data().clone();
                     block.body.randao_reveal = randao_reveal;
                     block.body.graffiti = graffiti;
-                    block.body.proposer_slashings = ssz_types::ProgressiveVariableList::new(
-                        chain.op_pool.get_pq_proposer_slashings(&state, &chain.spec),
+                    let proposer_slashings =
+                        chain.op_pool.get_pq_proposer_slashings(&state, &chain.spec);
+                    block.body.attester_slashings = ssz_types::ProgressiveVariableList::new(
+                        chain
+                            .op_pool
+                            .get_pq_attester_slashings(&state, &proposer_slashings),
                     )
                     .map_err(BlockProductionError::SszTypesError)?;
+                    block.body.proposer_slashings =
+                        ssz_types::ProgressiveVariableList::new(proposer_slashings)
+                            .map_err(BlockProductionError::SszTypesError)?;
                     Ok((
                         state,
                         block,

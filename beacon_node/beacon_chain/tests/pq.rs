@@ -450,6 +450,134 @@ async fn pq_reference_chain_finalizes_and_rejects_bad_authentication() {
     assert!(!flags(3).contains(&TIMELY_HEAD_FLAG_INDEX));
 }
 
+#[tokio::test]
+async fn pq_block_production_packs_attester_slashings() {
+    let (harness, slot, proposer) = pq_production_harness();
+    let slashed = (0..E::slots_per_epoch())
+        .filter(|&index| index != proposer as u64)
+        .take(2)
+        .collect::<Vec<_>>();
+    let slashing = harness.make_pq_attester_slashing(&harness.get_current_state(), &slashed);
+    import_pq_attester_slashing(&harness, &slashing);
+
+    let block = produce_pq_block(&harness, slot, proposer).await;
+    assert_eq!(block.body.attester_slashings.to_vec(), vec![slashing]);
+}
+
+#[tokio::test]
+async fn pq_block_production_skips_validators_of_packed_proposer_slashings() {
+    let (harness, slot, proposer) = pq_production_harness();
+    let state = harness.get_current_state();
+    let validator = (0..E::slots_per_epoch())
+        .find(|&index| index != proposer as u64)
+        .unwrap();
+
+    let header_slot = Slot::new(0);
+    let domain = harness.spec.get_domain(
+        header_slot.epoch(E::slots_per_epoch()),
+        Domain::BeaconProposer,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    let leaf = slot_leaf_index(header_slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+    let header = |body_root| {
+        let message = BeaconBlockHeader {
+            slot: header_slot,
+            proposer_index: validator,
+            parent_root: Hash256::ZERO,
+            state_root: Hash256::ZERO,
+            body_root,
+        };
+        SignedBeaconBlockHeaderPq {
+            signature: harness.sign_pq_test_message(
+                validator as usize,
+                leaf,
+                message.signing_root(domain),
+            ),
+            message,
+        }
+    };
+    let proposer_slashing = ProposerSlashingPq {
+        signed_header_1: header(Hash256::ZERO),
+        signed_header_2: header(Hash256::repeat_byte(1)),
+    };
+    assert!(
+        harness
+            .chain
+            .op_pool
+            .insert_pq_proposer_slashing(proposer_slashing.clone())
+    );
+    // The proposer slashing already slashes the only validator of this attester slashing.
+    let slashing = harness.make_pq_attester_slashing(&state, &[validator]);
+    import_pq_attester_slashing(&harness, &slashing);
+
+    let block = produce_pq_block(&harness, slot, proposer).await;
+    assert_eq!(
+        block.body.proposer_slashings.to_vec(),
+        vec![proposer_slashing]
+    );
+    assert!(block.body.attester_slashings.is_empty());
+}
+
+/// Build a PQ genesis harness, and return it with slot 1 and the proposer of slot 1.
+fn pq_production_harness() -> (BeaconChainHarness<EphemeralHarnessType<E>>, Slot, usize) {
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let harness = BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
+        .spec(spec.into())
+        .deterministic_keypairs(E::slots_per_epoch() as usize)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    let slot = Slot::new(1);
+    let mut state = harness.get_current_state();
+    complete_state_advance(&mut state, None, slot, None, &harness.spec).unwrap();
+    let proposer = state
+        .get_beacon_proposer_index(slot, &harness.spec)
+        .unwrap();
+    (harness, slot, proposer)
+}
+
+/// Verify `slashing` as gossip, and import it into the op pool.
+fn import_pq_attester_slashing(
+    harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    slashing: &AttesterSlashingPq<E>,
+) {
+    use beacon_chain::observed_operations::ObservationOutcome;
+
+    let ObservationOutcome::New(verified) = harness
+        .chain
+        .verify_attester_slashing_for_gossip(AttesterSlashing::Pq(slashing.clone()))
+        .unwrap()
+    else {
+        panic!("expected a new attester slashing");
+    };
+    harness.chain.import_attester_slashing(verified);
+}
+
+/// Produce the PQ block of `slot` with the chain's block production.
+async fn produce_pq_block(
+    harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    slot: Slot,
+    proposer: usize,
+) -> BeaconBlockPq<E> {
+    use beacon_chain::graffiti_calculator::GraffitiSettings;
+
+    harness.set_current_slot(slot);
+    let contents = harness
+        .chain
+        .produce_block_pq(
+            slot,
+            harness.pq_randao_reveal(proposer, slot),
+            GraffitiSettings::new(None, None),
+        )
+        .await
+        .unwrap();
+    let BeaconBlock::Pq(block) = contents.block else {
+        panic!("expected a PQ block");
+    };
+    block
+}
+
 fn check_pq_gossip(
     harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
     state: &BeaconState<E>,

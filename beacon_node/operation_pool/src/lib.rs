@@ -43,8 +43,8 @@ use std::ptr;
 use std::sync::Arc;
 use typenum::Unsigned;
 use types::{
-    AbstractExecPayload, Attestation, AttestationData, AttesterSlashing, BeaconState,
-    BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, PTC, PayloadAttestation,
+    AbstractExecPayload, Attestation, AttestationData, AttesterSlashing, AttesterSlashingPq,
+    BeaconState, BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, PTC, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessageGloas, ProposerSlashingBase,
     ProposerSlashingPq, SignedBeaconBlock, SignedBlsToExecutionChange, SignedVoluntaryExit, Slot,
     SyncAggregate, SyncAggregateError, SyncCommitteeContribution, Validator,
@@ -611,6 +611,29 @@ impl<E: EthSpec> OperationPool<E> {
         (proposer_slashings, attester_slashings, voluntary_exits)
     }
 
+    /// Get PQ attester slashings for inclusion in a block.
+    ///
+    /// Validators slashed by `proposer_slashings` are not counted again.
+    pub fn get_pq_attester_slashings(
+        &self,
+        state: &BeaconState<E>,
+        proposer_slashings: &[ProposerSlashingPq],
+    ) -> Vec<AttesterSlashingPq<E>> {
+        let mut to_be_slashed = proposer_slashings
+            .iter()
+            .map(|slashing| slashing.signed_header_1.message.proposer_index)
+            .collect();
+        self.select_attester_slashings(state, &mut to_be_slashed, |slashing| {
+            matches!(slashing, AttesterSlashing::Pq(_))
+        })
+        .into_iter()
+        .filter_map(|slashing| match slashing {
+            AttesterSlashing::Pq(slashing) => Some(slashing),
+            _ => None,
+        })
+        .collect()
+    }
+
     /// Get attester slashings taking into account already slashed validators.
     ///
     /// This function *must* remain private.
@@ -619,10 +642,22 @@ impl<E: EthSpec> OperationPool<E> {
         state: &BeaconState<E>,
         to_be_slashed: &mut HashSet<u64>,
     ) -> Vec<AttesterSlashing<E>> {
+        self.select_attester_slashings(state, to_be_slashed, |_| true)
+    }
+
+    /// Get the attester slashings accepted by `include`.
+    ///
+    /// Validators in `to_be_slashed` are not counted, and the selected ones are added to it.
+    fn select_attester_slashings(
+        &self,
+        state: &BeaconState<E>,
+        to_be_slashed: &mut HashSet<u64>,
+        include: impl Fn(&AttesterSlashing<E>) -> bool,
+    ) -> Vec<AttesterSlashing<E>> {
         let reader = self.attester_slashings.read();
 
         let relevant_attester_slashings = reader.iter().flat_map(|slashing| {
-            if slashing.signature_is_still_valid(&state.fork()) {
+            if include(slashing.as_inner()) && slashing.signature_is_still_valid(&state.fork()) {
                 AttesterSlashingMaxCover::new(slashing.as_inner().to_ref(), to_be_slashed, state)
             } else {
                 None

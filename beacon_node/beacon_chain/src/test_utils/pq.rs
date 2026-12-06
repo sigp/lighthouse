@@ -131,6 +131,14 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore>
         sign_pq_block(block, state, leaf, keys, &self.spec)
     }
 
+    /// Make the PQ RANDAO reveal of `validator_index` for `slot`.
+    pub fn pq_randao_reveal(&self, validator_index: usize, slot: Slot) -> VrfProof {
+        self.pq_keys.as_ref().expect("PQ harness keys")[validator_index]
+            .vrf
+            .proof(slot)
+            .expect("VRF proof")
+    }
+
     pub fn sign_pq_test_message(
         &self,
         validator_index: usize,
@@ -141,6 +149,54 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore>
             .xmss
             .sign(&message.0, leaf.try_into().expect("XMSS leaf"))
             .expect("PQ test signature")
+    }
+
+    /// Make a PQ attester slashing of `indices` for two different votes with the same target.
+    ///
+    /// `indices` must be sorted and unique.
+    pub fn make_pq_attester_slashing(
+        &self,
+        state: &BeaconState<E>,
+        indices: &[u64],
+    ) -> AttesterSlashingPq<E> {
+        let data_1 = AttestationData {
+            slot: state.slot(),
+            index: 0,
+            beacon_block_root: Hash256::zero(),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch: state.current_epoch(),
+                root: Hash256::zero(),
+            },
+        };
+        let data_2 = AttestationData {
+            beacon_block_root: Hash256::repeat_byte(1),
+            ..data_1.clone()
+        };
+        let attest = |data: AttestationData| {
+            let statement = pq::attestation_statement(state, &data, indices, &self.spec)
+                .expect("PQ attestation statement");
+            let message = Hash256::from(statement.message);
+            let signatures = indices
+                .iter()
+                .map(|&index| {
+                    self.sign_pq_test_message(index as usize, statement.leaf_index, message)
+                })
+                .collect();
+            let proof = ReferenceBackend
+                .prove(std::slice::from_ref(&statement), &[signatures])
+                .expect("reference attestation proof");
+            IndexedAttestationPq {
+                attesting_indices: ProgressiveVariableList::new(indices.to_vec())
+                    .expect("bounded indices"),
+                data,
+                proof: AttestationProof::<E>::new(proof.into_bytes()).expect("bounded proof"),
+            }
+        };
+        AttesterSlashingPq {
+            attestation_1: attest(data_1),
+            attestation_2: attest(data_2),
+        }
     }
 }
 
