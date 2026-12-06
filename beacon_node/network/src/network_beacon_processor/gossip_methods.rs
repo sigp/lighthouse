@@ -898,6 +898,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         column_sidecar: Arc<DataColumnSidecar<T::EthSpec>>,
         seen_duration: Duration,
         allow_reprocess: bool,
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
     ) {
         let slot = column_sidecar.slot();
         let block_root = column_sidecar.block_root();
@@ -914,6 +915,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .await
         {
             Ok(gossip_verified_data_column) => {
+                if let Some(key) = object_key {
+                    record_verified_column(
+                        *key,
+                        gossip_verified_data_column.block_root(),
+                        gossip_verified_data_column.slot(),
+                        gossip_verified_data_column.index(),
+                        false,
+                    );
+                }
                 metrics::inc_counter(
                     &metrics::BEACON_PROCESSOR_GOSSIP_DATA_COLUMN_SIDECAR_VERIFIED_TOTAL,
                 );
@@ -1011,6 +1021,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                             column_sidecar,
                                             seen_duration,
                                             false, // Do not reprocess this message again.
+                                            object_key,
                                         );
                                     }),
                                 },
@@ -1253,6 +1264,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         column: Box<PartialDataColumn<T::EthSpec>>,
         seen_duration: Duration,
         topic: GossipTopic,
+        object_key: Option<Box<pq_measurement::bandwidth::protocol::Key>>,
     ) {
         let block_root = *column.block_root();
         let index = *column.index();
@@ -1270,6 +1282,23 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let post_processing = match result {
             PartialColumnVerificationResult::Ok(column) => {
                 let slot = column.slot();
+                if let Some(key) = object_key {
+                    let partial = column.as_partial_column();
+                    // Decode uses the subnet as its column candidate. Require the one-column
+                    // mapping and actual KZG-verified cells before binding that candidate.
+                    if usize::try_from(self.chain.spec.data_column_sidecar_subnet_count).ok()
+                        == Some(T::EthSpec::number_of_columns())
+                        && !partial.sidecar().column().is_empty()
+                    {
+                        record_verified_column(
+                            *key,
+                            *partial.block_root(),
+                            slot,
+                            *partial.index(),
+                            true,
+                        );
+                    }
+                }
                 metrics::inc_counter(
                     &metrics::BEACON_PROCESSOR_GOSSIP_PARTIAL_DATA_COLUMN_SIDECAR_VERIFIED_TOTAL,
                 );
@@ -5103,5 +5132,30 @@ mod tests {
                 "re-queuing twice from {start:?} should be terminal"
             );
         }
+    }
+}
+
+fn record_verified_column(
+    key: pq_measurement::bandwidth::protocol::Key,
+    block_root: Hash256,
+    slot: Slot,
+    column_index: ColumnIndex,
+    partial: bool,
+) {
+    use pq_measurement::bandwidth::protocol::{Alias, gossipsub_capture};
+
+    if let Some(capture) = gossipsub_capture() {
+        capture.alias(key, Alias {
+            rule: "da-column-v1",
+            commitment: block_root.0,
+            slot: slot.as_u64(),
+            column_index: Some(column_index),
+            provenance: if partial {
+                "gossip-verified partial sidecar; original group, checked one-column-per-subnet preset and KZG-verified cells"
+            } else {
+                "gossip-verified full sidecar; original MessageId and typed sidecar root and index"
+            },
+            native_binding: partial,
+        });
     }
 }

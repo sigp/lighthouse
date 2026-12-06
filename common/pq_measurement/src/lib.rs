@@ -36,7 +36,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 17] = [
+pub const EVENT_NAMES: [&str; 18] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_receive_incomplete",
@@ -54,6 +54,7 @@ pub const EVENT_NAMES: [&str; 17] = [
     "eth.cl.object_processed",
     "eth.cl.object_stage",
     "eth.cl.traffic_context",
+    "eth.cl.traffic_object_bytes",
 ];
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
@@ -480,14 +481,18 @@ impl Recorder {
     }
 
     pub fn point(&self) -> Point {
-        // Re-read UTC at every boundary so wall-clock steps remain observable.
-        let wall = SystemTime::now();
-        let mono = self.origin.elapsed();
+        let (mono, wall) = self.source_times();
         Point {
             process_id: self.process_id.clone(),
-            unix_ns: unix_ns(wall).to_string(),
-            mono_ns: duration_ns(mono).to_string(),
+            unix_ns: wall.to_string(),
+            mono_ns: mono.to_string(),
         }
+    }
+
+    fn source_times(&self) -> (u64, u64) {
+        // Re-read UTC at every boundary so wall-clock steps remain observable.
+        let wall = SystemTime::now();
+        (self.monotonic_ns(), unix_ns(wall))
     }
 
     /// Process-relative monotonic timestamp without a wall-clock read or string allocation.
@@ -552,7 +557,9 @@ impl Recorder {
     }
 
     fn valid_record_body(&self, event_name: &str, data: &Value) -> bool {
-        if event_name == "eth.cl.traffic_context" && data.get("rpc_io").is_some() {
+        if event_name == "eth.cl.traffic_object_bytes" {
+            valid_body_with_integer_limit(data, self.max_record_bytes, i64::MAX as u64)
+        } else if event_name == "eth.cl.traffic_context" && data.get("rpc_io").is_some() {
             // Each of the 17 method coverage entries adds several containers and keys to the
             // conservative traversal budget. Preserve the configured serialized size limit.
             valid_body(data, self.max_record_bytes.saturating_add(32_768))
@@ -638,6 +645,7 @@ impl Recorder {
     /// Stop accepting records and drain already admitted records. The caller chooses its own
     /// shutdown deadline; exporter failure never prevents process shutdown.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
+        let bandwidth = bandwidth::shutdown(self, timeout).await;
         let metrics = self.meter_provider.clone().map(|provider| {
             tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(timeout).is_ok())
         });
@@ -654,7 +662,7 @@ impl Recorder {
                 .is_ok_and(|result| result.unwrap_or(false)),
             None => true,
         };
-        logs && metrics
+        bandwidth && logs && metrics
     }
 }
 
@@ -689,7 +697,11 @@ fn duration_ns(duration: Duration) -> u64 {
 // silently changing their type in protobuf. Charge for container/allocator overhead and worst
 // case JSON escaping without serializing on a duty thread. This is deliberately conservative.
 fn valid_body(value: &Value, budget: usize) -> bool {
-    fn visit(value: &Value, remaining: &mut usize, depth: usize) -> bool {
+    valid_body_with_integer_limit(value, budget, MAX_COUNT)
+}
+
+fn valid_body_with_integer_limit(value: &Value, budget: usize, max_integer: u64) -> bool {
+    fn visit(value: &Value, remaining: &mut usize, depth: usize, max_integer: u64) -> bool {
         if depth > 32 || *remaining < 128 {
             return false;
         }
@@ -697,7 +709,7 @@ fn valid_body(value: &Value, budget: usize) -> bool {
         match value {
             Value::Null => false,
             Value::Bool(_) => true,
-            Value::Number(n) => n.as_i64().is_some_and(|v| v.unsigned_abs() <= MAX_COUNT),
+            Value::Number(n) => n.as_i64().is_some_and(|v| v.unsigned_abs() <= max_integer),
             Value::String(s) => {
                 let charge = s.len().saturating_mul(6);
                 let fits = charge <= *remaining;
@@ -706,19 +718,19 @@ fn valid_body(value: &Value, budget: usize) -> bool {
             }
             Value::Array(values) => values
                 .iter()
-                .all(|v| visit(v, remaining, depth.saturating_add(1))),
+                .all(|v| visit(v, remaining, depth.saturating_add(1), max_integer)),
             Value::Object(values) => values.iter().all(|(k, v)| {
                 let charge = k.len().saturating_mul(6).saturating_add(128);
                 if charge > *remaining {
                     return false;
                 }
                 *remaining = remaining.saturating_sub(charge);
-                visit(v, remaining, depth.saturating_add(1))
+                visit(v, remaining, depth.saturating_add(1), max_integer)
             }),
         }
     }
     let mut remaining = budget;
-    value.is_object() && visit(value, &mut remaining, 0)
+    value.is_object() && visit(value, &mut remaining, 0, max_integer)
 }
 
 /// Recorder selected for the independent bandwidth profile.
