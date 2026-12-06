@@ -130,7 +130,8 @@ pub fn upgrade_state_to_pq<E: EthSpec>(
 /// The pending deposits after the fork.
 ///
 /// - A deposit that tops up an existing validator names that validator's key in request form.
-/// - Any other deposit keeps its key.
+/// - A deposit whose key starts with 16 zero bytes names no BLS key and is dropped.
+/// - Any other deposit is kept as a legacy deposit for a new validator.
 fn compute_pending_deposits(
     pending_deposits: &ProgressiveList<PendingDeposit>,
     validators: &ValidatorsGloas,
@@ -143,11 +144,12 @@ fn compute_pending_deposits(
         .collect();
     let deposits = pending_deposits
         .iter()
+        // A compressed BLS key never starts with 16 zero bytes.
+        // No signature verifies for such a key, so the pre-fork rules would drop the deposit.
+        // Kept, it would read as a deposit for the XMSS key in its last 32 bytes.
+        // That deposit would create a validator with no preregistration that is not exited.
+        .filter(|deposit| is_legacy_deposit_pubkey(&deposit.pubkey))
         .map(|deposit| {
-            // A key that starts with 16 zero bytes names no BLS key, so no validator matches it.
-            if !is_legacy_deposit_pubkey(&deposit.pubkey) {
-                return Ok(deposit.clone());
-            }
             let key = compute_deposit_pubkey(&deposit.pubkey);
             // A deposit for a new validator keeps its BLS key, so it stays a legacy deposit.
             if !validator_keys.contains(&key) {
@@ -181,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_deposits_rename_top_ups() {
+    fn pending_deposits_drop_the_xmss_prefix_and_rename_top_ups() {
         let spec = ForkName::Gloas.make_genesis_spec(MinimalEthSpec::default_spec());
 
         // Fixture state: one validator, registered under the key derived from a BLS key.
@@ -200,7 +202,7 @@ mod tests {
         // Pending deposits, in queue order:
         //
         //     top-up of the validator : BLS key        -> request form of its key
-        //     16 zero bytes ++ K      : no BLS key     -> kept as is
+        //     16 zero bytes ++ K      : no BLS key     -> dropped
         //     new validator           : BLS key        -> kept as is
         let xmss_prefixed = encode_deposit_pubkey(XmssPublicKey::from([0x55; 32])).unwrap();
         let new_validator = PublicKeyBytes::deserialize(&[0x91; 48]).unwrap();
@@ -215,11 +217,7 @@ mod tests {
         let keys: Vec<_> = post.iter().map(|deposit| deposit.pubkey).collect();
         assert_eq!(
             keys,
-            vec![
-                encode_deposit_pubkey(existing_key).unwrap(),
-                xmss_prefixed,
-                new_validator
-            ]
+            vec![encode_deposit_pubkey(existing_key).unwrap(), new_validator]
         );
     }
 }
