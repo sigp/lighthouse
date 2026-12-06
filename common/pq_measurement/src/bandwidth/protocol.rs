@@ -356,7 +356,7 @@ impl Protocol {
         if observed {
             objects["hook"] = json!({
                 "hook": self.family.object_hook(),
-                "dispatch_before_hook": "native peer queue and encoding before each local write"
+                "dispatch_before_hook": "native peer queue and encoding before each local write. Eligible-origin coverage requires separate handoff evidence."
             });
             objects["followup_ns"] = json!(self.followup_ns.to_string());
             objects["max_window_ns"] = json!(WINDOW_NS.to_string());
