@@ -362,6 +362,7 @@ pub struct Recorder {
     cl_context_id: Option<String>,
     bandwidth_context_data: Option<Value>,
     meter_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    protocol_metrics: Option<Arc<bandwidth::protocol::export::ProtocolMetrics>>,
     origin: Instant,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
@@ -377,6 +378,10 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    pub fn protocol_partition_enabled(&self) -> bool {
+        self.protocol_metrics.is_some()
+    }
+
     /// Requires an entered Tokio runtime; connection establishment remains asynchronous/lazy.
     pub fn start(config: Config) -> Result<Arc<Self>, String> {
         config.validate()?;
@@ -404,7 +409,10 @@ impl Recorder {
                 .as_ref()
                 .map(|_| format!("{}-cl", config.context_id)),
             bandwidth_context_data: config.bandwidth_context_data.clone(),
-            meter_provider,
+            meter_provider: meter_provider
+                .as_ref()
+                .map(|(provider, _)| provider.clone()),
+            protocol_metrics: meter_provider.and_then(|(_, metrics)| metrics),
             origin: Instant::now(),
             next_seq: AtomicU64::new(0),
             next_ref: AtomicU64::new(0),

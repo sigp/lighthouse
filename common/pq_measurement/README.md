@@ -308,7 +308,11 @@ Selected MeshSub streams and, on Waggle builds, Waggle streams report positive p
 The partition uses the original encoded field spans and includes maintenance,
 reference controls, shared framing and explicitly classified remainders. RX bytes
 can remain pending until decode, reference resolution or stream abandonment.
-Compare matched, settled cumulative endpoints for exact conservation. A nonzero
+Each sample uses one source interval per protocol and direction for the total,
+topic and remainder series. If an in-flight update prevents a coherent sample
+within the bounded collection attempt, the entire direction is omitted. The
+next point retains the cumulative counts and spans the observed gap. Compare
+matched, settled cumulative endpoints for exact conservation. A nonzero
 capture-loss increment censors attribution for the affected interval. The
 partition flag does not enable native object logs. Those have the independent
 `LIGHTHOUSE_TELEMETRY_BANDWIDTH_OBJECTS=1` opt-in.
@@ -339,8 +343,8 @@ Set `LIGHTHOUSE_TELEMETRY_BANDWIDTH_OBJECTS=1` alongside
 selector. It accounts for MeshSub aggregate, payload attestation (PTC),
 individual attestation, block, execution payload envelope and full or partial
 data-column frames on configured topics. Waggle builds also cover WOOF aggregate
-piece entries, including metadata-only entries. Object RX, topic partitions and
-GossipSub standalone reference-control bytes are unavailable. Proposer
+piece entries, including metadata-only entries. Object RX and standalone
+GossipSub reference-control object rows are unavailable. Proposer
 preferences have no object-row representation in registry 0.13.0.
 
 The logger coalesces prefix deltas for each scoped native key in nominal one-second

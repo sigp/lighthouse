@@ -10,7 +10,7 @@ use pq_measurement::{
     Recorder,
     bandwidth::{
         Direction,
-        protocol::{Category, Family, Key, Kind, Protocol, ReferenceBounds, Remainder},
+        protocol::{ByteClass, Category, Family, Key, Kind, Protocol, ReferenceBounds, Remainder},
     },
 };
 use std::sync::Arc;
@@ -91,7 +91,7 @@ impl ProtocolTopics {
             spec.fork_name_at_epoch(Epoch::new(0)).altair_enabled(),
             followup,
         );
-        if !std::env::var_os("LIGHTHOUSE_TELEMETRY_BANDWIDTH_PARTITION").is_some_and(|v| v == "1") {
+        if !recorder.protocol_partition_enabled() {
             return protocol;
         }
         let reference_bounds = (self.family == Family::Gossipsub).then_some(ReferenceBounds {
@@ -141,11 +141,11 @@ struct NetworkObserver {
 
 impl Observe for NetworkObserver {
     fn received(&self, bytes: usize) {
-        self.protocol.totals.add(Direction::Rx, bytes);
+        self.protocol.record_total(Direction::Rx, bytes);
     }
 
     fn transmitted(&self, bytes: usize) {
-        self.protocol.totals.add(Direction::Tx, bytes);
+        self.protocol.record_total(Direction::Tx, bytes);
     }
 
     fn observes_partition(&self, _: ProtocolDirection) -> bool {
@@ -159,7 +159,12 @@ impl Observe for NetworkObserver {
             .unwrap_or(PartitionLabel::UncoveredTopic)
     }
 
-    fn partitioned(&self, direction: ProtocolDirection, label: PartitionLabel, bytes: usize) {
+    fn partitioned_io(
+        &self,
+        direction: ProtocolDirection,
+        accepted: usize,
+        runs: &mut dyn Iterator<Item = (PartitionLabel, usize)>,
+    ) {
         let Some(partition) = &self.protocol.partition else {
             return;
         };
@@ -167,24 +172,34 @@ impl Observe for NetworkObserver {
             ProtocolDirection::Receive => Direction::Rx,
             ProtocolDirection::Transmit => Direction::Tx,
         };
-        let remainder = match label {
-            PartitionLabel::Topic(id) => {
-                if let Some(category) = Category::from_id(id) {
-                    partition.topic(direction, category, bytes);
-                } else {
-                    partition.remainder(direction, Remainder::CaptureLoss, bytes);
-                }
-                return;
-            }
-            PartitionLabel::SharedFraming => Remainder::SharedFraming,
-            PartitionLabel::UnresolvedTopic => Remainder::UnresolvedTopic,
-            PartitionLabel::UncoveredTopic => Remainder::UncoveredTopic,
-            PartitionLabel::ProtocolControl => Remainder::ProtocolControl,
-            PartitionLabel::UnknownField => Remainder::UnknownField,
-            PartitionLabel::UnclassifiedIo => Remainder::UnclassifiedIo,
-            PartitionLabel::CaptureLoss => Remainder::CaptureLoss,
-        };
-        partition.remainder(direction, remainder, bytes);
+        partition.record(
+            direction,
+            accepted,
+            runs.map(|(label, bytes)| {
+                let class = match label {
+                    PartitionLabel::Topic(id) => Category::from_id(id).map_or(
+                        ByteClass::Remainder(Remainder::CaptureLoss),
+                        ByteClass::Topic,
+                    ),
+                    PartitionLabel::SharedFraming => ByteClass::Remainder(Remainder::SharedFraming),
+                    PartitionLabel::UnresolvedTopic => {
+                        ByteClass::Remainder(Remainder::UnresolvedTopic)
+                    }
+                    PartitionLabel::UncoveredTopic => {
+                        ByteClass::Remainder(Remainder::UncoveredTopic)
+                    }
+                    PartitionLabel::ProtocolControl => {
+                        ByteClass::Remainder(Remainder::ProtocolControl)
+                    }
+                    PartitionLabel::UnknownField => ByteClass::Remainder(Remainder::UnknownField),
+                    PartitionLabel::UnclassifiedIo => {
+                        ByteClass::Remainder(Remainder::UnclassifiedIo)
+                    }
+                    PartitionLabel::CaptureLoss => ByteClass::Remainder(Remainder::CaptureLoss),
+                };
+                (class, bytes)
+            }),
+        );
     }
 
     fn observes_object(&self, path: ObjectPath, topic: &[u8]) -> bool {
