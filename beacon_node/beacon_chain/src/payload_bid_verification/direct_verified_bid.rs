@@ -1,11 +1,9 @@
 use crate::payload_bid_verification::{
     PayloadBidError,
     gossip_verified_bid::{is_gas_limit_target_compatible, verify_direct_bid_consistency},
+    verify_bid_signature,
 };
 use eth2::types::BuilderPubkeys;
-use state_processing::signature_sets::{
-    execution_payload_bid_signature_set, get_bls_builder_pubkey_from_state,
-};
 use types::{
     BeaconState, ChainSpec, EthSpec, ExecutionBlockHash, Hash256, SignedExecutionPayloadBid,
     SignedProposerPreferencesGloas, Slot,
@@ -112,17 +110,7 @@ pub fn verify_direct_bid<E: EthSpec>(
     }
 
     // Verify the builder's signature.
-    execution_payload_bid_signature_set(
-        state,
-        |i| get_bls_builder_pubkey_from_state(state, i),
-        signed_bid.to_ref(),
-        spec,
-    )
-    .map_err(|_| PayloadBidError::BadSignature)?
-    .ok_or(PayloadBidError::BadSignature)?
-    .verify()
-    .then_some(())
-    .ok_or(PayloadBidError::BadSignature)?;
+    verify_bid_signature(state, signed_bid, spec)?;
 
     Ok(())
 }
