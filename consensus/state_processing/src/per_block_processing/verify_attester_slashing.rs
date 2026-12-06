@@ -32,12 +32,24 @@ pub fn verify_attester_slashing<E: EthSpec>(
         Invalid::NotSlashable
     );
 
-    is_valid_indexed_attestation(state, attestation_1, verify_signatures, spec)
+    // Run the cheap checks before any signature or proof check.
+    is_valid_indexed_attestation(state, attestation_1, VerifySignatures::False, spec)
         .map_err(|e| error(Invalid::IndexedAttestation1Invalid(e)))?;
-    is_valid_indexed_attestation(state, attestation_2, verify_signatures, spec)
+    is_valid_indexed_attestation(state, attestation_2, VerifySignatures::False, spec)
         .map_err(|e| error(Invalid::IndexedAttestation2Invalid(e)))?;
 
-    get_slashable_indices(state, attester_slashing)
+    let slashable_indices = get_slashable_indices(state, attester_slashing)?;
+
+    // Check the signatures or proofs only once a validator is still slashable.
+    // The verdict is the same as in the specification order; only the reported reason can differ.
+    if verify_signatures.is_true() {
+        is_valid_indexed_attestation(state, attestation_1, verify_signatures, spec)
+            .map_err(|e| error(Invalid::IndexedAttestation1Invalid(e)))?;
+        is_valid_indexed_attestation(state, attestation_2, verify_signatures, spec)
+            .map_err(|e| error(Invalid::IndexedAttestation2Invalid(e)))?;
+    }
+
+    Ok(slashable_indices)
 }
 
 /// For a given attester slashing, return the indices able to be slashed in ascending order.

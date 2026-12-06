@@ -624,3 +624,63 @@ async fn assert_mock_engine_pq_requests(
         "engine_newPayloadV5"
     );
 }
+
+#[tokio::test]
+async fn pq_attester_slashing_requires_a_slashable_validator_before_the_proofs() {
+    use state_processing::per_block_processing::{
+        errors::{AttesterSlashingInvalid, BlockOperationError, IndexedAttestationInvalid},
+        verify_attester_slashing,
+    };
+
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let harness = BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
+        .spec(spec.into())
+        .deterministic_keypairs(E::slots_per_epoch() as usize)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    let state = harness.get_current_state();
+    let verify = |state: &BeaconState<E>, slashing: &AttesterSlashingPq<E>| {
+        verify_attester_slashing(
+            state,
+            AttesterSlashingRef::Pq(slashing),
+            VerifySignatures::True,
+            &harness.spec,
+        )
+    };
+
+    let slashing = harness.make_pq_attester_slashing(&state, &[1]);
+    assert_eq!(verify(&state, &slashing), Ok(vec![1]));
+
+    let mut bad_proof_1 = slashing.clone();
+    bad_proof_1.attestation_1.proof = AttestationProof::<E>::default();
+    let mut bad_proof_2 = slashing.clone();
+    bad_proof_2.attestation_2.proof = AttestationProof::<E>::default();
+    let bad_signature = || BlockOperationError::Invalid(IndexedAttestationInvalid::BadSignature);
+
+    // An unverifiable proof is still rejected while the validator is slashable.
+    assert_eq!(
+        verify(&state, &bad_proof_1),
+        Err(BlockOperationError::Invalid(
+            AttesterSlashingInvalid::IndexedAttestation1Invalid(bad_signature())
+        )),
+    );
+    assert_eq!(
+        verify(&state, &bad_proof_2),
+        Err(BlockOperationError::Invalid(
+            AttesterSlashingInvalid::IndexedAttestation2Invalid(bad_signature())
+        )),
+    );
+
+    // Once no validator is slashable, the slashing is rejected before any proof is verified.
+    let mut slashed = state.clone();
+    slashed.get_validator_mut(1).unwrap().slashed = true;
+    for bad_proof in [&bad_proof_1, &bad_proof_2] {
+        assert_eq!(
+            verify(&slashed, bad_proof),
+            Err(BlockOperationError::Invalid(
+                AttesterSlashingInvalid::NoSlashableIndices
+            )),
+        );
+    }
+}
