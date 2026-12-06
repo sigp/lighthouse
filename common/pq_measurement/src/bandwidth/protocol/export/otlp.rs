@@ -396,7 +396,7 @@ mod tests {
                 }
                 assert!(authorization);
                 assert_eq!(compression, gzip);
-                let mut body = vec![0; length.unwrap()];
+                let mut body = vec![0; length.unwrap_or(0)];
                 stream.read_exact(&mut body).await.unwrap();
                 if gzip {
                     let mut decompressed = Vec::new();
