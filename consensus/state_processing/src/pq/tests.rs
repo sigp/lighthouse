@@ -19,8 +19,16 @@ use tree_hash::TreeHash;
 type E = MinimalEthSpec;
 
 fn genesis(validator_count: usize) -> (BeaconState<E>, ChainSpec) {
+    genesis_with(validator_count, |_| {})
+}
+
+/// Builds a PQ genesis state after `edit` has changed the validators.
+fn genesis_with(
+    validator_count: usize,
+    edit: impl FnOnce(&mut [PqGenesisValidator]),
+) -> (BeaconState<E>, ChainSpec) {
     let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
-    let validators = (0..validator_count)
+    let mut validators: Vec<_> = (0..validator_count)
         .map(|index| {
             let mut pubkey = [0; 32];
             pubkey[..8].copy_from_slice(&(index as u64).to_le_bytes());
@@ -32,10 +40,32 @@ fn genesis(validator_count: usize) -> (BeaconState<E>, ChainSpec) {
             }
         })
         .collect();
+    edit(&mut validators);
     let state =
         initialize_pq_genesis::<E>(Hash256::repeat_byte(0x42), 1234, validators, None, &spec)
             .expect("PQ genesis");
     (state, spec)
+}
+
+/// Advances `state` to the last slot of its first epoch and runs epoch processing.
+fn process_first_epoch(state: &mut BeaconState<E>, spec: &ChainSpec) {
+    crate::state_advance::complete_state_advance(
+        state,
+        None,
+        Slot::new(E::slots_per_epoch() - 1),
+        None,
+        spec,
+    )
+    .unwrap();
+    process_epoch(state, spec).unwrap();
+}
+
+/// Execution-address withdrawal credentials with the given prefix byte and address byte.
+fn address_credentials(prefix: u8, address_byte: u8) -> Hash256 {
+    let mut credentials = Hash256::ZERO;
+    credentials.0[0] = prefix;
+    credentials.0[12..].fill(address_byte);
+    credentials
 }
 
 fn deposit(pubkey: PublicKeyBytes, amount: u64) -> DepositRequest {
@@ -61,7 +91,8 @@ fn pq_pending_deposits_consume_churn_and_legacy_exits_immediately() {
         spec.effective_balance_increment,
     );
     let normal = deposit(normal_pubkey, spec.min_activation_balance);
-    let legacy = deposit(legacy_pubkey, spec.min_activation_balance * 12);
+    // A legacy deposit consumes churn like any other deposit.
+    let legacy = deposit(legacy_pubkey, spec.min_activation_balance / 2);
     let encoded_legacy = deposit(
         encode_deposit_pubkey(legacy_key).unwrap(),
         spec.effective_balance_increment,
@@ -117,7 +148,10 @@ fn pq_pending_deposits_consume_churn_and_legacy_exits_immediately() {
     );
     assert_eq!(
         state.deposit_balance_to_consume().unwrap(),
-        churn - spec.min_activation_balance - spec.effective_balance_increment
+        churn
+            - spec.min_activation_balance
+            - spec.min_activation_balance / 2
+            - spec.effective_balance_increment
     );
     let queued = state.pending_deposits().unwrap();
     assert_eq!(queued.len(), 2);
@@ -126,6 +160,92 @@ fn pq_pending_deposits_consume_churn_and_legacy_exits_immediately() {
         encode_deposit_pubkey(legacy_key).unwrap()
     );
     assert_eq!(state.deposit_requests_start_index().unwrap(), 0);
+}
+
+#[test]
+fn pq_legacy_deposit_does_not_top_up_validator_with_other_credentials() {
+    // Invariant: a legacy deposit tops up only a validator with its withdrawal credentials.
+    //
+    // Fixture state, both deposits queued in the same epoch:
+    //
+    //     regular: XMSS key derived from the BLS key, credentials 0x01 ++ 0x00 * 11 ++ 0x77 * 20
+    //     legacy : the BLS key itself, credentials 0x01 * 32
+    //
+    // The regular deposit creates the validator.
+    // The legacy deposit then names other credentials, so it is discarded.
+    let (mut state, spec) = genesis(8);
+    let legacy_pubkey = PublicKeyBytes::deserialize(&[0x90; 48]).unwrap();
+    let legacy_key = compute_deposit_pubkey(&legacy_pubkey);
+    let mut regular = deposit(
+        encode_deposit_pubkey(legacy_key).unwrap(),
+        spec.effective_balance_increment,
+    );
+    regular.withdrawal_credentials = address_credentials(0x01, 0x77);
+    let legacy = deposit(legacy_pubkey, spec.min_activation_balance);
+    assert_ne!(
+        legacy.withdrawal_credentials,
+        regular.withdrawal_credentials
+    );
+
+    // Queue both deposits, then run the epoch that applies them.
+    process_deposit_requests(&mut state, &[regular.clone(), legacy], &spec).unwrap();
+    let validator_count = state.validators().len();
+    process_first_epoch(&mut state, &spec);
+
+    // One new validator, with the regular deposit's credentials and balance only.
+
+    assert_eq!(state.validators().len(), validator_count + 1);
+    assert_eq!(
+        state.get_validator_index(&legacy_key).unwrap(),
+        Some(validator_count)
+    );
+    let validator = state.get_validator(validator_count).unwrap();
+    assert_eq!(
+        validator.withdrawal_credentials,
+        regular.withdrawal_credentials
+    );
+    assert_eq!(state.get_balance(validator_count).unwrap(), regular.amount);
+    assert!(state.pending_deposits().unwrap().is_empty());
+}
+
+#[test]
+fn pq_legacy_deposit_tops_up_existing_validator_only_with_same_credentials() {
+    // Invariant: a legacy deposit tops up only a validator with its withdrawal credentials.
+    //
+    // Fixture state: validator 0 already holds the key derived from the BLS key.
+    //
+    //     other: 32 ETH, credentials 0x01 * 32           -> consumes churn, discarded
+    //     same :  1 ETH, validator 0's credentials       -> consumes churn, tops up
+    let legacy_pubkey = PublicKeyBytes::deserialize(&[0x90; 48]).unwrap();
+    let legacy_key = compute_deposit_pubkey(&legacy_pubkey);
+    let credentials = address_credentials(0x01, 0x77);
+    let (mut state, spec) = genesis_with(8, |validators| {
+        validators[0].pubkey = legacy_key;
+        validators[0].withdrawal_credentials = credentials;
+    });
+    let mut same = deposit(legacy_pubkey, spec.effective_balance_increment);
+    same.withdrawal_credentials = credentials;
+    let other = deposit(legacy_pubkey, spec.min_activation_balance);
+    assert_ne!(other.withdrawal_credentials, credentials);
+
+    // Queue both deposits, then run the epoch that applies them.
+    process_deposit_requests(&mut state, &[other, same], &spec).unwrap();
+    let churn = state.get_activation_exit_churn_limit(&spec).unwrap();
+    process_first_epoch(&mut state, &spec);
+
+    // Only the 1 ETH deposit reaches the balance, and both leave the queue within the churn.
+
+    assert_eq!(
+        state.get_balance(0).unwrap(),
+        spec.max_effective_balance + spec.effective_balance_increment
+    );
+    assert_eq!(
+        state.get_validator(0).unwrap().withdrawal_credentials,
+        credentials
+    );
+    assert!(state.pending_deposits().unwrap().is_empty());
+    assert_eq!(state.deposit_balance_to_consume().unwrap(), 0);
+    assert!(spec.min_activation_balance + spec.effective_balance_increment <= churn);
 }
 
 #[test]
@@ -324,6 +444,51 @@ fn pq_builder_deposits_reuse_swept_index_and_exit_legacy_creations() {
     assert_eq!(
         builder.withdrawable_epoch,
         spec.min_builder_withdrawability_delay
+    );
+}
+
+#[test]
+fn pq_legacy_builder_deposit_does_not_top_up_builder_with_other_address() {
+    // Invariant: a legacy deposit tops up only a builder with its execution address.
+    //
+    //     regular: XMSS key derived from the BLS key, address 0x77 * 20 -> creates the builder
+    //     other  : the BLS key itself, address 0x66 * 20                 -> discarded
+    //     same   : the BLS key itself, address 0x77 * 20                 -> tops up
+    let (mut state, spec) = genesis(8);
+    let legacy_pubkey = PublicKeyBytes::deserialize(&[0x88; 48]).unwrap();
+    let legacy_key = compute_deposit_pubkey(&legacy_pubkey);
+    let prefix = spec.builder_withdrawal_prefix_byte;
+    let regular = BuilderDepositRequest {
+        pubkey: encode_deposit_pubkey(legacy_key).unwrap(),
+        withdrawal_credentials: address_credentials(prefix, 0x77),
+        amount: spec.min_deposit_amount,
+        signature: SignatureBytes::empty(),
+    };
+    let other = BuilderDepositRequest {
+        pubkey: legacy_pubkey,
+        withdrawal_credentials: address_credentials(prefix, 0x66),
+        amount: spec.min_activation_balance,
+        signature: SignatureBytes::empty(),
+    };
+    let same = BuilderDepositRequest {
+        withdrawal_credentials: regular.withdrawal_credentials,
+        ..other.clone()
+    };
+
+    // The regular deposit creates the builder, and the legacy one with address 0x66 is dropped.
+    process_builder_deposit_requests(&mut state, &[regular.clone(), other], &spec).unwrap();
+    assert_eq!(state.builders().unwrap().len(), 1);
+    let builder = state.get_builder(0).unwrap();
+    assert_eq!(builder.pubkey, legacy_key);
+    assert_eq!(builder.execution_address, Address::repeat_byte(0x77));
+    assert_eq!(builder.balance, regular.amount);
+
+    // A legacy deposit naming the builder's address still tops it up.
+    process_builder_deposit_requests(&mut state, std::slice::from_ref(&same), &spec).unwrap();
+    assert_eq!(state.builders().unwrap().len(), 1);
+    assert_eq!(
+        state.get_builder(0).unwrap().balance,
+        regular.amount + same.amount
     );
 }
 
