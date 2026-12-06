@@ -521,14 +521,25 @@ mod tests {
         stream[0].store(large, Ordering::Relaxed);
         stream[1].store(i64::MAX as u64, Ordering::Relaxed);
         rpc.method(2).unwrap().add(Direction::Rx, 3);
-        mesh.totals.add(Direction::Tx, 14);
+        mesh.totals.add(Direction::Tx, (large + 14) as usize);
+        mesh.totals.add(Direction::Rx, 31);
         waggle.totals.add(Direction::Rx, 19);
+        let mesh_partition = mesh.partition.as_ref().unwrap();
+        mesh_partition.topic(Direction::Tx, Category::Aggregate, large as usize);
+        mesh_partition.topic(Direction::Tx, Category::Ptc, 11);
+        mesh_partition.remainder(Direction::Tx, Remainder::SharedFraming, 3);
+        mesh_partition.topic(Direction::Rx, Category::ProposerPreferences, 13);
+        let waggle_partition = waggle.partition.as_ref().unwrap();
+        waggle_partition.topic(Direction::Rx, Category::Aggregate, 11);
+        waggle_partition.remainder(Direction::Rx, Remainder::UncoveredTopic, 8);
         let waggle_fields = waggle::WaggleIo::active().unwrap();
         waggle_fields.observe(Direction::Rx, 11, 0, 48);
         waggle_fields.observe(Direction::Rx, 0, 3, 48);
         waggle_fields.observe(Direction::Tx, 13, 5, 48);
         let transferred = collect();
-        for (name, expected_len, expected_keys) in [
+        mesh_partition.remainder(Direction::Rx, Remainder::UnclassifiedIo, 18);
+        let settled = collect();
+        for (name, expected_len, expected_keys, expected_values) in [
             (
                 "eth.cl.p2p.stream.io",
                 2,
