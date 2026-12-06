@@ -59,13 +59,24 @@ pub(crate) async fn shutdown(recorder: &Recorder, timeout: std::time::Duration) 
                 })
         })
         .unwrap_or_default();
+    stop_object_admission(&captures, recorder);
     tokio::time::timeout(timeout, async {
         for capture in captures {
-            capture.shutdown().await;
+            capture.wait_for_shutdown().await;
         }
     })
     .await
     .is_ok()
+}
+
+fn stop_object_admission(captures: &[Arc<protocol::Capture>], recorder: &Recorder) {
+    for capture in captures {
+        capture.prepare_shutdown();
+    }
+    let (mono, wall) = recorder.source_times();
+    for capture in captures {
+        capture.finish_admission(mono, wall);
+    }
 }
 
 fn category(series: usize) -> &'static str {
@@ -684,8 +695,9 @@ mod tests {
         }
         // Allow an aligned interval to close as well as the startup and shutdown tails.
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        mesh_capture.shutdown().await;
-        waggle_capture.shutdown().await;
+        stop_object_admission(&[mesh_capture.clone(), waggle_capture.clone()], &recorder);
+        mesh_capture.wait_for_shutdown().await;
+        waggle_capture.wait_for_shutdown().await;
 
         assert!(recorder.shutdown(Duration::from_secs(2)).await);
         let records = crate::tests::collector_records(&sink);

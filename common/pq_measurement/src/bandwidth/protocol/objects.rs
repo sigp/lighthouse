@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -88,7 +88,7 @@ enum Sample {
 }
 
 struct Timed {
-    index: u64,
+    mono: u64,
     sample: Sample,
 }
 
@@ -96,7 +96,8 @@ struct Timed {
 struct Activity {
     active: AtomicUsize,
     loss_through: AtomicU64, // one-based maximum index, with conservative earlier-window censoring
-    stopped: AtomicBool,
+    stopping: AtomicBool,
+    cutoff: OnceLock<Start>,
     done: AtomicBool,
     wake: Notify,
     finished: Notify,
@@ -179,20 +180,34 @@ impl Capture {
         // a boundary can close that window after draining all previously queued items.
         self.activity.active.fetch_add(1, Ordering::SeqCst);
         let _active = InFlight(&self.activity.active);
-        if self.activity.stopped.load(Ordering::SeqCst) {
+        let mono = self.recorder.monotonic_ns();
+        if self
+            .activity
+            .cutoff
+            .get()
+            .is_some_and(|cutoff| mono >= cutoff.mono)
+        {
             return;
         }
-        let index = self.clock.index(self.recorder.monotonic_ns());
-        if self.sender.try_send(Timed { index, sample }).is_err() {
+        if self.sender.try_send(Timed { mono, sample }).is_err() {
             self.activity
                 .loss_through
-                .fetch_max(index.saturating_add(1), Ordering::SeqCst);
+                .fetch_max(self.clock.index(mono).saturating_add(1), Ordering::SeqCst);
         }
     }
 
-    pub(in crate::bandwidth) async fn shutdown(&self) {
-        self.activity.stopped.store(true, Ordering::SeqCst);
+    pub(in crate::bandwidth) fn prepare_shutdown(&self) {
+        // Freeze closure before sampling the cutoff. Writes during this short preparation
+        // still carry their original time, so the worker can keep only the pre-cutoff ones.
+        self.activity.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(in crate::bandwidth) fn finish_admission(&self, mono: u64, wall: u64) {
+        let _ = self.activity.cutoff.set(Start { mono, wall });
         self.activity.wake.notify_one();
+    }
+
+    pub(in crate::bandwidth) async fn wait_for_shutdown(&self) {
         if !self.activity.done.load(Ordering::Acquire) {
             self.activity.finished.notified().await;
         }
@@ -484,13 +499,22 @@ impl Driver {
         }
     }
 
-    fn drain(&mut self, receiver: &mut mpsc::Receiver<Timed>, activity: &Activity) {
+    fn drain(
+        &mut self,
+        receiver: &mut mpsc::Receiver<Timed>,
+        activity: &Activity,
+        cutoff: Option<Start>,
+    ) {
         for _ in 0..QUEUE_CAPACITY {
-            let Ok(Timed { index, sample }) = receiver.try_recv() else {
+            let Ok(Timed { mono, sample }) = receiver.try_recv() else {
                 break;
             };
+            if cutoff.is_some_and(|cutoff| mono >= cutoff.mono) {
+                continue;
+            }
+            let index = self.start.index(mono);
             // A write at the new boundary may arrive while the tick is draining.
-            if index >= self.next {
+            if index >= self.next && cutoff.is_none() {
                 self.open_through(index);
             }
             if let Some(window) = self.windows.get_mut(&index) {
@@ -507,12 +531,13 @@ impl Driver {
         &mut self,
         recorder: &Recorder,
         activity: &Activity,
-        current: u64,
+        observation: Start,
         quiescent: bool,
         shutting_down: bool,
     ) {
+        let Start { mono, wall } = observation;
+        let current = self.start.index(mono);
         while let Some((&index, window)) = self.windows.first_key_value() {
-            let (mono, wall) = recorder.source_times();
             if !shutting_down
                 && (index >= current
                     || (window.uncertain_since.is_none()
@@ -525,13 +550,16 @@ impl Driver {
             {
                 break;
             }
-            // Detect steps during draining before removing any open window.
-            self.observe_clock(mono, wall);
             if let Some((_, mut window)) = self.windows.pop_first() {
+                if shutting_down && self.start.mono_boundary(index) >= mono {
+                    continue;
+                }
+                let straddles_stop =
+                    shutting_down && self.start.mono_boundary(index.saturating_add(1)) > mono;
                 window.lost |= !quiescent
-                    || index >= current
+                    || straddles_stop
                     || index < activity.loss_through.load(Ordering::SeqCst);
-                if shutting_down && index >= current && window.uncertain_since.is_none() {
+                if straddles_stop && window.uncertain_since.is_none() {
                     if wall <= window.start {
                         continue;
                     }
@@ -547,6 +575,32 @@ impl Driver {
         }
     }
 
+    fn turn(
+        &mut self,
+        receiver: &mut mpsc::Receiver<Timed>,
+        activity: &Activity,
+        recorder: &Recorder,
+        arrival: Start,
+    ) -> bool {
+        // Sample before checking the stop gate. A live turn can only close at
+        // an observation made before a concurrently requested cutoff.
+        let cutoff = if activity.stopping.load(Ordering::SeqCst) {
+            let Some(cutoff) = activity.cutoff.get() else {
+                return false;
+            };
+            Some(*cutoff)
+        } else {
+            None
+        };
+        let observation = cutoff.unwrap_or(arrival);
+        self.observe_clock(observation.mono, observation.wall);
+        self.open_through(self.start.index(observation.mono));
+        let quiescent = activity.active.load(Ordering::SeqCst) == 0;
+        self.drain(receiver, activity, cutoff);
+        self.close(recorder, activity, observation, quiescent, cutoff.is_some());
+        cutoff.is_some() || receiver.is_closed()
+    }
+
     async fn run(
         mut self,
         mut receiver: mpsc::Receiver<Timed>,
@@ -560,15 +614,8 @@ impl Driver {
                 _ = timer.tick() => {}
                 _ = activity.wake.notified() => {}
             }
-            let shutting_down = activity.stopped.load(Ordering::SeqCst);
             let (mono, wall) = recorder.source_times();
-            let current = self.start.index(mono);
-            self.observe_clock(mono, wall);
-            self.open_through(current);
-            let quiescent = activity.active.load(Ordering::SeqCst) == 0;
-            self.drain(&mut receiver, &activity);
-            self.close(&recorder, &activity, current, quiescent, shutting_down);
-            if shutting_down || receiver.is_closed() {
+            if self.turn(&mut receiver, &activity, &recorder, Start { mono, wall }) {
                 break;
             }
         }
@@ -632,6 +679,93 @@ mod tests {
         assert_eq!(window.row_count, 2);
         assert!(!window.lost);
         assert!(sum_bytes([i64::MAX as u64, 0, 0], [0, 0, 1]).is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_shutdown_seals_at_admission_cutoff() {
+        const WALL: u64 = 1_700_000_000 * WINDOW_NS;
+        let (endpoint, sink, stop) = crate::tests::collector().await;
+        let mut cfg = crate::tests::config(&endpoint);
+        cfg.pq_enabled = false;
+        cfg.bandwidth_context_data = Some(json!({}));
+        let recorder = Recorder::start(cfg).unwrap();
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let activity = Activity::default();
+        let mut driver = Driver::new(
+            Family::Gossipsub,
+            Start {
+                mono: 0,
+                wall: WALL,
+            },
+        );
+        let cutoff_mono = 1900 * 1_000_000;
+        for mono in [100 * 1_000_000, 1500 * 1_000_000, 2000 * 1_000_000] {
+            sender
+                .try_send(Timed {
+                    mono,
+                    sample: Sample::Bytes(key(1), [7, 0, 1]),
+                })
+                .unwrap();
+        }
+        activity.stopping.store(true, Ordering::SeqCst);
+        assert!(
+            activity
+                .cutoff
+                .set(Start {
+                    mono: cutoff_mono,
+                    wall: WALL + cutoff_mono
+                })
+                .is_ok()
+        );
+
+        let wake_mono = 2100 * 1_000_000;
+        assert!(driver.turn(
+            &mut receiver,
+            &activity,
+            &recorder,
+            Start {
+                mono: wake_mono,
+                wall: WALL + wake_mono
+            }
+        ));
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+        let logs = crate::tests::collector_records(&sink);
+        let bounds: Vec<_> = logs
+            .iter()
+            .filter(|record| record["data"].get("seal").is_some())
+            .map(|record| {
+                let data = &record["data"];
+                (
+                    data["window_start_unix_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    data["window_end_unix_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    data["seal"]["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                (WALL, WALL + WINDOW_NS, "complete"),
+                (WALL + WINDOW_NS, WALL + cutoff_mono, "partial"),
+            ]
+        );
+        assert_eq!(
+            logs.iter()
+                .filter_map(|record| record["data"]["batch"]["rows"].as_array())
+                .flatten()
+                .map(|row| row["bytes"]["data_bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            14,
+        );
+        let _ = stop.send(());
     }
 
     #[test]
