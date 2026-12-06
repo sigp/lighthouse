@@ -514,7 +514,9 @@ impl<E: EthSpec> UpgradeInfo for RPCProtocol<E> {
     /// The list of supported RPC protocols for Lighthouse.
     fn protocol_info(&self) -> Self::InfoIter {
         let mut supported_protocols = SupportedProtocol::currently_supported(&self.fork_context);
-        if self.enable_light_client_server {
+        // PQ removes sync committees and with them the light client protocol.
+        if self.enable_light_client_server && self.fork_context.current_fork_name() != ForkName::Pq
+        {
             supported_protocols.push(ProtocolId::new(
                 SupportedProtocol::LightClientBootstrapV1,
                 Encoding::SSZSnappy,
@@ -1245,7 +1247,7 @@ mod tests {
     }
 
     /// Whether this protocol should appear in `protocol_info()` when light client server is
-    /// enabled.
+    /// enabled. PQ removes the light client protocol.
     ///
     /// Uses an exhaustive match so that adding a new `SupportedProtocol` variant
     /// causes a compile error until this function is updated.
@@ -1255,7 +1257,7 @@ mod tests {
             LightClientBootstrapV1
             | LightClientOptimisticUpdateV1
             | LightClientFinalityUpdateV1
-            | LightClientUpdatesByRangeV1 => true,
+            | LightClientUpdatesByRangeV1 => fork_context.current_fork_name() != ForkName::Pq,
 
             _ => expected_in_currently_supported(protocol, fork_context),
         }
