@@ -182,8 +182,8 @@ kzg = { path = "crypto/kzg" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
 leanvm_claims = { package = "claims", git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
 lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b", features = ["cpu_tiers"] }
-libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "aa5941408ea7a96d5b0beb2f9051cd53a2397746", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
-libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "aa5941408ea7a96d5b0beb2f9051cd53a2397746" }
+libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "0dc27626b96ceffb294b4c2778cae6f6f7691737", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
+libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "0dc27626b96ceffb294b4c2778cae6f6f7691737" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
 lighthouse_validator_store = { path = "validator_client/lighthouse_validator_store" }
 lighthouse_version = { path = "common/lighthouse_version" }
@@ -283,7 +283,7 @@ validator_metrics = { path = "validator_client/validator_metrics" }
 validator_services = { path = "validator_client/validator_services" }
 validator_store = { path = "validator_client/validator_store" }
 validator_test_rig = { path = "testing/validator_test_rig" }
-waggle = { git = "https://github.com/ethDreamer/waggle", rev = "61e5a5fd9161506d705d6eaf8446d65075005cef" }
+waggle = { git = "https://github.com/ethDreamer/waggle", rev = "722f1e1bde226c2d739a143f2cf90528cea4acc7" }
 warp = { version = "0.4", default-features = false, features = ["server"] }
 warp_utils = { path = "common/warp_utils" }
 webpki-roots = "1"
