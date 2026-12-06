@@ -200,10 +200,10 @@ impl Capture {
         }
     }
 
-    pub(in crate::bandwidth) fn prepare_shutdown(&self) {
+    pub(in crate::bandwidth) fn prepare_shutdown(&self) -> bool {
         // Freeze closure before sampling the cutoff. Writes during this short preparation
         // still carry their original time, so the worker can keep only the pre-cutoff ones.
-        self.activity.stopping.store(true, Ordering::SeqCst);
+        !self.activity.stopping.swap(true, Ordering::SeqCst)
     }
 
     pub(in crate::bandwidth) fn finish_admission(&self, mono: u64, wall: u64) {
@@ -607,13 +607,15 @@ impl Driver {
                 if start >= horizon.mono {
                     continue;
                 }
-                let straddles_stop = stop_done && window.mono_end > horizon.mono;
+                let straddles_stop = stop_done
+                    && (window.mono_end > horizon.mono
+                        || (window.uncertain_since.is_none() && window.end > horizon.wall));
                 window.lost |= self.settled_through < window.mono_end
                     || start < activity.loss_through.load(Ordering::SeqCst)
                     || straddles_stop;
                 if straddles_stop && window.uncertain_since.is_none() {
                     let missing = window.mono_end.saturating_sub(horizon.mono);
-                    window.end = window.end.saturating_sub(missing);
+                    window.end = window.end.saturating_sub(missing).min(horizon.wall);
                     if window.end <= window.start {
                         continue;
                     }
@@ -955,6 +957,34 @@ mod tests {
             save_replay(&sink, case);
             let _ = stop.send(());
         }
+    }
+
+    #[tokio::test]
+    async fn paired_utc_cutoff_limits_a_tail_with_small_clock_drift() {
+        let (endpoint, sink, stop) = crate::tests::collector().await;
+        let mut cfg = crate::tests::config(&endpoint);
+        cfg.pq_enabled = false;
+        cfg.bandwidth_context_data = Some(json!({}));
+        let recorder = Recorder::start(cfg).unwrap();
+        let (_sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let activity = Activity::default();
+        let mut driver = Driver::new(Family::Gossipsub, elapsed(0, 0));
+
+        // The monotonic boundary is behind us, but the source's paired UTC
+        // reading is still 20 ms before the nominal second.
+        activity.stopping.store(true, Ordering::SeqCst);
+        assert!(activity.cutoff.set(elapsed(1010, -30)).is_ok());
+        assert!(
+            driver
+                .turn(&mut receiver, &activity, &recorder, elapsed(1210, -30))
+                .await
+        );
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+        assert_eq!(
+            bounds(&crate::tests::collector_records(&sink)),
+            [(WALL, WALL + 980 * MS, "partial")]
+        );
+        let _ = stop.send(());
     }
 
     #[tokio::test]
