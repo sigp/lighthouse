@@ -406,7 +406,17 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             // Only check the signature if this is the first deposit for the validator,
             // following the logic from `apply_pending_deposit` in the spec.
             let pubkey = compute_deposit_pubkey(&deposit_data.pubkey);
+            let legacy_deposit =
+                fork_name == ForkName::Pq && is_legacy_deposit_pubkey(&deposit_data.pubkey);
             if let Some(validator_index) = state.get_validator_index(&pubkey)? {
+                // Anyone can make a regular deposit for the key derived from a BLS key.
+                // So a legacy deposit tops up only a validator with the same withdrawal credentials.
+                if legacy_deposit
+                    && state.get_validator(validator_index)?.withdrawal_credentials
+                        != deposit_data.withdrawal_credentials
+                {
+                    continue;
+                }
                 state
                     .get_balance_mut(validator_index)?
                     .safe_add_assign(deposit_data.amount)?;
@@ -421,7 +431,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     deposit_data.amount,
                     spec,
                 )?;
-                if fork_name == ForkName::Pq && is_legacy_deposit_pubkey(&deposit_data.pubkey) {
+                if legacy_deposit {
                     let validator = state.get_validator_mut(validator_index)?;
                     validator.exit_epoch = current_epoch;
                     validator.withdrawable_epoch =
@@ -1150,9 +1160,15 @@ impl PendingDepositsContext {
             let mut is_validator_exited = new_keys.get(&pubkey).copied().unwrap_or(false);
             let mut is_validator_withdrawn =
                 is_validator_exited && spec.min_validator_withdrawability_delay == 0;
+            let mut is_other_credentials = false;
             let opt_validator_index = state.pubkey_cache().get(&pubkey);
             if let Some(validator_index) = opt_validator_index {
                 let validator = state.get_validator(validator_index)?;
+                // Anyone can make a regular deposit for the key derived from a BLS key.
+                // So a legacy deposit tops up only a validator with the same withdrawal credentials.
+                // It still consumes churn and leaves the queue.
+                is_other_credentials = legacy_deposit
+                    && validator.withdrawal_credentials != deposit.withdrawal_credentials;
                 let already_exited = validator.exit_epoch < spec.far_future_epoch;
                 // In the spec process_registry_updates is called before process_pending_deposits
                 // so we must account for process_registry_updates ejecting the validator for low balance
@@ -1169,11 +1185,11 @@ impl PendingDepositsContext {
                 is_validator_withdrawn = validator.withdrawable_epoch < next_epoch;
             }
 
-            let bypass_churn = is_validator_withdrawn || legacy_deposit;
-            if !bypass_churn && is_validator_exited {
+            // A legacy deposit consumes churn like any other deposit.
+            if !is_validator_withdrawn && is_validator_exited {
                 deposits_to_postpone.push(deposit.clone());
             } else {
-                if !bypass_churn {
+                if !is_validator_withdrawn {
                     is_churn_limit_reached =
                         processed_amount.safe_add(deposit.amount)? > available_for_processing;
                     if is_churn_limit_reached {
@@ -1183,10 +1199,12 @@ impl PendingDepositsContext {
                 }
 
                 if let Some(validator_index) = opt_validator_index {
-                    validator_deposits_to_process
-                        .entry(validator_index)
-                        .or_insert(0)
-                        .safe_add_assign(deposit.amount)?;
+                    if !is_other_credentials {
+                        validator_deposits_to_process
+                            .entry(validator_index)
+                            .or_insert(0)
+                            .safe_add_assign(deposit.amount)?;
+                    }
                 } else {
                     if is_pq {
                         new_keys.entry(pubkey).or_insert(legacy_deposit);

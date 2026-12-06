@@ -1167,6 +1167,19 @@ fn process_builder_deposit_request<E: EthSpec>(
                 .get_mut(builder_index)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index as u64))?;
 
+            // Anyone can make a regular deposit for the key derived from a BLS key.
+            // So a legacy deposit tops up only a builder with the same execution address.
+            if is_pq
+                && is_legacy_deposit_pubkey(&builder_deposit_request.pubkey)
+                && builder_deposit_request
+                    .withdrawal_credentials
+                    .as_slice()
+                    .get(12..)
+                    != Some(builder.execution_address.as_slice())
+            {
+                return Ok(());
+            }
+
             if builder.withdrawable_epoch != spec.far_future_epoch && builder.balance == 0 {
                 builder.withdrawable_epoch =
                     current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
