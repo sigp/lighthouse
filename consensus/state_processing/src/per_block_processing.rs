@@ -684,8 +684,8 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
 
 /// Apply the PQ parent payload: the spec's PQ `apply_parent_execution_payload`.
 ///
-/// Validator and builder preregistrations and voluntary-exit requests are processed as the spec
-/// defines them, after the inherited request types and in that order.
+/// Validator and builder preregistrations come first, then the inherited request types, then
+/// voluntary-exit requests.
 pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     requests: &ExecutionRequestsPq<E>,
@@ -695,7 +695,6 @@ pub fn apply_parent_execution_payload_pq<E: EthSpec>(
 
     let parent_slot = state.latest_block_header().slot;
     settle_parent_payload_payment(state, parent_slot)?;
-    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
     if !requests.withdrawals.is_empty()
         || !requests.consolidations.is_empty()
         || !requests.validator_preregistrations.is_empty()
@@ -703,10 +702,9 @@ pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     {
         state.update_pubkey_cache()?;
     }
-    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
-    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
-    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
-    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    // Preregistrations come before deposits.
+    // A deposit for the same key in the same payload then has to match the binding.
+    // Otherwise, anyone who sees a preregistration request could void it with such a deposit.
     process_operations::process_validator_preregistration_requests(
         state,
         &requests.validator_preregistrations,
@@ -717,6 +715,11 @@ pub fn apply_parent_execution_payload_pq<E: EthSpec>(
         &requests.builder_preregistrations,
         spec,
     )?;
+    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
+    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
+    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
+    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
+    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
     process_operations::process_voluntary_exit_requests(state, &requests.voluntary_exits, spec)?;
     mark_parent_payload_available(state, parent_slot)
 }

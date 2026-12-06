@@ -289,6 +289,53 @@ fn pq_parent_payload_applies_preregistration_and_voluntary_exit_requests() {
 }
 
 #[test]
+fn pq_parent_payload_preregistration_before_deposit_for_same_pubkey() {
+    // Invariant: preregistrations of a payload are applied before its deposits.
+    //
+    // Fixture state, one parent payload:
+    //
+    //     deposit        : key 0xc3 * 32, credentials 0x77 * 32
+    //     preregistration: key 0xc3 * 32, credentials 0x01 * 32
+    //
+    // The binding is stored first, so the deposit does not match it and is dropped.
+    // With deposits first, the queued deposit would void the preregistration instead.
+    let (mut state, spec) = genesis(8);
+    *state.slot_mut() = Slot::new(1);
+    let key = XmssPublicKey::from([0xc3; 32]);
+    let mut other = deposit(
+        encode_deposit_pubkey(key).unwrap(),
+        spec.min_activation_balance,
+    );
+    other.withdrawal_credentials = Hash256::repeat_byte(0x77);
+    let preregistration = ValidatorPreregistrationRequest {
+        pubkey: key,
+        withdrawal_credentials: Hash256::repeat_byte(0x01),
+        vrf_root: Hash256::repeat_byte(0xf0),
+    };
+    let requests = ExecutionRequestsPq::<E> {
+        deposits: ssz_types::ProgressiveVariableList::new(vec![other]).unwrap(),
+        validator_preregistrations: ssz_types::ProgressiveVariableList::new(vec![preregistration])
+            .unwrap(),
+        ..Default::default()
+    };
+    let pre_pending_deposits = state.pending_deposits().unwrap().len();
+
+    apply_parent_execution_payload_pq(&mut state, &requests, &spec).unwrap();
+
+    // No deposit queued, and the binding is kept.
+    assert_eq!(
+        state.pending_deposits().unwrap().len(),
+        pre_pending_deposits
+    );
+    let pq_state = state.as_pq().unwrap();
+    assert_eq!(pq_state.validator_preregistrations.len(), 1);
+    assert_eq!(
+        pq_state.validator_preregistrations.get(0).unwrap().pubkey,
+        key
+    );
+}
+
+#[test]
 fn pq_builder_deposits_reuse_swept_index_and_exit_legacy_creations() {
     let (mut state, spec) = genesis(8);
     let key = [0xd2; 32].into();
