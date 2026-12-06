@@ -217,7 +217,7 @@ pub(crate) fn validate_url(endpoint: &str, protocol: Protocol) -> Result<Url, St
     }
     Ok(url)
 }
-fn decode(value: &str) -> Result<String, String> {
+pub(crate) fn decode(value: &str) -> Result<String, String> {
     let mut bytes = Vec::with_capacity(value.len());
     let mut iter = value.bytes();
     while let Some(byte) = iter.next() {

@@ -96,7 +96,15 @@ fn representation(series: usize) -> &'static str {
     }
 }
 
-pub(crate) fn meter_provider(resource: Resource) -> Result<SdkMeterProvider, String> {
+pub(crate) fn meter_provider(
+    resource: Resource,
+) -> Result<
+    (
+        SdkMeterProvider,
+        Option<Arc<protocol::export::ProtocolMetrics>>,
+    ),
+    String,
+> {
     let protocol = [
         "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
         "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -104,6 +112,25 @@ pub(crate) fn meter_provider(resource: Resource) -> Result<SdkMeterProvider, Str
     .into_iter()
     .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
     .unwrap_or_else(|| "grpc".into());
+    if std::env::var_os("LIGHTHOUSE_TELEMETRY_BANDWIDTH_PARTITION")
+        .is_some_and(|value| value == "1")
+    {
+        let protocol = match protocol.as_str() {
+            "grpc" => crate::Protocol::Grpc,
+            "http/protobuf" => crate::Protocol::HttpProtobuf,
+            _ => return Err("OTLP metrics protocol must be grpc or http/protobuf".into()),
+        };
+        let snapshots = Arc::new(protocol::export::ProtocolMetrics::default());
+        let sender = protocol::export::Sender::from_env(protocol)?;
+        let provider = SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(
+                PeriodicReader::builder(protocol::export::Exporter::new(snapshots.clone(), sender))
+                    .build(),
+            )
+            .build();
+        return Ok((provider, Some(snapshots)));
+    }
     let builder = MetricExporter::builder();
     let exporter = match protocol.as_str() {
         "grpc" => builder.with_tonic().build(),
@@ -114,10 +141,13 @@ pub(crate) fn meter_provider(resource: Resource) -> Result<SdkMeterProvider, Str
         _ => return Err("OTLP metrics protocol must be grpc or http/protobuf".into()),
     }
     .map_err(|e| format!("OTLP metrics exporter: {e}"))?;
-    Ok(SdkMeterProvider::builder()
-        .with_resource(resource)
-        .with_reader(PeriodicReader::builder(exporter).build())
-        .build())
+    Ok((
+        SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(PeriodicReader::builder(exporter).build())
+            .build(),
+        None,
+    ))
 }
 
 struct Counts {
@@ -176,7 +206,17 @@ impl Gossip {
             .as_ref()
             .ok_or("bandwidth metrics disabled")?
             .meter("lighthouse.eth.telemetry");
-        let gossip = Self::new(recorder, &meter, partials, envelope, da, p2p, aggregates)?;
+        let snapshots = recorder.protocol_metrics.clone();
+        let gossip = Self::new(
+            recorder,
+            &meter,
+            partials,
+            envelope,
+            da,
+            p2p,
+            aggregates,
+            snapshots.as_deref(),
+        )?;
         gossip.emit_context();
         for protocol in &gossip.protocols {
             if let Some(capture) = &protocol.capture {
@@ -194,6 +234,7 @@ impl Gossip {
         da: bool,
         p2p: P2pBandwidth,
         aggregates: AggregateCoverage,
+        snapshots: Option<&protocol::export::ProtocolMetrics>,
     ) -> Result<Arc<Self>, String> {
         let mut context = recorder
             .bandwidth_context_data
@@ -250,6 +291,13 @@ impl Gossip {
         let (bytes, units) = (counts.clone(), counts.clone());
         let waggle = waggle::WaggleIo::install(meter, &mut context, aggregates.waggle);
         let protocols = p2p.protocols.clone();
+        if snapshots.is_none()
+            && protocols
+                .iter()
+                .any(|protocol| protocol.partition.is_some())
+        {
+            return Err("selected protocol partition requires a coherent metrics exporter".into());
+        }
         let instruments = [
             meter
                 .u64_observable_counter("eth.cl.gossip.io")
@@ -270,6 +318,9 @@ impl Gossip {
         .collect();
         if !recorder.valid_record_body("eth.cl.traffic_context", &context) {
             return Err("bandwidth context exceeds bounded export limits".into());
+        }
+        if let Some(snapshots) = snapshots {
+            snapshots.install(&protocols);
         }
         Ok(Arc::new(Self {
             next_context_ns: AtomicU64::new(
@@ -450,13 +501,23 @@ mod tests {
             "unknown",
         ));
         let recorder = Recorder::start(cfg.clone()).unwrap();
-        let exporter = InMemoryMetricExporterBuilder::new().build();
+        let exporter = protocol::export::test_support::WireCapture::default();
+        let snapshots = Arc::new(protocol::export::ProtocolMetrics::default());
         let provider = SdkMeterProvider::builder()
             .with_resource(crate::transport::resource(&cfg, recorder.process_id()))
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .with_reader(
+                PeriodicReader::builder(protocol::export::Exporter::new(
+                    snapshots.clone(),
+                    exporter.clone(),
+                ))
+                .build(),
+            )
             .build();
         let meter = provider.meter("lighthouse.eth.telemetry");
-        use protocol::{Alias, Category, Family, Key, Kind, Protocol, ReferenceBounds, Remainder};
+        use ByteClass::{Remainder as Rest, Topic};
+        use protocol::{
+            Alias, ByteClass, Category, Family, Key, Kind, Protocol, ReferenceBounds, Remainder,
+        };
         let mesh = Protocol::new(
             Family::Gossipsub,
             &recorder,
@@ -507,17 +568,14 @@ mod tests {
                 gossipsub: true,
                 waggle: true,
             },
+            Some(&snapshots),
         )
         .unwrap();
         gossip.emit_context();
 
         let collect = || {
             provider.force_flush().unwrap();
-            let result = ExportMetricsServiceRequest::from(
-                exporter.get_finished_metrics().unwrap().last().unwrap(),
-            );
-            exporter.reset();
-            result
+            exporter.take()
         };
         fn p2p_metrics(
             request: &ExportMetricsServiceRequest,
@@ -535,24 +593,41 @@ mod tests {
         stream[0].store(large, Ordering::Relaxed);
         stream[1].store(i64::MAX as u64, Ordering::Relaxed);
         rpc.method(2).unwrap().add(Direction::Rx, 3);
-        mesh.totals.add(Direction::Tx, (large + 14) as usize);
-        mesh.totals.add(Direction::Rx, 31);
-        waggle.totals.add(Direction::Rx, 19);
         let mesh_partition = mesh.partition.as_ref().unwrap();
-        mesh_partition.topic(Direction::Tx, Category::Aggregate, large as usize);
-        mesh_partition.topic(Direction::Tx, Category::Ptc, 11);
-        mesh_partition.remainder(Direction::Tx, Remainder::SharedFraming, 3);
-        mesh_partition.topic(Direction::Rx, Category::ProposerPreferences, 13);
+        mesh_partition.record(
+            Direction::Tx,
+            (large + 14) as usize,
+            [
+                (Topic(Category::Aggregate), large as usize),
+                (Topic(Category::Ptc), 11),
+                (Rest(Remainder::SharedFraming), 3),
+            ],
+        );
+        mesh.record_total(Direction::Rx, 31);
+        mesh_partition.record(
+            Direction::Rx,
+            0,
+            [(Topic(Category::ProposerPreferences), 13)],
+        );
+        waggle.record_total(Direction::Rx, 19);
         let waggle_partition = waggle.partition.as_ref().unwrap();
-        waggle_partition.topic(Direction::Rx, Category::Aggregate, 11);
-        waggle_partition.remainder(Direction::Rx, Remainder::UncoveredTopic, 8);
+        waggle_partition.record(
+            Direction::Rx,
+            0,
+            [
+                (Topic(Category::Aggregate), 11),
+                (Rest(Remainder::UncoveredTopic), 8),
+            ],
+        );
         let waggle_fields = waggle::WaggleIo::active().unwrap();
         waggle_fields.observe(Direction::Rx, 11, 0, 48);
         waggle_fields.observe(Direction::Rx, 0, 3, 48);
         waggle_fields.observe(Direction::Tx, 13, 5, 48);
         let transferred = collect();
-        mesh_partition.remainder(Direction::Rx, Remainder::UnclassifiedIo, 18);
+        mesh_partition.record(Direction::Rx, 0, [(Rest(Remainder::UnclassifiedIo), 18)]);
         let settled = collect();
+        protocol::export::test_support::check_partition_times(&transferred);
+        protocol::export::test_support::check_partition_times(&settled);
         for (name, expected_len, expected_keys, expected_values) in [
             (
                 "eth.cl.p2p.stream.io",
@@ -622,12 +697,14 @@ mod tests {
                     .collect();
                 keys.sort_unstable();
                 assert_eq!(keys, expected_keys);
-                assert_eq!(
-                    point.start_time_unix_nano,
-                    initial.data_points[0].start_time_unix_nano
-                );
+                let first = initial
+                    .data_points
+                    .iter()
+                    .find(|first| first.attributes == point.attributes)
+                    .unwrap();
+                assert_eq!(point.start_time_unix_nano, first.start_time_unix_nano);
                 assert!(point.start_time_unix_nano > 0);
-                assert!(point.time_unix_nano >= initial.data_points[0].time_unix_nano);
+                assert!(point.time_unix_nano >= first.time_unix_nano);
                 assert!(point.time_unix_nano >= point.start_time_unix_nano);
                 assert_eq!(point.flags, 0);
             }
@@ -859,6 +936,7 @@ mod tests {
                 gossipsub: true,
                 waggle: false,
             },
+            None,
         )
         .unwrap();
         gossip.emit_context();
