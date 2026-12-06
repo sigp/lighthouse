@@ -1,4 +1,4 @@
-//! Fixed selected-protocol counters and optional, bounded native TX accounting.
+//! Fixed selected-protocol totals, optional partitions and bounded native TX accounting.
 
 mod objects;
 
@@ -47,6 +47,123 @@ impl Kind {
             Self::DataColumnFull => "data_column_full",
             Self::DataColumnPartial => "data_column_partial",
             Self::ProposerPreferences => "proposer_preferences",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Category {
+    Attestation,
+    Aggregate,
+    BeaconBlock,
+    ExecutionPayloadEnvelope,
+    DataAvailability,
+    OtherClGossip,
+    Ptc,
+    ProposerPreferences,
+}
+
+impl Category {
+    const ALL: [Self; 8] = [
+        Self::Attestation,
+        Self::Aggregate,
+        Self::BeaconBlock,
+        Self::ExecutionPayloadEnvelope,
+        Self::DataAvailability,
+        Self::OtherClGossip,
+        Self::Ptc,
+        Self::ProposerPreferences,
+    ];
+
+    pub fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(id)).copied()
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Attestation => "attestation",
+            Self::Aggregate => "aggregate",
+            Self::BeaconBlock => "beacon_block",
+            Self::ExecutionPayloadEnvelope => "execution_payload_envelope",
+            Self::DataAvailability => "data_availability",
+            Self::OtherClGossip => "other_cl_gossip",
+            Self::Ptc => "ptc",
+            Self::ProposerPreferences => "proposer_preferences",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Remainder {
+    SharedFraming,
+    UnresolvedTopic,
+    UncoveredTopic,
+    ProtocolControl,
+    UnknownField,
+    UnclassifiedIo,
+    CaptureLoss,
+}
+
+impl Remainder {
+    const ALL: [Self; 7] = [
+        Self::SharedFraming,
+        Self::UnresolvedTopic,
+        Self::UncoveredTopic,
+        Self::ProtocolControl,
+        Self::UnknownField,
+        Self::UnclassifiedIo,
+        Self::CaptureLoss,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SharedFraming => "shared_framing",
+            Self::UnresolvedTopic => "unresolved_topic",
+            Self::UncoveredTopic => "uncovered_topic",
+            Self::ProtocolControl => "protocol_control",
+            Self::UnknownField => "unknown_field",
+            Self::UnclassifiedIo => "unclassified_io",
+            Self::CaptureLoss => "capture_loss",
+        }
+    }
+}
+
+/// Fixed counters with no topic strings or native IDs at the reporting boundary.
+#[derive(Default)]
+pub struct Partition {
+    categories: [IoBytes; Category::ALL.len()],
+    remainders: [IoBytes; Remainder::ALL.len()],
+    observed: [bool; Category::ALL.len()],
+}
+
+impl Partition {
+    fn new(categories: impl IntoIterator<Item = Category>) -> Self {
+        let mut state = Self::default();
+        for category in categories {
+            if let Some(observed) = state.observed.get_mut(category as usize) {
+                *observed = true;
+            }
+        }
+        state
+    }
+
+    fn observes(&self, category: Category) -> bool {
+        self.observed.get(category as usize) == Some(&true)
+    }
+
+    pub fn topic(&self, direction: Direction, category: Category, bytes: usize) {
+        if self.observes(category)
+            && let Some(counter) = self.categories.get(category as usize)
+        {
+            counter.add(direction, bytes);
+        } else {
+            self.remainder(direction, Remainder::UncoveredTopic, bytes);
+        }
+    }
+
+    pub fn remainder(&self, direction: Direction, reason: Remainder, bytes: usize) {
+        if let Some(counter) = self.remainders.get(reason as usize) {
+            counter.add(direction, bytes);
         }
     }
 }
@@ -106,9 +223,19 @@ pub struct Protocol {
     pub family: Family,
     pub totals: Arc<IoBytes>,
     pub capture: Option<Arc<Capture>>,
+    pub partition: Option<Arc<Partition>>,
+    reference_bounds: Option<ReferenceBounds>,
     applicable: [bool; Kind::ALL.len()],
     net_scoped_publish_ids: bool,
     followup_ns: u64,
+}
+
+/// Limits supplied by the MeshSub library's bounded native evidence hooks.
+#[derive(Clone, Copy)]
+pub struct ReferenceBounds {
+    pub rx_entries: usize,
+    pub tx_entries: usize,
+    pub age_ns: u64,
 }
 
 impl Protocol {
@@ -135,19 +262,64 @@ impl Protocol {
             family,
             totals: Arc::new(IoBytes::default()),
             capture,
+            partition: None,
+            reference_bounds: None,
             applicable,
             net_scoped_publish_ids,
             followup_ns: followup_ns.max(WINDOW_NS),
         }
     }
 
+    pub fn with_partition(
+        mut self,
+        categories: impl IntoIterator<Item = Category>,
+        reference_bounds: Option<ReferenceBounds>,
+    ) -> Self {
+        self.partition = Some(Arc::new(Partition::new(categories)));
+        self.reference_bounds = reference_bounds;
+        self
+    }
+
     fn coverage(&self, direction: Direction) -> Value {
         let tx = matches!(direction, Direction::Tx);
-        let partition = json!({
-            "status": "not_exposed",
-            "hook": "no topic or remainder accounting",
-            "dispatch_before_hook": "none"
-        });
+        let partition = if let Some(partition) = &self.partition {
+            let categories: serde_json::Map<_, _> = Category::ALL
+                .into_iter()
+                .filter(|category| {
+                    self.family != Family::Waggle || *category == Category::Aggregate
+                })
+                .map(|category| {
+                    (
+                        category.name().into(),
+                        json!(if partition.observes(category) {
+                            "observed"
+                        } else {
+                            "not_applicable"
+                        }),
+                    )
+                })
+                .collect();
+            json!({
+                "status": "observed",
+                "hook": if tx {
+                    "actual encoded protobuf spans intersected with successful selected plaintext write prefixes"
+                } else {
+                    "original protobuf spans on selected plaintext reads, with terminal settlement of undecoded read-ahead"
+                },
+                "dispatch_before_hook": match (self.family, tx) {
+                    (_, true) => "native peer queues and framing",
+                    (Family::Gossipsub, false) => "plaintext read-ahead and framing; ID-only controls wait for the handler-to-behaviour dispatch",
+                    (Family::Waggle, false) => "plaintext read-ahead and framing",
+                },
+                "categories": categories
+            })
+        } else {
+            json!({
+                "status": "not_exposed",
+                "hook": "topic partition opt-in is disabled",
+                "dispatch_before_hook": "none"
+            })
+        };
         let mut kinds = serde_json::Map::new();
         let mut observed = false;
         for kind in Kind::ALL {
@@ -191,7 +363,7 @@ impl Protocol {
             objects["max_rows_per_window"] = json!(MAX_ROWS_PER_WINDOW);
             objects["max_pending_windows"] = json!(objects::MAX_PENDING_WINDOWS);
         }
-        json!({
+        let mut coverage = json!({
             "total": {
                 "status": "observed",
                 "hook": self.family.total_hook(),
@@ -199,7 +371,19 @@ impl Protocol {
             },
             "partition": partition,
             "objects": objects
-        })
+        });
+        if let Some(bounds) = self.reference_bounds {
+            coverage["id_topic_resolution"] = json!({
+                "max_entries": if tx { bounds.tx_entries } else { bounds.rx_entries },
+                "max_age_ns": bounds.age_ns.to_string(),
+                "evidence": if tx {
+                    "same-peer IHAVE provenance in final shuffled, truncated IWANT order; native topic at IDONTWANT generation"
+                } else {
+                    "same-process native complete-message ID and topic from local production and accepted pubsub inputs; conflicting or expired evidence is unresolved"
+                }
+            });
+        }
+        coverage
     }
 }
 
@@ -220,12 +404,14 @@ pub(super) fn install(
     meter: &Meter,
     context: &mut Value,
     protocols: Vec<Protocol>,
-) -> Option<ObservableCounter<u64>> {
+) -> Vec<ObservableCounter<u64>> {
     if protocols.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut scope = serde_json::Map::new();
     let mut series = Vec::new();
+    let mut topics = Vec::new();
+    let mut remainders = Vec::new();
     for protocol in protocols {
         scope.insert(
             protocol.family.name().into(),
@@ -236,18 +422,42 @@ pub(super) fn install(
             }),
         );
         for (dir, name) in [(Direction::Rx, "receive"), (Direction::Tx, "transmit")] {
-            series.push((
-                protocol.totals.clone(),
-                dir,
-                [
-                    KeyValue::new("eth.cl.p2p.protocol.family", protocol.family.name()),
-                    KeyValue::new("network.io.direction", name),
-                ],
-            ));
+            let family = || KeyValue::new("eth.cl.p2p.protocol.family", protocol.family.name());
+            let direction = || KeyValue::new("network.io.direction", name);
+            series.push((protocol.totals.clone(), dir, [family(), direction()]));
+            if let Some(partition) = &protocol.partition {
+                for category in Category::ALL
+                    .into_iter()
+                    .filter(|category| partition.observes(*category))
+                {
+                    topics.push((
+                        partition.clone(),
+                        category,
+                        dir,
+                        [
+                            family(),
+                            direction(),
+                            KeyValue::new("eth.cl.p2p.protocol.category", category.name()),
+                        ],
+                    ));
+                }
+                for reason in Remainder::ALL {
+                    remainders.push((
+                        partition.clone(),
+                        reason,
+                        dir,
+                        [
+                            family(),
+                            direction(),
+                            KeyValue::new("eth.cl.p2p.protocol.remainder", reason.name()),
+                        ],
+                    ));
+                }
+            }
         }
     }
     context["protocol_io"] = Value::Object(scope);
-    Some(
+    let mut instruments = vec![
         meter
             .u64_observable_counter("eth.cl.p2p.protocol.io")
             .with_unit("By")
@@ -258,5 +468,48 @@ pub(super) fn install(
                 }
             })
             .build(),
-    )
+    ];
+    if !topics.is_empty() {
+        instruments.push(
+            meter
+                .u64_observable_counter("eth.cl.p2p.protocol.topic.io")
+                .with_unit("By")
+                .with_description(
+                    "Settled selected protocol bytes with one established topic owner",
+                )
+                .with_callback(move |observer| {
+                    for (partition, category, direction, attributes) in &topics {
+                        if let Some(counter) = partition.categories.get(*category as usize) {
+                            super::p2p::observe_bytes(
+                                observer,
+                                counter.get(*direction),
+                                attributes,
+                            );
+                        }
+                    }
+                })
+                .build(),
+        );
+    }
+    if !remainders.is_empty() {
+        instruments.push(
+            meter
+                .u64_observable_counter("eth.cl.p2p.protocol.remainder.io")
+                .with_unit("By")
+                .with_description("Settled selected protocol bytes by disjoint remainder reason")
+                .with_callback(move |observer| {
+                    for (partition, reason, direction, attributes) in &remainders {
+                        if let Some(counter) = partition.remainders.get(*reason as usize) {
+                            super::p2p::observe_bytes(
+                                observer,
+                                counter.get(*direction),
+                                attributes,
+                            );
+                        }
+                    }
+                })
+                .build(),
+        );
+    }
+    instruments
 }
