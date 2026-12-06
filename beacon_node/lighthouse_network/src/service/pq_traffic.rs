@@ -23,6 +23,7 @@ pub(super) struct PqTraffic {
     gossip: Option<Arc<Gossip>>,
     p2p: Option<&'static P2pIo>,
     gossipsub_protocol: Option<Observer>,
+    waggle_protocol: Option<Observer>,
     categories: Arc<Vec<(String, usize)>>,
     interval: tokio::time::Interval,
 }
@@ -92,35 +93,41 @@ impl PqTraffic {
             Some(_) => configured_categories::<E>(spec, forks),
             None => vec![],
         });
-        let (gossip, p2p, gossipsub_protocol) = match pq_measurement::bandwidth_global() {
-            Some(recorder) => {
-                let da = categories.iter().any(|(_, c)| *c == 4);
-                let p2p = P2pIo::global();
-                let topics =
-                    ProtocolTopics::gossipsub::<E>(spec, forks, config.enable_partial_columns);
-                let protocol = topics.start::<E>(recorder, spec);
-                let gossip = Gossip::install(
-                    recorder.clone(),
-                    config.enable_partial_columns && da,
-                    categories.iter().any(|(_, c)| *c == 3),
-                    da,
-                    p2p.profile(vec![protocol]),
-                    bandwidth::AggregateCoverage {
-                        gossipsub: categories.iter().any(|(_, category)| *category == 1),
-                        waggle: spec.all_digest_epochs().any(|epoch| {
-                            epoch >= forks.current_fork_epoch()
-                                && crate::types::WaggleKind::BeaconAggregateAndProof
-                                    .exists_at(spec.fork_name_at_epoch(epoch))
-                        }),
-                    },
-                )?;
-                let observer = gossip
-                    .protocol(Family::Gossipsub)
-                    .map(|protocol| topics.observer(protocol));
-                (Some(gossip), Some(p2p), observer)
-            }
-            None => (None, None, None),
-        };
+        let (gossip, p2p, gossipsub_protocol, waggle_protocol) =
+            match pq_measurement::bandwidth_global() {
+                Some(recorder) => {
+                    let da = categories.iter().any(|(_, c)| *c == 4);
+                    let p2p = P2pIo::global();
+                    let topics =
+                        ProtocolTopics::gossipsub::<E>(spec, forks, config.enable_partial_columns);
+                    let protocol = topics.start::<E>(recorder, spec);
+                    let waggle_topics = ProtocolTopics::waggle(spec, forks);
+                    let waggle_protocol = waggle_topics.start::<E>(recorder, spec);
+                    let gossip = Gossip::install(
+                        recorder.clone(),
+                        config.enable_partial_columns && da,
+                        categories.iter().any(|(_, c)| *c == 3),
+                        da,
+                        p2p.profile(vec![protocol, waggle_protocol]),
+                        bandwidth::AggregateCoverage {
+                            gossipsub: categories.iter().any(|(_, category)| *category == 1),
+                            waggle: spec.all_digest_epochs().any(|epoch| {
+                                epoch >= forks.current_fork_epoch()
+                                    && crate::types::WaggleKind::BeaconAggregateAndProof
+                                        .exists_at(spec.fork_name_at_epoch(epoch))
+                            }),
+                        },
+                    )?;
+                    let observer = gossip
+                        .protocol(Family::Gossipsub)
+                        .map(|protocol| topics.observer(protocol));
+                    let waggle = gossip
+                        .protocol(Family::Waggle)
+                        .map(|protocol| waggle_topics.observer(protocol));
+                    (Some(gossip), Some(p2p), observer, waggle)
+                }
+                None => (None, None, None, None),
+            };
         if collector.is_none() && gossip.is_none() {
             return Ok(None);
         }
@@ -134,6 +141,7 @@ impl PqTraffic {
             gossip,
             p2p,
             gossipsub_protocol,
+            waggle_protocol,
             categories,
             interval,
         }))
@@ -141,6 +149,10 @@ impl PqTraffic {
 
     pub(super) fn protocol_observer(&self) -> Option<Observer> {
         self.gossipsub_protocol.clone()
+    }
+
+    pub(super) fn waggle_protocol_observer(&self) -> Option<Observer> {
+        self.waggle_protocol.clone()
     }
 
     pub(super) fn observer(

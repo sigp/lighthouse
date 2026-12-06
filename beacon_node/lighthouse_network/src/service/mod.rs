@@ -598,6 +598,12 @@ impl<E: EthSpec> Network<E> {
                 .set_max_protobuf_size(max_waggle_message_size::<E>())
                 .set_max_send_queue_limit(WAGGLE_QUEUE_LEN)
                 .set_max_receive_queue_len(WAGGLE_QUEUE_LEN);
+            if let Some(observer) = pq_traffic
+                .as_ref()
+                .and_then(|traffic| traffic.waggle_protocol_observer())
+            {
+                config = config.set_protocol_io_observer(observer);
+            }
             if active.is_some() {
                 config = config.set_receive_observer(|topic, pieces, metadata, object_id| {
                     if topic.ends_with(b"/beacon_aggregate_and_proof/ssz_snappy")

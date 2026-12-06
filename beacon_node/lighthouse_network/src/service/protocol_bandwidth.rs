@@ -66,6 +66,33 @@ impl ProtocolTopics {
         }
     }
 
+    pub(super) fn waggle(spec: &ChainSpec, forks: &ForkContext) -> Self {
+        let mut topics: Vec<_> = spec
+            .all_digest_epochs()
+            .filter(|&epoch| epoch >= forks.current_fork_epoch())
+            .flat_map(|epoch| {
+                crate::types::WaggleTopic::all_at_fork(
+                    spec.fork_name_at_epoch(epoch),
+                    forks.context_bytes(epoch),
+                )
+            })
+            .map(|topic| {
+                (
+                    topic.to_string(),
+                    Category::Aggregate,
+                    Some(Kind::Aggregate),
+                )
+            })
+            .collect();
+        topics.sort_unstable();
+        topics.dedup();
+        Self {
+            family: Family::Waggle,
+            topics,
+            partial: false,
+        }
+    }
+
     pub(super) fn start<E: EthSpec>(&self, recorder: &Arc<Recorder>, spec: &ChainSpec) -> Protocol {
         let capture_objects =
             std::env::var_os("LIGHTHOUSE_TELEMETRY_BANDWIDTH_OBJECTS").is_some_and(|v| v == "1");
