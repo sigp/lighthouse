@@ -48,6 +48,19 @@ fn deposit(pubkey: PublicKeyBytes, amount: u64) -> DepositRequest {
     }
 }
 
+/// Advances `state` to the last slot of its first epoch and runs epoch processing.
+fn process_first_epoch(state: &mut BeaconState<E>, spec: &ChainSpec) {
+    crate::state_advance::complete_state_advance(
+        state,
+        None,
+        Slot::new(E::slots_per_epoch() - 1),
+        None,
+        spec,
+    )
+    .unwrap();
+    process_epoch(state, spec).unwrap();
+}
+
 #[test]
 fn pq_pending_deposits_consume_churn_and_legacy_exits_immediately() {
     let (mut state, spec) = genesis(8);
@@ -126,6 +139,78 @@ fn pq_pending_deposits_consume_churn_and_legacy_exits_immediately() {
         encode_deposit_pubkey(legacy_key).unwrap()
     );
     assert_eq!(state.deposit_requests_start_index().unwrap(), 0);
+}
+
+#[test]
+fn pq_deposit_does_not_create_validator_with_bls_withdrawal_credentials() {
+    // Invariant: no new validator gets BLS (0x00) withdrawal credentials.
+    // Top-ups of existing validators are unaffected.
+    //
+    // Fixture state, all deposits queued in the same epoch:
+    //
+    //     bls_new   : new key 0xd5 * 32, credentials 0x00 * 32  -> dropped
+    //     eth1_new  : same key, credentials 0x01 * 32           -> creates the validator
+    //     bls_legacy: legacy key, credentials 0x00 * 32         -> dropped, no exited validator
+    //     bls_top_up: validator 0, credentials 0x00 * 32        -> tops up
+    let (mut state, spec) = genesis(8);
+    let key = XmssPublicKey::from([0xd5; 32]);
+    let legacy_pubkey = PublicKeyBytes::deserialize(&[0x91; 48]).unwrap();
+    let top_up_key = state.get_validator(0).unwrap().pubkey;
+    let bls = |pubkey, amount| DepositRequest {
+        withdrawal_credentials: Hash256::ZERO,
+        ..deposit(pubkey, amount)
+    };
+    let bls_new = bls(
+        encode_deposit_pubkey(key).unwrap(),
+        spec.effective_balance_increment,
+    );
+    let eth1_new = deposit(
+        encode_deposit_pubkey(key).unwrap(),
+        spec.min_activation_balance,
+    );
+    let bls_legacy = bls(legacy_pubkey, spec.effective_balance_increment);
+    let bls_top_up = bls(
+        encode_deposit_pubkey(top_up_key).unwrap(),
+        spec.effective_balance_increment,
+    );
+
+    // Queue the deposits, then run the epoch that applies them.
+    process_deposit_requests(
+        &mut state,
+        &[bls_new, eth1_new.clone(), bls_legacy, bls_top_up],
+        &spec,
+    )
+    .unwrap();
+    let validator_count = state.validators().len();
+    process_first_epoch(&mut state, &spec);
+
+    // Only the deposit with 0x01 credentials created a validator, with its own balance.
+    assert_eq!(state.validators().len(), validator_count + 1);
+    assert_eq!(
+        state.get_validator_index(&key).unwrap(),
+        Some(validator_count)
+    );
+    let validator = state.get_validator(validator_count).unwrap();
+    assert_eq!(
+        validator.withdrawal_credentials,
+        eth1_new.withdrawal_credentials
+    );
+    assert_eq!(state.get_balance(validator_count).unwrap(), eth1_new.amount);
+
+    // The legacy deposit with 0x00 credentials created no exited validator.
+    assert_eq!(
+        state
+            .get_validator_index(&compute_deposit_pubkey(&legacy_pubkey))
+            .unwrap(),
+        None
+    );
+
+    // The 0x00 top-up of an existing validator still reached its balance.
+    assert_eq!(
+        state.get_balance(0).unwrap(),
+        spec.max_effective_balance + spec.effective_balance_increment
+    );
+    assert!(state.pending_deposits().unwrap().is_empty());
 }
 
 #[test]

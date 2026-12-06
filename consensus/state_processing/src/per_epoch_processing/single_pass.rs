@@ -1187,6 +1187,14 @@ impl PendingDepositsContext {
                         .entry(validator_index)
                         .or_insert(0)
                         .safe_add_assign(deposit.amount)?;
+                } else if is_pq
+                    && !new_keys.contains_key(&pubkey)
+                    && deposit.withdrawal_credentials.as_slice().first()
+                        == Some(&spec.bls_withdrawal_prefix_byte)
+                {
+                    // Do not create validators with BLS withdrawal credentials.
+                    // The deposit still consumes churn and leaves the queue.
+                    // It creates nothing, so a later deposit for the same key can still create one.
                 } else {
                     if is_pq {
                         new_keys.entry(pubkey).or_insert(legacy_deposit);
