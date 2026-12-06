@@ -1,12 +1,16 @@
-//! Reports native object bytes and fixed selected-protocol totals independently of PQ and CL.
+//! Selected-protocol byte accounting and native object observations.
 
 use crate::types::{GossipEncoding, GossipKind, GossipTopic, all_topics_at_fork};
-use libp2p::core::protocol_io::{ObjectBytes, ObjectKey, ObjectPath, Observe, Observer};
+use libp2p::core::protocol_io::{
+    Direction as ProtocolDirection, ObjectBytes, ObjectKey, ObjectPath, Observe, Observer,
+    PartitionLabel,
+};
+use libp2p::gossipsub::{MAX_CACHED_IDS, MAX_REFERENCE_AGE, MAX_REQUEST_IDS};
 use pq_measurement::{
     Recorder,
     bandwidth::{
         Direction,
-        protocol::{Family, Key, Kind, Protocol},
+        protocol::{Category, Family, Key, Kind, Protocol, ReferenceBounds, Remainder},
     },
 };
 use std::sync::Arc;
@@ -14,7 +18,7 @@ use types::{ChainSpec, Epoch, EthSpec, ForkContext};
 
 pub(super) struct ProtocolTopics {
     family: Family,
-    topics: Vec<(String, Kind)>,
+    topics: Vec<(String, Category, Option<Kind>)>,
     partial: bool,
 }
 
@@ -28,19 +32,29 @@ impl ProtocolTopics {
         for epoch in spec.all_digest_epochs() {
             let fork = spec.fork_name_at_epoch(epoch);
             for kind in all_topics_at_fork::<E>(fork, spec) {
-                let object = match &kind {
-                    GossipKind::BeaconAggregateAndProof => Kind::Aggregate,
-                    GossipKind::PayloadAttestation => Kind::Ptc,
-                    GossipKind::Attestation(_) => Kind::Attestation,
-                    GossipKind::BeaconBlock => Kind::BeaconBlock,
-                    GossipKind::ExecutionPayload => Kind::ExecutionPayloadEnvelope,
-                    GossipKind::DataColumnSidecar(_) => Kind::DataColumnFull,
-                    GossipKind::ProposerPreferences => Kind::ProposerPreferences,
-                    _ => continue,
+                let (category, object) = match &kind {
+                    GossipKind::BeaconAggregateAndProof => {
+                        (Category::Aggregate, Some(Kind::Aggregate))
+                    }
+                    GossipKind::PayloadAttestation => (Category::Ptc, Some(Kind::Ptc)),
+                    GossipKind::Attestation(_) => (Category::Attestation, Some(Kind::Attestation)),
+                    GossipKind::BeaconBlock => (Category::BeaconBlock, Some(Kind::BeaconBlock)),
+                    GossipKind::ExecutionPayload => (
+                        Category::ExecutionPayloadEnvelope,
+                        Some(Kind::ExecutionPayloadEnvelope),
+                    ),
+                    GossipKind::DataColumnSidecar(_) => {
+                        (Category::DataAvailability, Some(Kind::DataColumnFull))
+                    }
+                    GossipKind::ProposerPreferences => (
+                        Category::ProposerPreferences,
+                        Some(Kind::ProposerPreferences),
+                    ),
+                    _ => (Category::OtherClGossip, None),
                 };
                 let topic =
                     GossipTopic::new(kind, GossipEncoding::default(), forks.context_bytes(epoch));
-                topics.push((topic.to_string(), object));
+                topics.push((topic.to_string(), category, object));
             }
         }
         topics.sort_unstable();
@@ -62,7 +76,13 @@ impl ProtocolTopics {
                     forks.context_bytes(epoch),
                 )
             })
-            .map(|topic| (topic.to_string(), Kind::Aggregate))
+            .map(|topic| {
+                (
+                    topic.to_string(),
+                    Category::Aggregate,
+                    Some(Kind::Aggregate),
+                )
+            })
             .collect();
         topics.sort_unstable();
         topics.dedup();
@@ -84,19 +104,31 @@ impl ProtocolTopics {
             && self
                 .topics
                 .iter()
-                .any(|(_, kind)| *kind == Kind::DataColumnFull);
+                .any(|(_, _, kind)| *kind == Some(Kind::DataColumnFull));
         let kinds = self
             .topics
             .iter()
-            .map(|(_, kind)| *kind)
+            .filter_map(|(_, _, kind)| *kind)
             .chain(partial.then_some(Kind::DataColumnPartial));
-        Protocol::new(
+        let protocol = Protocol::new(
             self.family,
             recorder,
             kinds,
             capture_objects,
             spec.fork_name_at_epoch(Epoch::new(0)).altair_enabled(),
             followup,
+        );
+        if !std::env::var_os("LIGHTHOUSE_TELEMETRY_BANDWIDTH_PARTITION").is_some_and(|v| v == "1") {
+            return protocol;
+        }
+        let reference_bounds = (self.family == Family::Gossipsub).then_some(ReferenceBounds {
+            rx_entries: MAX_CACHED_IDS,
+            tx_entries: MAX_REQUEST_IDS,
+            age_ns: u64::try_from(MAX_REFERENCE_AGE.as_nanos()).unwrap_or(u64::MAX),
+        });
+        protocol.with_partition(
+            self.topics.iter().map(|(_, category, _)| *category),
+            reference_bounds,
         )
     }
 
@@ -107,13 +139,17 @@ impl ProtocolTopics {
         }))
     }
 
-    fn kind(&self, path: ObjectPath, topic: &[u8]) -> Option<Kind> {
+    fn topic(&self, topic: &[u8]) -> Option<&(String, Category, Option<Kind>)> {
         let index = self
             .topics
-            .binary_search_by(|(name, _)| name.as_bytes().cmp(topic))
+            .binary_search_by(|(name, _, _)| name.as_bytes().cmp(topic))
             .ok()?;
-        let (_, kind) = self.topics.get(index)?;
-        match (path, *kind) {
+        self.topics.get(index)
+    }
+
+    fn kind(&self, path: ObjectPath, topic: &[u8]) -> Option<Kind> {
+        let kind = self.topic(topic)?.2?;
+        match (path, kind) {
             (ObjectPath::GossipPublish, Kind::ProposerPreferences) => None,
             (ObjectPath::GossipPublish, kind) => Some(kind),
             (ObjectPath::GossipPartial, Kind::DataColumnFull) if self.partial => {
@@ -137,6 +173,45 @@ impl Observe for NetworkObserver {
 
     fn transmitted(&self, bytes: usize) {
         self.protocol.totals.add(Direction::Tx, bytes);
+    }
+
+    fn observes_partition(&self, _: ProtocolDirection) -> bool {
+        self.protocol.partition.is_some()
+    }
+
+    fn topic_category(&self, topic: &[u8]) -> PartitionLabel {
+        self.topics
+            .topic(topic)
+            .map(|(_, category, _)| PartitionLabel::Topic(*category as u8))
+            .unwrap_or(PartitionLabel::UncoveredTopic)
+    }
+
+    fn partitioned(&self, direction: ProtocolDirection, label: PartitionLabel, bytes: usize) {
+        let Some(partition) = &self.protocol.partition else {
+            return;
+        };
+        let direction = match direction {
+            ProtocolDirection::Receive => Direction::Rx,
+            ProtocolDirection::Transmit => Direction::Tx,
+        };
+        let remainder = match label {
+            PartitionLabel::Topic(id) => {
+                if let Some(category) = Category::from_id(id) {
+                    partition.topic(direction, category, bytes);
+                } else {
+                    partition.remainder(direction, Remainder::CaptureLoss, bytes);
+                }
+                return;
+            }
+            PartitionLabel::SharedFraming => Remainder::SharedFraming,
+            PartitionLabel::UnresolvedTopic => Remainder::UnresolvedTopic,
+            PartitionLabel::UncoveredTopic => Remainder::UncoveredTopic,
+            PartitionLabel::ProtocolControl => Remainder::ProtocolControl,
+            PartitionLabel::UnknownField => Remainder::UnknownField,
+            PartitionLabel::UnclassifiedIo => Remainder::UnclassifiedIo,
+            PartitionLabel::CaptureLoss => Remainder::CaptureLoss,
+        };
+        partition.remainder(direction, remainder, bytes);
     }
 
     fn observes_object(&self, path: ObjectPath, topic: &[u8]) -> bool {

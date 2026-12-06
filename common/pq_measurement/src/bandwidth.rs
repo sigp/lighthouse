@@ -442,7 +442,7 @@ mod tests {
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
         let meter = provider.meter("lighthouse.eth.telemetry");
-        use protocol::{Alias, Family, Key, Kind, Protocol};
+        use protocol::{Alias, Category, Family, Key, Kind, Protocol, ReferenceBounds, Remainder};
         let mesh = Protocol::new(
             Family::Gossipsub,
             &recorder,
@@ -450,6 +450,18 @@ mod tests {
             true,
             true,
             120_000_000_000,
+        )
+        .with_partition(
+            [
+                Category::Aggregate,
+                Category::Ptc,
+                Category::ProposerPreferences,
+            ],
+            Some(ReferenceBounds {
+                rx_entries: 4096,
+                tx_entries: 1024,
+                age_ns: 60_000_000_000,
+            }),
         );
         let waggle = Protocol::new(
             Family::Waggle,
@@ -458,7 +470,8 @@ mod tests {
             true,
             true,
             120_000_000_000,
-        );
+        )
+        .with_partition([Category::Aggregate], None);
         let mesh_capture = mesh.capture.clone().unwrap();
         let waggle_capture = waggle.capture.clone().unwrap();
         let gossip = Gossip::new(
@@ -503,7 +516,7 @@ mod tests {
                 .filter(|metric| metric.name.starts_with("eth.cl.p2p."))
         }
         let idle = collect();
-        assert_eq!(p2p_metrics(&idle).count(), 3);
+        assert_eq!(p2p_metrics(&idle).count(), 5);
         let large = (1_u64 << 53) + 1;
         stream[0].store(large, Ordering::Relaxed);
         stream[1].store(i64::MAX as u64, Ordering::Relaxed);
@@ -516,16 +529,43 @@ mod tests {
         waggle_fields.observe(Direction::Tx, 13, 5, 48);
         let transferred = collect();
         for (name, expected_len, expected_keys) in [
-            ("eth.cl.p2p.stream.io", 2, &["network.io.direction"][..]),
+            (
+                "eth.cl.p2p.stream.io",
+                2,
+                &["network.io.direction"][..],
+                &[large as i64, i64::MAX][..],
+            ),
             (
                 "eth.cl.p2p.rpc.io",
                 34,
                 &["eth.cl.p2p.rpc.method", "network.io.direction"],
+                &[3],
             ),
             (
                 "eth.cl.p2p.protocol.io",
                 4,
                 &["eth.cl.p2p.protocol.family", "network.io.direction"],
+                &[19, 31, (large + 14) as i64],
+            ),
+            (
+                "eth.cl.p2p.protocol.topic.io",
+                8,
+                &[
+                    "eth.cl.p2p.protocol.category",
+                    "eth.cl.p2p.protocol.family",
+                    "network.io.direction",
+                ],
+                &[11, 11, 13, large as i64],
+            ),
+            (
+                "eth.cl.p2p.protocol.remainder.io",
+                28,
+                &[
+                    "eth.cl.p2p.protocol.family",
+                    "eth.cl.p2p.protocol.remainder",
+                    "network.io.direction",
+                ],
+                &[3, 8],
             ),
         ] {
             let initial = p2p_metrics(&idle)
@@ -575,13 +615,7 @@ mod tests {
                 })
                 .collect();
             values.sort_unstable();
-            if expected_len == 2 {
-                assert_eq!(values, [large as i64, i64::MAX]);
-            } else if expected_len == 4 {
-                assert_eq!(values, [14, 19]);
-            } else {
-                assert_eq!(values, [3]);
-            }
+            assert_eq!(values, expected_values);
         }
 
         for (name, series, expected) in [
@@ -716,6 +750,20 @@ mod tests {
             .find(|row| row["event_name"] == "eth.cl.traffic_context")
             .unwrap();
         assert_eq!(context["data"]["stream_io"]["rx"]["status"], "observed");
+        let mesh_rx = &context["data"]["protocol_io"]["gossipsub"]["rx"];
+        assert_eq!(
+            mesh_rx["partition"]["categories"]["proposer_preferences"],
+            "observed"
+        );
+        assert_eq!(
+            mesh_rx["partition"]["categories"]["attestation"],
+            "not_applicable"
+        );
+        assert_eq!(mesh_rx["id_topic_resolution"]["max_entries"], 4096);
+        assert_eq!(
+            mesh_rx["objects"]["kinds"]["aggregate"]["reference_control"],
+            "not_exposed"
+        );
         assert_eq!(context["data"]["waggle_io"]["rx"]["status"], "observed");
         assert_eq!(context["data"]["waggle_io"]["tx"]["status"], "observed");
         assert_eq!(
@@ -749,6 +797,7 @@ mod tests {
                 transferred.encode_to_vec(),
             )
             .unwrap();
+            std::fs::write(path.join("settled-metrics.pb"), settled.encode_to_vec()).unwrap();
         }
         let _ = stop.send(());
     }
