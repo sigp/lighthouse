@@ -476,7 +476,7 @@ impl Driver {
                 Window {
                     start,
                     end,
-                    lost: index == 0 && self.start.wall % WINDOW_NS != 0,
+                    lost: index == 0 && !self.start.wall.is_multiple_of(WINDOW_NS),
                     uncertain_since: self.mark_resumed.take(),
                     ..Window::default()
                 },

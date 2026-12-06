@@ -682,11 +682,18 @@ mod tests {
         ] {
             mesh_capture.bytes(make_key(kind, topic, &[8; 20]), [7, 0, 5]);
         }
+        // Allow an aligned interval to close as well as the startup and shutdown tails.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         mesh_capture.shutdown().await;
         waggle_capture.shutdown().await;
 
         assert!(recorder.shutdown(Duration::from_secs(2)).await);
         let records = crate::tests::collector_records(&sink);
+        assert!(
+            records
+                .iter()
+                .any(|r| r["data"]["seal"]["status"] == "complete")
+        );
         let rows: Vec<_> = records
             .iter()
             .filter_map(|row| row["data"]["batch"]["rows"].as_array())
