@@ -168,6 +168,12 @@ impl Counts {
     }
 }
 
+struct GossipCoverage {
+    partials: bool,
+    envelope: bool,
+    da: bool,
+}
+
 pub struct Gossip {
     recorder: Arc<Recorder>,
     counts: Arc<Counts>,
@@ -202,9 +208,11 @@ impl Gossip {
         let gossip = Self::new(
             recorder,
             &meter,
-            partials,
-            envelope,
-            da,
+            GossipCoverage {
+                partials,
+                envelope,
+                da,
+            },
             p2p,
             snapshots.as_deref(),
         )?;
@@ -220,12 +228,15 @@ impl Gossip {
     fn new(
         recorder: Arc<Recorder>,
         meter: &Meter,
-        partials: bool,
-        envelope: bool,
-        da: bool,
+        coverage: GossipCoverage,
         p2p: P2pBandwidth,
         snapshots: Option<&protocol::export::ProtocolMetrics>,
     ) -> Result<Arc<Self>, String> {
+        let GossipCoverage {
+            partials,
+            envelope,
+            da,
+        } = coverage;
         let mut context = recorder
             .bandwidth_context_data
             .clone()
@@ -531,9 +542,11 @@ mod tests {
         let gossip = Gossip::new(
             recorder.clone(),
             &meter,
-            true,
-            true,
-            true,
+            GossipCoverage {
+                partials: true,
+                envelope: true,
+                da: true,
+            },
             P2pBandwidth {
                 stream: Some(Box::new(move || {
                     read_stream
@@ -845,9 +858,11 @@ mod tests {
         let gossip = Gossip::new(
             recorder.clone(),
             &provider.meter("test"),
-            true,
-            false,
-            true,
+            GossipCoverage {
+                partials: true,
+                envelope: false,
+                da: true,
+            },
             P2pBandwidth::default(),
             None,
         )
