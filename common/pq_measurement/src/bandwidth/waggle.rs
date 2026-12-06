@@ -10,7 +10,7 @@ static WAGGLE: OnceLock<WaggleIo> = OnceLock::new();
 const COMPONENTS: [&str; 3] = ["pieces", "pieces_metadata", "object_id"];
 const DIRECTIONS: [(Direction, &str); 2] =
     [(Direction::Rx, "receive"), (Direction::Tx, "transmit")];
-pub const REVISION: &str = "396b2700b217107c7782febce8398cdc58af1a1c";
+pub const REVISION: &str = "d8e4f40de379c0ce2557b00aefe38633cfb7d45f";
 
 #[derive(Default)]
 pub struct WaggleIo {
