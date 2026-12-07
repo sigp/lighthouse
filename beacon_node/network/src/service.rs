@@ -503,7 +503,8 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             aggregate_dissemination_recv,
         } = network_receivers;
 
-        // The aggregate dissemination services are started as we subscribe to their topics.
+        // The aggregate dissemination services are started as we subscribe to their topics, which
+        // we do along with the core topics, see `SubscribeCoreTopics`.
         let aggregate_dissemination = AggregateDisseminationServices::new(
             network_senders.aggregate_dissemination(),
             aggregate_dissemination_recv,
@@ -511,7 +512,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         );
 
         // create the network service and spawn the task
-        let mut network_service = NetworkService {
+        let network_service = NetworkService {
             beacon_chain,
             libp2p,
             subnet_service,
@@ -532,9 +533,6 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             gossipsub_parameter_update,
             fork_context,
         };
-
-        let fork_digests = network_service.required_gossip_fork_digests();
-        network_service.subscribe_waggle_topics(&fork_digests);
 
         Ok((network_service, network_globals, network_senders))
     }
@@ -772,7 +770,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
     }
 
     /// Subscribes to the waggle topics of the given fork digests, and hands their receivers to the
-    /// services handling them.
+    /// services handling them. The topics we are subscribed to already are left as they are.
     fn subscribe_waggle_topics(&mut self, fork_digests: &[[u8; 4]]) {
         for &fork_digest in fork_digests {
             let Some(&fork_name) = self.fork_context.get_fork_from_context_bytes(fork_digest)
@@ -935,8 +933,14 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                     return;
                 }
 
+                let fork_digests = self.required_gossip_fork_digests();
+                // The waggle topics are subscribed to along with the core topics. While we are
+                // syncing, we could neither verify nor serve what our peers send us on them, and
+                // the chunks they push to us would be missing from the peers they are of use to.
+                self.subscribe_waggle_topics(&fork_digests);
+
                 let mut subscribed_topics: Vec<GossipTopic> = vec![];
-                for fork_digest in self.required_gossip_fork_digests() {
+                for fork_digest in fork_digests {
                     let Some(&fork_name) =
                         self.fork_context.get_fork_from_context_bytes(fork_digest)
                     else {

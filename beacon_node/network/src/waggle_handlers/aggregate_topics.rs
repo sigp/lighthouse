@@ -20,6 +20,7 @@ use lighthouse_network::types::WaggleKind;
 use pq_measurement::gossip::HandoffAdmission;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
@@ -34,7 +35,13 @@ type MessageSender<E> = mpsc::Sender<AggregateDisseminationMessage<E>>;
 type MessageReceiver<E> = mpsc::Receiver<AggregateDisseminationMessage<E>>;
 
 /// A topic: its fork digest, and the sender to its service.
-type Topic<E> = (ForkDigest, MessageSender<E>);
+struct Topic<E: EthSpec> {
+    fork_digest: ForkDigest,
+    sender: MessageSender<E>,
+    /// Whether we subscribed to the topic, which starts its service. Until then, nothing takes
+    /// the messages off the queue of the service.
+    subscribed: AtomicBool,
+}
 
 /// Why a message did not reach an aggregate dissemination service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +96,12 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
             }
             let fork_digest = fork_context.context_bytes(epoch);
             let (sender, receiver) = mpsc::channel(MESSAGE_QUEUE_SIZE);
-            topics.insert(epoch, Some((fork_digest, sender)));
+            let topic = Topic {
+                fork_digest,
+                sender,
+                subscribed: AtomicBool::new(false),
+            };
+            topics.insert(epoch, Some(topic));
             receivers.insert(fork_digest, receiver);
         }
 
@@ -118,6 +130,10 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
 
     /// Publishes `aggregate` through the service of the topic it is disseminated on, which is the
     /// one of the fork digest at its slot.
+    ///
+    /// We subscribe to the topic once we are synced. Until then, there is no peer to disseminate
+    /// the aggregate to, and it is dropped, like a message published on a gossipsub topic that
+    /// no peer of ours is subscribed to.
     pub fn publish(
         &self,
         mut aggregate: NewAggregate<E>,
@@ -125,7 +141,7 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
         let handoff = pq_measurement::point();
         let epoch = aggregate.slot().epoch(E::slots_per_epoch());
         let topic = self.topic(epoch);
-        let fork_digest = topic.map(|(digest, _)| *digest).or_else(|| {
+        let fork_digest = topic.map(|topic| topic.fork_digest).or_else(|| {
             handoff.as_ref()?;
             self.fork_digests
                 .range(..=epoch)
@@ -136,14 +152,25 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
             .zip(fork_digest)
             .and_then(|(handoff, digest)| aggregate.observe_publication(digest, handoff));
 
-        let Some((_, sender)) = topic else {
+        let Some(topic) = topic else {
             if let Some(publication) = &mut publication {
                 publication.finish(None, None, None, "failed", "no_topic");
             }
             return Err(AggregateDisseminationError::NoTopic);
         };
+        if !topic.subscribed.load(Ordering::Relaxed) {
+            debug!(
+                slot = %aggregate.slot(),
+                "Not publishing aggregate on a topic we are not subscribed to yet"
+            );
+            if let Some(publication) = &mut publication {
+                publication.finish(None, None, None, "suppressed", "unsubscribed");
+            }
+            return Ok(());
+        }
 
-        sender
+        topic
+            .sender
             .try_send(AggregateDisseminationMessage::NewAggregate {
                 aggregate,
                 publication,
@@ -190,7 +217,7 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
         let (first_epoch, _) = self.topics.iter().find(|(_, topic)| {
             topic
                 .as_ref()
-                .is_some_and(|(topic_fork_digest, _)| *topic_fork_digest == fork_digest)
+                .is_some_and(|topic| topic.fork_digest == fork_digest)
         })?;
         let next_fork_digest_epoch = self
             .topics
@@ -200,19 +227,32 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
         Some((*first_epoch, next_fork_digest_epoch))
     }
 
+    /// Returns the topic of `fork_digest`, if it has one.
+    fn topic_of(&self, fork_digest: ForkDigest) -> Option<&Topic<E>> {
+        self.topics
+            .values()
+            .flatten()
+            .find(|topic| topic.fork_digest == fork_digest)
+    }
+
+    /// Notes that we subscribed to the topic of `fork_digest`, so that its service runs, and the
+    /// aggregates we publish are handed to it.
+    fn set_subscribed(&self, fork_digest: ForkDigest) {
+        if let Some(topic) = self.topic_of(fork_digest) {
+            topic.subscribed.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Sends `message` to the service of the topic of `fork_digest`.
     fn send(
         &self,
         fork_digest: ForkDigest,
         message: AggregateDisseminationMessage<E>,
     ) -> Result<(), AggregateDisseminationError> {
-        let (_, sender) = self
-            .topics
-            .values()
-            .flatten()
-            .find(|(topic_fork_digest, _)| *topic_fork_digest == fork_digest)
+        let topic = self
+            .topic_of(fork_digest)
             .ok_or(AggregateDisseminationError::NoTopic)?;
-        try_send(sender, message)
+        try_send(&topic.sender, message)
     }
 }
 
@@ -311,6 +351,7 @@ impl<T: BeaconChainTypes> AggregateDisseminationServices<T> {
             topic.peers,
             self.network_beacon_processor.clone(),
         );
+        self.senders.set_subscribed(fork_digest);
         self.subscribed.insert(fork_digest, unsubscribe_send);
     }
 
@@ -441,6 +482,9 @@ mod tests {
         let bpo_fork_digest = fork_context.context_bytes(Epoch::new(BPO_EPOCH));
         assert_ne!(pq_fork_digest, bpo_fork_digest);
         let (senders, mut receivers) = AggregateDisseminationSenders::<E>::new(&fork_context);
+        for fork_digest in [pq_fork_digest, bpo_fork_digest] {
+            senders.set_subscribed(fork_digest);
+        }
 
         // The fork after Pq has no aggregate topic.
         assert_eq!(receivers.receivers.len(), 2);
@@ -486,10 +530,36 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_are_dropped_until_we_subscribe_to_their_topic() {
+        let fork_context = fork_context(0);
+        let pq_fork_digest = fork_context.context_bytes(Epoch::new(0));
+        let bpo_fork_digest = fork_context.context_bytes(Epoch::new(BPO_EPOCH));
+        let (senders, mut receivers) = AggregateDisseminationSenders::<E>::new(&fork_context);
+
+        // We are not synced yet, so we subscribed to no topic, and no service runs. However many
+        // aggregates we publish, none is queued for a service, and none fails for a full queue.
+        for _ in 0..=MESSAGE_QUEUE_SIZE {
+            assert_eq!(senders.publish(aggregate(0)), Ok(()));
+        }
+        assert!(queued_aggregates(&mut receivers, pq_fork_digest).is_empty());
+
+        // Once we subscribed to a topic, its aggregates are handed to its service.
+        senders.set_subscribed(pq_fork_digest);
+        assert_eq!(senders.publish(aggregate(0)), Ok(()));
+        assert_eq!(senders.publish(aggregate(BPO_EPOCH)), Ok(()));
+        assert_eq!(
+            queued_aggregates(&mut receivers, pq_fork_digest),
+            vec![slot(0)]
+        );
+        assert!(queued_aggregates(&mut receivers, bpo_fork_digest).is_empty());
+    }
+
+    #[test]
     fn fork_digests_that_are_over_have_no_topic() {
         let fork_context = fork_context(BPO_EPOCH + 5);
         let bpo_fork_digest = fork_context.context_bytes(Epoch::new(BPO_EPOCH));
         let (senders, mut receivers) = AggregateDisseminationSenders::<E>::new(&fork_context);
+        senders.set_subscribed(bpo_fork_digest);
 
         assert_eq!(
             receivers.receivers.keys().collect::<Vec<_>>(),
