@@ -509,6 +509,9 @@ struct Aggregate<E: EthSpec> {
     /// When to try again to request chunks, if a request could not be queued for its peer, see
     /// `REQUEST_RETRY_DELAY`.
     request_retry_at: Option<Instant>,
+    /// When we last looked for chunks to request, see `request_missing_chunks`. What became
+    /// requestable by then is no longer woken up for, see `next_request_at`.
+    last_request_check: Option<Instant>,
 }
 
 /// What we have of the header of an aggregate.
@@ -798,8 +801,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     /// Returns when there is next something to do that no message or event makes us do, see
     /// `on_wake`: clean up, request chunks, or announce news that is held back.
     ///
-    /// Of what is due already, only what `on_wake` gets done counts. The service would wake up
-    /// for anything else over and over.
+    /// This is before `now` if it is due already, as the messages and events are handled first:
+    /// the service then wakes up right away. `on_wake` gets done what is due, so the service
+    /// does not wake up for it over and over.
     fn next_wake(&self, now: Instant) -> Instant {
         self.aggregates
             .values()
@@ -1903,6 +1907,7 @@ impl<E: EthSpec> Aggregate<E> {
             complete_announced: false,
             first_chunk_at: None,
             request_retry_at: None,
+            last_request_check: None,
         }
     }
 
@@ -1924,15 +1929,15 @@ impl<E: EthSpec> Aggregate<E> {
                 .is_none_or(|last| now.saturating_duration_since(last) >= ANNOUNCE_INTERVAL)
     }
 
-    /// Returns when the service is to wake up for the aggregate after `now`, if nothing else
-    /// happens, see `AggregateDisseminationService::next_wake`: to announce news that is held
-    /// back, or to request chunks.
+    /// Returns when the service is to wake up for the aggregate, if nothing else happens, see
+    /// `AggregateDisseminationService::next_wake`: to announce news that is held back at `now`,
+    /// or to request chunks, which may be due already.
     fn next_wake(&self, now: Instant) -> Option<Instant> {
         let announce_at = self
             .last_announced
             .filter(|_| self.announcement_pending && !self.announcement_due(now))
             .and_then(|last| last.checked_add(ANNOUNCE_INTERVAL));
-        [announce_at, self.next_request_at(now)]
+        [announce_at, self.next_request_at()]
             .into_iter()
             .flatten()
             .min()
@@ -1947,20 +1952,24 @@ impl<E: EthSpec> Aggregate<E> {
             && !matches!(self.header, Header::Verifying { .. })
     }
 
-    /// Returns when `request_missing_chunks` is next to be called after `now`, if no peer tells
-    /// us anything until then: once `REQUEST_DELAY` passed, and from then on whenever a request
-    /// times out, or is to be tried again as it could not be queued.
+    /// Returns when `request_missing_chunks` is next to be called, if no peer tells us anything
+    /// until then: once `REQUEST_DELAY` passed, and from then on whenever a request times out, or
+    /// is to be tried again as it could not be queued.
     ///
-    /// A chunk whose request timed out and that no peer can be asked for is requested once a
+    /// The time may have passed already. The service handles what its peers send first, so it
+    /// can be late to wake up, and the chunks are still to be requested then. A time is
+    /// returned until `request_missing_chunks` ran at or after it, and no longer from then on:
+    /// a chunk whose request timed out and that no peer can be asked for is requested once a
     /// peer tells us more, so there is nothing to wake up for.
-    fn next_request_at(&self, now: Instant) -> Option<Instant> {
+    fn next_request_at(&self) -> Option<Instant> {
         if !self.requestable() {
             return None;
         }
         let request_at = self.tracked_since.checked_add(REQUEST_DELAY)?;
-        if now < request_at {
+        // Nothing is requested before `request_at`, so there is no earlier time to wake up at.
+        let Some(last_request_check) = self.last_request_check else {
             return Some(request_at);
-        }
+        };
         let request_timeout = self.request_timeout();
         self.chunks
             .iter()
@@ -1971,7 +1980,7 @@ impl<E: EthSpec> Aggregate<E> {
                 _ => None,
             })
             .chain(self.request_retry_at)
-            .filter(|at| *at > now)
+            .filter(|at| *at > last_request_check)
             .min()
     }
 
@@ -2392,6 +2401,7 @@ impl<E: EthSpec> Aggregate<E> {
         {
             return;
         }
+        self.last_request_check = Some(now);
         self.request_retry_at = None;
 
         let request_timeout = self.request_timeout();
@@ -3384,7 +3394,9 @@ mod tests {
             .try_send(object_pieces(aggregate.id, None, None))
             .unwrap();
         peers.get_mut(&peer_id).unwrap().sender = Some(sender);
-        let now = Instant::now();
+        let now = Instant::now() + REQUEST_DELAY;
+        // No chunk is requestable, so there is nothing else to wake up for.
+        aggregate.request_missing_chunks(&mut peers, now);
 
         // The peer could not be told, so the news stays pending, and the service wakes up for it.
         aggregate.announcement_pending = !aggregate.announce(&peers, now);
@@ -3562,6 +3574,7 @@ mod tests {
         // Once the request delay passed.
         assert_eq!(aggregate.next_wake(aggregate.tracked_since), Some(now));
         // From then on, no chunk becomes requestable unless a peer tells us more.
+        aggregate.request_missing_chunks(&mut peers, now);
         assert_eq!(aggregate.next_wake(now), None);
 
         // Once a request timed out.
@@ -3569,7 +3582,6 @@ mod tests {
         aggregate.request_missing_chunks(&mut peers, now);
         let timeout_at = now + aggregate.request_timeout();
         assert_eq!(aggregate.next_wake(now), Some(timeout_at));
-        assert_eq!(aggregate.next_wake(timeout_at), None);
 
         // And a while after a request could not be queued, as the send queue of the peer was full.
         let (sender, _full_receiver) = async_channel::bounded(1);
@@ -3605,10 +3617,47 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_up_stays_due_until_the_chunks_were_requested() {
+        let mut aggregate = Aggregate::<E>::new(TestAggregate::default().id);
+        let mut peers = TopicPeers::new();
+        let (peer_a, receiver_a) = add_peer(&mut peers);
+        let (peer_b, receiver_b) = add_peer(&mut peers);
+        announced(&mut aggregate, peer_a, &[0]);
+        let request_at = aggregate.tracked_since + REQUEST_DELAY;
+        let late = Duration::from_secs(1);
+
+        // The service was busy with what its peers sent while the request delay passed, so it is
+        // late to wake up. The chunks are still to be requested.
+        assert_eq!(aggregate.next_wake(request_at + late), Some(request_at));
+        let requested_at = request_at + late;
+        aggregate.request_missing_chunks(&mut peers, requested_at);
+        assert_eq!(requested_chunks(&receiver_a), vec![0]);
+
+        // As it is while the request times out, and another peer announces the chunk meanwhile:
+        // the timeout is not woken up for at the time, and is due from then on.
+        let timeout_at = requested_at + aggregate.request_timeout();
+        assert_eq!(aggregate.next_wake(requested_at), Some(timeout_at));
+        announced(&mut aggregate, peer_b, &[0]);
+        assert_eq!(aggregate.next_wake(timeout_at + late), Some(timeout_at));
+        aggregate.request_missing_chunks(&mut peers, timeout_at + late);
+        assert_eq!(requested_chunks(&receiver_b), vec![0]);
+
+        // Once the chunks were requested, what was due is not woken up for again, also if no
+        // peer can be asked for a chunk whose request timed out.
+        let timeout_at = timeout_at + late + aggregate.request_timeout();
+        assert_eq!(aggregate.next_wake(timeout_at), Some(timeout_at));
+        peers.clear();
+        aggregate.request_missing_chunks(&mut peers, timeout_at);
+        assert_eq!(aggregate.next_wake(timeout_at), None);
+        assert_eq!(aggregate.next_wake(timeout_at + late), None);
+    }
+
+    #[test]
     fn the_service_wakes_up_once_held_back_news_is_due() {
         let mut aggregate = TestAggregate::default().held(&[0]);
         // No chunk is requestable, so there is nothing else to wake up for.
         let now = aggregate.tracked_since + REQUEST_DELAY;
+        aggregate.request_missing_chunks(&mut TopicPeers::new(), now);
         assert_eq!(aggregate.next_wake(now), None);
 
         // The first news is due right away.
@@ -5048,6 +5097,34 @@ mod tests {
         let piece = messages[0].piece.as_ref().unwrap();
         assert_eq!(piece.chunk.index, 2);
         assert!(piece.signed_header.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chunks_are_requested_even_if_the_service_is_late_to_wake_up() {
+        let mut rig = Rig::new();
+        let aggregate = TestAggregate::default();
+        let (peer_id, receiver) = rig.add_peer();
+        // The clean up is due right away. From then on, there is nothing to wake up for.
+        rig.service.on_wake();
+        assert!(rig.service.next_wake(Instant::now()) > Instant::now());
+
+        // A peer announces a chunk. Once there is nothing else to do, the chunk is requested,
+        // unless the request delay has yet to pass.
+        rig.receive(peer_id, aggregate.id, Some(metadata(&[1], &[])), None);
+        rig.service.request_missing_chunks(false);
+        sent(&receiver);
+
+        // The service is then busy with what its peers send, for longer than the request delay
+        // and the timeout of the request take. It wakes up as soon as it can, and requests the
+        // chunk.
+        tokio::time::advance(REQUEST_DELAY + REQUEST_TIMEOUT * 2).await;
+        let now = Instant::now();
+        assert!(rig.service.next_wake(now) <= now);
+        rig.service.on_wake();
+        assert_eq!(requested_chunks(&receiver), vec![1]);
+
+        // Next it wakes up once that request timed out.
+        assert_eq!(rig.service.next_wake(now), now + REQUEST_TIMEOUT);
     }
 
     #[tokio::test]
