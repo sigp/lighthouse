@@ -1383,8 +1383,7 @@ fn bid_equal_to_cached_value_rejected() {
 
 #[test]
 fn pq_bid_signature_must_use_a_bid_leaf() {
-    // The leaf rule only exists for PQ bids.
-    if fork_name_from_env() != Some(ForkName::Pq) {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
         return;
     }
     let ctx = TestContext::new();
