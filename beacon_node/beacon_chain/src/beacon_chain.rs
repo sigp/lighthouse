@@ -4576,6 +4576,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 // This block became the head, add it to the early attester cache.
                 Ok(head_node) if head_node.root() == block_root => {
                     if let Some(proto_block) = fork_choice.get_block(&block_root) {
+                        // The head events below go out now, so the head update skips this block.
+                        self.canonical_head
+                            .replace_head_event_block_root(block_root);
+
                         // The head is always a finalized descendant, so `None` is unreachable here;
                         // `is_some_and` maps it to `false`.
                         let new_head_is_optimistic = fork_choice

@@ -237,6 +237,82 @@ async fn head_event_on_block_import() {
     }
 }
 
+/// Verifies that head events are emitted when fork choice switches the head to a block that was
+/// imported earlier without becoming the head.
+#[tokio::test]
+async fn head_events_on_head_switch_to_imported_block() {
+    let spec = Arc::new(test_spec::<E>());
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(spec)
+        .deterministic_keypairs(64)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+
+    harness.extend_to_slot(Slot::new(1)).await;
+    let parent_state = harness.get_current_state();
+
+    // Block A at slot 2 becomes the head.
+    harness.advance_slot();
+    let slot_a = Slot::new(2);
+    let ((block_a, blobs_a), state_a) = harness.make_block(parent_state.clone(), slot_a).await;
+    let root_a = block_a.canonical_root();
+    let state_root_a = block_a.message().state_root();
+    harness
+        .process_block(slot_a, root_a, (block_a, blobs_a))
+        .await
+        .unwrap();
+    assert_eq!(harness.head_block_root(), root_a);
+
+    // Block B at slot 3 skips A, takes the proposer boost and becomes the head.
+    harness.advance_slot();
+    let slot_b = Slot::new(3);
+    let ((block_b, blobs_b), _) = harness.make_block(parent_state, slot_b).await;
+    let root_b = block_b.canonical_root();
+    harness
+        .process_block(slot_b, root_b, (block_b, blobs_b))
+        .await
+        .unwrap();
+    assert_eq!(harness.head_block_root(), root_b);
+
+    let event_handler = harness.chain.event_handler.as_ref().unwrap();
+    let mut head_receiver = event_handler.subscribe_head();
+    let mut head_v2_receiver = event_handler.subscribe_head_v2();
+
+    // Votes for A move the head back to A once the boost of B is over.
+    harness.advance_slot();
+    let attestations = harness.make_attestations(
+        &harness.get_all_validators(),
+        &state_a,
+        state_root_a,
+        root_a.into(),
+        slot_a,
+    );
+    harness.process_attestations(attestations, &state_a);
+    harness.chain.recompute_head_at_current_slot().await;
+    assert_eq!(harness.head_block_root(), root_a);
+
+    let head_event = head_receiver
+        .try_recv()
+        .expect("should receive a head event");
+    let EventKind::Head(sse_head) = head_event else {
+        panic!("Expected Head event, got {:?}", head_event);
+    };
+    assert_eq!(sse_head.slot, slot_a);
+    assert_eq!(sse_head.block, root_a);
+    assert_eq!(sse_head.state, state_root_a);
+
+    let head_v2_event = head_v2_receiver
+        .try_recv()
+        .expect("should receive a head_v2 event");
+    let EventKind::HeadV2(sse_head_v2) = head_v2_event else {
+        panic!("Expected HeadV2 event, got {:?}", head_v2_event);
+    };
+    assert_eq!(sse_head_v2.data.slot, slot_a);
+    assert_eq!(sse_head_v2.data.block, root_a);
+    assert_eq!(sse_head_v2.data.state, state_root_a);
+}
+
 /// Verifies that `execution_payload_gossip` fires at gossip verification time, and
 /// `execution_payload` + `execution_payload_available` fire at import time.
 #[tokio::test]

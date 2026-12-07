@@ -49,7 +49,7 @@ use crate::{
 };
 use eth2::beacon_response::ForkVersionedResponse;
 use eth2::types::{
-    EventKind, SseChainReorg, SseFastConfirmation, SseFinalizedCheckpoint, SseHeadV2,
+    EventKind, SseChainReorg, SseFastConfirmation, SseFinalizedCheckpoint, SseHead, SseHeadV2,
 };
 use fast_confirmation::{
     Error as FastConfirmationError, FastConfirmationRule, metrics as fcr_metrics,
@@ -473,6 +473,11 @@ pub struct CanonicalHead<T: BeaconChainTypes> {
     pub fast_confirmation: Option<Mutex<BeaconFastConfirmationRule>>,
     /// Set when fork choice has diverged from the store. Poisoned fork choice is never persisted.
     fork_choice_poisoned: AtomicBool,
+    /// The block root of the last `head` and `head_v2` events.
+    ///
+    /// Block import sends these events early, before the cached head is updated.
+    /// The head update then skips the block that import already announced.
+    head_event_block_root: Mutex<Option<Hash256>>,
 }
 
 pub struct BeaconFastConfirmationRule {
@@ -556,7 +561,13 @@ impl<T: BeaconChainTypes> CanonicalHead<T> {
             recompute_head_lock: Mutex::new(()),
             fast_confirmation: fcr,
             fork_choice_poisoned: AtomicBool::new(false),
+            head_event_block_root: Mutex::new(None),
         })
+    }
+
+    /// Records that head events were sent for `block_root` and returns the previous such root.
+    pub fn replace_head_event_block_root(&self, block_root: Hash256) -> Option<Hash256> {
+        self.head_event_block_root.lock().replace(block_root)
     }
 
     /// Mark fork choice as poisoned so it is never persisted.
@@ -1578,6 +1589,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             self.op_pool.prune_attestations(self.epoch()?);
         }
 
+        // Register server-sent-events for a new head, unless block import already did.
+        //
+        // Import only announces a block that becomes the head as it is imported.
+        // Fork choice can also switch the head to a block imported earlier, for example when
+        // attestations move it to another branch.
+        let head_events_sent = self
+            .canonical_head
+            .replace_head_event_block_root(new_snapshot.beacon_block_root)
+            == Some(new_snapshot.beacon_block_root);
+
+        if !head_events_sent {
+            self.register_head_events(new_cached_head, is_epoch_transition, new_head_is_optimistic);
+        }
+
         // Register a server-sent-event for a reorg (if necessary).
         if let Some(depth) = reorg_distance
             && let Some(event_handler) = self
@@ -1598,6 +1623,82 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
 
         Ok(())
+    }
+
+    /// Registers the `head` and `head_v2` server-sent-events for `head`.
+    fn register_head_events(
+        &self,
+        head: &CachedHead<T::EthSpec>,
+        is_epoch_transition: bool,
+        is_optimistic: bool,
+    ) {
+        let Some(event_handler) = self.event_handler.as_ref() else {
+            return;
+        };
+
+        let has_head_subscribers = event_handler.has_head_subscribers();
+        let has_head_v2_subscribers = event_handler.has_head_v2_subscribers();
+
+        if !has_head_subscribers && !has_head_v2_subscribers {
+            return;
+        }
+
+        let snapshot = &head.snapshot;
+        let state = &snapshot.beacon_state;
+        let slot = state.slot();
+
+        let current_epoch_dependent_root =
+            state.attester_shuffling_decision_root(self.genesis_block_root, RelativeEpoch::Current);
+        let next_epoch_dependent_root =
+            state.attester_shuffling_decision_root(self.genesis_block_root, RelativeEpoch::Next);
+
+        let (current_epoch_dependent_root, next_epoch_dependent_root) =
+            match (current_epoch_dependent_root, next_epoch_dependent_root) {
+                (Ok(current), Ok(next)) => (current, next),
+                (Err(e), _) | (_, Err(e)) => {
+                    warn!(
+                        error = ?e,
+                        "Unable to find dependent roots, cannot register head events"
+                    );
+                    return;
+                }
+            };
+
+        if has_head_subscribers {
+            event_handler.register(EventKind::Head(SseHead {
+                slot,
+                block: snapshot.beacon_block_root,
+                state: snapshot.beacon_state_root(),
+                current_duty_dependent_root: next_epoch_dependent_root,
+                previous_duty_dependent_root: current_epoch_dependent_root,
+                epoch_transition: is_epoch_transition,
+                execution_optimistic: is_optimistic,
+            }));
+        }
+
+        if has_head_v2_subscribers {
+            let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(slot);
+            let head_v2 = SseHeadV2 {
+                slot,
+                block: snapshot.beacon_block_root,
+                state: snapshot.beacon_state_root(),
+                // Pre-Gloas: Full for the API. Post-Gloas: the payload status of the head node.
+                payload_status: if fork_name.gloas_enabled() {
+                    head.head_payload_status()
+                } else {
+                    PayloadStatus::Full
+                },
+                epoch_transition: is_epoch_transition,
+                current_epoch_dependent_root,
+                next_epoch_dependent_root,
+                execution_optimistic: is_optimistic,
+            };
+            event_handler.register(EventKind::HeadV2(Box::new(ForkVersionedResponse {
+                version: fork_name,
+                metadata: Default::default(),
+                data: head_v2,
+            })));
+        }
     }
 
     /// Perform updates to caches and other components after the finalized checkpoint has been
