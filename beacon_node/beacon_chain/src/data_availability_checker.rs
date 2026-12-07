@@ -1,5 +1,7 @@
 use crate::blob_verification::{KzgVerifiedBlob, KzgVerifiedBlobList, verify_kzg_for_blob_list};
-use crate::block_verification_types::{AvailabilityPendingExecutedBlock, AvailableExecutedBlock};
+use crate::block_verification_types::{
+    AvailabilityPendingExecutedBlock, AvailableExecutedBlock, RangeSyncBlock,
+};
 use crate::data_availability_checker::overflow_lru_cache::{
     DataAvailabilityCheckerInner, ReconstructColumnsDecision,
 };
@@ -15,11 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use task_executor::TaskExecutor;
 use tracing::{debug, error, instrument};
-use types::data::{BlobIdentifier, FixedBlobSidecarList, PartialDataColumn};
+use types::data::{BlobIdentifier, FixedBlobSidecarList, PartialDataColumnRef};
 use types::{
     BlobSidecar, BlobSidecarList, BlockImportSource, ChainSpec, DataColumnSidecar,
-    DataColumnSidecarList, EthSpec, Hash256, PartialDataColumnSidecarError,
-    PartialDataColumnSidecarRef, SignedBeaconBlock, Slot,
+    DataColumnSidecarList, EthSpec, Hash256, PartialDataColumnSidecarError, PartialDataColumnView,
+    SignedBeaconBlock, Slot,
 };
 
 mod error;
@@ -185,7 +187,7 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
     pub fn missing_cells_for_column_sidecar<'a>(
         &'_ self,
         data_column: &'a DataColumnSidecar<T::EthSpec>,
-    ) -> Result<Option<PartialDataColumnSidecarRef<'a, T::EthSpec>>, MissingCellsError> {
+    ) -> Result<Option<PartialDataColumnView<'a, T::EthSpec>>, MissingCellsError> {
         let block_root = data_column.block_root();
         let column_index = *data_column.index();
 
@@ -211,11 +213,15 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
         if let Some(assembler) = &self.partial_assembler {
             match assembler.get_partial(&block_root, column_index) {
                 Some(AssemblyColumn::Incomplete(cached_partial)) => {
-                    return data_column.try_filter_to_partial_ref(|idx, cell, proof| {
-                        match cached_partial.as_data_column().sidecar.get(idx) {
+                    let cached_partial = cached_partial.sidecar().as_sparse();
+                    if data_column.column().len() != cached_partial.len() {
+                        return Err(MissingCellsError::MismatchesCachedColumn);
+                    }
+                    return data_column.try_filter_to_partial_view(|idx, cell, proof| {
+                        match cached_partial.get(idx).and_then(|c| c.as_ref()) {
                             None => Ok(true),
                             Some((cached_cell, cached_proof)) => {
-                                if cell == cached_cell && proof == cached_proof {
+                                if cell == *cached_cell && proof == *cached_proof {
                                     Ok(false)
                                 } else {
                                     Err(MissingCellsError::MismatchesCachedColumn)
@@ -226,8 +232,12 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
                 }
                 // This can happen if the column has been marked as completed already but has not
                 // reached the availability cache yet.
-                Some(AssemblyColumn::Complete(_)) => {
-                    return Ok(None);
+                Some(AssemblyColumn::Complete(cached)) => {
+                    return if data_column == cached.as_data_column() {
+                        Ok(None)
+                    } else {
+                        Err(MissingCellsError::MismatchesCachedColumn)
+                    };
                 }
                 None => {
                     // No cached data, all cells are "missing" (new data we want)
@@ -235,17 +245,19 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
             }
         }
         // No cached data, all cells are "missing" (new data we want)
-        data_column.try_filter_to_partial_ref(|_, _, _| Ok(true))
+        data_column.try_filter_to_partial_view(|_, _, _| Ok(true))
     }
 
     /// Filter out all cells that are already cached for the given `block_root`.
     /// Returns input for kzg verification, or None if all cells are already cached.
+    /// We do not need to check individual cells when returning `Ok(None)` in here, as we do not
+    /// do anything with the received column in that case.
     pub fn missing_cells_for_partial_column_sidecar<'a>(
         &'_ self,
-        partial_data_column: &'a PartialDataColumn<T::EthSpec>,
-    ) -> Result<Option<PartialDataColumnSidecarRef<'a, T::EthSpec>>, MissingCellsError> {
-        let column_index = partial_data_column.index;
-        let block_root = partial_data_column.block_root;
+        partial_data_column: PartialDataColumnRef<'a, T::EthSpec>,
+    ) -> Result<Option<PartialDataColumnView<'a, T::EthSpec>>, MissingCellsError> {
+        let column_index = *partial_data_column.index();
+        let block_root = *partial_data_column.block_root();
 
         // Check DA checker cache first - if we have a full column cached, nothing is missing.
         if self
@@ -261,9 +273,21 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
         if let Some(assembler) = &self.partial_assembler {
             match assembler.get_partial(&block_root, column_index) {
                 Some(AssemblyColumn::Incomplete(cached_partial)) => {
-                    return Ok(partial_data_column.sidecar.filter(|idx| {
-                        cached_partial.as_data_column().sidecar.get(idx).is_none()
-                    })?);
+                    let cached_partial = cached_partial.sidecar().as_sparse();
+                    return partial_data_column
+                        .sidecar()
+                        .try_filter(|idx, cell, proof| {
+                            match cached_partial.get(idx).and_then(|c| c.as_ref()) {
+                                None => Ok(true),
+                                Some((cached_cell, cached_proof)) => {
+                                    if cell == *cached_cell && proof == *cached_proof {
+                                        Ok(false)
+                                    } else {
+                                        Err(MissingCellsError::MismatchesCachedColumn)
+                                    }
+                                }
+                            }
+                        });
                 }
                 // This can happen if the column has been marked as completed already but has not
                 // reached the availability cache yet.
@@ -276,7 +300,7 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
             }
         }
         // No cached data, all cells are "missing" (new data we want)
-        Ok(partial_data_column.sidecar.filter(|_| true)?)
+        partial_data_column.sidecar().try_filter(|_, _, _| Ok(true))
     }
 
     /// Get a blob from the availability cache.
@@ -465,24 +489,34 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
         }
     }
 
-    /// Performs batch kzg verification for a vector of `AvailableBlocks`. This is more efficient than
-    /// calling `verify_kzg_for_available_block` in a loop.
+    /// Performs batch kzg verification for a vector of `RangeSyncBlock`s. This is more efficient
+    /// than calling `verify_kzg_for_available_block` in a loop.
+    ///
+    /// Gloas data columns live on the payload envelope and are verified against the commitments
+    /// in the block's bid.
     #[instrument(skip_all)]
-    pub fn batch_verify_kzg_for_available_blocks(
+    pub fn batch_verify_kzg_for_range_sync_blocks(
         &self,
-        available_blocks: &[AvailableBlock<T::EthSpec>],
+        blocks: &[RangeSyncBlock<T::EthSpec>],
     ) -> Result<(), AvailabilityCheckError> {
         let mut all_blobs = Vec::new();
 
-        for available_block in available_blocks {
-            match available_block.data() {
-                AvailableBlockData::NoData => {}
-                AvailableBlockData::Blobs(blobs) => all_blobs.extend(blobs.iter().cloned()),
-                AvailableBlockData::DataColumns(columns) => {
-                    // Each block has its own commitments. For Gloas they live in the bid; for
-                    // Fulu they live inline on the column. Verify per block and let the helper
-                    // pick the right path.
-                    verify_columns_against_block(&self.kzg, available_block.block(), columns)?;
+        for block in blocks {
+            match block {
+                RangeSyncBlock::Base(available_block) => match available_block.data() {
+                    AvailableBlockData::NoData => {}
+                    AvailableBlockData::Blobs(blobs) => all_blobs.extend(blobs.iter().cloned()),
+                    AvailableBlockData::DataColumns(columns) => {
+                        // Fulu columns carry their own commitments, so verify per block.
+                        verify_columns_against_block(&self.kzg, available_block.block(), columns)?;
+                    }
+                },
+                RangeSyncBlock::Gloas {
+                    block, envelope, ..
+                } => {
+                    if let Some(envelope) = envelope {
+                        verify_columns_against_block(&self.kzg, block, &envelope.columns)?;
+                    }
                 }
             }
         }
@@ -618,14 +652,17 @@ pub fn verify_columns_against_block<E: EthSpec>(
             .message()
             .body()
             .signed_execution_payload_bid()
-            .map(|bid| bid.message.blob_kzg_commitments.clone())
+            .map(|bid| bid.message().blob_kzg_commitments().to_vec())
             .map_err(|_| {
                 AvailabilityCheckError::Unexpected(
                     "Gloas block missing signed_execution_payload_bid".to_string(),
                 )
             })?;
-        validate_data_columns_with_commitments(kzg, columns.iter(), commitments.as_ref())
-            .map_err(AvailabilityCheckError::InvalidColumn)
+        validate_data_columns_with_commitments(
+            kzg,
+            columns.iter().map(|c| (c, commitments.as_slice())),
+        )
+        .map_err(AvailabilityCheckError::InvalidColumn)
     } else {
         verify_kzg_for_data_column_list(columns.iter(), kzg)
             .map_err(AvailabilityCheckError::InvalidColumn)
@@ -813,12 +850,14 @@ impl<E: EthSpec> AvailableBlock<E> {
     /// - Required custody columns are complete based on the node's custody requirements
     /// - KZG commitments in blobs match those in the block
     ///
+    /// Caller must ensure that `block_root == block.canonical_root()`.
     /// Returns `AvailabilityCheckError` if:
     /// - `InvalidAvailableBlockData`: Block data is provided but not required
     /// - `MissingBlobs`: Block requires blobs but they are missing or incomplete
     /// - `MissingCustodyColumns`: Block requires custody columns but they are incomplete
     /// - `KzgCommitmentMismatch`: Blob KZG commitment doesn't match block commitment
     pub fn new<T>(
+        block_root: Hash256,
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         block_data: AvailableBlockData<T::EthSpec>,
         custody_context: &CustodyContext<T>,
@@ -885,17 +924,21 @@ impl<E: EthSpec> AvailableBlock<E> {
         }
 
         Ok(Self {
-            block_root: block.canonical_root(),
+            block_root,
             block,
             blob_data: block_data,
             blobs_available_timestamp: None,
         })
     }
 
-    pub fn new_gloas(block: Arc<SignedBeaconBlock<E>>) -> Result<Self, String> {
+    /// Caller must ensure that `block_root == block.canonical_root()`.
+    pub fn new_gloas(
+        block_root: Hash256,
+        block: Arc<SignedBeaconBlock<E>>,
+    ) -> Result<Self, String> {
         if block.fork_name_unchecked().gloas_enabled() {
             Ok(Self {
-                block_root: block.canonical_root(),
+                block_root,
                 block,
                 blob_data: AvailableBlockData::NoData,
                 blobs_available_timestamp: None,
@@ -942,22 +985,6 @@ impl<E: EthSpec> AvailableBlock<E> {
         } = self;
         (block_root, block, blob_data)
     }
-
-    /// Only used for testing
-    pub fn __clone_without_recv(&self) -> Result<Self, String> {
-        Ok(Self {
-            block_root: self.block_root,
-            block: self.block.clone(),
-            blob_data: match &self.blob_data {
-                AvailableBlockData::NoData => AvailableBlockData::NoData,
-                AvailableBlockData::Blobs(blobs) => AvailableBlockData::Blobs(blobs.clone()),
-                AvailableBlockData::DataColumns(data_columns) => {
-                    AvailableBlockData::DataColumns(data_columns.clone())
-                }
-            },
-            blobs_available_timestamp: self.blobs_available_timestamp,
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -1003,7 +1030,10 @@ mod test {
     use crate::CustodyContext;
     use crate::block_verification_types::RangeSyncBlock;
     use crate::custody_context::NodeCustodyType;
-    use crate::data_column_verification::CustodyDataColumn;
+    use crate::data_column_verification::{
+        ColumnBid, CustodyDataColumn, KzgVerifiedCustodyPartialDataColumn,
+        KzgVerifiedPartialDataColumn,
+    };
     use crate::test_utils::{
         EphemeralHarnessType, NumBlobs, generate_data_column_indices_rand_order,
         generate_rand_block_and_data_columns, get_kzg,
@@ -1012,13 +1042,15 @@ mod test {
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
-    use types::data::DataColumn;
+    use types::data::{
+        CellBitmap, DataColumn, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnHeader,
+        PartialDataColumnSidecarFulu,
+    };
     use types::{
-        ChainSpec, ColumnIndex, DataColumnSidecarFulu, Epoch, EthSpec, ForkName, MainnetEthSpec,
-        Slot,
+        ChainSpec, ColumnIndex, DataColumnSidecarFulu, Epoch, EthSpec, ForkName, Slot, Spec,
     };
 
-    type E = MainnetEthSpec;
+    type E = Spec;
     type T = EphemeralHarnessType<E>;
 
     /// Test to verify any extra RPC columns received that are not part of the "effective" CGC for
@@ -1062,7 +1094,7 @@ mod test {
         let block_root = Hash256::random();
         // Get 10 columns using the "latest" CGC (head) that block lookup would use.
         // The CGC change becomes effective after CUSTODY_CHANGE_DA_EFFECTIVE_DELAY_SECONDS,
-        // which is typically epoch 2+ for MinimalEthSpec.
+        // which is typically epoch 2+ under the minimal preset.
         let future_epoch = Epoch::new(10); // Far enough in the future to have the CGC change effective
         let requested_columns = custody_context.sampling_columns_for_epoch(future_epoch);
         assert_eq!(
@@ -1146,7 +1178,7 @@ mod test {
         let block_root = Hash256::random();
         // Get 10 columns using the "latest" CGC that gossip subscriptions would use.
         // The CGC change becomes effective after CUSTODY_CHANGE_DA_EFFECTIVE_DELAY_SECONDS,
-        // which is typically epoch 2+ for MinimalEthSpec.
+        // which is typically epoch 2+ under the minimal preset.
         let future_epoch = Epoch::new(10); // Far enough in the future to have the CGC change effective
         let requested_columns = custody_context.sampling_columns_for_epoch(future_epoch);
         assert_eq!(
@@ -1157,7 +1189,7 @@ mod test {
         let gossip_columns = data_columns
             .into_iter()
             .filter(|d| requested_columns.contains(d.index()))
-            .map(GossipVerifiedDataColumn::<T>::__new_for_testing)
+            .map(|d| GossipVerifiedDataColumn::<T>::__new_for_testing(d, ColumnBid::PreGloas))
             .collect::<Vec<_>>();
         da_checker
             .put_gossip_verified_data_columns(block_root, cgc_change_slot, gossip_columns)
@@ -1216,7 +1248,7 @@ mod test {
                                 column: DataColumn::<E>::empty(),
                                 index: *d.index(),
                                 kzg_commitments: d.kzg_commitments().unwrap().clone(),
-                                kzg_proofs: d.kzg_proofs().clone(),
+                                kzg_proofs: d.as_fulu().expect("fulu sidecar").kzg_proofs.clone(),
                                 signed_block_header: d.signed_block_header().unwrap().clone(),
                                 kzg_commitments_inclusion_proof: d
                                     .kzg_commitments_inclusion_proof()
@@ -1231,19 +1263,20 @@ mod test {
                 };
 
                 let block_data = AvailableBlockData::new_with_data_columns(custody_columns);
-                RangeSyncBlock::new(Arc::new(block), block_data, da_checker.custody_context())
-                    .expect("should create RPC block with custody columns")
+                let block_root = block.canonical_root();
+                RangeSyncBlock::new(
+                    block_root,
+                    Arc::new(block),
+                    block_data,
+                    da_checker.custody_context(),
+                )
+                .expect("should create RPC block with custody columns")
             })
-            .collect::<Vec<_>>();
-
-        let available_blocks = blocks_with_columns
-            .into_iter()
-            .map(|block| block.into_available_block().unwrap().0)
             .collect::<Vec<_>>();
 
         // WHEN verifying all blocks together (totalling 256 data columns)
         let verification_result =
-            da_checker.batch_verify_kzg_for_available_blocks(&available_blocks);
+            da_checker.batch_verify_kzg_for_range_sync_blocks(&blocks_with_columns);
 
         // THEN batch block verification should fail due to 128 invalid columns in the second block
         verification_result.expect_err("should have failed to verify blocks");
@@ -1334,6 +1367,113 @@ mod test {
         assert_eq!(
             actual_cached, expected_sampling_columns,
             "should cache only the required custody columns, not all reconstructed columns"
+        );
+    }
+
+    /// A full column whose length differs from a cached partial must be rejected, even if all of
+    /// its cells match the cached cells. Otherwise, a truncated column is treated as already known
+    /// and skips verification.
+    #[test]
+    fn missing_cells_for_column_sidecar_rejects_length_mismatch_with_cached_partial() {
+        let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
+        let mut u = types::test_utils::test_unstructured();
+        let da_checker = new_da_checker(spec.clone());
+
+        // GIVEN a column of a block with 3 blobs
+        let num_blobs = 3;
+        let num_cached_cells = 2;
+        let (_, data_columns) = generate_rand_block_and_data_columns::<E>(
+            ForkName::Fulu,
+            NumBlobs::Number(num_blobs),
+            &mut u,
+            &spec,
+        )
+        .unwrap();
+        let full_column = data_columns.first().expect("should have columns").clone();
+        let fulu_column = full_column.as_fulu().expect("fulu sidecar");
+        let block_root = full_column.block_root();
+        assert_eq!(fulu_column.column.len(), num_blobs);
+
+        let first_cells = fulu_column
+            .column
+            .iter()
+            .take(num_cached_cells)
+            .cloned()
+            .collect::<Vec<_>>();
+        let first_proofs = fulu_column
+            .kzg_proofs
+            .iter()
+            .take(num_cached_cells)
+            .cloned()
+            .collect::<Vec<_>>();
+
+        // AND the first 2 cells of that column are cached as a partial in the assembler
+        let mut cells_present_bitmap = CellBitmap::<E>::with_capacity(num_blobs).unwrap();
+        for blob_index in 0..num_cached_cells {
+            cells_present_bitmap.set(blob_index, true).unwrap();
+        }
+        let cached_partial: PartialDataColumn<E> = PartialDataColumnFulu {
+            block_root,
+            index: fulu_column.index,
+            sidecar: PartialDataColumnSidecarFulu {
+                cells_present_bitmap,
+                column: first_cells.clone().try_into().unwrap(),
+                kzg_proofs: first_proofs.clone().try_into().unwrap(),
+                header: None.into(),
+            },
+        }
+        .into();
+        let cached_partial = KzgVerifiedCustodyPartialDataColumn::from_asserted_custody(
+            KzgVerifiedPartialDataColumn::__new_for_testing(cached_partial),
+        )
+        .into_fulu()
+        .expect("should be a fulu partial");
+        let header = Arc::new(PartialDataColumnHeader {
+            kzg_commitments: fulu_column.kzg_commitments.clone(),
+            signed_block_header: fulu_column.signed_block_header.clone(),
+            kzg_commitments_inclusion_proof: fulu_column.kzg_commitments_inclusion_proof.clone(),
+        });
+        let assembler = da_checker
+            .partial_assembler()
+            .expect("partial columns should be enabled");
+        assembler
+            .merge_partials(block_root, vec![cached_partial], header)
+            .expect("should merge partial");
+        assert!(matches!(
+            assembler.get_partial(&block_root, fulu_column.index),
+            Some(AssemblyColumn::Incomplete(_))
+        ));
+
+        // WHEN the full column with the same length as the cached partial is received
+        // THEN only the cell that is not cached yet is returned
+        let Ok(Some(missing_cells)) = da_checker.missing_cells_for_column_sidecar(&full_column)
+        else {
+            panic!("should return the missing cells for a column of matching length");
+        };
+        assert_eq!(
+            missing_cells
+                .present_cells()
+                .map(|(blob_index, _, _)| blob_index)
+                .collect::<Vec<_>>(),
+            vec![num_cached_cells],
+            "only the cell that is not cached should be missing"
+        );
+
+        // WHEN a truncated column containing only the already cached cells is received
+        let truncated_column = DataColumnSidecar::Fulu(DataColumnSidecarFulu {
+            column: first_cells.try_into().unwrap(),
+            kzg_proofs: first_proofs.try_into().unwrap(),
+            ..fulu_column.clone()
+        });
+        assert_eq!(truncated_column.block_root(), block_root);
+
+        // THEN it is rejected instead of being treated as fully cached
+        assert!(
+            matches!(
+                da_checker.missing_cells_for_column_sidecar(&truncated_column),
+                Err(MissingCellsError::MismatchesCachedColumn)
+            ),
+            "a column shorter than the cached partial should be rejected"
         );
     }
 

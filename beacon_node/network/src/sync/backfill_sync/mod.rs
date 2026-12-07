@@ -35,7 +35,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use strum::IntoEnumIterator;
 use tracing::{debug, error, info, warn};
-use types::{ColumnIndex, Epoch, EthSpec};
+use types::{Epoch, EthSpec};
 
 /// Blocks are downloaded in batches from peers. This constant specifies how many epochs worth of
 /// blocks per batch are requested _at most_. A batch may request less blocks to account for
@@ -169,7 +169,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         // genesis root) then backfill has been completed.
         let anchor_info = beacon_chain.store.get_anchor_info();
         let (state, current_start) =
-            if anchor_info.block_backfill_complete(beacon_chain.genesis_backfill_slot) {
+            if anchor_info.block_backfill_complete(beacon_chain.genesis_backfill_slot()) {
                 (BackFillState::Completed, Epoch::new(0))
             } else {
                 (
@@ -218,6 +218,12 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         match self.state() {
             BackFillState::Syncing => {} // already syncing ignore.
             BackFillState::Paused => {
+                // The target can move closer while paused, e.g. at the Gloas fork.
+                if self.check_completed() {
+                    info!("Backfill sync completed");
+                    self.set_state(BackFillState::Completed);
+                    return Ok(SyncStart::NotSyncing);
+                }
                 if self
                     .network_globals
                     .peers
@@ -280,7 +286,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
             remaining: self
                 .current_start
                 .start_slot(T::EthSpec::slots_per_epoch())
-                .saturating_sub(self.beacon_chain.genesis_backfill_slot)
+                .saturating_sub(self.beacon_chain.genesis_backfill_slot())
                 .as_usize(),
         })
     }
@@ -322,31 +328,8 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         if let Some(batch) = self.batches.get_mut(&batch_id) {
             if let RpcResponseError::BlockComponentCouplingError(coupling_error) = &err {
                 match coupling_error {
-                    CouplingError::DataColumnPeerFailure {
-                        error,
-                        faulty_peers,
-                        exceeded_retries,
-                    } => {
+                    CouplingError::DataColumnPeerFailure { error, .. } => {
                         debug!(?batch_id, error, "Block components coupling error");
-                        // Note: we don't fail the batch here because a `CouplingError` is
-                        // recoverable by requesting from other honest peers.
-                        let mut failed_columns = HashSet::new();
-                        let mut failed_peers = HashSet::new();
-                        for (column, peer) in faulty_peers {
-                            failed_columns.insert(*column);
-                            failed_peers.insert(*peer);
-                        }
-
-                        // Only retry if peer failure **and** retries haven't been exceeded
-                        if !*exceeded_retries {
-                            return self.retry_partial_batch(
-                                network,
-                                batch_id,
-                                request_id,
-                                failed_columns,
-                                failed_peers,
-                            );
-                        }
                     }
                     CouplingError::BlobPeerFailure(msg) => {
                         debug!(?batch_id, msg, "Blob peer failure");
@@ -705,7 +688,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
                 // Batches can be in `AwaitingDownload` state if there weren't good data column subnet
                 // peers to send the request to.
                 BatchState::AwaitingDownload => return Ok(ProcessResult::Successful),
-                BatchState::Failed | BatchState::Processing(_) => {
+                BatchState::Failed | BatchState::Processing(..) => {
                     // these are all inconsistent states:
                     // - Failed -> non recoverable batch. Chain should have been removed
                     // - Processing -> `self.current_processing_batch` is None
@@ -808,10 +791,10 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
                 BatchState::Downloading(..) => {}
                 BatchState::AwaitingDownload => return,
                 BatchState::Failed | BatchState::Poisoned => {
-                    crit!("batch indicates inconsistent chain state while advancing chain")
+                    crit!("batch indicates inconsistent chain state while advancing chain");
                 }
                 BatchState::AwaitingProcessing(..) => {}
-                BatchState::Processing(_) => {
+                BatchState::Processing(..) => {
                     debug!(batch = %id, %batch, "Advancing chain while processing a batch");
                     if let Some(processing_id) = self.current_processing_batch
                         && id >= processing_id
@@ -914,7 +897,6 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
                 request,
                 RangeRequestId::BackfillSync { batch_id },
                 &synced_peers,
-                &synced_peers, // All synced peers have imported up to the finalized slot so they must have their custody columns available
                 &failed_peers,
             ) {
                 Ok(request_id) => {
@@ -960,53 +942,6 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
             }
         }
 
-        Ok(())
-    }
-
-    /// Retries partial column requests within the batch by creating new requests for the failed columns.
-    pub fn retry_partial_batch(
-        &mut self,
-        network: &mut SyncNetworkContext<T>,
-        batch_id: BatchId,
-        id: Id,
-        failed_columns: HashSet<ColumnIndex>,
-        mut failed_peers: HashSet<PeerId>,
-    ) -> Result<(), BackFillError> {
-        if let Some(batch) = self.batches.get_mut(&batch_id) {
-            failed_peers.extend(&batch.failed_peers());
-            let req = batch.to_blocks_by_range_request().0;
-
-            let synced_peers = network
-                .network_globals()
-                .peers
-                .read()
-                .synced_peers_for_epoch(batch_id)
-                .cloned()
-                .collect::<HashSet<_>>();
-
-            match network.retry_columns_by_range(
-                id,
-                &synced_peers,
-                &failed_peers,
-                req,
-                &failed_columns,
-            ) {
-                Ok(_) => {
-                    debug!(
-                        ?batch_id,
-                        id, "Retried column requests from different peers"
-                    );
-                    return Ok(());
-                }
-                Err(e) => {
-                    debug!(?batch_id, id, e, "Failed to retry partial batch");
-                }
-            }
-        } else {
-            return Err(BackFillError::InvalidSyncState(
-                "Batch should exist to be retried".to_string(),
-            ));
-        }
         Ok(())
     }
 
@@ -1156,7 +1091,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
     /// not required.
     fn reset_start_epoch(&mut self) -> Result<(), ResetEpochError> {
         let anchor_info = self.beacon_chain.store.get_anchor_info();
-        if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot) {
+        if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot()) {
             Err(ResetEpochError::SyncCompleted)
         } else {
             self.current_start = anchor_info
@@ -1172,7 +1107,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
             // Check that the beacon chain agrees
             let anchor_info = self.beacon_chain.store.get_anchor_info();
             // Conditions that we have completed a backfill sync
-            if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot) {
+            if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot()) {
                 return true;
             } else {
                 error!("Backfill out of sync with beacon chain");
@@ -1186,7 +1121,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         start_epoch
             <= self
                 .beacon_chain
-                .genesis_backfill_slot
+                .genesis_backfill_slot()
                 .epoch(T::EthSpec::slots_per_epoch())
     }
 
@@ -1227,20 +1162,21 @@ mod tests {
     use beacon_chain::test_utils::BeaconChainHarness;
     use bls::Hash256;
     use lighthouse_network::{NetworkConfig, SyncInfo, SyncStatus};
+    use rand_08::RngCore;
     use rand_08::SeedableRng;
     use rand_08::prelude::StdRng;
-    use types::MinimalEthSpec;
+    use types::Spec;
 
     #[test]
     fn request_batches_should_not_loop_infinitely() {
-        let harness = BeaconChainHarness::builder(MinimalEthSpec)
+        let harness = BeaconChainHarness::builder(Spec::default())
             .default_spec()
             .deterministic_keypairs(8)
             .fresh_ephemeral_store()
             .build();
 
         let beacon_chain = harness.chain.clone();
-        let slots_per_epoch = MinimalEthSpec::slots_per_epoch();
+        let slots_per_epoch = Spec::slots_per_epoch();
 
         let network_globals = Arc::new(NetworkGlobals::new_test_globals(
             vec![],
@@ -1250,13 +1186,17 @@ mod tests {
 
         {
             let mut rng = StdRng::seed_from_u64(0xDEADBEEF0BAD5EEDu64);
+            let mut key_bytes = [0u8; 32];
+            rng.fill_bytes(&mut key_bytes);
             let peer_id = network_globals
                 .peers
                 .write()
                 .__add_connected_peer_with_custody_subnets(
                     true,
                     &beacon_chain.spec,
-                    k256::ecdsa::SigningKey::random(&mut rng).into(),
+                    enr::k256::ecdsa::SigningKey::from_slice(&key_bytes)
+                        .expect("32 bytes is a valid secp256k1 key")
+                        .into(),
                 );
 
             // Simulate finalized epoch and head being 2 epochs ahead

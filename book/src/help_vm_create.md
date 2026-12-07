@@ -121,8 +121,9 @@ Flags:
   -h, --help
           Prints help information
       --log-color [<log-color>]
-          Enables/Disables colors for logs in terminal. Set it to false to
-          disable colors. [default: true] [possible values: true, false]
+          Enables/Disables colors for logs in terminal. If not specified, colors
+          are enabled only when stdout is a terminal. [possible values: true,
+          false]
       --log-extra-info
           If present, show module,file,line in logs
       --logfile-color
@@ -144,6 +145,10 @@ Flags:
           is safely backed up.
       --stdin-inputs
           If present, read all user inputs from stdin instead of tty.
+
+compounding:
+      --compounding
+          If present, use the 0x02 withdrawal credentials prefix.
 ```
 
 <style> .content main {max-width:88%;} </style>

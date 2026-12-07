@@ -223,6 +223,29 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
         self.new_current_lookup(block_root, None, None, peer_source, &PeerType::Block, cx)
     }
 
+    /// Search the payload envelope of a known block. `peer_source` peers claim the payload for
+    /// `bid_block_hash` has been imported (e.g. via an `index == 1` attestation), so they can
+    /// serve this block's payload envelope and data columns.
+    ///
+    /// Returns true if the lookup is created or already exists
+    #[must_use = "only reference the new lookup if returns true"]
+    pub fn search_payload_envelope(
+        &mut self,
+        block_root: Hash256,
+        bid_block_hash: ExecutionBlockHash,
+        peer_source: &[PeerId],
+        cx: &mut SyncNetworkContext<T>,
+    ) -> bool {
+        self.new_current_lookup(
+            block_root,
+            None,
+            None,
+            peer_source,
+            &PeerType::PayloadEnvelope(bid_block_hash),
+            cx,
+        )
+    }
+
     /// A block or blob triggers the search of a parent.
     /// Check if this new lookup extends a bad chain:
     /// - Extending `child_block_root_trigger` would exceed the max depth
@@ -433,6 +456,7 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
     pub fn on_block_download_response(
         &mut self,
         id: SingleLookupReqId,
+        peer_id: PeerId,
         response: BlockDownloadResponse<T::EthSpec>,
         cx: &mut SyncNetworkContext<T>,
     ) {
@@ -440,7 +464,7 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
             debug!(?id, "Block returned for single block lookup not present");
             return;
         };
-        let result = lookup.on_block_download_response(id.req_id, response, cx);
+        let result = lookup.on_block_download_response(id.req_id, peer_id, response, cx);
         self.on_lookup_result(id.lookup_id, result, "block_download_response", cx);
     }
 
@@ -461,6 +485,7 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
     pub fn on_payload_download_response(
         &mut self,
         id: SingleLookupReqId,
+        peer_id: PeerId,
         response: PayloadDownloadResponse<T::EthSpec>,
         cx: &mut SyncNetworkContext<T>,
     ) {
@@ -471,7 +496,7 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
             );
             return;
         };
-        let result = lookup.on_payload_download_response(id.req_id, response, cx);
+        let result = lookup.on_payload_download_response(id.req_id, peer_id, response, cx);
         self.on_lookup_result(id.lookup_id, result, "payload_download_response", cx);
     }
 
@@ -543,6 +568,12 @@ impl<T: BeaconChainTypes> BlockLookups<T> {
             }
         };
         self.on_lookup_result(lookup_id, lookup_result, "processing_result", cx);
+    }
+
+    pub fn has_lookup_for_block(&self, block_root: Hash256) -> bool {
+        self.single_block_lookups
+            .values()
+            .any(|lookup| lookup.is_for_block(block_root))
     }
 
     pub fn has_any_awaiting_children(&self, block_root: Hash256) -> bool {

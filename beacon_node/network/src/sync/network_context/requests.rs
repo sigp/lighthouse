@@ -11,9 +11,7 @@ pub use blobs_by_range::BlobsByRangeRequestItems;
 pub use blocks_by_range::BlocksByRangeRequestItems;
 pub use blocks_by_root::{BlocksByRootRequestItems, BlocksByRootSingleRequest};
 pub use data_columns_by_range::DataColumnsByRangeRequestItems;
-pub use data_columns_by_root::{
-    DataColumnsByRootRequestItems, DataColumnsByRootSingleBlockRequest,
-};
+pub use data_columns_by_root::{DataColumnsByRootRequestItems, DataColumnsByRootRequestParams};
 pub use payload_envelopes_by_range::PayloadEnvelopesByRangeRequestItems;
 pub use payload_envelopes_by_root::{
     PayloadEnvelopesByRootRequestItems, PayloadEnvelopesByRootSingleRequest,
@@ -39,6 +37,7 @@ pub enum LookupVerifyError {
     UnrequestedIndex(u64),
     UnrequestedSlot(Slot),
     InvalidInclusionProof,
+    InvalidSlot(Hash256, Slot),
     DuplicatedData(Slot, u64),
     InternalError(String),
 }

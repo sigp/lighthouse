@@ -2,11 +2,7 @@ use crate::errors::BeaconChainError;
 use crate::{BeaconChainTypes, BeaconStore, metrics};
 use hashlink::lru_cache::LruCache;
 use parking_lot::{Mutex, RwLock};
-use safe_arith::SafeArith;
-use ssz::Decode;
 use std::sync::Arc;
-use store::DBColumn;
-use store::KeyValueStore;
 use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
@@ -180,12 +176,19 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
             }
         }
 
+        let finality_branch =
+            if maybe_finalized_block.is_none() && !cached_parts.finalized_block_root.is_zero() {
+                vec![Hash256::ZERO; cached_parts.finality_branch.len()]
+            } else {
+                cached_parts.finality_branch
+            };
+
         let new_light_client_update = LightClientUpdate::new(
             sync_aggregate,
             block_slot,
             cached_parts.next_sync_committee,
             cached_parts.next_sync_committee_branch,
-            cached_parts.finality_branch,
+            finality_branch,
             &attested_block,
             maybe_finalized_block.as_ref(),
             chain_spec,
@@ -266,41 +269,6 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         }
 
         Ok(None)
-    }
-
-    pub fn get_light_client_updates(
-        &self,
-        store: &BeaconStore<T>,
-        start_period: u64,
-        count: u64,
-        chain_spec: &ChainSpec,
-    ) -> Result<Vec<LightClientUpdate<T::EthSpec>>, BeaconChainError> {
-        let column = DBColumn::LightClientUpdate;
-        let mut light_client_updates = vec![];
-        for res in store
-            .hot_db
-            .iter_column_from::<Vec<u8>>(column, &start_period.to_le_bytes())
-        {
-            let (sync_committee_bytes, light_client_update_bytes) = res?;
-            let sync_committee_period = u64::from_ssz_bytes(&sync_committee_bytes)
-                .map_err(store::errors::Error::SszDecodeError)?;
-
-            if sync_committee_period >= start_period + count {
-                break;
-            }
-
-            let epoch = sync_committee_period
-                .safe_mul(chain_spec.epochs_per_sync_committee_period.into())?;
-
-            let fork_name = chain_spec.fork_name_at_epoch(epoch.into());
-
-            let light_client_update =
-                LightClientUpdate::from_ssz_bytes(&light_client_update_bytes, &fork_name)
-                    .map_err(store::errors::Error::SszDecodeError)?;
-
-            light_client_updates.push(light_client_update);
-        }
-        Ok(light_client_updates)
     }
 
     /// Retrieves prev block cached data from cache. If not present re-computes by retrieving the

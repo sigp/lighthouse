@@ -3,8 +3,7 @@
 
 use self::custody::{ActiveCustodyRequest, Error as CustodyRequestError};
 pub use self::requests::{
-    BlocksByRootSingleRequest, DataColumnsByRootSingleBlockRequest,
-    PayloadEnvelopesByRootSingleRequest,
+    BlocksByRootSingleRequest, DataColumnsByRootRequestParams, PayloadEnvelopesByRootSingleRequest,
 };
 use super::SyncMessage;
 use super::block_sidecar_coupling::RangeBlockComponentsRequest;
@@ -19,11 +18,11 @@ use crate::sync::batch::ByRangeRequestType;
 use crate::sync::block_lookups::{DownloadResult, SingleLookupId};
 use crate::sync::block_sidecar_coupling::CouplingError;
 use crate::sync::range_data_column_batch_request::RangeDataColumnBatchRequest;
-use beacon_chain::block_verification_types::LookupBlock;
-use beacon_chain::block_verification_types::{AsBlock, RangeSyncBlock};
+use beacon_chain::block_verification_types::{AsBlock, LookupBlock, RangeSyncBlock};
 use beacon_chain::{BeaconChain, BeaconChainTypes, BlockProcessStatus, EngineState};
 use custody::CustodyRequestResult;
 use fnv::FnvHashMap;
+use itertools::Itertools;
 use lighthouse_network::rpc::methods::{
     BlobsByRangeRequest, DataColumnsByRangeRequest, PayloadEnvelopesByRangeRequest,
 };
@@ -32,7 +31,7 @@ use lighthouse_network::rpc::{
 };
 pub use lighthouse_network::service::api_types::RangeRequestId;
 use lighthouse_network::service::api_types::{
-    AppRequestId, BlobsByRangeRequestId, BlocksByRangeRequestId, ComponentsByRangeRequestId,
+    BlobsByRangeRequestId, BlocksByRangeRequestId, ComponentsByRangeRequestId,
     CustodyBackFillBatchRequestId, CustodyBackfillBatchId, CustodyId, CustodyRequester,
     DataColumnsByRangeRequestId, DataColumnsByRangeRequester, DataColumnsByRootRequestId,
     DataColumnsByRootRequester, Id, PayloadEnvelopesByRangeRequestId, SingleLookupReqId,
@@ -48,7 +47,6 @@ use requests::{
 };
 #[cfg(test)]
 use slot_clock::SlotClock;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -75,9 +73,6 @@ macro_rules! new_range_request_span {
         )
     }};
 }
-
-/// Max retries for block components after which we fail the batch.
-pub const MAX_COLUMN_RETRIES: usize = 3;
 
 #[derive(Debug)]
 pub enum RpcEvent<T> {
@@ -277,15 +272,15 @@ pub enum RangeBlockComponent<E: EthSpec> {
     Block(
         BlocksByRangeRequestId,
         RpcResponseResult<Vec<Arc<SignedBeaconBlock<E>>>>,
+        PeerId,
     ),
     Blob(
         BlobsByRangeRequestId,
         RpcResponseResult<Vec<Arc<BlobSidecar<E>>>>,
     ),
-    CustodyColumns(
-        DataColumnsByRangeRequestId,
-        RpcResponseResult<Vec<Arc<DataColumnSidecar<E>>>>,
-    ),
+    /// Custody-by-root result for a whole range batch. Arrives after blocks and carries the
+    /// custody columns of every data-bearing block, fetched via a single ActiveCustodyRequest.
+    CustodyResult(CustodyByRootResult<E>, PeerGroup),
     PayloadEnvelope(
         PayloadEnvelopesByRangeRequestId,
         RpcResponseResult<Vec<Arc<SignedExecutionPayloadEnvelope<E>>>>,
@@ -455,88 +450,12 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             );
 
             let request = RequestType::Status(status_message.clone());
-            let app_request_id = AppRequestId::Router;
             let _ = self.send_network_msg(NetworkMessage::SendRequest {
                 peer_id,
                 request,
-                app_request_id,
+                sync_request_id: None,
             });
         }
-    }
-
-    /// Retries only the specified failed columns by requesting them again.
-    ///
-    /// Note: This function doesn't retry the whole batch, but retries specific requests within
-    /// the batch.
-    pub fn retry_columns_by_range(
-        &mut self,
-        id: Id,
-        peers: &HashSet<PeerId>,
-        peers_to_deprioritize: &HashSet<PeerId>,
-        request: BlocksByRangeRequest,
-        failed_columns: &HashSet<ColumnIndex>,
-    ) -> Result<(), String> {
-        let Some((requester, parent_request_span)) = self
-            .components_by_range_requests
-            .iter()
-            .find_map(|(key, value)| {
-                if key.id == id {
-                    Some((key.requester, value.request_span.clone()))
-                } else {
-                    None
-                }
-            })
-        else {
-            return Err("request id not present".to_string());
-        };
-
-        debug!(
-            ?failed_columns,
-            ?id,
-            ?requester,
-            "Retrying only failed column requests from other peers"
-        );
-
-        // Attempt to find all required custody peers to request the failed columns from
-        let columns_by_range_peers_to_request = self
-            .select_columns_by_range_peers_to_request(failed_columns, peers, peers_to_deprioritize)
-            .map_err(|e| format!("{:?}", e))?;
-
-        // Reuse the id for the request that received partially correct responses
-        let id = ComponentsByRangeRequestId { id, requester };
-
-        let data_column_requests = columns_by_range_peers_to_request
-            .into_iter()
-            .map(|(peer_id, columns)| {
-                self.send_data_columns_by_range_request(
-                    peer_id,
-                    DataColumnsByRangeRequest {
-                        start_slot: *request.start_slot(),
-                        count: *request.count(),
-                        columns,
-                    },
-                    DataColumnsByRangeRequester::ComponentsByRange(id),
-                    new_range_request_span!(
-                        self,
-                        "outgoing_columns_by_range_retry",
-                        parent_request_span.clone(),
-                        peer_id
-                    ),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{:?}", e))?;
-
-        // instead of creating a new `RangeBlockComponentsRequest`, we reinsert
-        // the new requests created for the failed requests
-        let Some(range_request) = self.components_by_range_requests.get_mut(&id) else {
-            return Err(
-                "retrying custody request for range request that does not exist".to_string(),
-            );
-        };
-
-        range_request.reinsert_failed_column_requests(data_column_requests)?;
-        Ok(())
     }
 
     /// A blocks by range request sent by the range sync algorithm
@@ -546,7 +465,6 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         request: BlocksByRangeRequest,
         requester: RangeRequestId,
         block_peers: &HashSet<PeerId>,
-        column_peers: &HashSet<PeerId>,
         peers_to_deprioritize: &HashSet<PeerId>,
     ) -> Result<Id, RpcRequestSendError> {
         let range_request_span = debug_span!(
@@ -554,7 +472,6 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             "lh_outgoing_range_request",
             range_req_id = %requester,
             block_peers = block_peers.len(),
-            column_peers = column_peers.len()
         );
         let _guard = range_request_span.clone().entered();
         let blocks_by_range_per_peer = ActiveRequestsPerPeer::new(&self.blocks_by_range_requests);
@@ -579,28 +496,6 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             // - Backfill sync: will pause waiting for more peers to join
             // - Forward sync: can never happen as the chain is dropped when removing the last peer.
             return Err(RpcRequestSendError::NoPeer(NoPeerError::BlockPeer));
-        };
-
-        // Attempt to find all required custody peers before sending any request or creating an ID
-        let columns_by_range_peers_to_request = if matches!(
-            batch_type,
-            ByRangeRequestType::BlocksAndColumns | ByRangeRequestType::BlocksAndEnvelopesAndColumns
-        ) {
-            let epoch = Slot::new(*request.start_slot()).epoch(T::EthSpec::slots_per_epoch());
-            let column_indexes = self
-                .chain
-                .custody_context
-                .sampling_columns_for_epoch(epoch)
-                .iter()
-                .cloned()
-                .collect();
-            Some(self.select_columns_by_range_peers_to_request(
-                &column_indexes,
-                column_peers,
-                peers_to_deprioritize,
-            )?)
-        } else {
-            None
         };
 
         // Create the overall components_by_range request ID before its individual components
@@ -640,30 +535,11 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             None
         };
 
-        let data_column_requests = columns_by_range_peers_to_request
-            .map(|columns_by_range_peers_to_request| {
-                columns_by_range_peers_to_request
-                    .into_iter()
-                    .map(|(peer_id, columns)| {
-                        self.send_data_columns_by_range_request(
-                            peer_id,
-                            DataColumnsByRangeRequest {
-                                start_slot: *request.start_slot(),
-                                count: *request.count(),
-                                columns,
-                            },
-                            DataColumnsByRangeRequester::ComponentsByRange(id),
-                            new_range_request_span!(
-                                self,
-                                "outgoing_columns_by_range",
-                                range_request_span.clone(),
-                                peer_id
-                            ),
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
+        // For Fulu+ batches, custody columns are fetched via custody-by-root after blocks arrive.
+        let expects_custody_columns = matches!(
+            batch_type,
+            ByRangeRequestType::BlocksAndColumns | ByRangeRequestType::BlocksAndEnvelopesAndColumns
+        );
 
         let payloads_req_id =
             if matches!(batch_type, ByRangeRequestType::BlocksAndEnvelopesAndColumns) {
@@ -688,19 +564,10 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 None
             };
 
-        let epoch = Slot::new(*request.start_slot()).epoch(T::EthSpec::slots_per_epoch());
         let info = RangeBlockComponentsRequest::new(
             blocks_req_id,
             blobs_req_id,
-            data_column_requests.map(|data_column_requests| {
-                (
-                    data_column_requests,
-                    self.chain
-                        .custody_context
-                        .sampling_columns_for_epoch(epoch)
-                        .to_vec(),
-                )
-            }),
+            expects_custody_columns,
             payloads_req_id,
             range_request_span,
         );
@@ -763,88 +630,74 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         Ok(columns_to_request_by_peer)
     }
 
-    /// Received a blocks by range or blobs by range response for a request that couples blocks '
-    /// and blobs.
+    /// Received a blocks by range, blobs by range, or custody-by-root response for a request
+    /// that couples blocks with their data. The coupling struct handles initiating custody-by-root
+    /// requests when blocks arrive.
+    #[allow(clippy::type_complexity)]
     pub fn range_block_component_response(
         &mut self,
         id: ComponentsByRangeRequestId,
         range_block_component: RangeBlockComponent<T::EthSpec>,
-    ) -> Option<Result<Vec<RangeSyncBlock<T::EthSpec>>, RpcResponseError>> {
-        let Entry::Occupied(mut entry) = self.components_by_range_requests.entry(id) else {
-            metrics::inc_counter_vec(&metrics::SYNC_UNKNOWN_NETWORK_REQUESTS, &["range_blocks"]);
-            return None;
-        };
+    ) -> Option<Result<(PeerId, Vec<RangeSyncBlock<T::EthSpec>>), RpcResponseError>> {
+        // Remove from map to allow passing &mut self to continue_requests
+        let mut request = self.components_by_range_requests.remove(&id)?;
 
-        if let Err(e) = {
-            let request = entry.get_mut();
-            match range_block_component {
-                RangeBlockComponent::Block(req_id, resp) => resp.and_then(|blocks| {
-                    request.add_blocks(req_id, blocks).map_err(|e| {
+        // Add the incoming component
+        let add_result = match range_block_component {
+            RangeBlockComponent::Block(req_id, resp, peer_id) => resp.and_then(|blocks| {
+                request.add_blocks(req_id, blocks, peer_id).map_err(|e| {
+                    RpcResponseError::BlockComponentCouplingError(CouplingError::InternalError(e))
+                })?;
+                // Record the peer that provided the blocks for batch attribution.
+                Ok(())
+            }),
+            RangeBlockComponent::Blob(req_id, resp) => resp.and_then(|blobs| {
+                request.add_blobs(req_id, blobs).map_err(|e| {
+                    RpcResponseError::BlockComponentCouplingError(CouplingError::InternalError(e))
+                })
+            }),
+            RangeBlockComponent::CustodyResult(resp, peer_group) => resp.and_then(|dl| {
+                request
+                    .add_custody_columns(dl.value, peer_group)
+                    .map_err(|e| {
                         RpcResponseError::BlockComponentCouplingError(CouplingError::InternalError(
                             e,
                         ))
                     })
-                }),
-                RangeBlockComponent::Blob(req_id, resp) => resp.and_then(|blobs| {
-                    request.add_blobs(req_id, blobs).map_err(|e| {
+            }),
+            RangeBlockComponent::PayloadEnvelope(req_id, resp) => resp.and_then(|envelopes| {
+                request
+                    .add_payload_envelopes(req_id, envelopes)
+                    .map_err(|e| {
                         RpcResponseError::BlockComponentCouplingError(CouplingError::InternalError(
                             e,
                         ))
                     })
-                }),
-                RangeBlockComponent::CustodyColumns(req_id, resp) => {
-                    resp.and_then(|custody_columns| {
-                        request
-                            .add_custody_columns(req_id, custody_columns)
-                            .map_err(|e| {
-                                RpcResponseError::BlockComponentCouplingError(
-                                    CouplingError::InternalError(e),
-                                )
-                            })
-                    })
-                }
-                RangeBlockComponent::PayloadEnvelope(req_id, resp) => resp.and_then(|envelopes| {
-                    request
-                        .add_payload_envelopes(req_id, envelopes)
-                        .map_err(|e| {
-                            RpcResponseError::BlockComponentCouplingError(
-                                CouplingError::InternalError(e),
-                            )
-                        })
-                }),
-            }
-        } {
-            entry.remove();
+            }),
+        };
+        if let Err(e) = add_result {
             return Some(Err(e));
         }
 
-        let range_req = entry.get_mut();
-        if let Some(blocks_result) =
-            range_req.responses(&self.chain.custody_context, self.chain.spec.clone())
+        // Let the coupling struct initiate any follow-up requests (custody-by-root)
+        if let Err(e) = request.continue_requests(id, self) {
+            return Some(Err(RpcResponseError::BlockComponentCouplingError(
+                CouplingError::InternalError(e),
+            )));
+        }
+
+        // Check if all components have arrived
+        if let Some((blocks_result, block_peer)) =
+            request.responses(&self.chain.custody_context, self.chain.spec.clone())
         {
-            if let Err(CouplingError::DataColumnPeerFailure {
-                error,
-                faulty_peers: _,
-                exceeded_retries,
-            }) = &blocks_result
-            {
-                // Remove the entry if it's a peer failure **and** retry counter is exceeded
-                if *exceeded_retries {
-                    debug!(
-                        entry=?entry.key(),
-                        msg = error,
-                        "Request exceeded max retries, failing batch"
-                    );
-                    entry.remove();
-                };
-            } else {
-                // also remove the entry only if it coupled successfully
-                // or if it isn't a column peer failure.
-                entry.remove();
-            }
-            // If the request is finished, dequeue everything
-            Some(blocks_result.map_err(RpcResponseError::BlockComponentCouplingError))
+            Some(
+                blocks_result
+                    .map(|blocks| (block_peer, blocks))
+                    .map_err(RpcResponseError::BlockComponentCouplingError),
+            )
         } else {
+            // Re-insert — still waiting for more components
+            self.components_by_range_requests.insert(id, request);
             None
         }
     }
@@ -857,6 +710,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         &mut self,
         lookup_id: SingleLookupId,
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
+        peers_to_deprioritize: &HashSet<PeerId>,
         block_root: Hash256,
     ) -> Result<LookupRequestResult<Arc<SignedBeaconBlock<T::EthSpec>>>, RpcRequestSendError> {
         let blocks_by_root_per_peer = ActiveRequestsPerPeer::new(&self.blocks_by_root_requests);
@@ -865,6 +719,8 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .iter()
             .map(|peer| {
                 (
+                    // De-prioritize peers that have already failed this request
+                    peers_to_deprioritize.contains(peer),
                     // Strictly de-prioritize peers already at the per-protocol concurrency limit
                     blocks_by_root_per_peer.at_concurrency_limit(peer),
                     // Random factor to break ties, otherwise the PeerID breaks ties
@@ -873,7 +729,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 )
             })
             .min()
-            .map(|(_, _, peer)| *peer)
+            .map(|(_, _, _, peer)| *peer)
         else {
             // Allow lookup to not have any peers and do nothing. This is an optimization to not
             // lose progress of lookups created from a block with unknown parent before we receive
@@ -928,7 +784,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: network_request,
-                app_request_id: AppRequestId::Sync(SyncRequestId::SingleBlock { id }),
+                sync_request_id: Some(SyncRequestId::SingleBlock { id }),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -963,6 +819,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         &mut self,
         lookup_id: SingleLookupId,
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
+        peers_to_deprioritize: &HashSet<PeerId>,
         block_root: Hash256,
     ) -> Result<
         LookupRequestResult<Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>>,
@@ -986,6 +843,8 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .iter()
             .map(|peer| {
                 (
+                    // De-prioritize peers that have already failed this request
+                    peers_to_deprioritize.contains(peer),
                     // Strictly de-prioritize peers already at the per-protocol concurrency limit
                     payload_envelopes_by_root_per_peer.at_concurrency_limit(peer),
                     rand::random::<u32>(),
@@ -993,7 +852,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 )
             })
             .min()
-            .map(|(_, _, peer)| *peer)
+            .map(|(_, _, _, peer)| *peer)
         else {
             return Ok(LookupRequestResult::Pending("no peers"));
         };
@@ -1015,7 +874,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: network_request,
-                app_request_id: AppRequestId::Sync(SyncRequestId::SinglePayloadEnvelope { id }),
+                sync_request_id: Some(SyncRequestId::SinglePayloadEnvelope { id }),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1039,12 +898,13 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
 
         Ok(LookupRequestResult::RequestSent(id.req_id))
     }
-    /// Request to send a single `data_columns_by_root` request to the network.
+    /// Request to send a `data_columns_by_root` request to the network. The request may cover the
+    /// custody columns of one or more block roots.
     pub fn data_column_lookup_request(
         &mut self,
         requester: DataColumnsByRootRequester,
         peer_id: PeerId,
-        request: DataColumnsByRootSingleBlockRequest,
+        request: DataColumnsByRootRequestParams,
         expect_max_responses: bool,
     ) -> Result<LookupRequestResult<(), DataColumnsByRootRequestId>, &'static str> {
         let id = DataColumnsByRootRequestId {
@@ -1060,12 +920,12 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                     &self.chain.spec,
                 )?,
             ),
-            app_request_id: AppRequestId::Sync(SyncRequestId::DataColumnsByRoot(id)),
+            sync_request_id: Some(SyncRequestId::DataColumnsByRoot(id)),
         })?;
 
         debug!(
             method = "DataColumnsByRoot",
-            block_root = ?request.block_root,
+            block_roots = ?request.blocks.iter().map(|(root, _)| root).collect::<Vec<_>>(),
             indices = ?request.indices,
             peer = %peer_id,
             %id,
@@ -1089,11 +949,16 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     /// any request to the network if no columns have to be fetched based on the import state of the
     /// node. A custody request is a "super request" that may trigger 0 or more `data_columns_by_root`
     /// requests.
+    ///
+    /// A single request may span multiple `blocks`; callers must ensure all of them are within the
+    /// same epoch. When `ignore_cache` is true, the DA checker cache is not consulted and all
+    /// custody columns are fetched. This is used by range sync where blocks are historical and
+    /// won't have gossip-imported columns in the cache.
     pub fn custody_lookup_request(
         &mut self,
-        lookup_id: SingleLookupId,
-        block_root: Hash256,
-        block_slot: Slot,
+        requester: CustodyRequester,
+        blocks: &[(Hash256, Slot)],
+        ignore_cache: bool,
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
     ) -> Result<LookupRequestResult<DataColumnSidecarList<T::EthSpec>>, RpcRequestSendError> {
         // Code below will issue column requests even if `lookup_peers` is empty. This is not okay,
@@ -1103,16 +968,42 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             return Ok(LookupRequestResult::Pending("no peers"));
         }
 
-        let custody_indexes_imported = self
-            .chain
-            .cached_data_column_indexes(&block_root, block_slot)
-            .unwrap_or_default();
+        let epoch = match blocks
+            .iter()
+            .map(|(_, slot)| slot.epoch(T::EthSpec::slots_per_epoch()))
+            .all_equal_value()
+        {
+            Ok(epoch) => epoch,
+            Err(None) => {
+                // No blocks, do not issue any request
+                return Ok(LookupRequestResult::NoRequestNeeded(
+                    "no blocks to fetch",
+                    vec![],
+                ));
+            }
+            Err(Some((epoch, other_epoch))) => {
+                return Err(RpcRequestSendError::InternalError(format!(
+                    "Custody request spans multiple epochs: {epoch} and {other_epoch}"
+                )));
+            }
+        };
 
-        // Include only the blob indexes not yet imported (received through gossip)
+        let custody_indexes_imported = if ignore_cache {
+            Default::default()
+        } else {
+            blocks
+                .first()
+                .and_then(|(block_root, _)| {
+                    self.chain.cached_data_column_indexes(block_root, epoch)
+                })
+                .unwrap_or_default()
+        };
+
+        // Include only the column indexes not yet imported (received through gossip)
         let mut custody_indexes_to_fetch = self
             .chain
             .custody_context
-            .sampling_columns_for_epoch(block_slot.epoch(T::EthSpec::slots_per_epoch()))
+            .sampling_columns_for_epoch(epoch)
             .iter()
             .copied()
             .filter(|index| !custody_indexes_imported.contains(index))
@@ -1127,22 +1018,23 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             ));
         }
 
-        let id = SingleLookupReqId {
-            lookup_id,
-            req_id: self.next_id(),
-        };
-
         debug!(
-            ?block_root,
+            blocks = blocks.len(),
             indices = ?custody_indexes_to_fetch,
-            %id,
+            %requester,
             "Starting custody columns request"
         );
 
-        let requester = CustodyRequester(id);
+        // Extract the caller-allocated req_id before continue_requests() increments
+        // self.request_id internally. For single lookups, the caller stores this req_id in
+        // State::Downloading and later matches it against response req_ids.
+        let caller_req_id = match &requester {
+            CustodyRequester::SingleLookup(id) => id.req_id,
+            CustodyRequester::RangeSync(id) => id.id,
+        };
+
         let mut request = ActiveCustodyRequest::new(
-            block_root,
-            block_slot,
+            blocks.to_vec(),
             CustodyId { requester },
             &custody_indexes_to_fetch,
             lookup_peers,
@@ -1155,7 +1047,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 // created cannot return data immediately, it must send some request to the network
                 // first. And there must exist some request, `custody_indexes_to_fetch` is not empty.
                 self.custody_by_root_requests.insert(requester, request);
-                Ok(LookupRequestResult::RequestSent(id.req_id))
+                Ok(LookupRequestResult::RequestSent(caller_req_id))
             }
             Err(e) => Err(match e {
                 CustodyRequestError::NoPeer(column_index) => {
@@ -1194,7 +1086,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: RequestType::BlocksByRange(request.clone().into()),
-                app_request_id: AppRequestId::Sync(SyncRequestId::BlocksByRange(id)),
+                sync_request_id: Some(SyncRequestId::BlocksByRange(id)),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1237,7 +1129,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: RequestType::BlobsByRange(request.clone()),
-                app_request_id: AppRequestId::Sync(SyncRequestId::BlobsByRange(id)),
+                sync_request_id: Some(SyncRequestId::BlobsByRange(id)),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1280,9 +1172,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         self.send_network_msg(NetworkMessage::SendRequest {
             peer_id,
             request: RequestType::DataColumnsByRange(request.clone()),
-            app_request_id: AppRequestId::Sync(SyncRequestId::DataColumnsByRange(id)),
+            sync_request_id: Some(SyncRequestId::DataColumnsByRange(id)),
         })
         .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
+
+        metrics::observe(
+            &metrics::SYNC_DATA_COLUMNS_BY_RANGE_REQUEST_COLUMNS,
+            request.columns.len() as f64,
+        );
 
         debug!(
             method = "DataColumnsByRange",
@@ -1321,7 +1218,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         self.send_network_msg(NetworkMessage::SendRequest {
             peer_id,
             request: RequestType::PayloadEnvelopesByRange(request.clone()),
-            app_request_id: AppRequestId::Sync(SyncRequestId::PayloadEnvelopesByRange(id)),
+            sync_request_id: Some(SyncRequestId::PayloadEnvelopesByRange(id)),
         })
         .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1640,6 +1537,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     pub fn send_block_for_processing(
         &self,
         id: Id,
+        peer_id: PeerId,
         block_root: Hash256,
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
     ) -> Result<(), SendErrorProcessor> {
@@ -1647,13 +1545,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .beacon_processor_if_enabled()
             .ok_or(SendErrorProcessor::ProcessorNotAvailable)?;
 
-        let lookup_block = LookupBlock::new(block);
+        let lookup_block = LookupBlock::new(block_root, block);
 
         debug!(block = ?block_root, block_slot = %lookup_block.slot(), id, "Sending block for processing");
         // Lookup sync event safety: If `beacon_processor.send_rpc_beacon_block` returns Ok() sync
         // must receive a single `SyncMessage::BlockComponentProcessed` with this process type
         beacon_processor
             .send_lookup_beacon_block(
+                peer_id,
                 block_root,
                 lookup_block,
                 BlockProcessType::SingleBlock { id },
@@ -1731,21 +1630,12 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         peers_to_deprioritize: &HashSet<PeerId>,
     ) -> Result<CustodyBackFillBatchRequestId, RpcRequestSendError> {
         // Attempt to find all required custody peers before sending any request or creating an ID
-        let columns_by_range_peers_to_request = {
-            let column_indexes = self
-                .chain
-                .custody_context
-                .sampling_columns_for_epoch(batch_id.epoch)
-                .iter()
-                .cloned()
-                .collect();
-
-            self.select_columns_by_range_peers_to_request(
-                &column_indexes,
-                peers,
-                peers_to_deprioritize,
-            )?
-        };
+        let column_indexes: HashSet<ColumnIndex> = request.columns.iter().copied().collect();
+        let columns_by_range_peers_to_request = self.select_columns_by_range_peers_to_request(
+            &column_indexes,
+            peers,
+            peers_to_deprioritize,
+        )?;
 
         // Create the overall `custody_by_range` request id
         let id = CustodyBackFillBatchRequestId {
@@ -1754,17 +1644,20 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         };
 
         let result = columns_by_range_peers_to_request
-            .keys()
-            .filter_map(|peer_id| {
+            .into_iter()
+            .map(|(peer_id, columns)| {
                 self.send_data_columns_by_range_request(
-                    *peer_id,
-                    request.clone(),
+                    peer_id,
+                    DataColumnsByRangeRequest {
+                        start_slot: request.start_slot,
+                        count: request.count,
+                        columns,
+                    },
                     DataColumnsByRangeRequester::CustodyBackfillSync(id),
                     Span::none(),
                 )
-                .ok()
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let range_data_column_batch_request =
             RangeDataColumnBatchRequest::new(result, self.chain.clone(), batch_id.epoch);
@@ -1786,9 +1679,10 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         req_id: DataColumnsByRangeRequestId,
         data_columns: RpcResponseResult<DataColumnSidecarList<T::EthSpec>>,
     ) -> Option<Result<DataColumnSidecarList<T::EthSpec>, RpcResponseError>> {
-        let Entry::Occupied(mut entry) = self
+        // Remove first so a failed request is not left in the map.
+        let Some(mut request) = self
             .custody_backfill_data_column_batch_requests
-            .entry(custody_sync_request_id)
+            .remove(&custody_sync_request_id)
         else {
             metrics::inc_counter_vec(
                 &metrics::SYNC_UNKNOWN_NETWORK_REQUESTS,
@@ -1797,33 +1691,46 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             return None;
         };
 
-        if let Err(e) = {
-            let request = entry.get_mut();
-            data_columns.and_then(|data_columns| {
-                request
-                    .add_custody_columns(req_id, data_columns.clone())
-                    .map_err(|e| {
-                        RpcResponseError::BlockComponentCouplingError(CouplingError::InternalError(
-                            e,
-                        ))
-                    })
-            })
-        } {
-            entry.remove();
+        if let Err(e) = data_columns.and_then(|data_columns| {
+            request
+                .add_custody_columns(req_id, data_columns)
+                .map_err(|e| {
+                    RpcResponseError::BlockComponentCouplingError(CouplingError::InternalError(e))
+                })
+        }) {
             return Some(Err(e));
         }
 
-        if let Some(data_column_result) = entry.get_mut().responses() {
-            if data_column_result.is_ok() {
-                // remove the entry only if it coupled successfully with
-                // no errors
-                entry.remove();
+        match request.responses() {
+            Some(data_column_result) => {
+                Some(data_column_result.map_err(RpcResponseError::BlockComponentCouplingError))
             }
-            // If the request is finished, dequeue everything
-            Some(data_column_result.map_err(RpcResponseError::BlockComponentCouplingError))
-        } else {
-            None
+            None => {
+                self.custody_backfill_data_column_batch_requests
+                    .insert(custody_sync_request_id, request);
+                None
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custody_backfill_batch_request_count(&self) -> usize {
+        self.custody_backfill_data_column_batch_requests.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_custody_backfill_entry(
+        &mut self,
+        batch_req_id: CustodyBackFillBatchRequestId,
+        requests: Vec<(DataColumnsByRangeRequestId, Vec<ColumnIndex>)>,
+    ) {
+        let request = RangeDataColumnBatchRequest::new(
+            requests,
+            self.chain.clone(),
+            batch_req_id.batch_id.epoch,
+        );
+        self.custody_backfill_data_column_batch_requests
+            .insert(batch_req_id, request);
     }
 
     pub(crate) fn register_metrics(&self) {

@@ -388,7 +388,9 @@ impl<E: EthSpec> TryFrom<SigVerifiedOp<AttesterSlashing<E>, E>>
                 verified_against: slashing.verified_against,
                 _phantom: PhantomData,
             }),
-            AttesterSlashing::Electra(_) => Err("non-base attester slashing".to_string()),
+            AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => {
+                Err("non-base attester slashing".to_string())
+            }
         }
     }
 }
@@ -422,9 +424,9 @@ impl TransformPersist for SignedBlsToExecutionChange {
 #[cfg(all(test, not(debug_assertions)))]
 mod test {
     use super::*;
-    use types::MainnetEthSpec;
+    use types::Spec;
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     fn roundtrip_test<'a, T>()
     where

@@ -25,6 +25,8 @@ excluded_paths = [
     # Intentionally omitted, as per https://github.com/sigp/lighthouse/issues/1835
     "tests/.*/.*/ssz_static/Eth1Block/",
     "tests/.*/.*/ssz_static/PowBlock/",
+    # Lighthouse's Engine API NewPayloadRequest is not an SSZ container.
+    "tests/[^/]+/[^/]+/ssz_static/NewPayloadRequest/",
     # We no longer implement merge logic.
     "tests/.*/bellatrix/fork_choice/on_merge_block",
     # Light client sync is not implemented
@@ -49,46 +51,60 @@ excluded_paths = [
     "tests/.*/eip7805",
     # Heze fork is not implemented
     "tests/.*/heze/.*",
+    # Every case has a config.yaml since v1.7.0-beta.5, only some handlers apply it.
+    "tests/.*/config\\.yaml",
     # Ignore MatrixEntry SSZ tests for now.
     "tests/.*/.*/ssz_static/MatrixEntry/.*",
     # TODO: partial data column not implemented yet
     "tests/.*/.*/ssz_static/PartialDataColumn.*/.*",
-    # TODO(gloas): Ignore Gloas light client stuff for now
-    "tests/.*/gloas/ssz_static/LightClient.*/.*",
-    "tests/.*/gloas/light_client",
     # Execution payload header is irrelevant after Gloas, this type will probably be deleted.
     "tests/.*/gloas/ssz_static/ExecutionPayloadHeader/.*",
     # ForkChoiceNode is internal to fork choice and probably doesn't need SSZ tests.
     "tests/.*/gloas/ssz_static/ForkChoiceNode/.*",
-    # EIP-7916 is still in draft and hasn't been implemented yet https://eips.ethereum.org/EIPS/eip-7916
-    "tests/general/phase0/ssz_generic/progressive_bitlist",
-    "tests/general/phase0/ssz_generic/basic_progressive_list",
-    "tests/general/phase0/ssz_generic/containers/.*/ProgressiveBitsStruct.*",
-    "tests/general/phase0/ssz_generic/containers/.*/ProgressiveTestStruct.*",
-    "tests/general/phase0/ssz_generic/progressive_containers/.*",
-    "tests/general/phase0/ssz_generic/compatible_unions/.*",
-    # Ignore full epoch tests for now (just test the sub-transitions).
-    "tests/.*/.*/epoch_processing/.*/pre_epoch.ssz_snappy",
-    "tests/.*/.*/epoch_processing/.*/post_epoch.ssz_snappy",
     # Ignore KZG tests that target internal kzg library functions
     "tests/.*/compute_verify_cell_kzg_proof_batch_challenge/.*",
     "tests/.*/compute_challenge/.*",
     # We don't need these manifest files at the moment.
     "tests/.*/manifest.yaml",
-    # TODO: Remaining gossip validation topics not yet implemented
-    "tests/.*/.*/networking/gossip_beacon_block/.*",
-    "tests/.*/.*/networking/gossip_beacon_attestation/.*",
-    "tests/.*/.*/networking/gossip_beacon_aggregate_and_proof/.*",
-    "tests/.*/.*/networking/gossip_voluntary_exit/.*",
-    "tests/.*/.*/networking/gossip_bls_to_execution_change/.*",
-    "tests/.*/.*/networking/gossip_sync_committee_message/.*",
-    "tests/.*/.*/networking/gossip_sync_committee_contribution_and_proof/.*",
+    # These cases return SkippedKnownFailure before their fixture files are loaded. Keep these
+    # synchronized with IGNORED_BEACON_BLOCK_CASES in gossip_validation.rs, where the per-case
+    # rationale is documented.
+    "tests/.*/.*/networking/gossip_beacon_block/.*/gossip_beacon_block__ignore_parent_consensus_failed_execution_known/.*",
+    "tests/.*/.*/networking/gossip_beacon_block/.*/gossip_beacon_block__reject_parent_consensus_failed_execution_not_verified/.*",
+    "tests/.*/.*/networking/gossip_beacon_block/.*/gossip_beacon_block__reject_parent_failed_validation/.*",
+    # Gossip validation tests target the latest stable fork and Gloas.
+    "tests/.*/(phase0|altair|bellatrix|capella|deneb|electra)/networking/gossip_beacon_attestation/.*",
+    "tests/.*/(phase0|altair|bellatrix|capella|deneb|electra)/networking/gossip_beacon_aggregate_and_proof/.*",
+    "tests/.*/(phase0|altair|bellatrix|capella|deneb|electra)/networking/gossip_voluntary_exit/.*",
+    "tests/.*/(phase0|altair|bellatrix|capella|deneb|electra)/networking/gossip_bls_to_execution_change/.*",
+    "tests/.*/(phase0|altair|bellatrix|capella|deneb|electra)/networking/gossip_sync_committee_message/.*",
+    "tests/.*/(phase0|altair|bellatrix|capella|deneb|electra)/networking/gossip_sync_committee_contribution_and_proof/.*",
+    # Lighthouse does not retain consensus-invalid blocks, and its attestation past-tolerance is
+    # exclusive at the epoch window disparity edge. Keep these patterns synchronized with
+    # GossipValidation::has_known_harness_limitation.
+    "tests/.*/(fulu|gloas)/networking/gossip_(beacon_attestation|beacon_aggregate_and_proof)/.*/gossip_.*__accepts_(first|last)_slot_when_epoch_window_closes/.*",
+    "tests/.*/(fulu|gloas)/networking/gossip_(beacon_attestation|beacon_aggregate_and_proof)/.*/gossip_.*__reject_block_failed_validation/.*",
+    # Advancing the parent state across an epoch for every gossip bid would put epoch processing
+    # on the gossip hot path. Keep synchronized with IGNORED_EXECUTION_PAYLOAD_BID_CASES.
+    "tests/.*/gloas/networking/gossip_execution_payload_bid/.*/gossip_execution_payload_bid__valid_requires_state_advanced_across_epoch/.*",
+    # Gloas execution payload envelope cases with production-harness limitations. Keep these
+    # synchronized with IGNORED_EXECUTION_PAYLOAD_ENVELOPE_CASES.
+    "tests/.*/gloas/networking/gossip_execution_payload_envelope/.*/gossip_execution_payload_envelope__reject_block_failed_validation/.*",
+    # Lighthouse cannot distinguish a consensus-invalid block from an unseen block when
+    # validating payload attestations. Keep this synchronized with
+    # IGNORED_PAYLOAD_ATTESTATION_CASES.
+    "tests/.*/gloas/networking/gossip_payload_attestation_message/.*/gossip_payload_attestation_message__reject_block_failed_validation/.*",
+    # Fulu partial data column cases with production-harness limitations. Keep synchronized with
+    # IGNORED_PARTIAL_DATA_COLUMN_CASES.
+    "tests/.*/fulu/networking/gossip_partial_data_column_sidecar/.*/gossip_partial_data_column_sidecar__(reject_parent_failed_validation|ignore_cells_with_cached_header_future_slot|ignore_cells_with_cached_header_not_later_than_finalized_slot|reject_non_ancestor_finalized_checkpoint)/.*",
     "tests/.*/.*/networking/gossip_blob_sidecar/.*",
-    "tests/.*/.*/networking/gossip_data_column_sidecar/.*",
-    "tests/.*/.*/networking/gossip_partial_data_column_sidecar/.*",
-    # TODO: fast confirmation rule not merged yet
-    "tests/.*/.*/fast_confirmation",
+    # Data column cases with production-harness limitations. Keep synchronized with
+    # IGNORED_DATA_COLUMN_CASES.
+    "tests/.*/(fulu|gloas)/networking/gossip_data_column_sidecar/.*/gossip_data_column_sidecar__(reject_block_failed_validation|reject_parent_failed_validation|reject_non_ancestor_finalized_checkpoint)/.*",
 ]
+
+# Extra arguments are ignored paths. Useful for skipping another preset's vectors.
+excluded_paths += sys.argv[3:]
 
 
 def normalize_path(path):

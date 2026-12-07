@@ -2,6 +2,7 @@
 //! sync committee contributions if we've already seen them.
 
 use crate::sync_committee_verification::SyncCommitteeData;
+use ssz::ProgressiveBitList;
 use ssz_types::{BitList, BitVector};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -98,7 +99,8 @@ pub trait SubsetItem {
     /// The item that is stored for later comparison with new incoming aggregate items.
     type Item;
 
-    /// Returns `true` if `self` is a non-strict subset of `other` and `false` otherwise.
+    /// Returns `true` if `self` is a non-strict subset of `other` and `false` otherwise. Items of
+    /// different lengths are never subsets of each other.
     fn is_subset(&self, other: &Self::Item) -> bool;
 
     /// Returns `true` if `self` is a non-strict superset of `other` and `false` otherwise.
@@ -113,6 +115,14 @@ pub trait SubsetItem {
     fn root(&self) -> Result<Hash256, Error>;
 }
 
+/// Convert a progressive aggregation bitfield (Gloas, EIP-7916) to a bounded `BitList` for subset
+/// comparison. Valid Gloas attestations have at most `MaxValidatorsPerSlot` aggregation bits.
+fn progressive_bits_to_bitlist<E: EthSpec>(
+    bits: &ProgressiveBitList,
+) -> Result<BitList<E::MaxValidatorsPerSlot>, ssz::BitfieldError> {
+    BitList::from_bytes(bits.clone().into_bytes())
+}
+
 impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
     type Item = BitList<E::MaxValidatorsPerSlot>;
     fn is_subset(&self, other: &Self::Item) -> bool {
@@ -123,7 +133,18 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 }
                 false
             }
-            Self::Electra(att) => att.aggregation_bits.is_subset(other),
+            Self::Electra(att) => {
+                att.aggregation_bits.len() == other.len() && att.aggregation_bits.is_subset(other)
+            }
+            Self::Gloas(att) => {
+                if let Ok(aggregation_bits) =
+                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
+                {
+                    return aggregation_bits.len() == other.len()
+                        && aggregation_bits.is_subset(other);
+                }
+                false
+            }
         }
     }
 
@@ -135,7 +156,18 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 }
                 false
             }
-            Self::Electra(att) => other.is_subset(&att.aggregation_bits),
+            Self::Electra(att) => {
+                att.aggregation_bits.len() == other.len() && other.is_subset(&att.aggregation_bits)
+            }
+            Self::Gloas(att) => {
+                if let Ok(aggregation_bits) =
+                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
+                {
+                    return aggregation_bits.len() == other.len()
+                        && other.is_subset(&aggregation_bits);
+                }
+                false
+            }
         }
     }
 
@@ -146,6 +178,8 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 .extend_aggregation_bits()
                 .map_err(|_| Error::GetItemError),
             Self::Electra(att) => Ok(att.aggregation_bits.clone()),
+            Self::Gloas(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
+                .map_err(|_| Error::GetItemError),
         }
     }
 
@@ -476,7 +510,7 @@ mod tests {
     use fixed_bytes::FixedBytesExtended;
     use types::{AttestationBase, Hash256, test_utils::test_arbitrary_instance};
 
-    type E = types::MainnetEthSpec;
+    type E = types::Spec;
 
     fn get_attestation(slot: Slot, beacon_block_root: u64) -> Attestation<E> {
         let a: AttestationBase<E> = test_arbitrary_instance();

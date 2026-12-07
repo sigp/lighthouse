@@ -37,10 +37,13 @@ Options:
           Specifies the verbosity level used when emitting logs to the terminal.
           [default: info] [possible values: info, debug, trace, warn, error]
       --gas-limit <INTEGER>
-          The gas limit to be used in all builder proposals for all validators
-          managed by this validator client. Note this will not necessarily be
-          used if the gas limit set here moves too far from the previous block's
-          gas limit. [default: 60000000]
+          The gas limit for all validators managed by this validator client.
+          pre-Gloas, it is sent to builders in the validator registration.
+          post-Gloas, it is the target_gas_limit in proposer preferences. If
+          this value is not set, the gas limit schedule from the network config
+          is used, falling back to a default of 60,000,000. Note this will not
+          necessarily be used if the gas limit set here moves too far from the
+          previous block's gas limit.
       --genesis-state-url <URL>
           A URL of a beacon-API compatible server from which to download the
           genesis state. Checkpoint sync server URLs can generally be used with
@@ -104,11 +107,11 @@ Options:
       --monitoring-endpoint <ADDRESS>
           Enables the monitoring service for sending system metrics to a remote
           endpoint. This can be used to monitor your setup on certain services
-          (e.g. beaconcha.in). This flag sets the endpoint where the beacon node
-          metrics will be sent. Note: This will send information to a remote
-          sever which may identify and associate your validators, IP address and
-          other personal information. Always use a HTTPS connection and never
-          provide an untrusted URL.
+          (e.g. beaconcha.in). This flag sets the endpoint where the validator
+          client metrics will be sent. Note: This will send information to a
+          remote sever which may identify and associate your validators, IP
+          address and other personal information. Always use a HTTPS connection
+          and never provide an untrusted URL.
       --monitoring-endpoint-period <SECONDS>
           Defines how many seconds to wait between each message sent to the
           monitoring-endpoint. [default: 60]
@@ -186,11 +189,11 @@ Flags:
           validators-dir. Validators will need to be manually added to the
           validator_definitions.yml file.
       --disable-beacon-head-monitor
-          Disable the beacon head monitor which tries to attest as soon as any
-          of the configured beacon nodes sends a head event. Leaving the service
-          enabled is recommended, but disabling it can lead to reduced bandwidth
-          and more predictable usage of the primary beacon node (rather than the
-          fastest BN).
+          Disable the beacon head monitor which triggers attestations and sync
+          committee messages when a configured beacon node sends a head event.
+          Leaving it enabled is recommended, but disabling it can lead to
+          reduced bandwidth and more predictable usage of the primary beacon
+          node (rather than the fastest BN).
       --disable-latency-measurement-service
           Disables the service that periodically attempts to measure latency to
           BNs.
@@ -200,6 +203,14 @@ Flags:
           If present, do not configure the system allocator. Providing this flag
           will generally increase memory usage, it should only be provided when
           debugging specific memory allocation issues.
+      --disable-payload-available-monitor
+          Disable the payload available monitor. This monitor listens for
+          notifications from beacon nodes indicating when a new payload
+          (execution block) is available and attempts to attest as soon as a
+          notification is received. This monitor is enabled by default. Keeping
+          it enabled can help your validator produce more timely attestations
+          whenever payloads become available, by leveraging the fastest of your
+          configured beacon nodes.
       --disable-proposer-duties-v2
           Fetch proposer duties using the v1 beacon node endpoint instead of v2.
           The v1 endpoint reports an incorrect dependent root which causes
@@ -258,8 +269,9 @@ Flags:
           keys. If you misplace your database and then run with this flag you
           risk being slashed.
       --log-color [<log-color>]
-          Enables/Disables colors for logs in terminal. Set it to false to
-          disable colors. [default: true] [possible values: true, false]
+          Enables/Disables colors for logs in terminal. If not specified, colors
+          are enabled only when stdout is a terminal. [possible values: true,
+          false]
       --log-extra-info
           If present, show module,file,line in logs
       --logfile-color
@@ -285,6 +297,10 @@ Flags:
       --prefer-builder-proposals
           If this flag is set, Lighthouse will always prefer blocks constructed
           by builders, regardless of payload value.
+      --stateless-block-production
+          Request the execution payload with each Gloas block and publish the
+          self-built payload envelope from that response, so it can be published
+          via any beacon node rather than only the one that built the block.
       --stdin-inputs
           If present, read all user inputs from stdin instead of tty.
       --unencrypted-http-transport

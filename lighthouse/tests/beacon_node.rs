@@ -1,11 +1,14 @@
 use crate::exec::{CommandLineTestExec, CompletedTest};
-use beacon_node::beacon_chain::chain_config::DEFAULT_SYNC_TOLERANCE_EPOCHS;
+use beacon_node::beacon_chain::chain_config::{
+    DEFAULT_SYNC_TOLERANCE_EPOCHS, FastConfirmationMode,
+};
 use beacon_node::beacon_chain::custody_context::NodeCustodyType;
 use beacon_node::{
     ClientConfig as Config, beacon_chain::graffiti_calculator::GraffitiOrigin,
     beacon_chain::store::config::DatabaseBackend as BeaconNodeBackend,
 };
 use beacon_processor::BeaconProcessorConfig;
+use eth2_network_config::Eth2NetworkConfig;
 use lighthouse_network::PeerId;
 use network_utils::unused_port::{
     unused_tcp4_port, unused_tcp6_port, unused_udp4_port, unused_udp6_port,
@@ -160,6 +163,26 @@ fn wss_checkpoint_flag() {
         .with_config(|config| assert_eq!(config.chain.weak_subjectivity_checkpoint, state));
 }
 #[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_short_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbe:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_long_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefde:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
 fn max_skip_slots_flag() {
     CommandLineTest::new()
         .flag("max-skip-slots", Some("10"))
@@ -274,6 +297,21 @@ fn always_prepare_payload_override() {
         )
         .run_with_zero_port()
         .with_config(|config| assert!(config.chain.always_prepare_payload));
+}
+
+#[test]
+fn builder_bid_streaming_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| assert!(!config.chain.builder_bid_streaming));
+}
+
+#[test]
+fn builder_bid_streaming_flag() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .run_with_zero_port()
+        .with_config(|config| assert!(config.chain.builder_bid_streaming));
 }
 
 #[test]
@@ -533,6 +571,33 @@ fn bellatrix_execution_endpoint_flag() {
     run_bellatrix_execution_endpoints_flag_test("execution-endpoint")
 }
 #[test]
+fn proof_engine_endpoint_without_execution_endpoint() {
+    CommandLineTest::new_with_no_execution_endpoint()
+        .flag("proof-engine-endpoint", Some("http://localhost:8552/"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config
+                    .proof_engine_endpoint
+                    .as_ref()
+                    .unwrap()
+                    .expose_full()
+                    .to_string(),
+                "http://localhost:8552/"
+            );
+            assert!(config.network.enable_execution_proof);
+            // No endpoint means no execution layer at all, and so no JWT is needed either.
+            assert!(config.execution_layer.is_none());
+            assert!(config.chain.disable_get_blobs);
+            assert!(!config.store.prune_payloads);
+        });
+}
+#[test]
+#[should_panic]
+fn no_execution_endpoint_and_no_proof_engine_endpoint() {
+    CommandLineTest::new_with_no_execution_endpoint().run_with_zero_port();
+}
+#[test]
 fn bellatrix_jwt_secrets_flag() {
     let dir = TempDir::new().expect("Unable to create temporary directory");
     let mut file = File::create(dir.path().join("jwtsecrets")).expect("Unable to create file");
@@ -664,6 +729,36 @@ fn builder_fallback_flags() {
             assert!(config.chain.builder_fallback_disable_checks);
         },
     );
+    run_payload_builder_flag_test_with_config(
+        "builder",
+        "http://meow.cats",
+        None,
+        None,
+        |config| {
+            assert_eq!(config.chain.builder_fallback_ban_slots, 32);
+        },
+    );
+    run_payload_builder_flag_test_with_config(
+        "builder",
+        "http://meow.cats",
+        Some("builder-fallback-ban-slots"),
+        Some("64"),
+        |config| {
+            assert_eq!(config.chain.builder_fallback_ban_slots, 64);
+        },
+    );
+}
+
+#[test]
+#[should_panic]
+fn builder_fallback_ban_slots_below_slots_per_epoch_is_rejected() {
+    run_payload_builder_flag_test_with_config(
+        "builder",
+        "http://meow.cats",
+        Some("builder-fallback-ban-slots"),
+        Some("31"),
+        |_| {},
+    );
 }
 
 #[test]
@@ -700,12 +795,10 @@ fn builder_user_agent() {
             );
         },
     );
-    run_payload_builder_flag_test_with_config(
-        "builder",
-        "http://meow.cats",
-        Some("builder-user-agent"),
-        Some("anon"),
-        |config| {
+    CommandLineTest::new()
+        .flag("builder-user-agent", Some("anon"))
+        .run_with_zero_port()
+        .with_config(|config| {
             assert_eq!(
                 config
                     .execution_layer
@@ -716,8 +809,7 @@ fn builder_user_agent() {
                     .unwrap(),
                 "anon"
             );
-        },
-    );
+        });
 }
 
 #[test]
@@ -737,21 +829,18 @@ fn test_builder_disable_ssz_flag() {
             );
         },
     );
-    run_payload_builder_flag_test_with_config(
-        "builder",
-        "http://meow.cats",
-        Some("builder-disable-ssz"),
-        None,
-        |config| {
+    CommandLineTest::new()
+        .flag("builder-disable-ssz", None)
+        .run_with_zero_port()
+        .with_config(|config| {
             assert!(
                 config
                     .execution_layer
                     .as_ref()
                     .unwrap()
-                    .disable_builder_ssz_requests,
+                    .disable_builder_ssz_requests
             );
-        },
-    );
+        });
 }
 
 fn run_jwt_optional_flags_test(jwt_flag: &str, jwt_id_flag: &str, jwt_version_flag: &str) {
@@ -797,6 +886,15 @@ fn network_target_peers_flag() {
         .run_with_zero_port()
         .with_config(|config| {
             assert_eq!(config.network.target_peers, "55".parse::<usize>().unwrap());
+        });
+}
+#[test]
+fn network_unknown_root_min_peers_flag() {
+    CommandLineTest::new()
+        .flag("unknown-root-min-peers", Some("5"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.network.unknown_root_min_peers, 5);
         });
 }
 #[test]
@@ -1256,7 +1354,12 @@ fn default_backfill_rate_limiting_flag() {
 }
 #[test]
 fn default_boot_nodes() {
-    let number_of_boot_nodes = 17;
+    let number_of_boot_nodes = Eth2NetworkConfig::constant("mainnet")
+        .unwrap()
+        .unwrap()
+        .boot_enr
+        .unwrap()
+        .len();
 
     CommandLineTest::new()
         .run_with_zero_port()
@@ -2310,6 +2413,16 @@ fn slasher_backend_override_to_default() {
 }
 
 #[test]
+#[should_panic(expected = "invalid value")]
+fn slasher_backend_mdbx_is_rejected() {
+    CommandLineTest::new()
+        .flag("slasher", None)
+        .flag("slasher-max-db-size", Some("1"))
+        .flag("slasher-backend", Some("mdbx"))
+        .run_with_zero_port();
+}
+
+#[test]
 fn malloc_tuning_flag() {
     CommandLineTest::new()
         .flag("disable-malloc-tuning", None)
@@ -2497,6 +2610,31 @@ fn get_blobs_enabled() {
         .run_with_zero_port()
         .with_config(|config| {
             assert!(!config.chain.disable_get_blobs);
+        });
+}
+
+#[test]
+fn fast_confirmation_disabled_by_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.fast_confirmation,
+                FastConfirmationMode::Disabled
+            );
+        });
+}
+
+#[test]
+fn fast_confirmation_enabled() {
+    CommandLineTest::new()
+        .flag("enable-fast-confirmation", None)
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.fast_confirmation,
+                FastConfirmationMode::Enabled
+            );
         });
 }
 
@@ -2833,12 +2971,12 @@ fn partial_columns() {
             assert!(config.network.enable_partial_columns);
             assert!(config.chain.enable_partial_columns);
         });
-    // And disabled by default on mainnet:
+    // And enabled by default on mainnet:
     CommandLineTest::new()
         .run_with_zero_port()
         .with_config(|config| {
-            assert!(!config.network.enable_partial_columns);
-            assert!(!config.chain.enable_partial_columns);
+            assert!(config.network.enable_partial_columns);
+            assert!(config.chain.enable_partial_columns);
         })
 }
 
@@ -2866,30 +3004,7 @@ fn partial_columns_default_hoodi() {
 }
 
 #[test]
-fn partial_columns_default_sepolia() {
-    CommandLineTest::new()
-        .flag("network", Some("sepolia"))
-        .run_with_zero_port()
-        .with_config(|config| {
-            assert!(config.network.enable_partial_columns);
-            assert!(config.chain.enable_partial_columns);
-        });
-}
-
-#[test]
-fn partial_columns_false_overrides_hoodi_default() {
-    CommandLineTest::new()
-        .flag("network", Some("hoodi"))
-        .flag("enable-partial-columns", Some("false"))
-        .run_with_zero_port()
-        .with_config(|config| {
-            assert!(!config.network.enable_partial_columns);
-            assert!(!config.chain.enable_partial_columns);
-        });
-}
-
-#[test]
-fn partial_columns_false_on_mainnet() {
+fn partial_columns_false_overrides_default() {
     CommandLineTest::new()
         .flag("enable-partial-columns", Some("false"))
         .run_with_zero_port()

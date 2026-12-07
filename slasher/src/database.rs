@@ -1,6 +1,5 @@
 pub mod interface;
 mod lmdb_impl;
-mod mdbx_impl;
 mod redb_impl;
 
 use crate::{
@@ -15,7 +14,7 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use ssz::{Decode, Encode};
 use ssz_derive::{Decode, Encode};
-use ssz_types::VariableList;
+use ssz_types::{ProgressiveVariableList, VariableList};
 use std::borrow::{Borrow, Cow};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -23,8 +22,8 @@ use tracing::info;
 use tree_hash::TreeHash;
 use types::{
     AttestationData, ChainSpec, Epoch, EthSpec, Hash256, IndexedAttestation,
-    IndexedAttestationBase, IndexedAttestationElectra, ProposerSlashing, SignedBeaconBlockHeader,
-    Slot,
+    IndexedAttestationBase, IndexedAttestationElectra, IndexedAttestationGloas, ProposerSlashing,
+    SignedBeaconBlockHeader, Slot,
 };
 
 /// Current database schema version, to check compatibility of on-disk DB with software.
@@ -54,7 +53,7 @@ const CURRENT_EPOCHS_DB: &str = "current_epochs";
 /// Map from `(slot, validator_index)` to `SignedBeaconBlockHeader`.
 const PROPOSERS_DB: &str = "proposers";
 
-/// The number of DBs for MDBX to use (equal to the number of DBs defined above).
+/// The number of DBs to use (equal to the number of DBs defined above).
 const MAX_NUM_DBS: usize = 9;
 
 /// Constant key under which the schema version is stored in the `metadata_db`.
@@ -261,7 +260,14 @@ impl IndexedAttestationOnDisk {
         spec: &ChainSpec,
     ) -> Result<IndexedAttestation<E>, Error> {
         let fork_at_target_epoch = spec.fork_name_at_epoch(self.data.target.epoch);
-        if fork_at_target_epoch.electra_enabled() {
+        if fork_at_target_epoch.gloas_enabled() {
+            let attesting_indices = ProgressiveVariableList::new(self.attesting_indices)?;
+            Ok(IndexedAttestation::Gloas(IndexedAttestationGloas {
+                attesting_indices,
+                data: self.data,
+                signature: self.signature,
+            }))
+        } else if fork_at_target_epoch.electra_enabled() {
             let attesting_indices = VariableList::new(self.attesting_indices)?;
             Ok(IndexedAttestation::Electra(IndexedAttestationElectra {
                 attesting_indices,
@@ -790,11 +796,7 @@ impl<E: EthSpec> SlasherDB<E> {
 
         let should_delete = |key: &[u8]| -> Result<bool, Error> {
             let (target_epoch, _) = IndexedAttestationIdKey::parse(Cow::from(key))?;
-            if target_epoch < min_epoch {
-                return Ok(true);
-            }
-
-            Ok(false)
+            Ok(target_epoch < min_epoch)
         };
 
         let indexed_attestation_ids = cursor
@@ -864,9 +866,9 @@ impl<E: EthSpec> SlasherDB<E> {
 mod test {
     use super::*;
     use typenum::Unsigned;
-    use types::{Checkpoint, ForkName, MainnetEthSpec};
+    use types::{Checkpoint, ForkName, Spec};
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     fn indexed_attestation_on_disk_roundtrip_test(
         spec: &ChainSpec,
