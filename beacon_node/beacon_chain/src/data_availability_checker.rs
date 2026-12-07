@@ -214,6 +214,9 @@ impl<T: BeaconChainTypes> DataAvailabilityChecker<T> {
             match assembler.get_partial(&block_root, column_index) {
                 Some(AssemblyColumn::Incomplete(cached_partial)) => {
                     let cached_partial = cached_partial.sidecar().as_sparse();
+                    if data_column.column().len() != cached_partial.len() {
+                        return Err(MissingCellsError::MismatchesCachedColumn);
+                    }
                     return data_column.try_filter_to_partial_view(|idx, cell, proof| {
                         match cached_partial.get(idx).and_then(|c| c.as_ref()) {
                             None => Ok(true),
@@ -1027,7 +1030,10 @@ mod test {
     use crate::CustodyContext;
     use crate::block_verification_types::RangeSyncBlock;
     use crate::custody_context::NodeCustodyType;
-    use crate::data_column_verification::{ColumnBid, CustodyDataColumn};
+    use crate::data_column_verification::{
+        ColumnBid, CustodyDataColumn, KzgVerifiedCustodyPartialDataColumn,
+        KzgVerifiedPartialDataColumn,
+    };
     use crate::test_utils::{
         EphemeralHarnessType, NumBlobs, generate_data_column_indices_rand_order,
         generate_rand_block_and_data_columns, get_kzg,
@@ -1036,7 +1042,10 @@ mod test {
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
-    use types::data::DataColumn;
+    use types::data::{
+        CellBitmap, DataColumn, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnHeader,
+        PartialDataColumnSidecarFulu,
+    };
     use types::{
         ChainSpec, ColumnIndex, DataColumnSidecarFulu, Epoch, EthSpec, ForkName, Slot, Spec,
     };
@@ -1358,6 +1367,113 @@ mod test {
         assert_eq!(
             actual_cached, expected_sampling_columns,
             "should cache only the required custody columns, not all reconstructed columns"
+        );
+    }
+
+    /// A full column whose length differs from a cached partial must be rejected, even if all of
+    /// its cells match the cached cells. Otherwise, a truncated column is treated as already known
+    /// and skips verification.
+    #[test]
+    fn missing_cells_for_column_sidecar_rejects_length_mismatch_with_cached_partial() {
+        let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
+        let mut u = types::test_utils::test_unstructured();
+        let da_checker = new_da_checker(spec.clone());
+
+        // GIVEN a column of a block with 3 blobs
+        let num_blobs = 3;
+        let num_cached_cells = 2;
+        let (_, data_columns) = generate_rand_block_and_data_columns::<E>(
+            ForkName::Fulu,
+            NumBlobs::Number(num_blobs),
+            &mut u,
+            &spec,
+        )
+        .unwrap();
+        let full_column = data_columns.first().expect("should have columns").clone();
+        let fulu_column = full_column.as_fulu().expect("fulu sidecar");
+        let block_root = full_column.block_root();
+        assert_eq!(fulu_column.column.len(), num_blobs);
+
+        let first_cells = fulu_column
+            .column
+            .iter()
+            .take(num_cached_cells)
+            .cloned()
+            .collect::<Vec<_>>();
+        let first_proofs = fulu_column
+            .kzg_proofs
+            .iter()
+            .take(num_cached_cells)
+            .cloned()
+            .collect::<Vec<_>>();
+
+        // AND the first 2 cells of that column are cached as a partial in the assembler
+        let mut cells_present_bitmap = CellBitmap::<E>::with_capacity(num_blobs).unwrap();
+        for blob_index in 0..num_cached_cells {
+            cells_present_bitmap.set(blob_index, true).unwrap();
+        }
+        let cached_partial: PartialDataColumn<E> = PartialDataColumnFulu {
+            block_root,
+            index: fulu_column.index,
+            sidecar: PartialDataColumnSidecarFulu {
+                cells_present_bitmap,
+                column: first_cells.clone().try_into().unwrap(),
+                kzg_proofs: first_proofs.clone().try_into().unwrap(),
+                header: None.into(),
+            },
+        }
+        .into();
+        let cached_partial = KzgVerifiedCustodyPartialDataColumn::from_asserted_custody(
+            KzgVerifiedPartialDataColumn::__new_for_testing(cached_partial),
+        )
+        .into_fulu()
+        .expect("should be a fulu partial");
+        let header = Arc::new(PartialDataColumnHeader {
+            kzg_commitments: fulu_column.kzg_commitments.clone(),
+            signed_block_header: fulu_column.signed_block_header.clone(),
+            kzg_commitments_inclusion_proof: fulu_column.kzg_commitments_inclusion_proof.clone(),
+        });
+        let assembler = da_checker
+            .partial_assembler()
+            .expect("partial columns should be enabled");
+        assembler
+            .merge_partials(block_root, vec![cached_partial], header)
+            .expect("should merge partial");
+        assert!(matches!(
+            assembler.get_partial(&block_root, fulu_column.index),
+            Some(AssemblyColumn::Incomplete(_))
+        ));
+
+        // WHEN the full column with the same length as the cached partial is received
+        // THEN only the cell that is not cached yet is returned
+        let Ok(Some(missing_cells)) = da_checker.missing_cells_for_column_sidecar(&full_column)
+        else {
+            panic!("should return the missing cells for a column of matching length");
+        };
+        assert_eq!(
+            missing_cells
+                .present_cells()
+                .map(|(blob_index, _, _)| blob_index)
+                .collect::<Vec<_>>(),
+            vec![num_cached_cells],
+            "only the cell that is not cached should be missing"
+        );
+
+        // WHEN a truncated column containing only the already cached cells is received
+        let truncated_column = DataColumnSidecar::Fulu(DataColumnSidecarFulu {
+            column: first_cells.try_into().unwrap(),
+            kzg_proofs: first_proofs.try_into().unwrap(),
+            ..fulu_column.clone()
+        });
+        assert_eq!(truncated_column.block_root(), block_root);
+
+        // THEN it is rejected instead of being treated as fully cached
+        assert!(
+            matches!(
+                da_checker.missing_cells_for_column_sidecar(&truncated_column),
+                Err(MissingCellsError::MismatchesCachedColumn)
+            ),
+            "a column shorter than the cached partial should be rejected"
         );
     }
 
