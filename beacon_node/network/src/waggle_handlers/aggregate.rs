@@ -83,6 +83,11 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_millis(50);
 /// so that the request could not be queued.
 const REQUEST_RETRY_DELAY: Duration = Duration::from_millis(100);
 
+/// How long to wait before trying again to request the chunks of an aggregate whose header we
+/// lack, if none were requested as the beacon processor verified no headers at the time, see
+/// `AggregateProcessor::verifies_headers`.
+const HEADER_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// The maximum number of requests of an aggregate outstanding with a peer. Bounds the load on the
 /// aggregator, which every peer hears from first, and spreads the requests over the peers.
 const MAX_REQUESTS_PER_PEER: usize = 1;
@@ -121,6 +126,10 @@ pub(crate) trait AggregateProcessor<E: EthSpec>: Send + Sync + 'static {
         verdict_tx: oneshot::Sender<AggregateHeaderVerdict>,
     );
 
+    /// Whether the beacon processor verifies the headers it is handed by `verify_header`. It
+    /// drops them while we are syncing.
+    fn verifies_headers(&self) -> bool;
+
     /// Verifies and imports `aggregate`, which was reassembled from the chunks of its proof.
     /// `peer_id` is a peer that holds it.
     fn process_aggregate(
@@ -154,6 +163,12 @@ impl<T: BeaconChainTypes> AggregateProcessor<T::EthSpec> for Arc<NetworkBeaconPr
         if let Err(err) = self.send_waggle_aggregate_header(signed_header, verdict_tx) {
             debug!(%err, "Unable to send aggregate header to the beacon processor");
         }
+    }
+
+    fn verifies_headers(&self) -> bool {
+        // The work of verifying a header is dropped during sync, see
+        // `send_waggle_aggregate_header`.
+        !self.network_globals.sync_state.read().is_syncing()
     }
 
     fn process_aggregate(
@@ -507,7 +522,8 @@ struct Aggregate<E: EthSpec> {
     /// When the first chunk a peer sent us became valid, see `PUSH_PHASE`.
     first_chunk_at: Option<Instant>,
     /// When to try again to request chunks, if a request could not be queued for its peer, see
-    /// `REQUEST_RETRY_DELAY`.
+    /// `REQUEST_RETRY_DELAY`, or if none were requested as the header would not have been
+    /// verified, see `HEADER_RETRY_DELAY`.
     request_retry_at: Option<Instant>,
     /// When we last looked for chunks to request, see `request_missing_chunks`. What became
     /// requestable by then is no longer woken up for, see `next_request_at`.
@@ -595,6 +611,12 @@ struct AggregatePeer<E: EthSpec> {
     /// dropped, and nothing about it is sent to the peer. So once the peer was penalized for a
     /// message about the aggregate, or named another aggregate of its slot and aggregator.
     banned: bool,
+    /// Whether the peer leaves out the header though we hold none: it sent us the header, which
+    /// we did not keep as the beacon processor did not verify it, or a chunk without it.
+    ///
+    /// A peer sends the header once, so its chunks are of no use to us until another peer brings
+    /// the header. None are requested from it until then.
+    assumes_header: bool,
 }
 
 impl<E: EthSpec> AggregatePeer<E> {
@@ -1105,6 +1127,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     // or of its own got lost. Another peer sends the header with its first chunk.
                     debug!(%peer_id, ?id, "Ignoring chunk of aggregate without header");
                     count_received_chunk("no_header");
+                    if let Some(aggregate) = self.aggregates.get_mut(&id) {
+                        aggregate.peers.entry(peer_id).or_default().assumes_header = true;
+                    }
                     return;
                 }
                 PieceCheck::Reject(action, reason) => {
@@ -1394,6 +1419,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                 debug!(%peer_id, ?id, "Aggregate header was not verified");
                 count_received_header("ignored");
                 count_received_chunk("ignored");
+                if let Some(aggregate) = self.aggregates.get_mut(&id) {
+                    aggregate.peers.entry(peer_id).or_default().assumes_header = true;
+                }
             }
         }
 
@@ -1751,10 +1779,12 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             return;
         }
         for aggregate in self.aggregates.values_mut() {
-            // The peer may have reconnected, and what we sent it may have been lost.
+            // The peer may have reconnected, and what we sent it may have been lost. It sends us
+            // the header again for the same reason.
             if let Some(aggregate_peer) = aggregate.peers.get_mut(&peer_id) {
                 aggregate_peer.announced = None;
                 aggregate_peer.header_sent = false;
+                aggregate_peer.assumes_header = false;
             }
             // What we have is announced with the next flush rather than right away: the send
             // queue of the peer may not hold an announcement of every aggregate at once.
@@ -1798,11 +1828,21 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     ///
     /// Chunks become requestable as time passes, which the service wakes up for, see
     /// `Aggregate::next_request_at`, or as peers tell us more, see `Aggregate::requests_pending`.
+    ///
+    /// While the beacon processor verifies no headers, as we are syncing, no chunk is requested
+    /// of the aggregates whose header we lack. The chunk would bring the header, which we could
+    /// not keep, and its sender would not send it again: once we are synced, no peer we asked
+    /// could bring the header anymore.
     fn request_missing_chunks(&mut self, all: bool) {
         let now = Instant::now();
+        let verifies_headers = self.processor.verifies_headers();
         for aggregate in self.aggregates.values_mut() {
             if std::mem::take(&mut aggregate.requests_pending) || all {
-                aggregate.request_missing_chunks(&mut self.peers, now);
+                if verifies_headers || !aggregate.lacks_header() {
+                    aggregate.request_missing_chunks(&mut self.peers, now);
+                } else {
+                    aggregate.hold_requests(now);
+                }
             }
         }
     }
@@ -1952,9 +1992,15 @@ impl<E: EthSpec> Aggregate<E> {
             && !matches!(self.header, Header::Verifying { .. })
     }
 
+    /// Whether we neither hold the header nor have one that is being verified, so that the next
+    /// chunk is of use only if it brings the header, and the header is verified.
+    fn lacks_header(&self) -> bool {
+        matches!(self.header, Header::Unknown)
+    }
+
     /// Returns when `request_missing_chunks` is next to be called, if no peer tells us anything
     /// until then: once `REQUEST_DELAY` passed, and from then on whenever a request times out, or
-    /// is to be tried again as it could not be queued.
+    /// requesting is to be tried again, see `request_retry_at`.
     ///
     /// The time may have passed already. The service handles what its peers send first, so it
     /// can be late to wake up, and the chunks are still to be requested then. A time is
@@ -2381,6 +2427,28 @@ impl<E: EthSpec> Aggregate<E> {
         request_timeout(chunk_len)
     }
 
+    /// Whether chunks may be requested at `now`: they are to be requested, see `requestable`,
+    /// and we started to track the aggregate at least `REQUEST_DELAY` before. If so, notes that
+    /// we looked for chunks to request at `now`, see `next_request_at`.
+    fn start_request_check(&mut self, now: Instant) -> bool {
+        if !self.requestable() || now.saturating_duration_since(self.tracked_since) < REQUEST_DELAY
+        {
+            return false;
+        }
+        self.last_request_check = Some(now);
+        self.request_retry_at = None;
+        true
+    }
+
+    /// Requests no chunks at `now`, in place of `request_missing_chunks`: the header that the
+    /// first of them is to bring would not be verified at the moment. It is tried again after
+    /// `HEADER_RETRY_DELAY`, as nothing tells us once headers are verified again.
+    fn hold_requests(&mut self, now: Instant) {
+        if self.start_request_check(now) {
+            self.request_retry_at = now.checked_add(HEADER_RETRY_DELAY);
+        }
+    }
+
     /// Requests the chunks we lack from the peers that have them, if we started to track the
     /// aggregate at least `REQUEST_DELAY` before `now`.
     ///
@@ -2397,12 +2465,11 @@ impl<E: EthSpec> Aggregate<E> {
     /// as well. While we hold no chunk, that is nothing, and the chunk we get brings the header.
     /// If a request can't be queued for the peer, it is tried again after `REQUEST_RETRY_DELAY`.
     fn request_missing_chunks(&mut self, peers: &mut TopicPeers, now: Instant) {
-        if !self.requestable() || now.saturating_duration_since(self.tracked_since) < REQUEST_DELAY
-        {
+        if !self.start_request_check(now) {
             return;
         }
-        self.last_request_check = Some(now);
-        self.request_retry_at = None;
+        // The chunk we get is to bring the header, see `AggregatePeer::assumes_header`.
+        let lacks_header = self.lacks_header();
 
         let request_timeout = self.request_timeout();
         // The chunks to request, and the number of requests outstanding with each peer.
@@ -2436,7 +2503,7 @@ impl<E: EthSpec> Aggregate<E> {
             .filter_map(|(peer_id, peer)| {
                 let sender = peer.sender()?;
                 let aggregate_peer = self.peers.get(peer_id)?;
-                if aggregate_peer.banned {
+                if aggregate_peer.banned || (lacks_header && aggregate_peer.assumes_header) {
                     return None;
                 }
                 // A peer that told us nothing yet has no chunk to ask for. Most peers have none
@@ -3742,6 +3809,8 @@ mod tests {
         ineligible: Mutex<HashSet<u64>>,
         /// Whether the aggregators of the slots are unknown, as when our head is far behind.
         committees_unknown: Mutex<bool>,
+        /// Whether we are syncing, so that the headers that are to be verified are dropped.
+        syncing: Mutex<bool>,
         /// The attestations of the valid aggregates that are known.
         valid_aggregates: Mutex<Vec<AttestationPq<E>>>,
         /// The headers that are to be verified.
@@ -3776,6 +3845,10 @@ mod tests {
             verdict_tx: oneshot::Sender<AggregateHeaderVerdict>,
         ) {
             self.headers.lock().push((signed_header, verdict_tx));
+        }
+
+        fn verifies_headers(&self) -> bool {
+            !*self.syncing.lock()
         }
 
         fn process_aggregate(
@@ -4082,6 +4155,102 @@ mod tests {
         // Another peer brings the header.
         rig.receive_first_chunk(peer_id, &aggregate, 3).await;
         assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_chunk_is_requested_from_a_peer_that_leaves_out_the_header_we_lack() {
+        let mut rig = Rig::new();
+        let aggregate = TestAggregate::default();
+        let id = aggregate.id;
+        let (sent_header, sent_header_receiver) = rig.add_peer();
+        let (left_out_header, left_out_header_receiver) = rig.add_peer();
+        let (other, other_receiver) = rig.add_peer();
+        let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+        for peer_id in [sent_header, left_out_header] {
+            rig.receive(peer_id, id, Some(metadata(&all_chunks, &[])), None);
+        }
+
+        // A peer sends us the header, which the beacon processor does not verify, so it is not
+        // kept. Another one sends a chunk without the header, as it assumes that we hold it.
+        rig.receive(sent_header, id, None, Some(aggregate.piece(3, true)));
+        rig.verdict(None).await;
+        rig.receive(left_out_header, id, None, Some(aggregate.piece(4, false)));
+        assert!(!rig.holds_header(id));
+
+        // Neither sends the header again, so their chunks are of no use until another peer
+        // brings it. None are requested from them.
+        tokio::time::advance(REQUEST_DELAY).await;
+        rig.service.request_missing_chunks(true);
+        assert!(sent(&sent_header_receiver).is_empty());
+        assert!(sent(&left_out_header_receiver).is_empty());
+
+        // A peer that may still bring the header is asked.
+        rig.receive(other, id, Some(metadata(&[5], &[])), None);
+        rig.service.request_missing_chunks(false);
+        assert_eq!(requested_chunks(&other_receiver), vec![5]);
+        assert!(sent(&sent_header_receiver).is_empty());
+        rig.receive_first_chunk(other, &aggregate, 5).await;
+
+        // Once we hold the header, the chunks of the first two are requested as well.
+        rig.service.request_missing_chunks(false);
+        for receiver in [&sent_header_receiver, &left_out_header_receiver] {
+            assert_eq!(requested_chunks(receiver).len(), MAX_REQUESTS_PER_PEER);
+        }
+        assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_header_is_not_requested_while_we_are_syncing() {
+        let mut rig = Rig::new();
+        let lacking = TestAggregate::default();
+        let held = TestAggregate::new(SLOT, AGGREGATOR + 1, &[0]);
+        let (peer_id, receiver) = rig.add_peer();
+        // The clean up is due right away.
+        rig.service.on_wake();
+
+        // A peer announces chunks of two aggregates. We hold the header of one of them.
+        rig.hold(&held, &[0]);
+        rig.receive(peer_id, held.id, Some(metadata(&[0, 1], &[])), None);
+        rig.receive(peer_id, lacking.id, Some(metadata(&[1], &[])), None);
+        sent(&receiver);
+
+        // We are syncing, so the beacon processor would drop the header that the first chunk of
+        // the other one brings, and the peer would not send it again. No chunk of that one is
+        // requested.
+        *rig.processor.syncing.lock() = true;
+        tokio::time::advance(REQUEST_DELAY).await;
+        rig.service.request_missing_chunks(false);
+        let requests = sent(&receiver);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, held.id);
+
+        // Nothing tells the service once we are synced, so it wakes up to try again.
+        let now = Instant::now();
+        assert_eq!(
+            rig.aggregate(lacking.id).next_wake(now),
+            Some(now + HEADER_RETRY_DELAY)
+        );
+        tokio::time::advance(HEADER_RETRY_DELAY).await;
+        rig.service.on_wake();
+        assert!(sent(&receiver).iter().all(|message| message.id == held.id));
+
+        // Once we are synced, the chunk is requested, and brings the header.
+        *rig.processor.syncing.lock() = false;
+        let now = Instant::now();
+        assert_eq!(
+            rig.aggregate(lacking.id).next_wake(now),
+            Some(now + HEADER_RETRY_DELAY)
+        );
+        tokio::time::advance(HEADER_RETRY_DELAY).await;
+        rig.service.on_wake();
+        let requests = sent(&receiver)
+            .into_iter()
+            .filter(|message| message.id == lacking.id)
+            .collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].metadata.as_ref().unwrap();
+        assert!(request.have.is_zero());
+        assert_eq!(indices(&request.request), vec![1]);
     }
 
     #[tokio::test]
