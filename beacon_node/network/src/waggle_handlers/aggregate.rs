@@ -92,6 +92,16 @@ const HEADER_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// aggregator, which every peer hears from first, and spreads the requests over the peers.
 const MAX_REQUESTS_PER_PEER: usize = 1;
 
+/// The number of messages and events the service handles in a row before it does what it
+/// leaves until there is none to handle: wake up for what is due, request chunks, and announce
+/// news.
+///
+/// Leaving these until then requests no chunk that is about to be handled, and announces the
+/// chunks that arrive in a burst at once. But peers can send messages faster than we handle
+/// them, also ones that are ignored without a penalty. Without a limit, we would then request
+/// and announce nothing, and never stop tracking an aggregate, for as long as they do.
+const MAX_HANDLED_IN_A_ROW: usize = 128;
+
 /// The maximum number of messages about an aggregate that are held back while its header is
 /// being verified, see `Header::Verifying`. Any more are dropped.
 ///
@@ -754,16 +764,24 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         let fork_digest = hex::encode(self.fork_digest);
         debug!(fork_digest, "Aggregate dissemination service starting");
 
+        // The number of messages and events handled since there was last none to handle.
+        let mut handled_in_a_row = 0usize;
         loop {
             // Yield to the runtime once the budget of the task is used up. Otherwise the task
             // would keep its worker for as long as there are events: taking them uses none of
             // the budget, as `topic_events` is no Tokio channel.
             consume_budget().await;
 
+            // What is left until there is nothing else to do is not left for ever.
+            if handled_in_a_row >= MAX_HANDLED_IN_A_ROW {
+                handled_in_a_row = 0;
+                self.catch_up();
+            }
+
             let wake_at = self.next_wake(Instant::now());
             let result = select! {
                 // Biased, so that chunks are only requested and announcements only made once
-                // there is nothing else to do.
+                // there is nothing else to do, see `MAX_HANDLED_IN_A_ROW`.
                 biased;
                 // Also resolves if the sender is dropped, which is how we are told to unsubscribe.
                 _ = &mut self.unsubscribe => break,
@@ -772,15 +790,18 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                         // Shutting down.
                         break;
                     };
+                    handled_in_a_row = handled_in_a_row.saturating_add(1);
                     self.handle_application_message(message)
                 },
                 // The verdicts before the events: the messages about an aggregate are held back
                 // until the verdict on its header is in.
                 Some((id, verdict)) = self.header_verdicts.next() => {
+                    handled_in_a_row = handled_in_a_row.saturating_add(1);
                     self.on_header_verdict(id, verdict);
                     Ok(())
                 },
                 Some((id, outcome)) = self.aggregate_outcomes.next() => {
+                    handled_in_a_row = handled_in_a_row.saturating_add(1);
                     self.on_aggregate_outcome(id, outcome);
                     Ok(())
                 },
@@ -789,22 +810,20 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                         // Shutting down.
                         break;
                     };
+                    handled_in_a_row = handled_in_a_row.saturating_add(1);
                     self.handle_waggle_event(topic_event);
                     Ok(())
                 },
                 _ = sleep_until(wake_at) => {
+                    handled_in_a_row = 0;
                     self.on_wake();
                     Ok(())
                 }
                 _ = std::future::ready(()),
                     if self.requests_pending || self.announcements_pending() =>
                 {
-                    // Requests first: they carry our metadata, which saves announcing it to the
-                    // peers we request from.
-                    if std::mem::take(&mut self.requests_pending) {
-                        self.request_missing_chunks(false);
-                    }
-                    self.flush_announcements();
+                    handled_in_a_row = 0;
+                    self.request_and_announce();
                     Ok(())
                 }
             };
@@ -843,6 +862,28 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             self.next_clean_up = now.checked_add(wait).unwrap_or(now);
         }
         self.request_missing_chunks(true);
+    }
+
+    /// Requests the chunks that peers may have made requestable, and announces the news that is
+    /// due, which is done once there is nothing else to do.
+    fn request_and_announce(&mut self) {
+        // Requests first: they carry our metadata, which saves announcing it to the peers we
+        // request from.
+        if std::mem::take(&mut self.requests_pending) {
+            self.request_missing_chunks(false);
+        }
+        self.flush_announcements();
+    }
+
+    /// Does what is otherwise left until there is no message or event to handle, though there
+    /// may be some: wakes up if that is due, requests chunks, and announces news, see
+    /// `MAX_HANDLED_IN_A_ROW`.
+    fn catch_up(&mut self) {
+        let now = Instant::now();
+        if self.next_wake(now) <= now {
+            self.on_wake();
+        }
+        self.request_and_announce();
     }
 
     fn handle_application_message(
@@ -5354,6 +5395,72 @@ mod tests {
 
         // Next it wakes up once that request timed out.
         assert_eq!(rig.service.next_wake(now), now + REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chunks_are_requested_while_peers_keep_the_service_busy() {
+        let mut rig = Rig::new();
+        let lacking = TestAggregate::default();
+        let held = TestAggregate::new(SLOT, AGGREGATOR + 1, &[0]);
+        rig.hold(&held, &[0]);
+        let (peer_id, receiver) = rig.add_peer();
+        // A peer announces a chunk, which is to be requested.
+        rig.receive(peer_id, lacking.id, Some(metadata(&[1], &[])), None);
+
+        // The service runs, and the peer sends more messages than the service handles in a row.
+        // They are about an aggregate of a future slot, so they are ignored without a penalty.
+        // With the last one, the peer requests a chunk we hold.
+        let (topic_events_send, topic_events) = async_channel::unbounded();
+        rig.service.topic_events = topic_events;
+        let (_message_send, message_recv) = mpsc::channel(1);
+        rig.service.message_recv = message_recv;
+        let (unsubscribe_send, unsubscribe) = oneshot::channel();
+        rig.service.unsubscribe = unsubscribe;
+        let message = |id, metadata: Option<ProofChunkMetadata<E>>| TopicEvent::Pieces {
+            peer_id,
+            connection_id: connection(0),
+            pieces: object_pieces(
+                id,
+                metadata.map(|metadata| metadata.as_ssz_bytes().into()),
+                None,
+            ),
+        };
+        let ignored_id = AggregateId {
+            slot: SLOT + 10,
+            ..lacking.id
+        };
+        for _ in 0..10 * MAX_HANDLED_IN_A_ROW {
+            topic_events_send
+                .try_send(message(ignored_id, None))
+                .unwrap();
+        }
+        topic_events_send
+            .try_send(message(held.id, Some(metadata(&[], &[0]))))
+            .unwrap();
+        let Rig { service, processor } = rig;
+        let service = tokio::spawn(service.start());
+        tokio::time::advance(REQUEST_DELAY).await;
+        for _ in 0..10_000 {
+            if topic_events_send.is_empty() && receiver.len() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // The chunk was requested before the service was through with the messages, the last
+        // of which it answered with the chunk the peer requested.
+        let messages = sent(&receiver);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, lacking.id);
+        assert!(messages[0].piece.is_none());
+        let request = messages[0].metadata.as_ref().unwrap();
+        assert_eq!(indices(&request.request), vec![1]);
+        assert_eq!(messages[1].id, held.id);
+        assert_eq!(messages[1].piece.as_ref().unwrap().chunk.index, 0);
+
+        drop(unsubscribe_send);
+        service.await.unwrap();
+        assert!(processor.reports.lock().is_empty());
     }
 
     #[tokio::test]
