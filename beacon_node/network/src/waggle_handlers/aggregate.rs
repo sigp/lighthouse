@@ -981,8 +981,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         aggregate.observe_origin_dispatch = observed_id.is_some() && !was_complete;
         aggregate.push_chunks(new_chunks, peers);
         // Tell our peers what we have, so that they request the chunks we don't push to them.
-        // This is important, so we do it immediately.
-        aggregate.announce(peers, Instant::now());
+        // This is important, so we do it immediately. The peers whose send queue is full are
+        // told with the next flush.
+        aggregate.announcement_pending = !aggregate.announce(peers, Instant::now());
         aggregate.observe_origin_dispatch = false;
         let dispatch = aggregate.origin_dispatch.take();
 
@@ -1698,7 +1699,10 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             aggregate.announcement_pending = true;
         } else if let Some(sender) = sender {
             let have = aggregate.have();
-            aggregate.announce_to(peer_id, sender, &have);
+            // If its send queue is full, the peer is told with the next flush.
+            if !aggregate.announce_to(peer_id, sender, &have) {
+                aggregate.announcement_pending = true;
+            }
         }
     }
 
@@ -5157,6 +5161,62 @@ mod tests {
             Err(Error::OtherHeaderHeld(_))
         ));
         assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peers_with_a_full_send_queue_are_told_what_we_have_once_it_has_room() {
+        let mut rig = Rig::new();
+        let aggregate = TestAggregate::default();
+        let id = aggregate.id;
+        // Adds a peer whose send queue is full, and returns the receiver of the queue.
+        let add_peer_with_full_queue = |rig: &mut Rig| {
+            let (peer_id, _) = rig.add_peer();
+            let (sender, receiver) = async_channel::bounded(1);
+            sender.try_send(object_pieces(id, None, None)).unwrap();
+            rig.service.peers.get_mut(&peer_id).unwrap().sender = Some(sender);
+            (peer_id, receiver)
+        };
+        // Makes room in the queue of a peer, announces the news that is due, and returns the
+        // chunks the peer was told we have.
+        let announced_once_room = |rig: &mut Rig, receiver: &async_channel::Receiver<_>| {
+            receiver.try_recv().unwrap();
+            rig.service.flush_announcements();
+            let messages = sent(receiver);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].piece.is_none());
+            messages[0].metadata.as_ref().unwrap().have.num_set_bits()
+        };
+
+        // We publish an aggregate. Neither a chunk nor what we have can be queued for our peer,
+        // so it knows nothing of the aggregate.
+        let (_, receiver) = add_peer_with_full_queue(&mut rig);
+        rig.service
+            .publish(aggregate.new_aggregate(), None)
+            .unwrap();
+        assert_eq!(receiver.len(), 1);
+        assert!(rig.aggregate(id).announcement_pending);
+
+        // It is told once the news is due again, and its queue has room.
+        assert!(!rig.service.announcements_pending());
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        assert!(rig.service.announcements_pending());
+        assert_eq!(
+            announced_once_room(&mut rig, &receiver),
+            E::total_proof_chunks()
+        );
+        assert!(!rig.aggregate(id).announcement_pending);
+
+        // As is a peer whose metadata we could not answer.
+        let (peer_id, receiver) = add_peer_with_full_queue(&mut rig);
+        rig.receive(peer_id, id, Some(metadata(&[], &[])), None);
+        assert_eq!(receiver.len(), 1);
+        assert!(rig.aggregate(id).announcement_pending);
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        assert_eq!(
+            announced_once_room(&mut rig, &receiver),
+            E::total_proof_chunks()
+        );
+        assert!(!rig.aggregate(id).announcement_pending);
     }
 
     #[tokio::test]
