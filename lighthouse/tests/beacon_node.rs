@@ -163,6 +163,26 @@ fn wss_checkpoint_flag() {
         .with_config(|config| assert_eq!(config.chain.weak_subjectivity_checkpoint, state));
 }
 #[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_short_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbe:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_long_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefde:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
 fn max_skip_slots_flag() {
     CommandLineTest::new()
         .flag("max-skip-slots", Some("10"))
@@ -775,12 +795,10 @@ fn builder_user_agent() {
             );
         },
     );
-    run_payload_builder_flag_test_with_config(
-        "builder",
-        "http://meow.cats",
-        Some("builder-user-agent"),
-        Some("anon"),
-        |config| {
+    CommandLineTest::new()
+        .flag("builder-user-agent", Some("anon"))
+        .run_with_zero_port()
+        .with_config(|config| {
             assert_eq!(
                 config
                     .execution_layer
@@ -791,8 +809,7 @@ fn builder_user_agent() {
                     .unwrap(),
                 "anon"
             );
-        },
-    );
+        });
 }
 
 #[test]
@@ -812,21 +829,18 @@ fn test_builder_disable_ssz_flag() {
             );
         },
     );
-    run_payload_builder_flag_test_with_config(
-        "builder",
-        "http://meow.cats",
-        Some("builder-disable-ssz"),
-        None,
-        |config| {
+    CommandLineTest::new()
+        .flag("builder-disable-ssz", None)
+        .run_with_zero_port()
+        .with_config(|config| {
             assert!(
                 config
                     .execution_layer
                     .as_ref()
                     .unwrap()
-                    .disable_builder_ssz_requests,
+                    .disable_builder_ssz_requests
             );
-        },
-    );
+        });
 }
 
 fn run_jwt_optional_flags_test(jwt_flag: &str, jwt_id_flag: &str, jwt_version_flag: &str) {
@@ -2396,6 +2410,16 @@ fn slasher_backend_override_to_default() {
             let slasher_config = config.slasher.as_ref().unwrap();
             assert_eq!(slasher_config.backend, slasher::DatabaseBackend::Lmdb);
         });
+}
+
+#[test]
+#[should_panic(expected = "invalid value")]
+fn slasher_backend_mdbx_is_rejected() {
+    CommandLineTest::new()
+        .flag("slasher", None)
+        .flag("slasher-max-db-size", Some("1"))
+        .flag("slasher-backend", Some("mdbx"))
+        .run_with_zero_port();
 }
 
 #[test]

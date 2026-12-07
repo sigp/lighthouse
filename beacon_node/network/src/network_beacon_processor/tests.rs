@@ -11,13 +11,16 @@ use crate::{
 use beacon_chain::block_verification_types::LookupBlock;
 use beacon_chain::custody_context::NodeCustodyType;
 use beacon_chain::data_column_verification::GossipVerifiedDataColumn;
-use beacon_chain::kzg_utils::{blobs_to_data_column_sidecars, blobs_to_data_column_sidecars_gloas};
+use beacon_chain::kzg_utils::{
+    blobs_to_data_column_sidecars, blobs_to_data_column_sidecars_gloas,
+    min_columns_for_reconstruction,
+};
 use beacon_chain::observed_data_sidecars::DoNotObserve;
 use beacon_chain::test_utils::{
     AttestationStrategy, BeaconChainHarness, BlockStrategy, EphemeralHarnessType, get_kzg,
     pooled_payload_attestation_bits, ptc_seats, test_spec,
 };
-use beacon_chain::{BeaconChain, WhenSlotSkipped};
+use beacon_chain::{BeaconChain, ChainConfig, WhenSlotSkipped};
 use beacon_processor::{work_reprocessing_queue::*, *};
 use enr::{self, CombinedKey};
 use itertools::Itertools;
@@ -41,17 +44,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use types::{
-    AttesterSlashing, ChainSpec, DataColumnSidecarList, DataColumnSubnetId, Domain, Epoch, EthSpec,
-    Hash256, InclusionList, PayloadAttestationData, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-    SignedInclusionList, SignedRoot, SignedVoluntaryExit, SingleAttestation, Slot, Spec, SubnetId,
-    data::BlobIdentifier,
+    AttesterSlashing, ChainSpec, DataColumnSidecar, DataColumnSidecarList, DataColumnSubnetId,
+    Domain, Epoch, EthSpec, Hash256, InclusionList, PayloadAttestationData,
+    PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, SignedInclusionList, SignedRoot, SignedVoluntaryExit,
+    SingleAttestation, Slot, Spec, SubnetId, data::BlobIdentifier,
 };
 
 type E = Spec;
 type T = EphemeralHarnessType<E>;
 
-const SLOTS_PER_EPOCH: u64 = 32;
+const SLOTS_PER_EPOCH: u64 = Spec::SLOTS_PER_EPOCH as u64;
 const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
 const SMALL_CHAIN: u64 = 2;
 const LONG_CHAIN: u64 = SLOTS_PER_EPOCH * 2;
@@ -97,6 +100,7 @@ pub struct TestRigParams {
     beacon_processor_config: BeaconProcessorConfig,
     node_custody_type: NodeCustodyType,
     generate_blobs: bool,
+    enable_partial_columns: bool,
     spec: ChainSpec,
 }
 
@@ -110,6 +114,7 @@ impl TestRig {
             beacon_processor_config: BeaconProcessorConfig::default(),
             node_custody_type: NodeCustodyType::Fullnode,
             generate_blobs: true,
+            enable_partial_columns: true,
             spec,
         })
         .await
@@ -124,6 +129,7 @@ impl TestRig {
             beacon_processor_config: BeaconProcessorConfig::default(),
             node_custody_type: NodeCustodyType::Supernode,
             generate_blobs: true,
+            enable_partial_columns: true,
             spec,
         })
         .await
@@ -185,6 +191,7 @@ impl TestRig {
             beacon_processor_config,
             node_custody_type,
             generate_blobs,
+            enable_partial_columns,
             spec,
         } = params;
 
@@ -195,7 +202,10 @@ impl TestRig {
             .fresh_ephemeral_store()
             .mock_execution_layer()
             .node_custody_type(node_custody_type)
-            .chain_config(<_>::default())
+            .chain_config(ChainConfig {
+                enable_partial_columns,
+                ..ChainConfig::default()
+            })
             .build();
 
         harness
@@ -324,7 +334,10 @@ impl TestRig {
 
         let enr_key = CombinedKey::generate_secp256k1();
         let enr = enr::Enr::builder().build(&enr_key).unwrap();
-        let network_config = Arc::new(NetworkConfig::default());
+        // The chain and the network must agree on whether partial columns are enabled.
+        let mut network_config = NetworkConfig::default();
+        network_config.enable_partial_columns = harness.chain.config.enable_partial_columns;
+        let network_config = Arc::new(network_config);
         let network_globals = Arc::new(NetworkGlobals::new(
             enr,
             meta_data,
@@ -470,18 +483,64 @@ impl TestRig {
 
     pub fn enqueue_gossip_data_columns(&self, col_index: usize) {
         if let Some(data_columns) = self.next_data_columns.as_ref() {
-            let data_column = data_columns.get(col_index).unwrap();
-            self.network_beacon_processor
-                .send_gossip_data_column_sidecar(
-                    junk_message_id(),
-                    junk_peer_id(),
-                    DataColumnSubnetId::from_column_index(*data_column.index(), &self.chain.spec),
-                    data_column.clone(),
-                    Duration::from_secs(0),
-                    true,
-                )
-                .unwrap();
+            self.enqueue_gossip_data_column(data_columns.get(col_index).unwrap().clone());
         }
+    }
+
+    pub fn enqueue_gossip_data_column(&self, data_column: Arc<DataColumnSidecar<E>>) {
+        self.network_beacon_processor
+            .send_gossip_data_column_sidecar(
+                junk_message_id(),
+                junk_peer_id(),
+                DataColumnSubnetId::from_column_index(*data_column.index(), &self.chain.spec),
+                data_column,
+                Duration::from_secs(0),
+                true,
+            )
+            .unwrap();
+    }
+
+    /// The data columns of `next_block` that this node samples. Post-Gloas the harness does not
+    /// return the blobs with the block, so the columns are built from the blobs held by the mock
+    /// EL.
+    pub fn next_block_sampling_columns(&self) -> DataColumnSidecarList<E> {
+        let Ok(bid) = self
+            .next_block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+        else {
+            return self.next_data_columns.clone().unwrap_or_default();
+        };
+        let blobs = self
+            ._harness
+            .execution_block_generator()
+            .blobs_bundles
+            .values()
+            .find(|bundle| {
+                bundle
+                    .commitments
+                    .iter()
+                    .eq(bid.message().blob_kzg_commitments().iter())
+            })
+            .expect("the mock EL should hold the blobs of the next block")
+            .blobs
+            .clone();
+        let sampling_indices = self
+            .chain
+            .custody_context
+            .sampling_columns_for_epoch(self.next_block.epoch());
+        blobs_to_data_column_sidecars_gloas(
+            &blobs.iter().collect::<Vec<_>>(),
+            self.next_block.canonical_root(),
+            self.next_block.slot(),
+            &self.chain.kzg,
+            &self.chain.spec,
+        )
+        .expect("should build Gloas data columns")
+        .into_iter()
+        .filter(|column| sampling_indices.contains(column.index()))
+        .collect()
     }
 
     pub fn enqueue_lookup_block(&self) {
@@ -1159,21 +1218,122 @@ async fn data_column_reconstruction_at_deadline() {
         .slot_clock
         .set_current_time(slot_start + Duration::from_millis(reconstruction_deadline_millis));
 
-    let min_columns_for_reconstruction = E::number_of_columns() / 2;
+    let min_columns_for_reconstruction = min_columns_for_reconstruction::<E>();
 
-    // Enqueue all columns first - at deadline, reconstruction races with gossip drain
+    // Reconstruction is not scheduled while fewer than half of the columns are cached, so each
+    // of these columns completes without a reconstruction event, even past the deadline.
+    for i in 0..min_columns_for_reconstruction - 1 {
+        rig.enqueue_gossip_data_columns(i);
+        rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+            .await;
+    }
+
+    // Wait for a while, as the columns above may complete faster than a reconstruction scheduled
+    // without a delay is dispatched.
+    rig.assert_no_events_for(QUEUED_RECONSTRUCTION_DELAY).await;
+
+    // The column that reaches half of the columns triggers reconstruction without a delay.
+    rig.enqueue_gossip_data_columns(min_columns_for_reconstruction - 1);
+    rig.assert_event_journal_contains_ordered(&[
+        WorkType::GossipDataColumnSidecar,
+        WorkType::ColumnReconstruction,
+    ])
+    .await;
+}
+
+// Test that reconstruction still runs when the columns needed for it arrive after a pause longer
+// than the reconstruction delay.
+#[tokio::test]
+async fn data_column_reconstruction_after_gossip_pause() {
+    let spec = test_spec::<E>();
+    // Pre-Gloas data-column path: a Gloas block carries its columns in the payload envelope, so the
+    // harness produces no block-level data columns and this gossip/reconstruction flow doesn't apply.
+    if spec.fulu_fork_epoch.is_none() || spec.gloas_fork_epoch.is_some() {
+        return;
+    };
+
+    let mut rig = TestRig::new_supernode(SMALL_CHAIN).await;
+
+    let slot = rig.next_block.slot();
+    let block_root = rig.next_block.canonical_root();
+    let epoch = slot.epoch(E::slots_per_epoch());
+    let slot_start = rig.chain.slot_clock.start_of(slot).unwrap();
+    rig.chain.slot_clock.set_current_time(slot_start);
+
+    let min_columns_for_reconstruction = min_columns_for_reconstruction::<E>();
+
+    for i in 0..min_columns_for_reconstruction - 1 {
+        rig.enqueue_gossip_data_columns(i);
+        rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+            .await;
+    }
+
+    // No further column arrives for longer than the reconstruction delay. There are too few
+    // columns to reconstruct, so nothing is dispatched.
+    rig.assert_no_events_for(QUEUED_RECONSTRUCTION_DELAY * 2)
+        .await;
+
+    rig.enqueue_gossip_data_columns(min_columns_for_reconstruction - 1);
+    rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+        .await;
+    rig.assert_event_journal_completes(&[WorkType::ColumnReconstruction])
+        .await;
+
+    // Reconstruction ran, so the cache now holds every column.
+    assert_eq!(
+        rig.chain
+            .cached_data_column_indexes(&block_root, epoch)
+            .map(|indexes| indexes.len()),
+        Some(E::number_of_columns())
+    );
+}
+
+// Test that reconstruction runs when the columns needed for it are processed concurrently.
+#[tokio::test]
+async fn data_column_reconstruction_with_concurrent_columns() {
+    let spec = test_spec::<E>();
+    // Pre-Gloas data-column path: a Gloas block carries its columns in the payload envelope, so the
+    // harness produces no block-level data columns and this gossip/reconstruction flow doesn't apply.
+    if spec.fulu_fork_epoch.is_none() || spec.gloas_fork_epoch.is_some() {
+        return;
+    };
+
+    let mut rig = TestRig::new_supernode(SMALL_CHAIN).await;
+
+    let slot = rig.next_block.slot();
+    let block_root = rig.next_block.canonical_root();
+    let epoch = slot.epoch(E::slots_per_epoch());
+    let slot_start = rig.chain.slot_clock.start_of(slot).unwrap();
+
+    // Past the deadline reconstruction is dispatched without a delay.
+    let slot_duration = rig.chain.slot_clock.slot_duration().as_millis() as u64;
+    let reconstruction_deadline_millis =
+        (slot_duration * RECONSTRUCTION_DEADLINE.0) / RECONSTRUCTION_DEADLINE.1;
+    rig.chain
+        .slot_clock
+        .set_current_time(slot_start + Duration::from_millis(reconstruction_deadline_millis));
+
+    let min_columns_for_reconstruction = min_columns_for_reconstruction::<E>();
     for i in 0..min_columns_for_reconstruction {
         rig.enqueue_gossip_data_columns(i);
     }
 
-    // Expect all gossip events + reconstruction
+    // Only the column that reaches half of the columns requests reconstruction, so there is a
+    // single reconstruction event after all gossip events.
     let mut expected_events: Vec<WorkType> = (0..min_columns_for_reconstruction)
         .map(|_| WorkType::GossipDataColumnSidecar)
         .collect();
     expected_events.push(WorkType::ColumnReconstruction);
-
     rig.assert_event_journal_contains_ordered(&expected_events)
         .await;
+
+    // Reconstruction ran, so the cache now holds every column.
+    assert_eq!(
+        rig.chain
+            .cached_data_column_indexes(&block_root, epoch)
+            .map(|indexes| indexes.len()),
+        Some(E::number_of_columns())
+    );
 }
 
 // Test the column reconstruction is delayed for columns that arrive for a previous slot.
@@ -1420,6 +1580,7 @@ async fn new_rig_disable_blobs_pre_fulu() -> TestRig {
         beacon_processor_config: Default::default(),
         node_custody_type: Default::default(),
         generate_blobs: enable_blobs,
+        enable_partial_columns: true,
         spec,
     })
     .await
@@ -1580,6 +1741,327 @@ async fn attestation_to_unknown_block_processed_after_engine_blobs() {
         rig.chain.naive_aggregation_pool.read().num_items(),
         initial_attns + 1
     );
+}
+
+/// With partial columns disabled, columns fetched from the EL must still be imported and published
+/// as full columns, and no partial messages are sent.
+#[tokio::test]
+async fn engine_blobs_import_with_partial_columns_disabled() {
+    use beacon_chain::fetch_blobs::PartialHeaderOrBid;
+    use beacon_chain::payload_envelope_verification::EnvelopeSource;
+    use beacon_chain::{AvailabilityProcessingStatus, NotifyExecutionLayer};
+    use lighthouse_network::PubsubMessage;
+    use types::block::BlockImportSource;
+
+    // There are no data columns before Fulu.
+    let mut spec = test_spec::<E>();
+    if spec.fulu_fork_epoch.is_none() {
+        return;
+    }
+    let is_gloas = spec.gloas_fork_epoch.is_some();
+    spec.shard_committee_period = 2;
+
+    let mut rig = TestRig::new_parametric(TestRigParams {
+        chain_length: SMALL_CHAIN,
+        beacon_processor_config: BeaconProcessorConfig::default(),
+        node_custody_type: NodeCustodyType::Fullnode,
+        generate_blobs: true,
+        enable_partial_columns: false,
+        spec,
+    })
+    .await;
+    assert!(
+        rig.chain
+            .data_availability_checker
+            .partial_assembler()
+            .is_none(),
+        "no partial assembler should exist when partial columns are disabled"
+    );
+    assert!(
+        !rig.network_beacon_processor
+            .network_globals
+            .config
+            .enable_partial_columns
+    );
+
+    // Process the block directly, without starting the network processor's concurrent EL fetch.
+    // Withhold the columns so they can only come from the explicit EL fetch below.
+    let block_root = rig.next_block.canonical_root();
+    let epoch = rig.next_block.epoch();
+    let expected_indices = rig
+        .chain
+        .custody_context
+        .sampling_columns_for_epoch(epoch)
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    let result = rig
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+    if is_gloas {
+        // The block is imported on its own, the columns belong to the payload envelope.
+        assert_matches!(result, AvailabilityProcessingStatus::Imported(..));
+    } else {
+        assert_matches!(result, AvailabilityProcessingStatus::MissingComponents(..));
+    }
+
+    // Fetch the blobs from the EL and publish the resulting columns, as done after a gossip block.
+    let header_or_bid = PartialHeaderOrBid::try_from_block(rig.next_block.as_ref()).unwrap();
+    rig.network_beacon_processor
+        .fetch_engine_blobs_and_publish_full(
+            header_or_bid.clone(),
+            block_root,
+            true,
+            EnvelopeSource::Gossip,
+        )
+        .await;
+    rig.network_beacon_processor
+        .publish_partial_data_columns(header_or_bid, block_root)
+        .await;
+    if is_gloas {
+        assert!(
+            expected_indices.iter().all(|index| rig
+                .chain
+                .pending_payload_cache
+                .is_column_complete(&block_root, *index)),
+            "the columns from the EL should be held for the payload envelope"
+        );
+        assert!(!rig.chain.is_block_data_imported(block_root));
+
+        // The envelope arrives after its columns and can be imported right away.
+        rig.network_beacon_processor
+            .clone()
+            .process_lookup_envelope(
+                block_root,
+                rig.next_block_envelope
+                    .clone()
+                    .expect("the next block should have an envelope post-Gloas"),
+                BlockProcessType::SinglePayloadEnvelope(1),
+            )
+            .await;
+        assert!(
+            rig.chain
+                .get_payload_envelope(&block_root)
+                .unwrap()
+                .is_some(),
+            "the payload envelope should be imported using the columns from the EL"
+        );
+    } else {
+        assert_eq!(
+            rig.head_root(),
+            block_root,
+            "the block should be imported using the columns from the EL"
+        );
+    }
+    assert!(rig.chain.is_block_data_imported(block_root));
+
+    // Every sampled column must be published as a full column, and nothing as a partial.
+    let mut published_indices = HashSet::new();
+    let mut record_network_message = |message: NetworkMessage<E>| match message {
+        NetworkMessage::Publish { messages } => {
+            for message in messages {
+                if let PubsubMessage::DataColumnSidecar(subnet_and_column) = message {
+                    published_indices.insert(*subnet_and_column.1.index());
+                }
+            }
+            published_indices.len()
+        }
+        NetworkMessage::PublishPartialColumns { .. } => {
+            panic!("partial columns must not be published when disabled")
+        }
+        _ => published_indices.len(),
+    };
+    // Columns are published gradually by a background task.
+    tokio::time::timeout(STANDARD_TIMEOUT, async {
+        while let Some(message) = rig.network_rx.recv().await {
+            if record_network_message(message) == expected_indices.len() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("all sampled columns should be published as full columns");
+    while let Ok(message) = rig.network_rx.try_recv() {
+        record_network_message(message);
+    }
+    assert_eq!(published_indices, expected_indices);
+}
+
+/// Deliver every sampled column of the next block as a full column over gossip. Each one must be
+/// accepted, and together they must complete the import. A column is republished as a partial if
+/// and only if partial columns are enabled.
+async fn import_gossip_data_columns(enable_partial_columns: bool) {
+    use beacon_chain::{AvailabilityProcessingStatus, NotifyExecutionLayer};
+    use lighthouse_network::PubsubPartialMessage;
+    use types::block::BlockImportSource;
+
+    // There are no data columns before Fulu.
+    let mut spec = test_spec::<E>();
+    if spec.fulu_fork_epoch.is_none() {
+        return;
+    }
+    let is_gloas = spec.gloas_fork_epoch.is_some();
+    spec.shard_committee_period = 2;
+
+    let mut rig = TestRig::new_parametric(TestRigParams {
+        chain_length: SMALL_CHAIN,
+        beacon_processor_config: BeaconProcessorConfig::default(),
+        node_custody_type: NodeCustodyType::Fullnode,
+        generate_blobs: true,
+        enable_partial_columns,
+        spec,
+    })
+    .await;
+    assert_eq!(
+        rig.chain
+            .data_availability_checker
+            .partial_assembler()
+            .is_some(),
+        enable_partial_columns,
+        "the partial assembler should exist only if partial columns are enabled"
+    );
+
+    // Process the block directly, without starting the network processor's concurrent EL fetch, so
+    // that the columns can only come from gossip.
+    let block_root = rig.next_block.canonical_root();
+    let result = rig
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+    if is_gloas {
+        // The block is imported on its own, the columns belong to the payload envelope. Execute the
+        // envelope so that it is only waiting for its columns, like the block is before Gloas.
+        assert_matches!(result, AvailabilityProcessingStatus::Imported(..));
+        rig.network_beacon_processor
+            .clone()
+            .process_lookup_envelope(
+                block_root,
+                rig.next_block_envelope
+                    .clone()
+                    .expect("the next block should have an envelope post-Gloas"),
+                BlockProcessType::SinglePayloadEnvelope(1),
+            )
+            .await;
+        assert!(
+            rig.chain
+                .get_payload_envelope(&block_root)
+                .unwrap()
+                .is_none(),
+            "the envelope should await its columns"
+        );
+    } else {
+        assert_matches!(result, AvailabilityProcessingStatus::MissingComponents(..));
+    }
+    assert!(!rig.chain.is_block_data_imported(block_root));
+    // Only messages caused by the gossip columns are of interest below.
+    while rig.network_rx.try_recv().is_ok() {}
+
+    let data_columns = rig.next_block_sampling_columns();
+    let expected_indices = rig
+        .chain
+        .custody_context
+        .sampling_columns_for_epoch(rig.next_block.epoch())
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        data_columns
+            .iter()
+            .map(|column| *column.index())
+            .collect::<HashSet<_>>(),
+        expected_indices,
+        "precondition: there is a column for every sampled index"
+    );
+    for data_column in data_columns {
+        rig.enqueue_gossip_data_column(data_column);
+        rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+            .await;
+    }
+
+    if is_gloas {
+        assert!(
+            rig.chain
+                .get_payload_envelope(&block_root)
+                .unwrap()
+                .is_some(),
+            "the payload envelope should be imported using the columns from gossip"
+        );
+    } else {
+        rig.wait_for_head_root(block_root).await;
+    }
+    assert!(rig.chain.is_block_data_imported(block_root));
+
+    // All messages were sent before the last column finished processing.
+    let mut accepted = 0;
+    let mut republished_indices = HashSet::new();
+    while let Ok(message) = rig.network_rx.try_recv() {
+        match message {
+            NetworkMessage::ValidationResult {
+                validation_result, ..
+            } => {
+                assert_matches!(validation_result, MessageAcceptance::Accept);
+                accepted += 1;
+            }
+            NetworkMessage::PublishPartialColumns { messages } => {
+                for message in messages {
+                    let index = match message {
+                        PubsubPartialMessage::DataColumnFulu { column, .. } => column.index,
+                        PubsubPartialMessage::DataColumnGloas { column, .. } => column.index,
+                    };
+                    assert!(
+                        republished_indices.insert(index),
+                        "column {index} was republished as a partial more than once"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        accepted,
+        expected_indices.len(),
+        "every gossip column should be accepted for propagation"
+    );
+    if enable_partial_columns {
+        assert_eq!(
+            republished_indices, expected_indices,
+            "every gossip column should be republished as a partial"
+        );
+    } else {
+        assert!(
+            republished_indices.is_empty(),
+            "partial columns must not be published when disabled"
+        );
+    }
+}
+
+/// With partial columns disabled, full columns received over gossip must still be accepted and
+/// imported, and none of them is republished as a partial.
+#[tokio::test]
+async fn gossip_data_columns_import_with_partial_columns_disabled() {
+    import_gossip_data_columns(false).await
+}
+
+/// The counterpart of the test above: the same columns are republished as partials if partial
+/// columns are enabled, so the absence of partials above is due to the setting.
+#[tokio::test]
+async fn gossip_data_columns_import_with_partial_columns_enabled() {
+    import_gossip_data_columns(true).await
 }
 
 /// Ensure that attestations that reference an unknown block get properly re-queued and
@@ -2078,6 +2560,202 @@ async fn rpc_columns_notify_after_deferred_block_import() {
     );
 }
 
+/// Before Gloas, column reconstruction completes a block import and should notify the
+/// reprocessing queue with `BlockImported`.
+#[tokio::test]
+async fn reconstructed_columns_notify_after_deferred_block_import() {
+    use beacon_chain::{AvailabilityProcessingStatus, NotifyExecutionLayer};
+    use types::BlockImportSource;
+
+    let spec = test_spec::<E>();
+    if spec.fulu_fork_epoch.is_none() || spec.gloas_fork_epoch.is_some() {
+        return;
+    }
+
+    let rig = TestRig::new_supernode(SMALL_CHAIN).await;
+    let block_root = rig.next_block.canonical_root();
+    let slot = rig.next_block.slot();
+
+    let block_result = rig
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await;
+    assert_matches!(
+        block_result,
+        Ok(AvailabilityProcessingStatus::MissingComponents(_, pending_root))
+            if pending_root == block_root
+    );
+
+    let mut partial_columns = rig
+        .next_data_columns
+        .clone()
+        .expect("the next block should have data columns pre-Gloas");
+    partial_columns.truncate(E::number_of_columns() / 2);
+    let partial_result = rig.chain.process_rpc_custody_columns(partial_columns).await;
+    assert_matches!(
+        partial_result,
+        Ok(AvailabilityProcessingStatus::MissingComponents(_, pending_root))
+            if pending_root == block_root
+    );
+
+    let (processor, mut beacon_processor_rx) = rig.processor_with_reprocess_receiver();
+    processor
+        .attempt_data_column_reconstruction(slot, block_root)
+        .await;
+
+    assert!(
+        rig.chain.is_block_data_imported(block_root),
+        "reconstruction should import the block"
+    );
+    assert_matches!(
+        beacon_processor_rx.try_recv(),
+        Ok(WorkEvent {
+            work: Work::Reprocess(ReprocessQueueMessage::BlockImported {
+                block_root: notified_root
+            }),
+            ..
+        }) if notified_root == block_root
+    );
+    assert_matches!(
+        beacon_processor_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+}
+
+/// Under Gloas, column reconstruction completes an envelope import and should notify the
+/// reprocessing queue with `PayloadEnvelopeImported`.
+#[tokio::test]
+async fn reconstructed_columns_notify_after_deferred_envelope_import() {
+    use beacon_chain::{AvailabilityProcessingStatus, NotifyExecutionLayer};
+    use types::BlockImportSource;
+
+    if test_spec::<E>().gloas_fork_epoch.is_none() {
+        return;
+    }
+
+    let rig = TestRig::new_supernode(SMALL_CHAIN).await;
+    let block_root = rig.next_block.canonical_root();
+    let slot = rig.next_block.slot();
+
+    let block_result = rig
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, rig.next_block.clone()),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await;
+    assert_matches!(block_result, Ok(AvailabilityProcessingStatus::Imported(..)));
+
+    let (processor, mut beacon_processor_rx) = rig.processor_with_reprocess_receiver();
+    processor
+        .clone()
+        .process_lookup_envelope(
+            block_root,
+            rig.next_block_envelope
+                .clone()
+                .expect("the next block should have an envelope post-Gloas"),
+            BlockProcessType::SinglePayloadEnvelope(1),
+        )
+        .await;
+    assert!(
+        rig.chain
+            .get_payload_envelope(&block_root)
+            .unwrap()
+            .is_none(),
+        "envelope should await custody columns"
+    );
+    assert!(
+        rig.chain
+            .pending_payload_cache
+            .get_executed_payload_envelope(&block_root)
+            .is_some(),
+        "executed envelope should remain pending on custody columns"
+    );
+    assert_matches!(
+        beacon_processor_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    let bid = rig
+        .next_block
+        .message()
+        .body()
+        .signed_execution_payload_bid()
+        .expect("Gloas payload bid");
+    let blobs = {
+        let generator = rig._harness.execution_block_generator();
+        generator
+            .blobs_bundles
+            .values()
+            .find(|bundle| {
+                bundle
+                    .commitments
+                    .iter()
+                    .eq(bid.message().blob_kzg_commitments().iter())
+            })
+            .expect("blobs for next block")
+            .blobs
+            .clone()
+    };
+    let mut partial_columns = blobs_to_data_column_sidecars_gloas(
+        &blobs.iter().collect::<Vec<_>>(),
+        block_root,
+        slot,
+        &rig.chain.kzg,
+        &rig.chain.spec,
+    )
+    .expect("build Gloas columns");
+    partial_columns.truncate(E::number_of_columns() / 2);
+    let partial_result = rig.chain.process_rpc_custody_columns(partial_columns).await;
+    assert_matches!(
+        partial_result,
+        Ok(AvailabilityProcessingStatus::MissingComponents(_, pending_root))
+            if pending_root == block_root
+    );
+    assert_matches!(
+        beacon_processor_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    processor
+        .attempt_data_column_reconstruction(slot, block_root)
+        .await;
+
+    assert!(
+        rig.chain
+            .get_payload_envelope(&block_root)
+            .unwrap()
+            .is_some(),
+        "reconstruction should import the envelope"
+    );
+    assert!(
+        rig.chain.is_block_data_imported(block_root),
+        "reconstruction should import the envelope"
+    );
+    assert_matches!(
+        beacon_processor_rx.try_recv(),
+        Ok(WorkEvent {
+            work: Work::Reprocess(ReprocessQueueMessage::PayloadEnvelopeImported {
+                block_root: notified_root
+            }),
+            ..
+        }) if notified_root == block_root
+    );
+    assert_matches!(
+        beacon_processor_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+}
+
 /// Ensure that attestations that reference an unknown block get properly re-queued and re-processed
 /// when the block is not seen.
 #[tokio::test]
@@ -2311,6 +2989,7 @@ async fn test_backfill_sync_processing_rate_limiting_disabled() {
         beacon_processor_config,
         node_custody_type: NodeCustodyType::Fullnode,
         generate_blobs: true,
+        enable_partial_columns: true,
         spec: test_spec::<E>(),
     })
     .await;
@@ -2398,6 +3077,7 @@ async fn test_blobs_by_range_spans_fulu_fork() {
         beacon_processor_config: BeaconProcessorConfig::default(),
         node_custody_type: NodeCustodyType::Fullnode,
         generate_blobs: true,
+        enable_partial_columns: true,
         spec,
     })
     .await;
@@ -2607,6 +3287,134 @@ async fn test_data_columns_by_range_request_only_returns_requested_columns() {
         !unique_received.is_empty(),
         "Should have received at least some data columns"
     );
+}
+
+/// Test that DataColumnsByRange answers in `(slot, column_index)` order, without repeats, when the
+/// request lists its columns in another order.
+#[tokio::test]
+async fn test_data_columns_by_range_response_in_slot_and_column_order() {
+    if test_spec::<E>().fulu_fork_epoch.is_none() {
+        return;
+    };
+
+    let mut rig = TestRig::new(64).await;
+    let slot_count = 4;
+
+    let mut available_columns: Vec<u64> = rig
+        .chain
+        .custody_context
+        .sampling_columns_for_epoch(rig.chain.epoch().unwrap())
+        .to_vec();
+    available_columns.sort_unstable();
+
+    // Decreasing order, with one column twice.
+    let requested_columns = vec![
+        available_columns[2],
+        available_columns[0],
+        available_columns[2],
+    ];
+
+    rig.enqueue_data_columns_by_range_request(slot_count, requested_columns);
+
+    let mut received = Vec::new();
+
+    while let Some(next) = rig.network_rx.recv().await {
+        if let NetworkMessage::SendResponse {
+            peer_id: _,
+            response: Response::DataColumnsByRange(data_column),
+            inbound_request_id: _,
+        } = next
+        {
+            if let Some(column) = data_column {
+                received.push((column.slot(), *column.index()));
+            } else {
+                break;
+            }
+        } else {
+            panic!("unexpected message {:?}", next);
+        }
+    }
+
+    assert!(
+        !received.is_empty(),
+        "Should have received at least some data columns"
+    );
+    let mut expected = received.clone();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(received, expected);
+}
+
+/// Test that DataColumnsByRange keeps serving the columns the node custodied before a CGC
+/// increase for ranges custody backfill has not reached yet, and only refuses requests that
+/// need a column the node does not have there.
+#[tokio::test]
+async fn test_data_columns_by_range_during_cgc_backfill() {
+    if test_spec::<E>().fulu_fork_epoch.is_none() {
+        return;
+    };
+
+    let mut rig = TestRig::new(64).await;
+    let slot_count = 4;
+
+    let custody_columns = rig
+        .chain
+        .custody_context
+        .custody_columns_for_epoch(Some(Epoch::new(0)))
+        .to_vec();
+    let custodied_column = custody_columns[0];
+    let missing_column = (0..E::number_of_columns() as u64)
+        .find(|column| !custody_columns.contains(column))
+        .expect("a full node should not custody every column");
+
+    // Perform a CGC increase that takes effect next epoch and has not been backfilled.
+    let cgc_change = rig
+        .chain
+        .custody_context
+        .register_validators(vec![(42, 1337)], rig.chain.slot().unwrap())
+        .expect("should trigger a CGC increase");
+    assert_eq!(cgc_change.effective_epoch, rig.chain.epoch().unwrap() + 1);
+    assert!(cgc_change.new_custody_group_count > cgc_change.old_custody_group_count);
+    rig.chain.update_data_column_custody_info(Some(
+        cgc_change.effective_epoch.start_slot(E::slots_per_epoch()),
+    ));
+
+    // A column custodied before the increase is still served.
+    rig.enqueue_data_columns_by_range_request(slot_count, vec![custodied_column]);
+    let mut received_columns = 0;
+    while let Some(next) = rig.network_rx.recv().await {
+        if let NetworkMessage::SendResponse {
+            peer_id: _,
+            response: Response::DataColumnsByRange(data_column),
+            inbound_request_id: _,
+        } = next
+        {
+            if let Some(column) = data_column {
+                assert_eq!(*column.index(), custodied_column);
+                received_columns += 1;
+            } else {
+                break;
+            }
+        } else {
+            panic!("unexpected message {:?}", next);
+        }
+    }
+    assert!(
+        received_columns > 0,
+        "Should have received at least some data columns"
+    );
+
+    // A request that needs a column the node did not custody at that epoch is refused.
+    rig.enqueue_data_columns_by_range_request(slot_count, vec![custodied_column, missing_column]);
+    match rig.network_rx.recv().await.expect("a network message") {
+        NetworkMessage::SendErrorResponse { error, .. } => {
+            assert_matches!(
+                error,
+                lighthouse_network::rpc::RpcErrorResponse::ResourceUnavailable
+            );
+        }
+        other => panic!("expected SendErrorResponse, got {:?}", other),
+    }
 }
 
 /// Test that DataColumnsByRange does not return duplicate data columns for skip slots.
