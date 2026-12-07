@@ -3961,6 +3961,7 @@ where
                 &block_root,
                 &sync_aggregate,
                 &self.spec,
+                self.chain.event_handler.as_ref(),
             );
     }
 
