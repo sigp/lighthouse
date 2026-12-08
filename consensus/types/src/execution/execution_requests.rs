@@ -30,14 +30,6 @@ pub type BuilderDepositRequests<E> =
     VariableList<BuilderDepositRequest, <E as EthSpec>::MaxBuilderDepositRequestsPerPayload>;
 pub type BuilderExitRequests<E> =
     VariableList<BuilderExitRequest, <E as EthSpec>::MaxBuilderExitRequestsPerPayload>;
-pub type ValidatorPqRegistrationRequests<E> = ProgressiveVariableList<
-    ValidatorPqRegistrationRequest,
-    <E as EthSpec>::MaxValidatorPqRegistrationRequestsPerPayload,
->;
-pub type BuilderPqRegistrationRequests<E> = ProgressiveVariableList<
-    BuilderPqRegistrationRequest,
-    <E as EthSpec>::MaxBuilderPqRegistrationRequestsPerPayload,
->;
 
 /// EIP-7685 execution requests.
 ///
@@ -120,10 +112,16 @@ pub struct ExecutionRequests<E: EthSpec> {
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
     // [New in Heze:EIP8483]
     #[superstruct(only(Heze))]
-    pub validator_pq_registrations: ValidatorPqRegistrationRequests<E>,
+    pub validator_pq_registrations: ProgressiveVariableList<
+        ValidatorPqRegistrationRequest,
+        E::MaxValidatorPqRegistrationRequestsPerPayload,
+    >,
     // [New in Heze:EIP8483]
     #[superstruct(only(Heze))]
-    pub builder_pq_registrations: BuilderPqRegistrationRequests<E>,
+    pub builder_pq_registrations: ProgressiveVariableList<
+        BuilderPqRegistrationRequest,
+        E::MaxBuilderPqRegistrationRequestsPerPayload,
+    >,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E> {

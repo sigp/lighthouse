@@ -562,6 +562,7 @@ mod ssz_static {
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<ExecutionRequestsGloas<Spec>, Spec>::gloas_only().run();
+        SszStaticHandler::<ExecutionRequestsHeze<Spec>, Spec>::heze_only().run();
     }
 
     // Gloas and later
@@ -628,6 +629,27 @@ mod ssz_static {
     #[test]
     fn signed_proposer_preferences() {
         SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_and_later().run();
+    }
+
+    // Heze and later
+    #[test]
+    fn validator_pq_registration_request() {
+        SszStaticHandler::<ValidatorPqRegistrationRequest, Spec>::heze_and_later().run();
+    }
+
+    #[test]
+    fn validator_pq_registration() {
+        SszStaticHandler::<ValidatorPqRegistration, Spec>::heze_and_later().run();
+    }
+
+    #[test]
+    fn builder_pq_registration_request() {
+        SszStaticHandler::<BuilderPqRegistrationRequest, Spec>::heze_and_later().run();
+    }
+
+    #[test]
+    fn builder_pq_registration() {
+        SszStaticHandler::<BuilderPqRegistration, Spec>::heze_and_later().run();
     }
 }
 
