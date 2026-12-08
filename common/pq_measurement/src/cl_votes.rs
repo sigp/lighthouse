@@ -1176,15 +1176,18 @@ mod tests {
             .filter(|r| r["event_name"] == RECEIPT)
             .collect();
         assert_eq!(received_records.len(), 3);
+        let received_unix_ns = received.unix_ns.to_string();
+        let received_mono_ns = received.mono_ns.to_string();
         assert!(
             received_records
                 .iter()
-                .all(|r| r["timestamp_unix_ns"] == received.unix_ns.to_string())
+                .all(|r| r["timestamp_unix_ns"].as_str() == Some(received_unix_ns.as_str()))
         );
         assert!(
             received_records
                 .iter()
-                .all(|r| r["data"]["received"]["mono_ns"] == received.mono_ns.to_string())
+                .all(|r| r["data"]["received"]["mono_ns"].as_str()
+                    == Some(received_mono_ns.as_str()))
         );
         assert!(
             received_records
