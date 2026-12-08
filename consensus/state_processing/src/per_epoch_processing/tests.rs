@@ -180,20 +180,31 @@ async fn bls_withdrawal_credentials_deposit_followed_by_execution_deposit_from_h
         pending_deposit(100, spec.eth1_address_withdrawal_prefix_byte, true, &spec),
     ];
 
-    let (_, mut state) = process_pending_deposits(Some(Epoch::new(0)), &deposits).await;
-    let validator_index = state
-        .get_validator_index(&deposits[1].pubkey)
-        .unwrap()
-        .unwrap();
-    let validator = state.get_validator(validator_index).unwrap();
-    assert_eq!(
-        validator.withdrawal_credentials,
-        deposits[1].withdrawal_credentials
-    );
-    assert_eq!(
-        state.get_balance(validator_index).unwrap(),
-        deposits[1].amount
-    );
+    // Before Heze the second deposit tops up the validator created by the first. From Heze the
+    // first is skipped and the second creates the validator.
+    for (heze_fork_epoch, expected, expected_balance) in [
+        (None, &deposits[0], deposits[0].amount + deposits[1].amount),
+        (Some(Epoch::new(0)), &deposits[1], deposits[1].amount),
+    ] {
+        let (pre_state, mut state) = process_pending_deposits(heze_fork_epoch, &deposits).await;
+        assert_eq!(state.validators().len(), pre_state.validators().len() + 1);
+        let validator_index = state
+            .get_validator_index(&expected.pubkey)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state
+                .get_validator(validator_index)
+                .unwrap()
+                .withdrawal_credentials,
+            expected.withdrawal_credentials
+        );
+        assert_eq!(
+            state.get_balance(validator_index).unwrap(),
+            expected_balance
+        );
+        assert!(state.pending_deposits().unwrap().is_empty());
+    }
 }
 
 mod release_tests {
