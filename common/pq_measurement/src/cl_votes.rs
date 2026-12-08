@@ -530,12 +530,14 @@ pub fn subscription_loss_generation(recorder: &Recorder) -> u64 {
     })
 }
 
-#[derive(Debug)]
 struct PublicationData {
     vote: Vote,
     handoff: Stamp,
     invocation: OnceLock<Invocation>,
     completion: OnceLock<Completion>,
+    // The outbound network channel can still own a handle after observation expiry.
+    // Keep all retained publication metadata covered by the shared permit until it drops.
+    _permit: crate::cl::PendingPermit,
 }
 
 #[derive(Debug)]
@@ -586,16 +588,10 @@ pub fn publication(recorder: &Arc<Recorder>, vote: Vote) -> Option<Publication> 
         handoff,
         invocation: OnceLock::new(),
         completion: OnceLock::new(),
+        _permit: permit,
     });
     capture
-        .try_send(
-            recorder,
-            PUBLICATION,
-            Command::Started {
-                data: data.clone(),
-                permit,
-            },
-        )
+        .try_send(recorder, PUBLICATION, Command::Started(data.clone()))
         .then(|| Publication {
             recorder: recorder.clone(),
             data,
@@ -686,10 +682,7 @@ enum Command {
         id: [u8; 20],
         stamp: Stamp,
     },
-    Started {
-        data: Arc<PublicationData>,
-        permit: crate::cl::PendingPermit,
-    },
+    Started(Arc<PublicationData>),
     Finished(Arc<PublicationData>),
     Subscription {
         digest: [u8; 4],
@@ -756,7 +749,7 @@ impl Capture {
 
 pub(crate) struct Worker {
     receiver: mpsc::Receiver<Command>,
-    pending: HashMap<usize, (Arc<PublicationData>, crate::cl::PendingPermit)>,
+    pending: HashMap<usize, Arc<PublicationData>>,
 }
 
 impl Worker {
@@ -784,10 +777,9 @@ impl Worker {
 
     fn handle(&mut self, recorder: &Recorder, capture: &Capture, command: Command) {
         match command {
-            Command::Started { data, permit } => {
+            Command::Started(data) => {
                 if !Self::close(recorder, capture, &data, false) {
-                    self.pending
-                        .insert(Arc::as_ptr(&data) as usize, (data, permit));
+                    self.pending.insert(Arc::as_ptr(&data) as usize, data);
                 }
             }
             Command::Finished(data) => {
@@ -843,7 +835,7 @@ impl Worker {
 
     fn sweep(&mut self, recorder: &Recorder, capture: &Capture, stopping: bool) {
         self.pending
-            .retain(|_, (data, _)| !Self::close(recorder, capture, data, stopping));
+            .retain(|_, data| !Self::close(recorder, capture, data, stopping));
     }
 
     fn close(
@@ -1281,6 +1273,8 @@ mod tests {
         })
         .await
         .unwrap();
+        // The timed-out record closes, but the queued native handoff still retains its permit.
+        assert_eq!(recorder.cl_pending.load(Ordering::Relaxed), 1);
         let scope = publication.invoke(
             Route {
                 digest: [1, 2, 3, 4],
@@ -1292,6 +1286,7 @@ mod tests {
         let returned = publication.stamp();
         publication.returned(scope, returned, "accepted", "none");
         assert!(recorder.shutdown(Duration::from_secs(3)).await);
+        assert_eq!(recorder.cl_pending.load(Ordering::Relaxed), 0);
         let records = collector_records(&collector);
         let publications: Vec<_> = records
             .iter()
