@@ -321,6 +321,15 @@ pub enum GossipPartialDataColumnError {
         bitmap_len: usize,
         commitments_len: usize,
     },
+    /// The partial data column header conflicts with another block root that we observed for its
+    /// slot and proposer. Such headers are ignored, as an equivocating proposer could otherwise
+    /// make us fetch blobs from the EL and fill the partial assembler for any number of them. Only
+    /// the first conflicting header is verified, later ones are ignored without verifying them.
+    ///
+    /// ## Peer scoring
+    /// The peer is not penalized: honest peers may disagree on which header they saw first, and
+    /// forward a header that conflicts with the one we know.
+    SlashableHeader,
 }
 
 impl From<GossipDataColumnError> for GossipPartialDataColumnError {
@@ -667,6 +676,21 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
 
         verify_sidecar_not_from_future_slot(chain, column_slot)?;
         verify_slot_greater_than_latest_finalized_slot(chain, column_slot)?;
+
+        // Every header is slashable once conflicting block roots are known for this slot and
+        // proposer. Ignore the header before the more expensive checks, so that a flood of such
+        // headers is cheap. This is not done for a single known block root: the first conflicting
+        // header has to be verified, so that an invalid one is rejected and a valid one is observed
+        // as an equivocation below.
+        let proposer_index = header.signed_block_header.message.proposer_index;
+        if chain
+            .observed_slashable
+            .read()
+            .has_equivocation(column_slot, proposer_index)
+        {
+            return Err(GossipPartialDataColumnError::SlashableHeader);
+        }
+
         verify_partial_column_header_inclusion_proof(&header)?;
         let parent_block = verify_parent_block_and_finalized_descendant(
             header.signed_block_header.message.parent_root,
@@ -675,6 +699,18 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         )?;
         verify_slot_higher_than_parent(&parent_block, column_slot)?;
         verify_proposer_and_signature(&header.signed_block_header, &parent_block, chain)?;
+
+        // Do not cache a header that conflicts with a block root we already observed for this slot
+        // and proposer. Each cached header makes us fetch blobs from the EL and republish, and a
+        // proposer can sign any number of headers for its slot.
+        let slashable = chain
+            .observed_slashable
+            .write()
+            .observe_slashable(column_slot, proposer_index, header_hash)
+            .map_err(GossipDataColumnError::from)?;
+        if slashable {
+            return Err(GossipPartialDataColumnError::SlashableHeader);
+        }
 
         let header = Arc::new(header);
 
@@ -689,18 +725,6 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         } else {
             false
         };
-
-        if newly_cached {
-            chain
-                .observed_slashable
-                .write()
-                .observe_slashable(
-                    column_slot,
-                    header.signed_block_header.message.proposer_index,
-                    header_hash,
-                )
-                .map_err(GossipDataColumnError::from)?;
-        }
 
         Ok(Self {
             header,
@@ -1919,19 +1943,20 @@ pub fn observe_gossip_data_column<T: BeaconChainTypes>(
 
 #[cfg(test)]
 mod test {
-    use crate::ChainConfig;
     use crate::data_column_verification::{
         GossipDataColumnError, GossipPartialDataColumnError, GossipVerifiedDataColumn,
         GossipVerifiedPartialDataColumnHeader, KzgVerifiedCustodyPartialDataColumnFulu,
         PartialColumnVerificationResult, load_gloas_payload_bid,
         validate_data_column_sidecar_for_gossip_fulu,
+        validate_data_column_sidecar_for_gossip_gloas,
         validate_partial_data_column_sidecar_for_gossip,
     };
     use crate::observed_data_sidecars::Observe;
     use crate::test_utils::{
         BeaconChainHarness, EphemeralHarnessType, NumBlobs, fork_name_from_env,
-        generate_data_column_sidecars_from_block, generate_rand_block_and_data_columns, test_spec,
+        generate_rand_block_and_data_columns, test_spec,
     };
+    use bls::Signature;
     use eth2::types::BlobsBundle;
     use execution_layer::test_utils::generate_blobs;
     use kzg::KzgProof;
@@ -1940,19 +1965,19 @@ mod test {
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
     use types::{
-        Cell, CellBitmap, DataColumnSidecar, DataColumnSidecarFulu, DataColumnSubnetId, EthSpec,
-        ForkName, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
-        PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas, Slot,
-        Spec, test_utils::test_unstructured,
+        BeaconBlock, BlockImportSource, Cell, CellBitmap, DataColumnSidecar, DataColumnSidecarFulu,
+        DataColumnSidecarGloas, DataColumnSubnetId, EthSpec, ForkName, Hash256, KzgCommitment,
+        PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnHeader,
+        PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas, SignedBeaconBlock, Slot, Spec,
+        test_utils::test_unstructured,
     };
 
     type E = Spec;
 
-    // TODO(gloas) make this generic over gloas/fulu
-    #[tokio::test]
-    async fn test_validate_data_column_sidecar_for_gossip_fulu() {
-        // Setting up harness is slow, we initialise once and use it for all gossip validation tests.
-        let spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    /// Build a gossip-validation harness at `fork`'s genesis, advanced one slot. Harness setup is
+    /// slow, so each test builds one and reuses it across checks.
+    fn gossip_harness(fork: ForkName) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+        let spec = fork.make_genesis_spec(E::default_spec());
         let harness = BeaconChainHarness::builder(E::default())
             .spec(spec.into())
             .deterministic_keypairs(64)
@@ -1960,40 +1985,69 @@ mod test {
             .mock_execution_layer()
             .build();
         harness.advance_slot();
+        harness
+    }
 
-        let verify_fn = |column_sidecar: DataColumnSidecar<E>| {
-            let col_index = *column_sidecar.index();
+    /// The commitments-length gossip checks (no commitments → `UnexpectedDataColumn`, over-max →
+    /// `MaxBlobsPerBlockExceeded`) are shared by both forks; only the commitments *source* differs
+    /// (Fulu reads them off the sidecar, Gloas off the bid). Each fork's test runs them against
+    /// both gossip entry points: the per-fork validator and the block-publishing constructor.
+    #[tokio::test]
+    async fn test_validate_data_column_sidecar_for_gossip_fulu() {
+        let harness = gossip_harness(ForkName::Fulu);
+
+        let verify_gossip = |column_sidecar: DataColumnSidecar<E>| {
+            let subnet =
+                DataColumnSubnetId::from_column_index(*column_sidecar.index(), &harness.spec);
             validate_data_column_sidecar_for_gossip_fulu::<_, Observe>(
                 Arc::new(column_sidecar),
-                DataColumnSubnetId::from_column_index(col_index, &harness.spec),
+                subnet,
                 &harness.chain,
             )
         };
-        empty_data_column_sidecars_fails_validation_fulu(&harness, &verify_fn).await;
-        data_column_sidecar_commitments_exceed_max_blobs_per_block(&harness, &verify_fn).await;
-    }
+        empty_commitments_fail_validation(&harness, &verify_gossip).await;
+        commitments_exceeding_max_fail_validation(&harness, &verify_gossip).await;
 
-    // TODO(gloas) make this generic over gloas/fulu
-    #[tokio::test]
-    async fn test_new_for_block_publishing_fulu() {
-        // Setting up harness is slow, we initialise once and use it for all gossip validation tests.
-        let spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
-        let harness = BeaconChainHarness::builder(E::default())
-            .spec(spec.into())
-            .deterministic_keypairs(64)
-            .fresh_ephemeral_store()
-            .mock_execution_layer()
-            .build();
-        harness.advance_slot();
-
-        let verify_fn = |column_sidecar: DataColumnSidecar<E>| {
+        let verify_publishing = |column_sidecar: DataColumnSidecar<E>| {
             GossipVerifiedDataColumn::<_>::new_for_block_publishing(
                 column_sidecar.into(),
                 &harness.chain,
             )
         };
-        empty_data_column_sidecars_fails_validation_fulu(&harness, &verify_fn).await;
-        data_column_sidecar_commitments_exceed_max_blobs_per_block(&harness, &verify_fn).await;
+        empty_commitments_fail_validation(&harness, &verify_publishing).await;
+        commitments_exceeding_max_fail_validation(&harness, &verify_publishing).await;
+    }
+
+    /// See [`test_validate_data_column_sidecar_for_gossip_fulu`]. Gloas additionally requires the
+    /// column's block root to resolve to a known bid.
+    #[tokio::test]
+    async fn test_validate_data_column_sidecar_for_gossip_gloas() {
+        let harness = gossip_harness(ForkName::Gloas);
+
+        let verify_gossip = |column_sidecar: DataColumnSidecar<E>| {
+            let subnet =
+                DataColumnSubnetId::from_column_index(*column_sidecar.index(), &harness.spec);
+            validate_data_column_sidecar_for_gossip_gloas::<_, Observe>(
+                Arc::new(column_sidecar),
+                subnet,
+                &harness.chain,
+            )
+        };
+        empty_commitments_fail_validation(&harness, &verify_gossip).await;
+        commitments_exceeding_max_fail_validation(&harness, &verify_gossip).await;
+        gloas_column_with_unknown_block_root_is_rejected(&harness, &verify_gossip);
+
+        let verify_publishing = |column_sidecar: DataColumnSidecar<E>| {
+            GossipVerifiedDataColumn::<_>::new_for_block_publishing(
+                column_sidecar.into(),
+                &harness.chain,
+            )
+        };
+        empty_commitments_fail_validation(&harness, &verify_publishing).await;
+        commitments_exceeding_max_fail_validation(&harness, &verify_publishing).await;
+        gloas_column_with_unknown_block_root_is_rejected(&harness, &verify_publishing);
+
+        gloas_column_slot_mismatch_is_rejected(&harness, &verify_gossip);
     }
 
     #[tokio::test]
@@ -2060,77 +2114,134 @@ mod test {
         );
     }
 
-    // TODO(gloas) make this generic over gloas/fulu
-    async fn empty_data_column_sidecars_fails_validation_fulu<D>(
+    /// A column for a block/bid carrying no commitments is rejected with `UnexpectedDataColumn`.
+    async fn empty_commitments_fail_validation<D>(
         harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
         verify_fn: &impl Fn(DataColumnSidecar<E>) -> Result<D, GossipDataColumnError>,
     ) {
-        let slot = harness.get_current_slot();
-        let state = harness.get_current_state();
-        let ((block, _blobs_opt), _state) = harness
-            .make_block_with_modifier(state, slot, |block| {
-                *block.body_mut().blob_kzg_commitments_mut().unwrap() = vec![].try_into().unwrap();
-            })
-            .await;
-
-        let index = 0;
-        let column_sidecar: DataColumnSidecar<E> = DataColumnSidecar::Fulu(DataColumnSidecarFulu {
-            index,
-            column: vec![].try_into().unwrap(),
-            kzg_commitments: vec![].try_into().unwrap(),
-            kzg_proofs: vec![].try_into().unwrap(),
-            signed_block_header: block.signed_block_header(),
-            kzg_commitments_inclusion_proof: block
-                .message()
-                .body()
-                .kzg_commitments_merkle_proof()
-                .unwrap(),
-        });
-
-        let result = verify_fn(column_sidecar);
-        assert!(matches!(
-            result.err(),
-            Some(GossipDataColumnError::UnexpectedDataColumn)
-        ));
+        let column_sidecar = column_sidecar_with_commitment_count(harness, 0).await;
+        let err = verify_fn(column_sidecar).err();
+        assert!(
+            matches!(err, Some(GossipDataColumnError::UnexpectedDataColumn)),
+            "expected UnexpectedDataColumn, got {err:?}"
+        );
     }
 
-    async fn data_column_sidecar_commitments_exceed_max_blobs_per_block<D>(
+    /// A column whose commitment count exceeds `max_blobs_per_block` is rejected with
+    /// `MaxBlobsPerBlockExceeded`.
+    async fn commitments_exceeding_max_fail_validation<D>(
         harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
         verify_fn: &impl Fn(DataColumnSidecar<E>) -> Result<D, GossipDataColumnError>,
     ) {
-        let slot = harness.get_current_slot();
-        let epoch = slot.epoch(E::slots_per_epoch());
-        let state = harness.get_current_state();
+        let epoch = harness.get_current_slot().epoch(E::slots_per_epoch());
         let max_blobs_per_block = harness.spec.max_blobs_per_block(epoch) as usize;
-        let fork = harness.spec.fork_name_at_epoch(epoch);
+        let column_sidecar =
+            column_sidecar_with_commitment_count(harness, max_blobs_per_block + 1).await;
+        let err = verify_fn(column_sidecar).err();
+        assert!(
+            matches!(
+                err,
+                Some(GossipDataColumnError::MaxBlobsPerBlockExceeded { .. })
+            ),
+            "expected MaxBlobsPerBlockExceeded, got {err:?}"
+        );
+    }
 
-        // Generate data column sidecar with blob count exceeding max_blobs_per_block.
-        let blob_count = max_blobs_per_block + 1;
-        let BlobsBundle::<E> {
-            commitments: preloaded_commitments_single,
-            proofs: _,
-            blobs: _,
-        } = generate_blobs(1, fork).unwrap().0;
+    /// A Gloas column whose block root has no known bid (pending payload cache, early-attester
+    /// cache, or store) is rejected with `BlockRootUnknown`: columns must not be accepted before
+    /// the block carrying the bid arrives. Fulu has no analogue, as it reads the commitments off
+    /// the sidecar itself.
+    fn gloas_column_with_unknown_block_root_is_rejected<D>(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+        verify_fn: &impl Fn(DataColumnSidecar<E>) -> Result<D, GossipDataColumnError>,
+    ) {
+        let column_sidecar = empty_gloas_sidecar(harness.get_current_slot(), Hash256::random());
+        let err = verify_fn(column_sidecar).err();
+        assert!(
+            matches!(err, Some(GossipDataColumnError::BlockRootUnknown { .. })),
+            "expected BlockRootUnknown, got {err:?}"
+        );
+    }
 
-        let ((block, _blobs_opt), _state) = harness
-            .make_block_with_modifier(state, slot, |block| {
-                *block.body_mut().blob_kzg_commitments_mut().unwrap() =
-                    vec![preloaded_commitments_single[0]; blob_count]
-                        .try_into()
-                        .unwrap();
+    /// A Gloas column whose slot differs from its bid's slot is rejected with `BlockSlotMismatch`.
+    fn gloas_column_slot_mismatch_is_rejected<D>(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+        verify_fn: &impl Fn(DataColumnSidecar<E>) -> Result<D, GossipDataColumnError>,
+    ) {
+        harness.advance_slot();
+        let bid_slot = Slot::new(1);
+        let column_slot = harness.get_current_slot();
+        assert_ne!(bid_slot, column_slot);
+        let block_root = Hash256::random();
+        let commitment = generate_blobs::<E>(1, ForkName::Gloas)
+            .unwrap()
+            .0
+            .commitments[0];
+        insert_gloas_bid(harness, block_root, bid_slot, vec![commitment]);
+        let err = verify_fn(empty_gloas_sidecar(column_slot, block_root)).err();
+        assert!(
+            matches!(
+                err,
+                Some(GossipDataColumnError::BlockSlotMismatch { block_slot, data_column_slot })
+                    if block_slot == bid_slot && data_column_slot == column_slot
+            ),
+            "expected BlockSlotMismatch, got {err:?}"
+        );
+    }
+
+    /// Register the fork-appropriate commitments source for `num_commitments` blobs and return a
+    /// column sidecar (index 0) the validator will check against that count: Fulu carries the
+    /// commitments on the sidecar itself, next to the header and inclusion proof of a block
+    /// produced with the same commitments; Gloas registers a bid carrying them in the pending
+    /// payload cache. Either way the sidecar's own cells are left empty, as the commitments-length
+    /// checks run before the cells are inspected.
+    async fn column_sidecar_with_commitment_count(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+        num_commitments: usize,
+    ) -> DataColumnSidecar<E> {
+        let slot = harness.get_current_slot();
+        let fork = harness
+            .spec
+            .fork_name_at_epoch(slot.epoch(E::slots_per_epoch()));
+        let commitment = generate_blobs::<E>(1, fork).unwrap().0.commitments[0];
+        let commitments = vec![commitment; num_commitments];
+
+        if fork.gloas_enabled() {
+            let block_root = Hash256::random();
+            insert_gloas_bid(harness, block_root, slot, commitments);
+            empty_gloas_sidecar(slot, block_root)
+        } else {
+            let state = harness.get_current_state();
+            let ((block, _blobs_opt), _state) = harness
+                .make_block_with_modifier(state, slot, |block| {
+                    *block.body_mut().blob_kzg_commitments_mut().unwrap() =
+                        commitments.clone().try_into().unwrap();
+                })
+                .await;
+            DataColumnSidecar::Fulu(DataColumnSidecarFulu {
+                index: 0,
+                column: vec![].try_into().unwrap(),
+                kzg_commitments: commitments.try_into().unwrap(),
+                kzg_proofs: vec![].try_into().unwrap(),
+                signed_block_header: block.signed_block_header(),
+                kzg_commitments_inclusion_proof: block
+                    .message()
+                    .body()
+                    .kzg_commitments_merkle_proof()
+                    .unwrap(),
             })
-            .await;
+        }
+    }
 
-        let column_sidecar = generate_data_column_sidecars_from_block(&block, &harness.spec)
-            .into_iter()
-            .next()
-            .unwrap();
-
-        let result = verify_fn(Arc::try_unwrap(column_sidecar).unwrap());
-        assert!(matches!(
-            result.err(),
-            Some(GossipDataColumnError::MaxBlobsPerBlockExceeded { .. })
-        ));
+    /// An empty Gloas column sidecar (index 0, no cells) for `block_root` at `slot`.
+    fn empty_gloas_sidecar(slot: Slot, block_root: Hash256) -> DataColumnSidecar<E> {
+        DataColumnSidecar::Gloas(DataColumnSidecarGloas {
+            index: 0,
+            column: ProgressiveVariableList::empty(),
+            kzg_proofs: ProgressiveVariableList::empty(),
+            slot,
+            beacon_block_root: block_root,
+        })
     }
 
     #[tokio::test]
@@ -2150,16 +2261,11 @@ mod test {
             return;
         }
 
-        let chain_config = ChainConfig {
-            enable_partial_columns: true,
-            ..Default::default()
-        };
         let harness = BeaconChainHarness::builder(E::default())
             .spec(spec)
             .deterministic_keypairs(64)
             .fresh_ephemeral_store()
             .mock_execution_layer()
-            .chain_config(chain_config)
             .build();
 
         partial_empty_message_without_cells_returns_error(&harness).await;
@@ -2169,6 +2275,7 @@ mod test {
         partial_header_with_empty_commitments_fails(&harness).await;
         partial_header_root_mismatch_fails(&harness).await;
         partial_header_with_invalid_inclusion_proof_fails(&harness).await;
+        partial_header_equivocation_is_ignored(&harness).await;
     }
 
     /// Build a block containing 1 blob and pre-cache the header in the partial assembler.
@@ -2436,6 +2543,98 @@ mod test {
         );
     }
 
+    /// A proposer can sign any number of headers for its slot. Only the first one may be cached, as
+    /// each cached header triggers a blob fetch from the EL.
+    async fn partial_header_equivocation_is_ignored(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    ) {
+        harness.advance_slot();
+        let slot = harness.get_current_slot();
+        let fork = harness
+            .spec
+            .fork_name_at_epoch(slot.epoch(E::slots_per_epoch()));
+        let commitment = generate_blobs::<E>(1, fork).unwrap().0.commitments[0];
+
+        // Validly signed headers of the same proposer and slot, with distinct block roots.
+        let mut headers = vec![];
+        for graffiti_byte in 1..=3 {
+            let ((block, _), _) = harness
+                .make_block_with_modifier(harness.get_current_state(), slot, |block| {
+                    *block.body_mut().blob_kzg_commitments_mut().unwrap() =
+                        vec![commitment].try_into().unwrap();
+                    *block.body_mut().graffiti_mut() = types::Graffiti::from([graffiti_byte; 32]);
+                })
+                .await;
+            let header: PartialDataColumnHeader<E> = block.as_ref().try_into().unwrap();
+            headers.push((block.canonical_root(), header));
+        }
+
+        let chain = &harness.chain;
+        let assembler = chain.data_availability_checker.partial_assembler().unwrap();
+
+        let (first_root, first_header) = headers.remove(0);
+        let verified =
+            GossipVerifiedPartialDataColumnHeader::new(first_root, first_header.clone(), chain)
+                .expect("the first header should be valid");
+        assert!(!verified.was_cached(), "the first header is newly cached");
+        assert!(assembler.get_header(&first_root).is_some());
+
+        let proposer_index = first_header.signed_block_header.message.proposer_index;
+        let is_first_slashable = || {
+            chain
+                .observed_slashable
+                .read()
+                .is_slashable(slot, proposer_index, first_root)
+                .unwrap()
+        };
+
+        // An invalid conflicting header is still rejected, and is not observed as an equivocation.
+        let (second_root, second_header) = headers.remove(0);
+        let mut invalid_header = second_header.clone();
+        invalid_header.signed_block_header.signature = bls::Signature::empty();
+        let result = GossipVerifiedPartialDataColumnHeader::new(second_root, invalid_header, chain);
+        assert!(
+            matches!(
+                result,
+                Err(GossipPartialDataColumnError::GossipDataColumnError(
+                    GossipDataColumnError::ProposalSignatureInvalid
+                ))
+            ),
+            "Expected ProposalSignatureInvalid, got: {result:?}"
+        );
+        assert!(!is_first_slashable());
+
+        // The first valid conflicting header is verified and observed as an equivocation. Any
+        // further one is ignored without being verified.
+        let (third_root, mut third_header) = headers.remove(0);
+        third_header.signed_block_header.signature = bls::Signature::empty();
+        for (block_root, header) in [(second_root, second_header), (third_root, third_header)] {
+            let result = GossipVerifiedPartialDataColumnHeader::new(block_root, header, chain);
+            assert!(
+                matches!(result, Err(GossipPartialDataColumnError::SlashableHeader)),
+                "Expected SlashableHeader, got: {result:?}"
+            );
+            assert!(
+                assembler.get_header(&block_root).is_none(),
+                "a conflicting header must not be cached"
+            );
+            assert!(is_first_slashable());
+        }
+
+        // The first header remains usable for as long as it is cached.
+        let cached = chain
+            .verify_partial_data_column_header_for_gossip(first_root, first_header.clone())
+            .expect("the cached header should be accepted");
+        assert!(cached.was_cached());
+
+        // It is slashable as well if it has to be verified again.
+        let result = GossipVerifiedPartialDataColumnHeader::new(first_root, first_header, chain);
+        assert!(
+            matches!(result, Err(GossipPartialDataColumnError::SlashableHeader)),
+            "Expected SlashableHeader, got: {result:?}"
+        );
+    }
+
     /// The Gloas partial-column gossip validator sources commitments from the bid in the pending
     /// payload cache (Fulu instead carries/looks up a header). These checks exercise the Gloas-only
     /// pre-KZG branches: unknown bid, slot mismatch against the bid, and the empty-message guard.
@@ -2482,6 +2681,27 @@ mod test {
             },
         }
         .into()
+    }
+
+    /// Register a Gloas bid for `block_root` at `slot`, carrying `commitments`, in the chain's
+    /// pending payload cache. A bid only enters the cache with a component, here its block.
+    fn insert_gloas_bid(
+        harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+        block_root: Hash256,
+        slot: Slot,
+        commitments: Vec<KzgCommitment>,
+    ) {
+        let mut block = BeaconBlock::<E>::empty(&harness.spec);
+        let block_gloas = block.as_gloas_mut().expect("should be a Gloas block");
+        block_gloas.slot = slot;
+        let bid = &mut block_gloas.body.signed_execution_payload_bid.message;
+        bid.slot = slot;
+        bid.blob_kzg_commitments = ProgressiveVariableList::new(commitments).unwrap();
+        harness.chain.pending_payload_cache.insert_block(
+            block_root,
+            Arc::new(SignedBeaconBlock::from_block(block, Signature::empty())),
+            BlockImportSource::Gossip,
+        );
     }
 
     async fn gloas_partial_slot_mismatch_returns_error(
