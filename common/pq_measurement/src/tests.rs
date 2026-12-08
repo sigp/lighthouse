@@ -269,6 +269,7 @@ pub(crate) struct Collector {
     fail: AtomicBool,
     stall: AtomicBool,
     replies: Mutex<BTreeMap<&'static str, CollectorReply>>,
+    context_replies: Mutex<BTreeMap<String, CollectorReply>>,
     http_headers: Mutex<Vec<String>>,
 }
 
@@ -322,24 +323,36 @@ impl Collector {
     }
 
     fn receive(&self, request: ExportLogsServiceRequest) -> CollectorReply {
-        let event = request
+        let first = request
             .resource_logs
             .iter()
             .flat_map(|r| &r.scope_logs)
             .flat_map(|s| &s.log_records)
-            .next()
-            .map_or("", |r| r.event_name.as_str());
+            .next();
+        let event = first.map_or("", |r| r.event_name.as_str());
+        let context_reply = first
+            .filter(|r| r.event_name == "eth.cl.context")
+            .and_then(|r| {
+                let id = attribute(&r.attributes, "eth.telemetry.context_id");
+                self.context_replies
+                    .lock()
+                    .unwrap()
+                    .get(id.as_str().unwrap())
+                    .copied()
+            });
         let reply = if self.stall.load(Ordering::Relaxed) {
             CollectorReply::Stall
         } else if self.fail.load(Ordering::Relaxed) {
             CollectorReply::Unavailable
         } else {
-            self.replies
-                .lock()
-                .unwrap()
-                .get(event)
-                .copied()
-                .unwrap_or_default()
+            context_reply.unwrap_or_else(|| {
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .get(event)
+                    .copied()
+                    .unwrap_or_default()
+            })
         };
         self.requests.lock().unwrap().push(request);
         reply
@@ -2129,4 +2142,115 @@ async fn bandwidth_context_rejection_isolated_from_pq_and_cl() {
     assert_eq!(traffic.dropped, 1);
     assert_eq!(traffic.export_unconfirmed, 1);
     let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn vote_context_rejection_isolated_by_context_id_and_recovers() {
+    use crate::cl_votes::{Config as VoteConfig, Profile, Profiles};
+
+    for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+        for rejected in [Profile::Ptc, Profile::Attestation] {
+            let accepted = if rejected == Profile::Ptc {
+                Profile::Attestation
+            } else {
+                Profile::Ptc
+            };
+            let (mut cfg, collector, _stop) = otlp_collector(protocol).await;
+            cfg.pq_enabled = false;
+            cfg.vote_config = Some(VoteConfig {
+                profiles: Profiles::parse("cl-ptc,cl-attestation", None, None, 32).unwrap(),
+                genesis_root: format!("0x{:064x}", 1),
+                genesis_time: 0,
+                slot_duration: Duration::from_secs(12),
+                client_revision: "test".into(),
+                deployment_ref: "test-deployment".into(),
+            });
+            let rejected_id = format!("{}-{}", cfg.context_id, rejected.context_suffix());
+            let accepted_id = format!("{}-{}", cfg.context_id, accepted.context_suffix());
+            collector.context_replies.lock().unwrap().insert(
+                rejected_id.clone(),
+                CollectorReply::Partial(1, "profile unsupported"),
+            );
+            let recorder = Recorder::start(cfg).unwrap();
+            wait_until(|| {
+                let contexts = family(&recorder, "eth.cl.context");
+                contexts.export_rejected == 1 && contexts.export_unconfirmed == 1
+            })
+            .await;
+            for profile in [Profile::Ptc, Profile::Attestation] {
+                assert!(recorder.emit_vote(
+                    profile,
+                    "eth.cl.object_received",
+                    &recorder.point(),
+                    json!({"test":true})
+                ));
+            }
+            wait_until(|| {
+                let receipts = family(&recorder, "eth.cl.object_received");
+                receipts.dropped == 1 && receipts.export_unconfirmed == 1
+            })
+            .await;
+            let records = collector_records(&collector);
+            let receipts: Vec<_> = records
+                .iter()
+                .filter(|r| r["event_name"] == "eth.cl.object_received")
+                .collect();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0]["context_id"], accepted_id);
+
+            collector
+                .context_replies
+                .lock()
+                .unwrap()
+                .remove(&rejected_id);
+            for profile in [Profile::Ptc, Profile::Attestation] {
+                assert!(recorder.emit_vote(
+                    profile,
+                    "eth.cl.object_received",
+                    &recorder.point(),
+                    json!({"test":true})
+                ));
+            }
+            assert!(recorder.shutdown(Duration::from_secs(2)).await);
+            let receipts = family(&recorder, "eth.cl.object_received");
+            assert_eq!(receipts.generated, 4);
+            assert_eq!(receipts.dropped, 1);
+            assert_eq!(receipts.export_unconfirmed, 3);
+            assert_eq!(family(&recorder, "eth.cl.context").export_unconfirmed, 2);
+            let records = collector_records(&collector);
+            let receipts: Vec<_> = records
+                .iter()
+                .filter(|r| r["event_name"] == "eth.cl.object_received")
+                .collect();
+            assert_eq!(
+                receipts
+                    .iter()
+                    .filter(|r| r["context_id"] == rejected_id)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                receipts
+                    .iter()
+                    .filter(|r| r["context_id"] == accepted_id)
+                    .count(),
+                2
+            );
+            let repeated: Vec<_> = records
+                .iter()
+                .filter(|r| r["event_name"] == "eth.cl.context" && r["context_id"] == rejected_id)
+                .collect();
+            assert!(repeated.len() >= 2);
+            assert!(repeated.windows(2).all(|pair| pair[0] == pair[1]));
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(
+                        |r| r["event_name"] == "eth.cl.context" && r["context_id"] == accepted_id
+                    )
+                    .count(),
+                1
+            );
+        }
+    }
 }
