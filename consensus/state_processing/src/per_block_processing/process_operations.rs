@@ -1198,7 +1198,7 @@ pub fn process_consolidation_request<E: EthSpec>(
 
     // [New in Heze:EIP8483]
     if state.fork_name_unchecked().heze_enabled() {
-        remove_validator_pq_registration(state, source_index as u64)?;
+        remove_validator_pq_registration(state, source_index)?;
     }
 
     Ok(())
