@@ -187,16 +187,27 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
             chain_spec,
         )?;
 
-        // Spec: Full nodes SHOULD provide the best derivable LightClientUpdate (according to is_better_update)
-        // for each sync committee period
-        let prev_light_client_update =
-            self.get_light_client_update(&store, sync_period, chain_spec)?;
-
         // Spec: LightClientUpdate are only considered if the attested header and the signature
         // slot are in the same sync committee period
         let attested_period = attested_slot
             .epoch(T::EthSpec::slots_per_epoch())
             .sync_committee_period(chain_spec)?;
+
+        // Spec: Full nodes SHOULD provide the best derivable LightClientUpdate (according to is_better_update)
+        // for each sync committee period
+        let prev_light_client_update =
+            match self.get_light_client_update(&store, sync_period, chain_spec)? {
+                // An update stored before the period check may have its attested header in an
+                // earlier period; it is not a candidate, so it never beats a new one.
+                Some(prev) => {
+                    let prev_attested_period = prev
+                        .attested_header_slot()
+                        .epoch(T::EthSpec::slots_per_epoch())
+                        .sync_committee_period(chain_spec)?;
+                    (prev_attested_period == sync_period).then_some(prev)
+                }
+                None => None,
+            };
 
         let should_persist_light_client_update = if attested_period != sync_period {
             false

@@ -457,6 +457,71 @@ async fn light_client_update_requires_attested_and_signature_slots_in_same_perio
     assert!(store.get_light_client_update(0).unwrap().is_some());
 }
 
+/// A stored update whose attested header is in an earlier period, such as one persisted before
+/// the period check, gives way to the first candidate of its signature slot's period.
+#[tokio::test]
+async fn light_client_update_replaces_stored_cross_period_update() {
+    let spec = test_spec::<E>();
+    let Some(_) = spec.altair_fork_epoch else {
+        // No-op prior to Altair.
+        return;
+    };
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_period = E::slots_per_epoch() * u64::from(spec.epochs_per_sync_committee_period);
+
+    // Fill the first sync committee period and the first two slots of the next one.
+    let slots: Vec<Slot> = (1..slots_per_period + 2).map(Slot::new).collect();
+    harness
+        .add_attested_blocks_at_slots(harness.get_current_state(), &slots, &all_validators)
+        .await;
+    let block_root_at = |slot: Slot| {
+        harness
+            .chain
+            .block_root_at_slot(slot, WhenSlotSkipped::None)
+            .unwrap()
+            .unwrap()
+    };
+
+    // An update of the first period, stored as the update of the next period.
+    let last_slot = Slot::new(slots_per_period - 1);
+    harness
+        .chain
+        .light_client_server_cache
+        .recompute_and_cache_updates(
+            store.clone(),
+            last_slot,
+            &block_root_at(last_slot - 1),
+            &SyncAggregate::new(),
+            &spec,
+        )
+        .unwrap();
+    let cross_period_update = store.get_light_client_update(0).unwrap().unwrap();
+    let next_period = 1;
+    store
+        .store_light_client_update(next_period, &cross_period_update)
+        .unwrap();
+
+    // A block of the next period that attests to the block before it.
+    let first_slot = Slot::new(slots_per_period);
+    harness
+        .chain
+        .light_client_server_cache
+        .recompute_and_cache_updates(
+            store.clone(),
+            first_slot + 1,
+            &block_root_at(first_slot),
+            &SyncAggregate::new(),
+            &spec,
+        )
+        .unwrap();
+    let stored_update = store.get_light_client_update(next_period).unwrap().unwrap();
+    assert_eq!(stored_update.attested_header_slot(), first_slot);
+}
+
 /// After a fork the finalized block is still from the previous fork. The finality update must
 /// carry that block as a header upgraded to the next fork.
 #[tokio::test]
