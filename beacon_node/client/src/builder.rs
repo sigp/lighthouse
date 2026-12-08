@@ -847,7 +847,7 @@ where
                 let observer_network = Arc::clone(network);
                 beacon_chain.start_pq_observer_merge(
                     network.local_peer_id().to_string(),
-                    "waggle",
+                    "wap",
                     move || observer_network.sync_state().is_synced(),
                 );
                 let network = Arc::clone(network);
