@@ -332,6 +332,30 @@ impl<E: EthSpec> Intake<E> {
         result
     }
 
+    pub fn admission_skip(
+        &self,
+        window: Window,
+        selected_children: usize,
+        worker_busy: bool,
+        ordinary_prover_ready: bool,
+    ) -> Option<&'static str> {
+        if worker_busy {
+            Some("experiment_worker_busy")
+        } else if !ordinary_prover_ready {
+            Some("ordinary_prover_unavailable_or_busy")
+        } else if self.live_from.is_none_or(|start| window.start < start) {
+            Some("warmup")
+        } else if selected_children != CHILDREN {
+            Some("insufficient_canonical_coverage")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_live_generation(&self, generation: u64) -> bool {
+        self.live_from.is_some() && self.generation == generation
+    }
+
     pub fn set_in_flight(&mut self, selection: &Selection<E>) {
         self.in_flight = (selection.retained_bytes, selection.items.len());
     }

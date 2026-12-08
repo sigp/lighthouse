@@ -242,3 +242,232 @@ fn opt_in_requires_pq_and_a_real_prover() {
             .is_some()
     );
 }
+
+#[test]
+fn a_busy_window_is_discarded_and_reset_invalidates_the_running_generation() {
+    let schedule = schedule();
+    let point = Point::now(Instant::now());
+    let root = Hash256::ZERO;
+    let mut intake = Intake::<MainnetEthSpec>::default();
+    intake.live_from = Some(Slot::new(0));
+    let generation = intake.generation;
+    let complete_window = |intake: &mut Intake<_>, start: u64| {
+        let start = Slot::new(start);
+        let window = schedule
+            .geometry(start, None)
+            .unwrap()
+            .covering(start)
+            .unwrap();
+        let roots: Vec<_> = (window.start.as_u64()..=window.end.as_u64())
+            .map(|vote| {
+                let slot = Slot::new(vote);
+                intake.retain(slot, 0, &entry(slot, 0, 1, root, 1, 10), point);
+                VoteRoot {
+                    slot,
+                    root,
+                    skipped_block: None,
+                }
+            })
+            .collect();
+        (window, intake.freeze(window, Some(&roots)))
+    };
+    let (first, selected) = complete_window(&mut intake, 0);
+    assert_eq!(
+        intake.admission_skip(first, selected.items.len(), false, true),
+        None
+    );
+    intake.set_in_flight(&selected);
+
+    let (second, skipped) = complete_window(&mut intake, 16);
+    assert_eq!(skipped.items.len(), CHILDREN);
+    assert_eq!(
+        intake.admission_skip(second, skipped.items.len(), true, false),
+        Some("experiment_worker_busy"),
+    );
+    drop(skipped);
+    assert_eq!(intake.held(), (selected.retained_bytes, CHILDREN));
+    assert!(intake.freeze(second, None).items.is_empty());
+    assert!(intake.is_live_generation(generation));
+    intake.pause();
+    intake.live_from = Some(Slot::new(33));
+    assert!(!intake.is_live_generation(generation));
+    assert_eq!(intake.held(), (selected.retained_bytes, CHILDREN));
+    drop(selected);
+    intake.clear_in_flight();
+    assert_eq!(intake.held(), (0, 0));
+}
+
+#[test]
+fn worker_forwards_exact_children_and_reports_actual_workload() {
+    use pq_prover::{Error, Proof, ProverBackend, Statement, XmssSignature};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Copy)]
+    enum ResultMode {
+        Valid,
+        Invalid,
+        VerifyError,
+        MergeError,
+    }
+
+    struct Backend {
+        children: Vec<(Vec<Statement>, Proof)>,
+        mode: ResultMode,
+        calls: AtomicUsize,
+    }
+
+    impl ProverBackend for Backend {
+        fn name(&self) -> &'static str {
+            "observer-test"
+        }
+
+        fn prove(&self, _: &[Statement], _: &[Vec<XmssSignature>]) -> Result<Proof, Error> {
+            panic!("private observer tried to prove raw signatures");
+        }
+
+        fn merge(&self, children: &[(Vec<Statement>, Proof)]) -> Result<Proof, Error> {
+            assert_eq!(children.len(), CHILDREN);
+            assert_eq!(children, self.children);
+            assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
+            if matches!(self.mode, ResultMode::MergeError) {
+                return Err(Error::InvalidChild);
+            }
+            Ok(Proof::from_bytes(vec![0xc0; 17]))
+        }
+
+        fn verify(&self, statements: &[Statement], proof: &Proof) -> Result<bool, Error> {
+            let expected: Vec<_> = self
+                .children
+                .iter()
+                .flat_map(|(statements, _)| statements.clone())
+                .collect();
+            assert_eq!(statements, expected);
+            assert_eq!(proof.as_bytes(), &[0xc0; 17]);
+            assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 1);
+            match self.mode {
+                ResultMode::Valid => Ok(true),
+                ResultMode::Invalid => Ok(false),
+                ResultMode::VerifyError => Err(Error::BackendPanicked),
+                ResultMode::MergeError => panic!("verification after a failed merge"),
+            }
+        }
+    }
+
+    let origin = Instant::now();
+    let root = Hash256::ZERO;
+    let selection = |partial| {
+        (0..CHILDREN)
+            .map(|committee| {
+                let group = if partial && committee == 1 {
+                    0
+                } else {
+                    committee
+                };
+                let member_count = 128;
+                let signers = member_count - usize::from(partial && committee == 0);
+                let slot = Slot::new(1024);
+                let mut entry = entry(slot, committee, committee as u8, root, 1, 10 + committee);
+                let candidate = Arc::get_mut(&mut entry).unwrap();
+                candidate.attestation.aggregation_bits =
+                    ProgressiveBitList::with_capacity(member_count);
+                candidate.attesting_indices.clear();
+                candidate.statement.pubkeys.clear();
+                candidate.statement.message = [group as u8; 32];
+                for signer in 0..signers {
+                    candidate
+                        .attestation
+                        .aggregation_bits
+                        .set(signer, true)
+                        .unwrap();
+                    let index = (group * member_count + signer) as u64;
+                    candidate.attesting_indices.push(index);
+                    let mut key = [0; 32];
+                    key[..8].copy_from_slice(&index.to_le_bytes());
+                    candidate
+                        .statement
+                        .pubkeys
+                        .push(pq_prover::XmssPublicKey::from(key));
+                }
+                (
+                    committee as u64,
+                    intake::Candidate {
+                        entry,
+                        observed: Point::now(origin),
+                        id: committee as u64 + 1,
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for (mode, partial, expected, verifier) in [
+        (ResultMode::Valid, false, "success", Some(true)),
+        (ResultMode::Valid, true, "success", Some(true)),
+        (ResultMode::Invalid, true, "output_invalid", Some(false)),
+        (ResultMode::VerifyError, true, "verification_failed", None),
+        (ResultMode::MergeError, true, "merge_failed", None),
+    ] {
+        let selection = selection(partial);
+        let backend = Backend {
+            children: selection
+                .iter()
+                .map(|(_, candidate)| {
+                    (
+                        vec![candidate.entry.statement.clone()],
+                        Proof::from_bytes(candidate.entry.proof.to_vec()),
+                    )
+                })
+                .collect(),
+            mode,
+            calls: AtomicUsize::new(0),
+        };
+        let result = worker::merge(&backend, selection, 16, origin);
+        assert_eq!(result.success(), verifier == Some(true));
+        let json = json!(result);
+        assert_eq!(json["outcome"], expected);
+        assert_eq!(json["inputs"].as_array().unwrap().len(), CHILDREN);
+        assert_eq!(json["workload"]["raw_signatures"], 0);
+        assert_eq!(
+            json["workload"]["class"],
+            if partial {
+                "live_partial"
+            } else {
+                "nominal_full"
+            }
+        );
+        assert_eq!(
+            json["workload"]["input_claim_occurrences"],
+            if partial { 2047 } else { 2048 }
+        );
+        assert_eq!(
+            json["workload"]["unique_claims"],
+            if partial { 1920 } else { 2048 }
+        );
+        assert_eq!(
+            json["workload"]["distinct_signing_roots"],
+            if partial { 15 } else { 16 }
+        );
+        assert_eq!(json["verifier_result"], json!(verifier));
+        let timed = |field: &str| {
+            json[field]["mono_ns"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert!(timed("worker_started") <= timed("merge_started"));
+        assert!(timed("merge_started") <= timed("merge_returned"));
+        if matches!(mode, ResultMode::MergeError) {
+            assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
+            assert!(json["verify_started"].is_null());
+            assert!(json["verify_returned"].is_null());
+            assert!(json["output_proof_bytes"].is_null());
+        } else {
+            assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
+            assert!(timed("merge_returned") <= timed("verify_started"));
+            assert!(timed("verify_started") <= timed("verify_returned"));
+            assert_eq!(json["output_proof_bytes"], 17);
+            assert_eq!(json["output_fits_attestation_proof"], true);
+        }
+    }
+}

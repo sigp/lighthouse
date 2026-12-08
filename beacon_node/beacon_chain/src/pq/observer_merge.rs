@@ -363,6 +363,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .min(POLL)
                 .max(Duration::from_millis(1));
             tokio::select! {
+                // Release a completed job before evaluating the next cutoff if both are ready.
+                biased;
                 result = async {
                     match run.active.as_mut() {
                         Some(job) => job.work.as_mut().await,
@@ -515,28 +517,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             Some("head_behind_or_canonical_roots_unknown")
         } else if actual_count.is_some_and(|count| count != geometry.committees) {
             Some("committee_count_mismatch")
-        } else if run.active.is_some() {
-            Some("experiment_worker_busy")
-        } else if !provers.scheduler.is_ready_for_observation()
-            || provers.scheduler.active_job().is_some()
-        {
-            Some("ordinary_prover_unavailable_or_busy")
         } else {
             None
         };
+        let worker_busy = run.active.is_some();
+        let ordinary_prover_ready = unavailable.is_none()
+            && !worker_busy
+            && provers.scheduler.is_ready_for_observation()
+            && provers.scheduler.active_job().is_none();
         let (selection, selected_children, generation, frozen, skip) = {
             let mut intake = run.observer.intake.lock();
             let frozen = run.observer.point();
             let mut selection = intake.freeze(window, roots.as_deref());
             let selected_children = selection.items.len();
             let skip = unavailable.or_else(|| {
-                if intake.live_from.is_none_or(|start| window.start < start) {
-                    Some("warmup")
-                } else if selection.items.len() != CHILDREN {
-                    Some("insufficient_canonical_coverage")
-                } else {
-                    None
-                }
+                intake.admission_skip(
+                    window,
+                    selected_children,
+                    worker_busy,
+                    ordinary_prover_ready,
+                )
             });
             if skip.is_none() {
                 intake.set_in_flight(&selection);
@@ -658,12 +658,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let Some(mut job) = run.active.take() else {
             return;
         };
-        let generation_changed = {
+        let same_live_generation = {
             let mut intake = run.observer.intake.lock();
             intake.clear_in_flight();
-            job.generation != intake.generation
+            intake.is_live_generation(job.generation)
         };
-        let live = !generation_changed && network_synced() && !self.has_pq_local_validators().await;
+        let live =
+            same_live_generation && network_synced() && !self.has_pq_local_validators().await;
         let head = self.canonical_head.cached_head();
         let canonical = canonical_roots(&head, job.window).map(|current| {
             current
