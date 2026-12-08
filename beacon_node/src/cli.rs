@@ -479,6 +479,15 @@ pub fn cli_app() -> Command {
                 .help("Select zero-based individual attestation slots within each epoch, as comma-separated decimal positions. Requires cl-attestation. Default: all slots. Subscription history remains continuous.")
         )
         .arg(
+            Arg::new("pq-observer-merge-output")
+                .long("pq-observer-merge-output")
+                .value_name("DIR")
+                .help("On a non-validating PQ node, measure private merges of sixteen live verified committee proofs and write versioned local results.")
+                .requires("subscribe-all-subnets")
+                .conflicts_with_all(["pq-measurement", "pq-aggregate-all", "proposer-only"])
+                .display_order(0)
+        )
+        .arg(
             Arg::new("pq-timing-output")
                 .long("pq-timing-output")
                 .value_name("DIR")
@@ -1830,6 +1839,46 @@ mod pq_measurement_cli_tests {
             assert!(!enabled.get_flag("subscribe-all-subnets"));
             assert!(enabled.get_one::<String>("pq-timing-output").is_none());
         }
+    }
+
+    #[test]
+    fn observer_merge_requires_explicit_observer_flags() {
+        let base = ["beacon_node", "--execution-endpoint=http://localhost:8551"];
+        let output = "--pq-observer-merge-output=/pq-timing/observer-merge";
+        let subscribe = "--subscribe-all-subnets";
+        let matches = cli_app()
+            .try_get_matches_from(base.into_iter().chain([
+                output,
+                subscribe,
+                "--pq-timing-output=/pq-timing",
+                "--telemetry-events=cl",
+            ]))
+            .unwrap();
+        assert_eq!(
+            matches
+                .get_one::<String>("pq-observer-merge-output")
+                .map(String::as_str),
+            Some("/pq-timing/observer-merge")
+        );
+        for incompatible in [
+            "--pq-aggregate-all",
+            "--pq-measurement",
+            "--proposer-only",
+            output,
+        ] {
+            assert!(
+                cli_app()
+                    .try_get_matches_from(
+                        base.into_iter().chain([output, subscribe, incompatible,])
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            cli_app()
+                .try_get_matches_from(base.into_iter().chain([output]))
+                .is_err()
+        );
     }
 
     #[test]

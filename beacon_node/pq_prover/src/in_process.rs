@@ -296,6 +296,183 @@ mod tests {
     }
 
     #[test]
+    fn real_merge_sixteen_children_across_epoch_leaves() {
+        // The same key signs once at each epoch leaf in the first two children.
+        // All other children use distinct keys, as a key must not sign twice at one leaf.
+        let backend = InProcessBackend::new(0, 2).unwrap();
+        let mut children = Vec::new();
+        for child in 0..16u8 {
+            let key = XmssSecretKey::from_seed(&[child.max(1); 32]);
+            let leaf = 32_768 + u32::from(child > 0);
+            let message = [child; 32];
+            let statement = Statement {
+                pubkeys: vec![key.public_key()],
+                leaf_index: u64::from(leaf),
+                message,
+            };
+            let signature = key.sign(&message, leaf).unwrap();
+            children.push(make_verified_child(&backend, statement, vec![signature]));
+        }
+        let merged = verify_merged_children(&backend, &children, 16);
+        children.reverse();
+        let reordered = verify_merged_children(&backend, &children, 16);
+        let statements: Vec<_> = children
+            .iter()
+            .flat_map(|(stmts, _)| stmts.clone())
+            .collect();
+        assert!(backend.verify(&statements, &merged).unwrap());
+        assert!(backend.verify(&statements, &reordered).unwrap());
+    }
+
+    // The benchmark generator's public, sparse XMSS fixtures are acceptable here only if
+    // each signature passes verification with this checkout's exact leanVM dependency.
+    #[test]
+    #[ignore = "release gate requiring 32,768 fixed-size XMSS fixture files"]
+    fn real_merge_sixteen_full_committee_proofs() {
+        use std::{collections::BTreeSet, path::PathBuf, time::Instant};
+
+        let directory = PathBuf::from(std::env::var_os("PQ_OBSERVER_MERGE_FIXTURES").unwrap());
+        let threads = std::env::var("PQ_OBSERVER_MERGE_THREADS")
+            .ok()
+            .map_or(8, |value| value.parse().unwrap());
+        let expected_messages = std::env::var("PQ_OBSERVER_MERGE_MESSAGES")
+            .ok()
+            .map_or(16, |value| value.parse().unwrap());
+        let backend = InProcessBackend::new(threads, 2).unwrap();
+        let cache = std::env::var_os("PQ_OBSERVER_MERGE_CHILD_CACHE").map(PathBuf::from);
+        if let Some(cache) = &cache {
+            std::fs::create_dir_all(cache).unwrap();
+        }
+        let mut children = Vec::new();
+        let mut keys = BTreeSet::new();
+        let mut messages = BTreeSet::new();
+        assert!([1, 16].contains(&expected_messages));
+        for child in 0..16 {
+            let mut pubkeys = Vec::new();
+            let mut signatures = Vec::new();
+            let mut expected = None;
+            for signer in 0..2_048 {
+                let index = child * 2_048 + signer;
+                let path = directory.join(format!("key-{index:05}.bin"));
+                let record = std::fs::read(path).unwrap();
+                assert_eq!(record.len(), 64 + xmss::XMSS_SIGNATURE_BYTES_LEN);
+                let pubkey = xmss::XmssPublicKey::from_bytes(&record[..32]).unwrap();
+                let message: [u8; 32] = record[32..64].try_into().unwrap();
+                let signature = XmssSignature::from_bytes(&record[64..]).unwrap();
+                let leaf = signature.leaf_index();
+                assert_eq!(leaf, 32_768);
+                assert_eq!(*expected.get_or_insert(message), message);
+                assert!(xmss::verify(&pubkey, leaf, &message, &signature));
+                assert!(keys.insert(*pubkey.as_bytes()));
+                pubkeys.push(pubkey);
+                signatures.push(signature);
+            }
+            let message = expected.unwrap();
+            messages.insert(message);
+            let statement = Statement {
+                pubkeys,
+                message,
+                leaf_index: 32_768,
+            };
+            let start = Instant::now();
+            let mut reused = false;
+            let cache_file = cache
+                .as_ref()
+                .map(|cache| cache.join(format!("child-{child:02}.proof")));
+            let proof = if let Some(path) = cache_file.as_ref().filter(|path| path.is_file()) {
+                let proof = Proof::from_bytes(std::fs::read(path).unwrap());
+                let statements = vec![statement];
+                assert!(backend.verify(&statements, &proof).unwrap());
+                reused = true;
+                (statements, proof)
+            } else {
+                let proof = make_verified_child(&backend, statement, signatures);
+                if let Some(path) = cache_file {
+                    let temporary = path.with_extension("partial");
+                    std::fs::write(&temporary, proof.1.as_bytes()).unwrap();
+                    std::fs::rename(&temporary, path).unwrap();
+                }
+                proof
+            };
+            eprintln!(
+                "child={} proof_bytes={} reused={reused} prepare_ms={}",
+                child + 1,
+                proof.1.len(),
+                start.elapsed().as_millis(),
+            );
+            children.push(proof);
+        }
+        assert_eq!(messages.len(), expected_messages);
+        assert_eq!(keys.len(), 32_768);
+        eprintln!(
+            "leanvm={} protocol={} configured_threads={threads} distinct_messages={} claims={}",
+            crate::LEANVM_REV,
+            backend.protocol_version(),
+            messages.len(),
+            keys.len(),
+        );
+        verify_merged_children(&backend, &children, 32_768);
+    }
+
+    fn make_verified_child(
+        backend: &InProcessBackend,
+        statement: Statement,
+        signatures: Vec<XmssSignature>,
+    ) -> (Vec<Statement>, Proof) {
+        let statements = vec![statement];
+        let proof = backend.prove(&statements, &[signatures]).unwrap();
+        assert!(!proof.is_empty());
+        assert!(backend.verify(&statements, &proof).unwrap());
+        (statements, proof)
+    }
+
+    fn verify_merged_children(
+        backend: &InProcessBackend,
+        children: &[(Vec<Statement>, Proof)],
+        expected_claims: usize,
+    ) -> Proof {
+        use std::time::Instant;
+
+        assert_eq!(merge_plan(children.len()), (1, 1));
+        let mut statements: Vec<_> = children
+            .iter()
+            .flat_map(|(stmts, _)| stmts.clone())
+            .collect();
+        assert_eq!(
+            statements_to_claims(&statements).lean_xmss.len(),
+            expected_claims
+        );
+        let start = Instant::now();
+        let output = backend.merge(children).unwrap();
+        let merge = start.elapsed();
+        let start = Instant::now();
+        assert!(backend.verify(&statements, &output).unwrap());
+        let verify = start.elapsed();
+        eprintln!(
+            "merge_ms={} verify_ms={} input_bytes={} output_bytes={}",
+            merge.as_millis(),
+            verify.as_millis(),
+            children.iter().map(|(_, proof)| proof.len()).sum::<usize>(),
+            output.len(),
+        );
+        let last = statements.last_mut().unwrap();
+        last.pubkeys.pop();
+        assert!(!backend.verify(&statements, &output).unwrap());
+        let last = statements.last_mut().unwrap();
+        last.pubkeys
+            .clone_from(&children.last().unwrap().0[0].pubkeys);
+        last.message[0] ^= 1;
+        assert!(!backend.verify(&statements, &output).unwrap());
+        statements.last_mut().unwrap().message[0] ^= 1;
+        assert!(
+            !backend
+                .verify(&statements, &Proof::from_bytes(vec![0xff; 64]))
+                .unwrap()
+        );
+        output
+    }
+
+    #[test]
     fn merge_plan_counts_recursive_requests() {
         assert_eq!(merge_plan(1), (0, 0));
         assert_eq!(merge_plan(16), (1, 1));

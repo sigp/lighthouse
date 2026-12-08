@@ -844,6 +844,12 @@ where
             start_proposer_prep_service(runtime_context.executor.clone(), beacon_chain.clone());
             beacon_chain.start_pq_aggregation();
             if let Some(network) = &self.network_globals {
+                let observer_network = Arc::clone(network);
+                beacon_chain.start_pq_observer_merge(
+                    network.local_peer_id().to_string(),
+                    "gossipsub",
+                    move || observer_network.sync_state().is_synced(),
+                );
                 let network = Arc::clone(network);
                 beacon_chain.start_pq_measurement(move || {
                     (network.sync_state().is_synced(), network.connected_peers())

@@ -21,3 +21,5 @@ python3 scripts/pq-measurement/plot.py /path/to/timing-runs/run-id --output repo
 The renderer emits PNG and SVG per scenario and known geometry, plus a receipt-only overview. Use `--scenario combined` to select the combined schedule and `--mean` to show means. R1 is the initial merge phase. An initial single-proof reuse produces no backend timing point, and the first improvement is still R2. Median checked readiness is shown separately from backend completion. Arrivals are message-weighted and deduplicated by network message ID within one run. The raw export retains arrivals for all observed slots, while scenario plots use arrivals for their reference slots. No proof or signature payloads are exported.
 
 Run the report logic checks with `python3 scripts/pq-measurement/test_plot.py`.
+
+The [private sixteen-committee observer experiment](observer-merge.md) writes a separate local stream.

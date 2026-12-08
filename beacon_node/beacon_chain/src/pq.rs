@@ -8,6 +8,7 @@ pub(crate) mod attestation_preparation;
 pub(crate) mod common_measurement;
 pub(crate) mod duties;
 pub(crate) mod measurement;
+pub(crate) mod observer_merge;
 pub(crate) mod prover_scheduler;
 pub(crate) mod signature_pool;
 

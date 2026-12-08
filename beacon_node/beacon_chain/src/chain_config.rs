@@ -45,6 +45,9 @@ pub struct ChainConfig {
     /// Optional root for versioned local PQ timing runs.
     #[serde(default)]
     pub pq_timing_output: Option<PathBuf>,
+    /// Optional root for the private sixteen-committee observer experiment.
+    #[serde(default)]
+    pub pq_observer_merge_output: Option<PathBuf>,
     /// Explicitly enable the PQ event family; OTLP environment alone does not enable collection.
     #[serde(default)]
     pub telemetry_events: bool,
@@ -183,6 +186,7 @@ impl Default for ChainConfig {
             pq_aggregate_all: false,
             pq_measurement: false,
             pq_timing_output: None,
+            pq_observer_merge_output: None,
             telemetry_events: false,
             telemetry_cl: false,
             telemetry_bandwidth: false,

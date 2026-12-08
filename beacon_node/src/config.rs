@@ -847,6 +847,11 @@ pub fn get_config<E: EthSpec>(
     }
     client_config.chain.pq_timing_output =
         clap_utils::parse_optional(cli_args, "pq-timing-output")?;
+    client_config.chain.pq_observer_merge_output =
+        clap_utils::parse_optional(cli_args, "pq-observer-merge-output")?;
+    if client_config.chain.pq_observer_merge_output.is_some() && !spec.is_pq_scheduled() {
+        return Err("PQ observer merging requires a scheduled PQ fork".into());
+    }
     if client_config.chain.pq_measurement {
         client_config.network.subscribe_all_subnets = true;
         client_config

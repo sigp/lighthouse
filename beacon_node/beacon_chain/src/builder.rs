@@ -1007,6 +1007,8 @@ where
             .as_ref()
             .map(crate::pq::Provers::connect)
             .transpose()?;
+        let pq_observer_merge =
+            crate::pq::observer_merge::ObserverMerge::new(&self.chain_config, &self.spec)?;
         let pq_measurement = crate::pq::measurement::Measurement::new(
             &self.chain_config,
             genesis_time,
@@ -1050,6 +1052,7 @@ where
             config: self.chain_config,
             pq_provers,
             pq_measurement,
+            pq_observer_merge,
             pq_signatures: <_>::default(),
             pq_proposer_preferences: <_>::default(),
             store: store.clone(),

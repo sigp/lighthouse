@@ -21,6 +21,9 @@ pub use xmss::{XMSS_MESSAGE_BYTES_LEN, XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, 
 /// The common leanVM revision for signing, proving and verification.
 pub const LEANVM_REV: &str = env!("LIGHTHOUSE_LEANVM_REVISION");
 
+/// Aggregate proof protocol selected by the pinned leanVM.
+pub const PROTOCOL_VERSION: u32 = lean_vm::PROTOCOL_VERSION;
+
 /// The spec's `XMSSAggregateStatement`: every one of `pubkeys` signed `message` at
 /// `leaf_index`.
 #[derive(Debug, Clone, PartialEq, Eq)]

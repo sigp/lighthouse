@@ -422,6 +422,7 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     pub config: ChainConfig,
     pub(crate) pq_provers: Option<crate::pq::Provers<T::EthSpec>>,
     pub(crate) pq_measurement: Arc<crate::pq::measurement::Measurement<T::EthSpec>>,
+    pub(crate) pq_observer_merge: Option<Arc<crate::pq::observer_merge::ObserverMerge<T::EthSpec>>>,
     pub(crate) pq_signatures: Mutex<crate::pq::signature_pool::SignaturePool<T::EthSpec>>,
     pub(crate) pq_proposer_preferences:
         Mutex<HashMap<(Slot, Hash256), Arc<SignedProposerPreferencesPq>>>,
@@ -2853,6 +2854,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 let insertion = self
                     .op_pool
                     .insert_pq_attestation_with_outcome(epoch, Arc::clone(&entry));
+                if gossip_id.is_some()
+                    && let Some(observer) = &self.pq_observer_merge
+                {
+                    observer.offer(&self.slot_clock, &entry);
+                }
                 let changed = insertion.changed;
                 if pq_measurement::global().is_some() {
                     if let Some(gossip_id) = gossip_id {

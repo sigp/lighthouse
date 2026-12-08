@@ -327,6 +327,9 @@ Options:
       --pq-measurement
           Run PQ observer timing experiments using live gossip on all
           attestation subnets.
+      --pq-observer-merge-output <DIR>
+          On a non-validating PQ node, measure private merges of sixteen live
+          verified committee proofs and write versioned local results.
       --pq-prover-backend <pq-prover-backend>
           Proof backend for a PQ network. [default: in-process] [possible
           values: in-process]

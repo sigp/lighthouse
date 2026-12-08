@@ -1,7 +1,7 @@
 //! PQ timing, observer inputs, and experimental duty policy.
 
 mod controller;
-mod recorder;
+pub(super) mod recorder;
 
 use super::{
     prover_scheduler::{Attempt, Work},
@@ -710,7 +710,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     }
 }
 
-fn hardware() -> Value {
+pub(super) fn hardware() -> Value {
     fn field(file: &str, key: &str) -> Option<String> {
         std::fs::read_to_string(file)
             .ok()?
