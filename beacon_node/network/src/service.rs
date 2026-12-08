@@ -22,7 +22,7 @@ use lighthouse_network::rpc::RequestType;
 use lighthouse_network::rpc::StatusMessage;
 use lighthouse_network::rpc::methods;
 use lighthouse_network::rpc::methods::RpcResponse;
-use lighthouse_network::service::Network;
+use lighthouse_network::service::{Network, ObservedPublication};
 use lighthouse_network::types::{GossipKind, PubsubPartialMessage};
 use lighthouse_network::{
     Context, PeerAction, PubsubMessage, ReportSource, Response, Subnet,
@@ -72,25 +72,47 @@ const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 pub fn observe_publication<E: EthSpec>(message: NetworkMessage<E>, api: bool) -> NetworkMessage<E> {
     let cl = pq_measurement::cl_global().is_some();
     let pq = pq_measurement::global().is_some();
-    if !cl && !pq {
+    let votes = api.then(pq_measurement::cl_votes::recorder).flatten();
+    if !cl && !pq && votes.is_none() {
         return message;
     }
     let pq_aggregate = |message: &PubsubMessage<E>| {
         pq && matches!(message, PubsubMessage::AggregateAndProofAttestation(aggregate)
             if matches!(aggregate.as_ref(), types::SignedAggregateAndProof::Pq(_)))
     };
+    let profiles = pq_measurement::cl_votes::profiles();
     match message {
-        NetworkMessage::Publish { messages } if cl || messages.iter().any(pq_aggregate) => {
+        NetworkMessage::Publish { messages }
+            if cl
+                || messages.iter().any(pq_aggregate)
+                || (votes.is_some()
+                    && messages
+                        .iter()
+                        .any(|message| message.vote_metadata(profiles).is_some())) =>
+        {
             NetworkMessage::PublishObserved {
                 messages: messages
                     .into_iter()
                     .map(|message| {
-                        let observation = message.cl_metadata().and_then(|(kind, object)| {
-                            pq_measurement::cl::publication(kind, object, api)
-                        });
+                        let observation = if cl {
+                            message.cl_metadata().and_then(|(kind, object)| {
+                                pq_measurement::cl::publication(kind, object, api)
+                            })
+                        } else {
+                            None
+                        };
                         let pq_handoff =
                             pq_aggregate(&message).then(pq_measurement::point).flatten();
-                        (message, observation, pq_handoff)
+                        let vote = votes.and_then(|recorder| {
+                            let vote = message.vote_metadata(profiles)?;
+                            pq_measurement::cl_votes::publication(recorder, vote)
+                        });
+                        ObservedPublication {
+                            message,
+                            cl: observation,
+                            pq_handoff,
+                            vote,
+                        }
                     })
                     .collect(),
             }
@@ -102,9 +124,20 @@ pub fn observe_publication<E: EthSpec>(message: NetworkMessage<E>, api: bool) ->
 /// Record a closed channel for PQ aggregates whose intended fork topic is known.
 pub fn refuse_pq_publications<E: EthSpec>(message: &NetworkMessage<E>, fork_digest: [u8; 4]) {
     if let NetworkMessage::PublishObserved { messages } = message {
-        for (message, _, handoff) in messages {
-            if let Some(handoff) = handoff {
-                Network::<E>::refuse_pq_publication(message, handoff, fork_digest);
+        for publication in messages {
+            if let Some(handoff) = &publication.pq_handoff {
+                Network::<E>::refuse_pq_publication(&publication.message, handoff, fork_digest);
+            }
+        }
+    }
+}
+
+/// A refused network channel never reached the native protocol call.
+pub fn refuse_vote_publications<E: EthSpec>(message: &mut NetworkMessage<E>) {
+    if let NetworkMessage::PublishObserved { messages } = message {
+        for publication in messages {
+            if let Some(vote) = publication.vote.take() {
+                vote.refuse();
             }
         }
     }
@@ -140,11 +173,7 @@ pub enum NetworkMessage<E: EthSpec> {
     Publish { messages: Vec<PubsubMessage<E>> },
     /// Publication lifecycles captured before the network channel.
     PublishObserved {
-        messages: Vec<(
-            PubsubMessage<E>,
-            Option<pq_measurement::cl::Publication>,
-            Option<pq_measurement::Point>,
-        )>,
+        messages: Vec<ObservedPublication<E>>,
     },
     /// Publish partial data column sidecars via the partial gossipsub protocol.
     PublishPartialColumns {
@@ -764,8 +793,8 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             }
             NetworkMessage::PublishObserved { messages } => {
                 let mut topic_kinds = Vec::new();
-                for (message, _, _) in &messages {
-                    let kind = message.kind();
+                for publication in &messages {
+                    let kind = publication.message.kind();
                     if !topic_kinds.contains(&kind) {
                         topic_kinds.push(kind);
                     }

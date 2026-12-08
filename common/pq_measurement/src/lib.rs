@@ -4,6 +4,7 @@
 
 pub mod bandwidth;
 pub mod cl;
+pub mod cl_votes;
 pub mod client;
 pub mod duty;
 pub mod gossip;
@@ -28,7 +29,7 @@ pub use settings::{ExportSettings, Protocol};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
@@ -36,7 +37,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 18] = [
+pub const EVENT_NAMES: [&str; 19] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_receive_incomplete",
@@ -55,6 +56,7 @@ pub const EVENT_NAMES: [&str; 18] = [
     "eth.cl.object_stage",
     "eth.cl.traffic_context",
     "eth.cl.traffic_object_bytes",
+    "eth.cl.attestation_subscription",
 ];
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
@@ -183,6 +185,7 @@ pub struct Config {
     pub context_data: Value,
     pub pq_enabled: bool,
     pub cl_context_data: Option<Value>,
+    pub vote_config: Option<cl_votes::Config>,
     pub bandwidth_context_data: Option<Value>,
     pub settings: ExportSettings,
     pub queue_capacity: usize,
@@ -219,6 +222,7 @@ impl Config {
             context_data,
             pq_enabled: true,
             cl_context_data: None,
+            vote_config: None,
             bandwidth_context_data: None,
             export_timeout: settings.timeout,
             settings,
@@ -360,6 +364,9 @@ pub struct Recorder {
     context_id: String,
     pq_enabled: bool,
     cl_context_id: Option<String>,
+    cl_pending: Arc<AtomicUsize>,
+    votes: Option<cl_votes::Capture>,
+    vote_context_ids: [Option<String>; 2],
     bandwidth_context_data: Option<Value>,
     meter_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     protocol_metrics: Option<Arc<bandwidth::protocol::export::ProtocolMetrics>>,
@@ -395,6 +402,32 @@ impl Recorder {
             .as_ref()
             .map(|_| bandwidth::meter_provider(resource.clone()))
             .transpose()?;
+        let (votes, vote_worker) = match config.vote_config.as_ref() {
+            Some(vote_config) => {
+                if !vote_config.profiles.validate()
+                    || vote_config.slot_duration.is_zero()
+                    || !(1..=256).contains(&vote_config.deployment_ref.len())
+                {
+                    return Err("invalid CL vote timing configuration".into());
+                }
+                let (capture, worker) = cl_votes::Capture::new(vote_config, config.queue_capacity);
+                (Some(capture), Some(worker))
+            }
+            None => (None, None),
+        };
+        let vote_contexts: Vec<_> = config
+            .vote_config
+            .iter()
+            .flat_map(cl_votes::Config::contexts)
+            .collect();
+        let mut vote_context_ids: [Option<String>; 2] = Default::default();
+        for (profile, _) in &vote_contexts {
+            vote_context_ids[*profile as usize] = Some(format!(
+                "{}-{}",
+                config.context_id,
+                profile.context_suffix()
+            ));
+        }
         let (sender, receiver) = mpsc::channel(config.queue_capacity);
         let health = Arc::new(Health::default());
         let (provider, logger) = transport::provider(sender.clone(), health.clone(), resource);
@@ -408,6 +441,9 @@ impl Recorder {
                 .cl_context_data
                 .as_ref()
                 .map(|_| format!("{}-cl", config.context_id)),
+            cl_pending: Arc::new(AtomicUsize::new(0)),
+            votes,
+            vote_context_ids,
             bandwidth_context_data: config.bandwidth_context_data.clone(),
             meter_provider: meter_provider
                 .as_ref()
@@ -447,6 +483,18 @@ impl Recorder {
                 data,
             ));
         }
+        for (profile, mut data) in vote_contexts {
+            data["clock"]["source_process_id"] = serde_json::json!(recorder.process_id());
+            let sequence = recorder.next_seq.fetch_add(1, Ordering::Relaxed);
+            contexts.push(recorder.record_with_context(
+                "eth.cl.context",
+                sequence,
+                &recorder.point(),
+                Mode::Production,
+                data,
+                recorder.vote_context_ids[profile as usize].clone(),
+            ));
+        }
         if contexts
             .iter()
             .any(|context| !valid_body(&context.data, config.max_record_bytes))
@@ -475,6 +523,9 @@ impl Recorder {
             recorder.finished.clone(),
             recorder.done.clone(),
         ));
+        if let Some(worker) = vote_worker {
+            tokio::spawn(worker.run(recorder.clone()));
+        }
         Ok(recorder)
     }
 
@@ -537,6 +588,37 @@ impl Recorder {
         {
             return false;
         }
+        self.emit_with_context(event_name, at, mode, data, None)
+    }
+
+    pub(crate) fn emit_vote(
+        &self,
+        profile: cl_votes::Profile,
+        event_name: &'static str,
+        at: &Point,
+        data: Value,
+    ) -> bool {
+        self.vote_context_ids[profile as usize]
+            .as_ref()
+            .is_some_and(|context_id| {
+                self.emit_with_context(
+                    event_name,
+                    at,
+                    Mode::Production,
+                    data,
+                    Some(context_id.clone()),
+                )
+            })
+    }
+
+    fn emit_with_context(
+        &self,
+        event_name: &'static str,
+        at: &Point,
+        mode: Mode,
+        data: Value,
+        context_id: Option<String>,
+    ) -> bool {
         let Some(index) = EVENT_NAMES.iter().position(|n| *n == event_name) else {
             return false;
         };
@@ -560,7 +642,7 @@ impl Recorder {
         }
         transport::emit(
             &self.logger,
-            &self.record(event_name, sequence, at, mode, data),
+            &self.record_with_context(event_name, sequence, at, mode, data, context_id),
         )
     }
 
@@ -595,6 +677,18 @@ impl Recorder {
         mode: Mode,
         data: Value,
     ) -> Record {
+        self.record_with_context(event_name, event_seq, at, mode, data, None)
+    }
+
+    fn record_with_context(
+        &self,
+        event_name: &str,
+        event_seq: u64,
+        at: &Point,
+        mode: Mode,
+        data: Value,
+        context_id: Option<String>,
+    ) -> Record {
         Record {
             schema_version: SCHEMA_VERSION.into(),
             event_name: event_name.into(),
@@ -602,13 +696,15 @@ impl Recorder {
             service_name: self.service_name.clone(),
             process_id: self.process_id.clone(),
             event_seq,
-            context_id: if event_name.starts_with("eth.cl.traffic") {
-                format!("{}-traffic", self.context_id)
-            } else if event_name.starts_with("eth.cl.") {
-                self.cl_context_id.clone().unwrap_or_default()
-            } else {
-                self.context_id.clone()
-            },
+            context_id: context_id.unwrap_or_else(|| {
+                if event_name.starts_with("eth.cl.traffic") {
+                    format!("{}-traffic", self.context_id)
+                } else if event_name.starts_with("eth.cl.") {
+                    self.cl_context_id.clone().unwrap_or_default()
+                } else {
+                    self.context_id.clone()
+                }
+            }),
             timestamp_unix_ns: at.unix_ns.clone(),
             mode,
             data,
@@ -662,6 +758,13 @@ impl Recorder {
     /// Stop accepting records and drain already admitted records. The caller chooses its own
     /// shutdown deadline; exporter failure never prevents process shutdown.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
+        let (votes, timeout) = if let Some(votes) = &self.votes {
+            let started = Instant::now();
+            let stopped = votes.shutdown(timeout).await;
+            (stopped, timeout.saturating_sub(started.elapsed()))
+        } else {
+            (true, timeout)
+        };
         let bandwidth = bandwidth::shutdown(self, timeout).await;
         let metrics = self.meter_provider.clone().map(|provider| {
             tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(timeout).is_ok())
@@ -679,7 +782,7 @@ impl Recorder {
                 .is_ok_and(|result| result.unwrap_or(false)),
             None => true,
         };
-        bandwidth && logs && metrics
+        votes && bandwidth && logs && metrics
     }
 }
 

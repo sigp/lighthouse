@@ -77,14 +77,23 @@ fn verify_and_publish_attestation<T: BeaconChainTypes>(
         .verify_unaggregated_attestation_for_gossip(attestation, None)
         .map_err(Error::Validation)?;
 
-    network_tx
-        .send(NetworkMessage::Publish {
-            messages: vec![PubsubMessage::Attestation(Box::new((
-                verified_attestation.subnet_id(),
-                attestation.clone(),
-            )))],
-        })
-        .map_err(|_| Error::Publication)?;
+    let publication = NetworkMessage::Publish {
+        messages: vec![PubsubMessage::Attestation(Box::new((
+            verified_attestation.subnet_id(),
+            attestation.clone(),
+        )))],
+    };
+    let publication = if pq_measurement::cl_votes::profiles()
+        .profile_enabled(pq_measurement::cl_votes::Profile::Attestation)
+    {
+        network::observe_publication(publication, true)
+    } else {
+        publication
+    };
+    network_tx.send(publication).map_err(|mut error| {
+        network::refuse_vote_publications(&mut error.0);
+        Error::Publication
+    })?;
 
     // Notify the validator monitor.
     chain

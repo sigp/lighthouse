@@ -1018,6 +1018,7 @@ where
         if self.chain_config.telemetry_events
             || self.chain_config.telemetry_cl
             || self.chain_config.telemetry_bandwidth
+            || self.chain_config.telemetry_votes.enabled()
         {
             let prover = self
                 .chain_config
@@ -1029,7 +1030,7 @@ where
                     }
                     crate::chain_config::PqProverConfig::Reference => None,
                 });
-            pq_measurement::client::start_families(
+            pq_measurement::client::start_with_votes(
                 "bn",
                 self.spec.config_name.as_deref().unwrap_or("custom"),
                 format!("{genesis_validators_root:#x}"),
@@ -1041,6 +1042,7 @@ where
                 self.chain_config.telemetry_cl,
                 self.chain_config.telemetry_bandwidth,
                 self.execution_layer.is_some(),
+                self.chain_config.telemetry_votes,
             )?;
         }
         let beacon_chain = BeaconChain {

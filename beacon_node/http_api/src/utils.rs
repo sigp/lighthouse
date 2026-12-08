@@ -92,7 +92,8 @@ pub fn publish_network_message_with_fork<E: EthSpec>(
 ) -> Result<(), warp::Rejection> {
     network_tx
         .send(network::observe_publication(message, true))
-        .map_err(|e| {
+        .map_err(|mut e| {
+            network::refuse_vote_publications(&mut e.0);
             if let Some(fork_digest) = fork_digest {
                 network::refuse_pq_publications(&e.0, fork_digest);
             }

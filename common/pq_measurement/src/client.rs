@@ -6,17 +6,19 @@ use std::time::Duration;
 /// Validate the common family selector without reading environment or enabling any signal.
 /// Duplicate selectors within one list are idempotent; empty/unknown selectors are errors.
 pub fn event_families(value: &str) -> Result<String, String> {
-    if value
-        .split(',')
-        .all(|family| matches!(family, "pq" | "cl" | "bandwidth"))
-    {
-        Ok(["pq", "cl", "bandwidth"]
+    if value.split(',').all(|family| {
+        matches!(
+            family,
+            "pq" | "cl" | "bandwidth" | "cl-ptc" | "cl-attestation"
+        )
+    }) {
+        Ok(["pq", "cl", "bandwidth", "cl-ptc", "cl-attestation"]
             .into_iter()
             .filter(|family| value.split(',').any(|v| v == *family))
             .collect::<Vec<_>>()
             .join(","))
     } else {
-        Err("--telemetry-events accepts pq,cl,bandwidth (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
+        Err("--telemetry-events accepts pq,cl,bandwidth,cl-ptc,cl-attestation (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
     }
 }
 
@@ -58,6 +60,37 @@ pub fn start_families(
     cl_enabled: bool,
     bandwidth_enabled: bool,
     execution_enabled: bool,
+) -> Result<(), String> {
+    start_with_votes(
+        role,
+        network,
+        genesis_root,
+        genesis_time,
+        slot_duration,
+        client_commit,
+        prover,
+        pq_enabled,
+        cl_enabled,
+        bandwidth_enabled,
+        execution_enabled,
+        Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_votes(
+    role: &str,
+    network: &str,
+    genesis_root: String,
+    genesis_time: u64,
+    slot_duration: Duration,
+    client_commit: &str,
+    prover: Option<(&str, Option<usize>)>,
+    pq_enabled: bool,
+    cl_enabled: bool,
+    bandwidth_enabled: bool,
+    execution_enabled: bool,
+    votes: crate::cl_votes::Profiles,
 ) -> Result<(), String> {
     let bn = role == "bn";
     let settings = ExportSettings::from_env(&format!("lighthouse-{role}"))?;
@@ -161,6 +194,26 @@ pub fn start_families(
             resource("eth.subscription_config.ref"),
         )
     });
+    if votes.enabled() {
+        let deployment_ref = config
+            .settings
+            .resources
+            .get("eth.deployment.ref")
+            .cloned()
+            .unwrap_or_else(|| format!("deployment:{}", config.node_id));
+        config.vote_config = Some(crate::cl_votes::Config {
+            profiles: votes,
+            genesis_root,
+            genesis_time,
+            slot_duration,
+            client_revision: if client_commit.is_empty() {
+                "unknown".into()
+            } else {
+                client_commit.into()
+            },
+            deployment_ref,
+        });
+    }
     let recorder = Recorder::start(config)?;
     install_global(recorder)
         .map_err(|_| "measurement recorder already initialized in this process".to_owned())?;

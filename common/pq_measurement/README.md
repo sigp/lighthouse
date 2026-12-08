@@ -248,6 +248,32 @@ integration harness, not evidence of a deployed devnet canary. The cache accepta
 test is ignored by the general unit suite because it installs that same process-wide
 observer and must run in isolation.
 
+### Optional individual vote timing
+
+Use either selector on the beacon node, or use both with independently configured slot lists:
+
+```sh
+lighthouse bn ... --telemetry-events=cl-ptc,cl-attestation \
+    --telemetry-ptc-slots=6,10,18,26 --telemetry-attestation-slots=4,8,16,24
+```
+
+Each list contains distinct zero-based decimal positions in the configured epoch. Omit a
+list to capture all slots for that enabled profile. Both default to disabled. Each profile
+publishes a separate context with its effective list. Sampling uses the object's signed
+slot, including when delivery occurs in a later epoch. Attestation subscription history
+covers the effective native membership throughout the epoch.
+
+Publications capture the beacon node's outbound handoff and the actual GossipSub return.
+Generic submissions record unknown producer evidence. Receipts use the actual native
+GossipSub topic and message ID. The captured clock pair precedes inline SSZ decoding, the
+validation queue and the aggregator-only filter. Signed vote roots, pre-Electra individual
+attestations and non-GossipSub receive paths are outside this implementation's coverage.
+
+Deploy an ingestion version that supports registry 0.16.0 vote contexts and
+`eth.cl.attestation_subscription` before enabling these profiles. The observation
+queues and receipt pools are bounded. Use exporter loss counters and subscription sequence
+gaps when assessing coverage.
+
 ## Optional bandwidth profile
 
 On the beacon node, select `--telemetry-events=bandwidth` or

@@ -159,3 +159,187 @@ async fn pq_transition_clears_legacy_subnet_advertisements() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "installs a process-wide recorder; run this native loopback test in isolation"]
+async fn vote_profiles_observe_native_gossip_and_effective_subnet_changes() {
+    use lighthouse_network::{MessageAcceptance, NetworkEvent, PubsubMessage, Topic};
+    use pq_measurement::{Recorder, cl_votes};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use types::{
+        AttestationData, Checkpoint, EthSpec, Hash256, PayloadAttestationData,
+        PayloadAttestationMessagePq, SingleAttestation, SingleAttestationPq, XmssSignature,
+    };
+
+    let runtime = TestRuntime::default();
+    let paths = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let spec = Arc::new(ForkName::Pq.make_genesis_spec(spec_with_all_forks_enabled()));
+    // Create the uninstrumented peer before installing the process observer.
+    let (mut peer, _, _) =
+        build_network(&runtime, paths[0].path(), ForkName::Pq, spec.clone(), false).await;
+    let profiles = cl_votes::Profiles::parse(
+        "cl-ptc,cl-attestation",
+        Some("6"),
+        Some("4"),
+        E::slots_per_epoch(),
+    )
+    .unwrap();
+    let genesis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 1188;
+    let endpoint = std::env::var("LIGHTHOUSE_VOTE_NETWORK_TEST_ENDPOINT")
+        .unwrap_or_else(|_| "http://127.0.0.1:9".into());
+    let mut config = pq_measurement::Config::new(
+        endpoint,
+        "vote-network-test",
+        "lighthouse-bn",
+        "{}".parse().unwrap(),
+    )
+    .unwrap();
+    config.pq_enabled = false;
+    config.vote_config = Some(cl_votes::Config {
+        profiles,
+        genesis_root: format!("0x{:064x}", 0),
+        genesis_time: genesis,
+        slot_duration: Duration::from_secs(12),
+        client_revision: "network-test".into(),
+        deployment_ref: "native-gossip-fixture".into(),
+    });
+    let recorder = Recorder::start(config).unwrap();
+    assert!(pq_measurement::install_global(recorder.clone()).is_ok());
+
+    let (mut network, _, fork_context) =
+        build_network(&runtime, paths[1].path(), ForkName::Pq, spec, false).await;
+    let digest = fork_context.current_fork_digest();
+    let attestation_topic = GossipTopic::new(
+        lighthouse_network::types::GossipKind::Attestation(0.into()),
+        Default::default(),
+        digest,
+    );
+    let ptc_topic = GossipTopic::new(
+        lighthouse_network::types::GossipKind::PayloadAttestation,
+        Default::default(),
+        digest,
+    );
+    assert!(network.subscribe(attestation_topic.clone()));
+    assert!(network.subscribe(attestation_topic.clone())); // Native no-op.
+    assert!(network.subscribe(ptc_topic.clone()));
+    assert!(peer.subscribe(attestation_topic.clone()));
+    assert!(peer.subscribe(ptc_topic.clone()));
+
+    let address = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let NetworkEvent::NewListenAddr(addr) = network.next_event().await
+                && addr
+                    .iter()
+                    .any(|p| matches!(p, lighthouse_network::multiaddr::Protocol::Tcp(_)))
+            {
+                break addr;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    peer.testing_dial(address).unwrap();
+    let ready = async {
+        let tick = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(tick);
+        loop {
+            tokio::select! {
+                _ = peer.next_event() => {},
+                _ = network.next_event() => {},
+                _ = &mut tick => break,
+            }
+        }
+    };
+    ready.await;
+
+    let attestation = |slot| {
+        PubsubMessage::<E>::Attestation(Box::new((
+            0.into(),
+            SingleAttestation::Pq(SingleAttestationPq {
+                committee_index: 2,
+                attester_index: 0,
+                data: AttestationData {
+                    slot,
+                    index: 1,
+                    beacon_block_root: Hash256::ZERO,
+                    source: Checkpoint::default(),
+                    target: Checkpoint::default(),
+                },
+                signature: XmssSignature::empty(),
+            }),
+        )))
+    };
+    let ptc = |slot| {
+        PubsubMessage::<E>::PayloadAttestationPq(Box::new(PayloadAttestationMessagePq {
+            validator_index: 0,
+            data: PayloadAttestationData {
+                slot,
+                beacon_block_root: Hash256::ZERO,
+                payload_present: true,
+                blob_data_available: false,
+            },
+            signature: XmssSignature::empty(),
+        }))
+    };
+
+    let epoch = E::slots_per_epoch();
+    for (topic, vote) in [
+        (attestation_topic.clone(), attestation((epoch + 4).into())),
+        (attestation_topic.clone(), attestation((epoch + 5).into())),
+        (ptc_topic.clone(), ptc((epoch + 6).into())),
+        (ptc_topic.clone(), ptc((epoch + 7).into())),
+    ] {
+        peer.gossipsub_mut()
+            .publish(Topic::from(topic), vote.encode(Default::default()))
+            .unwrap();
+    }
+
+    let published = attestation((epoch * 2 + 4).into());
+    let observation =
+        cl_votes::publication(&recorder, published.vote_metadata(profiles).unwrap()).unwrap();
+    network.publish_observed([lighthouse_network::service::ObservedPublication {
+        message: published,
+        cl: None,
+        pq_handoff: None,
+        vote: Some(observation),
+    }]);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut messages = 0;
+        while messages < 4 {
+            tokio::select! {
+                _ = peer.next_event() => {},
+                event = network.next_event() => {
+                    if let NetworkEvent::PubsubMessage { id, source, .. } = event {
+                        // A rejected payload still had an actual complete pre-validation delivery.
+                        network.report_message_validation_result(&source, id, MessageAcceptance::Reject);
+                        messages += 1;
+                    }
+                },
+            }
+        }
+    }).await.unwrap();
+
+    assert!(network.unsubscribe(attestation_topic.clone()));
+    assert!(!network.unsubscribe(attestation_topic));
+    let _ = recorder.shutdown(Duration::from_secs(3)).await;
+    let counters = recorder.snapshot();
+    let generated = |event| {
+        counters
+            .families
+            .iter()
+            .find(|(name, _)| *name == event)
+            .unwrap()
+            .1
+            .generated
+    };
+    assert_eq!(generated("eth.cl.context"), 2);
+    assert_eq!(generated("eth.cl.object_received"), 2);
+    assert_eq!(generated("eth.cl.object_publication"), 1);
+    assert_eq!(generated("eth.cl.attestation_subscription"), 3);
+    assert_eq!(generated("eth.cl.object_processed"), 0);
+}
