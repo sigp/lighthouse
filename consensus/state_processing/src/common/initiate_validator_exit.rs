@@ -1,3 +1,4 @@
+use crate::common::remove_validator_pq_registration;
 use safe_arith::SafeArith;
 use std::cmp::max;
 use types::{BeaconStateError as Error, *};
@@ -44,6 +45,11 @@ pub fn initiate_validator_exit<E: EthSpec>(
     state
         .exit_cache_mut()
         .record_validator_exit(exit_queue_epoch)?;
+
+    // [New in Heze:EIP8483]
+    if state.fork_name_unchecked().heze_enabled() {
+        remove_validator_pq_registration(state, index as u64)?;
+    }
 
     Ok(())
 }
