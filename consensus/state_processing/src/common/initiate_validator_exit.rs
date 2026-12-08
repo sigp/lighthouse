@@ -48,7 +48,7 @@ pub fn initiate_validator_exit<E: EthSpec>(
 
     // [New in Heze:EIP8483]
     if state.fork_name_unchecked().heze_enabled() {
-        remove_validator_pq_registration(state, index as u64)?;
+        remove_validator_pq_registration(state, index)?;
     }
 
     Ok(())

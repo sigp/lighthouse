@@ -5,8 +5,9 @@ use types::{BeaconState, BeaconStateError as Error, EthSpec};
 /// Remove the PQ registration of the validator with the given `validator_index`, if any.
 pub fn remove_validator_pq_registration<E: EthSpec>(
     state: &mut BeaconState<E>,
-    validator_index: u64,
+    validator_index: usize,
 ) -> Result<(), Error> {
+    let validator_index = validator_index as u64;
     let registrations = state.validator_pq_registrations_mut()?;
     if registrations
         .iter()
