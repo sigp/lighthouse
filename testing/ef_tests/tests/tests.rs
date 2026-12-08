@@ -129,6 +129,16 @@ fn operations_builder_exit_requests() {
 }
 
 #[test]
+fn operations_validator_pq_registration_requests() {
+    OperationsHandler::<Spec, ValidatorPqRegistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_builder_pq_registration_requests() {
+    OperationsHandler::<Spec, BuilderPqRegistrationRequest>::default().run();
+}
+
+#[test]
 fn operations_bls_to_execution_change() {
     OperationsHandler::<Spec, SignedBlsToExecutionChange>::default().run();
 }
