@@ -15,6 +15,7 @@ use crate::{
     core::{EthSpec, Hash256},
     deposit::DepositRequest,
     fork::{ForkName, ForkVersionDecode},
+    pq_registration::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
     state::BeaconStateError,
     withdrawal::WithdrawalRequest,
 };
@@ -29,14 +30,23 @@ pub type BuilderDepositRequests<E> =
     VariableList<BuilderDepositRequest, <E as EthSpec>::MaxBuilderDepositRequestsPerPayload>;
 pub type BuilderExitRequests<E> =
     VariableList<BuilderExitRequest, <E as EthSpec>::MaxBuilderExitRequestsPerPayload>;
+pub type ValidatorPqRegistrationRequests<E> = ProgressiveVariableList<
+    ValidatorPqRegistrationRequest,
+    <E as EthSpec>::MaxValidatorPqRegistrationRequestsPerPayload,
+>;
+pub type BuilderPqRegistrationRequests<E> = ProgressiveVariableList<
+    BuilderPqRegistrationRequest,
+    <E as EthSpec>::MaxBuilderPqRegistrationRequestsPerPayload,
+>;
 
 /// EIP-7685 execution requests.
 ///
 /// The `Electra` variant is used from Electra through Fulu. The `Gloas` variant uses progressive
 /// lists (EIP-7688) with decoder limits, except for deposit requests which are unbounded. The
-/// builder request lists are new in Gloas (EIP-8282).
+/// builder request lists are new in Gloas (EIP-8282). The PQ registration request lists are new in
+/// Heze (EIP-8483).
 #[superstruct(
-    variants(Electra, Gloas),
+    variants(Electra, Gloas, Heze),
     variant_attributes(
         derive(
             Default,
@@ -58,10 +68,16 @@ pub type BuilderExitRequests<E> =
             arbitrary(bound = "E: EthSpec"),
         ),
     ),
-    specific_variant_attributes(Gloas(tree_hash(
-        struct_behaviour = "progressive_container",
-        active_fields(1, 1, 1, 1, 1)
-    ))),
+    specific_variant_attributes(
+        Gloas(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1)
+        )),
+        Heze(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1, 1, 1)
+        ))
+    ),
     cast_error(
         ty = "BeaconStateError",
         expr = "BeaconStateError::IncorrectStateVariant"
@@ -84,24 +100,30 @@ pub type BuilderExitRequests<E> =
 pub struct ExecutionRequests<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "deposits_electra"))]
     pub deposits: DepositRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "deposits_gloas"))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "deposits_gloas"))]
     pub deposits: ProgressiveVariableList<DepositRequest>,
     #[superstruct(only(Electra), partial_getter(rename = "withdrawals_electra"))]
     pub withdrawals: WithdrawalRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "withdrawals_gloas"))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "withdrawals_gloas"))]
     pub withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
     #[superstruct(only(Electra), partial_getter(rename = "consolidations_electra"))]
     pub consolidations: ConsolidationRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "consolidations_gloas"))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "consolidations_gloas"))]
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
-    // [New in Gloas:EIP8282] The builder request lists are only present on the Gloas variant.
-    #[superstruct(only(Gloas))]
+    // [New in Gloas:EIP8282] The builder request lists are not present on the Electra variant.
+    #[superstruct(only(Gloas, Heze))]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
-    #[superstruct(only(Gloas))]
+    #[superstruct(only(Gloas, Heze))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
+    // [New in Heze:EIP8483]
+    #[superstruct(only(Heze))]
+    pub validator_pq_registrations: ValidatorPqRegistrationRequests<E>,
+    // [New in Heze:EIP8483]
+    #[superstruct(only(Heze))]
+    pub builder_pq_registrations: BuilderPqRegistrationRequests<E>,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E> {
@@ -109,7 +131,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.gloas_enabled() {
+        if context.heze_enabled() {
+            ExecutionRequestsHeze::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(ExecutionRequests::Heze)
+        } else if context.gloas_enabled() {
             ExecutionRequestsGloas::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Gloas)
@@ -135,9 +161,8 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
             ForkName::Electra | ForkName::Fulu => {
                 ExecutionRequestsElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
-            ForkName::Gloas | ForkName::Heze => {
-                ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas)
-            }
+            ForkName::Gloas => ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas),
+            ForkName::Heze => ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze),
         }
     }
 }
@@ -172,6 +197,7 @@ impl<E: EthSpec> ExecutionRequests<E> {
         match self {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
+            Self::Heze(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -188,6 +214,7 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
         match self {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
+            Self::Heze(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -255,6 +282,51 @@ impl<E: EthSpec> ExecutionRequestsGloas<E> {
     }
 }
 
+impl<E: EthSpec> ExecutionRequestsHeze<E> {
+    /// EIP-7685 requests list to send to the EL over the engine API.
+    pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
+        build_execution_requests_list(vec![
+            (
+                RequestType::Deposit,
+                self.deposits.is_empty(),
+                self.deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Withdrawal,
+                self.withdrawals.is_empty(),
+                self.withdrawals.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Consolidation,
+                self.consolidations.is_empty(),
+                self.consolidations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderDeposit,
+                self.builder_deposits.is_empty(),
+                self.builder_deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderExit,
+                self.builder_exits.is_empty(),
+                self.builder_exits.as_ssz_bytes(),
+            ),
+            // [New in Heze:EIP8483]
+            (
+                RequestType::ValidatorPqRegistration,
+                self.validator_pq_registrations.is_empty(),
+                self.validator_pq_registrations.as_ssz_bytes(),
+            ),
+            // [New in Heze:EIP8483]
+            (
+                RequestType::BuilderPqRegistration,
+                self.builder_pq_registrations.is_empty(),
+                self.builder_pq_registrations.as_ssz_bytes(),
+            ),
+        ])
+    }
+}
+
 impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloas<E> {
     type Error = ssz_types::Error;
 
@@ -279,6 +351,8 @@ pub enum RequestType {
     Consolidation,
     BuilderDeposit,
     BuilderExit,
+    ValidatorPqRegistration,
+    BuilderPqRegistration,
 }
 
 impl RequestType {
@@ -289,6 +363,8 @@ impl RequestType {
             2 => Some(Self::Consolidation),
             3 => Some(Self::BuilderDeposit),
             4 => Some(Self::BuilderExit),
+            5 => Some(Self::ValidatorPqRegistration),
+            6 => Some(Self::BuilderPqRegistration),
             _ => None,
         }
     }
@@ -299,6 +375,8 @@ impl RequestType {
             Self::Consolidation => 2,
             Self::BuilderDeposit => 3,
             Self::BuilderExit => 4,
+            Self::ValidatorPqRegistration => 5,
+            Self::BuilderPqRegistration => 6,
         }
     }
 }
@@ -317,4 +395,12 @@ mod gloas_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(ExecutionRequestsGloas<Spec>);
+}
+
+#[cfg(test)]
+mod heze_tests {
+    use super::*;
+    use crate::Spec;
+
+    ssz_and_tree_hash_tests!(ExecutionRequestsHeze<Spec>);
 }
