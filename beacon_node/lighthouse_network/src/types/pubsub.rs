@@ -154,8 +154,12 @@ impl<E: EthSpec> PubsubMessage<E> {
     /// gossipsub encoding.
     ///
     /// Light client updates take the fork digest of their attested header's epoch. At a fork
-    /// transition, the attested header of the first block is still in the old fork. All other
-    /// messages take the current fork digest.
+    /// transition, the attested header of the first block is still in the old fork.
+    ///
+    /// Proposer preferences and execution payload bids take the fork digest of their slot's epoch.
+    /// Both can be published before the fork that their slot is in.
+    ///
+    /// All other messages take the current fork digest.
     pub fn topics(&self, encoding: GossipEncoding, fork_context: &ForkContext) -> Vec<GossipTopic> {
         let fork_digest = match self {
             PubsubMessage::LightClientFinalityUpdate(update) => fork_context.context_bytes(
@@ -166,6 +170,13 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::LightClientOptimisticUpdate(update) => {
                 fork_context.context_bytes(update.get_slot().epoch(E::slots_per_epoch()))
             }
+            PubsubMessage::ProposerPreferences(preferences) => fork_context.context_bytes(
+                preferences
+                    .message
+                    .proposal_slot
+                    .epoch(E::slots_per_epoch()),
+            ),
+            PubsubMessage::ExecutionPayloadBid(bid) => fork_context.context_bytes(bid.epoch()),
             _ => fork_context.current_fork_digest(),
         };
         vec![GossipTopic::new(self.kind(), encoding, fork_digest)]
@@ -689,8 +700,8 @@ mod tests {
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
         BeaconBlock, ChainSpec, Epoch, EthSpec, ForkName, LightClientFinalityUpdateFulu,
-        LightClientHeaderFulu, LightClientOptimisticUpdateFulu, Slot, Spec, SyncAggregate,
-        data::DataColumnSubnetId,
+        LightClientHeaderFulu, LightClientOptimisticUpdateFulu, SignedExecutionPayloadBidGloas,
+        Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
     };
 
     type E = Spec;
@@ -784,6 +795,42 @@ mod tests {
             block.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,
             current_digest
         );
+    }
+
+    #[test]
+    fn proposer_preferences_and_bids_use_slot_epoch_fork_digest() {
+        let gloas_epoch = Epoch::new(2);
+        let mut spec = pre_gloas_spec();
+        spec.gloas_fork_epoch = Some(gloas_epoch);
+        let gloas_slot = gloas_epoch.start_slot(E::slots_per_epoch());
+        let last_pre_gloas_slot = gloas_slot - 1;
+
+        // The digest follows the message's slot on both sides of the fork.
+        for current_slot in [last_pre_gloas_slot, gloas_slot] {
+            let fork_context = ForkContext::new::<E>(current_slot, Hash256::ZERO, &spec);
+            for message_slot in [last_pre_gloas_slot, gloas_slot] {
+                let mut preferences = SignedProposerPreferences::empty();
+                preferences.message.proposal_slot = message_slot;
+                let mut bid = SignedExecutionPayloadBidGloas::<E>::empty();
+                bid.message.slot = message_slot;
+
+                let expected_digest =
+                    fork_context.context_bytes(message_slot.epoch(E::slots_per_epoch()));
+                for message in [
+                    PubsubMessage::<E>::ProposerPreferences(Arc::new(preferences)),
+                    PubsubMessage::ExecutionPayloadBid(Box::new(SignedExecutionPayloadBid::Gloas(
+                        bid,
+                    ))),
+                ] {
+                    assert_eq!(
+                        message.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,
+                        expected_digest,
+                        "{:?} at slot {current_slot} for slot {message_slot}",
+                        message.kind()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
