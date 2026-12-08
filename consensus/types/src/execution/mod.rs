@@ -36,10 +36,9 @@ pub use execution_proof::{
     PublicInput, STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope,
 };
 pub use execution_requests::{
-    BuilderDepositRequests, BuilderExitRequests, BuilderPqRegistrationRequests,
-    ConsolidationRequests, DepositRequests, ExecutionRequests, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsRef, RequestType,
-    ValidatorPqRegistrationRequests, WithdrawalRequests,
+    BuilderDepositRequests, BuilderExitRequests, ConsolidationRequests, DepositRequests,
+    ExecutionRequests, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsHeze,
+    ExecutionRequestsRef, RequestType, WithdrawalRequests,
 };
 pub use payload::{
     AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
