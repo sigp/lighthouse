@@ -20,8 +20,7 @@ use super::{
 const MAX_STALE_NO_PEERS_DURATION: Duration = Duration::from_secs(30);
 
 pub struct ActiveCustodyRequest<T: BeaconChainTypes> {
-    block_roots: Vec<Hash256>,
-    block_slot: Slot,
+    blocks: Vec<(Hash256, Slot)>,
     custody_id: CustodyId,
     /// List of column indices this request needs to download to complete successfully
     column_requests: FnvHashMap<ColumnIndex, ColumnRequest<T::EthSpec>>,
@@ -61,8 +60,7 @@ pub type CustodyRequestResult<E> = Result<Option<DownloadResult<DataColumnSideca
 
 impl<T: BeaconChainTypes> ActiveCustodyRequest<T> {
     pub(crate) fn new(
-        block_roots: Vec<Hash256>,
-        block_slot: Slot,
+        blocks: Vec<(Hash256, Slot)>,
         custody_id: CustodyId,
         column_indices: &[ColumnIndex],
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
@@ -70,11 +68,10 @@ impl<T: BeaconChainTypes> ActiveCustodyRequest<T> {
         let span = debug_span!(
             parent: Span::current(),
             "lh_outgoing_custody_request",
-            blocks = block_roots.len(),
+            blocks = blocks.len(),
         );
         Self {
-            block_roots,
-            block_slot,
+            blocks,
             custody_id,
             column_requests: HashMap::from_iter(
                 column_indices
@@ -141,9 +138,9 @@ impl<T: BeaconChainTypes> ActiveCustodyRequest<T> {
                         .ok_or(Error::BadState("unknown column_index".to_owned()))?;
 
                     if let Some(columns) = self
-                        .block_roots
+                        .blocks
                         .iter()
-                        .map(|block_root| data_columns.remove(&(*block_root, *column_index)))
+                        .map(|(block_root, _)| data_columns.remove(&(*block_root, *column_index)))
                         .collect::<Option<Vec<_>>>()
                     {
                         column_request.on_download_success(req_id, peer_id, columns)?;
@@ -298,7 +295,7 @@ impl<T: BeaconChainTypes> ActiveCustodyRequest<T> {
                     DataColumnsByRootRequester::Custody(self.custody_id),
                     peer_id,
                     DataColumnsByRootRequestParams {
-                        block_roots: self.block_roots.clone(),
+                        blocks: self.blocks.clone(),
                         indices: indices.clone(),
                     },
                     // If peer is in the lookup peer set, it claims to have imported the block and
@@ -361,7 +358,10 @@ impl<T: BeaconChainTypes> ActiveCustodyRequest<T> {
         // We draw from the total set of peers, but prioritize those peers who we have
         // received an attestation or a block from (`lookup_peers`), as the `lookup_peers` may take
         // time to build up and we are likely to not find any column peers initially.
-        let custodial_peers = cx.get_custodial_peers(column_index, self.block_slot);
+        let custodial_peers = cx.get_custodial_peers(
+            column_index,
+            *self.blocks.iter().map(|(_, slot)| slot).min()?,
+        );
         let mut prioritized_peers = custodial_peers
             .iter()
             .filter(|peer| {
