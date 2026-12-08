@@ -381,7 +381,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
 
     // [New in Heze:EIP8483] Remove the PQ registrations of the validators ejected above.
     for validator_index in ejected_validators {
-        remove_validator_pq_registration(state, validator_index as u64)?;
+        remove_validator_pq_registration(state, validator_index)?;
     }
 
     // Finish processing pending balance deposits if relevant.
