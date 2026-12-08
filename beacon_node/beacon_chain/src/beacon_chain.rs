@@ -5495,8 +5495,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
             };
 
-            apply_parent_execution_payload(&mut advanced_state, &execution_requests, &self.spec)
-                .map_err(Error::PrepareProposerFailed)?;
+            apply_parent_execution_payload(
+                &mut advanced_state,
+                ExecutionRequestsRef::Gloas(&execution_requests),
+                &self.spec,
+            )
+            .map_err(Error::PrepareProposerFailed)?;
         }
 
         get_expected_withdrawals(&advanced_state, &self.spec)

@@ -1,5 +1,6 @@
 #![cfg(all(test, not(feature = "fake_crypto"), not(debug_assertions)))]
 
+use crate::common::initiate_validator_exit;
 use crate::per_block_processing::errors::{
     AttestationInvalid, AttesterSlashingInvalid, BlockOperationError, BlockProcessingError,
     DepositInvalid, HeaderInvalid, IndexedAttestationInvalid, IntoWithIndex,
@@ -1087,5 +1088,217 @@ async fn block_replayer_peeking_state_roots() {
             .unwrap()
             .unwrap(),
         (dummy_state_root, dummy_slot)
+    );
+}
+
+async fn get_heze_state() -> (BeaconState<Spec>, Arc<ChainSpec>) {
+    let spec = Arc::new(ForkName::Heze.make_genesis_spec(Spec::default_spec()));
+    let harness = BeaconChainHarness::<EphemeralHarnessType<Spec>>::builder(Spec::default())
+        .spec(spec.clone())
+        .keypairs(KEYPAIRS[0..VALIDATOR_COUNT].to_vec())
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    let mut state = harness.get_current_state();
+    state.update_pubkey_cache().unwrap();
+    (state, spec)
+}
+
+/// Give the validator at `index` compounding withdrawal credentials for `address`.
+fn set_compounding_withdrawal_address(
+    state: &mut BeaconState<Spec>,
+    index: usize,
+    address: Address,
+    spec: &ChainSpec,
+) {
+    let mut withdrawal_credentials = Hash256::ZERO;
+    withdrawal_credentials.as_mut_slice()[0] = spec.compounding_withdrawal_prefix_byte;
+    withdrawal_credentials.as_mut_slice()[12..].copy_from_slice(address.as_slice());
+    state
+        .get_validator_mut(index)
+        .unwrap()
+        .withdrawal_credentials = withdrawal_credentials;
+}
+
+fn validator_pq_registration_request(
+    state: &BeaconState<Spec>,
+    index: usize,
+    address: Address,
+    pq_data: Hash512,
+) -> ValidatorPqRegistrationRequest {
+    ValidatorPqRegistrationRequest {
+        source_address: address,
+        validator_pubkey: state.get_validator(index).unwrap().pubkey,
+        pq_data,
+    }
+}
+
+/// PQ data whose first and second 32 bytes are filled with `first` and `second`.
+fn pq_data(first: u8, second: u8) -> Hash512 {
+    let mut pq_data = Hash512::ZERO;
+    pq_data.as_mut_slice()[..32].fill(first);
+    pq_data.as_mut_slice()[32..].fill(second);
+    pq_data
+}
+
+fn validator_pq_registrations(state: &BeaconState<Spec>) -> Vec<ValidatorPqRegistration> {
+    state.validator_pq_registrations().unwrap().to_vec()
+}
+
+#[tokio::test]
+async fn validator_pq_registration_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_compounding_withdrawal_address(&mut state, 0, address, &spec);
+    set_compounding_withdrawal_address(&mut state, 1, address, &spec);
+
+    // Requests from the wrong address and for a validator without compounding credentials are
+    // ignored.
+    let requests = [
+        validator_pq_registration_request(&state, 0, Address::repeat_byte(0x43), pq_data(1, 1)),
+        validator_pq_registration_request(&state, 2, address, pq_data(1, 1)),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert!(validator_pq_registrations(&state).is_empty());
+
+    // A second validator cannot register the same first 32 bytes, even with a different second
+    // half.
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 1)),
+        validator_pq_registration_request(&state, 1, address, pq_data(1, 2)),
+        validator_pq_registration_request(&state, 1, address, pq_data(2, 2)),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 0,
+                pq_data: pq_data(1, 1),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: pq_data(2, 2),
+            },
+        ]
+    );
+
+    // A validator can update the second half of its own registration, and the first 32 bytes it
+    // gives up can then be registered by another validator.
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 3)),
+        validator_pq_registration_request(&state, 1, address, pq_data(3, 3)),
+        validator_pq_registration_request(&state, 0, address, pq_data(2, 2)),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 0,
+                pq_data: pq_data(2, 2),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: pq_data(3, 3),
+            },
+        ]
+    );
+
+    // An exit removes the registration, and an exited validator cannot register again.
+    initiate_validator_exit(&mut state, 0, &spec).unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![ValidatorPqRegistration {
+            validator_index: 1,
+            pq_data: pq_data(3, 3),
+        }]
+    );
+    let requests = [validator_pq_registration_request(
+        &state,
+        0,
+        address,
+        pq_data(4, 4),
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state).len(), 1);
+}
+
+#[tokio::test]
+async fn builder_pq_registration_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    for i in 0..2 {
+        state
+            .builders_mut()
+            .unwrap()
+            .push(Builder {
+                pubkey: KEYPAIRS[VALIDATOR_COUNT + i].pk.compress(),
+                version: 0,
+                execution_address: address,
+                balance: spec.min_deposit_amount,
+                deposit_epoch: Epoch::new(0),
+                withdrawable_epoch: spec.far_future_epoch,
+            })
+            .unwrap();
+    }
+    let request = |builder_pubkey, source_address, pq_data| BuilderPqRegistrationRequest {
+        source_address,
+        builder_pubkey,
+        pq_data,
+    };
+    let builder_0 = KEYPAIRS[VALIDATOR_COUNT].pk.compress();
+    let builder_1 = KEYPAIRS[VALIDATOR_COUNT + 1].pk.compress();
+
+    // The second builder cannot register PQ data already registered by the first, or register
+    // from the wrong address. Once the first builder overwrites its registration, the second can
+    // register the PQ data it gave up.
+    let requests = [
+        request(builder_0, address, Hash256::repeat_byte(1)),
+        request(builder_1, address, Hash256::repeat_byte(1)),
+        request(
+            builder_1,
+            Address::repeat_byte(0x43),
+            Hash256::repeat_byte(2),
+        ),
+        request(builder_0, address, Hash256::repeat_byte(3)),
+        request(builder_1, address, Hash256::repeat_byte(1)),
+    ];
+    process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        vec![
+            BuilderPqRegistration {
+                builder_pubkey: builder_0,
+                pq_data: Hash256::repeat_byte(3),
+            },
+            BuilderPqRegistration {
+                builder_pubkey: builder_1,
+                pq_data: Hash256::repeat_byte(1),
+            },
+        ]
+    );
+
+    // A builder exit removes the registration. The builders must be active to exit.
+    *state.finalized_checkpoint_mut() = Checkpoint {
+        epoch: Epoch::new(1),
+        root: Hash256::ZERO,
+    };
+    let exit_requests = [BuilderExitRequest {
+        source_address: address,
+        pubkey: builder_0,
+    }];
+    process_operations::process_builder_exit_requests(&mut state, &exit_requests, &spec).unwrap();
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        vec![BuilderPqRegistration {
+            builder_pubkey: builder_1,
+            pq_data: Hash256::repeat_byte(1),
+        }]
     );
 }
