@@ -462,7 +462,21 @@ pub fn cli_app() -> Command {
                 .long("telemetry-events")
                 .value_name("FAMILIES")
                 .value_parser(pq_measurement::client::event_families)
-                .help("Enable the selected measurement event families (pq, cl, bandwidth). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
+                .help("Enable the selected measurement event families (pq, cl, bandwidth, cl-ptc, cl-attestation). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
+        )
+        .arg(
+            Arg::new("telemetry-ptc-slots")
+                .long("telemetry-ptc-slots")
+                .value_name("POSITIONS")
+                .requires("telemetry-events")
+                .help("Select zero-based PTC vote slots within each epoch, as comma-separated decimal positions. Requires cl-ptc. Default: all slots.")
+        )
+        .arg(
+            Arg::new("telemetry-attestation-slots")
+                .long("telemetry-attestation-slots")
+                .value_name("POSITIONS")
+                .requires("telemetry-events")
+                .help("Select zero-based individual attestation slots within each epoch, as comma-separated decimal positions. Requires cl-attestation. Default: all slots. Subscription history remains continuous.")
         )
         .arg(
             Arg::new("pq-timing-output")
@@ -1788,6 +1802,9 @@ mod pq_measurement_cli_tests {
             "cl,pq,cl",
             "bandwidth",
             "bandwidth,cl,pq",
+            "cl-ptc",
+            "cl-attestation",
+            "cl-ptc,cl-attestation,bandwidth",
         ] {
             let enabled = cli_app()
                 .try_get_matches_from([
@@ -1812,6 +1829,43 @@ mod pq_measurement_cli_tests {
             assert!(!enabled.get_flag("pq-aggregate-all"));
             assert!(!enabled.get_flag("subscribe-all-subnets"));
             assert!(enabled.get_one::<String>("pq-timing-output").is_none());
+        }
+    }
+
+    #[test]
+    fn vote_sampling_flags_allow_one_occurrence_each() {
+        let args = [
+            "beacon_node",
+            "--execution-endpoint",
+            "http://localhost:8551",
+        ];
+        let families = "--telemetry-events=cl-ptc,cl-attestation";
+        let ptc = "--telemetry-ptc-slots=06,10,18,26";
+        let attestation = "--telemetry-attestation-slots=4,8,16,24";
+        let matches = cli_app()
+            .try_get_matches_from(args.into_iter().chain([families, ptc, attestation]))
+            .unwrap();
+        assert_eq!(
+            matches.get_one::<String>("telemetry-ptc-slots").unwrap(),
+            "06,10,18,26"
+        );
+        assert_eq!(
+            matches
+                .get_one::<String>("telemetry-attestation-slots")
+                .unwrap(),
+            "4,8,16,24"
+        );
+        for invalid in [
+            vec![ptc],
+            vec![attestation],
+            vec![families, ptc, ptc],
+            vec![families, attestation, attestation],
+        ] {
+            assert!(
+                cli_app()
+                    .try_get_matches_from(args.into_iter().chain(invalid))
+                    .is_err()
+            );
         }
     }
 

@@ -188,6 +188,53 @@ impl<E: EthSpec> PubsubMessage<E> {
         Some((Kind::Envelope, data))
     }
 
+    /// Extract only the selected signed vote's decoded claims, before any telemetry identity work.
+    pub fn vote_metadata(
+        &self,
+        profiles: pq_measurement::cl_votes::Profiles,
+    ) -> Option<pq_measurement::cl_votes::Vote> {
+        use pq_measurement::cl_votes::{Fields, Profile, Vote};
+
+        let payload_vote = |data: &types::PayloadAttestationData, validator_index| {
+            let slot = data.slot.as_u64();
+            if !profiles.includes(Profile::Ptc, slot) {
+                return None;
+            }
+            Some(Vote {
+                slot,
+                beacon_block_root: data.beacon_block_root.0,
+                fields: Fields::Ptc {
+                    validator_index,
+                    payload_present: data.payload_present,
+                    blob_data_available: data.blob_data_available,
+                },
+            })
+        };
+        match self {
+            Self::PayloadAttestation(message) => {
+                payload_vote(&message.data, message.validator_index)
+            }
+            Self::PayloadAttestationPq(message) => {
+                payload_vote(&message.data, message.validator_index)
+            }
+            Self::Attestation(attestation) => {
+                let slot = attestation.1.data().slot.as_u64();
+                if !profiles.includes(Profile::Attestation, slot) {
+                    return None;
+                }
+                Some(Vote {
+                    slot,
+                    beacon_block_root: attestation.1.data().beacon_block_root.0,
+                    fields: Fields::Attestation {
+                        committee_index: attestation.1.committee_index(),
+                        attester_index: attestation.1.attester_index(),
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the topics that each pubsub message will be sent across, given a supported
     /// gossipsub encoding and fork version.
     pub fn topics(&self, encoding: GossipEncoding, fork_version: [u8; 4]) -> Vec<GossipTopic> {
@@ -241,9 +288,19 @@ impl<E: EthSpec> PubsubMessage<E> {
         data: &[u8],
         fork_context: &ForkContext,
     ) -> Result<Self, String> {
+        Self::decode_observed(topic, data, fork_context, |_| {})
+    }
+
+    pub(crate) fn decode_observed(
+        topic: &TopicHash,
+        data: &[u8],
+        fork_context: &ForkContext,
+        observe_route: impl FnOnce(&GossipTopic),
+    ) -> Result<Self, String> {
         match GossipTopic::decode(topic.as_str()) {
             Err(_) => Err(format!("Unknown gossipsub topic: {:?}", topic)),
             Ok(gossip_topic) => {
+                observe_route(&gossip_topic);
                 // All topics are currently expected to be compressed and decompressed with snappy.
                 // This is done in the `SnappyTransform` struct.
                 // Therefore compression has already been handled for us by the time we are

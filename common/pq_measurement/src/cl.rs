@@ -6,12 +6,33 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 const LIMIT: usize = 4096;
+
+/// One process-wide CL pending-summary reservation, including optional vote publications.
+pub(crate) struct PendingPermit(Arc<AtomicUsize>);
+
+impl PendingPermit {
+    pub(crate) fn reserve(recorder: &Recorder) -> Option<Self> {
+        recorder
+            .cl_pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                (pending < LIMIT).then_some(pending.saturating_add(1))
+            })
+            .ok()
+            .map(|_| Self(recorder.cl_pending.clone()))
+    }
+}
+
+impl Drop for PendingPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 const PROCESSED: &str = "eth.cl.object_processed";
 const PUBLICATION: &str = "eth.cl.object_publication";
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -58,12 +79,14 @@ struct ObservationStatus {
 }
 
 struct PendingRecord {
+    _permit: PendingPermit,
     data: Value,
     status: Arc<ObservationStatus>,
 }
 impl PendingRecord {
-    fn new(data: Value) -> Self {
+    fn new(data: Value, permit: PendingPermit) -> Self {
         Self {
+            _permit: permit,
             data,
             status: Arc::new(ObservationStatus::default()),
         }
@@ -468,21 +491,18 @@ pub fn received_at(kind: Kind, topic: &str, id: &str, received: Point) -> Option
     if state.receipts.contains_key(id) {
         return None;
     }
-    if state.receipts.len() >= LIMIT
-        || state
-            .attempts
-            .len()
-            .saturating_add(state.publications.len())
-            >= LIMIT
-    {
+    let permit = (state.receipts.len() < LIMIT)
+        .then(|| PendingPermit::reserve(r))
+        .flatten();
+    let Some(permit) = permit else {
         diagnostic("capacity", "received");
         r.record_summary_eviction("eth.cl.object_received");
         return None;
-    }
+    };
     let data = attempt_data(r, &receipt, true);
     let attempt_id = data["attempt"]["id"].as_str()?.to_owned();
     state.receipts.insert(id.into(), Arc::clone(&receipt));
-    let entry = PendingRecord::new(data);
+    let entry = PendingRecord::new(data, permit);
     let status = Arc::clone(&entry.status);
     state.attempts.insert(attempt_id.clone(), entry);
     drop(state);
@@ -591,19 +611,14 @@ impl Deferred {
 fn retry_for(receipt: &Receipt) -> Option<Attempt> {
     let r = cl_global()?;
     let mut state = lock("retry")?;
-    if state
-        .attempts
-        .len()
-        .saturating_add(state.publications.len())
-        >= LIMIT
-    {
+    let Some(permit) = PendingPermit::reserve(r) else {
         diagnostic("capacity", "retry");
         r.record_summary_eviction(PROCESSED);
         return None;
-    }
+    };
     let data = attempt_data(r, receipt, false);
     let id = data["attempt"]["id"].as_str()?.to_owned();
-    let entry = PendingRecord::new(data);
+    let entry = PendingRecord::new(data, permit);
     let status = Arc::clone(&entry.status);
     state.attempts.insert(id.clone(), entry);
     Some(Attempt { id, status })
@@ -703,17 +718,12 @@ pub fn publication(kind: Kind, object: Value, api: bool) -> Option<Publication> 
     let producer = PRODUCER.get().and_then(|v| v.as_deref()).filter(|_| api);
     let data = json!({"_loss_epoch":LOSS_EPOCH.load(Ordering::Relaxed),"publication":reference,"object_kind":kind.as_str(),"object":object,"message":missing("not_exposed"),"role":if producer.is_some(){"originator"}else if api{"api_submission"}else{"republication"},"origin":producer.map(|reference|json!({"basis":"configured_producer","reference":reference})).unwrap_or_else(||json!({"basis":"unknown"})),"handoff":handoff,"invoked":missing("not_reached")});
     let mut state = lock("publication")?;
-    if state
-        .attempts
-        .len()
-        .saturating_add(state.publications.len())
-        >= LIMIT
-    {
+    let Some(permit) = PendingPermit::reserve(r) else {
         diagnostic("capacity", "publication");
         r.record_summary_eviction(PUBLICATION);
         return None;
-    }
-    let entry = PendingRecord::new(data);
+    };
+    let entry = PendingRecord::new(data, permit);
     let status = Arc::clone(&entry.status);
     state.publications.insert(reference.id.clone(), entry);
     Some(Publication {
@@ -1091,9 +1101,11 @@ pub(crate) fn exercise_test_lifecycle() {
     {
         let mut state = lock("test").unwrap();
         for n in 0..LIMIT {
-            state
-                .publications
-                .insert(format!("capacity-{n}"), PendingRecord::new(Value::Null));
+            let permit = PendingPermit::reserve(cl_global().unwrap()).unwrap();
+            state.publications.insert(
+                format!("capacity-{n}"),
+                PendingRecord::new(Value::Null, permit),
+            );
         }
     }
     assert!(publication(Kind::Block, missing("not_exposed"), false).is_none());

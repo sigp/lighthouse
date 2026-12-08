@@ -220,6 +220,17 @@ struct ContextExport {
     acknowledged: bool,
 }
 
+fn context_id(record: &SdkLogRecord) -> Option<&str> {
+    record
+        .attributes_iter()
+        .find_map(|(key, value)| match value {
+            AnyValue::String(value) if key.as_str() == "eth.telemetry.context_id" => {
+                Some(value.as_str())
+            }
+            _ => None,
+        })
+}
+
 async fn flush(
     exporter: &mut Exporter,
     contexts: &[Entry],
@@ -234,7 +245,7 @@ async fn flush(
     {
         return;
     }
-    let mut available = [true; EVENT_NAMES.len()];
+    let mut unavailable_contexts = Vec::new();
     for (context, context_export) in contexts.iter().zip(context_exports.iter_mut()) {
         let index = context
             .0
@@ -270,20 +281,8 @@ async fn flush(
                 }
             }
         }
-        let family = |name: &str| {
-            if name.starts_with("eth.cl.traffic") {
-                2
-            } else if name.starts_with("eth.cl.") {
-                1
-            } else {
-                0
-            }
-        };
-        let context_family = context.0.event_name().map(family).unwrap_or(0);
-        for (name, ready) in EVENT_NAMES.iter().zip(available.iter_mut()) {
-            if family(name) == context_family {
-                *ready = context_available;
-            }
+        if !context_available && let Some(id) = context_id(&context.0) {
+            unavailable_contexts.push(id);
         }
     }
     let mut groups: [Vec<Entry>; EVENT_NAMES.len()] = std::array::from_fn(|_| Vec::new());
@@ -297,14 +296,27 @@ async fn flush(
             group.push(record);
         }
     }
+    let mut exporter_available = true;
     for (index, group) in groups
-        .iter()
+        .iter_mut()
         .enumerate()
         .filter(|(_, group)| !group.is_empty())
     {
+        let original_count = group.len() as u64;
+        if !exporter_available {
+            health.dropped(index, original_count);
+            continue;
+        }
+        if !unavailable_contexts.is_empty() {
+            group.retain(|record| {
+                context_id(&record.0).is_none_or(|id| !unavailable_contexts.contains(&id))
+            });
+        }
         let count = group.len() as u64;
-        if !available.get(index).copied().unwrap_or(false) {
-            health.dropped(index, count);
+        if count < original_count {
+            health.dropped(index, original_count - count);
+        }
+        if group.is_empty() {
             continue;
         }
         match exporter.export(group).await {
@@ -322,7 +334,7 @@ async fn flush(
                 health.export_error();
                 health.dropped(index, count);
                 if matches!(error, ExportError::Unavailable) {
-                    available.fill(false);
+                    exporter_available = false;
                 }
                 for state in context_exports.iter_mut() {
                     state.attempt = ContextAttempt::OnData;

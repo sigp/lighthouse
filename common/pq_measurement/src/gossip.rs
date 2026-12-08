@@ -607,6 +607,9 @@ pub fn publication_dispatch() -> Option<Point> {
 /// Observe the ID already computed by the configured libp2p callback, without hashing again.
 /// This synchronous scope also retains IDs when publication fails after ID creation.
 pub fn observe_message_id(id: &[u8]) {
+    if crate::cl_votes::recorder().is_some() {
+        crate::cl_votes::observe_native_id(id);
+    }
     if global().or_else(crate::cl_global).is_none() {
         return;
     }

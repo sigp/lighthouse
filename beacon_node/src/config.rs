@@ -47,6 +47,19 @@ pub fn get_config<E: EthSpec>(
 
     let mut client_config = ClientConfig::default();
 
+    if let Some(selected) = cli_args.get_one::<String>("telemetry-events") {
+        client_config.chain.telemetry_votes = pq_measurement::cl_votes::Profiles::parse(
+            selected,
+            cli_args
+                .get_one::<String>("telemetry-ptc-slots")
+                .map(String::as_str),
+            cli_args
+                .get_one::<String>("telemetry-attestation-slots")
+                .map(String::as_str),
+            E::slots_per_epoch(),
+        )?;
+    }
+
     // Update the client's data directory
     client_config.set_data_dir(get_data_dir(cli_args));
 

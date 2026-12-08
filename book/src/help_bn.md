@@ -459,10 +459,17 @@ Options:
           Note that this flag is for verification only, to perform a checkpoint
           sync from a recent state use --checkpoint-sync-url.
       --telemetry-events <FAMILIES>
-          Enable the selected measurement event families (pq, cl, bandwidth).
-          Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in
-          OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export
-          or observer duties.
+          Enable the selected measurement event families (pq, cl, bandwidth,
+          cl-ptc, cl-attestation). Configure export with
+          OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES;
+          does not enable traces, ordinary-log export or observer duties.
+      --telemetry-ptc-slots <POSITIONS>
+          Select zero-based PTC vote slots within each epoch, as comma-separated
+          decimal positions. Requires cl-ptc. Default: all slots.
+      --telemetry-attestation-slots <POSITIONS>
+          Select zero-based individual attestation slots within each epoch, as
+          comma-separated decimal positions. Requires cl-attestation. Default:
+          all slots. Subscription history remains continuous.
   -V, --version
           Print version
 
