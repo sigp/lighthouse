@@ -4141,6 +4141,7 @@ impl BeaconNodeHttpClient {
         attestation_data_root: Hash256,
         committee_index: CommitteeIndex,
         aggregator_position: u64,
+        validator_index: u64,
         timeout: Duration,
     ) -> Result<Option<ForkVersionedResponse<types::PqAggregate<E>>>, Error> {
         self.get_validator_pq_aggregate_internal(
@@ -4148,7 +4149,7 @@ impl BeaconNodeHttpClient {
             attestation_data_root,
             committee_index,
             aggregator_position,
-            Some(timeout),
+            Some((validator_index, timeout)),
         )
         .await
     }
@@ -4159,7 +4160,7 @@ impl BeaconNodeHttpClient {
         attestation_data_root: Hash256,
         committee_index: CommitteeIndex,
         aggregator_position: u64,
-        wait_timeout: Option<Duration>,
+        wait: Option<(u64, Duration)>,
     ) -> Result<Option<ForkVersionedResponse<types::PqAggregate<E>>>, Error> {
         let mut path = self.eth_path(V2)?;
         path.path_segments_mut()
@@ -4174,11 +4175,16 @@ impl BeaconNodeHttpClient {
             )
             .append_pair("committee_index", &committee_index.to_string())
             .append_pair("aggregator_position", &aggregator_position.to_string());
-        if wait_timeout.is_some() {
-            path.query_pairs_mut().append_pair("wait_for_pq", "true");
+        if let Some((validator_index, _)) = wait {
+            path.query_pairs_mut()
+                .append_pair("wait_for_pq", "true")
+                .append_pair("validator_index", &validator_index.to_string());
         }
-        self.get_opt_with_timeout(path, wait_timeout.unwrap_or(self.timeouts.attestation))
-            .await
+        self.get_opt_with_timeout(
+            path,
+            wait.map_or(self.timeouts.attestation, |(_, timeout)| timeout),
+        )
+        .await
     }
 
     /// `GET v2/validator/aggregate_attestation?slot,attestation_data_root,committee_index` in SSZ format

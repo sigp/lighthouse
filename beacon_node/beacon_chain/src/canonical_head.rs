@@ -62,7 +62,7 @@ use fork_choice::{
     ProtoBlock,
 };
 use itertools::process_results;
-use proto_array::PayloadBlockHash;
+use proto_array::{ParentPayloadStatus, PayloadBlockHash};
 
 use logging::crit;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
@@ -1101,14 +1101,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         perform_debug_logging::<T>(&old_view, &new_view, &fork_choice_read_lock);
 
-        // A newer descendant or a payload-status update on the same block cannot change
-        // the voting head for earlier slots.
-        let pq_unchanged_before = (self.pq_provers.is_some()
-            && (new_view.head_block_root == old_view.head_block_root
-                || (new_head_proto_block.slot > old_cached_head.head_slot()
-                    && fork_choice_read_lock
-                        .is_descendant(old_view.head_block_root, new_view.head_block_root))))
-        .then_some(new_head_proto_block.slot);
+        let pq_unchanged_before = self.pq_provers.as_ref().and_then(|_| {
+            pq_committee_head_boundary(
+                old_view.head_block_root,
+                old_cached_head.head_slot(),
+                old_payload_status,
+                fork_choice_read_lock
+                    .proto_array()
+                    .iter_nodes(&new_view.head_block_root)
+                    .map(|node| (node.root(), node.slot(), node.get_parent_payload_status())),
+            )
+        });
 
         // Drop the read lock, it's no longer required and holding it any longer than necessary
         // will just cause lock contention.
@@ -1874,6 +1877,101 @@ fn check_against_finality_reversion(
             old: old_view.finalized_checkpoint,
             new: new_view.finalized_checkpoint,
         })
+    }
+}
+
+/// Earlier duties can keep their proofs only if their voting head is unchanged. Even a
+/// descendant can add a block in a skipped vote slot or choose a different payload of its parent.
+fn pq_committee_head_boundary(
+    old_root: Hash256,
+    old_slot: Slot,
+    old_payload: PayloadStatus,
+    new_branch: impl Iterator<Item = (Hash256, Slot, ParentPayloadStatus)>,
+) -> Option<Slot> {
+    let mut child = None;
+    for (root, slot, parent_payload) in new_branch {
+        if root == old_root {
+            return Some(match child {
+                // Same-slot votes use index zero regardless of the payload status.
+                // A payload change can only alter votes from the following slot onwards.
+                None => slot.saturating_add(1u64),
+                Some((child_slot, child_parent_payload)) => {
+                    let payload_changed = child_parent_payload != ParentPayloadStatus::PreGloas
+                        && (child_parent_payload == ParentPayloadStatus::Full)
+                            != (old_payload == PayloadStatus::Full);
+                    if payload_changed {
+                        slot.saturating_add(1u64)
+                    } else {
+                        child_slot
+                    }
+                }
+            });
+        }
+        if slot <= old_slot {
+            return None;
+        }
+        child = Some((slot, parent_payload));
+    }
+    None
+}
+
+#[cfg(test)]
+mod pq_committee_head_tests {
+    use super::*;
+
+    #[test]
+    fn pq_committee_head_boundary_uses_first_block_and_parent_payload() {
+        let old_slot = Slot::new(4);
+        let first_new_slot = Slot::new(6);
+        let head_slot = Slot::new(7);
+        let old = Hash256::with_last_byte(1);
+        let first_new = Hash256::with_last_byte(2);
+        let head = Hash256::with_last_byte(3);
+        let old_node = (old, old_slot, ParentPayloadStatus::Empty);
+        let from_child = |first_parent_payload, old_payload| {
+            pq_committee_head_boundary(
+                old,
+                old_slot,
+                old_payload,
+                [
+                    (head, head_slot, ParentPayloadStatus::Empty),
+                    (first_new, first_new_slot, first_parent_payload),
+                    old_node,
+                ]
+                .into_iter(),
+            )
+        };
+        // The new head is at slot 7, but a proof from slot 6 may have voted for slot 4.
+        assert_eq!(
+            from_child(ParentPayloadStatus::Full, PayloadStatus::Full),
+            Some(first_new_slot),
+        );
+        // Slot 5's skipped-slot vote could have selected a different payload of slot 4.
+        assert_eq!(
+            from_child(ParentPayloadStatus::Empty, PayloadStatus::Full),
+            Some(old_slot + 1)
+        );
+        assert_eq!(
+            from_child(ParentPayloadStatus::Full, PayloadStatus::Empty),
+            Some(old_slot + 1)
+        );
+        assert_eq!(
+            pq_committee_head_boundary(old, old_slot, PayloadStatus::Full, [old_node].into_iter()),
+            Some(old_slot + 1),
+        );
+        assert_eq!(
+            pq_committee_head_boundary(
+                old,
+                old_slot,
+                PayloadStatus::Full,
+                [
+                    (head, head_slot, ParentPayloadStatus::Empty),
+                    (Hash256::ZERO, old_slot, ParentPayloadStatus::Empty)
+                ]
+                .into_iter(),
+            ),
+            None,
+        );
     }
 }
 

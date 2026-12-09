@@ -935,7 +935,7 @@ mod tests {
         use tree_hash::TreeHash;
         assert!(
             chain
-                .pq_aggregate(slot, attestation.data.tree_hash_root(), 0, 0)
+                .pq_aggregate(slot, attestation.data.tree_hash_root(), 0, 0, None)
                 .is_none()
         );
         assert!(chain.op_pool.pq_attestation_candidates(slot).is_empty());

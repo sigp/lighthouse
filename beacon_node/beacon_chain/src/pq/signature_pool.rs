@@ -215,11 +215,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         data_root: Hash256,
         committee: u64,
         position: u64,
+        validator_index: Option<u64>,
     ) -> Option<Arc<CompactIndexedAttestationPq<T::EthSpec>>> {
         self.pq_provers.as_ref()?.scheduler.committee_result(
-            self.slot_clock.now_duration()?,
+            || self.slot_clock.now_duration(),
             (slot, committee, position),
             data_root,
+            validator_index,
         )
     }
 
@@ -229,13 +231,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         data_root: Hash256,
         committee: u64,
         position: u64,
+        validator_index: Option<u64>,
     ) {
-        if let Some(provers) = &self.pq_provers
-            && let Some(now) = self.slot_clock.now_duration()
-        {
+        if let Some(provers) = &self.pq_provers {
             provers
                 .scheduler
-                .wait_for_committee_result(now, (slot, committee, position), data_root)
+                .wait_for_committee_result(
+                    || self.slot_clock.now_duration(),
+                    (slot, committee, position),
+                    data_root,
+                    validator_index,
+                )
                 .await;
         }
     }
@@ -319,7 +325,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
             return Ok(());
         }
-        let Some(active) = provers.scheduler.start_committee(now, job, data_root) else {
+        let Some(active) =
+            provers
+                .scheduler
+                .start_committee(|| self.slot_clock.now_duration(), job, data_root)
+        else {
             return Ok(());
         };
         trace.emit("experiment_selected", "selected", now, || {
@@ -453,13 +463,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             || self.slot_clock.now_duration(),
             job,
             Arc::clone(&aggregate),
-            || {
+            |now| {
                 // Keep the scheduler lock ahead of the operation pool while installing. No
                 // operation pool guard is held when notifying the scheduler below.
-                pool_changed = self.op_pool.insert_pq_attestation(
-                    slot.epoch(T::EthSpec::slots_per_epoch()),
-                    Arc::clone(&aggregate),
-                );
+                let current_epoch = self
+                    .slot_clock
+                    .slot_of(now)
+                    .unwrap_or(slot)
+                    .epoch(T::EthSpec::slots_per_epoch());
+                pool_changed = self
+                    .op_pool
+                    .insert_pq_attestation(current_epoch, Arc::clone(&aggregate));
                 if let Some(common) = &common
                     && let Some(operation) = common.ready("committee")
                 {
@@ -729,7 +743,7 @@ mod tests {
         let spec = Arc::new(ForkName::Pq.make_genesis_spec(E::default_spec()));
         let mut harness = BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
             .spec(Arc::clone(&spec))
-            .deterministic_keypairs(E::slots_per_epoch() as usize)
+            .deterministic_keypairs((2 * E::slots_per_epoch()) as usize)
             .fresh_ephemeral_store()
             .mock_execution_layer()
             .build();
@@ -747,14 +761,20 @@ mod tests {
         let chain = &harness.chain;
         let state = harness.get_current_state();
         let committee = state.get_beacon_committee(slot, 0).unwrap();
-        let validator = committee
-            .committee
-            .iter()
-            .copied()
-            .find(|index| {
-                pq::aggregator_position(&state, slot, 0, *index as u64).unwrap() == Some(0)
-            })
-            .unwrap();
+        let aggregator = |position| {
+            committee
+                .committee
+                .iter()
+                .copied()
+                .find(|index| {
+                    pq::aggregator_position(&state, slot, 0, *index as u64).unwrap()
+                        == Some(position)
+                })
+                .unwrap()
+        };
+        let validator = aggregator(0);
+        let covering_validator = aggregator(1);
+        assert_ne!(validator, covering_validator);
         let Attestation::Pq(attestation) = chain.produce_unaggregated_attestation(slot, 0).unwrap()
         else {
             panic!("expected PQ aggregate data");
@@ -793,46 +813,58 @@ mod tests {
 
         assert_eq!(chain.slot_clock.now_duration(), Some(ready_at));
         let root = single.data.tree_hash_root();
-        let result = chain.pq_aggregate(slot, root, 0, 0).unwrap();
+        let result = chain
+            .pq_aggregate(slot, root, 0, 0, Some(validator as u64))
+            .unwrap();
         assert!(Arc::ptr_eq(
             &result,
-            &chain.pq_aggregate(slot, root, 0, 0).unwrap()
+            &chain
+                .pq_aggregate(slot, root, 0, 0, Some(validator as u64))
+                .unwrap()
         ));
-        assert!(chain.pq_aggregate(slot, root, 0, 1).is_none());
-        let message = AggregateAndProof::Pq(AggregateAndProofPq {
-            aggregator_index: validator as u64,
-            aggregate: result.attestation.clone(),
-            proof: result.proof.clone(),
-        });
+        assert!(
+            chain
+                .pq_aggregate(slot, root, 0, 1, Some(validator as u64))
+                .is_none()
+        );
         let domain = spec.get_domain(
             state.current_epoch(),
             Domain::AggregateAndProof,
             &state.fork(),
             state.genesis_validators_root(),
         );
-        let signature = harness.sign_pq_test_message(
-            validator,
-            pq::slot_leaf_index(slot, pq::LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap(),
-            message.signing_root(domain),
-        );
-        let AggregateAndProof::Pq(message) = message else {
-            unreachable!()
+        let leaf = pq::slot_leaf_index(slot, pq::LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+        let sign = |aggregator_index| {
+            let message = AggregateAndProof::Pq(AggregateAndProofPq {
+                aggregator_index: aggregator_index as u64,
+                aggregate: result.attestation.clone(),
+                proof: result.proof.clone(),
+            });
+            let signature =
+                harness.sign_pq_test_message(aggregator_index, leaf, message.signing_root(domain));
+            let AggregateAndProof::Pq(message) = message else {
+                unreachable!()
+            };
+            SignedAggregateAndProof::Pq(SignedAggregateAndProofPq { message, signature })
         };
-        let signed = SignedAggregateAndProof::Pq(SignedAggregateAndProofPq { message, signature });
+        let covering = sign(covering_validator);
         let verified = chain
-            .verify_aggregated_attestation_for_gossip(&signed)
+            .verify_aggregated_attestation_for_gossip(&covering)
             .unwrap();
         chain.add_to_block_inclusion_pool(verified).unwrap();
         assert_eq!(chain.op_pool.pq_attestation_candidates(slot).len(), 1);
+        // The late local result has a different, eligible aggregator identity. The
+        // covering proof must stop it before publication independently of duplicate identity.
         assert!(matches!(
-            chain.verify_aggregated_attestation_for_gossip(&signed),
-            Err(
-                crate::attestation_verification::Error::AttestationSupersetKnown(_)
-                    | crate::attestation_verification::Error::AggregatorAlreadyKnown(_)
-            )
+            chain.verify_aggregated_attestation_for_gossip(&sign(validator)),
+            Err(crate::attestation_verification::Error::AttestationSupersetKnown(_))
         ));
         chain.slot_clock.set_current_time(deadline);
-        assert!(chain.pq_aggregate(slot, root, 0, 0).is_none());
+        assert!(
+            chain
+                .pq_aggregate(slot, root, 0, 0, Some(validator as u64))
+                .is_none()
+        );
     }
 
     #[test]

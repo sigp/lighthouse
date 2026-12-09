@@ -2,22 +2,27 @@ use crate::api_types::GenericResponse;
 use crate::unsupported_version_rejection;
 use crate::version::{V1, V2, add_consensus_version_header, add_ssz_content_type_header};
 use beacon_chain::{BeaconChain, BeaconChainTypes};
-use eth2::types::{self, Accept, EndpointVersion, Hash256, Slot};
+use eth2::types::{self, Accept, EndpointVersion, ValidatorAggregateAttestationQuery};
 use ssz::Encode;
 use std::sync::Arc;
+use types::ForkVersionedResponse;
 use types::beacon_response::EmptyMetadata;
-use types::{CommitteeIndex, ForkVersionedResponse};
 use warp::{Reply, http::response::Builder, reply::Response};
 
 pub fn get_aggregate_attestation<T: BeaconChainTypes>(
-    slot: Slot,
-    attestation_data_root: &Hash256,
-    committee_index: Option<CommitteeIndex>,
-    aggregator_position: Option<u64>,
+    query: ValidatorAggregateAttestationQuery,
     endpoint_version: EndpointVersion,
     chain: Arc<BeaconChain<T>>,
     accept_header: Option<Accept>,
 ) -> Result<Response, warp::reject::Rejection> {
+    let ValidatorAggregateAttestationQuery {
+        slot,
+        attestation_data_root,
+        committee_index,
+        aggregator_position,
+        validator_index,
+        ..
+    } = query;
     let fork_name = chain.spec.fork_name_at_slot::<T::EthSpec>(slot);
     if fork_name == types::ForkName::Pq {
         if endpoint_version != V2 {
@@ -29,9 +34,10 @@ pub fn get_aggregate_attestation<T: BeaconChainTypes>(
         let entry = chain
             .pq_aggregate(
                 slot,
-                *attestation_data_root,
+                attestation_data_root,
                 committee,
                 aggregator_position.unwrap_or(0),
+                validator_index,
             )
             .ok_or_else(|| {
                 warp_utils::reject::custom_not_found("no matching PQ aggregate found".into())
@@ -66,7 +72,7 @@ pub fn get_aggregate_attestation<T: BeaconChainTypes>(
             ));
         };
         chain
-            .get_aggregated_attestation_electra(slot, attestation_data_root, committee_index)
+            .get_aggregated_attestation_electra(slot, &attestation_data_root, committee_index)
             .map_err(|e| {
                 warp_utils::reject::custom_bad_request(format!(
                     "unable to fetch aggregate: {:?}",
@@ -78,7 +84,7 @@ pub fn get_aggregate_attestation<T: BeaconChainTypes>(
             })?
     } else {
         chain
-            .get_pre_electra_aggregated_attestation_by_slot_and_root(slot, attestation_data_root)
+            .get_pre_electra_aggregated_attestation_by_slot_and_root(slot, &attestation_data_root)
             .map_err(|e| {
                 warp_utils::reject::custom_bad_request(format!(
                     "unable to fetch aggregate: {:?}",

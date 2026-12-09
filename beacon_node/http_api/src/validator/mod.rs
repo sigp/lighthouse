@@ -231,6 +231,7 @@ pub fn get_validator_aggregate_attestation<T: BeaconChainTypes>(
                             query.attestation_data_root,
                             committee,
                             query.aggregator_position.unwrap_or(0),
+                            query.validator_index,
                         )
                         .await;
                 }
@@ -238,10 +239,7 @@ pub fn get_validator_aggregate_attestation<T: BeaconChainTypes>(
                     .blocking_response_task(Priority::P0, move || {
                         not_synced_filter?;
                         crate::aggregate_attestation::get_aggregate_attestation(
-                            query.slot,
-                            &query.attestation_data_root,
-                            query.committee_index,
-                            query.aggregator_position,
+                            query,
                             endpoint_version,
                             chain,
                             accept_header,

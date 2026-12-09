@@ -89,6 +89,59 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .create()
     }
 
+    pub fn mock_get_pq_aggregate(
+        &mut self,
+        aggregate: eth2::types::PqAggregate<E>,
+        data_root: Hash256,
+        committee: u64,
+        position: u64,
+        validator: u64,
+        on_request: impl Fn() + Send + Sync + 'static,
+    ) -> Mock {
+        let query = Matcher::AllOf(vec![
+            Matcher::UrlEncoded("slot".into(), aggregate.aggregate.data.slot.to_string()),
+            Matcher::UrlEncoded("attestation_data_root".into(), format!("{data_root:?}")),
+            Matcher::UrlEncoded("committee_index".into(), committee.to_string()),
+            Matcher::UrlEncoded("aggregator_position".into(), position.to_string()),
+            Matcher::UrlEncoded("wait_for_pq".into(), "true".into()),
+            Matcher::UrlEncoded("validator_index".into(), validator.to_string()),
+        ]);
+        let response = serde_json::to_vec(&eth2::beacon_response::ForkVersionedResponse {
+            version: ForkName::Pq,
+            data: aggregate,
+            metadata: eth2::beacon_response::EmptyMetadata {},
+        })
+        .unwrap();
+        self.server
+            .mock("GET", "/eth/v2/validator/aggregate_attestation")
+            .match_query(query)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                on_request();
+                response.clone()
+            })
+            .create()
+    }
+
+    pub fn mock_post_pq_aggregate(
+        &mut self,
+        on_request: impl Fn(Vec<types::SignedAggregateAndProofPq<E>>) + Send + Sync + 'static,
+    ) -> Mock {
+        self.server
+            .mock("POST", "/eth/v2/validator/aggregate_and_proofs")
+            .match_header(CONSENSUS_VERSION_HEADER, "pq")
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body = request.body().expect("Failed to read signed PQ aggregate");
+                on_request(
+                    serde_json::from_slice(body).expect("Failed to decode signed PQ aggregate"),
+                );
+                vec![]
+            })
+            .create()
+    }
+
     /// Resets all mocks
     #[allow(dead_code)]
     pub fn reset_mocks(&mut self) {

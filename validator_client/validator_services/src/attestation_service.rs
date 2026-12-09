@@ -421,32 +421,38 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             ))
             .ok_or("Aggregate timer overflow")?;
 
-        let aggregate_duties_by_committee_index: HashMap<(CommitteeIndex, u64), Vec<DutyAndProof>> =
-            self.duties_service
-                .attesters(slot)
-                .into_iter()
-                .filter(DutyAndProof::is_aggregator)
-                .filter(|duty| {
-                    if pq_aggregate_data.is_some()
-                        && !valid_pq_aggregator_position(duty.duty.aggregator_position)
-                    {
-                        error!(slot = slot.as_u64(), validator_index = duty.duty.validator_index,
+        let aggregate_duties_by_committee_index: HashMap<
+            (CommitteeIndex, u64, Option<u64>),
+            Vec<DutyAndProof>,
+        > = self
+            .duties_service
+            .attesters(slot)
+            .into_iter()
+            .filter(DutyAndProof::is_aggregator)
+            .filter(|duty| {
+                if pq_aggregate_data.is_some()
+                    && !valid_pq_aggregator_position(duty.duty.aggregator_position)
+                {
+                    error!(slot = slot.as_u64(), validator_index = duty.duty.validator_index,
                             position = ?duty.duty.aggregator_position,
                             "Beacon node returned missing or invalid PQ aggregator position");
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .fold(HashMap::new(), |mut map, duty_and_proof| {
-                    map.entry((
-                        duty_and_proof.duty.committee_index,
-                        duty_and_proof.duty.aggregator_position.unwrap_or(0),
-                    ))
-                    .or_default()
-                    .push(duty_and_proof);
-                    map
-                });
+                    false
+                } else {
+                    true
+                }
+            })
+            .fold(HashMap::new(), |mut map, duty_and_proof| {
+                map.entry((
+                    duty_and_proof.duty.committee_index,
+                    duty_and_proof.duty.aggregator_position.unwrap_or(0),
+                    pq_aggregate_data
+                        .is_some()
+                        .then_some(duty_and_proof.duty.validator_index),
+                ))
+                .or_default()
+                .push(duty_and_proof);
+                map
+            });
 
         // Schedule PQ aggregation independently; legacy forks await attestation publication.
         let attestation_service_clone = self.clone();
@@ -475,7 +481,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                 // For each committee index for this slot:
                 // Create and publish `SignedAggregateAndProof` for all aggregating validators.
                 aggregate_duties_by_committee_index.into_iter().for_each(
-                    |((committee_index, position), validator_duties)| {
+                    |((committee_index, position, _), validator_duties)| {
                         let attestation_service = attestation_service_clone.clone();
                         let attestation_data = attestation_data.clone();
                         let production_instant = if attestation_service
@@ -814,16 +820,19 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                 &[validator_metrics::AGGREGATES_HTTP_GET],
             );
             if fork_name == types::ForkName::Pq {
+                let duty = &validator_duties
+                    .iter()
+                    .find(|duty| duty.is_aggregator())
+                    .ok_or("Missing PQ aggregator duty")?
+                    .duty;
                 let result = beacon_node
                     .wait_for_validator_pq_aggregate_at(
                         attestation_data.slot,
                         attestation_data.tree_hash_root(),
                         committee_index,
-                        validator_duties
-                            .iter()
-                            .find(|duty| duty.is_aggregator())
-                            .and_then(|duty| duty.duty.aggregator_position)
-                            .ok_or_else(|| "Missing PQ aggregator position".to_string())?,
+                        duty.aggregator_position
+                            .ok_or("Missing PQ aggregator position")?,
+                        duty.validator_index,
                         validity
                             .remaining(&self.slot_clock)
                             .map_err(record_failure)?,
@@ -835,6 +844,8 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                 if result.version != fork_name
                     || &entry.aggregate.data != attestation_data
                     || entry.aggregate.get_committee_indices().as_slice() != [committee_index]
+                    || entry.proof.is_empty()
+                    || entry.aggregate.aggregation_bits.is_zero()
                 {
                     return Err("Beacon node returned mismatched PQ aggregate".into());
                 }
@@ -881,11 +892,37 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
 
         freshness.check(&self.slot_clock).map_err(record_failure)?;
         // Build the batch of aggregates to sign.
+        let duty_epoch = attestation_data.slot.epoch(S::E::slots_per_epoch());
         let aggregates_to_sign: Vec<_> = validator_duties
             .iter()
             .filter_map(|duty_and_proof| {
                 let duty = &duty_and_proof.duty;
                 if !duty_and_proof.is_aggregator() {
+                    return None;
+                }
+                if is_pq
+                    && !self
+                        .duties_service
+                        .attesters
+                        .read()
+                        .get(&duty.pubkey)
+                        .and_then(|by_epoch| by_epoch.get(&duty_epoch))
+                        .is_some_and(|(_, current)| current.duty == *duty)
+                {
+                    debug!(%committee_index, slot = %duty.slot, validator = duty.validator_index,
+                        "Skipping PQ aggregate after validator duty changed");
+                    if let Some(position) = duty.aggregator_position {
+                        pq_measurement::duty::complete(
+                            &pq_measurement::duty::committee_key(
+                                duty.slot.as_u64(),
+                                committee_index,
+                                position,
+                            ),
+                            "cancelled",
+                            "reorg",
+                            None,
+                        );
+                    }
                     return None;
                 }
                 let authorization = match &pq_proof {
@@ -1185,6 +1222,159 @@ mod tests {
 mod pq_position_tests {
     use super::{aggregate_delay, valid_pq_aggregator_position};
     use std::time::Duration;
+
+    #[cfg(not(debug_assertions))]
+    #[tokio::test]
+    async fn pq_aggregate_http_wait_signs_and_posts_across_epoch_boundary() {
+        use super::*;
+        use crate::duties_service::DutiesServiceBuilder;
+        use eth2::types::{AttesterData, PqAggregate};
+        use types::consts::pq::{
+            LEAF_OFFSET_AGGREGATE_AND_PROOF, XMSS_ATTESTATION_LEAVES, XMSS_BUILDER_BID_LEAVES,
+            XMSS_LEAVES_PER_SLOT, XMSS_RESERVED_LEAVES,
+        };
+        use types::{Attestation, Checkpoint, ForkName, SignedAggregateAndProofPq, Spec};
+        use validator_test_rig::validator_client_harness::ValidatorClientHarness;
+
+        let spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+        let mut harness =
+            ValidatorClientHarness::new_with_spec_and_config(1, spec, &Default::default()).await;
+        let slot = Slot::new(Spec::slots_per_epoch() - 1);
+        let epoch = slot.epoch(Spec::slots_per_epoch());
+        let clock = harness.slot_clock.clone();
+        let spec = Arc::clone(&harness.spec);
+        let pubkey = harness.pubkeys[0];
+        // Match service startup: expand and prepare the key before starting the duty timer.
+        clock.set_slot(slot.as_u64());
+        harness
+            .validator_store
+            .load_pq_public_keys(vec![pubkey])
+            .await;
+        assert!(harness.validator_store.pq_public_key(&pubkey).is_some());
+        let start = clock.start_of(slot).unwrap();
+        clock.set_current_time(start + spec.get_pq_aggregate_due(0));
+        let data = AttestationData {
+            slot,
+            source: Checkpoint {
+                epoch,
+                root: Hash256::with_last_byte(1),
+            },
+            target: Checkpoint {
+                epoch,
+                root: Hash256::with_last_byte(2),
+            },
+            ..Default::default()
+        };
+        let Attestation::Pq(mut aggregate) = Attestation::<Spec>::empty_for_signing(
+            0,
+            1,
+            slot,
+            data.beacon_block_root,
+            data.source,
+            data.target,
+            false,
+            &spec,
+        )
+        .unwrap() else {
+            panic!("expected PQ aggregate")
+        };
+        aggregate.aggregation_bits.set(0, true).unwrap();
+        let data_root = data.tree_hash_root();
+        let entry = PqAggregate {
+            aggregate,
+            proof: vec![42].try_into().unwrap(),
+        };
+
+        let mut unusable = entry.clone();
+        unusable.proof = Default::default();
+        let no_proof =
+            harness
+                .mock_beacon_node_2
+                .mock_get_pq_aggregate(unusable, data_root, 0, 0, 0, || {});
+        let post_clock = clock.clone();
+        let get = harness.mock_beacon_node_1.mock_get_pq_aggregate(
+            entry,
+            data_root,
+            0,
+            0,
+            0,
+            move || {
+                post_clock.set_slot((slot + 1).as_u64());
+            },
+        );
+        let received = Arc::new(std::sync::Mutex::new(
+            Vec::<SignedAggregateAndProofPq<Spec>>::new(),
+        ));
+        let capture = Arc::clone(&received);
+        let post = harness
+            .mock_beacon_node_1
+            .mock_post_pq_aggregate(move |body| {
+                capture.lock().unwrap().extend(body);
+            });
+
+        let executor = harness.test_runtime.task_executor.clone();
+        let duties = Arc::new(
+            DutiesServiceBuilder::new()
+                .validator_store(Arc::clone(&harness.validator_store))
+                .slot_clock(clock.clone())
+                .beacon_nodes(Arc::clone(&harness.beacon_nodes))
+                .executor(executor.clone())
+                .spec(Arc::clone(&spec))
+                .build()
+                .unwrap(),
+        );
+        let duty = DutyAndProof::new_without_selection_proof(
+            AttesterData {
+                pubkey,
+                validator_index: 0,
+                committees_at_slot: 1,
+                committee_index: 0,
+                committee_length: 1,
+                validator_committee_index: 0,
+                slot,
+                is_aggregator: Some(true),
+                aggregator_position: Some(0),
+            },
+            slot,
+        );
+        duties
+            .attesters
+            .write()
+            .entry(pubkey)
+            .or_default()
+            .insert(epoch, (Hash256::ZERO, duty.clone()));
+        let service = AttestationServiceBuilder::new()
+            .duties_service(duties)
+            .validator_store(Arc::clone(&harness.validator_store))
+            .slot_clock(clock.clone())
+            .beacon_nodes(Arc::clone(&harness.beacon_nodes))
+            .executor(executor)
+            .chain_spec(spec)
+            .build()
+            .unwrap();
+        service
+            .produce_and_publish_aggregates(&data, 0, &[duty])
+            .await
+            .unwrap();
+        get.expect(1).assert();
+        post.expect(1).assert();
+        drop(no_proof);
+        assert_eq!(clock.now().unwrap(), slot + 1);
+        let received = received.lock().unwrap();
+        let [signed] = received.as_slice() else {
+            panic!("expected a single signed aggregate")
+        };
+        assert_eq!(signed.message.aggregate.data, data);
+        assert_eq!(signed.message.aggregator_index, 0);
+        assert_eq!(
+            u64::from(signed.signature.leaf_index()),
+            XMSS_RESERVED_LEAVES
+                + XMSS_ATTESTATION_LEAVES
+                + XMSS_BUILDER_BID_LEAVES
+                + slot.as_u64() * XMSS_LEAVES_PER_SLOT
+                + LEAF_OFFSET_AGGREGATE_AND_PROOF
+        );
+    }
 
     #[test]
     fn delayed_start_preserves_each_positions_absolute_due_time() {

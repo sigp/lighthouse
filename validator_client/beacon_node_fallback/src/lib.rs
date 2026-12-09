@@ -777,17 +777,21 @@ impl<T: SlotClock> BeaconNodeFallback<T> {
         R: Future<Output = Result<O, Err>>,
         Err: Debug,
     {
-        let mut requests = FuturesUnordered::new();
-        let candidates = self.candidates.read().await;
-        for candidate in candidates.iter() {
-            requests.push(Self::run_on_candidate(candidate.beacon_node.clone(), &func));
-        }
-        drop(candidates);
         let mut errors = vec![];
-        while let Some(result) = requests.next().await {
-            match result {
-                Ok(value) => return Ok(value),
-                Err(error) => errors.push(error),
+        // Preserve the retry on transient failures used by first_success. The caller
+        // bounds both passes with the same deadline.
+        for _ in 0..2 {
+            let mut requests = FuturesUnordered::new();
+            let candidates = self.candidates.read().await;
+            for candidate in candidates.iter() {
+                requests.push(Self::run_on_candidate(candidate.beacon_node.clone(), &func));
+            }
+            drop(candidates);
+            while let Some(result) = requests.next().await {
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(error) => errors.push(error),
+                }
             }
         }
         Err(Errors(errors))
@@ -1245,6 +1249,41 @@ mod tests {
         // - which gives the third call because the function gives a second pass if no candidates succeeded in the first pass
         mock1.expect(3).assert();
         mock2.expect(3).assert();
+    }
+
+    #[tokio::test]
+    async fn pq_aggregate_fallback_retries_and_does_not_wait_for_preferred_node() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let spec = Arc::new(E::default_spec());
+        let (_preferred_server, preferred) = new_mock_beacon_node(0, &spec).await;
+        let (_other_server, other) = new_mock_beacon_node(1, &spec).await;
+        let preferred_url = preferred.beacon_node.server().clone();
+        let fallback = create_beacon_node_fallback(vec![preferred, other], vec![], spec);
+        let preferred_attempts = AtomicUsize::new(0);
+        let fallback_attempts = AtomicUsize::new(0);
+        let get = |client: BeaconNodeHttpClient| {
+            let is_preferred = client.server() == &preferred_url;
+            let attempt = if is_preferred {
+                &preferred_attempts
+            } else {
+                &fallback_attempts
+            }
+            .fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    return Err(());
+                }
+                if is_preferred {
+                    return std::future::pending().await;
+                }
+                Ok(())
+            }
+        };
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), fallback.first_success_parallel(get))
+                .await;
+        assert!(matches!(result, Ok(Ok(()))));
+        assert_eq!(fallback_attempts.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

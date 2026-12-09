@@ -5137,6 +5137,24 @@ mod yaml_tests {
 mod pq_stagger_tests {
     use super::*;
     #[test]
+    fn pq_publication_cutoff_uses_configured_slot_and_last_stagger() {
+        let spec = ChainSpec::mainnet();
+        assert_eq!(
+            spec.get_pq_aggregate_publication_deadline(),
+            Duration::from_secs(21)
+        );
+        let mut custom = spec.set_slot_duration_ms::<MainnetEthSpec>(6_001);
+        custom.aggregate_due_bps_pq = 6_200;
+        custom.aggregator_delay_bps = 400;
+        let custom = custom.compute_derived_values::<MainnetEthSpec>();
+        assert_eq!(custom.get_pq_aggregate_due(3), Duration::from_millis(4_440));
+        assert_eq!(
+            custom.get_pq_aggregate_publication_deadline(),
+            Duration::from_millis(10_441)
+        );
+    }
+
+    #[test]
     fn staggered_aggregators_have_equal_proving_windows() {
         let spec = ChainSpec::mainnet();
         for position in 0..4 {
