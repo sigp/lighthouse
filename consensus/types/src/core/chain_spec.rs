@@ -4686,7 +4686,7 @@ mod yaml_tests {
         // Forks not yet implemented
         "EIP7928_FORK_VERSION",
         "EIP7928_FORK_EPOCH",
-        // Heze inclusion lists (EIP-7805) are not implemented
+        // Inclusion lists (EIP-7805) are not implemented
         "INCLUSION_LIST_DUE_BPS",
         "MAX_REQUEST_INCLUSION_LIST",
         "MIN_SLOTS_FOR_INCLUSION_LISTS_REQUESTS",
