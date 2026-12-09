@@ -73,11 +73,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let sync_aggregate_reward =
             self.compute_beacon_block_sync_aggregate_reward(block, state)?;
 
-        // A validator slashed by an earlier slashing of the block is not slashable again.
-        let mut slashed_indices = HashSet::new();
-
         let proposer_slashing_reward = self
-            .compute_beacon_block_proposer_slashing_reward(block, state, &mut slashed_indices)
+            .compute_beacon_block_proposer_slashing_reward(block, state)
             .map_err(|e| {
                 error!(
                 error = ?e,
@@ -87,7 +84,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             })?;
 
         let attester_slashing_reward = self
-            .compute_beacon_block_attester_slashing_reward(block, state, &mut slashed_indices)
+            .compute_beacon_block_attester_slashing_reward(block, state)
             .map_err(|e| {
                 error!(
                     error = ?e,
@@ -149,14 +146,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
         state: &BeaconState<T::EthSpec>,
-        slashed_indices: &mut HashSet<u64>,
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
         let proposer_slashings = block.body().proposer_slashings();
 
         for proposer_slashing in proposer_slashings {
-            slashed_indices.insert(proposer_slashing.proposer_index());
             proposer_slashing_reward.safe_add_assign(
                 state
                     .get_validator(proposer_slashing.proposer_index() as usize)?
@@ -172,9 +167,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
         state: &BeaconState<T::EthSpec>,
-        slashed_indices: &mut HashSet<u64>,
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut attester_slashing_reward = 0;
+
+        // A validator slashed by an earlier slashing of the block is not slashable again.
+        let mut slashed_indices: HashSet<u64> = block
+            .body()
+            .proposer_slashings()
+            .iter()
+            .map(|slashing| slashing.proposer_index())
+            .collect();
 
         let attester_slashings = block.body().attester_slashings();
 
