@@ -574,15 +574,44 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 
     if bid_parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
+        let is_empty = match requests {
+            ExecutionRequestsRef::Electra(_) => {
+                return Err(BeaconStateError::IncorrectStateVariant.into());
+            }
+            ExecutionRequestsRef::Gloas(requests) => *requests == ExecutionRequestsGloas::default(),
+            ExecutionRequestsRef::Heze(requests) => *requests == ExecutionRequestsHeze::default(),
+        };
         block_verify!(
-            *requests == ExecutionRequestsGloas::default(),
+            is_empty,
             BlockProcessingError::NonEmptyParentExecutionRequests
         );
         return Ok(());
     }
 
+    let requests_root = match requests {
+        // [New in Heze:EIP8483]
+        ExecutionRequestsRef::Heze(requests)
+            if !spec.fork_name_at_slot::<E>(parent_bid.slot).heze_enabled() =>
+        {
+            // Parent was FULL before the fork -- its bid commits to the Gloas type
+            block_verify!(
+                requests.validator_pq_registrations.is_empty()
+                    && requests.builder_pq_registrations.is_empty(),
+                BlockProcessingError::PreForkParentPqRegistrationRequests
+            );
+            ExecutionRequestsGloas::<E> {
+                deposits: requests.deposits.clone(),
+                withdrawals: requests.withdrawals.clone(),
+                consolidations: requests.consolidations.clone(),
+                builder_deposits: requests.builder_deposits.clone(),
+                builder_exits: requests.builder_exits.clone(),
+            }
+            .tree_hash_root()
+        }
+        _ => requests.tree_hash_root(),
+    };
+
     // Parent was FULL -- verify the bid commitment and apply the payload
-    let requests_root = requests.tree_hash_root();
     block_verify!(
         requests_root == parent_bid.execution_requests_root,
         BlockProcessingError::ExecutionRequestsRootMismatch {
@@ -591,7 +620,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         }
     );
 
-    apply_parent_execution_payload(state, ExecutionRequestsRef::Gloas(requests), spec)
+    apply_parent_execution_payload(state, requests, spec)
 }
 
 /// Apply the parent execution payload's deferred effects to the state.
