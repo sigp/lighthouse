@@ -1230,8 +1230,8 @@ fn process_validator_pq_registration_request<E: EthSpec>(
     if validator.exit_epoch != spec.far_future_epoch {
         return Ok(());
     }
-    // Verify the validator has compounding withdrawal credentials
-    if !validator.has_compounding_withdrawal_credential(spec) {
+    // Verify the validator has execution withdrawal credentials
+    if !validator.has_execution_withdrawal_credential(spec) {
         return Ok(());
     }
     // Verify the request comes from the validator's withdrawal address

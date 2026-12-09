@@ -1104,15 +1104,15 @@ async fn get_heze_state() -> (BeaconState<Spec>, Arc<ChainSpec>) {
     (state, spec)
 }
 
-/// Give the validator at `index` compounding withdrawal credentials for `address`.
-fn set_compounding_withdrawal_address(
+/// Give the validator at `index` withdrawal credentials with `prefix` for `address`.
+fn set_withdrawal_address(
     state: &mut BeaconState<Spec>,
     index: usize,
+    prefix: u8,
     address: Address,
-    spec: &ChainSpec,
 ) {
     let mut withdrawal_credentials = Hash256::ZERO;
-    withdrawal_credentials.as_mut_slice()[0] = spec.compounding_withdrawal_prefix_byte;
+    withdrawal_credentials.as_mut_slice()[0] = prefix;
     withdrawal_credentials.as_mut_slice()[12..].copy_from_slice(address.as_slice());
     state
         .get_validator_mut(index)
@@ -1149,11 +1149,21 @@ fn validator_pq_registrations(state: &BeaconState<Spec>) -> Vec<ValidatorPqRegis
 async fn validator_pq_registration_requests() {
     let (mut state, spec) = get_heze_state().await;
     let address = Address::repeat_byte(0x42);
-    set_compounding_withdrawal_address(&mut state, 0, address, &spec);
-    set_compounding_withdrawal_address(&mut state, 1, address, &spec);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
+    set_withdrawal_address(
+        &mut state,
+        1,
+        spec.eth1_address_withdrawal_prefix_byte,
+        address,
+    );
+    set_withdrawal_address(&mut state, 2, spec.bls_withdrawal_prefix_byte, address);
 
-    // Requests from the wrong address and for a validator without compounding credentials are
-    // ignored.
+    // Requests from the wrong address and for a validator with BLS credentials are ignored.
     let requests = [
         validator_pq_registration_request(&state, 0, Address::repeat_byte(0x43), pq_data(1, 1)),
         validator_pq_registration_request(&state, 2, address, pq_data(1, 1)),
