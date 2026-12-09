@@ -37,6 +37,7 @@ pub enum LookupVerifyError {
     UnrequestedIndex(u64),
     UnrequestedSlot(Slot),
     InvalidInclusionProof,
+    InvalidSlot(Hash256, Slot),
     DuplicatedData(Slot, u64),
     InternalError(String),
 }
