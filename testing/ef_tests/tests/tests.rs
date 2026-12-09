@@ -268,10 +268,9 @@ mod ssz_static {
     use types::{
         AttesterSlashingBase, AttesterSlashingElectra, Builder, BuilderPendingPayment,
         BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
-        ExecutionPayloadEnvelope, IndexedPayloadAttestation, LightClientBootstrapAltair,
-        PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-        WithdrawalRequest, *,
+        IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
+        PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
+        PendingPartialWithdrawal, SignedExecutionPayloadBid, WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -623,12 +622,14 @@ mod ssz_static {
 
     #[test]
     fn execution_payload_envelope() {
-        SszStaticHandler::<ExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
     }
 
     #[test]
     fn signed_execution_payload_envelope() {
-        SszStaticHandler::<SignedExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
     }
 
     #[test]

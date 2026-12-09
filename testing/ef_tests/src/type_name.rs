@@ -110,7 +110,17 @@ type_name_generic!(ExecutionRequestsElectra, "ExecutionRequests");
 type_name_generic!(ExecutionRequestsGloas, "ExecutionRequests");
 type_name_generic!(ExecutionRequestsHeze, "ExecutionRequests");
 type_name_generic!(ExecutionPayloadEnvelope);
+type_name_generic!(ExecutionPayloadEnvelopeGloas, "ExecutionPayloadEnvelope");
+type_name_generic!(ExecutionPayloadEnvelopeHeze, "ExecutionPayloadEnvelope");
 type_name_generic!(SignedExecutionPayloadEnvelope);
+type_name_generic!(
+    SignedExecutionPayloadEnvelopeGloas,
+    "SignedExecutionPayloadEnvelope"
+);
+type_name_generic!(
+    SignedExecutionPayloadEnvelopeHeze,
+    "SignedExecutionPayloadEnvelope"
+);
 type_name_generic!(BlindedPayload, "ExecutionPayloadHeader");
 type_name!(Fork);
 type_name!(ForkData);
