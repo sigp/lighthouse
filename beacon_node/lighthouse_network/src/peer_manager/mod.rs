@@ -50,15 +50,6 @@ mod network_behaviour;
 /// requests. This defines the interval in seconds.
 const HEARTBEAT_INTERVAL: u64 = 30;
 
-/// The number of consecutive heartbeats for which a peer may be missing from subnets it claims to
-/// be subscribed to before we start penalizing it.
-///
-/// Our view of a peer's claims lags behind its actual subscriptions: we learn about gossipsub
-/// subscription changes immediately, but only request a peer's new METADATA once a PING/PONG
-/// reveals a new sequence number. The grace period also covers peers that have only just
-/// connected or finished syncing.
-const SUBNET_CLAIM_GRACE_HEARTBEATS: u8 = 2;
-
 /// The minimum amount of time we allow peers to reconnect to us after a disconnect when we are
 /// saturated with peers. This effectively looks like a swarm BAN for this amount of time.
 pub const PEER_RECONNECTION_TIMEOUT: Duration = Duration::from_secs(600);
@@ -122,9 +113,6 @@ pub struct PeerManager<E: EthSpec> {
     sync_committee_subnets: HashMap<SyncSubnetId, Instant>,
     /// A mapping of all custody groups to column subnets to avoid re-computation.
     subnets_by_custody_group: HashMap<u64, Vec<DataColumnSubnetId>>,
-    /// Peers that are not subscribed to all the subnets they claim to be subscribed to, along
-    /// with the number of consecutive heartbeats this has been the case for.
-    unsubscribed_subnet_claims: HashMap<PeerId, u8>,
     /// The heartbeat interval to perform routine maintenance.
     heartbeat: tokio::time::Interval,
     /// Keeps track of whether the discovery service is enabled or not.
@@ -134,32 +122,6 @@ pub struct PeerManager<E: EthSpec> {
     /// Keeps track of whether the QUIC protocol is enabled or not.
     quic_enabled: bool,
     trusted_peers: HashSet<Enr>,
-}
-
-/// The subnet claims of our peers that we are currently able to verify against their gossipsub
-/// subscriptions.
-struct VerifiableSubnetClaims {
-    /// The fork digest of the topics that peers are expected to be subscribed to.
-    fork_digest: [u8; 4],
-    /// Whether we are subscribed to any attestation subnet.
-    attestation: bool,
-    /// Whether we are subscribed to any sync committee subnet.
-    sync_committee: bool,
-    /// Whether we are subscribed to any data column subnet.
-    data_column: bool,
-}
-
-impl VerifiableSubnetClaims {
-    /// Returns true if the claim of the peer to be on the given subnet can be verified, and the
-    /// peer is not subscribed to the corresponding topic.
-    fn is_unsubscribed_claim<E: EthSpec>(&self, info: &PeerInfo<E>, subnet: &Subnet) -> bool {
-        let verifiable = match subnet {
-            Subnet::Attestation(_) => self.attestation,
-            Subnet::SyncCommittee(_) => self.sync_committee,
-            Subnet::DataColumn(_) => self.data_column,
-        };
-        verifiable && !info.on_subnet_gossipsub_with_fork_digest(subnet, self.fork_digest)
-    }
 }
 
 /// The events that the `PeerManager` outputs (requests).
@@ -236,7 +198,6 @@ impl<E: EthSpec> PeerManager<E> {
             temporary_banned_peers: LRUTimeCache::new(PEER_RECONNECTION_TIMEOUT),
             sync_committee_subnets: Default::default(),
             subnets_by_custody_group,
-            unsubscribed_subnet_claims: Default::default(),
             heartbeat,
             discovery_enabled,
             metrics_enabled,
@@ -1032,27 +993,31 @@ impl<E: EthSpec> PeerManager<E> {
     }
 
     /// Run discovery query for additional custody peers if we fall below `MIN_SAMPLING_COLUMN_SUBNET_PEERS`.
+    ///
+    /// Only peers that are subscribed to the subnet they are assigned to custody are counted, as
+    /// nothing forces a peer to subscribe to the subnets resulting from its custody group count.
     fn maintain_custody_peers(&mut self) {
         let subnets_to_discover: Vec<SubnetDiscovery> = self
             .network_globals
             .sampling_subnets()
             .iter()
             .filter_map(|custody_subnet| {
+                let subnet = Subnet::DataColumn(*custody_subnet);
                 if self
                     .network_globals
                     .peers
                     .read()
-                    .has_good_peers_in_custody_subnet(
-                        custody_subnet,
-                        MIN_SAMPLING_COLUMN_SUBNET_PEERS as usize,
-                    )
+                    .good_peers_on_subnet(subnet)
+                    .take(MIN_SAMPLING_COLUMN_SUBNET_PEERS as usize)
+                    .count()
+                    < MIN_SAMPLING_COLUMN_SUBNET_PEERS as usize
                 {
-                    None
-                } else {
                     Some(SubnetDiscovery {
-                        subnet: Subnet::DataColumn(*custody_subnet),
+                        subnet,
                         min_ttl: None,
                     })
+                } else {
+                    None
                 }
             })
             .collect();
@@ -1114,6 +1079,9 @@ impl<E: EthSpec> PeerManager<E> {
     ///
     /// This creates a unified structure containing all subnet information for each peer,
     /// excluding trusted peers and peers already marked for pruning.
+    ///
+    /// A peer is only considered to be on the long-lived subnets it is actually subscribed to,
+    /// so that claiming a subnet without subscribing to it does not protect a peer from pruning.
     fn build_peer_subnet_info(
         &self,
         peers_to_prune: &HashSet<PeerId>,
@@ -1133,8 +1101,8 @@ impl<E: EthSpec> PeerManager<E> {
                 custody_subnets: HashSet::new(),
             };
 
-            // Populate subnet information from long-lived subnets
-            for subnet in info.long_lived_subnets() {
+            // Populate subnet information from the long-lived subnets the peer is subscribed to
+            for subnet in info.subscribed_long_lived_subnets() {
                 match subnet {
                     Subnet::Attestation(subnet_id) => {
                         peer_info.attestation_subnets.insert(subnet_id);
@@ -1272,7 +1240,7 @@ impl<E: EthSpec> PeerManager<E> {
         sorted_peers.sort_by_key(|peer_id| {
             if let Some(peer_info) = peer_subnet_info.get(peer_id) {
                 (
-                    peer_info.info.custody_subnet_count(),
+                    peer_info.custody_subnets.len(),
                     peer_info.info.is_synced_or_advanced(),
                 )
             } else {
@@ -1333,11 +1301,15 @@ impl<E: EthSpec> PeerManager<E> {
     ///   excess peer limit, all of the following logic is subverted as we will not prune any peers.
     ///   Also, the more trusted peers a user has, the less room Lighthouse has to efficiently manage
     ///   its peers across the subnets.
+    /// - A peer is only considered to be on a long-lived subnet if it is subscribed to it. The
+    ///   subnets a peer claims in its metadata or ENR are not sufficient, as nothing forces the
+    ///   peer to subscribe to them.
     ///
     /// Prune peers in the following order:
     /// 1. Remove worst scoring peers
     /// 2. Remove peers that are not subscribed to a subnet (they have less value)
-    /// 3. Remove peers that we have many on any particular subnet, with some exceptions
+    /// 3. Remove peers that are not subscribed to a data column subnet, followed by peers that we
+    ///    have many on any particular subnet, with some exceptions
     ///    - Don't remove peers needed for data column sampling (≥ MIN_SAMPLING_COLUMN_SUBNET_PEERS)
     ///    - Don't remove peers needed for sync committees (>=MIN_SYNC_COMMITTEE_PEERS)
     ///    - Don't remove peers from the lowest density attestation subnets
@@ -1411,6 +1383,45 @@ impl<E: EthSpec> PeerManager<E> {
             let mut peer_subnet_info = self.build_peer_subnet_info(&peers_to_prune);
             let mut custody_subnet_to_peers = Self::build_custody_subnet_lookup(&peer_subnet_info);
 
+            // Peers that are not subscribed to any data column subnet do not contribute to our
+            // data column subnet coverage, so they are removed before the peers that do.
+            // Otherwise, a peer would evade the pruning below by not subscribing to the subnets
+            // it is assigned to custody.
+            let mut peers_without_custody_subnet: Vec<PeerId> = peer_subnet_info
+                .iter()
+                .filter(|(_, peer_info)| peer_info.custody_subnets.is_empty())
+                .map(|(peer_id, _)| *peer_id)
+                .collect();
+            peers_without_custody_subnet.shuffle(&mut rand::rng());
+            peers_without_custody_subnet.sort_by_key(|peer_id| {
+                peer_subnet_info
+                    .get(peer_id)
+                    .is_some_and(|peer_info| peer_info.info.is_synced_or_advanced())
+            });
+            for candidate_peer in peers_without_custody_subnet {
+                if peers_to_prune.len() >= connected_peer_count.saturating_sub(self.target_peers) {
+                    break;
+                }
+                let Some(candidate_info) = peer_subnet_info.get(&candidate_peer) else {
+                    continue;
+                };
+                if self.should_protect_peer(
+                    candidate_info,
+                    &sampling_subnets,
+                    &custody_subnet_to_peers,
+                    &peer_subnet_info,
+                    connected_outbound_peer_count,
+                    outbound_peers_pruned,
+                ) {
+                    continue;
+                }
+                if candidate_info.info.is_outbound_only() {
+                    outbound_peers_pruned += 1;
+                }
+                peer_subnet_info.remove(&candidate_peer);
+                peers_to_prune.insert(candidate_peer);
+            }
+
             // Attempt to prune peers to `target_peers`, or until we run out of peers to prune.
             while peers_to_prune.len() < connected_peer_count.saturating_sub(self.target_peers) {
                 let custody_subnet_with_most_peers = custody_subnet_to_peers
@@ -1464,127 +1475,6 @@ impl<E: EthSpec> PeerManager<E> {
         }
     }
 
-    /// Returns which subnet claims of our peers can currently be verified, or `None` if none can.
-    ///
-    /// A peer is expected to be subscribed to the subnets it claims once it has caught up with
-    /// the head of the chain, which we can only judge if we are synced ourselves: the sync status
-    /// of a peer is relative to our own head, so while we are syncing, a peer that is just as far
-    /// behind as we are looks synced to us. Our own subscriptions tell us which topics a synced
-    /// node is subscribed to, so that we only verify claims for the kinds of subnets we are
-    /// subscribed to ourselves, and do not verify anything while we are subscribed to the topics
-    /// of multiple fork digests, i.e. close to a fork boundary.
-    fn verifiable_subnet_claims(&self) -> Option<VerifiableSubnetClaims> {
-        if !self.network_globals.sync_state.read().is_synced() {
-            return None;
-        }
-
-        let subscriptions = self.network_globals.gossipsub_subscriptions.read();
-        let fork_digest = subscriptions.iter().next()?.fork_digest;
-        let mut claims = VerifiableSubnetClaims {
-            fork_digest,
-            attestation: false,
-            sync_committee: false,
-            data_column: false,
-        };
-        for topic in subscriptions.iter() {
-            if topic.fork_digest != fork_digest {
-                return None;
-            }
-            match topic.kind() {
-                GossipKind::Attestation(_) => claims.attestation = true,
-                GossipKind::SyncCommitteeMessage(_) => claims.sync_committee = true,
-                GossipKind::DataColumnSidecar(_) => claims.data_column = true,
-                _ => {}
-            }
-        }
-
-        (claims.attestation || claims.sync_committee || claims.data_column).then_some(claims)
-    }
-
-    /// Penalizes peers that are not subscribed to the subnets they claim to be subscribed to.
-    ///
-    /// Peers claim long-lived subnets through the `attnets`, `syncnets` and `custody_group_count`
-    /// fields of their METADATA, but nothing forces them to subscribe to the corresponding
-    /// gossipsub topics. We rely on these claims to find and retain peers for the subnets we
-    /// need, so a peer making false claims takes up the place of a useful peer.
-    ///
-    /// Claims are only verified while we are synced, and only for the kinds of subnets we are
-    /// subscribed to ourselves, see `verifiable_subnet_claims`.
-    ///
-    /// A mismatch is tolerated for `SUBNET_CLAIM_GRACE_HEARTBEATS` heartbeats, afterwards the
-    /// peer is penalized on every heartbeat until it is subscribed to all subnets it claims.
-    /// Missing METADATA is treated as a mismatch to prevent nodes from circumventing this check
-    /// by withholding it.
-    fn penalize_unsubscribed_subnet_claims(&mut self) {
-        let Some(verifiable_claims) = self.verifiable_subnet_claims() else {
-            self.unsubscribed_subnet_claims.clear();
-            return;
-        };
-
-        let mut unsubscribed_subnet_claims = HashMap::new();
-        let mut peers_to_penalize = Vec::new();
-        for (peer_id, info) in self.network_globals.peers.read().connected_peers() {
-            // Peers are not expected to subscribe to all topics before they are synced.
-            if info.is_trusted() || !matches!(info.sync_status(), SyncStatus::Synced { .. }) {
-                continue;
-            }
-
-            // Without METADATA, the claims of the peer are unknown: any subnets we know of stem
-            // from its ENR, which may be outdated.
-            let unsubscribed_subnets = if info.meta_data().is_some() {
-                let unsubscribed_subnets = info
-                    .long_lived_subnets()
-                    .into_iter()
-                    .filter(|subnet| verifiable_claims.is_unsubscribed_claim(info, subnet))
-                    .collect::<Vec<_>>();
-                if unsubscribed_subnets.is_empty() {
-                    continue;
-                }
-                Some(unsubscribed_subnets)
-            } else {
-                None
-            };
-
-            let heartbeats = self
-                .unsubscribed_subnet_claims
-                .get(peer_id)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            unsubscribed_subnet_claims.insert(*peer_id, heartbeats);
-
-            if heartbeats > SUBNET_CLAIM_GRACE_HEARTBEATS {
-                if let Some(unsubscribed_subnets) = unsubscribed_subnets {
-                    debug!(
-                        %peer_id,
-                        client = %info.client().kind,
-                        ?unsubscribed_subnets,
-                        "Peer is not subscribed to subnets it claims"
-                    );
-                } else {
-                    debug!(
-                        %peer_id,
-                        client = %info.client().kind,
-                        "Peer has not sent meta data"
-                    );
-                }
-                peers_to_penalize.push(*peer_id);
-            }
-        }
-        // Peers that are no longer in violation start over with a full grace period.
-        self.unsubscribed_subnet_claims = unsubscribed_subnet_claims;
-
-        for peer_id in peers_to_penalize {
-            self.report_peer(
-                &peer_id,
-                PeerAction::MidToleranceError,
-                ReportSource::PeerManager,
-                None,
-                "unsubscribed_subnet_claims",
-            );
-        }
-    }
-
     /// Unbans any temporarily banned peers that have served their timeout.
     fn unban_temporary_banned_peers(&mut self) {
         for peer_id in self.temporary_banned_peers.remove_expired() {
@@ -1633,9 +1523,6 @@ impl<E: EthSpec> PeerManager<E> {
 
         // Maintain minimum count for sync committee peers.
         self.maintain_sync_committee_peers();
-
-        // Penalize peers that are not subscribed to the subnets they claim to be subscribed to.
-        self.penalize_unsubscribed_subnet_claims();
 
         // Prune any excess peers back to our target in such a way that incentivises good scores and
         // a uniform distribution of subnets.
@@ -1892,7 +1779,7 @@ mod tests {
     use super::*;
     use crate::NetworkConfig;
     use crate::rpc::MetaDataV3;
-    use crate::types::{GossipEncoding, GossipTopic, SyncState};
+    use crate::types::{GossipEncoding, GossipTopic};
     use types::{ChainSpec, ForkName, Spec as E};
 
     const TEST_FORK_DIGEST: [u8; 4] = [0; 4];
@@ -2404,351 +2291,189 @@ mod tests {
         assert_eq!(custody_subnet_count, Some(peer_cgc as usize));
     }
 
-    /// Subscribes the local node to the gossipsub topic of the given kind and fork digest.
-    fn subscribe_local_node(peer_manager: &PeerManager<E>, kind: GossipKind, fork_digest: [u8; 4]) {
+    /// Connects a synced peer that is assigned to custody the given data column subnets, and
+    /// claims the given sync committee subnets in its metadata.
+    fn connect_synced_peer_claiming_subnets(
+        peer_manager: &mut PeerManager<E>,
+        custody_subnets: &[u64],
+        sync_subnets: &[usize],
+    ) -> PeerId {
+        let peer_id = PeerId::random();
+        peer_manager.inject_connect_incoming(&peer_id, "/ip4/0.0.0.0".parse().unwrap(), None);
+
+        let mut syncnets = crate::types::EnrSyncCommitteeBitfield::<E>::new();
+        for sync_subnet in sync_subnets {
+            syncnets.set(*sync_subnet, true).unwrap();
+        }
+
+        let mut peers_db = peer_manager.network_globals.peers.write();
+        let peer_info = peers_db.peer_info_mut(&peer_id).unwrap();
+        peer_info.set_meta_data(MetaData::V3(MetaDataV3 {
+            seq_number: 0,
+            attnets: Default::default(),
+            syncnets,
+            custody_group_count: 0, // unused, as the custody subnets are set directly
+        }));
+        peer_info.set_custody_subnets(
+            custody_subnets
+                .iter()
+                .map(|subnet| DataColumnSubnetId::new(*subnet))
+                .collect(),
+        );
+        peer_info.update_sync_status(empty_synced_status());
+
+        peer_id
+    }
+
+    /// Subscribes the peer to all the subnets it claims which are selected by `filter`.
+    fn subscribe_peer_to_claimed_subnets(
+        peer_manager: &PeerManager<E>,
+        peer_id: &PeerId,
+        filter: impl Fn(&Subnet) -> bool,
+    ) {
+        let mut peers_db = peer_manager.network_globals.peers.write();
+        let claimed_subnets = peers_db.peer_info(peer_id).unwrap().long_lived_subnets();
+        for subnet in claimed_subnets.into_iter().filter(filter) {
+            peers_db.add_subscription(peer_id, subnet, TEST_FORK_DIGEST, false);
+        }
+    }
+
+    fn connected_peers(peer_manager: &PeerManager<E>) -> HashSet<PeerId> {
+        peer_manager
+            .network_globals
+            .peers
+            .read()
+            .connected_or_dialing_peers()
+            .cloned()
+            .collect()
+    }
+
+    /// Test that claiming a sampling subnet without being subscribed to it neither protects a
+    /// peer from pruning, nor lifts the protection of the peers that are subscribed to it.
+    ///
+    /// Create 5 peers, all assigned to custody subnets 1 and 2.
+    /// Peer0: Subscribed to subnet 1 and 2
+    /// Peer1: Subscribed to subnet 1 and 2
+    /// Peer2: Subscribed to subnet 2
+    /// Peer3: Subscribed to subnet 2
+    /// Peer4: Subscribed to subnet 2
+    ///
+    /// Sampling subnets: 1
+    ///
+    /// Prune down to a target of 1 peer: Should only prune Peer 2, 3 and 4. Peer 0 and 1 are the
+    /// only peers on the sampling subnet, so they are protected, even though all peers claim to
+    /// be on it.
+    #[tokio::test]
+    async fn test_peer_manager_prune_ignores_unsubscribed_sampling_subnet_claims() {
+        let mut peer_manager = build_peer_manager(1).await;
+        *peer_manager.network_globals.sampling_subnets.write() =
+            HashSet::from([DataColumnSubnetId::new(1)]);
+
+        let mut peers = Vec::new();
+        for peer_idx in 0..5 {
+            let peer = connect_synced_peer_claiming_subnets(&mut peer_manager, &[1, 2], &[]);
+            subscribe_peer_to_claimed_subnets(&peer_manager, &peer, |subnet| {
+                peer_idx < 2 || *subnet != Subnet::DataColumn(DataColumnSubnetId::new(1))
+            });
+            peers.push(peer);
+        }
+
+        peer_manager.heartbeat();
+
+        assert_eq!(
+            connected_peers(&peer_manager),
+            peers[..2].iter().cloned().collect()
+        );
+    }
+
+    /// Test that peers which are not subscribed to any of the data column subnets they are
+    /// assigned to custody are pruned before the peers that are.
+    ///
+    /// Create 6 peers, each assigned to custody its own subnet, and all subscribed to sync
+    /// committee subnet 0, so that every peer is subscribed to some long-lived subnet.
+    /// Peer0-2: Subscribed to their custody subnet
+    /// Peer3-5: Not subscribed to their custody subnet
+    ///
+    /// Prune 3 peers: Should be Peer 3, 4 and 5.
+    #[tokio::test]
+    async fn test_peer_manager_prune_peers_not_subscribed_to_custody_subnets_first() {
+        let target = 3;
+        let mut peer_manager = build_peer_manager(target).await;
+        // Override sampling subnets to prevent sampling peer protection from interfering with this test.
+        *peer_manager.network_globals.sampling_subnets.write() = HashSet::new();
+
+        let mut peers = Vec::new();
+        for peer_idx in 0..6 {
+            let peer = connect_synced_peer_claiming_subnets(&mut peer_manager, &[peer_idx], &[0]);
+            subscribe_peer_to_claimed_subnets(&peer_manager, &peer, |subnet| {
+                peer_idx < 3 || !matches!(subnet, Subnet::DataColumn(_))
+            });
+            peers.push(peer);
+        }
+
+        peer_manager.heartbeat();
+
+        assert_eq!(
+            connected_peers(&peer_manager),
+            peers[..3].iter().cloned().collect()
+        );
+    }
+
+    /// Test that only the peers subscribed to a sampling subnet count towards the peers we have
+    /// on it, such that we keep looking for peers if we only know of peers claiming the subnet.
+    #[tokio::test]
+    async fn test_custody_peers_must_be_subscribed_to_sampling_subnets() {
+        let mut peer_manager = build_peer_manager(10).await;
+        let sampling_subnet = DataColumnSubnetId::new(1);
+        *peer_manager.network_globals.sampling_subnets.write() = HashSet::from([sampling_subnet]);
+        // Subscribe to the sampling subnet ourselves, which enables the custody peer logic.
         peer_manager
             .network_globals
             .gossipsub_subscriptions
             .write()
             .insert(GossipTopic::new(
-                kind,
+                GossipKind::DataColumnSidecar(sampling_subnet),
                 GossipEncoding::default(),
-                fork_digest,
+                TEST_FORK_DIGEST,
             ));
-    }
 
-    fn set_local_sync_state(peer_manager: &PeerManager<E>, sync_state: SyncState) {
-        *peer_manager.network_globals.sync_state.write() = sync_state;
-    }
-
-    /// Connects a synced peer claiming the given attestation subnet and the custody subnets
-    /// resulting from the minimum custody group count.
-    fn connect_synced_peer_claiming_subnets(
-        peer_manager: &mut PeerManager<E>,
-        attestation_subnet: usize,
-    ) -> PeerId {
-        let peer_id = PeerId::from_public_key(&Keypair::generate_secp256k1().public());
-        peer_manager.inject_connect_incoming(
-            &peer_id,
-            Multiaddr::empty().with_p2p(peer_id).unwrap(),
-            None,
-        );
-
-        let mut attnets = crate::types::EnrAttestationBitfield::<E>::new();
-        attnets.set(attestation_subnet, true).unwrap();
-        let custody_group_count = peer_manager.network_globals.spec.custody_requirement;
-        peer_manager.meta_data_response(
-            &peer_id,
-            MetaData::V3(MetaDataV3 {
-                seq_number: 0,
-                attnets,
-                syncnets: Default::default(),
-                custody_group_count,
-            }),
-        );
-
-        peer_manager
-            .network_globals
-            .peers
-            .write()
-            .update_sync_status(&peer_id, empty_synced_status());
-
-        peer_id
-    }
-
-    /// Subscribes the peer to the topics with the given fork digest of all claimed subnets
-    /// selected by `filter`.
-    fn subscribe_peer_to_claimed_subnets(
-        peer_manager: &PeerManager<E>,
-        peer_id: &PeerId,
-        fork_digest: [u8; 4],
-        filter: impl Fn(&Subnet) -> bool,
-    ) {
-        let mut peers_db = peer_manager.network_globals.peers.write();
-        let claimed_subnets = peers_db.peer_info(peer_id).unwrap().long_lived_subnets();
-        assert!(
-            claimed_subnets
-                .iter()
-                .any(|subnet| matches!(subnet, Subnet::Attestation(_)))
-        );
-        assert!(
-            claimed_subnets
-                .iter()
-                .any(|subnet| matches!(subnet, Subnet::DataColumn(_)))
-        );
-        for subnet in claimed_subnets.into_iter().filter(filter) {
-            peers_db.add_subscription(peer_id, subnet, fork_digest, false);
-        }
-    }
-
-    fn score(peer_manager: &PeerManager<E>, peer_id: &PeerId) -> f64 {
-        peer_manager.network_globals.peers.read().score(peer_id)
-    }
-
-    #[tokio::test]
-    /// Test that peers which are not subscribed to the subnets they claim in their metadata are
-    /// penalized after a grace period.
-    async fn test_peer_manager_penalizes_unsubscribed_subnet_claims() {
-        let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
-        let mut peer_manager = build_peer_manager_with_opts(vec![], 10, spec).await;
-        set_local_sync_state(&peer_manager, SyncState::Synced);
-        for kind in [
-            GossipKind::BeaconBlock,
-            GossipKind::Attestation(0.into()),
-            GossipKind::DataColumnSidecar(0.into()),
-        ] {
-            subscribe_local_node(&peer_manager, kind, TEST_FORK_DIGEST);
-        }
-        let old_fork_digest = [1; 4];
-
-        // Subscribed to everything it claims.
-        let honest_peer = connect_synced_peer_claiming_subnets(&mut peer_manager, 1);
-        subscribe_peer_to_claimed_subnets(&peer_manager, &honest_peer, TEST_FORK_DIGEST, |_| true);
-
-        // Not subscribed to the attestation subnet it claims.
-        let attnet_liar = connect_synced_peer_claiming_subnets(&mut peer_manager, 2);
-        subscribe_peer_to_claimed_subnets(&peer_manager, &attnet_liar, TEST_FORK_DIGEST, |s| {
-            !matches!(s, Subnet::Attestation(_))
-        });
-
-        // Not subscribed to the custody subnets it claims.
-        let custody_liar = connect_synced_peer_claiming_subnets(&mut peer_manager, 3);
-        subscribe_peer_to_claimed_subnets(&peer_manager, &custody_liar, TEST_FORK_DIGEST, |s| {
-            !matches!(s, Subnet::DataColumn(_))
-        });
-
-        // Only subscribed to the topics of an old fork.
-        let old_fork_peer = connect_synced_peer_claiming_subnets(&mut peer_manager, 4);
-        subscribe_peer_to_claimed_subnets(&peer_manager, &old_fork_peer, old_fork_digest, |_| true);
-
-        // Not subscribed to anything, but also not synced yet.
-        let syncing_peer = connect_synced_peer_claiming_subnets(&mut peer_manager, 5);
-        peer_manager
-            .network_globals
-            .peers
-            .write()
-            .update_sync_status(
-                &syncing_peer,
-                SyncStatus::Behind {
-                    info: empty_sync_info(),
-                },
-            );
-
-        let all_peers = [
-            honest_peer,
-            attnet_liar,
-            custody_liar,
-            old_fork_peer,
-            syncing_peer,
-        ];
-
-        // Nobody is penalized during the grace period.
-        for _ in 0..SUBNET_CLAIM_GRACE_HEARTBEATS {
+        let discovers_sampling_subnet = |peer_manager: &mut PeerManager<E>| {
+            peer_manager.events.clear();
             peer_manager.heartbeat();
-            for peer_id in &all_peers {
-                assert_eq!(score(&peer_manager, peer_id), 0.0);
-            }
-        }
-
-        // After the grace period, exactly the peers with false claims are penalized.
-        peer_manager.heartbeat();
-        assert_eq!(score(&peer_manager, &honest_peer), 0.0);
-        assert_eq!(score(&peer_manager, &syncing_peer), 0.0);
-        for peer_id in [&attnet_liar, &custody_liar, &old_fork_peer] {
-            assert!(score(&peer_manager, peer_id) < 0.0);
-        }
-
-        // The penalty repeats while the claims remain false.
-        let previous_score = score(&peer_manager, &custody_liar);
-        peer_manager.heartbeat();
-        assert!(score(&peer_manager, &custody_liar) < previous_score);
-
-        // A peer that subscribes to everything it claims is no longer penalized...
-        subscribe_peer_to_claimed_subnets(&peer_manager, &custody_liar, TEST_FORK_DIGEST, |_| true);
-        let previous_score = score(&peer_manager, &custody_liar);
-        peer_manager.heartbeat();
-        assert!(score(&peer_manager, &custody_liar) >= previous_score);
-
-        // ...and is granted the grace period again if it later unsubscribes.
-        let claimed_subnets = peer_manager
-            .network_globals
-            .peers
-            .read()
-            .peer_info(&custody_liar)
-            .unwrap()
-            .long_lived_subnets();
-        for subnet in claimed_subnets {
-            peer_manager
-                .network_globals
-                .peers
-                .write()
-                .remove_subscription(&custody_liar, &subnet, TEST_FORK_DIGEST);
-        }
-        for _ in 0..SUBNET_CLAIM_GRACE_HEARTBEATS {
-            let previous_score = score(&peer_manager, &custody_liar);
-            peer_manager.heartbeat();
-            assert!(score(&peer_manager, &custody_liar) >= previous_score);
-        }
-        let previous_score = score(&peer_manager, &custody_liar);
-        peer_manager.heartbeat();
-        assert!(score(&peer_manager, &custody_liar) < previous_score);
-    }
-
-    #[tokio::test]
-    /// Test that subnet claims are only verified while we are synced, only for the kinds of
-    /// subnets we are subscribed to ourselves, and not while we are subscribed to the topics of
-    /// multiple forks.
-    async fn test_peer_manager_subnet_claim_verification_follows_local_state() {
-        let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
-        let mut peer_manager = build_peer_manager_with_opts(vec![], 10, spec).await;
-
-        let attnet_liar = connect_synced_peer_claiming_subnets(&mut peer_manager, 1);
-        subscribe_peer_to_claimed_subnets(&peer_manager, &attnet_liar, TEST_FORK_DIGEST, |s| {
-            !matches!(s, Subnet::Attestation(_))
-        });
-        let custody_liar = connect_synced_peer_claiming_subnets(&mut peer_manager, 2);
-        subscribe_peer_to_claimed_subnets(&peer_manager, &custody_liar, TEST_FORK_DIGEST, |s| {
-            !matches!(s, Subnet::DataColumn(_))
-        });
-
-        let heartbeats_until_penalty = |peer_manager: &mut PeerManager<E>| {
-            for _ in 0..=SUBNET_CLAIM_GRACE_HEARTBEATS {
-                peer_manager.heartbeat();
-            }
+            peer_manager.events.iter().any(|event| {
+                matches!(
+                    event,
+                    PeerManagerEvent::DiscoverSubnetPeers(subnets) if subnets
+                        .iter()
+                        .any(|s| s.subnet == Subnet::DataColumn(sampling_subnet))
+                )
+            })
         };
 
-        // Nothing is verified while we are not synced: peers that are as far behind as we are
-        // look synced to us, but are not expected to have subscribed yet.
-        for kind in [
-            GossipKind::BeaconBlock,
-            GossipKind::Attestation(0.into()),
-            GossipKind::DataColumnSidecar(0.into()),
-        ] {
-            subscribe_local_node(&peer_manager, kind, TEST_FORK_DIGEST);
+        // Peers that are assigned to custody the subnet without being subscribed to it do not
+        // count.
+        let peers = (0..MIN_SAMPLING_COLUMN_SUBNET_PEERS)
+            .map(|_| connect_synced_peer_claiming_subnets(&mut peer_manager, &[1], &[]))
+            .collect::<Vec<_>>();
+        assert!(discovers_sampling_subnet(&mut peer_manager));
+
+        // Once the peers have subscribed to the subnet, we have enough peers on it.
+        for peer in &peers {
+            subscribe_peer_to_claimed_subnets(&peer_manager, peer, |_| true);
         }
-        for sync_state in [SyncState::Stalled, SyncState::SyncTransition] {
-            set_local_sync_state(&peer_manager, sync_state);
-            heartbeats_until_penalty(&mut peer_manager);
-            assert_eq!(score(&peer_manager, &attnet_liar), 0.0);
-            assert_eq!(score(&peer_manager, &custody_liar), 0.0);
-        }
-        set_local_sync_state(&peer_manager, SyncState::Synced);
+        assert!(!discovers_sampling_subnet(&mut peer_manager));
 
-        // Nothing is verified while we are not subscribed to any subnet ourselves.
-        peer_manager
-            .network_globals
-            .gossipsub_subscriptions
-            .write()
-            .clear();
-        heartbeats_until_penalty(&mut peer_manager);
-        assert_eq!(score(&peer_manager, &attnet_liar), 0.0);
-        assert_eq!(score(&peer_manager, &custody_liar), 0.0);
-
-        subscribe_local_node(&peer_manager, GossipKind::BeaconBlock, TEST_FORK_DIGEST);
-        heartbeats_until_penalty(&mut peer_manager);
-        assert_eq!(score(&peer_manager, &attnet_liar), 0.0);
-        assert_eq!(score(&peer_manager, &custody_liar), 0.0);
-
-        // Only the claims for the kinds of subnets we are subscribed to are verified.
-        subscribe_local_node(
-            &peer_manager,
-            GossipKind::DataColumnSidecar(0.into()),
-            TEST_FORK_DIGEST,
-        );
-        heartbeats_until_penalty(&mut peer_manager);
-        assert_eq!(score(&peer_manager, &attnet_liar), 0.0);
-        assert!(score(&peer_manager, &custody_liar) < 0.0);
-
-        subscribe_local_node(
-            &peer_manager,
-            GossipKind::Attestation(0.into()),
-            TEST_FORK_DIGEST,
-        );
-        heartbeats_until_penalty(&mut peer_manager);
-        assert!(score(&peer_manager, &attnet_liar) < 0.0);
-
-        // Nothing is verified while we are subscribed to the topics of multiple forks.
-        subscribe_local_node(&peer_manager, GossipKind::BeaconBlock, [1; 4]);
-        let previous_scores = [
-            score(&peer_manager, &attnet_liar),
-            score(&peer_manager, &custody_liar),
-        ];
-        heartbeats_until_penalty(&mut peer_manager);
-        assert!(score(&peer_manager, &attnet_liar) >= previous_scores[0]);
-        assert!(score(&peer_manager, &custody_liar) >= previous_scores[1]);
-    }
-
-    #[tokio::test]
-    /// Test that a peer which has not sent its metadata is penalized after the grace period.
-    async fn test_peer_manager_penalizes_missing_meta_data() {
-        let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
-        let mut peer_manager = build_peer_manager_with_opts(vec![], 10, spec).await;
-        set_local_sync_state(&peer_manager, SyncState::Synced);
-        subscribe_local_node(
-            &peer_manager,
-            GossipKind::Attestation(0.into()),
-            TEST_FORK_DIGEST,
-        );
-
-        let peer_id = PeerId::from_public_key(&Keypair::generate_secp256k1().public());
-        peer_manager.inject_connect_incoming(
-            &peer_id,
-            Multiaddr::empty().with_p2p(peer_id).unwrap(),
-            None,
-        );
+        // A peer unsubscribing from the subnet no longer counts.
         peer_manager
             .network_globals
             .peers
             .write()
-            .update_sync_status(&peer_id, empty_synced_status());
-
-        for _ in 0..SUBNET_CLAIM_GRACE_HEARTBEATS {
-            peer_manager.heartbeat();
-            assert_eq!(score(&peer_manager, &peer_id), 0.0);
-        }
-        peer_manager.heartbeat();
-        assert!(score(&peer_manager, &peer_id) < 0.0);
-    }
-
-    #[tokio::test]
-    /// Test that the metadata of a peer does not outlive its connection: a peer may reconnect
-    /// with different subnets without a higher sequence number, so its old claims must not be
-    /// held against it.
-    async fn test_peer_manager_forgets_meta_data_on_disconnect() {
-        let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
-        let mut peer_manager = build_peer_manager_with_opts(vec![], 10, spec).await;
-
-        let peer_id = connect_synced_peer_claiming_subnets(&mut peer_manager, 1);
-        {
-            let peers_db = peer_manager.network_globals.peers.read();
-            let info = peers_db.peer_info(&peer_id).unwrap();
-            assert!(info.meta_data().is_some());
-            assert!(!info.long_lived_subnets().is_empty());
-        }
-
-        peer_manager.inject_disconnect(&peer_id);
-        {
-            let peers_db = peer_manager.network_globals.peers.read();
-            let info = peers_db.peer_info(&peer_id).unwrap();
-            assert!(info.meta_data().is_none());
-            assert!(info.long_lived_subnets().is_empty());
-        }
-
-        // As the metadata is unknown again, it is requested on the first PING after reconnecting,
-        // regardless of the sequence number.
-        peer_manager.inject_connect_incoming(
-            &peer_id,
-            Multiaddr::empty().with_p2p(peer_id).unwrap(),
-            None,
-        );
-        peer_manager.events.clear();
-        peer_manager.ping_request(&peer_id, 0);
-        assert!(
-            peer_manager
-                .events
-                .iter()
-                .any(|event| matches!(event, PeerManagerEvent::MetaData(id) if *id == peer_id))
-        );
+            .remove_subscription(
+                &peers[0],
+                &Subnet::DataColumn(sampling_subnet),
+                TEST_FORK_DIGEST,
+            );
+        assert!(discovers_sampling_subnet(&mut peer_manager));
     }
 
     #[tokio::test]

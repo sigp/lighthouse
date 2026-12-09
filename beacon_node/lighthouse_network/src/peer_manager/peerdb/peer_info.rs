@@ -181,7 +181,8 @@ impl<E: EthSpec> PeerInfo<E> {
         self.subnets.keys()
     }
 
-    /// Returns an iterator over the long-lived subnets if it has any.
+    /// Returns the long-lived subnets the peer claims through its metadata or ENR, whether or not
+    /// it is subscribed to them. See `subscribed_long_lived_subnets` for the latter.
     pub fn long_lived_subnets(&self) -> Vec<Subnet> {
         let mut long_lived_subnets = Vec::new();
         // Check the meta_data
@@ -226,21 +227,22 @@ impl<E: EthSpec> PeerInfo<E> {
         long_lived_subnets
     }
 
+    /// Returns the long-lived subnets the peer is actually subscribed to.
+    ///
+    /// Peers claim long-lived subnets through their metadata or ENR, but nothing forces them to
+    /// subscribe to the corresponding gossipsub topics. This returns the claimed subnets that the
+    /// peer is also subscribed to via gossipsub, which is what makes a peer useful on a subnet.
+    /// Subnets a peer is subscribed to without claiming them are not included, as these
+    /// subscriptions are short-lived.
+    pub fn subscribed_long_lived_subnets(&self) -> Vec<Subnet> {
+        let mut subnets = self.long_lived_subnets();
+        subnets.retain(|subnet| self.on_subnet_gossipsub(subnet));
+        subnets
+    }
+
     /// Returns if the peer is subscribed to a given `Subnet` from the gossipsub subscriptions.
     pub fn on_subnet_gossipsub(&self, subnet: &Subnet) -> bool {
         self.subnets.contains_key(subnet)
-    }
-
-    /// Returns if the peer is subscribed to the gossipsub topic of a given `Subnet` with the given
-    /// fork digest.
-    pub fn on_subnet_gossipsub_with_fork_digest(
-        &self,
-        subnet: &Subnet,
-        fork_digest: [u8; 4],
-    ) -> bool {
-        self.subnets
-            .get(subnet)
-            .is_some_and(|fork_digests| fork_digests.contains(&fork_digest))
     }
 
     /// Returns if the peer is assigned to a given `DataColumnSubnetId`.
@@ -253,39 +255,11 @@ impl<E: EthSpec> PeerInfo<E> {
         self.custody_subnets.iter()
     }
 
-    /// Returns the number of custody subnets this peer is assigned to.
-    pub fn custody_subnet_count(&self) -> usize {
-        self.custody_subnets.len()
-    }
-
-    /// Returns true if the peer is connected to a long-lived subnet.
+    /// Returns true if the peer is subscribed to at least one of the long-lived subnets it claims.
     pub fn has_long_lived_subnet(&self) -> bool {
-        // Check the meta_data
-        if let Some(meta_data) = self.meta_data.as_ref() {
-            if !meta_data.attnets().is_zero() && !self.subnets.is_empty() {
-                return true;
-            }
-            if let Ok(sync) = meta_data.syncnets()
-                && !sync.is_zero()
-            {
-                return true;
-            }
-        }
-
-        // We may not have the metadata but may have an ENR. Lets check that
-        if let Some(enr) = self.enr.as_ref()
-            && let Ok(attnets) = enr.attestation_bitfield::<E>()
-            && !attnets.is_zero()
-            && !self.subnets.is_empty()
-        {
-            return true;
-        }
-
-        // Check if the peer has custody subnets populated and the peer is subscribed to any of
-        // its custody subnets
-        self.custody_subnets
+        self.long_lived_subnets()
             .iter()
-            .any(|subnet_id| self.subnets.contains_key(&Subnet::DataColumn(*subnet_id)))
+            .any(|subnet| self.on_subnet_gossipsub(subnet))
     }
 
     /// Returns the seen addresses of the peer.
@@ -424,12 +398,6 @@ impl<E: EthSpec> PeerInfo<E> {
     // VISIBILITY: The peer manager is able to adjust the meta_data
     pub(in crate::peer_manager) fn set_meta_data(&mut self, meta_data: MetaData<E>) {
         self.meta_data = Some(meta_data);
-    }
-
-    /// Forgets the meta data of the peer, along with the custody subnets derived from it.
-    pub(super) fn clear_meta_data(&mut self) {
-        self.meta_data = None;
-        self.custody_subnets.clear();
     }
 
     /// Sets the connection status of the peer.
@@ -723,6 +691,7 @@ impl From<PeerConnectionStatus> for PeerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::MetaDataV3;
     use crate::types::Subnet;
     use types::{DataColumnSubnetId, Spec};
 
@@ -771,6 +740,50 @@ mod tests {
     }
 
     #[test]
+    fn test_long_lived_subnets_require_subscription_to_claimed_subnets() {
+        let attestation_subnet = Subnet::Attestation(1.into());
+        let sync_subnet = Subnet::SyncCommittee(2.into());
+        let custody_subnet = Subnet::DataColumn(DataColumnSubnetId::new(3));
+
+        let mut attnets = crate::types::EnrAttestationBitfield::<E>::new();
+        attnets.set(1, true).unwrap();
+        let mut syncnets = crate::types::EnrSyncCommitteeBitfield::<E>::new();
+        syncnets.set(2, true).unwrap();
+
+        let mut peer_info = create_test_peer_info();
+        peer_info.set_meta_data(MetaData::V3(MetaDataV3 {
+            seq_number: 0,
+            attnets,
+            syncnets,
+            custody_group_count: 0,
+        }));
+        peer_info.custody_subnets.insert(DataColumnSubnetId::new(3));
+
+        // The peer claims subnets of every kind, but is not subscribed to any of them.
+        assert_eq!(peer_info.long_lived_subnets().len(), 3);
+        assert!(peer_info.subscribed_long_lived_subnets().is_empty());
+        assert!(!peer_info.has_long_lived_subnet());
+
+        // Subscriptions to subnets the peer does not claim are short-lived.
+        peer_info.insert_subnet(Subnet::Attestation(5.into()), [0; 4], false);
+        peer_info.insert_subnet(Subnet::SyncCommittee(0.into()), [0; 4], false);
+        assert!(peer_info.subscribed_long_lived_subnets().is_empty());
+        assert!(!peer_info.has_long_lived_subnet());
+
+        // Each claimed subnet counts once the peer is subscribed to it.
+        for (subscribed, subnet) in [attestation_subnet, sync_subnet, custody_subnet]
+            .into_iter()
+            .enumerate()
+        {
+            peer_info.insert_subnet(subnet, [0; 4], false);
+            let subscribed_subnets = peer_info.subscribed_long_lived_subnets();
+            assert_eq!(subscribed_subnets.len(), subscribed + 1);
+            assert!(subscribed_subnets.contains(&subnet));
+            assert!(peer_info.has_long_lived_subnet());
+        }
+    }
+
+    #[test]
     fn test_subnet_subscriptions_are_tracked_per_fork_digest() {
         let mut peer_info = create_test_peer_info();
         let subnet = Subnet::DataColumn(DataColumnSubnetId::new(1));
@@ -780,14 +793,16 @@ mod tests {
         // The peer subscribes to the topics of the next fork ahead of the fork.
         peer_info.insert_subnet(subnet, old_fork_digest, false);
         peer_info.insert_subnet(subnet, new_fork_digest, false);
-        assert!(peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, old_fork_digest));
-        assert!(peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, new_fork_digest));
+        assert!(peer_info.on_subnet_gossipsub(&subnet));
 
         // Unsubscribing from the topic of the old fork must keep the peer on the subnet.
         peer_info.remove_subnet(&subnet, old_fork_digest);
         assert!(peer_info.on_subnet_gossipsub(&subnet));
-        assert!(!peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, old_fork_digest));
-        assert!(peer_info.on_subnet_gossipsub_with_fork_digest(&subnet, new_fork_digest));
+        assert_eq!(peer_info.subnets().count(), 1);
+
+        // Unsubscribing from a topic the peer is not subscribed to changes nothing.
+        peer_info.remove_subnet(&subnet, old_fork_digest);
+        assert!(peer_info.on_subnet_gossipsub(&subnet));
 
         peer_info.remove_subnet(&subnet, new_fork_digest);
         assert!(!peer_info.on_subnet_gossipsub(&subnet));

@@ -1008,10 +1008,6 @@ impl<E: EthSpec> PeerDB<E> {
             (old_state, NewConnectionState::Disconnected) => {
                 // Remove all subnets for disconnected peers.
                 info.clear_subnets();
-                // The meta data of a peer is only valid for the session it was received in: a
-                // peer may come back with different subnets but without a higher sequence number,
-                // in which case we would never request its meta data again.
-                info.clear_meta_data();
 
                 match old_state {
                     PeerConnectionStatus::Banned { .. } => {}
