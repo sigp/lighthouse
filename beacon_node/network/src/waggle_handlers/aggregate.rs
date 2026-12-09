@@ -640,6 +640,12 @@ impl<E: EthSpec> AggregatePeer<E> {
         }
     }
 
+    /// Whether the peer is known to have every chunk, see `known_chunks`. What we have is of no
+    /// use to it then: it has nothing to request from us.
+    fn has_every_chunk(&self) -> bool {
+        self.known_chunks().num_set_bits() == E::total_proof_chunks()
+    }
+
     /// Whether the peer is known to hold the header, so that it need not be sent along with a
     /// chunk: it announced a chunk, which it verified against the header, it sent us a valid
     /// chunk, or we sent it the header before.
@@ -2431,6 +2437,10 @@ impl<E: EthSpec> Aggregate<E> {
     /// Sends our metadata to `peer_id`, unless it knows already that we have `have`, which is what
     /// we have now, or there is nothing to announce. It carries no requests, those are made by
     /// `request_missing_chunks`. Returns whether the peer knows what it is to know by now.
+    ///
+    /// A peer that has every chunk is told nothing, see `AggregatePeer::has_every_chunk`: we
+    /// announce what we have for our peers to request it, and it has nothing to request. It
+    /// counts as knowing what it is to know.
     fn announce_to(
         &mut self,
         peer_id: PeerId,
@@ -2443,7 +2453,9 @@ impl<E: EthSpec> Aggregate<E> {
             return true;
         }
         if let Some(aggregate_peer) = self.peers.get(&peer_id)
-            && (aggregate_peer.banned || aggregate_peer.announced.as_ref() == Some(have))
+            && (aggregate_peer.banned
+                || aggregate_peer.announced.as_ref() == Some(have)
+                || aggregate_peer.has_every_chunk())
         {
             return true;
         }
@@ -3473,6 +3485,39 @@ mod tests {
         let metadata = messages[0].metadata.as_ref().unwrap();
         assert!(metadata.have.is_zero());
         assert_eq!(indices(&metadata.request), vec![0]);
+    }
+
+    #[test]
+    fn nothing_is_announced_to_the_peers_that_have_every_chunk() {
+        let mut aggregate = TestAggregate::default().held(&[0, 1]);
+        let mut peers = TopicPeers::new();
+        let (complete, complete_receiver) = add_peer(&mut peers);
+        let (lacking, lacking_receiver) = add_peer(&mut peers);
+        let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+        announced(&mut aggregate, complete, &all_chunks);
+        announced(&mut aggregate, lacking, &all_chunks[1..]);
+        let now = Instant::now();
+
+        // A peer that has every chunk has nothing to request from us, so it is told nothing,
+        // and knows what it is to know. A peer that lacks a chunk is told.
+        assert!(aggregate.announce(&peers, now));
+        assert!(complete_receiver.try_recv().is_err());
+        let messages = sent(&lacking_receiver);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            indices(&messages[0].metadata.as_ref().unwrap().have),
+            [0, 1]
+        );
+
+        // Once we sent it the chunk it lacked, it has every chunk as well, so our next chunk is
+        // no news to either.
+        let sender = peers[&lacking].sender().unwrap();
+        assert!(aggregate.send_chunk(0, lacking, sender, &aggregate.have()));
+        assert_eq!(sent_chunks(&lacking_receiver), vec![0]);
+        aggregate.chunks[2] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert!(complete_receiver.try_recv().is_err());
+        assert!(lacking_receiver.try_recv().is_err());
     }
 
     #[test]
@@ -5367,6 +5412,46 @@ mod tests {
         let piece = messages[0].piece.as_ref().unwrap();
         assert_eq!(piece.chunk.index, 2);
         assert!(piece.signed_header.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_has_every_chunk_is_not_told_what_we_have() {
+        let mut rig = Rig::new();
+        let aggregate = TestAggregate::default();
+        let id = aggregate.id;
+        rig.hold(&aggregate, &[1, 2]);
+        let (lacking, lacking_receiver) = rig.add_peer();
+        let (complete, complete_receiver) = rig.add_peer();
+        let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+
+        // A peer that tells us what it has is told what we have in return, as it may request
+        // it. Unless it has every chunk: then it has no use for what we have.
+        rig.receive(lacking, id, Some(metadata(&[1], &[])), None);
+        let messages = sent(&lacking_receiver);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            indices(&messages[0].metadata.as_ref().unwrap().have),
+            vec![1, 2]
+        );
+        rig.receive(complete, id, Some(metadata(&all_chunks, &[])), None);
+        assert!(complete_receiver.try_recv().is_err());
+        // There is nothing left to tell it, so no news is pending for it.
+        assert!(!rig.aggregate(id).announcement_pending);
+
+        // Nor is it told about the chunks we get from then on.
+        rig.receive(complete, id, None, Some(aggregate.piece(3, false)));
+        assert!(rig.holds_chunk(id, 3));
+        assert!(rig.aggregate(id).announcement_pending);
+        rig.service.flush_announcements();
+        assert!(!rig.aggregate(id).announcement_pending);
+        assert!(complete_receiver.try_recv().is_err());
+        let messages = sent(&lacking_receiver);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            indices(&messages[0].metadata.as_ref().unwrap().have),
+            vec![1, 2, 3]
+        );
+        assert!(rig.reports().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
