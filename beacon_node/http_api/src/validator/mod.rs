@@ -218,19 +218,36 @@ pub fn get_validator_aggregate_attestation<T: BeaconChainTypes>(
              not_synced_filter: Result<(), Rejection>,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             accept_header: Option<Accept>| {
-                task_spawner.blocking_response_task(Priority::P0, move || {
-                    not_synced_filter?;
-                    crate::aggregate_attestation::get_aggregate_attestation(
-                        query.slot,
-                        &query.attestation_data_root,
-                        query.committee_index,
-                        query.aggregator_position,
-                        endpoint_version,
-                        chain,
-                        accept_header,
-                    )
-                })
+             accept_header: Option<Accept>| async move {
+                if not_synced_filter.is_ok()
+                    && endpoint_version == V2
+                    && query.wait_for_pq == Some(true)
+                    && chain.spec.fork_name_at_slot::<T::EthSpec>(query.slot) == ForkName::Pq
+                    && let Some(committee) = query.committee_index
+                {
+                    chain
+                        .wait_for_pq_aggregate(
+                            query.slot,
+                            query.attestation_data_root,
+                            committee,
+                            query.aggregator_position.unwrap_or(0),
+                        )
+                        .await;
+                }
+                task_spawner
+                    .blocking_response_task(Priority::P0, move || {
+                        not_synced_filter?;
+                        crate::aggregate_attestation::get_aggregate_attestation(
+                            query.slot,
+                            &query.attestation_data_root,
+                            query.committee_index,
+                            query.aggregator_position,
+                            endpoint_version,
+                            chain,
+                            accept_header,
+                        )
+                    })
+                    .await
             },
         )
         .boxed()

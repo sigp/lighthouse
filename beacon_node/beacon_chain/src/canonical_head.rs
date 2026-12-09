@@ -16,6 +16,9 @@
 //! 4. `Option<Mutex<BeaconFastConfirmationRule>>`: FCR state and the roots it has sent the EL
 //!    (None when disabled).
 //!
+//! A canonical head update acquires the PQ scheduler after the cached head write lock
+//! to invalidate old committee results. PQ scheduler operations never acquire the cached head.
+//!
 //! This module has to take great efforts to avoid causing a deadlock with these three methods. Any
 //! developers working in this module should tread carefully and seek a detailed review.
 //!
@@ -1098,6 +1101,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         perform_debug_logging::<T>(&old_view, &new_view, &fork_choice_read_lock);
 
+        // A newer descendant or a payload-status update on the same block cannot change
+        // the voting head for earlier slots.
+        let pq_unchanged_before = (self.pq_provers.is_some()
+            && (new_view.head_block_root == old_view.head_block_root
+                || (new_head_proto_block.slot > old_cached_head.head_slot()
+                    && fork_choice_read_lock
+                        .is_descendant(old_view.head_block_root, new_view.head_block_root))))
+        .then_some(new_head_proto_block.slot);
+
         // Drop the read lock, it's no longer required and holding it any longer than necessary
         // will just cause lock contention.
         drop(fork_choice_read_lock);
@@ -1163,6 +1175,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 // Now the new snapshot has been obtained, take a write-lock on the cached head so
                 // we can update it quickly.
                 let mut cached_head_write_lock = self.canonical_head.cached_head_write_lock();
+                if let Some(provers) = &self.pq_provers {
+                    provers.scheduler.head_changed(pq_unchanged_before);
+                }
                 // Enshrine the new head as the canonical cached head.
                 *cached_head_write_lock = new_cached_head;
                 // Take a clone of the cached head for later use. It is cloned whilst
@@ -1189,6 +1204,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             let mut cached_head_write_lock = self.canonical_head.cached_head_write_lock();
 
+            if let Some(provers) = &self.pq_provers {
+                provers.scheduler.head_changed(pq_unchanged_before);
+            }
             // Enshrine the new head as the canonical cached head. Whilst the head block hasn't
             // changed, the FFG checkpoints must have changed.
             *cached_head_write_lock = new_cached_head;
@@ -1204,7 +1222,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let new_head_is_optimistic = new_head_verdict.is_optimistic_or_invalid();
 
         if let Some(provers) = &self.pq_provers {
-            provers.scheduler.head_changed();
             if self.config.pq_measurement
                 && let Some(now) = self.slot_clock.now_duration()
             {

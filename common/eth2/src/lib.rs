@@ -4124,6 +4124,43 @@ impl BeaconNodeHttpClient {
         committee_index: CommitteeIndex,
         aggregator_position: u64,
     ) -> Result<Option<ForkVersionedResponse<types::PqAggregate<E>>>, Error> {
+        self.get_validator_pq_aggregate_internal(
+            slot,
+            attestation_data_root,
+            committee_index,
+            aggregator_position,
+            None,
+        )
+        .await
+    }
+
+    /// Wait for an already-running PQ committee proof at the beacon node.
+    pub async fn wait_for_validator_pq_aggregate_at<E: EthSpec>(
+        &self,
+        slot: Slot,
+        attestation_data_root: Hash256,
+        committee_index: CommitteeIndex,
+        aggregator_position: u64,
+        timeout: Duration,
+    ) -> Result<Option<ForkVersionedResponse<types::PqAggregate<E>>>, Error> {
+        self.get_validator_pq_aggregate_internal(
+            slot,
+            attestation_data_root,
+            committee_index,
+            aggregator_position,
+            Some(timeout),
+        )
+        .await
+    }
+
+    async fn get_validator_pq_aggregate_internal<E: EthSpec>(
+        &self,
+        slot: Slot,
+        attestation_data_root: Hash256,
+        committee_index: CommitteeIndex,
+        aggregator_position: u64,
+        wait_timeout: Option<Duration>,
+    ) -> Result<Option<ForkVersionedResponse<types::PqAggregate<E>>>, Error> {
         let mut path = self.eth_path(V2)?;
         path.path_segments_mut()
             .map_err(|()| Error::InvalidUrl(self.server.clone()))?
@@ -4137,7 +4174,10 @@ impl BeaconNodeHttpClient {
             )
             .append_pair("committee_index", &committee_index.to_string())
             .append_pair("aggregator_position", &aggregator_position.to_string());
-        self.get_opt_with_timeout(path, self.timeouts.attestation)
+        if wait_timeout.is_some() {
+            path.query_pairs_mut().append_pair("wait_for_pq", "true");
+        }
+        self.get_opt_with_timeout(path, wait_timeout.unwrap_or(self.timeouts.attestation))
             .await
     }
 

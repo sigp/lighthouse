@@ -141,9 +141,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let epoch = clock_slot.epoch(slots_per_epoch);
         let mut state = self.head_beacon_state_cloned();
 
+        let earliest_vote_slot =
+            clock_slot.saturating_sub(MIN_ATTESTATION_INCLUSION_DELAY_PQ.saturating_sub(1));
+        let earliest_duty_epoch = earliest_vote_slot.epoch(slots_per_epoch);
         let attesters = {
             let mut known = provers.local_duties.attesters.lock();
-            known.retain(|(duty_epoch, _)| *duty_epoch >= epoch);
+            known.retain(|(duty_epoch, _)| *duty_epoch >= earliest_duty_epoch);
             known.clone()
         };
         let mut committees = CommitteeDuties::new();
@@ -157,13 +160,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 else {
                     continue;
                 };
-                if duty.slot >= clock_slot
+                if duty.slot >= earliest_vote_slot
                     && self.spec.fork_name_at_slot::<T::EthSpec>(duty.slot) == ForkName::Pq
                     && let Ok(Some(position)) =
                         pq::aggregator_position(&state, duty.slot, duty.index, validator)
                     && let Some(window) = self.pq_committee_window_at(duty.slot, position)
+                    && let Some(publish_until) = self.pq_committee_publish_until(duty.slot)
                 {
-                    if pq_measurement::global().is_some()
+                    if duty.slot >= clock_slot
+                        && pq_measurement::global().is_some()
                         && let (Ok(beacon_committee), Ok(count)) = (
                             state.get_beacon_committee(duty.slot, duty.index),
                             state.get_committee_count_at_slot(duty.slot),
@@ -183,7 +188,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                             Some(validator),
                         );
                     }
-                    committees.insert((duty.slot, duty.index, position), window);
+                    committees.insert(
+                        (duty.slot, duty.index, position),
+                        (window, publish_until, validator),
+                    );
                 }
             }
         }

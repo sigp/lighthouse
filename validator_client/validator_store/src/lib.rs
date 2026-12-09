@@ -25,10 +25,17 @@ pub enum Error<T> {
     UnknownPubkey(PublicKeyBytes),
     Slashable(NotSafe),
     SameData,
-    GreaterThanCurrentSlot { slot: Slot, current_slot: Slot },
+    GreaterThanCurrentSlot {
+        slot: Slot,
+        current_slot: Slot,
+    },
     SpecificError(T),
     ExecutorError,
-    ExpiredDuty { slot: Slot, current_slot: Slot },
+    ExpiredDuty {
+        slot: Slot,
+        current_slot: Slot,
+        deadline: Option<std::time::Duration>,
+    },
     Middleware(String),
 }
 
@@ -42,6 +49,11 @@ impl<T> From<T> for Error<T> {
 #[derive(Clone, Copy, Debug)]
 pub enum DutyValidity {
     CurrentSlot(Slot),
+    /// Keep the vote slot's identity while checking an explicit publication bound.
+    PqAggregate {
+        slot: Slot,
+        deadline: std::time::Duration,
+    },
     /// Proposer preferences may be signed ahead of their target slot.
     ThroughSlot(Slot),
 }
@@ -49,22 +61,58 @@ pub enum DutyValidity {
 impl DutyValidity {
     pub fn slot(self) -> Slot {
         match self {
-            Self::CurrentSlot(slot) | Self::ThroughSlot(slot) => slot,
+            Self::CurrentSlot(slot) | Self::ThroughSlot(slot) | Self::PqAggregate { slot, .. } => {
+                slot
+            }
         }
     }
 
     pub fn check<E>(self, clock: &impl slot_clock::SlotClock) -> Result<(), Error<E>> {
+        let now = clock
+            .now_duration()
+            .ok_or_else(|| Error::Middleware("Unable to read slot clock".into()))?;
         let current_slot = clock
-            .now()
+            .slot_of(now)
             .ok_or_else(|| Error::Middleware("Unable to read slot clock".into()))?;
         let slot = self.slot();
-        if current_slot > slot {
-            return Err(Error::ExpiredDuty { slot, current_slot });
+        let expired = match self {
+            Self::PqAggregate { deadline, .. } => now >= deadline,
+            _ => current_slot > slot,
+        };
+        if expired {
+            return Err(Error::ExpiredDuty {
+                slot,
+                current_slot,
+                deadline: self.deadline(clock),
+            });
         }
-        if matches!(self, Self::CurrentSlot(_)) && current_slot < slot {
+        if !matches!(self, Self::ThroughSlot(_)) && current_slot < slot {
             return Err(Error::GreaterThanCurrentSlot { slot, current_slot });
         }
         Ok(())
+    }
+
+    pub fn pq_aggregate<E>(
+        slot: Slot,
+        spec: &types::ChainSpec,
+        clock: &impl slot_clock::SlotClock,
+    ) -> Result<Self, Error<E>> {
+        let deadline = clock
+            .start_of(slot)
+            .and_then(|start| start.checked_add(spec.get_pq_aggregate_publication_deadline()))
+            .ok_or_else(|| Error::Middleware("Unable to read PQ aggregate deadline".into()))?;
+        Ok(Self::PqAggregate { slot, deadline })
+    }
+
+    pub fn deadline(self, clock: &impl slot_clock::SlotClock) -> Option<std::time::Duration> {
+        match self {
+            Self::PqAggregate { deadline, .. } => Some(deadline),
+            _ => self
+                .slot()
+                .as_u64()
+                .checked_add(1)
+                .and_then(|next| clock.start_of(Slot::new(next))),
+        }
     }
 
     /// Bound an async wait, then recheck the wall clock at the work boundary.
@@ -73,14 +121,9 @@ impl DutyValidity {
         clock: &impl slot_clock::SlotClock,
     ) -> Result<std::time::Duration, Error<E>> {
         self.check(clock)?;
-        let next = self
-            .slot()
-            .as_u64()
-            .checked_add(1)
-            .map(Slot::new)
-            .ok_or_else(|| Error::Middleware("Duty deadline overflow".into()))?;
-        clock
-            .duration_to_slot(next)
+        self.deadline(clock)
+            .zip(clock.now_duration())
+            .map(|(deadline, now)| deadline.saturating_sub(now))
             .ok_or_else(|| Error::Middleware("Unable to read duty deadline".into()))
     }
 }

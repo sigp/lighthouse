@@ -476,8 +476,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
     }
 
     fn pq_duty_error<E: Debug>(&self, slot: Slot, error: ValidatorStoreError<E>) -> BlockError {
-        if let Some((outcome, reason, deadline)) = terminal_reason(&error, self.slot_clock.as_ref())
-        {
+        if let Some((outcome, reason, deadline)) = terminal_reason(&error) {
             self.measurement_proposal_terminal(slot, outcome, reason, deadline);
         }
         BlockError::Irrecoverable(format!("PQ proposal no longer valid: {error:?}"))
@@ -518,6 +517,8 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 ValidatorStoreError::ExpiredDuty {
                     slot: notification.slot,
                     current_slot: slot,
+                    deadline: DutyValidity::CurrentSlot(notification.slot)
+                        .deadline(self.slot_clock.as_ref()),
                 }
             } else {
                 ValidatorStoreError::GreaterThanCurrentSlot {
@@ -525,9 +526,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     current_slot: slot,
                 }
             };
-            if let Some((outcome, reason, deadline)) =
-                terminal_reason(&error, self.slot_clock.as_ref())
-            {
+            if let Some((outcome, reason, deadline)) = terminal_reason(&error) {
                 self.measurement_proposal_terminal(notification.slot, outcome, reason, deadline);
             }
             warn!(

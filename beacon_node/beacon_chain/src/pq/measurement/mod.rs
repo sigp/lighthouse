@@ -188,7 +188,7 @@ struct Inputs<E: EthSpec> {
     network: OperationPool<E>,
     head: CachedHead<E>,
     head_revision: u64,
-    signatures: SignaturePool<E>,
+    signatures: SignaturePool,
     experiments: BTreeMap<u64, Experiment>,
     committees: BTreeMap<(Slot, u64), CommitteePin>,
     proposals: BTreeMap<Slot, ProposalPin<E>>,
@@ -700,7 +700,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             {
                 return;
             }
-            inputs.signatures.insert(slot, now, attestation, bits)
+            inputs
+                .signatures
+                .insert::<T::EthSpec>(slot, now, attestation, bits)
         };
         if let Some(priority) = priority {
             provers

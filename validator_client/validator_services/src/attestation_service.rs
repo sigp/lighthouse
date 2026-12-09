@@ -772,15 +772,21 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             .chain_spec
             .fork_name_at_slot::<S::E>(attestation_data.slot);
 
-        let freshness = PqDuty::new(
-            fork_name == types::ForkName::Pq,
-            DutyValidity::CurrentSlot(attestation_data.slot),
-            &self.slot_clock,
-            "aggregate",
-        );
+        let is_pq = fork_name == types::ForkName::Pq;
+        let validity = if is_pq {
+            DutyValidity::pq_aggregate::<()>(
+                attestation_data.slot,
+                &self.chain_spec,
+                &self.slot_clock,
+            )
+            .map_err(|error| format!("{error:?}"))?
+        } else {
+            DutyValidity::CurrentSlot(attestation_data.slot)
+        };
+        let freshness = PqDuty::new(is_pq, validity, &self.slot_clock, "aggregate");
         let freshness = &freshness;
         let record_failure = |error: validator_store::Error<()>| {
-            let terminal = terminal_reason(&error, &self.slot_clock);
+            let terminal = terminal_reason(&error);
             for duty in validator_duties {
                 if let (Some(position), Some((outcome, reason, deadline))) =
                     (duty.duty.aggregator_position, terminal)
@@ -801,72 +807,77 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         };
         let record_failure = &record_failure;
         freshness.check(&self.slot_clock).map_err(record_failure)?;
-        let (aggregated_attestation, pq_proof) = self
-            .beacon_nodes
-            .first_success(|beacon_node| async move {
-                freshness.check(&self.slot_clock).map_err(record_failure)?;
-                let _timer = validator_metrics::start_timer_vec(
-                    &validator_metrics::ATTESTATION_SERVICE_TIMES,
-                    &[validator_metrics::AGGREGATES_HTTP_GET],
-                );
-                if fork_name == types::ForkName::Pq {
-                    let result = beacon_node
-                        .get_validator_pq_aggregate_at(
-                            attestation_data.slot,
-                            attestation_data.tree_hash_root(),
-                            committee_index,
-                            validator_duties
-                                .iter()
-                                .find(|duty| duty.is_aggregator())
-                                .and_then(|duty| duty.duty.aggregator_position)
-                                .ok_or_else(|| "Missing PQ aggregator position".to_string())?,
-                        )
-                        .await
-                        .map_err(|error| format!("Failed to fetch PQ aggregate: {error:?}"))?
-                        .ok_or_else(|| {
-                            format!("No PQ aggregate available for {attestation_data:?}")
-                        })?;
-                    let entry = result.data;
-                    if result.version != fork_name
-                        || &entry.aggregate.data != attestation_data
-                        || entry.aggregate.get_committee_indices().as_slice() != [committee_index]
-                    {
-                        return Err("Beacon node returned mismatched PQ aggregate".into());
-                    }
-                    Ok((types::Attestation::Pq(entry.aggregate), Some(entry.proof)))
-                } else if fork_name.electra_enabled() {
-                    beacon_node
-                        .get_validator_aggregate_attestation_v2(
-                            attestation_data.slot,
-                            attestation_data.tree_hash_root(),
-                            committee_index,
-                        )
-                        .await
-                        .map_err(|e| {
-                            format!("Failed to produce an aggregate attestation: {:?}", e)
-                        })?
-                        .ok_or_else(|| format!("No aggregate available for {:?}", attestation_data))
-                        .map(|result| (result.into_data(), None))
-                } else {
-                    beacon_node
-                        .get_validator_aggregate_attestation_v1(
-                            attestation_data.slot,
-                            attestation_data.tree_hash_root(),
-                        )
-                        .await
-                        .map_err(|e| {
-                            format!("Failed to produce an aggregate attestation: {:?}", e)
-                        })?
-                        .ok_or_else(|| format!("No aggregate available for {:?}", attestation_data))
-                        .map(|result| (result.data, None))
+        let fetch = |beacon_node: eth2::BeaconNodeHttpClient| async move {
+            freshness.check(&self.slot_clock).map_err(record_failure)?;
+            let _timer = validator_metrics::start_timer_vec(
+                &validator_metrics::ATTESTATION_SERVICE_TIMES,
+                &[validator_metrics::AGGREGATES_HTTP_GET],
+            );
+            if fork_name == types::ForkName::Pq {
+                let result = beacon_node
+                    .wait_for_validator_pq_aggregate_at(
+                        attestation_data.slot,
+                        attestation_data.tree_hash_root(),
+                        committee_index,
+                        validator_duties
+                            .iter()
+                            .find(|duty| duty.is_aggregator())
+                            .and_then(|duty| duty.duty.aggregator_position)
+                            .ok_or_else(|| "Missing PQ aggregator position".to_string())?,
+                        validity
+                            .remaining(&self.slot_clock)
+                            .map_err(record_failure)?,
+                    )
+                    .await
+                    .map_err(|error| format!("Failed to fetch PQ aggregate: {error:?}"))?
+                    .ok_or_else(|| format!("No PQ aggregate available for {attestation_data:?}"))?;
+                let entry = result.data;
+                if result.version != fork_name
+                    || &entry.aggregate.data != attestation_data
+                    || entry.aggregate.get_committee_indices().as_slice() != [committee_index]
+                {
+                    return Err("Beacon node returned mismatched PQ aggregate".into());
                 }
-            })
-            .instrument(info_span!("fetch_aggregate_attestation"))
-            .await
-            .map_err(|error| match freshness.check(&self.slot_clock) {
-                Err(expired) => record_failure(expired),
-                Ok(()) => error.to_string(),
-            })?;
+                Ok((types::Attestation::Pq(entry.aggregate), Some(entry.proof)))
+            } else if fork_name.electra_enabled() {
+                beacon_node
+                    .get_validator_aggregate_attestation_v2(
+                        attestation_data.slot,
+                        attestation_data.tree_hash_root(),
+                        committee_index,
+                    )
+                    .await
+                    .map_err(|e| format!("Failed to produce an aggregate attestation: {:?}", e))?
+                    .ok_or_else(|| format!("No aggregate available for {:?}", attestation_data))
+                    .map(|result| (result.into_data(), None))
+            } else {
+                beacon_node
+                    .get_validator_aggregate_attestation_v1(
+                        attestation_data.slot,
+                        attestation_data.tree_hash_root(),
+                    )
+                    .await
+                    .map_err(|e| format!("Failed to produce an aggregate attestation: {:?}", e))?
+                    .ok_or_else(|| format!("No aggregate available for {:?}", attestation_data))
+                    .map(|result| (result.data, None))
+            }
+        };
+        let (aggregated_attestation, pq_proof) = async {
+            if is_pq {
+                freshness
+                    .wait(
+                        &self.slot_clock,
+                        self.beacon_nodes.first_success_parallel(fetch),
+                    )
+                    .await
+                    .map_err(record_failure)?
+            } else {
+                self.beacon_nodes.first_success(fetch).await
+            }
+            .map_err(|error| error.to_string())
+        }
+        .instrument(info_span!("fetch_aggregate_attestation"))
+        .await?;
 
         freshness.check(&self.slot_clock).map_err(record_failure)?;
         // Build the batch of aggregates to sign.

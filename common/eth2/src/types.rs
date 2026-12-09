@@ -1130,6 +1130,8 @@ pub struct ValidatorPayloadAttestationDataQuery {
 pub struct ValidatorAggregateAttestationQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregator_position: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_pq: Option<bool>,
     pub attestation_data_root: Hash256,
     pub slot: Slot,
     #[serde(skip_serializing_if = "Option::is_none")]

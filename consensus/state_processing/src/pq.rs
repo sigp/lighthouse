@@ -6,7 +6,8 @@ use pq_prover::{Proof, ProverBackend, ReferenceBackend, Statement};
 use safe_arith::{ArithError, SafeArith};
 use types::*;
 
-pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: u64 = 2;
+pub use types::consts::pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ;
+
 pub const VRF_TREE_DEPTH: usize = 31;
 pub const LEAF_OFFSET_BEACON_PROPOSER: u64 = 0;
 pub const LEAF_OFFSET_AGGREGATE_AND_PROOF: u64 = 1;

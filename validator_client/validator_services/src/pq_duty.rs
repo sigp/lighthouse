@@ -1,4 +1,4 @@
-//! Slot-end cancellation for local PQ duties, without changing legacy publication policy.
+//! Deadline cancellation for local PQ duties.
 use parking_lot::Mutex;
 use slot_clock::SlotClock;
 use std::future::Future;
@@ -58,6 +58,7 @@ impl PqDuty {
                 Error::ExpiredDuty {
                     slot: self.validity.map(DutyValidity::slot).unwrap_or_default(),
                     current_slot: clock.now().unwrap_or_default(),
+                    deadline: self.validity.and_then(|validity| validity.deadline(clock)),
                 }
             })
             .clone()
@@ -112,22 +113,12 @@ impl PqDuty {
     }
 }
 
-/// The existing validity policy abandons both signing and publication at the next slot.
-/// Recover its UTC bound from the same slot-clock anchor, never from the nominal publish target.
-/// If that mapping is unavailable, leave telemetry unfinished rather than inventing a deadline.
+/// Use the actual local admission deadline as the terminal point in measurement.
 pub(crate) fn terminal_reason<E>(
     error: &Error<E>,
-    clock: &impl SlotClock,
 ) -> Option<(&'static str, &'static str, Option<std::time::Duration>)> {
     Some(match error {
-        Error::ExpiredDuty { slot, .. } => {
-            let deadline = slot
-                .as_u64()
-                .checked_add(1)
-                .map(types::Slot::new)
-                .and_then(|next| clock.start_of(next))?;
-            ("missed_deadline", "deadline", Some(deadline))
-        }
+        Error::ExpiredDuty { deadline, .. } => ("missed_deadline", "deadline", Some((*deadline)?)),
         Error::GreaterThanCurrentSlot { .. } => ("cancelled", "other", None),
         _ => ("failed", "other", None),
     })
@@ -138,7 +129,7 @@ mod tests {
     use super::*;
     use slot_clock::ManualSlotClock;
     use std::time::Duration;
-    use types::Slot;
+    use types::{EthSpec, Slot};
 
     fn clock() -> ManualSlotClock {
         ManualSlotClock::new(Slot::new(0), Duration::ZERO, Duration::from_secs(12))
@@ -150,15 +141,16 @@ mod tests {
         let error: Error<()> = Error::ExpiredDuty {
             slot: Slot::new(2),
             current_slot: Slot::new(5),
+            deadline: DutyValidity::CurrentSlot(Slot::new(2)).deadline(&clock),
         };
-        let terminal = terminal_reason(&error, &clock).unwrap();
+        let terminal = terminal_reason(&error).unwrap();
         assert_eq!(
             terminal,
             ("missed_deadline", "deadline", Some(Duration::from_secs(36)))
         );
         // The error can be observed much later, but the original slot-end bound stays unchanged.
         clock.set_current_time(Duration::from_secs(120));
-        assert_eq!(terminal_reason(&error, &clock), Some(terminal));
+        assert_eq!(terminal_reason(&error), Some(terminal));
     }
 
     #[tokio::test]
@@ -176,6 +168,38 @@ mod tests {
         assert!(matches!(wait.await, Err(Error::ExpiredDuty { .. })));
         // Even if wall time stays behind the monotonic timeout, publication cannot restart.
         assert!(matches!(duty.check(&clock), Err(Error::ExpiredDuty { .. })));
+    }
+
+    #[tokio::test]
+    async fn committee_publication_allows_next_slot_until_the_explicit_deadline() {
+        let clock = clock();
+        let spec = types::MainnetEthSpec::default_spec();
+        let slot = Slot::new(2);
+        let validity = DutyValidity::pq_aggregate::<()>(slot, &spec, &clock).unwrap();
+        assert!(matches!(
+            validity.check::<()>(&clock),
+            Err(Error::GreaterThanCurrentSlot { .. })
+        ));
+        clock.set_current_time(Duration::from_secs(32));
+        let duty = PqDuty::new(true, validity, &clock, "aggregate");
+        let result = duty
+            .wait(&clock, async {
+                clock.set_current_time(Duration::from_secs(42));
+                "previous-slot proof"
+            })
+            .await;
+        assert_eq!(result.unwrap(), "previous-slot proof");
+        assert!(duty.check(&clock).is_ok());
+
+        clock.set_current_time(Duration::from_secs(45));
+        let expired = duty.check(&clock).unwrap_err();
+        assert_eq!(
+            terminal_reason(&expired),
+            Some(("missed_deadline", "deadline", Some(Duration::from_secs(45))))
+        );
+        assert!(
+            matches!(expired, Error::ExpiredDuty { slot: expired_slot, .. } if expired_slot == slot)
+        );
     }
 
     #[tokio::test]

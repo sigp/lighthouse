@@ -322,6 +322,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     fn expired_pq_duty(&self, validity: DutyValidity) -> Error {
         Error::ExpiredDuty {
             slot: validity.slot(),
+            deadline: validity.deadline(&self.slot_clock),
             current_slot: self
                 .slot_clock
                 .now()
@@ -1140,7 +1141,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 leaf,
                 message.signing_root(domain),
                 None,
-                DutyValidity::CurrentSlot(slot),
+                DutyValidity::pq_aggregate(slot, &self.spec, &self.slot_clock)?,
             )
             .await?;
         let AggregateAndProof::Pq(message) = message else {

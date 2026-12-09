@@ -20,8 +20,6 @@ use types::{
     Slot, XmssSignature,
 };
 
-const RETAIN_SLOTS: u64 = 3;
-
 type Key = (Slot, Hash256, u64);
 
 #[derive(Clone)]
@@ -33,21 +31,18 @@ pub(super) struct CommitteeInputs {
 }
 
 #[derive(Default)]
-pub(crate) struct SignaturePool<E: EthSpec> {
+pub(crate) struct SignaturePool {
     raw: BTreeMap<Key, Arc<CommitteeInputs>>,
     seen: BTreeSet<Key>,
-    proven: BTreeMap<(Key, u64), Arc<CompactIndexedAttestationPq<E>>>,
 }
 
-impl<E: EthSpec> SignaturePool<E> {
+impl SignaturePool {
     pub(crate) fn prune(&mut self, now: Slot) {
-        let earliest = now.saturating_sub(RETAIN_SLOTS - 1);
         self.raw.retain(|(slot, _, _), _| *slot >= now);
         self.seen.retain(|(slot, _, _)| *slot >= now);
-        self.proven.retain(|((slot, _, _), _), _| *slot >= earliest);
     }
 
-    pub(super) fn insert(
+    pub(super) fn insert<E: EthSpec>(
         &mut self,
         now: Slot,
         received_at: Duration,
@@ -159,7 +154,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let debug_window = self
             .config
             .pq_aggregate_all
-            .then(|| self.pq_committee_window(vote_slot))
+            .then(|| {
+                Some((
+                    self.pq_committee_window(vote_slot)?,
+                    self.pq_committee_publish_until(vote_slot)?,
+                ))
+            })
             .flatten();
         // Retain bounded current-slot inputs even before a local duty is discovered. A reorg
         // or delayed subscription can then use the correct pre-cutoff snapshot instead of
@@ -177,10 +177,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         provers
             .scheduler
             .accept_committee_input(now, vote_slot, committee, debug_window);
-        if let Some(priority) = self
-            .pq_signatures
-            .lock()
-            .insert(slot, now, attestation, bits)
+        if let Some(priority) =
+            self.pq_signatures
+                .lock()
+                .insert::<T::EthSpec>(slot, now, attestation, bits)
         {
             provers
                 .scheduler
@@ -203,6 +203,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         })
     }
 
+    pub(super) fn pq_committee_publish_until(&self, slot: Slot) -> Option<Duration> {
+        self.slot_clock
+            .start_of(slot)?
+            .checked_add(self.spec.get_pq_aggregate_publication_deadline())
+    }
+
     pub fn pq_aggregate(
         &self,
         slot: Slot,
@@ -210,11 +216,28 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         committee: u64,
         position: u64,
     ) -> Option<Arc<CompactIndexedAttestationPq<T::EthSpec>>> {
-        self.pq_signatures
-            .lock()
-            .proven
-            .get(&((slot, data_root, committee), position))
-            .cloned()
+        self.pq_provers.as_ref()?.scheduler.committee_result(
+            self.slot_clock.now_duration()?,
+            (slot, committee, position),
+            data_root,
+        )
+    }
+
+    pub async fn wait_for_pq_aggregate(
+        &self,
+        slot: Slot,
+        data_root: Hash256,
+        committee: u64,
+        position: u64,
+    ) {
+        if let Some(provers) = &self.pq_provers
+            && let Some(now) = self.slot_clock.now_duration()
+        {
+            provers
+                .scheduler
+                .wait_for_committee_result(now, (slot, committee, position), data_root)
+                .await;
+        }
     }
 
     pub(super) fn prove_pq_committee(
@@ -278,32 +301,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         };
         // Several local aggregators may have identical cutoff inputs. Reuse our own
         // completed proof, while keeping each position's independent broadcast time.
-        if let Some(key) = key {
-            let cached = self
-                .pq_signatures
-                .lock()
-                .proven
-                .range((key, 0)..=(key, u64::MAX))
-                .find(|(_, entry)| entry.statement == statement && entry.attestation == attestation)
-                .map(|(_, entry)| Arc::clone(entry));
-            if let Some(cached) = cached {
-                if provers.scheduler.committee_result_is_current(now, job) {
-                    self.pq_signatures
-                        .lock()
-                        .proven
-                        .insert((key, position), cached);
-                    trace.emit(
-                        "candidate_ready",
-                        "reused",
-                        now,
-                        || json!({"committee": committee, "aggregator_position": position}),
-                    );
-                    provers.scheduler.skip(job);
-                }
-                return Ok(());
-            }
+        let data_root = key.map(|(_, root, _)| root);
+        if let Some(data_root) = data_root
+            && provers.scheduler.reuse_committee_result(
+                now,
+                job,
+                data_root,
+                &attestation,
+                &statement,
+            )
+        {
+            trace.emit(
+                "candidate_ready",
+                "reused",
+                now,
+                || json!({"committee": committee, "aggregator_position": position}),
+            );
+            return Ok(());
         }
-        let Some(active) = provers.scheduler.start(now, job) else {
+        let Some(active) = provers.scheduler.start_committee(now, job, data_root) else {
             return Ok(());
         };
         trace.emit("experiment_selected", "selected", now, || {
@@ -344,19 +360,30 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let Some(now) = self.slot_clock.now_duration() else {
             return Ok(());
         };
-        if !provers.scheduler.committee_result_is_current(now, job) {
+        let discard = |now| {
+            let deadline = if job.experiment().is_some() {
+                self.pq_committee_window_at(slot, position)
+                    .map(|window| window.end)
+            } else {
+                self.pq_committee_publish_until(slot)
+            };
             if let Some(common) = &common {
-                let late = self
-                    .pq_committee_window_at(slot, position)
-                    .is_some_and(|window| now >= window.end);
+                let expired = deadline.is_some_and(|deadline| now >= deadline);
                 common.discard(
-                    if late { "discarded_late" } else { "cancelled" },
-                    if late { "deadline" } else { "reorg" },
+                    if expired {
+                        "discarded_late"
+                    } else {
+                        "cancelled"
+                    },
+                    if expired { "deadline" } else { "reorg" },
                 );
             }
             metrics::inc_counter(&metrics::PQ_PROOF_DEADLINE_MISSES);
             debug!(%slot, committee, "Discarded an expired or reassigned PQ committee proof");
             trace.emit("job_outcome", "expired_or_reassigned", now, || json!({}));
+        };
+        if !provers.scheduler.committee_result_is_current(now, job) {
+            discard(now);
             return Ok(());
         }
         if let Some(experiment) = job.experiment() {
@@ -421,37 +448,44 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 }
             })?,
         });
-        if self.op_pool.insert_pq_attestation(
-            slot.epoch(T::EthSpec::slots_per_epoch()),
+        let mut pool_changed = false;
+        let installed = provers.scheduler.save_committee_result(
+            || self.slot_clock.now_duration(),
+            job,
             Arc::clone(&aggregate),
-        ) {
+            || {
+                // Keep the scheduler lock ahead of the operation pool while installing. No
+                // operation pool guard is held when notifying the scheduler below.
+                pool_changed = self.op_pool.insert_pq_attestation(
+                    slot.epoch(T::EthSpec::slots_per_epoch()),
+                    Arc::clone(&aggregate),
+                );
+                if let Some(common) = &common
+                    && let Some(operation) = common.ready("committee")
+                {
+                    pq_measurement::duty::remember_result(&aggregate.proof, operation);
+                }
+            },
+        );
+        if !installed {
+            discard(self.slot_clock.now_duration().unwrap_or(now));
+            return Ok(());
+        }
+        if pool_changed {
             provers.scheduler.aggregate_changed();
         }
-        if let Some(key) = key {
-            let measured_proof = pq_measurement::global().map(|_| aggregate.proof.to_vec());
-            let publication_id = trace.detailed().then(|| proof_id(&aggregate.proof));
-            self.pq_signatures
-                .lock()
-                .proven
-                .insert((key, position), aggregate);
-            if let Some(common) = &common
-                && let Some(operation) = common.ready("committee")
-                && let Some(proof) = measured_proof
-            {
-                pq_measurement::duty::remember_result(&proof, operation);
-            }
-            trace.emit(
-                "candidate_ready",
-                "ready",
-                self.slot_clock.now_duration().unwrap_or(now),
-                || {
-                    json!({
-                        "committee": committee, "proof_id": publication_id,
-                        "verification_policy": "backend_claims",
-                    })
-                },
-            );
-        }
+        let publication_id = trace.detailed().then(|| proof_id(&aggregate.proof));
+        trace.emit(
+            "candidate_ready",
+            "ready",
+            self.slot_clock.now_duration().unwrap_or(now),
+            || {
+                json!({
+                    "committee": committee, "proof_id": publication_id,
+                    "verification_policy": "backend_claims",
+                })
+            },
+        );
         Ok(())
     }
 }
@@ -530,17 +564,17 @@ mod tests {
 
     #[test]
     fn staggered_cutoffs_keep_late_signatures_for_later_positions() {
-        let mut pool = SignaturePool::<Spec>::default();
+        let mut pool = SignaturePool::default();
         let slot = Slot::new(3);
         let mut bits = ProgressiveBitList::with_capacity(2);
         bits.set(0, true).unwrap();
         let first = attestation(slot, 123, Hash256::ZERO);
         assert_eq!(
-            pool.insert(slot, Duration::from_secs(4), &first, &bits),
+            pool.insert::<Spec>(slot, Duration::from_secs(4), &first, &bits),
             Some(1)
         );
         assert_eq!(
-            pool.insert(slot, Duration::from_secs(4), &first, &bits),
+            pool.insert::<Spec>(slot, Duration::from_secs(4), &first, &bits),
             None
         );
         let early = pool.best_at(slot, 0, Duration::from_secs(5)).unwrap().1;
@@ -548,7 +582,7 @@ mod tests {
         bits.set(1, true).unwrap();
         let late = attestation(slot, 124, Hash256::ZERO);
         assert_eq!(
-            pool.insert(slot, Duration::from_secs(6), &late, &bits),
+            pool.insert::<Spec>(slot, Duration::from_secs(6), &late, &bits),
             Some(2)
         );
         assert_eq!(early.signatures.len(), 1);
@@ -573,12 +607,12 @@ mod tests {
     #[test]
     fn late_and_reassigned_duties_use_only_their_cutoff_inputs() {
         use crate::pq::prover_scheduler::{ProverScheduler, Window};
-        let mut pool = SignaturePool::<Spec>::default();
+        let mut pool = SignaturePool::default();
         let scheduler = Arc::new(ProverScheduler::<Spec>::default());
         let slot = Slot::new(3);
         let mut bits = ProgressiveBitList::with_capacity(2);
         bits.set(0, true).unwrap();
-        pool.insert(
+        pool.insert::<Spec>(
             slot,
             Duration::from_millis(40_000),
             &attestation(slot, 0, Hash256::ZERO),
@@ -586,7 +620,7 @@ mod tests {
         );
         bits.set(0, false).unwrap();
         bits.set(1, true).unwrap();
-        pool.insert(
+        pool.insert::<Spec>(
             slot,
             Duration::from_millis(41_200),
             &attestation(slot, 1, Hash256::ZERO),
@@ -597,10 +631,14 @@ mod tests {
             Duration::from_millis(41_300),
             BTreeMap::from([(
                 (slot, 0, 0),
-                Window {
-                    start: Duration::from_millis(40_800),
-                    end: Duration::from_millis(43_200),
-                },
+                (
+                    Window {
+                        start: Duration::from_millis(40_800),
+                        end: Duration::from_millis(43_200),
+                    },
+                    Duration::from_millis(57_000),
+                    0,
+                ),
             )]),
             BTreeMap::new(),
             0,
@@ -615,15 +653,19 @@ mod tests {
             1
         );
         // A new head assigns position one. Its later cutoff admits the second signature.
-        scheduler.head_changed();
+        scheduler.head_changed(None);
         scheduler.replace(
             Duration::from_millis(41_500),
             BTreeMap::from([(
                 (slot, 0, 1),
-                Window {
-                    start: Duration::from_millis(41_400),
-                    end: Duration::from_millis(43_800),
-                },
+                (
+                    Window {
+                        start: Duration::from_millis(41_400),
+                        end: Duration::from_millis(43_800),
+                    },
+                    Duration::from_millis(57_000),
+                    0,
+                ),
             )]),
             BTreeMap::new(),
             1,
@@ -646,16 +688,163 @@ mod tests {
         assert!(pool.best_at(slot, 0, new.cutoff()).is_none());
     }
 
+    // The reference prover computes a real XMSS proof. Only its return time is controlled.
+    #[cfg(all(feature = "spec-minimal", not(debug_assertions)))]
+    #[tokio::test]
+    async fn committee_publication_accepts_authenticated_previous_slot_proof() {
+        use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType};
+        use pq_prover::{Error, Proof, ProverBackend, ReferenceBackend, Statement};
+        use slot_clock::ManualSlotClock;
+        use types::{
+            AggregateAndProof, AggregateAndProofPq, Attestation, Domain, ForkName, MinimalEthSpec,
+            SignedAggregateAndProof, SignedAggregateAndProofPq, SignedRoot,
+        };
+
+        struct DelayAfterProof {
+            clock: ManualSlotClock,
+            ready_at: Duration,
+        }
+        impl ProverBackend for DelayAfterProof {
+            fn name(&self) -> &'static str {
+                ReferenceBackend.name()
+            }
+            fn prove(
+                &self,
+                claims: &[Statement],
+                signatures: &[Vec<XmssSignature>],
+            ) -> Result<Proof, Error> {
+                let result = ReferenceBackend.prove(claims, signatures);
+                self.clock.set_current_time(self.ready_at);
+                result
+            }
+            fn merge(&self, children: &[(Vec<Statement>, Proof)]) -> Result<Proof, Error> {
+                ReferenceBackend.merge(children)
+            }
+            fn verify(&self, claims: &[Statement], proof: &Proof) -> Result<bool, Error> {
+                ReferenceBackend.verify(claims, proof)
+            }
+        }
+
+        type E = MinimalEthSpec;
+        let spec = Arc::new(ForkName::Pq.make_genesis_spec(E::default_spec()));
+        let mut harness = BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
+            .spec(Arc::clone(&spec))
+            .deterministic_keypairs(E::slots_per_epoch() as usize)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .build();
+        let slot = Slot::new(0);
+        let ready_at =
+            harness.chain.slot_clock.start_of(slot + 1).unwrap() + Duration::from_millis(100);
+        let clock = harness.chain.slot_clock.clone();
+        Arc::get_mut(&mut harness.chain)
+            .unwrap()
+            .pq_provers
+            .as_mut()
+            .unwrap()
+            .aggregate = Arc::new(DelayAfterProof { clock, ready_at });
+
+        let chain = &harness.chain;
+        let state = harness.get_current_state();
+        let committee = state.get_beacon_committee(slot, 0).unwrap();
+        let validator = committee
+            .committee
+            .iter()
+            .copied()
+            .find(|index| {
+                pq::aggregator_position(&state, slot, 0, *index as u64).unwrap() == Some(0)
+            })
+            .unwrap();
+        let Attestation::Pq(attestation) = chain.produce_unaggregated_attestation(slot, 0).unwrap()
+        else {
+            panic!("expected PQ aggregate data");
+        };
+        let index = committee.committee[0];
+        let statement =
+            pq::attestation_statement(&state, &attestation.data, &[index as u64], &spec).unwrap();
+        let single = SingleAttestationPq {
+            committee_index: 0,
+            attester_index: index as u64,
+            data: attestation.data,
+            signature: harness.sign_pq_test_message(
+                index,
+                statement.leaf_index,
+                Hash256::from(statement.message),
+            ),
+        };
+        let mut bits = attestation.aggregation_bits;
+        bits.set(0, true).unwrap();
+        let scheduler = &chain.pq_provers.as_ref().unwrap().scheduler;
+        let window = chain.pq_committee_window_at(slot, 0).unwrap();
+        let deadline = chain.pq_committee_publish_until(slot).unwrap();
+        let collected_at = window.start - Duration::from_millis(1);
+        scheduler.replace(
+            collected_at,
+            BTreeMap::from([((slot, 0, 0), (window, deadline, validator as u64))]),
+            BTreeMap::new(),
+            scheduler.head_revision(),
+        );
+        chain.slot_clock.set_current_time(collected_at);
+        chain.insert_pq_signature(&single, &bits);
+        chain.slot_clock.set_current_time(window.start);
+        let job = scheduler.next(window.start).unwrap();
+        let trace = chain.pq_measurement.job(job, window.start);
+        chain.prove_pq_committee(job, slot, 0, 0, &trace).unwrap();
+
+        assert_eq!(chain.slot_clock.now_duration(), Some(ready_at));
+        let root = single.data.tree_hash_root();
+        let result = chain.pq_aggregate(slot, root, 0, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &result,
+            &chain.pq_aggregate(slot, root, 0, 0).unwrap()
+        ));
+        assert!(chain.pq_aggregate(slot, root, 0, 1).is_none());
+        let message = AggregateAndProof::Pq(AggregateAndProofPq {
+            aggregator_index: validator as u64,
+            aggregate: result.attestation.clone(),
+            proof: result.proof.clone(),
+        });
+        let domain = spec.get_domain(
+            state.current_epoch(),
+            Domain::AggregateAndProof,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let signature = harness.sign_pq_test_message(
+            validator,
+            pq::slot_leaf_index(slot, pq::LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap(),
+            message.signing_root(domain),
+        );
+        let AggregateAndProof::Pq(message) = message else {
+            unreachable!()
+        };
+        let signed = SignedAggregateAndProof::Pq(SignedAggregateAndProofPq { message, signature });
+        let verified = chain
+            .verify_aggregated_attestation_for_gossip(&signed)
+            .unwrap();
+        chain.add_to_block_inclusion_pool(verified).unwrap();
+        assert_eq!(chain.op_pool.pq_attestation_candidates(slot).len(), 1);
+        assert!(matches!(
+            chain.verify_aggregated_attestation_for_gossip(&signed),
+            Err(
+                crate::attestation_verification::Error::AttestationSupersetKnown(_)
+                    | crate::attestation_verification::Error::AggregatorAlreadyKnown(_)
+            )
+        ));
+        chain.slot_clock.set_current_time(deadline);
+        assert!(chain.pq_aggregate(slot, root, 0, 0).is_none());
+    }
+
     #[test]
     fn raw_signatures_bound_distinct_data_per_slot() {
-        let mut pool = SignaturePool::<Spec>::default();
+        let mut pool = SignaturePool::default();
         let slot = Slot::new(3);
         let mut bits = ProgressiveBitList::with_capacity(1);
         bits.set(0, true).unwrap();
         let capacity = 4;
         for root in 0..=capacity {
             let hash = Hash256::with_last_byte(root as u8);
-            pool.insert(
+            pool.insert::<Spec>(
                 slot,
                 Duration::ZERO,
                 &attestation(slot, root as u64, hash),

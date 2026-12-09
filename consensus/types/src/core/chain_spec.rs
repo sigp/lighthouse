@@ -1113,6 +1113,21 @@ impl ChainSpec {
         self.pq_staggered_duration(self.aggregate_due_bps_pq, position)
     }
 
+    /// Local publication cutoff for a PQ aggregate, measured from its vote slot start.
+    ///
+    /// Leave the usual interval between the last staggered broadcast and the slot end
+    /// for dissemination and proposer preparation before the first eligible block.
+    pub fn get_pq_aggregate_publication_deadline(&self) -> Duration {
+        use crate::consts::pq::{AGGREGATORS_PER_COMMITTEE, MIN_ATTESTATION_INCLUSION_DELAY_PQ};
+
+        let slot_duration = self.get_slot_duration();
+        let latest_broadcast =
+            self.get_pq_aggregate_due(AGGREGATORS_PER_COMMITTEE.saturating_sub(1));
+        slot_duration
+            .saturating_mul(MIN_ATTESTATION_INCLUSION_DELAY_PQ.saturating_sub(1) as u32)
+            .saturating_add(latest_broadcast.min(slot_duration))
+    }
+
     fn pq_staggered_duration(&self, base: u64, position: u64) -> Duration {
         // Round each component separately, as specified by get_slot_component_duration_ms.
         let component = |bps: u64| {

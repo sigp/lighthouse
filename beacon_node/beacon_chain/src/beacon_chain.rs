@@ -423,7 +423,7 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     pub(crate) pq_provers: Option<crate::pq::Provers<T::EthSpec>>,
     pub(crate) pq_measurement: Arc<crate::pq::measurement::Measurement<T::EthSpec>>,
     pub(crate) pq_observer_merge: Option<Arc<crate::pq::observer_merge::ObserverMerge<T::EthSpec>>>,
-    pub(crate) pq_signatures: Mutex<crate::pq::signature_pool::SignaturePool<T::EthSpec>>,
+    pub(crate) pq_signatures: Mutex<crate::pq::signature_pool::SignaturePool>,
     pub(crate) pq_proposer_preferences:
         Mutex<HashMap<(Slot, Hash256), Arc<SignedProposerPreferencesPq>>>,
     /// Persistent storage for blocks, states, etc. Typically an on-disk store, such as LevelDB.

@@ -5,6 +5,7 @@ use super::{
     measurement::{self, Job},
 };
 use crate::{BeaconChain, BeaconChainTypes, metrics};
+use operation_pool::CompactIndexedAttestationPq;
 use parking_lot::Mutex;
 use pq_prover::Error;
 use serde_json::json;
@@ -15,9 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 use task_executor::ShutdownReason;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tracing::{debug, error, warn};
-use types::{EthSpec, Slot};
+use types::{AttestationPq, EthSpec, Hash256, Slot};
 
 const PROVER_LOST: ShutdownReason =
     ShutdownReason::Failure("PQ prover became unavailable while serving local validators");
@@ -130,10 +131,16 @@ impl Attempt {
     }
 }
 
-struct Committee {
+struct Committee<E: EthSpec> {
     window: Window,
+    // The admission window ends at the nominal due time. Only pending or completed work
+    // can outlive it and remain eligible until this wall-clock cutoff.
+    publish_until: Duration,
     generation: u64,
-    local: bool,
+    invalidated_at: u64,
+    validator: Option<u64>,
+    pending: Option<(Hash256, watch::Sender<()>)>,
+    ready: Option<(Hash256, Arc<CompactIndexedAttestationPq<E>>)>,
     experiment: Option<u64>,
     priority: usize,
     attempted: Option<Attempt>,
@@ -154,12 +161,14 @@ struct Proposal<E: EthSpec> {
     attempted: Option<Attempt>,
 }
 
-pub(super) type CommitteeDuties = BTreeMap<(Slot, u64, u64), Window>;
+type CommitteeKey = (Slot, u64, u64);
+pub(super) type CommitteeDuties = BTreeMap<CommitteeKey, (Window, Duration, u64)>;
+type CommitteeResult<E> = Arc<CompactIndexedAttestationPq<E>>;
 pub(super) type ProposalDuties = BTreeMap<Slot, (Window, Duration, u64)>;
 
 #[derive(Default)]
 struct Schedule<E: EthSpec> {
-    committees: BTreeMap<(Slot, u64, u64), Committee>,
+    committees: BTreeMap<CommitteeKey, Committee<E>>,
     proposals: BTreeMap<Slot, Proposal<E>>,
     snapshots: BTreeMap<Slot, (Duration, Option<Arc<PreparedAttestations<E>>>)>,
     fallbacks: BTreeMap<Slot, Duration>,
@@ -182,10 +191,12 @@ impl<E: EthSpec> Schedule<E> {
     fn expire(&mut self, now: Duration) {
         let count = self.committees.len() + self.proposals.len();
         self.committees.retain(|(slot, committee, position), duty| {
-            if now < duty.window.end {
+            if now < duty.window.end
+                || (now < duty.publish_until && (duty.pending.is_some() || duty.ready.is_some()))
+            {
                 true
             } else {
-                if duty.local && duty.experiment.is_none() && duty.attempted.is_none() {
+                if duty.validator.is_some() && duty.attempted.is_none() {
                     pq_measurement::duty::complete(
                         &pq_measurement::duty::committee_key(slot.as_u64(), *committee, *position),
                         "missed_deadline",
@@ -224,7 +235,8 @@ impl<E: EthSpec> Schedule<E> {
         self.expire(now);
         let previous = (self.generation, self.committees.len(), self.proposals.len());
         self.committees.retain(|key, old| {
-            if old.local && old.experiment.is_none() && !committees.contains_key(key) {
+            let next_validator = committees.get(key).map(|(_, _, validator)| *validator);
+            if old.validator.is_some() && old.validator != next_validator {
                 pq_measurement::duty::complete(
                     &pq_measurement::duty::committee_key(key.0.as_u64(), key.1, key.2),
                     "cancelled",
@@ -232,11 +244,7 @@ impl<E: EthSpec> Schedule<E> {
                     None,
                 );
             }
-            if old.experiment.is_some() {
-                !committees.contains_key(key)
-            } else {
-                !old.local || committees.contains_key(key)
-            }
+            old.validator == next_validator
         });
         self.proposals.retain(|slot, old| {
             if old.experiment.is_none()
@@ -259,23 +267,19 @@ impl<E: EthSpec> Schedule<E> {
                     .is_some_and(|(_, _, validator)| old.validator == Some(*validator))
             }
         });
-        for (key, window) in committees {
-            if now >= window.end {
-                continue;
-            }
-            if let Some(duty) = self.committees.get_mut(&key) {
-                if !duty.local {
-                    duty.local = true;
-                    self.reservation_revision += 1;
-                }
-            } else {
+        for (key, (window, publish_until, validator)) in committees {
+            if now < window.end && !self.committees.contains_key(&key) {
                 self.generation += 1;
                 self.committees.insert(
                     key,
                     Committee {
                         window,
+                        publish_until,
                         generation: self.generation,
-                        local: true,
+                        invalidated_at: self.head_revision,
+                        validator: Some(validator),
+                        pending: None,
+                        ready: None,
                         experiment: None,
                         priority: 0,
                         attempted: None,
@@ -372,6 +376,7 @@ impl<E: EthSpec> Schedule<E> {
                     let attempt = self.attempt(Work::Committee(slot, committee, position))?;
                     (now >= duty.window.start
                         && now < duty.window.end
+                        && duty.ready.is_none()
                         && duty.attempted != Some(attempt))
                     .then_some((
                         duty.window.end,
@@ -407,7 +412,7 @@ impl<E: EthSpec> Schedule<E> {
     fn next_reservation(&self, now: Duration) -> Option<Duration> {
         self.committees
             .values()
-            .filter(|duty| duty.local)
+            .filter(|duty| duty.validator.is_some() || duty.experiment.is_some())
             .map(|duty| duty.window.start)
             .chain(
                 self.proposals
@@ -484,9 +489,12 @@ impl<E: EthSpec> Schedule<E> {
     fn next_wake(&self, now: Duration) -> Option<Duration> {
         self.committees
             .values()
-            .map(|duty| duty.window)
-            .chain(self.proposals.values().map(|duty| duty.window))
-            .flat_map(|window| [window.start, window.end])
+            .flat_map(|duty| [duty.window.start, duty.window.end, duty.publish_until])
+            .chain(
+                self.proposals
+                    .values()
+                    .flat_map(|duty| [duty.window.start, duty.window.end]),
+            )
             .filter(|time| *time > now)
             .min()
     }
@@ -526,8 +534,19 @@ impl<E: EthSpec> ProverScheduler<E> {
         self.schedule.lock().unavailable
     }
 
-    pub(crate) fn head_changed(&self) {
-        self.schedule.lock().head_revision += 1;
+    /// Preserve duties earlier than the updated head on the same chain. Reorgs and changes
+    /// to a duty's voting head revoke results and wake any requests waiting for them.
+    pub(crate) fn head_changed(&self, unchanged_before: Option<Slot>) {
+        let mut schedule = self.schedule.lock();
+        schedule.head_revision += 1;
+        let revision = schedule.head_revision;
+        for (&(slot, _, _), duty) in &mut schedule.committees {
+            if unchanged_before.is_none_or(|new_slot| slot >= new_slot) {
+                duty.invalidated_at = revision;
+                duty.pending = None;
+                duty.ready = None;
+            }
+        }
         self.changed.notify_one();
     }
 
@@ -546,22 +565,27 @@ impl<E: EthSpec> ProverScheduler<E> {
         now: Duration,
         slot: Slot,
         committee: u64,
-        debug_window: Option<Window>,
+        debug_window: Option<(Window, Duration)>,
     ) -> bool {
         let mut schedule = self.schedule.lock();
         let key = (slot, committee, 0);
-        if let Some(window) = debug_window
+        if let Some((window, publish_until)) = debug_window
             && now < window.start
             && !schedule.committees.contains_key(&key)
         {
             schedule.generation += 1;
             let generation = schedule.generation;
+            let invalidated_at = schedule.head_revision;
             schedule.committees.insert(
                 key,
                 Committee {
                     window,
+                    publish_until,
                     generation,
-                    local: false,
+                    invalidated_at,
+                    validator: None,
+                    pending: None,
+                    ready: None,
                     experiment: None,
                     priority: 0,
                     attempted: None,
@@ -624,7 +648,14 @@ impl<E: EthSpec> ProverScheduler<E> {
     fn task_finished(&self, job: Attempt) {
         let mut schedule = self.schedule.lock();
         match job.work {
-            Work::Committee(..) => schedule.preparing_committee = false,
+            Work::Committee(slot, committee, position) => {
+                schedule.preparing_committee = false;
+                if let Some(duty) = schedule.committees.get_mut(&(slot, committee, position))
+                    && duty.attempted == Some(job)
+                {
+                    duty.pending = None;
+                }
+            }
             Work::Initial(_) | Work::Improvement(_) => schedule.preparing_proposal = false,
             Work::Fallback(_) => {}
         }
@@ -771,8 +802,12 @@ impl<E: EthSpec> ProverScheduler<E> {
                 (key.0, key.1, 0),
                 Committee {
                     window,
+                    publish_until: window.end,
                     generation,
-                    local: true,
+                    invalidated_at: 0,
+                    validator: None,
+                    pending: None,
+                    ready: None,
                     experiment: Some(id),
                     priority: 0,
                     attempted: None,
@@ -890,6 +925,24 @@ impl<E: EthSpec> ProverScheduler<E> {
     }
 
     pub(super) fn start(self: &Arc<Self>, now: Duration, job: Attempt) -> Option<Active<E>> {
+        self.start_job(now, job, None)
+    }
+
+    pub(super) fn start_committee(
+        self: &Arc<Self>,
+        now: Duration,
+        job: Attempt,
+        data_root: Option<Hash256>,
+    ) -> Option<Active<E>> {
+        self.start_job(now, job, data_root)
+    }
+
+    fn start_job(
+        self: &Arc<Self>,
+        now: Duration,
+        job: Attempt,
+        data_root: Option<Hash256>,
+    ) -> Option<Active<E>> {
         let mut schedule = self.schedule.lock();
         let next = schedule.next(now)?;
         // New aggregates do not invalidate a checked proposal batch. Use the latest
@@ -940,6 +993,12 @@ impl<E: EthSpec> ProverScheduler<E> {
         }
         schedule.active = Some(job.work);
         schedule.mark_attempt(job);
+        if let Work::Committee(slot, committee, position) = job.work
+            && let Some(root) = data_root
+            && let Some(duty) = schedule.committees.get_mut(&(slot, committee, position))
+        {
+            duty.pending = Some((root, watch::channel(()).0));
+        }
         debug!(work = ?job.work, ?reserve_delay, "Starting scheduled PQ proving work");
         Some(Active {
             scheduler: Arc::clone(self),
@@ -989,11 +1048,118 @@ impl<E: EthSpec> ProverScheduler<E> {
             return false;
         };
         let schedule = self.schedule.lock();
-        schedule.head_revision == job.head_revision
-            && schedule
-                .committees
-                .get(&(slot, committee, position))
-                .is_some_and(|duty| duty.generation == job.generation && now < duty.window.end)
+        schedule
+            .committees
+            .get(&(slot, committee, position))
+            .is_some_and(|duty| {
+                !schedule.stopped
+                    && (job.experiment.is_none() || schedule.head_revision == job.head_revision)
+                    && duty.generation == job.generation
+                    && duty.invalidated_at <= job.head_revision
+                    && now < duty.publish_until
+            })
+    }
+
+    pub(super) fn reuse_committee_result(
+        &self,
+        now: Duration,
+        job: Attempt,
+        data_root: Hash256,
+        attestation: &AttestationPq<E>,
+        statement: &pq_prover::Statement,
+    ) -> bool {
+        let Work::Committee(slot, committee, position) = job.work else {
+            return false;
+        };
+        let mut schedule = self.schedule.lock();
+        if schedule.next(now) != Some(job) {
+            return false;
+        }
+        let cached = schedule
+            .committees
+            .range((slot, committee, 0)..=(slot, committee, u64::MAX))
+            .filter_map(|(_, duty)| duty.ready.as_ref())
+            .find(|(root, result)| {
+                *root == data_root
+                    && result.statement == *statement
+                    && result.attestation == *attestation
+            })
+            .cloned();
+        let Some(cached) = cached else {
+            return false;
+        };
+        let Some(duty) = schedule.committees.get_mut(&(slot, committee, position)) else {
+            return false;
+        };
+        duty.ready = Some(cached);
+        duty.attempted = Some(job);
+        schedule.reservation_revision += 1;
+        true
+    }
+
+    pub(super) fn save_committee_result(
+        &self,
+        clock: impl FnOnce() -> Option<Duration>,
+        job: Attempt,
+        result: CommitteeResult<E>,
+        install: impl FnOnce(),
+    ) -> bool {
+        let Work::Committee(slot, committee, position) = job.work else {
+            return false;
+        };
+        let mut schedule = self.schedule.lock();
+        if schedule.stopped {
+            return false;
+        }
+        let Some(duty) = schedule.committees.get_mut(&(slot, committee, position)) else {
+            return false;
+        };
+        if duty.attempted != Some(job)
+            || duty.invalidated_at > job.head_revision
+            || clock().is_none_or(|now| now >= duty.publish_until)
+        {
+            return false;
+        }
+        let Some((root, pending)) = duty.pending.take() else {
+            return false;
+        };
+        duty.ready = Some((root, result));
+        install();
+        drop(pending);
+        true
+    }
+
+    pub(super) fn committee_result(
+        &self,
+        now: Duration,
+        key: CommitteeKey,
+        data_root: Hash256,
+    ) -> Option<CommitteeResult<E>> {
+        let schedule = self.schedule.lock();
+        let duty = schedule.committees.get(&key)?;
+        let (root, result) = duty.ready.as_ref()?;
+        (!schedule.stopped && now < duty.publish_until && *root == data_root)
+            .then(|| Arc::clone(result))
+    }
+
+    pub(super) async fn wait_for_committee_result(
+        &self,
+        now: Duration,
+        key: CommitteeKey,
+        data_root: Hash256,
+    ) {
+        let pending = {
+            let schedule = self.schedule.lock();
+            schedule.committees.get(&key).and_then(|duty| {
+                let (root, pending) = duty.pending.as_ref()?;
+                (!schedule.stopped && now < duty.publish_until && *root == data_root)
+                    .then(|| (pending.subscribe(), duty.publish_until - now))
+            })
+        };
+        if let Some((mut pending, remaining)) = pending {
+            // The sender is dropped after installation, invalidation or worker failure.
+            let _ = tokio::time::timeout(remaining, pending.changed()).await;
+        }
     }
 
     pub(super) fn improvement_can_merge(&self, now: Duration, job: Attempt) -> bool {
@@ -1187,7 +1353,7 @@ mod tests {
 
     fn committee(committee: u64) -> CommitteeDuties {
         let window = committee_window(seconds(12), seconds(3), seconds(6));
-        BTreeMap::from([((Slot::new(1), committee, 0), window)])
+        BTreeMap::from([((Slot::new(1), committee, 0), (window, seconds(33), 0))])
     }
 
     fn candidate(
@@ -1202,6 +1368,133 @@ mod tests {
             single_committee,
             standalone: true,
         })
+    }
+
+    fn committee_candidate(slot: Slot) -> CommitteeResult<MinimalEthSpec> {
+        Arc::new(CompactIndexedAttestationPq {
+            attestation: AttestationPq {
+                data: types::AttestationData {
+                    slot,
+                    ..Default::default()
+                },
+                committee_bits: Default::default(),
+                aggregation_bits: ssz::ProgressiveBitList::with_capacity(1),
+            },
+            attesting_indices: vec![0],
+            statement: pq_prover::Statement {
+                pubkeys: vec![],
+                message: [0; 32],
+                leaf_index: 0,
+            },
+            proof: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn committee_publication_wait_tracks_exact_inflight_job() {
+        let scheduler = Arc::new(Scheduler::default());
+        let slot = Slot::new(1);
+        let key = (slot, 0, 0);
+        let cutoff = Duration::from_millis(16_500);
+        let nominal_due = seconds(18);
+        let expiry = seconds(33);
+        let root = Hash256::with_last_byte(1);
+        scheduler.replace(seconds(12), committee(0), BTreeMap::new(), 0);
+        let job = scheduler.next(cutoff).unwrap();
+        let active = scheduler.start_committee(cutoff, job, Some(root)).unwrap();
+
+        let wait = scheduler.wait_for_committee_result(nominal_due, key, root);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        for (key, query_root) in [(key, Hash256::ZERO), ((slot, 0, 1), root)] {
+            let unmatched = scheduler.wait_for_committee_result(nominal_due, key, query_root);
+            tokio::pin!(unmatched);
+            assert!(futures::poll!(&mut unmatched).is_ready());
+        }
+
+        // A normal head advance and its duty refresh retain the exact source-slot duty.
+        let late = seconds(26);
+        scheduler.head_changed(Some(Slot::new(2)));
+        scheduler.replace(late, committee(0), BTreeMap::new(), 1);
+        let result = committee_candidate(slot);
+        active.complete(&Ok(Proof::default()), late - cutoff);
+        assert!(scheduler.next(late).is_none());
+        assert!(scheduler.save_committee_result(|| Some(late), job, Arc::clone(&result), || {}));
+        wait.await;
+        for _ in 0..2 {
+            let cached = scheduler.committee_result(late, key, root).unwrap();
+            assert!(Arc::ptr_eq(&cached, &result));
+        }
+        assert!(scheduler.committee_result(expiry, key, root).is_none());
+        scheduler.next(expiry);
+        assert!(scheduler.schedule.lock().committees.is_empty());
+    }
+
+    #[tokio::test]
+    async fn committee_publication_rejects_reorg_reassignment_and_expiry() {
+        let slot = Slot::new(1);
+        let key = (slot, 0, 0);
+        let root = Hash256::with_last_byte(1);
+        for revoke in ["reorg", "same_slot_head", "reassignment", "expiry"] {
+            let scheduler = Arc::new(Scheduler::default());
+            scheduler.replace(seconds(12), committee(0), BTreeMap::new(), 0);
+            let job = scheduler.next(seconds(17)).unwrap();
+            let active = scheduler
+                .start_committee(seconds(17), job, Some(root))
+                .unwrap();
+            let wait = scheduler.wait_for_committee_result(seconds(18), key, root);
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            let now = match revoke {
+                "reorg" => {
+                    scheduler.head_changed(None);
+                    seconds(20)
+                }
+                "same_slot_head" => {
+                    scheduler.head_changed(Some(slot));
+                    seconds(20)
+                }
+                "reassignment" => {
+                    let mut new = committee(0);
+                    new.get_mut(&key).unwrap().2 = 1;
+                    scheduler.replace(seconds(17), new, BTreeMap::new(), 0);
+                    seconds(20)
+                }
+                _ => seconds(33),
+            };
+            active.complete(&Ok(Proof::default()), seconds(1));
+            assert!(!scheduler.save_committee_result(
+                || Some(now),
+                job,
+                committee_candidate(slot),
+                || panic!("revoked result was installed"),
+            ));
+            assert!(scheduler.committee_result(now, key, root).is_none());
+            scheduler.next(now);
+            assert!(futures::poll!(&mut wait).is_ready(), "{revoke}");
+        }
+    }
+
+    #[test]
+    fn committee_publication_serves_on_time_results_without_waiting() {
+        let scheduler = Arc::new(Scheduler::default());
+        let slot = Slot::new(1);
+        let key = (slot, 0, 0);
+        let root = Hash256::with_last_byte(1);
+        scheduler.replace(seconds(12), committee(0), BTreeMap::new(), 0);
+        let now = seconds(17);
+        let job = scheduler.next(now).unwrap();
+        let active = scheduler.start_committee(now, job, Some(root)).unwrap();
+        active.complete(&Ok(Proof::default()), Duration::from_millis(100));
+        assert!(scheduler.save_committee_result(
+            || Some(now),
+            job,
+            committee_candidate(slot),
+            || {}
+        ));
+        assert!(scheduler.committee_result(now, key, root).is_some());
+        scheduler.head_changed(None);
+        assert!(scheduler.committee_result(now, key, root).is_none());
     }
 
     #[test]
@@ -1258,17 +1551,25 @@ mod tests {
             BTreeMap::from([
                 (
                     (slot, 0, 0),
-                    Window {
-                        start: Duration::from_millis(16_800),
-                        end: Duration::from_millis(19_200),
-                    },
+                    (
+                        Window {
+                            start: Duration::from_millis(16_800),
+                            end: Duration::from_millis(19_200),
+                        },
+                        seconds(33),
+                        0,
+                    ),
                 ),
                 (
                     (slot, 0, 1),
-                    Window {
-                        start: Duration::from_millis(17_400),
-                        end: Duration::from_millis(19_800),
-                    },
+                    (
+                        Window {
+                            start: Duration::from_millis(17_400),
+                            end: Duration::from_millis(19_800),
+                        },
+                        seconds(33),
+                        0,
+                    ),
                 ),
             ]),
             BTreeMap::new(),
@@ -1380,7 +1681,7 @@ mod tests {
         let old = scheduler.next(cutoff).unwrap();
         assert_eq!(old.work(), Work::Committee(Slot::new(1), 0, 0));
         assert!(scheduler.committee_result_is_current(cutoff, old));
-        scheduler.head_changed();
+        scheduler.head_changed(None);
         assert!(!scheduler.committee_result_is_current(cutoff, old));
         assert!(scheduler.start(cutoff, old).is_none());
         scheduler.replace(seconds(17), committee(0), proposal(), 0);

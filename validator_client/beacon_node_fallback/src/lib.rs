@@ -15,7 +15,7 @@ use beacon_node_health::{
 };
 use clap::ValueEnum;
 use eth2::{BeaconNodeHttpClient, Timeouts};
-use futures::future;
+use futures::{StreamExt, future, stream::FuturesUnordered};
 use sensitive_url::SensitiveUrl;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use slot_clock::SlotClock;
@@ -766,6 +766,30 @@ impl<T: SlotClock> BeaconNodeFallback<T> {
         }
 
         // No candidates returned successfully.
+        Err(Errors(errors))
+    }
+
+    /// Query all candidates concurrently. Use for read-only requests that may wait on a
+    /// specific beacon node, so its pending work cannot hide another node's ready response.
+    pub async fn first_success_parallel<F, O, Err, R>(&self, func: F) -> Result<O, Errors<Err>>
+    where
+        F: Fn(BeaconNodeHttpClient) -> R,
+        R: Future<Output = Result<O, Err>>,
+        Err: Debug,
+    {
+        let mut requests = FuturesUnordered::new();
+        let candidates = self.candidates.read().await;
+        for candidate in candidates.iter() {
+            requests.push(Self::run_on_candidate(candidate.beacon_node.clone(), &func));
+        }
+        drop(candidates);
+        let mut errors = vec![];
+        while let Some(result) = requests.next().await {
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => errors.push(error),
+            }
+        }
         Err(Errors(errors))
     }
 

@@ -43,6 +43,8 @@ pub mod gloas {
     pub const NUM_BLOCK_TIMELINESS_DEADLINES: usize = 2;
 }
 pub mod pq {
+    pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: u64 = 2;
+
     /// The number of aggregators sampled for each beacon committee.
     pub const AGGREGATORS_PER_COMMITTEE: u64 = 1 << 2;
 
