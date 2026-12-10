@@ -26,6 +26,10 @@ use crate::{
     validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache},
 };
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
+use state_processing::per_block_processing::{
+    signature_sets::Error as SignatureSetError,
+    xmss_signature_sets::execution_payload_envelope_xmss_signature_set,
+};
 
 /// Bundles only the dependencies needed for gossip verification of execution payload envelopes,
 /// decoupling `GossipVerifiedEnvelope::new` from the full `BeaconChain`.
@@ -455,14 +459,6 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             .current_epoch_shuffling_id
             .shuffling_decision_block;
 
-        // A Pq envelope carries an XMSS signature, which this function does not verify.
-        let SignedExecutionPayloadEnvelope::Gloas(signed_envelope_gloas) = signed_envelope.as_ref()
-        else {
-            return Err(EnvelopeError::PqNotImplemented(
-                "Pq envelope signature verification".to_owned(),
-            ));
-        };
-
         let (signature_is_valid, opt_snapshot) = if builder_index == BUILDER_INDEX_SELF_BUILD {
             // Fast path: self-built envelopes can be verified without loading the state.
             let mut opt_snapshot = None;
@@ -497,18 +493,37 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 });
             }
 
-            let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
-            let pubkey = pubkeys
-                .get(block.message().proposer_index() as usize)
-                .ok_or_else(|| EnvelopeError::UnknownValidator {
-                    proposer_index: block.message().proposer_index(),
-                })?;
-            let is_valid = signed_envelope_gloas.verify_signature(
-                &pubkey,
-                &fork,
-                ctx.genesis_validators_root,
-                ctx.spec,
-            );
+            let proposer_index = block.message().proposer_index();
+            let is_valid = match signed_envelope.as_ref() {
+                SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                    let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
+                    let pubkey = pubkeys
+                        .get(proposer_index as usize)
+                        .ok_or(EnvelopeError::UnknownValidator { proposer_index })?;
+                    signed_envelope.verify_signature(
+                        &pubkey,
+                        &fork,
+                        ctx.genesis_validators_root,
+                        ctx.spec,
+                    )
+                }
+                // [Modified in Pq] The envelope carries the XMSS signature of the proposer,
+                // checked against the key that it registered, as the head state has it.
+                SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
+                    let head = ctx.canonical_head.cached_head();
+                    let head_state = &head.snapshot.beacon_state;
+                    if proposer_index as usize >= head_state.validators().len() {
+                        return Err(EnvelopeError::UnknownValidator { proposer_index });
+                    }
+                    let pubkey = head_state.get_validator_xmss_pubkey(proposer_index as usize)?;
+                    signed_envelope.verify_signature(
+                        &pubkey,
+                        &fork,
+                        ctx.genesis_validators_root,
+                        ctx.spec,
+                    )
+                }
+            };
             (is_valid, opt_snapshot)
         } else {
             // TODO(gloas) if we implement a builder pubkey cache, we'll need to use it here.
@@ -518,8 +533,24 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 proto_block.state_root,
                 ctx.store,
             )?;
-            let is_valid =
-                signed_envelope_gloas.verify_signature_with_state(&snapshot.pre_state, ctx.spec)?;
+            let is_valid = match signed_envelope.as_ref() {
+                SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                    signed_envelope.verify_signature_with_state(&snapshot.pre_state, ctx.spec)?
+                }
+                // [Modified in Pq] The XMSS signature of the builder, checked against the key
+                // that it registered. A builder that did not register has the zero key.
+                SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
+                    match execution_payload_envelope_xmss_signature_set(
+                        &snapshot.pre_state,
+                        signed_envelope,
+                        ctx.spec,
+                    ) {
+                        Ok(signature_set) => signature_set.verify(),
+                        Err(SignatureSetError::BeaconStateError(e)) => return Err(e.into()),
+                        Err(_) => false,
+                    }
+                }
+            };
             (is_valid, Some(Box::new(snapshot)))
         };
 

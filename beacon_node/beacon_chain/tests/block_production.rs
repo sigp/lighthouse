@@ -279,7 +279,8 @@ impl BuilderOnlyProposer {
                 None,
                 slot,
                 self.harness
-                    .sign_randao_reveal(&self.state, proposer_index, slot),
+                    .sign_randao_reveal(&self.state, proposer_index, slot)
+                    .into(),
                 GraffitiSettings::new(None, Some(GraffitiPolicy::PreserveUserGraffiti)),
                 ProduceBlockVerification::VerifyRandao,
                 BuilderConfig::empty(),

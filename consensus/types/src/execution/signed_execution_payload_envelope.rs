@@ -2,9 +2,11 @@ use crate::{
     Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
     ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
     ExecutionPayloadEnvelopePq, ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsPq, Fork, ForkName,
-    ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
-    Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD, pq::XmssSignature,
+    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsPq, ExecutionRequestsRef, Fork,
+    ForkName, ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals,
+    SignedRoot, Slot, Uint256,
+    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    pq::{XmssPublicKey, XmssSignature, xmss_verify},
 };
 use bls::{PublicKey, Signature};
 use context_deserialize::{ContextDeserialize, context_deserialize};
@@ -290,6 +292,38 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopePq<E> {
     pub fn epoch(&self) -> Epoch {
         self.slot().epoch(E::slots_per_epoch())
     }
+
+    /// The root that the builder of the envelope, or the proposer of a self-built one, signs.
+    pub fn signing_root(
+        &self,
+        fork: &Fork,
+        genesis_validators_root: Hash256,
+        spec: &ChainSpec,
+    ) -> Hash256 {
+        let domain = spec.get_domain(
+            self.epoch(),
+            Domain::BeaconBuilder,
+            fork,
+            genesis_validators_root,
+        );
+        self.message.signing_root(domain)
+    }
+
+    /// Verify `self.signature` against the XMSS public key that the builder, or the proposer
+    /// of a self-built envelope, registered, at a leaf that is not reserved.
+    pub fn verify_signature(
+        &self,
+        pubkey: &XmssPublicKey,
+        fork: &Fork,
+        genesis_validators_root: Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
+        xmss_verify(
+            pubkey,
+            self.signing_root(fork, genesis_validators_root, spec),
+            &self.signature,
+        )
+    }
 }
 
 /// The fixed fields of a Gloas execution payload.
@@ -497,6 +531,14 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
+    /// The execution requests of the payload, of the type of the fork of the envelope.
+    pub fn execution_requests(&self) -> ExecutionRequestsRef<'_, E> {
+        match self {
+            Self::Gloas(summary) => ExecutionRequestsRef::Gloas(&summary.execution_requests),
+            Self::Pq(summary) => ExecutionRequestsRef::Pq(&summary.execution_requests),
+        }
+    }
+
     pub fn block_hash(&self) -> ExecutionBlockHash {
         self.payload_header().block_hash
     }

@@ -345,6 +345,9 @@ pub enum BlockProductionError {
     GloasNotImplemented(String),
     // TODO(heze): Remove this once Heze is implemented
     HezeNotImplemented(String),
+    /// The RANDAO reveal supplied for a block is not of the kind of the named fork of the
+    /// block: a BLS signature before Pq, a VRF proof from Pq on.
+    IncorrectRandaoReveal(ForkName),
     PqNotImplemented(String),
 }
 

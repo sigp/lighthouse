@@ -1,7 +1,49 @@
+use bls::Signature;
 use ssz_types::VariableList;
 use xmss::{XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, XmssSignature};
 
-use crate::core::{EthSpec, Hash256, consts::pq::XMSS_RESERVED_LEAVES};
+use crate::{
+    core::{EthSpec, Hash256, consts::pq::XMSS_RESERVED_LEAVES},
+    pq::VrfProof,
+};
+
+/// The RANDAO reveal that a proposer supplies for its block: a BLS signature of the epoch
+/// before Pq, its VRF proof for the slot from Pq on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RandaoReveal {
+    Signature(Signature),
+    VrfProof(VrfProof),
+}
+
+impl From<Signature> for RandaoReveal {
+    fn from(signature: Signature) -> Self {
+        Self::Signature(signature)
+    }
+}
+
+impl From<VrfProof> for RandaoReveal {
+    fn from(proof: VrfProof) -> Self {
+        Self::VrfProof(proof)
+    }
+}
+
+impl RandaoReveal {
+    /// The BLS signature, if this is the reveal of a block from before Pq.
+    pub fn into_signature(self) -> Option<Signature> {
+        match self {
+            Self::Signature(signature) => Some(signature),
+            Self::VrfProof(_) => None,
+        }
+    }
+
+    /// The VRF proof, if this is the reveal of a Pq block.
+    pub fn into_vrf_proof(self) -> Option<VrfProof> {
+        match self {
+            Self::Signature(_) => None,
+            Self::VrfProof(proof) => Some(proof),
+        }
+    }
+}
 
 /// The XMSS signatures of the participants of an attestation, concatenated in the order of
 /// their validator indices (the spec's `XMSSSignatures`).

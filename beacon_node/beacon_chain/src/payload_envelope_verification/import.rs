@@ -9,7 +9,7 @@ use state_processing::{VerifySignatures, envelope_processing::verify_execution_p
 use store::StoreOp;
 use tracing::{debug, error, info, info_span, instrument, warn};
 use types::{
-    BlockImportSource, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
+    BlockImportSource, ExecutionPayloadBid, Hash256, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope,
 };
 
@@ -62,10 +62,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .block
                 .message()
                 .body()
-                .signed_execution_payload_bid()?
+                .execution_payload_bid()?
                 .clone(),
         );
-        let builder_index = bid.message.builder_index;
+        let builder_index = bid.builder_index;
 
         // Set observed time if not already set. Usually this should be set by gossip or RPC,
         // but just in case we set it again here (useful for tests).
@@ -173,7 +173,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     async fn check_envelope_availability_and_import(
         self: &Arc<Self>,
         envelope: AvailabilityPendingExecutedEnvelope<T::EthSpec>,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         let slot = envelope.envelope.slot();
         let availability = self

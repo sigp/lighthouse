@@ -137,7 +137,7 @@ use state_processing::{
     epoch_cache::initialize_epoch_cache,
     per_block_processing,
     per_block_processing::{
-        VerifySignatures, apply_parent_execution_payload, errors::AttestationValidationError,
+        VerifySignatures, apply_parent_execution_requests, errors::AttestationValidationError,
         get_expected_withdrawals, verify_attestation_for_block_inclusion,
     },
     per_slot_processing,
@@ -3744,7 +3744,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .any(|c| matches!(c.as_ref(), DataColumnSidecar::Gloas(_)))
         {
             let bid = self.get_or_load_gloas_payload_bid(block_root).await?;
-            let block_slot = bid.message.slot;
+            let block_slot = bid.slot;
             if let Some(column) = custody_columns.iter().find(|c| c.slot() != block_slot) {
                 return Err(BlockError::DataColumnSlotMismatch {
                     column_index: *column.index(),
@@ -4283,7 +4283,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         slot: Slot,
         block_root: Hash256,
         custody_columns: DataColumnSidecarList<T::EthSpec>,
-        bid: Option<Arc<SignedExecutionPayloadBid<T::EthSpec>>>,
+        bid: Option<Arc<ExecutionPayloadBid<T::EthSpec>>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         // TODO(gloas) ensure that this check is no longer relevant post gloas
         self.check_data_column_sidecar_header_signature_and_slashability(
@@ -4325,7 +4325,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub(crate) async fn get_or_load_gloas_payload_bid(
         self: &Arc<Self>,
         block_root: Hash256,
-    ) -> Result<Arc<SignedExecutionPayloadBid<T::EthSpec>>, BlockError> {
+    ) -> Result<Arc<ExecutionPayloadBid<T::EthSpec>>, BlockError> {
         if let Some(bid) = self.pending_payload_cache.get_bid(&block_root) {
             return Ok(bid);
         }
@@ -5272,22 +5272,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         Ok(())
     }
 
-    /// Returns `BlockProductionError::PqNotImplemented` for a slot of the Pq fork.
-    ///
-    /// Producing a Pq block takes a VRF proof as its RANDAO reveal, Pq operations, a Pq payload
-    /// bid and the Pq state transition, none of which block production implements.
-    pub(crate) fn ensure_block_production_implemented(
-        &self,
-        slot: Slot,
-    ) -> Result<(), BlockProductionError> {
-        if self.spec.fork_name_at_slot::<T::EthSpec>(slot).pq_enabled() {
-            return Err(BlockProductionError::PqNotImplemented(
-                "block production at the Pq fork".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
     pub async fn produce_block_with_verification(
         self: &Arc<Self>,
         randao_reveal: Signature,
@@ -5297,8 +5281,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         builder_boost_factor: Option<u64>,
         block_production_version: BlockProductionVersion,
     ) -> Result<BeaconBlockResponseWrapper<T::EthSpec>, BlockProductionError> {
-        self.ensure_block_production_implemented(slot)?;
-
         metrics::inc_counter(&metrics::BLOCK_PRODUCTION_REQUESTS);
         let _complete_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_TIMES);
         // Part 1/2 (blocking)
@@ -5518,37 +5500,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // For Gloas, when the head payload is Full, we need to apply the parent's
         // execution requests to the state to get the correct withdrawals.
         if parent_payload_status == Some(fork_choice::PayloadStatus::Full) {
-            // Applying the registration, preregistration and voluntary exit requests of a Pq
-            // envelope is not implemented.
-            let gloas_execution_requests =
-                |summary: &SignedExecutionPayloadEnvelopeSummary<T::EthSpec>| {
-                    summary.execution_requests_gloas().cloned().map_err(|_| {
-                        Error::PqNotImplemented(
-                            "applying the execution requests of a Pq parent envelope".to_owned(),
-                        )
-                    })
-                };
-            let cached_execution_requests = if parent_block_root == head_block_root {
-                cached_head
-                    .snapshot
-                    .execution_envelope
-                    .as_deref()
-                    .map(gloas_execution_requests)
-                    .transpose()?
+            let cached_envelope = if parent_block_root == head_block_root {
+                cached_head.snapshot.execution_envelope.clone()
             } else {
                 None
             };
-            let execution_requests = match cached_execution_requests {
-                Some(requests) => requests,
-                None => self
-                    .store
-                    .get_payload_envelope_summary(&parent_block_root)?
-                    .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))
-                    .and_then(|summary| gloas_execution_requests(&summary))?,
+            let envelope = match cached_envelope {
+                Some(envelope) => envelope,
+                None => Arc::new(
+                    self.store
+                        .get_payload_envelope_summary(&parent_block_root)?
+                        .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
+                ),
             };
 
-            apply_parent_execution_payload(&mut advanced_state, &execution_requests, &self.spec)
-                .map_err(Error::PrepareProposerFailed)?;
+            apply_parent_execution_requests(
+                &mut advanced_state,
+                envelope.execution_requests(),
+                &self.spec,
+            )
+            .map_err(Error::PrepareProposerFailed)?;
         }
 
         get_expected_withdrawals(&advanced_state, &self.spec)
@@ -5803,8 +5774,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         builder_boost_factor: Option<u64>,
         block_production_version: BlockProductionVersion,
     ) -> Result<BeaconBlockResponseWrapper<T::EthSpec>, BlockProductionError> {
-        self.ensure_block_production_implemented(produce_at_slot)?;
-
         // Part 1/3 (blocking)
         //
         // Perform the state advance and block-packing functions.

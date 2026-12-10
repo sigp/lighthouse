@@ -901,6 +901,38 @@ impl HttpJsonRpc {
         Ok(response.into())
     }
 
+    /// The payload of a Pq envelope is a Gloas payload, sent with the execution requests of Pq.
+    /// The request lists that are new in Pq are left out when they are empty, as every empty
+    /// list is, so an execution engine that knows the Gloas requests only accepts the call
+    /// unless the payload has any of them.
+    pub async fn new_payload_v5_pq<E: EthSpec>(
+        &self,
+        new_payload_request_pq: NewPayloadRequestPq<'_, E>,
+    ) -> Result<PayloadStatusV1, Error> {
+        let params = json!([
+            JsonExecutionPayload::Gloas(
+                new_payload_request_pq
+                    .execution_payload
+                    .clone()
+                    .try_into()?
+            ),
+            new_payload_request_pq.versioned_hashes,
+            new_payload_request_pq.parent_beacon_block_root,
+            types::ExecutionRequestsRef::Pq(new_payload_request_pq.execution_requests)
+                .get_execution_requests_list(),
+        ]);
+
+        let response: JsonPayloadStatusV1 = self
+            .rpc_request(
+                ENGINE_NEW_PAYLOAD_V5,
+                params,
+                ENGINE_NEW_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+            )
+            .await?;
+
+        Ok(response.into())
+    }
+
     pub async fn new_payload_v5_gloas<E: EthSpec>(
         &self,
         new_payload_request_gloas: NewPayloadRequestGloas<'_, E>,
@@ -1439,9 +1471,13 @@ impl HttpJsonRpc {
             NewPayloadRequest::Heze(_) => Err(Error::UnsupportedForkVariant(
                 "newPayload not implemented for Heze".to_string(),
             )),
-            NewPayloadRequest::Pq(_) => Err(Error::UnsupportedForkVariant(
-                "newPayload not implemented for Pq".to_string(),
-            )),
+            NewPayloadRequest::Pq(new_payload_request_pq) => {
+                if engine_capabilities.new_payload_v5 {
+                    self.new_payload_v5_pq(new_payload_request_pq).await
+                } else {
+                    Err(Error::RequiredMethodUnsupported("engine_newPayloadV5"))
+                }
+            }
         }
     }
 

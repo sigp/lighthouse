@@ -30,7 +30,7 @@ use bls::{
 use eth2::types::{GraffitiPolicy, SignedBlockContentsTuple};
 use execution_layer::test_utils::generate_genesis_header;
 use execution_layer::{
-    ExecutionLayer, NewPayloadRequest, NewPayloadRequestGloas,
+    ExecutionLayer, NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestPq,
     auth::JwtKey,
     test_utils::{DEFAULT_JWT_SECRET, ExecutionBlockGenerator, MockBuilder, MockExecutionLayer},
 };
@@ -38,6 +38,7 @@ use fixed_bytes::FixedBytesExtended;
 use fork_choice::PayloadVerificationStatus;
 use futures::channel::mpsc::{Receiver, TryRecvError};
 pub use genesis::{DEFAULT_ETH1_BLOCK_HASH, InteropGenesisBuilder};
+use genesis::{INTEROP_VRF_TREE_DEPTH, PqKeys, interop_pq_keys};
 use int_to_bytes::int_to_bytes32;
 use kzg::Kzg;
 use kzg::trusted_setup::get_trusted_setup;
@@ -874,9 +875,10 @@ pub type HarnessSyncContributions<E> = Vec<(
     Option<SignedContributionAndProof<E>>,
 )>;
 
-/// The harness holds BLS keys only, and a Pq block carries an XMSS signature: producing and
-/// signing Pq blocks is not implemented.
-const BLS_KEYS_SIGN_NO_PQ_BLOCK: &str = "the harness signs with BLS keys, which sign no Pq block";
+/// For the helpers that sign a block with the BLS key of its proposer. A Pq block carries an
+/// XMSS signature: it is produced by `make_block_with_envelope` and signed by
+/// `sign_beacon_block`.
+const BLS_KEYS_SIGN_NO_PQ_BLOCK: &str = "a BLS key signs no Pq block";
 
 fn pack_payload_attestation_vote(
     available_ptc_validators: &[(usize, usize, usize)],
@@ -1595,7 +1597,7 @@ where
         let graffiti = Graffiti::from(self.rng.lock().random::<[u8; 32]>());
         let graffiti_settings =
             GraffitiSettings::new(Some(graffiti), Some(GraffitiPolicy::PreserveUserGraffiti));
-        let randao_reveal = self.sign_randao_reveal(&state, proposer_index, slot);
+        let randao_reveal = self.randao_reveal(&state, proposer_index, slot);
 
         let parent_root = *state
             .get_block_root(state.slot() - 1)
@@ -1633,52 +1635,48 @@ where
             )
             .await?;
 
-        // The harness signs with BLS keys, and a Pq block carries an XMSS signature.
-        let signed_block = Arc::new(
-            block
-                .sign(
-                    &self.validator_keypairs[proposer_index].sk,
-                    &post_block_state.fork(),
-                    post_block_state.genesis_validators_root(),
-                    &self.spec,
-                )
-                .map_err(|_| {
-                    BlockProductionError::PqNotImplemented(
-                        "signing a Pq block in the test harness".to_owned(),
-                    )
-                })?,
-        );
+        let signed_block = Arc::new(self.sign_beacon_block(block, &post_block_state));
 
         // Retrieve the cached envelope produced during block production and sign it.
-        let signed_envelope = self
-            .chain
-            .pending_payload_envelopes
-            .write()
-            .remove(signed_block.canonical_root())
-            .map(|envelope| {
-                let epoch = slot.epoch(E::slots_per_epoch());
-                let domain = self.spec.get_domain(
-                    epoch,
-                    Domain::BeaconBuilder,
-                    &post_block_state.fork(),
-                    post_block_state.genesis_validators_root(),
-                );
-                let message = envelope.signing_root(domain);
-                let signature = self.validator_keypairs[proposer_index].sk.sign(message);
-                match Arc::unwrap_or_clone(envelope) {
-                    ExecutionPayloadEnvelope::Gloas(message) => {
-                        Ok(SignedExecutionPayloadEnvelope::Gloas(
-                            SignedExecutionPayloadEnvelopeGloas { message, signature },
-                        ))
+        let signed_envelope =
+            self.chain
+                .pending_payload_envelopes
+                .write()
+                .remove(signed_block.canonical_root())
+                .map(|envelope| {
+                    let epoch = slot.epoch(E::slots_per_epoch());
+                    let domain = self.spec.get_domain(
+                        epoch,
+                        Domain::BeaconBuilder,
+                        &post_block_state.fork(),
+                        post_block_state.genesis_validators_root(),
+                    );
+                    let signing_root = envelope.signing_root(domain);
+                    match Arc::unwrap_or_clone(envelope) {
+                        ExecutionPayloadEnvelope::Gloas(message) => {
+                            let signature = self.validator_keypairs[proposer_index]
+                                .sk
+                                .sign(signing_root);
+                            SignedExecutionPayloadEnvelope::Gloas(
+                                SignedExecutionPayloadEnvelopeGloas { message, signature },
+                            )
+                        }
+                        // The proposer signs the envelope of the payload it built itself with its
+                        // XMSS key.
+                        ExecutionPayloadEnvelope::Pq(message) => {
+                            let signature = self.sign_xmss_at_slot(
+                                proposer_index,
+                                signing_root,
+                                slot,
+                                XmssSlotLeaf::PayloadEnvelope,
+                            );
+                            SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+                                message,
+                                signature,
+                            })
+                        }
                     }
-                    // The harness signs with BLS keys, and a Pq envelope carries an XMSS
-                    // signature.
-                    ExecutionPayloadEnvelope::Pq(_) => Err(BlockProductionError::PqNotImplemented(
-                        "signing a Pq envelope in the test harness".to_owned(),
-                    )),
-                }
-            })
-            .transpose()?;
+                });
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
         Ok((block_contents, signed_envelope, post_block_state))
@@ -1807,13 +1805,80 @@ where
         })
     }
 
-    /// Sign a beacon block using the proposer's key.
+    /// The post-quantum keys of the validator at `validator_index`: its XMSS key and its VRF
+    /// tree, derived from its BLS key as the interop genesis state registers them. The keys
+    /// are expanded once in a process.
+    pub fn pq_keys(&self, validator_index: usize) -> Arc<PqKeys> {
+        interop_pq_keys(
+            std::slice::from_ref(&self.validator_keypairs[validator_index]),
+            INTEROP_VRF_TREE_DEPTH,
+        )
+        .pop()
+        .expect("one keypair gives one set of keys")
+    }
+
+    /// The RANDAO reveal of the proposer at `proposer_index` for a block at `slot`: a BLS
+    /// signature of the epoch before Pq, its VRF proof for the slot from Pq on.
+    pub fn randao_reveal(
+        &self,
+        state: &BeaconState<E>,
+        proposer_index: usize,
+        slot: Slot,
+    ) -> RandaoReveal {
+        if self.spec.fork_name_at_slot::<E>(slot).pq_enabled() {
+            self.pq_keys(proposer_index)
+                .vrf
+                .proof(slot)
+                .expect("the VRF tree of the harness covers the slot")
+                .into()
+        } else {
+            self.sign_randao_reveal(state, proposer_index, slot).into()
+        }
+    }
+
+    /// The XMSS signature of `signing_root` by the validator at `validator_index`, at the leaf
+    /// of its key for a message of kind `leaf` at `slot`.
+    pub fn sign_xmss_at_slot(
+        &self,
+        validator_index: usize,
+        signing_root: Hash256,
+        slot: Slot,
+        leaf: XmssSlotLeaf,
+    ) -> XmssSignature {
+        let leaf_index = xmss_slot_leaf_index(slot, leaf).expect("leaf index of the slot");
+        self.pq_keys(validator_index)
+            .xmss
+            .sign(
+                &signing_root.0,
+                leaf_index.try_into().expect("leaf index fits the key"),
+            )
+            .expect("XMSS signing succeeds")
+    }
+
+    /// Sign a beacon block using the proposer's key: its BLS key before Pq, its XMSS key from
+    /// Pq on.
     pub fn sign_beacon_block(
         &self,
         block: BeaconBlock<E>,
         state: &BeaconState<E>,
     ) -> SignedBeaconBlock<E> {
         let proposer_index = block.proposer_index() as usize;
+        if matches!(block, BeaconBlock::Pq(_)) {
+            let domain = self.spec.get_domain(
+                block.epoch(),
+                Domain::BeaconProposer,
+                &state.fork(),
+                state.genesis_validators_root(),
+            );
+            let signature = self.sign_xmss_at_slot(
+                proposer_index,
+                block.signing_root(domain),
+                block.slot(),
+                XmssSlotLeaf::BlockProposal,
+            );
+            return SignedBeaconBlock::from_block_pq(block, signature)
+                .expect("a Pq block takes an XMSS signature");
+        }
         block
             .sign(
                 &self.validator_keypairs[proposer_index].sk,
@@ -1913,7 +1978,7 @@ where
     }
 
     /// Returns `BeaconChainError::PqNotImplemented` for a slot of the Pq fork, where a single
-    /// attestation carries an XMSS signature: the harness holds BLS keys only.
+    /// attestation carries an XMSS signature, which this helper does not make.
     #[allow(clippy::too_many_arguments)]
     pub fn produce_single_attestation_for_block(
         &self,
@@ -3506,12 +3571,11 @@ where
             .expect("should read block from store")
             .expect("block should exist in store");
 
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .expect("Gloas block should have a payload bid")
-            .message;
+            .execution_payload_bid()
+            .expect("Gloas block should have a payload bid");
 
         let versioned_hashes = bid
             .blob_kzg_commitments
@@ -3519,16 +3583,25 @@ where
             .map(kzg_commitment_to_versioned_hash)
             .collect();
 
-        // No new payload request carries the execution requests of a Pq envelope.
-        let envelope = signed_envelope
-            .message_gloas()
-            .expect("harness should process a Gloas envelope");
-        let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &envelope.payload,
-            versioned_hashes,
-            parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &envelope.execution_requests,
-        });
+        let parent_beacon_block_root = block.message().parent_root();
+        let request = match &signed_envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                NewPayloadRequest::Gloas(NewPayloadRequestGloas {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+            SignedExecutionPayloadEnvelope::Pq(envelope) => {
+                NewPayloadRequest::Pq(NewPayloadRequestPq {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+        };
 
         self.chain
             .execution_layer
@@ -3603,7 +3676,7 @@ where
         // handles both shapes.
         let has_blobs = block.num_expected_blobs() > 0;
         if !has_blobs {
-            return if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            return if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
                     .get_payload_envelope(&block_root)
@@ -3635,7 +3708,7 @@ where
                 .unwrap()
                 .unwrap();
             let custody_columns = columns.into_iter().collect::<Vec<_>>();
-            if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
                     .get_payload_envelope(&block_root)
@@ -3676,7 +3749,7 @@ where
         blob_items: Option<(KzgProofs<E>, BlobsList<E>)>,
     ) -> Result<RangeSyncBlock<E>, BlockError> {
         let block_root = block.canonical_root();
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             let columns = blob_items
                 .map(|_| generate_data_column_sidecars_from_block(&block, &self.spec))
                 .unwrap_or_default();

@@ -33,7 +33,7 @@ use crate::{
     },
     fork::{Fork, ForkName, ForkVersionDecode, InconsistentFork, map_fork_name},
     kzg_ext::format_kzg_commitments,
-    pq::XmssSignature,
+    pq::{XmssPublicKey, XmssSignature, xmss_verify},
     state::BeaconStateError,
 };
 
@@ -398,6 +398,51 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
         };
 
         signature.verify(pubkey, message)
+    }
+
+    /// Verify the XMSS signature of a Pq block against the XMSS public key that its proposer
+    /// registered, at a leaf that is not reserved.
+    ///
+    /// If the root of `block.message` is already known it can be passed in via `object_root_opt`.
+    /// Otherwise, it will be computed locally.
+    ///
+    /// Returns `false` for a block from before Pq, which carries a BLS signature.
+    pub fn verify_signature_pq(
+        &self,
+        object_root_opt: Option<Hash256>,
+        pubkey: &XmssPublicKey,
+        fork: &Fork,
+        genesis_validators_root: Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
+        // Refuse to verify the signature of a block if its structure does not match the fork at
+        // `self.slot()`.
+        if self.fork_name(spec).is_err() {
+            return false;
+        }
+
+        let Ok(signature) = self.signature_pq() else {
+            return false;
+        };
+
+        let domain = spec.get_domain(
+            self.epoch(),
+            Domain::BeaconProposer,
+            fork,
+            genesis_validators_root,
+        );
+
+        let message = if let Some(object_root) = object_root_opt {
+            SigningData {
+                object_root,
+                domain,
+            }
+            .tree_hash_root()
+        } else {
+            self.message().signing_root(domain)
+        };
+
+        xmss_verify(pubkey, message, signature)
     }
 
     /// Produce a BLS-signed beacon block header corresponding to this block.

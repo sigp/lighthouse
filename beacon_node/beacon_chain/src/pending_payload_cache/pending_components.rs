@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::{Span, debug, debug_span};
 use types::DataColumnSidecar;
 use types::{
-    BlockImportSource, ColumnIndex, EthSpec, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
+    BlockImportSource, ColumnIndex, EthSpec, ExecutionPayloadBid, Hash256, SignedBeaconBlock,
 };
 
 /// This represents the components of a payload pending data availability.
@@ -24,7 +24,7 @@ use types::{
 /// The payload is considered "available" when all required columns are received.
 pub struct PendingComponents<E: EthSpec> {
     pub block_root: Hash256,
-    pub bid: Arc<SignedExecutionPayloadBid<E>>,
+    pub bid: Arc<ExecutionPayloadBid<E>>,
     /// cached beacon block for serving over RPC while importing
     pub block: Option<(Arc<SignedBeaconBlock<E>>, BlockImportSource)>,
     /// a cached post executed payload envelope
@@ -53,7 +53,7 @@ impl<E: EthSpec> PendingComponents<E> {
 
     /// Returns columns that have all cells present.
     pub fn get_cached_data_columns(&self) -> Vec<Arc<DataColumnSidecar<E>>> {
-        let slot = self.bid.message.slot;
+        let slot = self.bid.slot;
         let block_root = self.block_root;
         self.verified_data_columns
             .iter()
@@ -78,7 +78,7 @@ impl<E: EthSpec> PendingComponents<E> {
         &self,
     ) -> Vec<KzgVerifiedCustodyPartialDataColumnGloas<E>> {
         let block_root = self.block_root;
-        let slot = self.bid.message.slot;
+        let slot = self.bid.slot;
         self.verified_data_columns
             .iter()
             .filter_map(|(idx, col)| {
@@ -164,7 +164,7 @@ impl<E: EthSpec> PendingComponents<E> {
         outcome: PartialColumnsMergeOutcome,
         disable_get_blobs: bool,
     ) -> PartialMergeResult<E> {
-        let slot = self.bid.message.slot;
+        let slot = self.bid.slot;
 
         let full_columns = outcome
             .newly_complete
@@ -289,7 +289,7 @@ impl<E: EthSpec> PendingComponents<E> {
     }
 
     /// Constructs a fresh `PendingComponents` with no envelope and no columns yet.
-    pub fn new(block_root: Hash256, bid: Arc<SignedExecutionPayloadBid<E>>) -> Self {
+    pub fn new(block_root: Hash256, bid: Arc<ExecutionPayloadBid<E>>) -> Self {
         let span = debug_span!(parent: None, "lh_pending_components", %block_root);
         let _guard = span.clone().entered();
         Self {

@@ -105,7 +105,7 @@ pub async fn produce_block_v4<T: BeaconChainTypes>(
         builder_url,
     ) = chain
         .produce_block_with_verification_gloas(
-            randao_reveal,
+            randao_reveal.into(),
             slot,
             graffiti_settings,
             randao_verification,

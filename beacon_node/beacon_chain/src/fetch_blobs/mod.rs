@@ -41,8 +41,8 @@ use types::data::{
     PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
 };
 use types::{
-    AbstractExecPayload, BeaconStateError, EthSpec, Hash256, KzgCommitment, ListRef,
-    SignedBeaconBlock, SignedExecutionPayloadBid, Slot, VersionedHash,
+    AbstractExecPayload, BeaconStateError, EthSpec, ExecutionPayloadBid, Hash256, KzgCommitment,
+    ListRef, SignedBeaconBlock, Slot, VersionedHash,
 };
 
 /// The source of the KZG commitments for a block's partial data columns.
@@ -54,20 +54,17 @@ use types::{
 #[derive(Debug, Clone)]
 pub enum PartialHeaderOrBid<E: EthSpec> {
     PartialHeader(Arc<PartialDataColumnHeader<E>>),
-    Bid(Arc<SignedExecutionPayloadBid<E>>),
+    Bid(Arc<ExecutionPayloadBid<E>>),
 }
 
 impl<E: EthSpec> PartialHeaderOrBid<E> {
     /// Extract the commitments source from a block: the execution payload bid if the block is
     /// post-Gloas, otherwise the partial data column header. Returns `None` for blocks that carry
     /// neither (e.g. the header cannot be built, or the block predates blob commitments).
-    ///
-    /// Also returns `None` for a Pq block: its bid carries an XMSS signature, and `Bid` holds the
-    /// BLS-signed bids of Gloas and Heze.
     pub fn try_from_block<P: AbstractExecPayload<E>>(
         block: &SignedBeaconBlock<E, P>,
     ) -> Option<Self> {
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             Some(PartialHeaderOrBid::Bid(Arc::new(bid.clone())))
         } else {
             PartialDataColumnHeader::try_from(block)
@@ -79,14 +76,14 @@ impl<E: EthSpec> PartialHeaderOrBid<E> {
     pub fn kzg_commitments(&self) -> ListRef<'_, KzgCommitment, E::MaxBlobCommitmentsPerBlock> {
         match self {
             PartialHeaderOrBid::PartialHeader(header) => ListRef::Basic(&header.kzg_commitments),
-            PartialHeaderOrBid::Bid(bid) => ListRef::Progressive(&bid.message.blob_kzg_commitments),
+            PartialHeaderOrBid::Bid(bid) => ListRef::Progressive(&bid.blob_kzg_commitments),
         }
     }
 
     pub fn slot(&self) -> Slot {
         match self {
             PartialHeaderOrBid::PartialHeader(header) => header.slot(),
-            PartialHeaderOrBid::Bid(bid) => bid.message.slot,
+            PartialHeaderOrBid::Bid(bid) => bid.slot,
         }
     }
 }
@@ -634,9 +631,7 @@ async fn build_partial_columns_from_v4_response<T: BeaconChainTypes>(
             header.signed_block_header.message.proposer_index,
             header.slot(),
         ),
-        PartialHeaderOrBid::Bid(bid) => {
-            ObservationKey::new_block_root_key(block_root, bid.message.slot)
-        }
+        PartialHeaderOrBid::Bid(bid) => ObservationKey::new_block_root_key(block_root, bid.slot),
     };
     if let Some(observed_columns) =
         chain_adapter.data_column_known_for_observation_key(observation_key)
@@ -712,7 +707,7 @@ async fn compute_custody_columns_to_import<T: BeaconChainTypes>(
                         header.slot(),
                     ),
                     PartialHeaderOrBid::Bid(bid) => {
-                        ObservationKey::new_block_root_key(block_root, bid.message.slot)
+                        ObservationKey::new_block_root_key(block_root, bid.slot)
                     }
                 };
 

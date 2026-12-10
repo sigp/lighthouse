@@ -2208,128 +2208,85 @@ async fn heze_block_production_across_boundary() {
     );
 }
 
-/// Ensure a state can be advanced across the Pq fork boundary by slot processing.
-///
-/// The chain is built up to the last Heze slot: producing and processing Pq blocks is not
-/// implemented yet, so the harness cannot build a chain across the boundary.
-#[tokio::test]
-async fn pq_state_advance_across_boundary() {
-    let gloas_fork_epoch = Epoch::new(1);
-    let heze_fork_epoch = Epoch::new(2);
-    let pq_fork_epoch = Epoch::new(3);
-    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
-    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    spec.pq_fork_epoch = Some(pq_fork_epoch);
-
-    let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, Default::default(), spec.clone());
+/// A harness of a chain that starts at Pq, on a disk store. Every validator registered the XMSS
+/// key and the VRF root derived from its interop BLS key at genesis.
+fn get_pq_harness(db_path: &TempDir) -> TestHarness {
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let store = get_store_generic(db_path, Default::default(), spec.clone());
     let validators_keypairs =
         types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
-    let harness = TestHarness::builder(E::default())
+    TestHarness::builder(E::default())
         .spec(spec.into())
         .keypairs(validators_keypairs)
         .fresh_disk_store(store)
         .mock_execution_layer()
-        .build();
-    let all_validators = harness.get_all_validators();
-
-    // Build through the last Heze epoch, ending at its last slot.
-    let pq_fork_slot = pq_fork_epoch.start_slot(E::slots_per_epoch());
-    let slots: Vec<Slot> = (1..pq_fork_slot.as_u64()).map(Into::into).collect();
-    let state = harness.get_current_state();
-    let (_, _, head_block_root, head_state) = harness
-        .add_attested_blocks_at_slots(state, &slots, &all_validators)
-        .await;
-
-    assert_eq!(head_state.slot(), pq_fork_slot - 1);
-    assert!(
-        matches!(head_state, BeaconState::Heze(_)),
-        "the head state should be a Heze state"
-    );
-    let head_block_root: Hash256 = head_block_root.into();
-    let head_block = harness
-        .chain
-        .store
-        .get_blinded_block(&head_block_root)
-        .unwrap()
-        .expect("head block should be stored");
-    assert!(
-        matches!(head_block, SignedBeaconBlock::Heze(_)),
-        "the head block should be a Heze block"
-    );
-
-    // Cross the boundary by slot processing only, and go on into the Pq epoch.
-    let mut pq_state = head_state.clone();
-    complete_state_advance(&mut pq_state, None, pq_fork_slot, None, &harness.spec)
-        .expect("should advance the state to the first Pq slot");
-    assert!(
-        matches!(pq_state, BeaconState::Pq(_)),
-        "the state should be upgraded to a Pq state"
-    );
-    assert_eq!(pq_state.slot(), pq_fork_slot);
-    assert_eq!(
-        pq_state.fork_name(&harness.spec).unwrap(),
-        ForkName::Pq,
-        "the Pq state should be consistent with its slot"
-    );
-    assert_eq!(
-        pq_state.fork().current_version,
-        harness.spec.pq_fork_version
-    );
-    assert_eq!(
-        pq_state.fork().previous_version,
-        harness.spec.heze_fork_version
-    );
-    // No block is processed at the Pq slots, so the latest block is the Heze head.
-    assert_eq!(pq_state.latest_block_header().slot, pq_fork_slot - 1);
-
-    let last_slot = (pq_fork_epoch + 1).start_slot(E::slots_per_epoch());
-    complete_state_advance(&mut pq_state, None, last_slot, None, &harness.spec)
-        .expect("should advance the state through the first Pq epoch");
-    assert!(matches!(pq_state, BeaconState::Pq(_)));
-    assert_eq!(pq_state.current_epoch(), pq_fork_epoch + 1);
-
-    // Producing a block at the Pq fork is refused.
-    harness.set_current_slot(pq_fork_slot);
-    let parent_payload_status = harness
-        .chain
-        .canonical_head
-        .cached_head()
-        .head_payload_status();
-    let production_result = harness
-        .try_make_gloas_block_with_envelope_on(head_state, pq_fork_slot, parent_payload_status)
-        .await;
-    assert!(
-        matches!(
-            production_result,
-            Err(beacon_chain::BlockProductionError::PqNotImplemented(_))
-        ),
-        "block production at the Pq fork should not be implemented"
-    );
+        .build()
 }
 
-/// A chain that starts at Pq stores and serves its Pq genesis block. Producing, verifying and
-/// processing Pq blocks is not implemented yet: each of them is refused as such, and nothing is
-/// imported.
-#[tokio::test]
-async fn pq_genesis_block_is_stored_and_pq_blocks_are_refused() {
-    use state_processing::{
-        BlockProcessingError, BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot,
-        per_block_processing,
-    };
+/// Verifies a Pq block and its payload envelope as gossip does and imports both, then
+/// recomputes the head.
+async fn import_pq_block_and_envelope(
+    harness: &TestHarness,
+    block: Arc<SignedBeaconBlock<E>>,
+    envelope: SignedExecutionPayloadEnvelope<E>,
+) {
+    use beacon_chain::AvailabilityProcessingStatus;
+    use beacon_chain::payload_envelope_verification::EnvelopeSource;
 
-    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let block_root = block.canonical_root();
+    let verified_block = harness
+        .chain
+        .verify_block_for_gossip(block.clone())
+        .await
+        .expect("should verify the Pq block for gossip");
+    harness
+        .chain
+        .process_block(
+            block_root,
+            verified_block,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq block");
+
+    // The data columns of the blobs that the bid commits to, without which the payload is not
+    // available.
+    harness.process_gossip_columns(&block, None).await;
+
+    let verified_envelope = harness
+        .chain
+        .verify_envelope_for_gossip(Arc::new(envelope), EnvelopeSource::Gossip)
+        .await
+        .expect("should verify the Pq envelope for gossip");
+    let status = harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            verified_envelope,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq envelope");
+    assert!(matches!(
+        status,
+        AvailabilityProcessingStatus::Imported(_, root) if root == block_root
+    ));
+
+    harness.chain.recompute_head_at_current_slot().await;
+}
+
+/// A chain that starts at Pq stores its Pq genesis block, and produces, verifies and imports Pq
+/// blocks and their payload envelopes across epoch boundaries. The blocks carry the XMSS
+/// signature and the VRF proof of their proposer, and the envelopes the XMSS signature of the
+/// proposer that built them. No validator attests, so nothing is justified.
+#[tokio::test]
+async fn pq_chain_from_genesis_produces_and_imports_blocks() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, Default::default(), spec.clone());
-    let validators_keypairs =
-        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
-    let harness = TestHarness::builder(E::default())
-        .spec(spec.into())
-        .keypairs(validators_keypairs)
-        .fresh_disk_store(store)
-        .mock_execution_layer()
-        .build();
+    let harness = get_pq_harness(&db_path);
 
     // The genesis block is a Pq block, which the store reads back in blinded and in full form.
     let genesis_state = harness.get_current_state();
@@ -2360,97 +2317,324 @@ async fn pq_genesis_block_is_stored_and_pq_blocks_are_refused() {
         "the genesis block should commit to the bid of the genesis state"
     );
     assert_eq!(harness.head_block_root(), genesis_block_root);
-
-    // Producing a block at a Pq slot is refused.
-    harness.advance_slot();
-    let slot = Slot::new(1);
-    let parent_payload_status = harness
-        .chain
-        .canonical_head
-        .cached_head()
-        .head_payload_status();
-    let production_result = harness
-        .try_make_gloas_block_with_envelope_on(genesis_state.clone(), slot, parent_payload_status)
-        .await;
-    assert!(
-        matches!(
-            production_result,
-            Err(beacon_chain::BlockProductionError::PqNotImplemented(_))
-        ),
-        "block production at the Pq fork should not be implemented"
+    assert_eq!(
+        genesis_state.attester_records().unwrap().len(),
+        LOW_VALIDATOR_COUNT,
+        "every genesis validator should be in the attesting set"
     );
 
-    // A Pq block on top of the genesis block, as a peer could send it.
-    let mut block = BeaconBlock::<E>::empty(&harness.spec);
-    *block.slot_mut() = slot;
-    *block.parent_root_mut() = genesis_block_root;
-    let block = Arc::new(SignedBeaconBlock::from_block_pq(block, XmssSignature::empty()).unwrap());
-    let block_root = block.canonical_root();
+    // Two epochs and a slot, so that two epoch transitions are processed.
+    let last_slot = Slot::new(2 * E::slots_per_epoch() + 1);
+    let mut state = genesis_state;
+    let mut block_roots = vec![];
+    let mut payload_hashes = vec![];
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        harness.set_current_slot(slot);
+        let (block_contents, envelope, post_state) =
+            harness.make_block_with_envelope(state, slot).await;
+        let block = block_contents.0;
+        let envelope = envelope.expect("a Pq block should be produced with its envelope");
+        assert!(matches!(*block, SignedBeaconBlock::Pq(_)));
+        assert!(matches!(envelope, SignedExecutionPayloadEnvelope::Pq(_)));
 
-    // Gossip verification.
-    let gossip_error = harness
+        // The block commits to the payload of its envelope, which builds on that of its parent.
+        let bid = block.message().body().execution_payload_bid().unwrap();
+        assert_eq!(bid.block_hash, envelope.block_hash());
+        if let Some(parent_payload_hash) = payload_hashes.last() {
+            assert_eq!(bid.parent_block_hash, *parent_payload_hash);
+        }
+
+        let block_root = block.canonical_root();
+        import_pq_block_and_envelope(&harness, block, envelope.clone()).await;
+
+        let head = harness.chain.canonical_head.cached_head();
+        assert_eq!(head.head_block_root(), block_root);
+        assert_eq!(head.head_payload_status(), PayloadStatus::Full);
+
+        block_roots.push(block_root);
+        payload_hashes.push(envelope.block_hash());
+        state = post_state;
+    }
+
+    let head_state = harness.get_current_state();
+    assert!(matches!(head_state, BeaconState::Pq(_)));
+    assert_eq!(head_state.slot(), last_slot);
+    assert_eq!(head_state.current_epoch(), Epoch::new(2));
+    // The head block applied the payload of its parent, and commits to its own.
+    assert_eq!(
+        *head_state.latest_block_hash().unwrap(),
+        payload_hashes[payload_hashes.len() - 2]
+    );
+    assert_eq!(
+        head_state
+            .latest_execution_payload_bid()
+            .unwrap()
+            .block_hash,
+        payload_hashes[payload_hashes.len() - 1]
+    );
+    // The seats are unchanged: no validator entered or left.
+    assert_eq!(
+        head_state.attester_records().unwrap().len(),
+        LOW_VALIDATOR_COUNT
+    );
+
+    // The helpers of the harness that extend a chain work without attesters.
+    let more_slots = [last_slot + 1, last_slot + 2];
+    let (_, _, _, extended_state) = harness
+        .add_attested_blocks_at_slots(state, &more_slots, &[])
+        .await;
+    assert_eq!(extended_state.slot(), last_slot + 2);
+    assert_eq!(harness.head_slot(), last_slot + 2);
+
+    // Every block and its envelope is stored.
+    for block_root in block_roots {
+        let block = harness
+            .chain
+            .store
+            .get_blinded_block(&block_root)
+            .unwrap()
+            .expect("block should be stored");
+        assert!(matches!(block, SignedBeaconBlock::Pq(_)));
+        let envelope = harness
+            .chain
+            .get_payload_envelope(&block_root)
+            .unwrap()
+            .expect("envelope should be stored");
+        assert!(matches!(envelope, SignedExecutionPayloadEnvelope::Pq(_)));
+    }
+}
+
+/// Pq blocks and envelopes whose XMSS signature or VRF proof is not valid are rejected, at gossip
+/// verification and at import.
+#[tokio::test]
+async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
+    use beacon_chain::graffiti_calculator::GraffitiSettings;
+    use beacon_chain::payload_envelope_verification::{EnvelopeError, EnvelopeSource};
+    use beacon_chain::{BlockProductionError, InvalidSignature, ProduceBlockVerification};
+    use eth2::types::BuilderConfig;
+    use state_processing::BlockProcessingError;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+
+    // A first block, so that the blocks below have a parent with a payload.
+    let slot = Slot::new(1);
+    harness.set_current_slot(slot);
+    let (block_contents, envelope, state) = harness
+        .make_block_with_envelope(harness.get_current_state(), slot)
+        .await;
+    import_pq_block_and_envelope(&harness, block_contents.0, envelope.unwrap()).await;
+
+    // A valid block and its envelope at the next slot.
+    let slot = Slot::new(2);
+    harness.set_current_slot(slot);
+    let (block_contents, envelope, state) = harness.make_block_with_envelope(state, slot).await;
+    let block = block_contents.0;
+    let block_root = block.canonical_root();
+    let proposer_index = block.message().proposer_index() as usize;
+    let other_validator = (proposer_index + 1) % LOW_VALIDATOR_COUNT;
+    let SignedExecutionPayloadEnvelope::Pq(envelope) = envelope.unwrap() else {
+        panic!("a Pq block should be produced with a Pq envelope");
+    };
+
+    let message = Arc::unwrap_or_clone(block.clone()).into_message();
+    let domain = spec.get_domain(
+        slot.epoch(E::slots_per_epoch()),
+        Domain::BeaconProposer,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    let signing_root = message.signing_root(domain);
+
+    // The same block, signed by another validator, and by the proposer at a reserved leaf.
+    let signed_by_another = harness.sign_xmss_at_slot(
+        other_validator,
+        signing_root,
+        slot,
+        XmssSlotLeaf::BlockProposal,
+    );
+    let signed_at_reserved_leaf = harness
+        .pq_keys(proposer_index)
+        .xmss
+        .sign(&signing_root.0, 0)
+        .unwrap();
+    for signature in [signed_by_another, signed_at_reserved_leaf] {
+        let forged_block =
+            Arc::new(SignedBeaconBlock::from_block_pq(message.clone(), signature).unwrap());
+        assert_eq!(forged_block.canonical_root(), block_root);
+
+        let gossip_error = harness
+            .chain
+            .verify_block_for_gossip(forged_block.clone())
+            .await
+            .err()
+            .expect("a block with an invalid proposer signature should not pass gossip");
+        assert!(matches!(
+            *gossip_error.error,
+            BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
+        ));
+
+        let lookup_error = harness
+            .chain
+            .process_block(
+                block_root,
+                LookupBlock::new(block_root, forged_block),
+                NotifyExecutionLayer::Yes,
+                BlockImportSource::Lookup,
+                || Ok(()),
+            )
+            .await
+            .expect_err("a block with an invalid proposer signature should not be imported");
+        assert!(matches!(
+            lookup_error,
+            BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
+        ));
+    }
+    assert_ne!(harness.head_block_root(), block_root);
+
+    // The valid block is imported. Its envelope with the signature of another validator is
+    // rejected, and so is one signed at another leaf than the one the signature claims.
+    let verified_block = harness
         .chain
         .verify_block_for_gossip(block.clone())
         .await
-        .err()
-        .expect("a Pq block should not be verified for gossip");
-    assert_eq!(gossip_error.block_root, Some(block_root));
+        .expect("should verify the Pq block for gossip");
+    harness
+        .chain
+        .process_block(
+            block_root,
+            verified_block,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq block");
+    harness.process_gossip_columns(&block, None).await;
+
+    let envelope_signing_root =
+        envelope.signing_root(&state.fork(), state.genesis_validators_root(), &spec);
+    let forged_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+        message: envelope.message.clone(),
+        signature: harness.sign_xmss_at_slot(
+            other_validator,
+            envelope_signing_root,
+            slot,
+            XmssSlotLeaf::PayloadEnvelope,
+        ),
+    });
+    let envelope_error = harness
+        .chain
+        .verify_envelope_for_gossip(Arc::new(forged_envelope), EnvelopeSource::Gossip)
+        .await
+        .expect_err("an envelope with an invalid signature should not pass gossip");
+    assert!(matches!(envelope_error, EnvelopeError::BadSignature));
+
+    let verified_envelope = harness
+        .chain
+        .verify_envelope_for_gossip(
+            Arc::new(SignedExecutionPayloadEnvelope::Pq(envelope)),
+            EnvelopeSource::Gossip,
+        )
+        .await
+        .expect("should verify the Pq envelope for gossip");
+    harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            verified_envelope,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq envelope");
+    harness.chain.recompute_head_at_current_slot().await;
+    assert_eq!(harness.head_block_root(), block_root);
+
+    // A block whose RANDAO reveal is the VRF proof of its proposer for another slot. Production
+    // refuses the reveal when asked to verify it.
+    let slot = Slot::new(3);
+    harness.set_current_slot(slot);
+    let mut advanced_state = state.clone();
+    complete_state_advance(&mut advanced_state, None, slot, None, &spec).unwrap();
+    advanced_state.build_caches(&spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(slot, &spec)
+        .unwrap();
+    let parent_envelope = harness
+        .chain
+        .store
+        .get_payload_envelope_summary(&block_root)
+        .unwrap()
+        .map(Arc::new);
+    let reveal_of_another_slot =
+        RandaoReveal::from(harness.pq_keys(proposer_index).vrf.proof(slot + 1).unwrap());
+    let produce = |verification| {
+        harness.chain.produce_block_on_state_gloas(
+            advanced_state.clone(),
+            None,
+            block_root,
+            PayloadStatus::Full,
+            parent_envelope.clone(),
+            slot,
+            reveal_of_another_slot.clone(),
+            GraffitiSettings::Unspecified,
+            verification,
+            BuilderConfig::empty(),
+        )
+    };
     assert!(matches!(
-        *gossip_error.error,
-        BlockError::PqNotImplemented(_)
+        produce(ProduceBlockVerification::VerifyRandao).await,
+        Err(BlockProductionError::BlockProcessingError(
+            BlockProcessingError::RandaoSignatureInvalid
+        ))
+    ));
+    let (unsigned_block, post_state, ..) = produce(ProduceBlockVerification::NoVerification)
+        .await
+        .expect("should produce a block without verifying its RANDAO reveal");
+    let block = Arc::new(harness.sign_beacon_block(unsigned_block, &post_state));
+    let block_root = block.canonical_root();
+
+    // Gossip verification only checks the proposer signature, which is valid.
+    let verified_block = harness
+        .chain
+        .verify_block_for_gossip(block.clone())
+        .await
+        .expect("the proposer signature of the block is valid");
+    let import_error = harness
+        .chain
+        .process_block(
+            block_root,
+            verified_block,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect_err("a block with an invalid VRF proof should not be imported");
+    assert!(matches!(
+        import_error,
+        BlockError::InvalidSignature(InvalidSignature::BlockBodySignatures)
     ));
 
-    // Import of a block from a lookup.
     let lookup_error = harness
         .chain
         .process_block(
             block_root,
-            LookupBlock::new(block_root, block.clone()),
+            LookupBlock::new(block_root, block),
             NotifyExecutionLayer::Yes,
             BlockImportSource::Lookup,
             || Ok(()),
         )
         .await
-        .expect_err("a Pq block should not be imported");
-    assert!(matches!(lookup_error, BlockError::PqNotImplemented(_)));
-
-    // Import of a chain segment from range sync.
-    let range_sync_block = RangeSyncBlock::new_gloas(block_root, block.clone(), None).unwrap();
-    let segment_error = harness
-        .chain
-        .process_chain_segment(vec![range_sync_block], NotifyExecutionLayer::Yes)
-        .await
-        .into_block_error()
-        .expect_err("a segment of Pq blocks should not be imported");
-    assert!(matches!(segment_error, BlockError::PqNotImplemented(_)));
-
-    // The state transition, without any signature verification.
-    let mut state = genesis_state;
-    complete_state_advance(&mut state, None, slot, None, &harness.spec)
-        .expect("should advance the Pq state by a slot");
-    let mut ctxt = ConsensusContext::new(slot);
-    assert_eq!(
-        per_block_processing(
-            &mut state,
-            &block,
-            BlockSignatureStrategy::NoVerification,
-            VerifyBlockRoot::True,
-            &mut ctxt,
-            &harness.spec,
-        ),
-        Err(BlockProcessingError::PqNotImplemented)
-    );
-
-    // Nothing was imported.
-    assert_eq!(harness.head_block_root(), genesis_block_root);
-    assert!(
-        harness
-            .chain
-            .store
-            .get_blinded_block(&block_root)
-            .unwrap()
-            .is_none()
-    );
+        .expect_err("a block with an invalid VRF proof should not be imported");
+    assert!(matches!(
+        lookup_error,
+        BlockError::InvalidSignature(InvalidSignature::BlockBodySignatures)
+    ));
+    assert_ne!(harness.head_block_root(), block_root);
 }
 
 // Ensure blocks from abandoned forks are pruned from the Hot DB
