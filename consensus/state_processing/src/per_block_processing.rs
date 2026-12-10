@@ -605,8 +605,12 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     requests: &ExecutionRequestsGloas<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let parent_bid = state.latest_execution_payload_bid()?.clone();
+    let parent_bid = state.latest_execution_payload_bid()?;
     let parent_slot = parent_bid.slot;
+    let parent_value = parent_bid.value;
+    let parent_fee_recipient = parent_bid.fee_recipient;
+    let parent_builder_index = parent_bid.builder_index;
+    let parent_block_hash = parent_bid.block_hash;
     let parent_epoch = parent_slot.epoch(E::slots_per_epoch());
 
     verify_execution_request_list_lengths(requests)?;
@@ -621,16 +625,16 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     } else if parent_epoch == state.previous_epoch() {
         let payment_index = parent_slot.as_u64().safe_rem(E::slots_per_epoch())? as usize;
         settle_builder_payment(state, payment_index)?;
-    } else if parent_bid.value > 0 {
+    } else if parent_value > 0 {
         // Parent is older than previous epoch -- payment entry has already been
         // settled or evicted by process_builder_pending_payments at epoch boundaries.
         // Append the withdrawal directly from the bid.
         state
             .builder_pending_withdrawals_mut()?
             .push(BuilderPendingWithdrawal {
-                fee_recipient: parent_bid.fee_recipient,
-                amount: parent_bid.value,
-                builder_index: parent_bid.builder_index,
+                fee_recipient: parent_fee_recipient,
+                amount: parent_value,
+                builder_index: parent_builder_index,
             })
             .map_err(|e| BlockProcessingError::BeaconStateError(e.into()))?;
     }
@@ -652,7 +656,7 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
         .map_err(BlockProcessingError::BitfieldError)?;
 
     // Update latest_block_hash to the parent bid's block_hash
-    *state.latest_block_hash_mut()? = parent_bid.block_hash;
+    *state.latest_block_hash_mut()? = parent_block_hash;
 
     Ok(())
 }
