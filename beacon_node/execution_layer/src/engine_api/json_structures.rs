@@ -1453,9 +1453,9 @@ mod tests {
     use bls::{PublicKeyBytes, SignatureBytes};
     use ssz::Encode;
     use types::{
-        BuilderDepositRequest, BuilderExitRequest, BuilderPqRegistrationRequest,
-        ConsolidationRequest, DepositRequest, Hash512, RequestType, Spec,
-        ValidatorPqRegistrationRequest, WithdrawalRequest,
+        BuilderDepositRequest, BuilderExitRequest, BuilderPqRegistrationRequest, Bytes36, Bytes72,
+        ConsolidationRequest, DepositRequest, RequestType, Spec, ValidatorPqRegistrationRequest,
+        WithdrawalRequest,
     };
 
     use super::*;
@@ -1875,12 +1875,12 @@ mod tests {
         let validator_pq_registration_request = ValidatorPqRegistrationRequest {
             source_address: Address::random(),
             validator_pubkey: PublicKeyBytes::empty(),
-            pq_data: Hash512::random(),
+            pq_data: Bytes72::random(),
         };
         let builder_pq_registration_request = BuilderPqRegistrationRequest {
             source_address: Address::random(),
             builder_pubkey: PublicKeyBytes::empty(),
-            pq_data: Hash256::random(),
+            pq_data: Bytes36::random(),
         };
 
         fn check_limit<T: Encode + Clone>(kind: RequestType, request: T, max: usize) {

@@ -4,7 +4,7 @@ use crate::per_epoch_processing::process_epoch;
 use beacon_chain::test_utils::BeaconChainHarness;
 use beacon_chain::types::{EthSpec, Spec};
 use std::sync::Arc;
-use types::{ForkName, Hash512, Slot, ValidatorPqRegistration};
+use types::{Bytes72, ForkName, Slot, ValidatorPqRegistration};
 
 #[tokio::test]
 async fn runs_without_error() {
@@ -54,7 +54,7 @@ async fn ejected_validator_pq_registration_is_removed() {
             .unwrap()
             .push(ValidatorPqRegistration {
                 validator_index,
-                pq_data: Hash512::repeat_byte(validator_index as u8),
+                pq_data: Bytes72::repeat_byte(validator_index as u8),
             })
             .unwrap();
     }
@@ -69,7 +69,7 @@ async fn ejected_validator_pq_registration_is_removed() {
         state.validator_pq_registrations().unwrap().to_vec(),
         vec![ValidatorPqRegistration {
             validator_index: 1,
-            pq_data: Hash512::repeat_byte(1),
+            pq_data: Bytes72::repeat_byte(1),
         }]
     );
 }

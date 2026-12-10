@@ -1124,7 +1124,7 @@ fn validator_pq_registration_request(
     state: &BeaconState<Spec>,
     index: usize,
     address: Address,
-    pq_data: Hash512,
+    pq_data: Bytes72,
 ) -> ValidatorPqRegistrationRequest {
     ValidatorPqRegistrationRequest {
         source_address: address,
@@ -1133,11 +1133,11 @@ fn validator_pq_registration_request(
     }
 }
 
-/// PQ data whose first and second 32 bytes are filled with `first` and `second`.
-fn pq_data(first: u8, second: u8) -> Hash512 {
-    let mut pq_data = Hash512::ZERO;
-    pq_data.as_mut_slice()[..32].fill(first);
-    pq_data.as_mut_slice()[32..].fill(second);
+/// PQ data whose first and second 36 bytes are filled with `first` and `second`.
+fn pq_data(first: u8, second: u8) -> Bytes72 {
+    let mut pq_data = Bytes72::ZERO;
+    pq_data.as_mut_slice()[..36].fill(first);
+    pq_data.as_mut_slice()[36..].fill(second);
     pq_data
 }
 
@@ -1172,7 +1172,7 @@ async fn validator_pq_registration_requests() {
         .unwrap();
     assert!(validator_pq_registrations(&state).is_empty());
 
-    // A second validator cannot register the same first 32 bytes, even with a different second
+    // A second validator cannot register the same first 36 bytes, even with a different second
     // half.
     let requests = [
         validator_pq_registration_request(&state, 0, address, pq_data(1, 1)),
@@ -1195,7 +1195,7 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
-    // A validator can update the second half of its own registration, and the first 32 bytes it
+    // A validator can update the second half of its own registration, and the first 36 bytes it
     // gives up can then be registered by another validator.
     let requests = [
         validator_pq_registration_request(&state, 0, address, pq_data(1, 3)),
@@ -1218,13 +1218,39 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
+    // PQ data that matches another registration in its first 32 bytes but not its first 36 is
+    // accepted.
+    let mut matching_first_32_bytes = pq_data(2, 4);
+    matching_first_32_bytes.as_mut_slice()[32..36].fill(4);
+    let requests = [validator_pq_registration_request(
+        &state,
+        1,
+        address,
+        matching_first_32_bytes,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 0,
+                pq_data: pq_data(2, 2),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: matching_first_32_bytes,
+            },
+        ]
+    );
+
     // An exit removes the registration, and an exited validator cannot register again.
     initiate_validator_exit(&mut state, 0, &spec).unwrap();
     assert_eq!(
         validator_pq_registrations(&state),
         vec![ValidatorPqRegistration {
             validator_index: 1,
-            pq_data: pq_data(3, 3),
+            pq_data: matching_first_32_bytes,
         }]
     );
     let requests = [validator_pq_registration_request(
@@ -1268,15 +1294,15 @@ async fn builder_pq_registration_requests() {
     // from the wrong address. Once the first builder overwrites its registration, the second can
     // register the PQ data it gave up.
     let requests = [
-        request(builder_0, address, Hash256::repeat_byte(1)),
-        request(builder_1, address, Hash256::repeat_byte(1)),
+        request(builder_0, address, Bytes36::repeat_byte(1)),
+        request(builder_1, address, Bytes36::repeat_byte(1)),
         request(
             builder_1,
             Address::repeat_byte(0x43),
-            Hash256::repeat_byte(2),
+            Bytes36::repeat_byte(2),
         ),
-        request(builder_0, address, Hash256::repeat_byte(3)),
-        request(builder_1, address, Hash256::repeat_byte(1)),
+        request(builder_0, address, Bytes36::repeat_byte(3)),
+        request(builder_1, address, Bytes36::repeat_byte(1)),
     ];
     process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
@@ -1285,11 +1311,11 @@ async fn builder_pq_registration_requests() {
         vec![
             BuilderPqRegistration {
                 builder_pubkey: builder_0,
-                pq_data: Hash256::repeat_byte(3),
+                pq_data: Bytes36::repeat_byte(3),
             },
             BuilderPqRegistration {
                 builder_pubkey: builder_1,
-                pq_data: Hash256::repeat_byte(1),
+                pq_data: Bytes36::repeat_byte(1),
             },
         ]
     );
@@ -1308,7 +1334,7 @@ async fn builder_pq_registration_requests() {
         state.builder_pq_registrations().unwrap().to_vec(),
         vec![BuilderPqRegistration {
             builder_pubkey: builder_1,
-            pq_data: Hash256::repeat_byte(1),
+            pq_data: Bytes36::repeat_byte(1),
         }]
     );
 }

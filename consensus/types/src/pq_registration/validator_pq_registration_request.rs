@@ -6,7 +6,7 @@ use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
 use crate::{
-    core::{Address, Hash512},
+    core::{Address, Bytes72},
     fork::ForkName,
 };
 
@@ -17,7 +17,7 @@ pub struct ValidatorPqRegistrationRequest {
     #[serde(with = "serde_utils::address_hex")]
     pub source_address: Address,
     pub validator_pubkey: PublicKeyBytes,
-    pub pq_data: Hash512,
+    pub pq_data: Bytes72,
 }
 
 impl ValidatorPqRegistrationRequest {
@@ -25,7 +25,7 @@ impl ValidatorPqRegistrationRequest {
         Self {
             source_address: Address::repeat_byte(0),
             validator_pubkey: PublicKeyBytes::empty(),
-            pq_data: Hash512::ZERO,
+            pq_data: Bytes72::ZERO,
         }
         .as_ssz_bytes()
         .len()
@@ -40,6 +40,6 @@ mod tests {
 
     #[test]
     fn ssz_size() {
-        assert_eq!(ValidatorPqRegistrationRequest::max_size(), 132);
+        assert_eq!(ValidatorPqRegistrationRequest::max_size(), 140);
     }
 }
