@@ -20,6 +20,7 @@ use crate::{
     },
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot, SlotData},
     fork::{Fork, ForkName},
+    pq::XmssSignature,
 };
 
 #[derive(Debug, PartialEq, Clone)]
@@ -820,10 +821,30 @@ impl SingleAttestation {
     }
 }
 
+/// The attestation of one validator with its XMSS signature, as broadcast on the attestation
+/// subnets from Pq on. There are no aggregators: the proposer builds the attestations of its
+/// block from these.
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[derive(Debug, Clone, Serialize, Deserialize, Decode, Encode, TreeHash, PartialEq)]
+#[context_deserialize(ForkName)]
+pub struct SingleAttestationPq {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub committee_index: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attester_index: u64,
+    pub data: AttestationData,
+    pub signature: XmssSignature,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::*;
+
+    mod single_attestation_pq {
+        use super::*;
+        ssz_and_tree_hash_tests!(SingleAttestationPq);
+    }
 
     // Check the in-memory size of an `Attestation`, which is useful for reasoning about memory
     // and preventing regressions.
