@@ -8,6 +8,7 @@ mod exit_cache;
 mod historical_batch;
 mod historical_summary;
 mod iter;
+mod pq_registration_cache;
 mod progressive_balances_cache;
 mod pubkey_cache;
 mod slashings_cache;
@@ -30,6 +31,7 @@ pub use exit_cache::ExitCache;
 pub use historical_batch::HistoricalBatch;
 pub use historical_summary::HistoricalSummary;
 pub use iter::BlockRootsIter;
+pub use pq_registration_cache::PqRegistrationCache;
 pub use progressive_balances_cache::{
     EpochTotalBalances, ProgressiveBalancesCache, is_progressive_balances_enabled,
 };
