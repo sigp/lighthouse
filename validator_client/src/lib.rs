@@ -29,7 +29,9 @@ use eth2::{BeaconNodeHttpClient, Timeouts};
 use initialized_validators::Error::UnableToOpenVotingKeystore;
 use lighthouse_validator_store::LighthouseValidatorStore;
 use parking_lot::RwLock;
+use rayon::prelude::*;
 use reqwest::{Certificate, ClientBuilder, StatusCode};
+use signing_method::{PqSeeds, PqSigner, SigningMethod};
 use slot_clock::SlotClock;
 use slot_clock::SystemTimeSlotClock;
 use std::fs::File;
@@ -37,7 +39,8 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use task_executor::{RayonPoolType, TaskExecutor};
 use tokio::{
     sync::{broadcast, mpsc},
     time::{Duration, sleep},
@@ -226,6 +229,15 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
             })?;
 
         load_pq_validator_keys(&mut validators, &config, &context.eth2_config.spec).await?;
+
+        if config.insecure_interop_pq_signers {
+            install_interop_pq_signers(
+                &mut validators,
+                config.interop_pq_vrf_tree_depth,
+                &context.executor,
+            )
+            .await?;
+        }
 
         let voting_pubkeys: Vec<_> = validators.iter_voting_pubkeys().collect();
 
@@ -897,6 +909,78 @@ async fn load_pq_validator_keys(
              they will not sign"
         );
     }
+
+    Ok(())
+}
+
+/// INSECURE, for interop testing only: give every validator that has a local BLS keystore and
+/// no post-quantum keys the post-quantum keys of an interop validator, whose seeds are hashes
+/// of its BLS secret key. See `Config::insecure_interop_pq_signers`.
+///
+/// `vrf_tree_depth` is the depth of the populated part of the VRF trees, which must be the one
+/// that the genesis state was built with.
+///
+/// The XMSS keys are expanded here, in parallel on the high priority rayon pool of `executor`:
+/// the public key of a key, which names its signer, is only known once the key is expanded.
+async fn install_interop_pq_signers(
+    validators: &mut InitializedValidators,
+    vrf_tree_depth: usize,
+    executor: &TaskExecutor,
+) -> Result<(), String> {
+    let keypairs = validators
+        .iter_voting_pubkeys()
+        .filter(|validator_pubkey| validators.pq_signer(validator_pubkey).is_none())
+        .filter_map(|validator_pubkey| {
+            match validators.signing_method(validator_pubkey)?.as_ref() {
+                SigningMethod::LocalKeystore { voting_keypair, .. } => {
+                    Some((*validator_pubkey, voting_keypair.clone()))
+                }
+                // The BLS secret key of the validator is not in this client.
+                SigningMethod::Web3Signer { .. } => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if keypairs.is_empty() {
+        return Ok(());
+    }
+
+    warn!(
+        validators = keypairs.len(),
+        vrf_tree_depth,
+        "Deriving INSECURE interop PQ keys from the BLS keys of the validators. Anyone who \
+         knows a BLS key can sign for its validator: use this for interop testing only"
+    );
+    let started = Instant::now();
+    let signers = executor
+        .spawn_blocking_with_rayon_async(RayonPoolType::HighPriority, move || {
+            keypairs
+                .par_iter()
+                .map(|(validator_pubkey, keypair)| {
+                    let seeds = PqSeeds::new(
+                        genesis::interop_xmss_seed(&keypair.sk),
+                        genesis::interop_vrf_seed(&keypair.sk),
+                    );
+                    (
+                        *validator_pubkey,
+                        Arc::new(PqSigner::from_seeds(seeds, vrf_tree_depth)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| "Unable to derive interop PQ keys: the executor shut down".to_string())?;
+
+    for (validator_pubkey, signer) in signers {
+        validators
+            .set_pq_signer(validator_pubkey, signer)
+            .map_err(|e| {
+                format!("Unable to set the interop PQ keys of {validator_pubkey:?}: {e:?}")
+            })?;
+    }
+    info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "Derived interop PQ keys"
+    );
 
     Ok(())
 }

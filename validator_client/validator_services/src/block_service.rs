@@ -2,10 +2,10 @@ use crate::request_auth_cache::RequestAuthCache;
 use beacon_node_fallback::{ApiTopic, BeaconNodeFallback, Error as FallbackError, Errors};
 use bls::PublicKeyBytes;
 use builder_store::BuilderStore;
-use builder_types::SignedRequestAuth;
+use builder_types::{BuilderConfig, SignedRequestAuth};
 use eth2::BeaconNodeHttpClient;
 use eth2::types::{
-    BlockAndEnvelope, GraffitiPolicy, ProduceBlockV4Response,
+    BlockAndEnvelope, GraffitiPolicy, ProduceBlockV4Response, RandaoRevealQuery,
     SignedExecutionPayloadEnvelopeContents,
 };
 use graffiti_file::{GraffitiFile, determine_graffiti};
@@ -622,12 +622,23 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             &[validator_metrics::BEACON_BLOCK],
         );
 
-        let randao_reveal = match self
-            .validator_store
-            .randao_reveal(validator_pubkey, slot.epoch(S::E::slots_per_epoch()))
-            .await
-        {
-            Ok(signature) => signature.into(),
+        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+
+        // From Pq on the RANDAO reveal of a block is the VRF proof of its proposer for the slot.
+        // Before, it is the proposer's BLS signature of the epoch.
+        let randao_reveal_result = if fork_name.pq_enabled() {
+            self.validator_store
+                .randao_vrf_proof(validator_pubkey, slot)
+                .await
+                .map(RandaoRevealQuery::VrfProof)
+        } else {
+            self.validator_store
+                .randao_reveal(validator_pubkey, slot.epoch(S::E::slots_per_epoch()))
+                .await
+                .map(|signature| RandaoRevealQuery::Signature(signature.into()))
+        };
+        let randao_reveal = match randao_reveal_result {
+            Ok(randao_reveal) => randao_reveal,
             Err(ValidatorStoreError::UnknownPubkey(pubkey)) => {
                 // A pubkey can be missing when a validator was recently removed
                 // via the API.
@@ -665,8 +676,6 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         info!(slot = slot.as_u64(), "Requesting unsigned block");
 
         // Check if Gloas fork is active at this slot
-        let fork_name = self_ref.chain_spec.fork_name_at_slot::<S::E>(slot);
-
         let (block_proposer, unsigned_block, builder_url, envelope_action) = if fork_name
             .gloas_enabled()
         {
@@ -677,22 +686,29 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             // back to a local or p2p payload. Per-builder sign failures are logged and omitted
             // inside `builder_config`, and each sign runs under `REQUEST_AUTH_SIGN_TIMEOUT`, so
             // neither a failed nor a stalled signer ever fails (or stalls) the proposal.
-            let builder_config = self_ref
-                .configured_builders
-                .builder_config(&validator_pubkey, |auth_data| async move {
-                    sign_request_auth_with_deadline(self_ref.request_auth_cache.get_or_sign(
-                        slot,
-                        validator_pubkey,
-                        auth_data,
-                        |request_auth_v1| {
-                            self_ref
-                                .validator_store
-                                .sign_request_auth_v1(validator_pubkey, request_auth_v1)
-                        },
-                    ))
+            //
+            // A Pq proposer builds its own payload: no builder is asked for a bid, and no
+            // request auth is signed.
+            let builder_config = if fork_name.pq_enabled() {
+                BuilderConfig::empty()
+            } else {
+                self_ref
+                    .configured_builders
+                    .builder_config(&validator_pubkey, |auth_data| async move {
+                        sign_request_auth_with_deadline(self_ref.request_auth_cache.get_or_sign(
+                            slot,
+                            validator_pubkey,
+                            auth_data,
+                            |request_auth_v1| {
+                                self_ref
+                                    .validator_store
+                                    .sign_request_auth_v1(validator_pubkey, request_auth_v1)
+                            },
+                        ))
+                        .await
+                    })
                     .await
-                })
-                .await;
+            };
             debug!(
                 slot = slot.as_u64(),
                 builders = builder_config.builders.len(),
@@ -713,7 +729,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     beacon_node
                         .post_validator_blocks_v4_ssz::<S::E>(
                             slot,
-                            randao_reveal_ref,
+                            randao_reveal_ref.clone(),
                             graffiti.as_ref(),
                             include_payload,
                             builder_config_ref,
@@ -744,7 +760,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                             let (json_block_response, metadata) = beacon_node
                                 .post_validator_blocks_v4::<S::E>(
                                     slot,
-                                    randao_reveal_ref,
+                                    randao_reveal_ref.clone(),
                                     graffiti.as_ref(),
                                     include_payload,
                                     builder_config_ref,
@@ -784,6 +800,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             //
             // Proposer nodes will always be tried last during each pass since it's likely that they don't have a
             // great view of attestations on the network.
+            let RandaoRevealQuery::Signature(randao_reveal_ref) = randao_reveal_ref else {
+                return Err(BlockError::Irrecoverable(
+                    "The RANDAO reveal of a block before the Gloas fork is a BLS signature"
+                        .to_string(),
+                ));
+            };
             let ssz_block_response = proposer_fallback
                 .request_proposers_last(|beacon_node| async move {
                     let _get_timer = validator_metrics::start_timer_vec(

@@ -202,6 +202,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BuilderPreferencesServ
                 continue;
             }
 
+            // A Pq proposer builds its own payload: no builder is sent preferences, and no
+            // request auth is signed for one.
+            if fork_name.pq_enabled() {
+                continue;
+            }
+
             let proposers = match self.inner.duties_service.proposers.read().get(&epoch) {
                 Some((_, proposers)) => proposers.clone(),
                 None => continue,
