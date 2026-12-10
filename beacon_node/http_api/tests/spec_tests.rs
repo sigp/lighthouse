@@ -58,7 +58,6 @@ struct ObjectSchemaByEndpoint {
 struct ChainData {
     attestation_data_root: Hash256,
     block: serde_json::Value,
-    blinded_block: serde_json::Value,
     next_block_root: Hash256,
     execution_payload_envelope: serde_json::Value,
 }
@@ -358,13 +357,9 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
     })
     .unwrap();
 
-    let signed_blinded_block = next_block.signed_block().clone_as_blinded();
-    let blinded_block = serde_json::to_value(&signed_blinded_block).unwrap();
-
     ChainData {
         attestation_data_root,
         block,
-        blinded_block,
         next_block_root,
         execution_payload_envelope,
     }
@@ -723,7 +718,6 @@ fn create_request_body(
     endpoint: &str,
     harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
     block: serde_json::Value,
-    blinded_block: serde_json::Value,
     execution_payload_envelope: serde_json::Value,
 ) -> Option<serde_json::Value> {
     let head_snapshot = harness.chain.head_snapshot();
@@ -913,7 +907,6 @@ fn create_request_body(
             Some([serde_json::to_value(payload_attestation_message).unwrap()].into())
         }
         "/eth/v2/beacon/blocks" => Some(block),
-        "/eth/v2/beacon/blinded_blocks" => Some(blinded_block),
         "/eth/v1/beacon/execution_payload_bids" => {
             Some(serde_json::to_value(signed_execution_payload_bid).unwrap())
         }
@@ -962,7 +955,6 @@ async fn http_api_spec_test() -> Result<(), String> {
     let ChainData {
         attestation_data_root,
         block,
-        blinded_block,
         next_block_root,
         execution_payload_envelope,
     } = populate_chain_data(&harness).await;
@@ -1053,7 +1045,6 @@ async fn http_api_spec_test() -> Result<(), String> {
             endpoint,
             &harness,
             block.clone(),
-            blinded_block.clone(),
             execution_payload_envelope.clone(),
         )
         .unwrap();
