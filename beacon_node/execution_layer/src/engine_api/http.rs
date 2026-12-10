@@ -1436,6 +1436,8 @@ impl HttpJsonRpc {
                     Err(Error::RequiredMethodUnsupported("engine_newPayloadV5"))
                 }
             }
+            // TODO(heze): nothing builds `NewPayloadRequest::Heze` yet. The payload notifier
+            // sends Heze payloads as a Gloas request over `engine_newPayloadV5`.
             NewPayloadRequest::Heze(_) => Err(Error::UnsupportedForkVariant(
                 "newPayload not implemented for Heze".to_string(),
             )),
