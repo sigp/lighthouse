@@ -5498,6 +5498,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b#17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b"
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5576,6 +5581,14 @@ dependencies = [
  "types",
  "validator_dir",
  "yaml_serde",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b#17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b"
+dependencies = [
+ "keccak256",
 ]
 
 [[package]]
@@ -11423,6 +11436,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
+]
+
+[[package]]
+name = "xmss"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "criterion",
+ "ethereum_hashing",
+ "ethereum_ssz",
+ "hex",
+ "lean_xmss",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tree_hash",
+ "zeroize",
 ]
 
 [[package]]
