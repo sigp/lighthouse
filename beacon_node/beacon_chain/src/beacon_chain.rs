@@ -5490,12 +5490,23 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // For Gloas, when the head payload is Full, we need to apply the parent's
         // execution requests to the state to get the correct withdrawals.
         if parent_payload_status == Some(fork_choice::PayloadStatus::Full) {
+            // Applying the registration, preregistration and voluntary exit requests of a Pq
+            // envelope is not implemented.
+            let gloas_execution_requests =
+                |summary: &SignedExecutionPayloadEnvelopeSummary<T::EthSpec>| {
+                    summary.execution_requests_gloas().cloned().map_err(|_| {
+                        Error::PqNotImplemented(
+                            "applying the execution requests of a Pq parent envelope".to_owned(),
+                        )
+                    })
+                };
             let cached_execution_requests = if parent_block_root == head_block_root {
                 cached_head
                     .snapshot
                     .execution_envelope
-                    .as_ref()
-                    .map(|summary| summary.execution_requests.clone())
+                    .as_deref()
+                    .map(gloas_execution_requests)
+                    .transpose()?
             } else {
                 None
             };
@@ -5504,8 +5515,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None => self
                     .store
                     .get_payload_envelope_summary(&parent_block_root)?
-                    .map(|summary| summary.execution_requests)
-                    .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
+                    .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))
+                    .and_then(|summary| gloas_execution_requests(&summary))?,
             };
 
             apply_parent_execution_payload(&mut advanced_state, &execution_requests, &self.spec)

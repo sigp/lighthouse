@@ -56,8 +56,8 @@ use types::ApplicationDomain;
 use types::{
     Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, Hash256,
     ProposerPreferences, RelativeEpoch, SelectionProof, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, SingleAttestation, Slot,
-    Spec,
+    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas, SignedProposerPreferences,
+    SignedRoot, SingleAttestation, Slot, Spec,
     attestation::AttestationBase,
     consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
 };
@@ -5589,7 +5589,7 @@ impl ApiTester {
             .get_by_block_root(block_root)
             .cloned()
             .expect("envelope should exist in pending cache for local building");
-        assert_eq!(envelope.beacon_block_root, block_root);
+        assert_eq!(envelope.beacon_block_root(), block_root);
         assert_eq!(envelope.slot(), slot);
     }
 
@@ -5600,9 +5600,9 @@ impl ApiTester {
         block_root: Hash256,
         slot: Slot,
     ) {
-        assert_eq!(envelope.beacon_block_root, block_root);
+        assert_eq!(envelope.beacon_block_root(), block_root);
         assert_eq!(envelope.slot(), slot);
-        assert_eq!(envelope.builder_index, BUILDER_INDEX_SELF_BUILD);
+        assert_eq!(envelope.builder_index(), BUILDER_INDEX_SELF_BUILD);
     }
 
     /// Sign an execution payload envelope.
@@ -5621,10 +5621,13 @@ impl ApiTester {
         let signing_root = envelope.signing_root(domain);
         let signature = sk.sign(signing_root);
 
-        SignedExecutionPayloadEnvelope {
-            message: envelope,
+        let ExecutionPayloadEnvelope::Gloas(message) = envelope else {
+            panic!("only a Gloas envelope carries a BLS signature");
+        };
+        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message,
             signature,
-        }
+        })
     }
 
     fn advance_to_gloas_slot(&self) -> Option<(Slot, Epoch, ForkName)> {
@@ -5698,7 +5701,8 @@ impl ApiTester {
         let (sk, _, mut envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        envelope.payload.gas_limit = envelope.payload.gas_limit.saturating_add(1);
+        let gas_limit = &mut envelope.payload_mut().gas_limit;
+        *gas_limit = gas_limit.saturating_add(1);
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -5737,7 +5741,7 @@ impl ApiTester {
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
         // The envelope passes gossip checks, and the EL rejects its payload on import.
-        let parent_hash = envelope.payload.parent_hash;
+        let parent_hash = envelope.payload().parent_hash;
         self.harness.mock_execution_layer.as_ref().inspect(|el| {
             el.server.all_payloads_invalid_on_new_payload(parent_hash);
         });
@@ -6169,7 +6173,7 @@ impl ApiTester {
             .chain
             .pending_payload_envelopes
             .write()
-            .take_blobs(envelope.beacon_block_root);
+            .take_blobs(envelope.beacon_block_root());
         assert!(
             drained_blobs.is_some_and(|blobs| !blobs.is_empty()),
             "precondition: the block should commit to blobs"
@@ -6208,7 +6212,7 @@ impl ApiTester {
         let (sk, _, envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        let block_root = envelope.beacon_block_root;
+        let block_root = envelope.beacon_block_root();
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -6512,7 +6516,7 @@ impl ApiTester {
             self.chain
                 .pending_payload_envelopes
                 .write()
-                .remove(envelope.beacon_block_root);
+                .remove(envelope.beacon_block_root());
             let signed_envelope =
                 self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
             let contents = SignedExecutionPayloadEnvelopeContents {

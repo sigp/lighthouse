@@ -79,6 +79,8 @@ pub enum EnvelopeProcessingError {
     },
     /// The envelope was deemed invalid by the execution engine.
     ExecutionInvalid,
+    /// The envelope is a Pq envelope, whose XMSS signature this crate does not verify.
+    PqNotImplemented,
 }
 
 impl From<BeaconStateError> for EnvelopeProcessingError {
@@ -102,6 +104,9 @@ impl From<ArithError> for EnvelopeProcessingError {
 /// `block_state_root` should be the post-block state root (used to fill in the block header
 /// for beacon_block_root verification). If `None`, the latest_block_header must already have
 /// its state_root filled in.
+///
+/// Returns `EnvelopeProcessingError::PqNotImplemented` if asked to verify the signature of a Pq
+/// envelope.
 pub fn verify_execution_payload_envelope<E: EthSpec>(
     state: &BeaconState<E>,
     signed_envelope: &SignedExecutionPayloadEnvelope<E>,
@@ -109,12 +114,22 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     block_state_root: Hash256,
     spec: &ChainSpec,
 ) -> Result<(), EnvelopeProcessingError> {
-    if verify_signatures.is_true() && !signed_envelope.verify_signature_with_state(state, spec)? {
-        return Err(EnvelopeProcessingError::BadSignature);
+    if verify_signatures.is_true() {
+        let is_signature_valid = match signed_envelope {
+            SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                signed_envelope.verify_signature_with_state(state, spec)?
+            }
+            SignedExecutionPayloadEnvelope::Pq(_) => {
+                return Err(EnvelopeProcessingError::PqNotImplemented);
+            }
+        };
+        if !is_signature_valid {
+            return Err(EnvelopeProcessingError::BadSignature);
+        }
     }
 
-    let envelope = &signed_envelope.message;
-    let payload = &envelope.payload;
+    let envelope = signed_envelope.message();
+    let payload = envelope.payload();
 
     // Verify consistency with the beacon block.
     // Use a copy of the header with state_root filled in, matching the spec's approach.
@@ -126,16 +141,16 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     }
     let latest_block_header_root = header.tree_hash_root();
     envelope_verify!(
-        envelope.beacon_block_root == latest_block_header_root,
+        envelope.beacon_block_root() == latest_block_header_root,
         EnvelopeProcessingError::LatestBlockHeaderMismatch {
-            envelope_root: envelope.beacon_block_root,
+            envelope_root: envelope.beacon_block_root(),
             block_header_root: latest_block_header_root,
         }
     );
     envelope_verify!(
-        envelope.parent_beacon_block_root == state.latest_block_header().parent_root,
+        envelope.parent_beacon_block_root() == state.latest_block_header().parent_root,
         EnvelopeProcessingError::ParentBeaconBlockRootMismatch {
-            envelope: envelope.parent_beacon_block_root,
+            envelope: envelope.parent_beacon_block_root(),
             state: state.latest_block_header().parent_root,
         }
     );
@@ -150,10 +165,10 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     // Verify consistency with the committed bid
     let committed_bid = state.latest_execution_payload_bid()?;
     envelope_verify!(
-        envelope.builder_index == committed_bid.builder_index,
+        envelope.builder_index() == committed_bid.builder_index,
         EnvelopeProcessingError::BuilderIndexMismatch {
             committed_bid: committed_bid.builder_index,
-            envelope: envelope.builder_index,
+            envelope: envelope.builder_index(),
         }
     );
     envelope_verify!(
@@ -219,7 +234,7 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     );
 
     // Verify execution requests root matches committed bid
-    let execution_requests_root = envelope.execution_requests.tree_hash_root();
+    let execution_requests_root = envelope.execution_requests_root();
     envelope_verify!(
         execution_requests_root == committed_bid.execution_requests_root,
         EnvelopeProcessingError::ExecutionRequestsRootMismatch {
@@ -272,7 +287,7 @@ mod tests {
         let mut envelope = envelope.unwrap();
 
         // Manually modify the beacon_block_root to make it invalid.
-        envelope.message.beacon_block_root = Hash256::zero();
+        *envelope.message_mut().beacon_block_root_mut() = Hash256::zero();
 
         let block_state_root = block.state_root();
 
@@ -306,7 +321,7 @@ mod tests {
         let mut envelope = envelope.unwrap();
 
         // Manually modify the parent beacon_block_root to make it invalid.
-        envelope.message.parent_beacon_block_root = Hash256::zero();
+        *envelope.message_mut().parent_beacon_block_root_mut() = Hash256::zero();
 
         let block_state_root = block.state_root();
 

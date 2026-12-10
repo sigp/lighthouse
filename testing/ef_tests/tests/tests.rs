@@ -258,10 +258,9 @@ mod ssz_static {
     use types::{
         AttesterSlashingBase, AttesterSlashingElectra, Builder, BuilderPendingPayment,
         BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
-        ExecutionPayloadEnvelope, IndexedPayloadAttestation, LightClientBootstrapAltair,
-        PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-        WithdrawalRequest, *,
+        IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
+        PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
+        PendingPartialWithdrawal, SignedExecutionPayloadBid, WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -577,6 +576,7 @@ mod ssz_static {
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<ExecutionRequestsGloas<Spec>, Spec>::gloas_only().run();
+        SszStaticHandler::<ExecutionRequestsPq<Spec>, Spec>::pq_only().run();
     }
 
     // Gloas and later
@@ -626,14 +626,19 @@ mod ssz_static {
         SszStaticHandler::<IndexedPayloadAttestation<Spec>, Spec>::gloas_and_later().run();
     }
 
+    // From Pq on, the envelope carries the Pq execution requests.
     #[test]
     fn execution_payload_envelope() {
-        SszStaticHandler::<ExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopePq<Spec>, Spec>::pq_only().run();
     }
 
+    // From Pq on, the envelope carries an XMSS signature.
     #[test]
     fn signed_execution_payload_envelope() {
-        SszStaticHandler::<SignedExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_through_heze()
+            .run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopePq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]

@@ -2924,11 +2924,7 @@ async fn gloas_payload_database_invariants() {
         let (child_contents, child_envelope, child_state) = rig
             .make_block_with_envelope_on(state, child_slot, PayloadStatus::Empty)
             .await;
-        assert!(
-            !child_contents
-                .0
-                .is_parent_block_full(envelope.message.payload.block_hash)
-        );
+        assert!(!child_contents.0.is_parent_block_full(envelope.block_hash()));
         let child_root = child_contents.0.canonical_root();
         let child_state_root = child_contents.0.state_root();
         rig.process_block(child_slot, child_root, child_contents)
@@ -6180,8 +6176,8 @@ async fn payload_envelope_storage_body_encoding() {
             ..Default::default()
         },
     ] {
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
@@ -6189,14 +6185,14 @@ async fn payload_envelope_storage_body_encoding() {
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
             signature: Signature::empty(),
-        };
+        });
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         assert_eq!(
             store
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            Some(ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            Some(ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store.get_signed_payload_envelope(&block_root).unwrap(),
@@ -6210,8 +6206,8 @@ async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
     let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
     let block_root = Hash256::repeat_byte(0x11);
-    let envelope = SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+    let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash: ExecutionBlockHash::repeat_byte(0x22),
                 ..Default::default()
@@ -6222,7 +6218,7 @@ async fn payload_envelope_schema_v31_migration() {
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
         },
         signature: Signature::empty(),
-    };
+    });
 
     // Write the v30 full-envelope representation directly into `PayloadEnvelope`.
     store
@@ -6313,7 +6309,7 @@ async fn payload_envelope_schema_v31_migration_discards_finalized_empty_envelope
             assert_eq!(
                 child_contents
                     .0
-                    .is_parent_block_full(parent_envelope.message.payload.block_hash),
+                    .is_parent_block_full(parent_envelope.block_hash()),
                 parent_payload_status == PayloadStatus::Full
             );
             rig.process_block(child_slot, child_root, child_contents)
@@ -6392,8 +6388,8 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
-    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
@@ -6434,8 +6430,8 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     migrate_schema::<DiskHarnessType<E>>(store.clone(), SchemaVersion(30), SchemaVersion(31))
         .expect("schema upgrade to v31 should succeed");
 
-    for envelope in envelopes {
-        let block_root = envelope.message.beacon_block_root;
+    for envelope in envelopes.map(SignedExecutionPayloadEnvelope::Gloas) {
+        let block_root = envelope.beacon_block_root();
         let summary = store
             .get_payload_envelope_summary(&block_root)
             .unwrap()
@@ -6450,8 +6446,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            retain_body
-                .then(|| ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            retain_body.then(|| ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store

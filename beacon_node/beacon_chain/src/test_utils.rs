@@ -1455,7 +1455,7 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let envelope = ExecutionPayloadEnvelope {
+        let envelope = ExecutionPayloadEnvelopeGloas {
             payload,
             execution_requests: ExecutionRequestsGloas::default(),
             builder_index: bid.builder_index,
@@ -1480,10 +1480,10 @@ where
             post_state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
-        SignedExecutionPayloadEnvelope {
+        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
             message: envelope,
             signature,
-        }
+        })
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1660,11 +1660,20 @@ where
                 );
                 let message = envelope.signing_root(domain);
                 let signature = self.validator_keypairs[proposer_index].sk.sign(message);
-                SignedExecutionPayloadEnvelope {
-                    message: Arc::unwrap_or_clone(envelope),
-                    signature,
+                match Arc::unwrap_or_clone(envelope) {
+                    ExecutionPayloadEnvelope::Gloas(message) => {
+                        Ok(SignedExecutionPayloadEnvelope::Gloas(
+                            SignedExecutionPayloadEnvelopeGloas { message, signature },
+                        ))
+                    }
+                    // The harness signs with BLS keys, and a Pq envelope carries an XMSS
+                    // signature.
+                    ExecutionPayloadEnvelope::Pq(_) => Err(BlockProductionError::PqNotImplemented(
+                        "signing a Pq envelope in the test harness".to_owned(),
+                    )),
                 }
-            });
+            })
+            .transpose()?;
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
         Ok((block_contents, signed_envelope, post_block_state))
@@ -3452,7 +3461,7 @@ where
             slot = %signed_envelope.slot(),
             "Processing execution payload envelope"
         );
-        let payload_block_hash = signed_envelope.message.payload.block_hash;
+        let payload_block_hash = signed_envelope.block_hash();
 
         state_processing::envelope_processing::verify_execution_payload_envelope(
             state,
@@ -3484,11 +3493,15 @@ where
             .map(kzg_commitment_to_versioned_hash)
             .collect();
 
+        // No new payload request carries the execution requests of a Pq envelope.
+        let envelope = signed_envelope
+            .message_gloas()
+            .expect("harness should process a Gloas envelope");
         let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &signed_envelope.message.payload,
+            execution_payload: &envelope.payload,
             versioned_hashes,
             parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &signed_envelope.message.execution_requests,
+            execution_requests: &envelope.execution_requests,
         });
 
         self.chain

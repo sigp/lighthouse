@@ -7,8 +7,9 @@ use tracing::warn;
 use types::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 
 use crate::{
-    BeaconChain, BeaconChainTypes, NotifyExecutionLayer, PayloadVerificationError,
-    execution_payload::notify_new_payload, payload_envelope_verification::EnvelopeError,
+    BeaconChain, BeaconChainError, BeaconChainTypes, NotifyExecutionLayer,
+    PayloadVerificationError, execution_payload::notify_new_payload,
+    payload_envelope_verification::EnvelopeError,
 };
 
 /// Used to await the result of executing payload with a remote EE.
@@ -27,15 +28,13 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
         notify_execution_layer: NotifyExecutionLayer,
     ) -> Result<Self, EnvelopeError> {
         let payload_verification_status = {
-            let payload_message = &envelope.message;
-
             match notify_execution_layer {
                 NotifyExecutionLayer::No if chain.config.optimistic_finalized_sync => {
                     let new_payload_request = Self::build_new_payload_request(&envelope, &block)?;
                     // TODO(gloas): check and test RLP block hash calculation post-Gloas
                     if let Err(e) = new_payload_request.perform_optimistic_sync_verifications() {
                         warn!(
-                            block_number = ?payload_message.payload.block_number,
+                            block_number = ?envelope.payload().block_number,
                             info = "you can silence this warning with --disable-optimistic-finalized-sync",
                             error = ?e,
                             "Falling back to slow block hash verification"
@@ -68,10 +67,23 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
         }
     }
 
+    /// Returns `BeaconChainError::PqNotImplemented` for a Pq envelope: no `NewPayloadRequest`
+    /// carries the Pq execution requests.
     fn build_new_payload_request<'a>(
         envelope: &'a SignedExecutionPayloadEnvelope<T::EthSpec>,
         block: &'a SignedBeaconBlock<T::EthSpec>,
     ) -> Result<NewPayloadRequest<'a, T::EthSpec>, PayloadVerificationError> {
+        let envelope = match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => &envelope.message,
+            SignedExecutionPayloadEnvelope::Pq(_) => {
+                return Err(PayloadVerificationError::BeaconChainError(Box::new(
+                    BeaconChainError::PqNotImplemented(
+                        "new payload request for a Pq envelope".to_owned(),
+                    ),
+                )));
+            }
+        };
+
         let bid = &block
             .message()
             .body()
@@ -86,10 +98,10 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             .collect();
 
         Ok(NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &envelope.message.payload,
+            execution_payload: &envelope.payload,
             versioned_hashes,
-            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
-            execution_requests: &envelope.message.execution_requests,
+            parent_beacon_block_root: envelope.parent_beacon_block_root,
+            execution_requests: &envelope.execution_requests,
         }))
     }
 }
