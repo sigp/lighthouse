@@ -1,13 +1,18 @@
 use beacon_chain::custody_context::NodeCustodyType;
 use beacon_chain::observed_operations::ObservationOutcome;
+use beacon_chain::pending_payload_envelopes::PendingEnvelopeData;
+use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::test_utils::{
     AttestationStrategy, BeaconChainHarness, BlockStrategy, EphemeralHarnessType,
     RelativeSyncCommittee,
 };
 use bls::FixedBytesExtended;
 use bls::{Signature, SignatureBytes};
+use eth2::CONSENSUS_VERSION_HEADER;
 use eth2::types::{
-    BeaconCommitteeSelection, BeaconCommitteeSubscription, PublishBlockRequest,
+    BeaconCommitteeSelection, BeaconCommitteeSubscription, BuilderConfig, BuilderId,
+    BuilderPreferenceEntry, BuilderStatus, BuildersRequestBody, KzgProofs, PublishBlockRequest,
+    RequestAuth, RequestAuthData, SignedExecutionPayloadEnvelopeContents, SignedRequestAuth,
     SyncCommitteeSelection, ValidatorId, ValidatorIndexData, ValidatorStatus,
     ValidatorsRequestBody,
 };
@@ -21,10 +26,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tree_hash::TreeHash;
 use types::{
-    Address, Epoch, EthSpec, Hash256, MainnetEthSpec, PendingConsolidation, PendingDeposit,
+    Address, BlobsList, BuilderPendingWithdrawal, Epoch, EthSpec, ForkName, Hash256,
+    MainnetEthSpec, PayloadAttestationData, PendingConsolidation, PendingDeposit,
     PendingPartialWithdrawal, ProposerPreparationData, SignedContributionAndProof,
-    SignedValidatorRegistrationData, Slot, SyncCommitteeContribution, SyncCommitteeSubscription,
-    ValidatorRegistrationData,
+    SignedExecutionPayloadBidGloas, SignedProposerPreferences, SignedValidatorRegistrationData,
+    Slot, SyncCommitteeContribution, SyncCommitteeSubscription, ValidatorRegistrationData,
 };
 
 type E = MainnetEthSpec;
@@ -32,6 +38,16 @@ type E = MainnetEthSpec;
 const SLOTS_PER_EPOCH: u64 = 32;
 const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
 const CHAIN_LENGTH: u64 = SLOTS_PER_EPOCH * 5 - 1;
+
+// Deprecated endpoints are not tested
+const DEPRECATED_ENDPOINTS: &[&str] = &[
+    // TODO: delete the following endpoint when https://github.com/sigp/lighthouse/pull/10215 is merged
+    "/eth/v2/debug/fork_choice",
+    // The following endpoints are deprecated
+    "/eth/v3/validator/blocks/{slot}",
+    "/eth/v1/beacon/blinded_blocks/{block_id}",
+    "/eth/v2/beacon/blinded_blocks",
+];
 
 struct ObjectSchemaByEndpoint {
     get_response: HashMap<String, ObjectSchema>,
@@ -43,6 +59,8 @@ struct ChainData {
     attestation_data_root: Hash256,
     block: serde_json::Value,
     blinded_block: serde_json::Value,
+    next_block_root: Hash256,
+    execution_payload_envelope: serde_json::Value,
 }
 
 async fn new() -> (
@@ -52,8 +70,7 @@ async fn new() -> (
     PeerId,
     network::NetworkReceivers<E>,
 ) {
-    // Create a spec with Fulu fork starting from epoch 0
-    // because some endpoints like sync committee require Altair fork, so we start with Fulu straight away
+    // Create a spec with Gloas fork starting from epoch 0
     let mut spec = E::default_spec();
     spec.altair_fork_epoch = Some(Epoch::new(0));
     spec.bellatrix_fork_epoch = Some(Epoch::new(0));
@@ -61,6 +78,7 @@ async fn new() -> (
     spec.deneb_fork_epoch = Some(Epoch::new(0));
     spec.electra_fork_epoch = Some(Epoch::new(0));
     spec.fulu_fork_epoch = Some(Epoch::new(0));
+    spec.gloas_fork_epoch = Some(Epoch::new(0));
     // Allow voluntary exits without waiting
     spec.shard_committee_period = 0;
 
@@ -68,6 +86,8 @@ async fn new() -> (
         .spec(spec.into())
         .deterministic_keypairs(VALIDATOR_COUNT)
         .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
+        // Register a builder so that /eth/v1/beacon/states/{state_id}/builders contains data
+        .genesis_builders(vec![8], 2_000_000_000)
         .fresh_ephemeral_store()
         .mock_execution_layer()
         .node_custody_type(NodeCustodyType::Supernode)
@@ -76,10 +96,11 @@ async fn new() -> (
     // Ensure blocks to have blob data so that /eth/v1/beacon/blob_sidecars/{block_id} contains data
     harness.execution_block_generator().set_min_blob_count(1);
 
-    harness.advance_slot();
-
     // Build a chain with light client data to achieve finalization (required for light_client endpoints)
+    // the head block is at the current slot
     for _ in 0..CHAIN_LENGTH {
+        harness.advance_slot();
+
         harness
             .extend_chain_with_light_client_data(
                 1,
@@ -87,8 +108,6 @@ async fn new() -> (
                 AttestationStrategy::AllValidators,
             )
             .await;
-
-        harness.advance_slot();
     }
 
     let harness = Arc::new(harness);
@@ -209,6 +228,34 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
         .chain
         .import_attester_slashing(verified_attester_slashing);
 
+    // Create payload attestation so that /eth/v1/beacon/pool/payload_attestations contains data
+    let head_slot = head_snapshot.beacon_block.slot();
+    let ptc = head_snapshot
+        .beacon_state
+        .get_ptc(head_slot, &harness.spec)
+        .unwrap();
+    let payload_attestation_message = harness.make_payload_attestation_message(
+        ptc.0[0],
+        PayloadAttestationData {
+            beacon_block_root: block_root,
+            slot: head_slot,
+            payload_present: true,
+            blob_data_available: true,
+        },
+        &head_snapshot.beacon_state.fork(),
+    );
+    harness
+        .import_payload_attestation_message(payload_attestation_message)
+        .unwrap();
+
+    // Create proposer preferences so that /eth/v1/beacon/proposer_preferences contains data
+    harness
+        .chain
+        .gossip_verified_proposer_preferences_cache
+        .insert_preferences(GossipVerifiedProposerPreferences {
+            signed_preferences: Arc::new(SignedProposerPreferences::empty()),
+        });
+
     let finalized_checkpoint = harness
         .chain
         .canonical_head
@@ -226,7 +273,8 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
         .unwrap()
         .unwrap();
 
-    // Populate the state with deposits, consolidations, and partial_withdrawals so that these endpoints contain data
+    // Populate the state with deposits, consolidations, partial_withdrawals
+    // and builder_pending_withdrawals so that these endpoints contain data
     finalized_state
         .pending_deposits_mut()
         .unwrap()
@@ -258,6 +306,16 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
         })
         .unwrap();
 
+    finalized_state
+        .builder_pending_withdrawals_mut()
+        .unwrap()
+        .push(BuilderPendingWithdrawal {
+            fee_recipient: Address::zero(),
+            amount: 1_000_000_000,
+            builder_index: 0,
+        })
+        .unwrap();
+
     harness
         .chain
         .store
@@ -271,12 +329,34 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
         )
         .unwrap();
 
-    // create blocks for POST /eth/v2/beacon/blocks and blinded_blocks endpoint
-    let (next_block, _next_state) = harness
-        .make_block(harness.get_current_state(), harness.get_current_slot())
+    // create blocks for POST /eth/v2/beacon/blocks
+    // the head block is at the current slot, so we make a block for the next slot after the current slot
+    let (next_block, signed_envelope, _next_state) = harness
+        .make_block_with_envelope(harness.get_current_state(), harness.get_current_slot() + 1)
         .await;
     let next_block = PublishBlockRequest::from(next_block);
     let block = serde_json::to_value(&next_block).unwrap();
+    let next_block_root = next_block.signed_block().canonical_root();
+    let signed_envelope = signed_envelope.unwrap();
+
+    // The harness removes the envelope from the cache when the block is created, put it back so that
+    // /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root} contains data
+    harness
+        .chain
+        .pending_payload_envelopes
+        .write()
+        .insert(PendingEnvelopeData {
+            envelope: Arc::new(signed_envelope.message.clone()),
+            blobs: None,
+        });
+
+    // For POST /eth/v1/beacon/execution_payload_envelopes
+    let execution_payload_envelope = serde_json::to_value(SignedExecutionPayloadEnvelopeContents {
+        signed_execution_payload_envelope: signed_envelope,
+        kzg_proofs: KzgProofs::<E>::default(),
+        blobs: BlobsList::<E>::default(),
+    })
+    .unwrap();
 
     let signed_blinded_block = next_block.signed_block().clone_as_blinded();
     let blinded_block = serde_json::to_value(&signed_blinded_block).unwrap();
@@ -285,15 +365,16 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
         attestation_data_root,
         block,
         blinded_block,
+        next_block_root,
+        execution_payload_envelope,
     }
 }
 
 // Extract the full ObjectSchema for each endpoint, the ObjectSchema contains all info that we need for the checks
 async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
     // Use the latest release version (not the dev version)
-    let url =
-        "https://github.com/ethereum/beacon-APIs/releases/latest/download/beacon-node-oapi.yaml";
-
+    // TODO:: change to official v5.0.0 release when available
+    let url = "https://github.com/ethereum/beacon-APIs/releases/download/v5.0.0-beta.0/beacon-node-oapi.yaml";
     let yaml = if std::env::var("CI").is_ok() {
         // In CI, download with Github token to avoid rate limiting
         let token = std::env::var("GITHUB_TOKEN").unwrap();
@@ -395,8 +476,8 @@ fn check_field(
     // i.e., the first ObjectSchema, which is usually the latest fork version
     if !object_schema.any_of.is_empty() {
         let oor = &object_schema.any_of[0];
-        let object_schema_any = return_object_schema(oor);
-        check_field(result_json, object_schema_any, endpoint)?;
+        let object_schema_any_of = return_object_schema(oor);
+        check_field(result_json, object_schema_any_of, endpoint)?;
     }
 
     // Some endpoints request_body has oneOf, example:
@@ -404,8 +485,16 @@ fn check_field(
     // we pick one of the schema to do the check
     if !object_schema.one_of.is_empty() {
         let oor = &object_schema.one_of[0];
-        let object_schema_any = return_object_schema(oor);
-        check_field(result_json, object_schema_any, endpoint)?;
+        let object_schema_one_of = return_object_schema(oor);
+        check_field(result_json, object_schema_one_of, endpoint)?;
+    }
+
+    // Some endpoints have allOf, example: Gloas BeaconBlock:
+    // https://github.com/ethereum/beacon-APIs/blob/9341b5ce809aeff0d62ca3bbdd3f591fe020238a/types/gloas/block.yaml#L58-L66
+    // the result_json needs to satisfy all of the schemas
+    for oor in &object_schema.all_of {
+        let object_schema_all_of = return_object_schema(oor);
+        check_field(result_json, object_schema_all_of, endpoint)?;
     }
 
     // extract the required fields from the object_schema
@@ -448,7 +537,8 @@ fn check_field(
             );
             continue;
         };
-        check_field(result_json_inner, object_schema_inner, endpoint)?;
+        check_field(result_json_inner, object_schema_inner, endpoint)
+            .map_err(|e| format!("{}, in field `{}`", e, name))?;
     }
 
     // if the type is Array, check each Object in the Array
@@ -580,6 +670,7 @@ fn replace_parameter(
     harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
     peer_id: PeerId,
     attestation_data_root: Hash256,
+    next_block_root: Hash256,
 ) -> String {
     let head_snapshot = harness.chain.head_snapshot();
     let block_root = head_snapshot.beacon_block_root;
@@ -592,6 +683,8 @@ fn replace_parameter(
         .saturating_sub(2);
 
     let slot = current_slot.to_string();
+    // The head block is at the current slot, so block production endpoints are queried at the next slot
+    let next_slot = (current_slot + 1).to_string();
     let epoch = current_epoch.to_string();
     let epoch_for_reward = current_epoch_for_reward.to_string();
     let validator_id = "0";
@@ -606,13 +699,16 @@ fn replace_parameter(
     endpoint
         // Need to prioritize replacing the whole endpoint before replacing a single parameter
         .replace("/eth/v1/beacon/light_client/updates", &format!("/eth/v1/beacon/light_client/updates?start_period={}&count={}", start_period, count))
+        .replace("/eth/v1/beacon/rewards/attestations/{epoch}", &format!("/eth/v1/beacon/rewards/attestations/{}", epoch_for_reward))
         .replace("/eth/v1/validator/attestation_data", &format!("/eth/v1/validator/attestation_data?slot={}&committee_index={}", slot, committee_index))
         .replace(
             "/eth/v1/validator/sync_committee_contribution",
             &format!("/eth/v1/validator/sync_committee_contribution/?slot={}&subcommittee_index={}&beacon_block_root={}", slot, subcommittee_index, block_root))
+        .replace("/eth/v1/validator/payload_attestation_data", &format!("/eth/v1/validator/payload_attestation_data?slot={}", slot))
+        .replace("/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}", &format!("/eth/v1/validator/execution_payload_envelopes/{}/{}", next_slot,next_block_root))
         .replace("/eth/v2/validator/aggregate_attestation", &format!("/eth/v2/validator/aggregate_attestation?attestation_data_root={:?}&slot={}&committee_index={}", attestation_data_root, slot, committee_index))
-        .replace("/eth/v3/validator/blocks/{slot}", &format!("/eth/v3/validator/blocks/{}?randao_reveal={}&skip_randao_verification=", slot, randao_reveal))
-        .replace("/eth/v1/beacon/rewards/attestations/{epoch}", &format!("/eth/v1/beacon/rewards/attestations/{}", epoch_for_reward))
+        // include_payload=false so that the response is the BeaconBlock only, which is the first schema in the spec
+        .replace("/eth/v4/validator/blocks/{slot}", &format!("/eth/v4/validator/blocks/{}?randao_reveal={}&skip_randao_verification=&include_payload=false", next_slot, randao_reveal))
         .replace("{block_id}", "head")
         .replace("{state_id}", "finalized")
         .replace("{slot}", &slot)
@@ -628,6 +724,7 @@ fn create_request_body(
     harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
     block: serde_json::Value,
     blinded_block: serde_json::Value,
+    execution_payload_envelope: serde_json::Value,
 ) -> Option<serde_json::Value> {
     let head_snapshot = harness.chain.head_snapshot();
     let block_root = head_snapshot.beacon_block_root;
@@ -739,6 +836,40 @@ fn create_request_body(
         selection_proof: Signature::infinity().unwrap(),
     };
 
+    let signed_execution_payload_bid = SignedExecutionPayloadBidGloas::<E>::empty();
+
+    let signed_proposer_preferences = SignedProposerPreferences::empty();
+
+    let payload_attestation_message = harness.make_payload_attestation_message(
+        validator_index as usize,
+        PayloadAttestationData {
+            beacon_block_root: block_root,
+            slot: current_slot,
+            payload_present: true,
+            blob_data_available: true,
+        },
+        &state.fork(),
+    );
+
+    // The builder is pending in the finalized state, it only becomes active when its deposit epoch is finalized
+    let builders_request_body = BuildersRequestBody {
+        ids: Some(vec![BuilderId::Index(0)]),
+        statuses: Some(vec![BuilderStatus::Pending]),
+    };
+
+    let builder_preference_entry = BuilderPreferenceEntry {
+        proposer_pubkey: harness.validator_keypairs[0].pk.compress(),
+        url: "http://localhost".parse().unwrap(),
+        auth: SignedRequestAuth {
+            message: RequestAuth {
+                data: RequestAuthData::new(b"http://localhost".to_vec()).unwrap(),
+                slot: current_slot,
+            },
+            signature: Signature::infinity().unwrap(),
+        },
+        max_execution_payment: 0,
+    };
+
     match endpoint {
         "/eth/v1/beacon/states/{state_id}/validator_balances"
         | "/eth/v1/beacon/states/{state_id}/validator_identities"
@@ -746,11 +877,15 @@ fn create_request_body(
         | "/eth/v1/beacon/rewards/sync_committee/{block_id}"
         | "/eth/v1/validator/duties/attester/{epoch}"
         | "/eth/v1/validator/duties/sync/{epoch}"
+        | "/eth/v1/validator/duties/ptc/{epoch}"
         | "/eth/v1/validator/liveness/{epoch}" => {
             Some(serde_json::to_value(validator_index_data).unwrap())
         }
         "/eth/v1/beacon/states/{state_id}/validators" => {
             Some(serde_json::to_value(validators_request_body).unwrap())
+        }
+        "/eth/v1/beacon/states/{state_id}/builders" => {
+            Some(serde_json::to_value(builders_request_body).unwrap())
         }
         // The request_body type is an Array, so we need [], see:
         // https://github.com/ethereum/beacon-APIs/blob/ce1451bd9575137b62fa2c94696e962e46b25f19/apis/beacon/pool/attestations.v2.yaml#L82
@@ -774,8 +909,15 @@ fn create_request_body(
         "/eth/v1/beacon/pool/bls_to_execution_changes" => {
             Some([serde_json::to_value(bls_to_execution_change).unwrap()].into())
         }
+        "/eth/v1/beacon/pool/payload_attestations" => {
+            Some([serde_json::to_value(payload_attestation_message).unwrap()].into())
+        }
         "/eth/v2/beacon/blocks" => Some(block),
         "/eth/v2/beacon/blinded_blocks" => Some(blinded_block),
+        "/eth/v1/beacon/execution_payload_bids" => {
+            Some(serde_json::to_value(signed_execution_payload_bid).unwrap())
+        }
+        "/eth/v1/beacon/execution_payload_envelopes" => Some(execution_payload_envelope),
         "/eth/v1/validator/beacon_committee_subscriptions" => {
             Some([serde_json::to_value(beacon_committee_subscription).unwrap()].into())
         }
@@ -800,6 +942,15 @@ fn create_request_body(
         "/eth/v1/validator/sync_committee_selections" => {
             Some([serde_json::to_value(sync_committee_selection).unwrap()].into())
         }
+        "/eth/v1/validator/proposer_preferences" => {
+            Some([serde_json::to_value(signed_proposer_preferences).unwrap()].into())
+        }
+        "/eth/v1/validator/builder_preferences" => {
+            Some([serde_json::to_value(builder_preference_entry).unwrap()].into())
+        }
+        "/eth/v4/validator/blocks/{slot}" => {
+            Some(serde_json::to_value(BuilderConfig::empty()).unwrap())
+        }
         _ => None,
     }
 }
@@ -812,20 +963,42 @@ async fn http_api_spec_test() -> Result<(), String> {
         attestation_data_root,
         block,
         blinded_block,
+        next_block_root,
+        execution_payload_envelope,
     } = populate_chain_data(&harness).await;
 
     let object_schema_by_endpoint = extract_all_endpoints().await;
 
     // Test for GET endpoints response
     for (endpoint, get_response_object_schema) in &object_schema_by_endpoint.get_response {
+        if DEPRECATED_ENDPOINTS.contains(&endpoint.as_str()) {
+            continue;
+        }
+
         let url = format!(
             "http://127.0.0.1:{}{}",
             port,
-            replace_parameter(endpoint, &harness, peer_id, attestation_data_root)
+            replace_parameter(
+                endpoint,
+                &harness,
+                peer_id,
+                attestation_data_root,
+                next_block_root
+            )
         );
 
-        let get_result_json: serde_json::Value =
-            client.get(&url).send().await.unwrap().json().await.unwrap();
+        let response = client.get(&url).send().await.unwrap();
+        let status = response.status();
+        // If the HTTP response status is not successful, return error early
+        if !status.is_success() {
+            let body = response.text().await.unwrap();
+            return Err(format!(
+                "Endpoint {} returned {}: {}",
+                endpoint, status, body
+            ));
+        }
+
+        let get_result_json: serde_json::Value = response.json().await.unwrap();
 
         check_field(&get_result_json, get_response_object_schema, endpoint)?;
 
@@ -872,8 +1045,18 @@ async fn http_api_spec_test() -> Result<(), String> {
 
     // Test for POST endpoints request body and response
     for (endpoint, post_request_object_schema) in &object_schema_by_endpoint.post_request {
-        let request_body =
-            create_request_body(endpoint, &harness, block.clone(), blinded_block.clone()).unwrap();
+        if DEPRECATED_ENDPOINTS.contains(&endpoint.as_str()) {
+            continue;
+        }
+
+        let request_body = create_request_body(
+            endpoint,
+            &harness,
+            block.clone(),
+            blinded_block.clone(),
+            execution_payload_envelope.clone(),
+        )
+        .unwrap();
 
         // Perform checks for the request body in POST endpoints
         // The request bodies are constructed using functions and types in Lighthouse
@@ -884,7 +1067,13 @@ async fn http_api_spec_test() -> Result<(), String> {
         let url = format!(
             "http://127.0.0.1:{}{}",
             port,
-            replace_parameter(endpoint, &harness, peer_id, attestation_data_root)
+            replace_parameter(
+                endpoint,
+                &harness,
+                peer_id,
+                attestation_data_root,
+                next_block_root
+            )
         );
 
         // For POST endpoints with response, we can further check the response body
@@ -894,15 +1083,25 @@ async fn http_api_spec_test() -> Result<(), String> {
             .contains_key(endpoint)
             && !endpoint.contains("selections")
         {
-            let post_result_json = client
+            let response = client
                 .post(url)
+                // Required by /eth/v4/validator/blocks/{slot}
+                .header(CONSENSUS_VERSION_HEADER, ForkName::Gloas.to_string())
                 .json(&request_body)
                 .send()
                 .await
-                .unwrap()
-                .json()
-                .await
                 .unwrap();
+            let status = response.status();
+            // If the HTTP response status is not successful, return error early
+            if !status.is_success() {
+                let body = response.text().await.unwrap();
+                return Err(format!(
+                    "Endpoint {} returned {}: {}",
+                    endpoint, status, body
+                ));
+            }
+
+            let post_result_json = response.json().await.unwrap();
 
             let post_response_object_schema = object_schema_by_endpoint
                 .post_response
