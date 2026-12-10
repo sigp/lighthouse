@@ -1848,10 +1848,7 @@ where
         let leaf_index = xmss_slot_leaf_index(slot, leaf).expect("leaf index of the slot");
         self.pq_keys(validator_index)
             .xmss
-            .sign(
-                &signing_root.0,
-                leaf_index.try_into().expect("leaf index fits the key"),
-            )
+            .sign(&signing_root.0, leaf_index)
             .expect("XMSS signing succeeds")
     }
 
@@ -4109,10 +4106,7 @@ where
         let leaf_index = xmss_attestation_leaf_index(epoch).expect("leaf index of the epoch");
         self.pq_keys(validator_index)
             .xmss
-            .sign(
-                &signing_root.0,
-                leaf_index.try_into().expect("leaf index fits the key"),
-            )
+            .sign(&signing_root.0, leaf_index)
             .expect("XMSS signing succeeds")
     }
 

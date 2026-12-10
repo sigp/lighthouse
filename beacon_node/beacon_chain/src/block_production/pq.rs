@@ -183,6 +183,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
     /// Advances `state` to `produce_at_slot` and gathers what the block holds besides its
     /// payload bid.
+    #[allow(clippy::type_complexity)]
     #[instrument(skip_all, level = "debug")]
     fn produce_partial_beacon_block_pq(
         self: &Arc<Self>,

@@ -647,7 +647,7 @@ pub struct HeadersQuery {
 #[serde(untagged)]
 pub enum BlockSignatureBytes {
     Bls(SignatureBytes),
-    Xmss(XmssSignature),
+    Xmss(Box<XmssSignature>),
 }
 
 impl From<SignatureBytes> for BlockSignatureBytes {
@@ -664,7 +664,7 @@ impl From<Signature> for BlockSignatureBytes {
 
 impl From<XmssSignature> for BlockSignatureBytes {
     fn from(signature: XmssSignature) -> Self {
-        Self::Xmss(signature)
+        Self::Xmss(Box::new(signature))
     }
 }
 

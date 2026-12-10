@@ -2468,8 +2468,7 @@ async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
             .chain
             .verify_block_for_gossip(forged_block.clone())
             .await
-            .err()
-            .expect("a block with an invalid proposer signature should not pass gossip");
+            .expect_err("a block with an invalid proposer signature should not pass gossip");
         assert!(matches!(
             *gossip_error.error,
             BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
