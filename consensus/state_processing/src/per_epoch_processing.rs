@@ -20,6 +20,7 @@ pub mod epoch_processing_summary;
 pub mod errors;
 pub mod historical_roots_update;
 pub mod justification_and_finalization_state;
+pub mod pq;
 pub mod registry_updates;
 pub mod resets;
 pub mod single_pass;

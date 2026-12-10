@@ -5,7 +5,14 @@ use crate::{
     },
     epoch_cache::{PreEpochCache, initialize_epoch_cache},
     per_block_processing::is_valid_deposit_signature,
-    per_epoch_processing::{Delta, Error, ParticipationEpochSummary},
+    per_epoch_processing::{
+        Delta, Error, ParticipationEpochSummary,
+        pq::{
+            apply_new_validator_deposit_pq, exit_unseated_entrants,
+            increase_frozen_effective_balance, process_effective_balance_updates_pq,
+            process_preregistration_expiry, process_seat_updates, prune_attester_records,
+        },
+    },
 };
 use itertools::izip;
 use milhouse::{Cow, List, Vector};
@@ -18,9 +25,9 @@ use std::sync::Arc;
 use tracing::instrument;
 use typenum::Unsigned;
 use types::{
-    ActivationQueue, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec, Checkpoint,
-    CommitteeCache, DepositData, Epoch, EthSpec, ExitCache, ForkName, ParticipationFlags,
-    PendingDeposit, ProgressiveBalancesCache, RelativeEpoch, Validator,
+    ActivationQueue, AttesterRecordMap, BeaconState, BeaconStateError, BuilderPendingPayment,
+    ChainSpec, Checkpoint, CommitteeCache, DepositData, Epoch, EthSpec, ExitCache, ForkName,
+    ParticipationFlags, PendingDeposit, ProgressiveBalancesCache, RelativeEpoch, Validator,
     consts::altair::{
         NUM_FLAG_INDICES, PARTICIPATION_FLAG_WEIGHTS, TIMELY_HEAD_FLAG_INDEX,
         TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
@@ -38,6 +45,16 @@ pub struct SinglePassConfig {
     pub proposer_lookahead: bool,
     pub builder_pending_payments: bool,
     pub ptc_window: bool,
+    /// [New in Pq] `process_reserve_rewards`.
+    pub reserve_rewards: bool,
+    /// [New in Pq] `prune_attester_records`.
+    pub attester_records_pruning: bool,
+    /// [New in Pq] `process_seat_updates`.
+    pub seat_updates: bool,
+    /// [New in Pq] `exit_unseated_entrants`.
+    pub unseated_entrants_exit: bool,
+    /// [New in Pq:EIP8205] `process_preregistration_expiry`.
+    pub preregistration_expiry: bool,
 }
 
 impl Default for SinglePassConfig {
@@ -59,6 +76,11 @@ impl SinglePassConfig {
             proposer_lookahead: true,
             builder_pending_payments: true,
             ptc_window: true,
+            reserve_rewards: true,
+            attester_records_pruning: true,
+            seat_updates: true,
+            unseated_entrants_exit: true,
+            preregistration_expiry: true,
         }
     }
 
@@ -74,6 +96,11 @@ impl SinglePassConfig {
             proposer_lookahead: false,
             builder_pending_payments: false,
             ptc_window: false,
+            reserve_rewards: false,
+            attester_records_pruning: false,
+            seat_updates: false,
+            unseated_entrants_exit: false,
+            preregistration_expiry: false,
         }
     }
 }
@@ -165,6 +192,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     state.build_committee_cache(RelativeEpoch::Previous, spec)?;
     state.build_committee_cache(RelativeEpoch::Current, spec)?;
     state.update_pubkey_cache()?;
+    state.update_pq_registration_cache()?;
 
     let previous_epoch = state.previous_epoch();
     let current_epoch = state.current_epoch();
@@ -199,6 +227,16 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     let mut earliest_exit_epoch = state.earliest_exit_epoch().ok();
     let mut exit_balance_to_consume = state.exit_balance_to_consume().ok();
     let validators_in_consolidations = get_validators_in_consolidations(state);
+
+    // [New in Pq] The validators that votes and rewards count are those of the attesting set.
+    // An active validator outside of it is in the reserve. The records do not change before
+    // `prune_attester_records`.
+    let pq_enabled = fork_name.pq_enabled();
+    let attester_records = if pq_enabled {
+        Some(state.attester_record_map()?)
+    } else {
+        None
+    };
 
     // Split the state into several disjoint mutable borrows.
     let (
@@ -261,8 +299,16 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             .next_cow()
             .ok_or(BeaconStateError::UnknownValidator(index))?;
 
-        let is_active_current_epoch = validator.is_active_at(current_epoch);
-        let is_active_previous_epoch = validator.is_active_at(previous_epoch);
+        let (is_active_current_epoch, is_active_previous_epoch) = match &attester_records {
+            Some(attester_records) => (
+                attester_records.is_attesting_validator(index as u64, &validator, current_epoch),
+                attester_records.is_attesting_validator(index as u64, &validator, previous_epoch),
+            ),
+            None => (
+                validator.is_active_at(current_epoch),
+                validator.is_active_at(previous_epoch),
+            ),
+        };
         let is_eligible = is_active_previous_epoch
             || (validator.slashed && previous_epoch.safe_add(1)? < validator.withdrawable_epoch);
 
@@ -306,6 +352,22 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     spec,
                 )?;
             }
+
+            // `process_reserve_rewards` [New in Pq]
+            if conf.reserve_rewards
+                && pq_enabled
+                && !is_active_previous_epoch
+                && !validator.slashed
+                && validator.is_active_at(previous_epoch)
+            {
+                process_single_reserve_reward(
+                    &mut balance,
+                    epoch_cache.get_base_reward(index)?,
+                    rewards_ctxt,
+                    state_ctxt,
+                    spec,
+                )?;
+            }
         }
 
         // `process_registry_updates`
@@ -340,7 +402,11 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         }
 
         // `process_effective_balance_updates`
-        if conf.effective_balance_updates {
+        //
+        // [Modified in Pq] The effective balance of a validator depends on whether it holds a
+        // seat, so the update happens after the seat updates, see
+        // `pq::process_effective_balance_updates_pq`.
+        if conf.effective_balance_updates && !pq_enabled {
             if validators_in_consolidations.contains(&validator_info.index) {
                 process_single_dummy_effective_balance_update(
                     validator_info.index,
@@ -409,6 +475,20 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                 state
                     .get_balance_mut(validator_index)?
                     .safe_add_assign(deposit_data.amount)?;
+            } else if pq_enabled {
+                // [Modified in Pq] A deposit can name a new validator by its XMSS public key,
+                // and no validator with BLS withdrawal credentials is created.
+                apply_new_validator_deposit_pq(
+                    state,
+                    &PendingDeposit {
+                        pubkey: deposit_data.pubkey,
+                        withdrawal_credentials: deposit_data.withdrawal_credentials,
+                        amount: deposit_data.amount,
+                        signature: deposit_data.signature,
+                        slot: deposit.slot,
+                    },
+                    spec,
+                )?;
             } else if is_valid_deposit_signature(&deposit_data, spec).is_ok() {
                 // Apply the new deposit to the state
                 let validator_index = state.add_validator_to_registry(
@@ -420,7 +500,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                 added_validators.push((deposit_data.pubkey, validator_index));
             }
         }
-        if conf.effective_balance_updates {
+        if conf.effective_balance_updates && !pq_enabled {
             // Re-process effective balance updates for validators affected by top-up of new validators.
             let (
                 mut validators,
@@ -465,16 +545,36 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             &validators_in_consolidations,
             &mut next_epoch_cache,
             effective_balances_ctxt,
-            conf.effective_balance_updates,
+            conf.effective_balance_updates && !pq_enabled,
+            attester_records.as_ref(),
             state_ctxt,
             spec,
         )?;
+    }
+
+    // [New in Pq] The seats of the attesting set, which see the balances that the deposits and
+    // the consolidations of the epoch leave.
+    if pq_enabled {
+        if conf.attester_records_pruning {
+            prune_attester_records(state)?;
+        }
+        if conf.seat_updates {
+            process_seat_updates(state, spec)?;
+        }
+        if conf.unseated_entrants_exit {
+            exit_unseated_entrants(state, spec)?;
+        }
     }
 
     // Process builder pending payments outside the single-pass loop, as they depend on balances for
     // multiple validators and cannot be computed accurately inside the loop.
     if fork_name.gloas_enabled() && conf.builder_pending_payments {
         process_builder_pending_payments(state, state_ctxt, spec)?;
+    }
+
+    // [Modified in Pq] `process_effective_balance_updates`, with the seats of the epoch.
+    if conf.effective_balance_updates && pq_enabled {
+        process_effective_balance_updates_pq(state, &mut next_epoch_cache, spec)?;
     }
 
     // Finally, finish updating effective balance caches. We need this to happen *after* processing
@@ -497,6 +597,11 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     } else {
         None
     };
+
+    // [New in Pq:EIP8205]
+    if conf.preregistration_expiry && pq_enabled {
+        process_preregistration_expiry(state)?;
+    }
 
     Ok(SinglePassEpochResult {
         summary,
@@ -728,6 +833,43 @@ fn process_single_reward_and_penalty(
     Ok(())
 }
 
+/// The spec's `process_reserve_rewards` for one validator that was in the reserve at the
+/// previous epoch and is not slashed: it is paid each flag's reward of a validator that
+/// attested, on its own effective balance, less `1 / RESERVE_REWARD_QUOTIENT` of it. It is paid
+/// nothing in a leak, and never penalized.
+fn process_single_reserve_reward(
+    balance: &mut Cow<u64>,
+    base_reward: u64,
+    rewards_ctxt: &RewardsAndPenaltiesContext,
+    state_ctxt: &StateContext,
+    spec: &ChainSpec,
+) -> Result<(), Error> {
+    if state_ctxt.is_in_inactivity_leak {
+        return Ok(());
+    }
+
+    let mut reward = 0u64;
+    for flag_index in 0..NUM_FLAG_INDICES {
+        let reward_numerator = base_reward
+            .safe_mul(get_flag_weight(flag_index)?)?
+            .safe_mul(rewards_ctxt.get_unslashed_participating_increments(flag_index)?)?;
+        reward.safe_add_assign(
+            reward_numerator.safe_div(
+                rewards_ctxt
+                    .active_increments
+                    .safe_mul(WEIGHT_DENOMINATOR)?,
+            )?,
+        )?;
+    }
+    let reward = reward.safe_sub(reward.safe_div(spec.reserve_reward_quotient)?)?;
+
+    if reward != 0 {
+        balance.make_mut()?.safe_add_assign(reward)?;
+    }
+
+    Ok(())
+}
+
 fn get_flag_index_delta(
     delta: &mut Delta,
     validator_info: &ValidatorInfo,
@@ -918,10 +1060,13 @@ fn process_single_registry_update_post_electra(
         )?;
     }
 
-    if validator.is_eligible_for_activation_with_finalized_checkpoint(
-        &state_ctxt.finalized_checkpoint,
-        spec,
-    ) {
+    // [Modified in Pq] Activations are replaced by seat updates.
+    if !state_ctxt.fork_name.pq_enabled()
+        && validator.is_eligible_for_activation_with_finalized_checkpoint(
+            &state_ctxt.finalized_checkpoint,
+            spec,
+        )
+    {
         validator.make_mut()?.activation_epoch =
             spec.compute_activation_exit_epoch(current_epoch)?;
     }
@@ -1275,12 +1420,17 @@ fn get_validators_in_consolidations<E: EthSpec>(state: &BeaconState<E>) -> BTree
 /// the effective balances for affected validators.
 ///
 /// This is safe because processing consolidations does not depend on the `effective_balance`.
+///
+/// From Pq on, `attester_records` are those of the state, and the effective balance of a target
+/// in the reserve without a seat rises by the stake it receives.
+#[allow(clippy::too_many_arguments)]
 fn process_pending_consolidations<E: EthSpec>(
     state: &mut BeaconState<E>,
     validators_in_consolidations: &BTreeSet<usize>,
     next_epoch_cache: &mut PreEpochCache,
     effective_balances_ctxt: &EffectiveBalancesContext,
     perform_effective_balance_updates: bool,
+    attester_records: Option<&AttesterRecordMap>,
     state_ctxt: &StateContext,
     spec: &ChainSpec,
 ) -> Result<(), Error> {
@@ -1312,6 +1462,16 @@ fn process_pending_consolidations<E: EthSpec>(
         // Move active balance to target. Excess balance is withdrawable.
         decrease_balance(state, source_index, source_effective_balance)?;
         increase_balance(state, target_index, source_effective_balance)?;
+        // [New in Pq]
+        if let Some(attester_records) = attester_records {
+            increase_frozen_effective_balance(
+                state,
+                target_index,
+                source_effective_balance,
+                attester_records,
+                spec,
+            )?;
+        }
 
         next_pending_consolidation.safe_add_assign(1)?;
     }

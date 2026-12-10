@@ -32,11 +32,25 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
     let previous_epoch = state.previous_epoch();
     let mut previous_epoch_cache = EpochTotalBalances::new(spec);
     let mut current_epoch_cache = EpochTotalBalances::new(spec);
-    for ((validator, current_epoch_flags), previous_epoch_flags) in state
+    // [Modified in Pq] The participating validators are those of the attesting set.
+    let attester_records = if state.fork_name_unchecked().pq_enabled() {
+        Some(state.attester_record_map()?)
+    } else {
+        None
+    };
+    let is_participant = |index: usize, validator: &Validator, epoch: Epoch| match &attester_records
+    {
+        Some(attester_records) => {
+            attester_records.is_attesting_validator(index as u64, validator, epoch)
+        }
+        None => validator.is_active_at(epoch),
+    };
+    for (index, ((validator, current_epoch_flags), previous_epoch_flags)) in state
         .validators()
         .iter()
         .zip(state.current_epoch_participation()?)
         .zip(state.previous_epoch_participation()?)
+        .enumerate()
     {
         // Exclude slashed validators. We are calculating *unslashed* participating totals.
         if validator.slashed {
@@ -44,11 +58,11 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
         }
 
         // Update current epoch flag balances.
-        if validator.is_active_at(current_epoch) {
+        if is_participant(index, validator, current_epoch) {
             update_flag_total_balances(&mut current_epoch_cache, *current_epoch_flags, validator)?;
         }
         // Update previous epoch flag balances.
-        if validator.is_active_at(previous_epoch) {
+        if is_participant(index, validator, previous_epoch) {
             update_flag_total_balances(
                 &mut previous_epoch_cache,
                 *previous_epoch_flags,
