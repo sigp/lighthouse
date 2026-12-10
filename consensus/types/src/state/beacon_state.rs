@@ -46,12 +46,13 @@ use crate::{
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
     pq::{
-        AttesterRecord, BuilderPqRegistration, ValidatorPqRegistration, ValidatorPreregistration,
+        AttesterRecord, AttesterRecordMap, BuilderPqRegistration, ValidatorPqData,
+        ValidatorPqRegistration, ValidatorPreregistration, XmssPublicKey,
     },
     state::{
         BlockRootsIter, CommitteeCache, EpochCache, EpochCacheError, ExitCache, HistoricalBatch,
-        HistoricalSummary, ProgressiveBalancesCache, PubkeyCache, SlashingsCache,
-        get_active_validator_indices,
+        HistoricalSummary, PqRegistrationCache, ProgressiveBalancesCache, PubkeyCache,
+        SlashingsCache, get_active_validator_indices,
     },
     sync_committee::{SyncCommittee, SyncDuty},
     validator::Validator,
@@ -140,6 +141,8 @@ pub enum BeaconStateError {
         cache_len: usize,
         registry_len: usize,
     },
+    PqRegistrationCacheInconsistent,
+    PqRegistrationCacheIncomplete,
     PreviousCommitteeCacheUninitialized,
     CurrentCommitteeCacheUninitialized,
     TotalActiveBalanceCacheUninitialized,
@@ -896,6 +899,13 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[metastruct(exclude)]
     pub pubkey_cache: PubkeyCache,
+    /// Lookups over the Pq registrations. Empty before Pq.
+    #[serde(skip_serializing, skip_deserializing)]
+    #[ssz(skip_serializing, skip_deserializing)]
+    #[tree_hash(skip_hashing)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[metastruct(exclude)]
+    pub pq_registration_cache: PqRegistrationCache,
     #[serde(skip_serializing, skip_deserializing)]
     #[ssz(skip_serializing, skip_deserializing)]
     #[tree_hash(skip_hashing)]
@@ -1103,6 +1113,7 @@ impl<E: EthSpec> BeaconState<E> {
                 default_committee_cache,
             ],
             pubkey_cache: PubkeyCache::default(),
+            pq_registration_cache: PqRegistrationCache::default(),
             exit_cache: ExitCache::default(),
             slashings_cache: SlashingsCache::default(),
             epoch_cache: EpochCache::default(),
@@ -1233,6 +1244,9 @@ impl<E: EthSpec> BeaconState<E> {
 
     /// Returns the active validator indices for the given epoch.
     ///
+    /// From Pq on these are the validators of the attesting set, see
+    /// [`Self::get_attesting_validator_indices`].
+    ///
     /// Does not utilize the cache, performs a full iteration over the validator registry.
     pub fn get_active_validator_indices(
         &self,
@@ -1242,8 +1256,49 @@ impl<E: EthSpec> BeaconState<E> {
         if epoch >= self.compute_activation_exit_epoch(self.current_epoch(), spec)? {
             Err(BeaconStateError::EpochOutOfBounds)
         } else {
+            self.get_active_validator_indices_unchecked(epoch)
+        }
+    }
+
+    /// The spec's `get_active_validator_indices`, without a bound on `epoch`: the validators
+    /// that committees and every total of active stake count, in the order of their indices.
+    ///
+    /// Before Pq these are the validators that are active at `epoch`. From Pq on they are those
+    /// of the attesting set, and a validator that is active outside of it is in the reserve.
+    pub fn get_active_validator_indices_unchecked(
+        &self,
+        epoch: Epoch,
+    ) -> Result<Vec<usize>, BeaconStateError> {
+        if self.fork_name_unchecked().pq_enabled() {
+            self.get_attesting_validator_indices(epoch)
+        } else {
             Ok(get_active_validator_indices(self.validators(), epoch))
         }
+    }
+
+    /// The attester records of a Pq state by validator index.
+    pub fn attester_record_map(&self) -> Result<AttesterRecordMap, BeaconStateError> {
+        Ok(AttesterRecordMap::new(self.attester_records()?.iter()))
+    }
+
+    /// The validators of the attesting set at `epoch`, in the order of their indices: those
+    /// with an attester record that covers `epoch` that are active then.
+    pub fn get_attesting_validator_indices(
+        &self,
+        epoch: Epoch,
+    ) -> Result<Vec<usize>, BeaconStateError> {
+        let attester_records = self.attester_record_map()?;
+        let mut indices = Vec::new();
+        for record in self.attester_records()?.iter() {
+            let validator_index = record.validator_index as usize;
+            let validator = self.get_validator(validator_index)?;
+            if attester_records.is_attesting_validator(record.validator_index, validator, epoch) {
+                indices.push(validator_index);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        Ok(indices)
     }
 
     /// Return the cached active validator indices at some epoch.
@@ -1704,19 +1759,53 @@ impl<E: EthSpec> BeaconState<E> {
                 .collect());
         }
 
-        // Not using the cached validator indices since they are shuffled.
-        let mut indices = self.get_active_validator_indices(epoch, spec)?;
+        let indices = if self.fork_name_unchecked().pq_enabled() {
+            self.get_proposer_candidate_indices_pq(epoch, spec)?
+        } else {
+            // Not using the cached validator indices since they are shuffled.
+            let mut indices = self.get_active_validator_indices(epoch, spec)?;
 
-        // Post-Gloas, slashed validators are excluded from proposer selection
-        if self.fork_name_unchecked().gloas_enabled() {
-            let latest_block_slot = self.latest_block_header().slot;
-            let slashings_cache = self.slashings_cache();
-            slashings_cache.check_initialized(latest_block_slot)?;
-            indices.retain(|&index| !slashings_cache.is_slashed(index));
-        }
+            // Post-Gloas, slashed validators are excluded from proposer selection
+            if self.fork_name_unchecked().gloas_enabled() {
+                let latest_block_slot = self.latest_block_header().slot;
+                let slashings_cache = self.slashings_cache();
+                slashings_cache.check_initialized(latest_block_slot)?;
+                indices.retain(|&index| !slashings_cache.is_slashed(index));
+            }
+            indices
+        };
 
         let preimage = self.get_seed(epoch, Domain::BeaconProposer, spec)?;
         self.compute_proposer_indices(epoch, preimage.as_slice(), &indices, spec)
+    }
+
+    /// The validators that proposers of `epoch` are drawn from in Pq: the active validators
+    /// that registered an XMSS key, in the attesting set or in the reserve, that are not
+    /// slashed and whose eligibility epoch is finalized.
+    ///
+    /// Requires the Pq registration cache.
+    fn get_proposer_candidate_indices_pq(
+        &self,
+        epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<Vec<usize>, BeaconStateError> {
+        if epoch >= self.compute_activation_exit_epoch(self.current_epoch(), spec)? {
+            return Err(BeaconStateError::EpochOutOfBounds);
+        }
+        let registrations = self.pq_registration_cache_checked()?;
+        let finalized_epoch = self.finalized_checkpoint().epoch;
+        Ok(self
+            .validators()
+            .iter()
+            .enumerate()
+            .filter(|(index, validator)| {
+                validator.is_active_at(epoch)
+                    && registrations.is_registered_validator(*index as u64)
+                    && !validator.slashed
+                    && validator.activation_eligibility_epoch <= finalized_epoch
+            })
+            .map(|(index, _)| index)
+            .collect())
     }
 
     /// Compute the seed to use for the beacon proposer selection at the given `slot`.
@@ -2683,9 +2772,17 @@ impl<E: EthSpec> BeaconState<E> {
 
         let mut total_active_balance = 0;
 
-        for validator in self.validators() {
-            if validator.is_active_at(current_epoch) {
-                total_active_balance.safe_add_assign(validator.effective_balance)?;
+        if self.fork_name_unchecked().pq_enabled() {
+            // From Pq on the total active balance is that of the attesting set.
+            for validator_index in self.get_attesting_validator_indices(current_epoch)? {
+                total_active_balance
+                    .safe_add_assign(self.get_validator(validator_index)?.effective_balance)?;
+            }
+        } else {
+            for validator in self.validators() {
+                if validator.is_active_at(current_epoch) {
+                    total_active_balance.safe_add_assign(validator.effective_balance)?;
+                }
             }
         }
         Ok(std::cmp::max(
@@ -2783,6 +2880,7 @@ impl<E: EthSpec> BeaconState<E> {
     pub fn build_caches(&mut self, spec: &ChainSpec) -> Result<(), BeaconStateError> {
         self.build_all_committee_caches(spec)?;
         self.update_pubkey_cache()?;
+        self.update_pq_registration_cache()?;
         self.build_exit_cache(spec)?;
         self.build_slashings_cache()?;
 
@@ -2829,6 +2927,7 @@ impl<E: EthSpec> BeaconState<E> {
         self.drop_committee_cache(RelativeEpoch::Current)?;
         self.drop_committee_cache(RelativeEpoch::Next)?;
         self.drop_pubkey_cache();
+        *self.pq_registration_cache_mut() = PqRegistrationCache::default();
         self.drop_progressive_balances_cache();
         *self.exit_cache_mut() = ExitCache::default();
         *self.slashings_cache_mut() = SlashingsCache::default();
@@ -3021,6 +3120,213 @@ impl<E: EthSpec> BeaconState<E> {
     /// Completely drops the `pubkey_cache`, replacing it with a new, empty cache.
     pub fn drop_pubkey_cache(&mut self) {
         *self.pubkey_cache_mut() = PubkeyCache::default()
+    }
+
+    /// Updates the Pq registration cache, if required: adds the registrations of the state that
+    /// are not in the cache yet. Does nothing before Pq.
+    ///
+    /// Registrations are only appended in Pq. A cache that holds more registrations than the
+    /// state is rebuilt.
+    #[instrument(skip_all, level = "debug")]
+    pub fn update_pq_registration_cache(&mut self) -> Result<(), BeaconStateError> {
+        let BeaconState::Pq(state) = self else {
+            return Ok(());
+        };
+        let mut cache = mem::take(&mut state.pq_registration_cache);
+        if cache.validator_len() > state.validator_pq_registrations.len()
+            || cache.builder_len() > state.builder_pq_registrations.len()
+        {
+            cache = PqRegistrationCache::default();
+        }
+
+        let start = cache.validator_len();
+        for (i, registration) in state
+            .validator_pq_registrations
+            .iter_from(start)?
+            .enumerate()
+        {
+            if !cache.insert_validator(start.safe_add(i)?, registration) {
+                return Err(BeaconStateError::PqRegistrationCacheInconsistent);
+            }
+        }
+        let start = cache.builder_len();
+        for (i, registration) in state.builder_pq_registrations.iter_from(start)?.enumerate() {
+            if !cache.insert_builder(start.safe_add(i)?, registration) {
+                return Err(BeaconStateError::PqRegistrationCacheInconsistent);
+            }
+        }
+        state.pq_registration_cache = cache;
+
+        Ok(())
+    }
+
+    /// The Pq registration cache, if it holds every registration of the state.
+    ///
+    /// Call [`Self::update_pq_registration_cache`] first.
+    pub fn pq_registration_cache_checked(&self) -> Result<&PqRegistrationCache, BeaconStateError> {
+        let cache = self.pq_registration_cache();
+        if cache.validator_len() == self.validator_pq_registrations()?.len()
+            && cache.builder_len() == self.builder_pq_registrations()?.len()
+        {
+            Ok(cache)
+        } else {
+            Err(BeaconStateError::PqRegistrationCacheIncomplete)
+        }
+    }
+
+    /// The XMSS public key that the validator at `validator_index` registered (the spec's
+    /// `get_validator_xmss_pubkey`).
+    ///
+    /// A validator that did not register gets the zero key, which no signature verifies
+    /// against.
+    ///
+    /// Reads the Pq registration cache if it is up to date, and scans the registrations of the
+    /// state otherwise, so that a state behind a shared reference can still be read.
+    pub fn get_validator_xmss_pubkey(
+        &self,
+        validator_index: usize,
+    ) -> Result<XmssPublicKey, BeaconStateError> {
+        let xmss_pubkey = match self.pq_registration_cache_checked() {
+            Ok(cache) => cache.validator_xmss_pubkey(validator_index as u64),
+            Err(_) => self
+                .scan_validator_pq_registration(validator_index)?
+                .and_then(ValidatorPqRegistration::xmss_pubkey),
+        };
+        Ok(xmss_pubkey.unwrap_or_else(XmssPublicKey::empty))
+    }
+
+    /// The first registration of the validator at `validator_index` in the list of the state,
+    /// as the spec finds it. The slow path of the accessors that read the Pq registration cache.
+    fn scan_validator_pq_registration(
+        &self,
+        validator_index: usize,
+    ) -> Result<Option<&ValidatorPqRegistration>, BeaconStateError> {
+        Ok(self
+            .validator_pq_registrations()?
+            .iter()
+            .find(|registration| registration.validator_index == validator_index as u64))
+    }
+
+    /// The VRF root that the validator at `validator_index` registered (the spec's
+    /// `get_validator_vrf_root`).
+    ///
+    /// A validator that did not register gets the zero root, which no proof verifies against.
+    /// Scans the registrations of the state if the Pq registration cache is not up to date.
+    pub fn get_validator_vrf_root(
+        &self,
+        validator_index: usize,
+    ) -> Result<Hash256, BeaconStateError> {
+        let vrf_root = match self.pq_registration_cache_checked() {
+            Ok(cache) => cache.validator_vrf_root(validator_index as u64),
+            Err(_) => self
+                .scan_validator_pq_registration(validator_index)?
+                .and_then(ValidatorPqRegistration::vrf_root),
+        };
+        Ok(vrf_root.unwrap_or_default())
+    }
+
+    /// Whether the validator at `validator_index` has an XMSS key (the spec's
+    /// `is_registered_validator`). Scans the registrations of the state if the Pq registration
+    /// cache is not up to date.
+    pub fn is_registered_validator(
+        &self,
+        validator_index: usize,
+    ) -> Result<bool, BeaconStateError> {
+        match self.pq_registration_cache_checked() {
+            Ok(cache) => Ok(cache.is_registered_validator(validator_index as u64)),
+            Err(_) => Ok(self
+                .scan_validator_pq_registration(validator_index)?
+                .is_some()),
+        }
+    }
+
+    /// The XMSS public key that the builder at `builder_index` registered (the spec's
+    /// `get_builder_xmss_pubkey`).
+    ///
+    /// A builder that did not register gets the zero key, which no signature verifies against.
+    /// Scans the registrations of the state if the Pq registration cache is not up to date.
+    pub fn get_builder_xmss_pubkey(
+        &self,
+        builder_index: BuilderIndex,
+    ) -> Result<XmssPublicKey, BeaconStateError> {
+        let builder_pubkey = self.get_builder(builder_index)?.pubkey;
+        let xmss_pubkey = match self.pq_registration_cache_checked() {
+            Ok(cache) => cache.builder_xmss_pubkey(&builder_pubkey),
+            Err(_) => self
+                .builder_pq_registrations()?
+                .iter()
+                .find(|registration| registration.builder_pubkey == builder_pubkey)
+                .map(BuilderPqRegistration::xmss_pubkey),
+        };
+        Ok(xmss_pubkey.unwrap_or_else(XmssPublicKey::empty))
+    }
+
+    /// Appends a registration of `pq_data` for the validator at `validator_index`, keeping the
+    /// Pq registration cache up to date if it was.
+    pub fn add_validator_pq_registration(
+        &mut self,
+        validator_index: usize,
+        pq_data: ValidatorPqData,
+    ) -> Result<(), BeaconStateError> {
+        let BeaconState::Pq(state) = self else {
+            return Err(BeaconStateError::IncorrectStateVariant);
+        };
+        let position = state.validator_pq_registrations.len();
+        let registration = ValidatorPqRegistration {
+            validator_index: validator_index as u64,
+            pq_data,
+        };
+        if state.pq_registration_cache.validator_len() == position
+            && !state
+                .pq_registration_cache
+                .insert_validator(position, &registration)
+        {
+            return Err(BeaconStateError::PqRegistrationCacheInconsistent);
+        }
+        state.validator_pq_registrations.push(registration)?;
+        Ok(())
+    }
+
+    /// The effective balance that the validator at `validator_index` has once it takes a seat
+    /// in the attesting set (the spec's `get_seat_effective_balance`): the larger of its
+    /// effective balance and the one its balance gives, without hysteresis.
+    pub fn get_seat_effective_balance(
+        &self,
+        validator_index: usize,
+        spec: &ChainSpec,
+    ) -> Result<u64, BeaconStateError> {
+        let validator = self.get_validator(validator_index)?;
+        let balance = self.get_balance(validator_index)?;
+        let balance_increments =
+            balance.safe_sub(balance.safe_rem(spec.effective_balance_increment)?)?;
+        Ok(std::cmp::max(
+            validator.effective_balance,
+            std::cmp::min(
+                balance_increments,
+                validator.get_max_effective_balance(spec, self.fork_name_unchecked()),
+            ),
+        ))
+    }
+
+    /// The largest effective balance that the validator at `validator_index` can have, above
+    /// which the sweep withdraws its balance (the spec's `get_effective_balance_cap`).
+    ///
+    /// The effective balance of an active validator without a seat can fall but not rise.
+    pub fn get_effective_balance_cap(
+        &self,
+        validator_index: usize,
+        attester_records: &AttesterRecordMap,
+        spec: &ChainSpec,
+    ) -> Result<u64, BeaconStateError> {
+        let validator = self.get_validator(validator_index)?;
+        let current_epoch = self.current_epoch();
+        if validator.is_active_at(current_epoch)
+            && !attester_records.has_seat(validator_index as u64, validator, current_epoch)
+        {
+            Ok(validator.effective_balance)
+        } else {
+            Ok(validator.get_max_effective_balance(spec, self.fork_name_unchecked()))
+        }
     }
 
     pub fn has_pending_mutations(&self) -> bool {
@@ -3331,10 +3637,17 @@ impl<E: EthSpec> BeaconState<E> {
         validator_index: usize,
         spec: &ChainSpec,
     ) -> Result<(), BeaconStateError> {
+        let pq_enabled = self.fork_name_unchecked().pq_enabled();
         let validator = self
             .validators_mut()
             .into_get_mut(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))?;
+        // From Pq on, a switch request from a compounding validator raises its maximum
+        // effective balance to `MAX_EFFECTIVE_BALANCE_PQ`.
+        if pq_enabled && validator.has_compounding_withdrawal_credential(spec) {
+            validator.set_max_effective_balance(spec.max_effective_balance_pq, spec)?;
+            return Ok(());
+        }
         AsMut::<[u8; 32]>::as_mut(&mut validator.withdrawal_credentials)[0] =
             spec.compounding_withdrawal_prefix_byte;
 

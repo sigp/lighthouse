@@ -1,6 +1,7 @@
 use bls::PublicKeyBytes;
 use context_deserialize::context_deserialize;
 use fixed_bytes::FixedBytesExtended;
+use safe_arith::{ArithError, SafeArith};
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
@@ -275,9 +276,21 @@ impl Validator {
     }
 
     /// Returns the max effective balance for a validator in gwei.
+    ///
+    /// From Pq on, bytes 1 and 2 of compounding withdrawal credentials hold the maximum
+    /// effective balance in ETH, little-endian. Zero, and any value outside of
+    /// `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_PQ]`, mean
+    /// `MAX_EFFECTIVE_BALANCE_ELECTRA`.
     pub fn get_max_effective_balance(&self, spec: &ChainSpec, current_fork: ForkName) -> u64 {
         if current_fork >= ForkName::Electra {
             if self.has_compounding_withdrawal_credential(spec) {
+                if current_fork.pq_enabled()
+                    && let Some(max_effective_balance) = self.max_effective_balance_bytes(spec)
+                    && max_effective_balance >= spec.min_activation_balance
+                    && max_effective_balance <= spec.max_effective_balance_pq
+                {
+                    return max_effective_balance;
+                }
                 spec.max_effective_balance_electra
             } else {
                 spec.min_activation_balance
@@ -285,6 +298,31 @@ impl Validator {
         } else {
             spec.max_effective_balance
         }
+    }
+
+    /// The amount in gwei that bytes 1 and 2 of the withdrawal credentials encode, as whole
+    /// effective balance increments.
+    fn max_effective_balance_bytes(&self, spec: &ChainSpec) -> Option<u64> {
+        let bytes = self.withdrawal_credentials.as_slice().get(1..3)?;
+        let increments = u16::from_le_bytes(bytes.try_into().ok()?);
+        u64::from(increments).checked_mul(spec.effective_balance_increment)
+    }
+
+    /// Stores `max_effective_balance` in bytes 1 and 2 of the compounding withdrawal
+    /// credentials (the spec's `set_max_effective_balance`).
+    pub fn set_max_effective_balance(
+        &mut self,
+        max_effective_balance: u64,
+        spec: &ChainSpec,
+    ) -> Result<(), ArithError> {
+        let increments = max_effective_balance.safe_div(spec.effective_balance_increment)?;
+        let increments = u16::try_from(increments).map_err(|_| ArithError::Overflow)?;
+        if let Some(bytes) =
+            AsMut::<[u8; 32]>::as_mut(&mut self.withdrawal_credentials).get_mut(1..3)
+        {
+            bytes.copy_from_slice(&increments.to_le_bytes());
+        }
+        Ok(())
     }
 }
 

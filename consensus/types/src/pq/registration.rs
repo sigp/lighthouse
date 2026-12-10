@@ -8,7 +8,10 @@ use typenum::U64;
 use xmss::XmssPublicKey;
 
 use crate::{
-    core::{Address, Hash256, consts::pq::PQ_CONSOLIDATION_PREFIX},
+    core::{
+        Address, Hash256,
+        consts::pq::{PQ_CONSOLIDATION_PREFIX, XMSS_DEPOSIT_PREFIX},
+    },
     fork::ForkName,
 };
 
@@ -64,6 +67,24 @@ pub fn is_pq_consolidation_entry(pq_data: &ValidatorPqData) -> bool {
 pub fn pq_data_consolidation_target(pq_data: &ValidatorPqData) -> Option<PublicKeyBytes> {
     let (_, target) = pq_data.split_last_chunk::<48>()?;
     PublicKeyBytes::deserialize(target).ok()
+}
+
+/// The public key field of a deposit for a new validator with `xmss_pubkey`:
+/// `XMSS_DEPOSIT_PREFIX` followed by the key. It is the name of that validator in the registry.
+pub fn xmss_deposit_pubkey(xmss_pubkey: &XmssPublicKey) -> PublicKeyBytes {
+    let mut bytes = [0; bls::PUBLIC_KEY_BYTES_LEN];
+    let (prefix, key) = bytes.split_at_mut(XMSS_DEPOSIT_PREFIX.len());
+    prefix.copy_from_slice(&XMSS_DEPOSIT_PREFIX);
+    key.copy_from_slice(xmss_pubkey.as_bytes());
+    PublicKeyBytes::deserialize(&bytes).unwrap_or_else(|_| PublicKeyBytes::empty())
+}
+
+/// The XMSS public key that the public key field of a deposit names, if the field starts with
+/// `XMSS_DEPOSIT_PREFIX`. No compressed BLS public key does.
+pub fn deposit_xmss_pubkey(pubkey: &PublicKeyBytes) -> Option<XmssPublicKey> {
+    let bytes = pubkey.serialize();
+    let key = bytes.strip_prefix(&XMSS_DEPOSIT_PREFIX)?;
+    XmssPublicKey::from_bytes(key).ok()
 }
 
 impl ValidatorPqRegistration {
@@ -146,6 +167,17 @@ mod tests {
             <BuilderPqRegistrationRequest as Encode>::ssz_fixed_len(),
             100
         );
+    }
+
+    #[test]
+    fn deposit_pubkey_round_trip() {
+        let xmss_pubkey = XmssPublicKey::from([0x44; 32]);
+        let deposit_pubkey = xmss_deposit_pubkey(&xmss_pubkey);
+        assert_eq!(&deposit_pubkey.serialize()[..16], &[0; 16]);
+        assert_eq!(deposit_xmss_pubkey(&deposit_pubkey), Some(xmss_pubkey));
+        // A compressed BLS public key has the top bit of its first byte set.
+        let bls_pubkey = PublicKeyBytes::deserialize(&[0x80; 48]).unwrap();
+        assert_eq!(deposit_xmss_pubkey(&bls_pubkey), None);
     }
 
     #[test]

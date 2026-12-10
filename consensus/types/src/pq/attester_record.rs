@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
-use crate::{core::Epoch, fork::ForkName};
+use std::collections::HashMap;
+
+use crate::{core::Epoch, fork::ForkName, validator::Validator};
 
 /// The epochs between which a validator is in the attesting set.
 ///
@@ -28,6 +30,78 @@ impl AttesterRecord {
     /// active then.
     pub fn is_attesting_at(&self, epoch: Epoch) -> bool {
         self.attester_activation_epoch <= epoch && epoch < self.attester_exit_epoch
+    }
+
+    /// Whether the record is not handing its seat over: its `attester_exit_epoch` is the far
+    /// future epoch. The validator holds the seat until its own exit epoch.
+    pub fn holds_seat(&self) -> bool {
+        self.attester_exit_epoch == Epoch::max_value()
+    }
+}
+
+/// The attester records of a state by validator index (the spec's `get_attester_indices` and
+/// `get_attester_record`).
+///
+/// A validator has at most one record. Should it have more, the first one is kept, as the
+/// spec's `get_attester_record` returns it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttesterRecordMap {
+    records: HashMap<u64, AttesterRecord>,
+}
+
+impl AttesterRecordMap {
+    pub fn new<'a>(records: impl IntoIterator<Item = &'a AttesterRecord>) -> Self {
+        let mut map = HashMap::new();
+        for record in records {
+            map.entry(record.validator_index).or_insert(*record);
+        }
+        Self { records: map }
+    }
+
+    /// The record of the validator at `validator_index`, if it has one.
+    pub fn get(&self, validator_index: u64) -> Option<&AttesterRecord> {
+        self.records.get(&validator_index)
+    }
+
+    /// Whether the validator at `validator_index` has a record.
+    pub fn contains(&self, validator_index: u64) -> bool {
+        self.records.contains_key(&validator_index)
+    }
+
+    /// Whether `validator`, the validator at `validator_index`, is in the attesting set at
+    /// `epoch` (the spec's `is_attesting_validator`).
+    pub fn is_attesting_validator(
+        &self,
+        validator_index: u64,
+        validator: &Validator,
+        epoch: Epoch,
+    ) -> bool {
+        self.get(validator_index)
+            .is_some_and(|record| validator.is_active_at(epoch) && record.is_attesting_at(epoch))
+    }
+
+    /// Whether `validator`, the validator at `validator_index`, is in the reserve at `epoch`
+    /// (the spec's `is_reserve_validator`).
+    pub fn is_reserve_validator(
+        &self,
+        validator_index: u64,
+        validator: &Validator,
+        epoch: Epoch,
+    ) -> bool {
+        validator.is_active_at(epoch)
+            && !self.is_attesting_validator(validator_index, validator, epoch)
+    }
+
+    /// Whether `validator`, the validator at `validator_index`, holds a seat in the attesting
+    /// set of a state at `current_epoch` (the spec's `has_seat`).
+    pub fn has_seat(
+        &self,
+        validator_index: u64,
+        validator: &Validator,
+        current_epoch: Epoch,
+    ) -> bool {
+        self.get(validator_index)
+            .is_some_and(|record| record.holds_seat() && current_epoch < validator.exit_epoch)
     }
 }
 

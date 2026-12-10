@@ -11,12 +11,12 @@ mod signatures;
 mod voluntary_exit_request;
 mod vrf;
 
-pub use attester_record::AttesterRecord;
+pub use attester_record::{AttesterRecord, AttesterRecordMap};
 pub use preregistration::{ValidatorPreregistration, ValidatorPreregistrationRequest};
 pub use registration::{
     BuilderPqRegistration, BuilderPqRegistrationRequest, ValidatorPqData, ValidatorPqRegistration,
-    ValidatorPqRegistrationRequest, is_pq_consolidation_entry, pq_data_consolidation_target,
-    pq_data_vrf_root, pq_data_xmss_pubkey,
+    ValidatorPqRegistrationRequest, deposit_xmss_pubkey, is_pq_consolidation_entry,
+    pq_data_consolidation_target, pq_data_vrf_root, pq_data_xmss_pubkey, xmss_deposit_pubkey,
 };
 pub use signatures::{XmssSignatures, split_xmss_signatures, xmss_verify};
 pub use voluntary_exit_request::VoluntaryExitRequest;

@@ -132,7 +132,8 @@ impl CommitteeCache {
             return Err(BeaconStateError::TooManyValidators);
         }
 
-        let active_validator_indices = get_active_validator_indices(state.validators(), epoch);
+        // From Pq on, committees are drawn from the attesting set.
+        let active_validator_indices = state.get_active_validator_indices_unchecked(epoch)?;
 
         if active_validator_indices.is_empty() {
             return Err(BeaconStateError::InsufficientValidators);
