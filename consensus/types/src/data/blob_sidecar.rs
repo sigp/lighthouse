@@ -133,7 +133,7 @@ impl<E: EthSpec> BlobSidecar<E> {
             blob,
             kzg_commitment,
             kzg_proof,
-            signed_block_header: signed_block.signed_block_header(),
+            signed_block_header: signed_block.signed_block_header()?,
             kzg_commitment_inclusion_proof,
         })
     }

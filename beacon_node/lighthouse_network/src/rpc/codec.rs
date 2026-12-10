@@ -938,12 +938,16 @@ mod tests {
     use crate::types::{EnrAttestationBitfield, EnrSyncCommitteeBitfield};
     use bls::Signature;
     use fixed_bytes::FixedBytesExtended;
+    use ssz::ProgressiveBitList;
+    use ssz_types::{BitVector, ProgressiveVariableList, typenum::Unsigned};
     use types::{
-        BeaconBlock, BeaconBlockAltair, BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader,
-        DataColumnsByRootIdentifier, EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas,
-        ExecutionPayloadEnvelopePq, FullPayload, KzgCommitment, KzgProof, MainnetEthSpec,
-        SignedBeaconBlockHeader, SignedExecutionPayloadEnvelopeGloas,
+        AttestationData, AttestationPq, AttesterSlashingPq, BeaconBlock, BeaconBlockAltair,
+        BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader, DataColumnsByRootIdentifier,
+        EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopePq, FullPayload,
+        IndexedAttestationPq, KzgCommitment, KzgProof, MainnetEthSpec, ProposerSlashingPq,
+        SignedBeaconBlockHeader, SignedBeaconBlockHeaderPq, SignedExecutionPayloadEnvelopeGloas,
         SignedExecutionPayloadEnvelopePq, Slot, Spec, XmssSignature,
+        consts::pq::XMSS_SIGNATURE_SIZE,
         data::{BlobIdentifier, Cell},
     };
     use types::{BlobSidecar, DataColumnSidecarFulu};
@@ -975,14 +979,14 @@ mod tests {
     /// min length check conditions.
     fn empty_base_block(spec: &ChainSpec) -> SignedBeaconBlock<Spec> {
         let empty_block = BeaconBlock::Base(BeaconBlockBase::<Spec>::empty(spec));
-        SignedBeaconBlock::from_block(empty_block, Signature::empty())
+        SignedBeaconBlock::from_block(empty_block, Signature::empty()).unwrap()
     }
 
     fn altair_block(spec: &ChainSpec) -> SignedBeaconBlock<Spec> {
         // The context bytes are now derived from the block epoch, so we need to have the slot set
         // here.
         let full_block = BeaconBlock::Altair(BeaconBlockAltair::<Spec>::full(spec));
-        SignedBeaconBlock::from_block(full_block, Signature::empty())
+        SignedBeaconBlock::from_block(full_block, Signature::empty()).unwrap()
     }
 
     fn empty_blob_sidecar(spec: &ChainSpec) -> Arc<BlobSidecar<Spec>> {
@@ -1034,7 +1038,7 @@ mod tests {
 
         let block = BeaconBlock::Bellatrix(block);
         assert!(block.ssz_bytes_len() <= spec.max_payload_size as usize);
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()
     }
 
     /// Bellatrix block with length > MAX_RPC_SIZE.
@@ -1056,7 +1060,7 @@ mod tests {
 
         let block = BeaconBlock::Bellatrix(block);
         assert!(block.ssz_bytes_len() > spec.max_payload_size as usize);
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()
     }
 
     fn status_message_v1() -> StatusMessage {
@@ -1834,10 +1838,13 @@ mod tests {
     fn test_block_responses_decode_all_forks() {
         for fork in ForkName::list_all() {
             let chain_spec = fork.make_genesis_spec(Spec::default_spec());
-            let block = Arc::new(SignedBeaconBlock::from_block(
-                BeaconBlock::empty(&chain_spec),
-                Signature::empty(),
-            ));
+            let block = Arc::new(match BeaconBlock::empty(&chain_spec) {
+                block @ BeaconBlock::Pq(_) => {
+                    SignedBeaconBlock::from_block_pq(block, XmssSignature::empty()).unwrap()
+                }
+                block => SignedBeaconBlock::from_block(block, Signature::empty()).unwrap(),
+            });
+            assert_eq!(block.fork_name_unchecked(), fork);
             for (protocol, response) in [
                 (
                     SupportedProtocol::BlocksByRangeV2,
@@ -1863,6 +1870,112 @@ mod tests {
                     "{protocol:?} must round-trip a {fork} block"
                 );
             }
+        }
+    }
+
+    // A Pq block with as many attestation signatures as a block may carry, and full slashing
+    // lists, is within the limits of a block response and round-trips.
+    #[test]
+    fn test_pq_block_with_max_attestation_signatures() {
+        let chain_spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+        let max_payload_size = chain_spec.max_payload_size as usize;
+
+        let BeaconBlock::Pq(mut block) = BeaconBlock::<Spec>::empty(&chain_spec) else {
+            panic!("the genesis fork is Pq");
+        };
+
+        // The mainnet `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, spread over the
+        // attestations.
+        let max_signatures =
+            MainnetEthSpec::default_spec().max_attestation_signatures_per_block as usize;
+        assert_eq!(max_signatures, 1024);
+        let max_attestations = <Spec as EthSpec>::MaxAttestationsElectra::to_usize();
+        let signatures_per_attestation = max_signatures / max_attestations;
+        let mut aggregation_bits = ProgressiveBitList::with_capacity(signatures_per_attestation);
+        for position in 0..signatures_per_attestation {
+            aggregation_bits.set(position, true).unwrap();
+        }
+        let attestation = AttestationPq::<Spec> {
+            aggregation_bits,
+            data: AttestationData::default(),
+            signature: VariableList::new(vec![
+                0xaa;
+                signatures_per_attestation * XMSS_SIGNATURE_SIZE
+            ])
+            .unwrap(),
+            committee_bits: BitVector::default(),
+        };
+        block.body.attestations =
+            ProgressiveVariableList::new(vec![attestation; max_attestations]).unwrap();
+        assert_eq!(
+            block
+                .body
+                .attestations
+                .iter()
+                .map(|attestation| attestation.signatures().unwrap().len())
+                .sum::<usize>(),
+            max_signatures
+        );
+
+        let signed_header = SignedBeaconBlockHeaderPq {
+            message: BeaconBlockHeader::empty(),
+            signature: XmssSignature::empty(),
+        };
+        block.body.proposer_slashings = ProgressiveVariableList::new(vec![
+            ProposerSlashingPq {
+                signed_header_1: signed_header.clone(),
+                signed_header_2: signed_header,
+            };
+            <Spec as EthSpec>::MaxProposerSlashings::to_usize()
+        ])
+        .unwrap();
+        let indexed_attestation = IndexedAttestationPq::<Spec> {
+            attesting_indices: ProgressiveVariableList::new(vec![0]).unwrap(),
+            data: AttestationData::default(),
+            signature: VariableList::new(vec![0xbb; XMSS_SIGNATURE_SIZE]).unwrap(),
+        };
+        block.body.attester_slashings = ProgressiveVariableList::new(vec![
+            AttesterSlashingPq {
+                attestation_1: indexed_attestation.clone(),
+                attestation_2: indexed_attestation,
+            };
+            <Spec as EthSpec>::MaxAttesterSlashingsElectra::to_usize()
+        ])
+        .unwrap();
+
+        let block = Arc::new(
+            SignedBeaconBlock::from_block_pq(BeaconBlock::Pq(block), XmssSignature::empty())
+                .unwrap(),
+        );
+        let block_len = block.as_ssz_bytes().len();
+        assert!(block_len > max_signatures * XMSS_SIGNATURE_SIZE);
+        assert!(block_len <= max_payload_size);
+
+        // The limits of the fork do not bound a block below the general limit of a payload.
+        let limits = rpc_block_limits_by_fork(ForkName::Pq);
+        assert!(!limits.is_out_of_bounds(block_len, max_payload_size));
+        assert!(!limits.is_out_of_bounds(max_payload_size, max_payload_size));
+
+        for (protocol, response) in [
+            (
+                SupportedProtocol::BlocksByRangeV2,
+                RpcSuccessResponse::BlocksByRange(block.clone()),
+            ),
+            (
+                SupportedProtocol::BlocksByRootV2,
+                RpcSuccessResponse::BlocksByRoot(block.clone()),
+            ),
+        ] {
+            assert_eq!(
+                encode_then_decode_response(
+                    protocol,
+                    RpcResponse::Success(response.clone()),
+                    ForkName::Pq,
+                    &chain_spec,
+                ),
+                Ok(Some(response)),
+                "{protocol:?} must round-trip a full Pq block"
+            );
         }
     }
 

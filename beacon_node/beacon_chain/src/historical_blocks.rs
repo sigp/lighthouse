@@ -146,9 +146,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 child_block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .ok()
-                    .map(|bid| bid.message.parent_block_hash)
+                    .map(|bid| bid.parent_block_hash)
             });
 
         let mut blob_batch = Vec::<KeyValueStoreOp>::new();
@@ -235,9 +235,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let payload_revealed: Option<bool> = block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .ok()
-                .map(|bid| bid.message.block_hash)
+                .map(|bid| bid.block_hash)
                 .and_then(|bid_hash| {
                     child_bid_parent_hash.map(|child_parent_hash| bid_hash == child_parent_hash)
                 });
@@ -334,9 +334,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             child_bid_parent_hash = block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .ok()
-                .map(|bid| bid.message.parent_block_hash);
+                .map(|bid| bid.parent_block_hash);
             signed_blocks.push(block);
 
             // If we've reached genesis, add the genesis block root to the batch for all slots

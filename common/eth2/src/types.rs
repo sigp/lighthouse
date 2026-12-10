@@ -1937,10 +1937,13 @@ mod tests {
         type E = Spec;
         let spec = ForkName::Capella.make_genesis_spec(E::default_spec());
 
-        let block: PublishBlockRequest<E> = Arc::new(SignedBeaconBlock::from_block(
-            BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
-            Signature::empty(),
-        ))
+        let block: PublishBlockRequest<E> = Arc::new(
+            SignedBeaconBlock::from_block(
+                BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
+                Signature::empty(),
+            )
+            .unwrap(),
+        )
         .try_into()
         .expect("should convert into signed block contents");
 
@@ -1958,7 +1961,8 @@ mod tests {
         let block = SignedBeaconBlock::from_block(
             BeaconBlock::<E>::Deneb(BeaconBlockDeneb::empty(&spec)),
             Signature::empty(),
-        );
+        )
+        .unwrap();
         let blobs = BlobsList::<E>::try_from(vec![Blob::<E>::default()]).unwrap();
         let kzg_proofs = KzgProofs::<E>::try_from(vec![KzgProof::empty()]).unwrap();
         let signed_block_contents =
@@ -2277,17 +2281,22 @@ impl<E: EthSpec> FullBlockContents<E> {
         }
     }
 
-    /// Signs `self`, producing a `SignedBlockContents`.
+    /// Signs `self` with a BLS key, producing a `SignedBlockContents`.
+    ///
+    /// Returns an error for a Pq block, which carries an XMSS signature.
     pub fn sign(
         self,
         secret_key: &SecretKey,
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> PublishBlockRequest<E> {
+    ) -> Result<PublishBlockRequest<E>, BeaconStateError> {
         let (block, maybe_blobs) = self.deconstruct();
-        let signed_block = block.sign(secret_key, fork, genesis_validators_root, spec);
-        PublishBlockRequest::new(Arc::new(signed_block), maybe_blobs)
+        let signed_block = block.sign(secret_key, fork, genesis_validators_root, spec)?;
+        Ok(PublishBlockRequest::new(
+            Arc::new(signed_block),
+            maybe_blobs,
+        ))
     }
 }
 

@@ -17,40 +17,39 @@ use tokio_util::{
     compat::{Compat, FuturesAsyncReadCompatExt},
 };
 use types::{
-    BeaconBlock, BeaconBlockAltair, BeaconBlockBase, BlobSidecar, ChainSpec, DataColumnSidecarFulu,
+    BeaconBlockAltair, BeaconBlockBase, BlobSidecar, ChainSpec, DataColumnSidecarFulu,
     DataColumnSidecarGloas, EmptyBlock, Epoch, EthSpec, EthSpecId, ForkContext, ForkName,
     LightClientBootstrap, LightClientBootstrapAltair, LightClientFinalityUpdate,
     LightClientFinalityUpdateAltair, LightClientOptimisticUpdate,
     LightClientOptimisticUpdateAltair, LightClientUpdate, MainnetEthSpec, MinimalEthSpec,
-    SignedBeaconBlock, SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopePq,
+    SignedBeaconBlockAltair, SignedBeaconBlockBase, SignedExecutionPayloadEnvelopeGloas,
+    SignedExecutionPayloadEnvelopePq,
 };
 
 // Note: Hardcoding the `EthSpec` type for `SignedBeaconBlock` as min/max values is
 // same across different `EthSpec` implementations.
 pub static SIGNED_BEACON_BLOCK_BASE_MIN: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Base(BeaconBlockBase::<MainnetEthSpec>::empty(
-            &MainnetEthSpec::default_spec(),
-        )),
-        Signature::empty(),
-    )
+    SignedBeaconBlockBase::<MainnetEthSpec> {
+        message: BeaconBlockBase::empty(&MainnetEthSpec::default_spec()),
+        signature: Signature::empty(),
+    }
     .as_ssz_bytes()
     .len()
 });
 pub static SIGNED_BEACON_BLOCK_BASE_MAX: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Base(BeaconBlockBase::full(&MainnetEthSpec::default_spec())),
-        Signature::empty(),
-    )
+    SignedBeaconBlockBase::<MainnetEthSpec> {
+        message: BeaconBlockBase::full(&MainnetEthSpec::default_spec()),
+        signature: Signature::empty(),
+    }
     .as_ssz_bytes()
     .len()
 });
 
 pub static SIGNED_BEACON_BLOCK_ALTAIR_MAX: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Altair(BeaconBlockAltair::full(&MainnetEthSpec::default_spec())),
-        Signature::empty(),
-    )
+    SignedBeaconBlockAltair::<MainnetEthSpec> {
+        message: BeaconBlockAltair::full(&MainnetEthSpec::default_spec()),
+        signature: Signature::empty(),
+    }
     .as_ssz_bytes()
     .len()
 });

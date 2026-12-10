@@ -561,6 +561,54 @@ mod tests {
     }
 
     #[test]
+    fn pq_block_round_trip() {
+        type E = Spec;
+
+        let spec = Arc::new(ForkName::Pq.make_genesis_spec(E::default_spec()));
+        let mut block = BeaconBlockPq::<E>::empty(&spec);
+        block.slot = Slot::new(3);
+        block.parent_root = Hash256::repeat_byte(0x11);
+        block.body.randao_reveal = VrfProof::from_elem(Hash256::repeat_byte(0x22));
+        let signature =
+            XmssSignature::from_bytes(&[0x33; consts::pq::XMSS_SIGNATURE_SIZE]).unwrap();
+        let signed_block =
+            SignedBeaconBlock::from_block_pq(BeaconBlock::Pq(block), signature).unwrap();
+        let block_root = signed_block.canonical_root();
+
+        // With and without the block cache, which holds the full block.
+        for block_cache_size in [0, 1] {
+            let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
+                StoreConfig {
+                    block_cache_size,
+                    ..StoreConfig::default()
+                },
+                spec.clone(),
+            )
+            .unwrap();
+            store.put_block(&block_root, signed_block.clone()).unwrap();
+
+            // The blinded block is read back as the Pq variant, with its XMSS signature.
+            let blinded_block = store
+                .get_blinded_block(&block_root)
+                .unwrap()
+                .expect("block should exist");
+            assert!(matches!(blinded_block, SignedBeaconBlock::Pq(_)));
+            assert_eq!(blinded_block, signed_block.clone_as_blinded());
+            assert_eq!(blinded_block.canonical_root(), block_root);
+
+            // A Pq block has no payload to add: the full block is reconstructed from it alone.
+            assert_eq!(
+                store.get_full_block(&block_root).unwrap(),
+                Some(signed_block.clone())
+            );
+            assert_eq!(
+                store.make_full_block(&block_root, blinded_block).unwrap(),
+                signed_block
+            );
+        }
+    }
+
+    #[test]
     fn payload_envelope_summary_survives_payload_pruning() {
         type E = Spec;
 

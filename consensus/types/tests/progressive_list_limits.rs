@@ -61,6 +61,29 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
+    // The lists of a Pq body hold the Pq operations, with the limits of the Gloas lists.
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let block = BeaconBlockPq::<E>::empty(&spec);
+    check!(block, body.proposer_slashings, E::MaxProposerSlashings);
+    check!(
+        block,
+        body.attester_slashings,
+        E::MaxAttesterSlashingsElectra
+    );
+    check!(block, body.attestations, E::MaxAttestationsElectra);
+    check!(
+        block,
+        body.signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments,
+        E::MaxBlobCommitmentsPerBlock
+    );
+    check!(
+        block,
+        body.parent_execution_requests.withdrawals,
+        E::MaxWithdrawalRequestsPerPayload
+    );
+
     let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
@@ -163,7 +186,7 @@ fn progressive_list_limits() {
 #[test]
 fn progressive_block_body_errors_propagate() {
     type E = Spec;
-    for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Pq] {
+    for fork in [ForkName::Gloas, ForkName::Heze] {
         let spec = fork.make_genesis_spec(E::default_spec());
         let mut block = BeaconBlock::<E>::empty(&spec);
         let mut body = block.body_mut();
@@ -197,6 +220,29 @@ fn progressive_block_body_errors_propagate() {
         ));
         assert!(block.body().deposits().is_empty());
     }
+}
+
+/// A Pq body has no deposits or voluntary exits, and its proposer slashings are of XMSS-signed
+/// headers: the mutators of the lists of the earlier forks return an error for it.
+#[test]
+fn pq_block_body_has_no_bls_operation_lists() {
+    type E = Spec;
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let mut block = BeaconBlock::<E>::empty(&spec);
+    let mut body = block.body_mut();
+
+    for result in [
+        body.set_deposits_from_iter(vec![]),
+        body.deposits_push(test_arbitrary_instance()),
+        body.proposer_slashings_push(test_arbitrary_instance()),
+        body.voluntary_exits_push(test_arbitrary_instance()),
+    ] {
+        assert_eq!(result, Err(BeaconStateError::IncorrectStateVariant));
+    }
+    assert!(body.voluntary_exits_mut().is_empty());
+
+    assert!(block.body().deposits().is_empty());
+    assert_eq!(block.body().proposer_slashings_len(), 0);
 }
 
 #[test]

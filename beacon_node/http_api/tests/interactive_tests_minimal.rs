@@ -14,7 +14,8 @@ type E = Spec;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_by_root_pruned_from_fork_choice() {
     let validator_count = 24;
-    let spec = ForkName::latest().make_genesis_spec(E::default_spec());
+    // The latest fork with block production: Pq block production is not implemented yet.
+    let spec = ForkName::Heze.make_genesis_spec(E::default_spec());
 
     let tester = InteractiveTester::<E>::new_with_initializer_and_mutator(
         Some(spec.clone()),

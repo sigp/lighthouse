@@ -27,10 +27,10 @@ use types::consts::altair::{
     TIMELY_HEAD_FLAG_INDEX, TIMELY_SOURCE_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX,
 };
 use types::{
-    Attestation, AttestationData, AttesterSlashingRef, BeaconBlockRef, BeaconState,
-    BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, IndexedAttestation,
-    IndexedAttestationRef, ProposerSlashing, SignedAggregateAndProof, SignedContributionAndProof,
-    Slot, SyncCommitteeMessage, VoluntaryExit,
+    Attestation, AttestationData, AttesterSlashingRef, BeaconBlockHeader, BeaconBlockRef,
+    BeaconState, BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, IndexedAttestation,
+    IndexedAttestationRef, ProposerSlashing, ProposerSlashingPq, SignedAggregateAndProof,
+    SignedContributionAndProof, Slot, SyncCommitteeMessage, VoluntaryExit,
 };
 
 /// Used for Prometheus labels.
@@ -1775,25 +1775,52 @@ impl<E: EthSpec> ValidatorMonitor<E> {
 
     /// Register a proposer slashing from the gossip network.
     pub fn register_gossip_proposer_slashing(&self, slashing: &ProposerSlashing) {
-        self.register_proposer_slashing("gossip", slashing)
+        self.register_proposer_slashing(
+            "gossip",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
     }
 
     /// Register a proposer slashing from the HTTP API.
     pub fn register_api_proposer_slashing(&self, slashing: &ProposerSlashing) {
-        self.register_proposer_slashing("api", slashing)
+        self.register_proposer_slashing(
+            "api",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
     }
 
     /// Register a proposer slashing included in a *valid* `BeaconBlock`.
     pub fn register_block_proposer_slashing(&self, slashing: &ProposerSlashing) {
-        self.register_proposer_slashing("block", slashing)
+        self.register_proposer_slashing(
+            "block",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
     }
 
-    fn register_proposer_slashing(&self, src: &str, slashing: &ProposerSlashing) {
-        let proposer = slashing.signed_header_1.message.proposer_index;
-        let slot = slashing.signed_header_1.message.slot;
+    /// Register a proposer slashing of XMSS-signed headers included in a *valid* Pq
+    /// `BeaconBlock`.
+    pub fn register_block_proposer_slashing_pq(&self, slashing: &ProposerSlashingPq) {
+        self.register_proposer_slashing(
+            "block",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
+    fn register_proposer_slashing(
+        &self,
+        src: &str,
+        header_1: &BeaconBlockHeader,
+        header_2: &BeaconBlockHeader,
+    ) {
+        let proposer = header_1.proposer_index;
+        let slot = header_1.slot;
         let epoch = slot.epoch(E::slots_per_epoch());
-        let root_1 = slashing.signed_header_1.message.canonical_root();
-        let root_2 = slashing.signed_header_2.message.canonical_root();
+        let root_1 = header_1.canonical_root();
+        let root_2 = header_2.canonical_root();
 
         if let Some(validator) = self.get_validator(proposer) {
             let id = &validator.id;

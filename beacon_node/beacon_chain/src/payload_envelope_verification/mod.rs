@@ -452,12 +452,11 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
         }
     };
 
-    let bid = &block
+    let bid = block
         .message()
         .body()
-        .signed_execution_payload_bid()
-        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?
-        .message;
+        .execution_payload_bid()
+        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?;
 
     let versioned_hashes = bid
         .blob_kzg_commitments
@@ -534,7 +533,7 @@ mod payload_hash_tests {
                 _phantom: PhantomData,
             },
         });
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()
     }
 
     /// Envelope whose payload's `block_hash` is the genuinely recomputed execution block hash.

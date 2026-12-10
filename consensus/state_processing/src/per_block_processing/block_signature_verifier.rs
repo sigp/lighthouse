@@ -147,12 +147,30 @@ where
         verifier.verify()
     }
 
+    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block: its signatures are XMSS
+    /// signatures and its RANDAO reveal is a VRF proof, none of which a BLS signature set
+    /// describes.
+    fn ensure_bls_signed<Payload: AbstractExecPayload<E>>(
+        block: &SignedBeaconBlock<E, Payload>,
+    ) -> Result<()> {
+        if block.fork_name_unchecked().pq_enabled() {
+            return Err(Error::SignatureSetError(
+                SignatureSetError::PqNotImplemented,
+            ));
+        }
+        Ok(())
+    }
+
     /// Includes all signatures on the block (except the deposit signatures) for verification.
+    ///
+    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block.
     pub fn include_all_signatures<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        Self::ensure_bls_signed(block)?;
+
         let block_root = Some(ctxt.get_current_block_root(block)?);
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
@@ -165,11 +183,15 @@ where
 
     /// Includes all signatures on the block (except the deposit signatures and the proposal
     /// signature) for verification.
+    ///
+    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block.
     pub fn include_all_signatures_except_proposal<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        Self::ensure_bls_signed(block)?;
+
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
         self.include_randao_reveal(block, verified_proposer_index)?;
@@ -223,32 +245,34 @@ where
     }
 
     /// Includes all signatures in `self.block.body.proposer_slashings` for verification.
+    ///
+    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block, whose slashings are of
+    /// XMSS-signed headers.
     pub fn include_proposer_slashings<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
-        self.sets
-            .sets
-            .reserve(block.message().body().proposer_slashings().len() * 2);
-
-        block
+        let proposer_slashings = block
             .message()
             .body()
             .proposer_slashings()
-            .iter()
-            .try_for_each(|proposer_slashing| {
-                let (set_1, set_2) = proposer_slashing_signature_set(
-                    self.state,
-                    self.get_pubkey.clone(),
-                    proposer_slashing,
-                    self.spec,
-                )?;
+            .map_err(|_| SignatureSetError::PqNotImplemented)?;
 
-                self.sets.push(set_1);
-                self.sets.push(set_2);
+        self.sets.sets.reserve(proposer_slashings.len() * 2);
 
-                Ok(())
-            })
+        proposer_slashings.iter().try_for_each(|proposer_slashing| {
+            let (set_1, set_2) = proposer_slashing_signature_set(
+                self.state,
+                self.get_pubkey.clone(),
+                proposer_slashing,
+                self.spec,
+            )?;
+
+            self.sets.push(set_1);
+            self.sets.push(set_2);
+
+            Ok(())
+        })
     }
 
     /// Includes all signatures in `self.block.body.attester_slashings` for verification.
@@ -347,23 +371,20 @@ where
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
-        self.sets
-            .sets
-            .reserve(block.message().body().voluntary_exits().len());
+        let Ok(voluntary_exits) = block.message().body().voluntary_exits() else {
+            // A Pq block has no voluntary exits.
+            return Ok(());
+        };
 
-        block
-            .message()
-            .body()
-            .voluntary_exits()
-            .iter()
-            .try_for_each(|exit| {
-                let exit =
-                    exit_signature_set(self.state, self.get_pubkey.clone(), exit, self.spec)?;
+        self.sets.sets.reserve(voluntary_exits.len());
 
-                self.sets.push(exit);
+        voluntary_exits.iter().try_for_each(|exit| {
+            let exit = exit_signature_set(self.state, self.get_pubkey.clone(), exit, self.spec)?;
 
-                Ok(())
-            })
+            self.sets.push(exit);
+
+            Ok(())
+        })
     }
 
     /// Include the signature of the block's sync aggregate (if it exists) for verification.
@@ -371,9 +392,7 @@ where
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
-        // Sync committees are removed in Pq.
-        if !self.state.fork_name_unchecked().pq_enabled()
-            && let Ok(sync_aggregate) = block.message().body().sync_aggregate()
+        if let Ok(sync_aggregate) = block.message().body().sync_aggregate()
             && let Some(signature_set) = sync_aggregate_signature_set(
                 &self.decompressor,
                 sync_aggregate,
@@ -407,10 +426,15 @@ where
     }
 
     /// Include the signature of the block's execution payload bid.
+    ///
+    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block, whose bid carries an XMSS
+    /// signature.
     pub fn include_execution_payload_bid<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
+        Self::ensure_bls_signed(block)?;
+
         if let Ok(signed_execution_payload_bid) =
             block.message().body().signed_execution_payload_bid()
         {

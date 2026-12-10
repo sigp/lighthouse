@@ -893,6 +893,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     peer_action: None,
                 })
             }
+            BlockError::PqNotImplemented(what) => {
+                warn!(what, error = "pq_not_implemented", "BlockProcessingFailure");
+
+                Err(ChainSegmentFailed {
+                    message: format!("Not implemented: {what}"),
+                    // This node cannot verify the block, don't penalize the peer.
+                    peer_action: None,
+                })
+            }
             ref err @ BlockError::EnvelopeError(ref envelope_error) => {
                 debug!(error = ?err, "Invalid execution payload envelope");
                 Err(ChainSegmentFailed {
@@ -1062,7 +1071,9 @@ fn block_error_penalty(e: &BlockError) -> Option<(PeerAction, WhichPeerToPenaliz
         | BlockError::InternalError(_)
         | BlockError::DuplicateFullyImported(_)
         | BlockError::DuplicateImportStatusUnknown(_)
-        | BlockError::GenesisBlock => None,
+        | BlockError::GenesisBlock
+        // This node cannot verify a Pq block, which is neither valid nor invalid.
+        | BlockError::PqNotImplemented(_) => None,
         BlockError::AvailabilityCheck(inner) => match inner {
             AvailabilityCheckError::InvalidColumn((Some(idx), _)) => Some((
                 PeerAction::MidToleranceError,

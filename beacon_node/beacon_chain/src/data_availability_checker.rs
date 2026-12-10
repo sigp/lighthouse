@@ -651,8 +651,8 @@ pub fn verify_columns_against_block<E: EthSpec>(
         let commitments = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .map(|bid| bid.message.blob_kzg_commitments.to_vec())
+            .execution_payload_bid()
+            .map(|bid| bid.blob_kzg_commitments.to_vec())
             .map_err(|_| {
                 AvailabilityCheckError::Unexpected(
                     "Gloas block missing signed_execution_payload_bid".to_string(),

@@ -61,6 +61,9 @@ impl<E: EthSpec> PartialHeaderOrBid<E> {
     /// Extract the commitments source from a block: the execution payload bid if the block is
     /// post-Gloas, otherwise the partial data column header. Returns `None` for blocks that carry
     /// neither (e.g. the header cannot be built, or the block predates blob commitments).
+    ///
+    /// Also returns `None` for a Pq block: its bid carries an XMSS signature, and `Bid` holds the
+    /// BLS-signed bids of Gloas and Heze.
     pub fn try_from_block<P: AbstractExecPayload<E>>(
         block: &SignedBeaconBlock<E, P>,
     ) -> Option<Self> {

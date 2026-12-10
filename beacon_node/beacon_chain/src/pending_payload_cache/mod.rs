@@ -279,6 +279,10 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
     /// Inserts a beacon block (and its bid) into the pending payload cache.
     /// This will silently drop the block if one for this block root already exists in the cache.
     /// No-ops if the block has no execution payload bid.
+    ///
+    /// A Pq block is not cached, which is logged as an error: its bid carries an XMSS signature
+    /// and this cache holds the BLS-signed bids of Gloas and Heze. Block import refuses a Pq block
+    /// before it gets here.
     pub fn insert_block(
         &self,
         block_root: Hash256,
@@ -286,6 +290,12 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         source: BlockImportSource,
     ) {
         let Ok(bid) = block.message().body().signed_execution_payload_bid() else {
+            if block.fork_name_unchecked().pq_enabled() {
+                error!(
+                    ?block_root,
+                    "Pq block not inserted in the pending payload cache: not implemented"
+                );
+            }
             return;
         };
         let bid = Arc::new(bid.clone());

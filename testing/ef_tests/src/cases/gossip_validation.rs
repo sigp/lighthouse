@@ -35,6 +35,7 @@ use types::{
     SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SignedVoluntaryExit, SingleAttestation, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    XmssSignature,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1673,8 +1674,14 @@ fn synthetic_anchor<E: EthSpec>(
         .update_tree_hash_cache()
         .map_err(|error| Error::InternalError(format!("unable to hash anchor state: {error:?}")))?;
 
-    Ok((
-        state,
-        SignedBeaconBlock::from_block(block, Signature::empty()),
-    ))
+    // The anchor block is not signed. Its empty signature is of the scheme of its fork.
+    let signed_block = match block {
+        block @ BeaconBlock::Pq(_) => {
+            SignedBeaconBlock::from_block_pq(block, XmssSignature::empty())
+        }
+        block => SignedBeaconBlock::from_block(block, Signature::empty()),
+    }
+    .map_err(|error| Error::InternalError(format!("unable to wrap anchor block: {error:?}")))?;
+
+    Ok((state, signed_block))
 }

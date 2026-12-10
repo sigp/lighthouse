@@ -5022,16 +5022,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
-        for exit in block.body().voluntary_exits() {
-            validator_monitor.register_block_voluntary_exit(&exit.message)
+        // A Pq block has no voluntary exits: they are execution requests.
+        if let Ok(voluntary_exits) = block.body().voluntary_exits() {
+            for exit in voluntary_exits {
+                validator_monitor.register_block_voluntary_exit(&exit.message)
+            }
         }
 
         for slashing in block.body().attester_slashings() {
             validator_monitor.register_block_attester_slashing(slashing)
         }
 
-        for slashing in block.body().proposer_slashings() {
-            validator_monitor.register_block_proposer_slashing(slashing)
+        // The slashings of a Pq block are of XMSS-signed headers.
+        if let Ok(proposer_slashings) = block.body().proposer_slashings_pq() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing_pq(slashing)
+            }
+        } else if let Ok(proposer_slashings) = block.body().proposer_slashings() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing(slashing)
+            }
         }
     }
 
@@ -5189,15 +5199,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             };
 
             // The bid is present on Gloas and later blocks, but not on earlier forks.
-            let bid = block.body().signed_execution_payload_bid().ok();
+            let bid = block.body().execution_payload_bid().ok();
             event_handler.register(EventKind::Block(SseBlock {
                 slot: block.slot(),
                 block: block_root,
                 execution_optimistic,
-                builder_index: bid.as_ref().map(|bid| Quoted {
-                    value: bid.message.builder_index,
+                builder_index: bid.map(|bid| Quoted {
+                    value: bid.builder_index,
                 }),
-                block_hash: bid.map(|bid| bid.message.block_hash),
+                block_hash: bid.map(|bid| bid.block_hash),
             }));
         }
 
@@ -5262,6 +5272,22 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         Ok(())
     }
 
+    /// Returns `BlockProductionError::PqNotImplemented` for a slot of the Pq fork.
+    ///
+    /// Producing a Pq block takes a VRF proof as its RANDAO reveal, Pq operations, a Pq payload
+    /// bid and the Pq state transition, none of which block production implements.
+    pub(crate) fn ensure_block_production_implemented(
+        &self,
+        slot: Slot,
+    ) -> Result<(), BlockProductionError> {
+        if self.spec.fork_name_at_slot::<T::EthSpec>(slot).pq_enabled() {
+            return Err(BlockProductionError::PqNotImplemented(
+                "block production at the Pq fork".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn produce_block_with_verification(
         self: &Arc<Self>,
         randao_reveal: Signature,
@@ -5271,6 +5297,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         builder_boost_factor: Option<u64>,
         block_production_version: BlockProductionVersion,
     ) -> Result<BeaconBlockResponseWrapper<T::EthSpec>, BlockProductionError> {
+        self.ensure_block_production_implemented(slot)?;
+
         metrics::inc_counter(&metrics::BLOCK_PRODUCTION_REQUESTS);
         let _complete_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_TIMES);
         // Part 1/2 (blocking)
@@ -5775,6 +5803,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         builder_boost_factor: Option<u64>,
         block_production_version: BlockProductionVersion,
     ) -> Result<BeaconBlockResponseWrapper<T::EthSpec>, BlockProductionError> {
+        self.ensure_block_production_implemented(produce_at_slot)?;
+
         // Part 1/3 (blocking)
         //
         // Perform the state advance and block-packing functions.
@@ -6574,7 +6604,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             inner_block,
             // The block is not signed here, that is the task of a validator client.
             Signature::empty(),
-        );
+        )?;
 
         let block_size = block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
@@ -6613,7 +6643,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let state_root = state.update_tree_hash_cache()?;
         drop(state_root_timer);
 
-        let (mut block, _) = block.deconstruct();
+        let mut block = block.into_message();
         *block.state_root_mut() = state_root;
 
         let blob_items = match maybe_blobs_and_proofs {

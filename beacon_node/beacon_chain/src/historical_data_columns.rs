@@ -155,16 +155,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                         BeaconChainError::MissingBeaconBlock(block_root),
                                     ))
                                 })?;
-                            let bid = block
-                                .message()
-                                .body()
-                                .signed_execution_payload_bid()
-                                .map_err(|e| {
-                                    HistoricalDataColumnError::BeaconChainError(Box::new(
-                                        BeaconChainError::BeaconStateError(e),
-                                    ))
-                                })?;
-                            entry.insert((bid.message.blob_kzg_commitments.to_vec(), vec![]))
+                            let body = block.message().body();
+                            let bid = body.execution_payload_bid().map_err(|e| {
+                                HistoricalDataColumnError::BeaconChainError(Box::new(
+                                    BeaconChainError::BeaconStateError(e),
+                                ))
+                            })?;
+                            entry.insert((bid.blob_kzg_commitments.to_vec(), vec![]))
                         }
                     };
                     columns.push(data_column);

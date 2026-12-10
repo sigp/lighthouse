@@ -470,12 +470,18 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         })
     }
 
+    /// Returns `Error::PqNotImplemented` for a Pq block, which carries an XMSS signature.
     async fn sign_abstract_block<Payload: AbstractExecPayload<E>>(
         &self,
         validator_pubkey: PublicKeyBytes,
         block: BeaconBlock<E, Payload>,
         current_slot: Slot,
     ) -> Result<SignedBeaconBlock<E, Payload>, Error> {
+        // Checked before anything is recorded in the slashing protection database.
+        if block.to_ref().fork_name_unchecked().pq_enabled() {
+            return Err(Error::PqNotImplemented);
+        }
+
         // Make sure the block slot is not higher than the current slot to avoid potential attacks.
         if block.slot() > current_slot {
             warn!(
@@ -524,7 +530,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                         &self.task_executor,
                     )
                     .await?;
-                Ok(SignedBeaconBlock::from_block(block, signature))
+                SignedBeaconBlock::from_block(block, signature).map_err(|_| Error::PqNotImplemented)
             }
             Ok(Safe::SameData) => {
                 warn!("Skipping signing of previously signed block");
@@ -973,11 +979,17 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .filter(|&factor| factor != 100)
     }
 
+    /// Returns `Error::PqNotImplemented` for an epoch of the Pq fork, where the RANDAO reveal is
+    /// a VRF proof for the slot rather than a BLS signature of the epoch.
     async fn randao_reveal(
         &self,
         validator_pubkey: PublicKeyBytes,
         signing_epoch: Epoch,
     ) -> Result<Signature, Error> {
+        if self.spec.fork_name_at_epoch(signing_epoch).pq_enabled() {
+            return Err(Error::PqNotImplemented);
+        }
+
         let signing_method = self.doppelganger_checked_signing_method(validator_pubkey)?;
         let signing_context = self.signing_context(Domain::Randao, signing_epoch);
 
@@ -1028,6 +1040,17 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     ) -> impl Stream<Item = Result<Vec<SingleAttestation>, Error>> + Send {
         let store = self.clone();
         stream::once(async move {
+            // From Pq on an attestation carries an XMSS signature, which this store does not
+            // produce.
+            if attestations.iter().any(|attestation| {
+                store
+                    .spec
+                    .fork_name_at_slot::<E>(attestation.data.slot)
+                    .pq_enabled()
+            }) {
+                return Err(Error::PqNotImplemented);
+            }
+
             // Sign all attestations concurrently.
             let signing_futures =
                 attestations

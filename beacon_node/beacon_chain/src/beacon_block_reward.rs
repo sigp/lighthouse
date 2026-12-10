@@ -24,11 +24,19 @@ use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, 
 type BeaconBlockSubRewardValue = u64;
 
 impl<T: BeaconChainTypes> BeaconChain<T> {
+    /// Returns `BeaconChainError::PqNotImplemented` for a Pq block, whose rewards are those of
+    /// the Pq state transition.
     pub fn compute_beacon_block_reward<Payload: AbstractExecPayload<T::EthSpec>>(
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
         state: &mut BeaconState<T::EthSpec>,
     ) -> Result<StandardBlockReward, BeaconChainError> {
+        if block.fork_name_unchecked().pq_enabled() {
+            return Err(BeaconChainError::PqNotImplemented(
+                "block reward of a Pq block".to_owned(),
+            ));
+        }
+
         if block.slot() != state.slot() {
             return Err(BeaconChainError::BlockRewardSlotError);
         }
@@ -42,11 +50,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // payload is available) so that the head vote check on attestations matches block processing.
         if state.fork_name_unchecked().gloas_enabled() {
             let parent_bid = state.latest_execution_payload_bid()?;
-            let bid_parent_block_hash = block
-                .body()
-                .signed_execution_payload_bid()?
-                .message
-                .parent_block_hash;
+            let bid_parent_block_hash = block.body().execution_payload_bid()?.parent_block_hash;
             if bid_parent_block_hash == parent_bid.block_hash {
                 let availability_index = parent_bid
                     .slot
@@ -149,7 +153,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
-        let proposer_slashings = block.body().proposer_slashings();
+        let proposer_slashings = block.body().proposer_slashings()?;
 
         for proposer_slashing in proposer_slashings {
             proposer_slashing_reward.safe_add_assign(

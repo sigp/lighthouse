@@ -206,7 +206,7 @@ impl<T: BeaconChainTypes> RangeDataColumnBatchRequest<T> {
             };
 
             // A Gloas payload was revealed if the child's bid builds on it.
-            let payload_revealed = match block.message().body().signed_execution_payload_bid() {
+            let payload_revealed = match block.message().body().execution_payload_bid() {
                 Ok(bid) => {
                     // Custody backfill only starts once the epoch's last block has a finalized
                     // child, so every block should have one.
@@ -220,7 +220,7 @@ impl<T: BeaconChainTypes> RangeDataColumnBatchRequest<T> {
                             "No child block found for block {block_root:?}"
                         )));
                     };
-                    child.is_parent_block_full(bid.message.block_hash)
+                    child.is_parent_block_full(bid.block_hash)
                 }
                 // Pre-gloas
                 Err(_) => true,
@@ -338,7 +338,7 @@ impl<T: BeaconChainTypes> RangeDataColumnBatchRequest<T> {
                         if let DataColumnSidecar::Fulu(column) = column.as_ref()
                             && column_block_signatures
                                 .contains(&column.signed_block_header.signature)
-                            && block.signature() != &column.signed_block_header.signature
+                            && block.signature().ok() != Some(&column.signed_block_header.signature)
                             && let Some(naughty_peer) = column_to_peer.get(&column.index)
                         {
                             naughty_peers.push((column.index, *naughty_peer));
@@ -359,7 +359,7 @@ impl<T: BeaconChainTypes> RangeDataColumnBatchRequest<T> {
 
             // Fulu columns must match the block signature.
             if let Some(column_block_signature) = column_block_signature
-                && block.signature() != column_block_signature
+                && block.signature().ok() != Some(column_block_signature)
             {
                 for column in &columns {
                     if let Some(naughty_peer) = column_to_peer.get(column.index()) {
@@ -522,7 +522,7 @@ mod tests {
             column: VariableList::new(column.column().as_slice().to_vec()).unwrap(),
             kzg_commitments: VariableList::new(kzg_commitments).unwrap(),
             kzg_proofs: VariableList::new(column.kzg_proofs().as_slice().to_vec()).unwrap(),
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block.signed_block_header().unwrap(),
             kzg_commitments_inclusion_proof: FixedVector::default(),
         })
     }
