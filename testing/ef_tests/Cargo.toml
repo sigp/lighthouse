@@ -8,7 +8,7 @@ edition = { workspace = true }
 # `ef_tests` feature must be enabled to actually run the tests
 ef_tests = []
 disable_rayon = []
-fake_crypto = ["bls/fake_crypto"]
+fake_crypto = ["bls/fake_crypto", "xmss/no_verify"]
 portable = ["beacon_chain/portable"]
 
 spec-minimal = ["types/spec-minimal"]
@@ -47,4 +47,5 @@ tree_hash = { workspace = true }
 tree_hash_derive = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
+xmss = { workspace = true }
 yaml_serde = { workspace = true }

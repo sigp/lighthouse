@@ -46,6 +46,11 @@ pub const XMSS_MESSAGE_BYTES_LEN: usize = 32;
 /// Whether this build signs and verifies with the insecure `fake_crypto` stand-in.
 pub const FAKE_CRYPTO: bool = cfg!(feature = "fake_crypto");
 
+/// Whether this build accepts every signature (the `no_verify` feature), as the pyspec does with
+/// XMSS inactive. Callers that apply rules of their own to a signature, such as the reserved
+/// leaves, must skip them when this is set.
+pub const NO_VERIFY: bool = cfg!(feature = "no_verify");
+
 /// The index of a one-time leaf. The spec's `Uint64` leaf indices must fit in this.
 pub type LeafIndex = u32;
 
@@ -390,13 +395,14 @@ impl fmt::Debug for XmssSecretKey {
 /// Whether `signature` is `public_key`'s signature of `message` at the leaf that `signature`
 /// carries (the spec's `xmss.Verify`).
 ///
-/// Any leaf is accepted here, the reserved ones included.
+/// Any leaf is accepted here, the reserved ones included. With the `no_verify` feature every
+/// signature is accepted.
 pub fn verify(
     public_key: &XmssPublicKey,
     message: &[u8; XMSS_MESSAGE_BYTES_LEN],
     signature: &XmssSignature,
 ) -> bool {
-    backend::verify(&public_key.0, message, &signature.0)
+    NO_VERIFY || backend::verify(&public_key.0, message, &signature.0)
 }
 
 #[cfg(test)]

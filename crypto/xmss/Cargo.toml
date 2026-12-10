@@ -8,6 +8,9 @@ arbitrary = ["dep:arbitrary"]
 # Replace leanXMSS with a cheap, insecure stand-in for tests and debug builds. A fake signature
 # still binds the public key, the leaf index and the message.
 fake_crypto = []
+# Accept every signature, as the pyspec does with XMSS inactive (spec tests with `bls_setting: 2`).
+# The counterpart of `bls/fake_crypto`.
+no_verify = []
 
 [dependencies]
 arbitrary = { workspace = true, optional = true }

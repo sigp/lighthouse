@@ -15,7 +15,13 @@ pub type XmssSignatures<E> = VariableList<u8, <E as EthSpec>::MaxXmssSignaturesB
 ///
 /// The reserved leaves sign the messages that system contracts verify, so no signature at one
 /// of them is accepted by the beacon chain.
+///
+/// With `xmss/no_verify` every signature is accepted at every leaf, as in the pyspec with XMSS
+/// inactive.
 pub fn xmss_verify(pubkey: &XmssPublicKey, message: Hash256, signature: &XmssSignature) -> bool {
+    if xmss::NO_VERIFY {
+        return true;
+    }
     if u64::from(signature.leaf_index()) < XMSS_RESERVED_LEAVES {
         return false;
     }
@@ -60,6 +66,9 @@ mod tests {
 
     #[test]
     fn rejects_signatures_at_reserved_leaves() {
+        if xmss::NO_VERIFY {
+            return;
+        }
         let secret_key = XmssSecretKey::from_seed(&[1; 32]);
         let pubkey = secret_key.public_key();
         let message = Hash256::repeat_byte(2);
