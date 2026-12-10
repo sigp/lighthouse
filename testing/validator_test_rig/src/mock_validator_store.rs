@@ -6,10 +6,11 @@ use std::future::Future;
 use std::sync::Arc;
 use types::{
     Address, Epoch, ExecutionPayloadEnvelope, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessage, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedValidatorRegistrationData, SingleAttestation, Slot, Spec, SyncCommitteeMessage,
-    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    PayloadAttestationMessage, PayloadAttestationMessagePq, ProposerPreferences, SelectionProof,
+    SignedAggregateAndProof, SignedContributionAndProof, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedProposerPreferencesPq, SignedValidatorRegistrationData,
+    SingleAttestation, SingleAttestationPq, Slot, Spec, SyncCommitteeMessage, SyncSelectionProof,
+    SyncSubnetId, ValidatorRegistrationData, VrfProof,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
@@ -17,11 +18,9 @@ use validator_store::{
     ValidatorStore,
 };
 
-type SignPayloadAttestationFn = Box<
-    dyn Fn(
-            PublicKeyBytes,
-            PayloadAttestationData,
-        ) -> BoxFuture<'static, Result<PayloadAttestationMessage, StoreError<()>>>
+/// A hook that signs a payload attestation and returns the message `M`.
+type SignPayloadAttestationFn<M> = Box<
+    dyn Fn(PublicKeyBytes, PayloadAttestationData) -> BoxFuture<'static, Result<M, StoreError<()>>>
         + Send
         + Sync,
 >;
@@ -30,7 +29,8 @@ type SignPayloadAttestationFn = Box<
 ///
 /// Methods without a hook panic, so a test only exercises the calls it explicitly expects.
 pub struct MockValidatorStore {
-    sign_payload_attestation: SignPayloadAttestationFn,
+    sign_payload_attestation: Option<SignPayloadAttestationFn<PayloadAttestationMessage>>,
+    sign_pq_payload_attestation: Option<SignPayloadAttestationFn<PayloadAttestationMessagePq>>,
 }
 
 impl MockValidatorStore {
@@ -40,7 +40,24 @@ impl MockValidatorStore {
         Fut: Future<Output = Result<PayloadAttestationMessage, StoreError<()>>> + Send + 'static,
     {
         Self {
-            sign_payload_attestation: Box::new(move |pubkey, data| hook(pubkey, data).boxed()),
+            sign_payload_attestation: Some(Box::new(move |pubkey, data| {
+                hook(pubkey, data).boxed()
+            })),
+            sign_pq_payload_attestation: None,
+        }
+    }
+
+    /// As `with_sign_payload_attestation`, for the payload attestations of the Pq fork.
+    pub fn with_sign_pq_payload_attestation<F, Fut>(hook: F) -> Self
+    where
+        F: Fn(PublicKeyBytes, PayloadAttestationData) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<PayloadAttestationMessagePq, StoreError<()>>> + Send + 'static,
+    {
+        Self {
+            sign_payload_attestation: None,
+            sign_pq_payload_attestation: Some(Box::new(move |pubkey, data| {
+                hook(pubkey, data).boxed()
+            })),
         }
     }
 }
@@ -54,7 +71,46 @@ impl ValidatorStore for MockValidatorStore {
         validator_pubkey: PublicKeyBytes,
         data: PayloadAttestationData,
     ) -> Result<PayloadAttestationMessage, StoreError<Self::Error>> {
-        (self.sign_payload_attestation)(validator_pubkey, data).await
+        match &self.sign_payload_attestation {
+            Some(hook) => hook(validator_pubkey, data).await,
+            None => panic!("MockValidatorStore::sign_payload_attestation called without a hook"),
+        }
+    }
+
+    async fn sign_pq_payload_attestation(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        data: PayloadAttestationData,
+    ) -> Result<PayloadAttestationMessagePq, StoreError<Self::Error>> {
+        match &self.sign_pq_payload_attestation {
+            Some(hook) => hook(validator_pubkey, data).await,
+            None => {
+                panic!("MockValidatorStore::sign_pq_payload_attestation called without a hook")
+            }
+        }
+    }
+
+    async fn randao_vrf_proof(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _slot: Slot,
+    ) -> Result<VrfProof, StoreError<Self::Error>> {
+        panic!("MockValidatorStore::randao_vrf_proof called without a hook")
+    }
+
+    fn sign_pq_attestations(
+        self: &Arc<Self>,
+        _attestations: Vec<AttestationToSign>,
+    ) -> impl Stream<Item = Result<Vec<SingleAttestationPq>, StoreError<Self::Error>>> + Send {
+        stream::empty()
+    }
+
+    async fn sign_pq_proposer_preferences(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _preferences: ProposerPreferences,
+    ) -> Result<SignedProposerPreferencesPq, StoreError<Self::Error>> {
+        panic!("MockValidatorStore::sign_pq_proposer_preferences called without a hook")
     }
 
     fn validator_index(&self, _pubkey: &PublicKeyBytes) -> Option<u64> {

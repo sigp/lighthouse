@@ -14,8 +14,8 @@ mod vrf;
 
 pub use attester_record::{AttesterRecord, AttesterRecordMap, AttestingSet};
 pub use leaf_schedule::{
-    XMSS_ATTESTATION_LEAVES, XMSS_LEAVES_PER_SLOT, XMSS_SLOT_LEAVES_START, XmssSlotLeaf,
-    xmss_attestation_leaf_index, xmss_slot_leaf_index,
+    XMSS_ATTESTATION_LEAVES, XMSS_LEAVES_PER_SLOT, XMSS_SLOT_LEAVES_START, XmssLeafIndexError,
+    XmssSlotLeaf, xmss_attestation_leaf_index, xmss_slot_leaf_index,
 };
 pub use preregistration::{ValidatorPreregistration, ValidatorPreregistrationRequest};
 pub use registration::{

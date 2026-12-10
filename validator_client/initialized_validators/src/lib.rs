@@ -9,6 +9,7 @@
 pub mod key_cache;
 
 use account_utils::{
+    pq_validator_definitions::{PqValidatorDefinition, PqValidatorDefinitions},
     read_password, read_password_from_user, read_password_string,
     validator_definitions::{
         self, CONFIG_FILENAME, SigningDefinition, ValidatorDefinition, ValidatorDefinitions,
@@ -16,13 +17,14 @@ use account_utils::{
     },
 };
 use bls::{Keypair, PublicKey, PublicKeyBytes};
-use eth2_keystore::Keystore;
+use eth2_keystore::{Keystore, PqKeystore};
+use futures::{StreamExt, TryStreamExt};
 use lockfile::{Lockfile, LockfileError};
 use metrics::set_gauge;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use reqwest::{Certificate, Client, Error as ReqwestError, Identity};
 use serde::{Deserialize, Serialize};
-use signing_method::SigningMethod;
+use signing_method::{PqSeeds, PqSigner, PqValidatorIdentity, SigningMethod};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -30,8 +32,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
+use types::consts::pq::VRF_TREE_DEPTH;
 use types::graffiti::GraffitiString;
-use types::{Address, Graffiti};
+use types::{Address, Graffiti, XmssPublicKey};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
 use zeroize::Zeroizing;
@@ -137,6 +140,30 @@ pub enum Error {
     UnableToSaveKeyCache(key_cache::Error),
     UnableToDecryptKeyCache(key_cache::Error),
     UnableToDeletePasswordFile(PathBuf, io::Error),
+    /// An ERC-8519 keystore could not be read or is not a valid version 5 keystore.
+    UnableToParsePqKeystore(PathBuf, eth2_keystore::PqError),
+    /// An ERC-8519 keystore could not be decrypted: a wrong password or a modified keystore.
+    UnableToDecryptPqKeystore(PathBuf, eth2_keystore::PqError),
+    /// The keystore file no longer names the public key its definition was created for.
+    PqPublicKeyMismatch {
+        definition: XmssPublicKey,
+        keystore: XmssPublicKey,
+    },
+    /// An ERC-8519 keystore has neither a password file nor an inline password.
+    MissingPqKeystorePassword(PathBuf),
+    /// Two validators would sign with the same leanXMSS key.
+    DuplicatePqPublicKey(XmssPublicKey),
+    /// The validator already has a post-quantum signer.
+    DuplicatePqSigner(PublicKeyBytes),
+    /// The definition of an ERC-8519 keystore does not give the depth of the validator's VRF
+    /// tree.
+    MissingPqVrfTreeDepth(XmssPublicKey),
+    /// The definition of an ERC-8519 keystore gives a depth beyond `VRF_TREE_DEPTH` for the
+    /// validator's VRF tree.
+    InvalidPqVrfTreeDepth {
+        xmss_public_key: XmssPublicKey,
+        vrf_tree_depth: usize,
+    },
 }
 
 impl From<LockfileError> for Error {
@@ -145,9 +172,114 @@ impl From<LockfileError> for Error {
     }
 }
 
+/// The post-quantum signer of a validator, with the ERC-8519 keystore it was loaded from.
+struct InitializedPqSigner {
+    signer: Arc<PqSigner>,
+    /// `None` for a signer that was not loaded from a keystore.
+    keystore: Option<LockedPqKeystore>,
+}
+
+/// An ERC-8519 keystore that is locked for as long as its signer is loaded. Two processes that
+/// sign with one leanXMSS key can sign two messages at one leaf, which lets anyone forge
+/// signatures at it.
+struct LockedPqKeystore {
+    path: PathBuf,
+    lockfile: Lockfile,
+}
+
+/// The depth of the populated part of the VRF tree of the validator that `def` defines.
+///
+/// Returns an error if the definition gives none. The keystore does not record the depth, and
+/// no default is right: a tree of another depth than the one whose root the validator
+/// registered has another root, so its RANDAO reveals do not verify.
+fn pq_vrf_tree_depth(def: &PqValidatorDefinition) -> Result<usize, Error> {
+    let vrf_tree_depth = def
+        .vrf_tree_depth
+        .ok_or(Error::MissingPqVrfTreeDepth(def.xmss_public_key))?;
+    if vrf_tree_depth > VRF_TREE_DEPTH {
+        return Err(Error::InvalidPqVrfTreeDepth {
+            xmss_public_key: def.xmss_public_key,
+            vrf_tree_depth,
+        });
+    }
+    Ok(vrf_tree_depth)
+}
+
+impl InitializedPqSigner {
+    /// Lock and decrypt the keystore that `def` names, and return the signer for its seeds and
+    /// a VRF tree of `vrf_tree_depth`.
+    ///
+    /// The public key of the keystore remains a claim: the signer checks the key generated
+    /// from the seed before it signs, because generating it takes about a second.
+    ///
+    /// The decrypted seeds are held in memory only. They are never written to the key cache.
+    async fn from_definition(
+        def: PqValidatorDefinition,
+        vrf_tree_depth: usize,
+    ) -> Result<Self, Error> {
+        if !def.enabled {
+            return Err(Error::UnableToInitializeDisabledValidator);
+        }
+        let PqValidatorDefinition {
+            xmss_public_key: expected_public_key,
+            voting_keystore_path: keystore_path,
+            voting_keystore_password_path: password_path,
+            voting_keystore_password: inline_password,
+            ..
+        } = def;
+
+        // Hold the lock before the keystore is decrypted, so that a keystore already loaded by
+        // another signer is never opened.
+        let lockfile_path = get_lockfile_path(&keystore_path)
+            .ok_or_else(|| Error::BadVotingKeystorePath(keystore_path.clone()))?;
+        let lockfile = Lockfile::new(lockfile_path)?;
+
+        let path = keystore_path.clone();
+        // Key derivation takes a noticeable fraction of a second, so keep it off the executor.
+        let (identity, seeds) = tokio::task::spawn_blocking(move || {
+            let keystore = PqKeystore::from_json_file(&keystore_path)
+                .map_err(|error| Error::UnableToParsePqKeystore(keystore_path.clone(), error))?;
+            let identity = PqValidatorIdentity::from_keystore(&keystore);
+            if identity.xmss_public_key() != expected_public_key {
+                return Err(Error::PqPublicKeyMismatch {
+                    definition: expected_public_key,
+                    keystore: identity.xmss_public_key(),
+                });
+            }
+            let password: Zeroizing<Vec<u8>> = match (inline_password, password_path) {
+                (Some(password), _) => Zeroizing::new(password.as_bytes().to_vec()),
+                (None, Some(path)) => Zeroizing::new(
+                    read_password(path)
+                        .map_err(Error::UnableToReadVotingKeystorePassword)?
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                (None, None) => return Err(Error::MissingPqKeystorePassword(keystore_path)),
+            };
+            let account_seed = keystore
+                .decrypt(&password)
+                .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path.clone(), error))?;
+            let seeds = PqSeeds::from_validator_account_seed(&account_seed)
+                .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path, error))?;
+            Ok((identity, seeds))
+        })
+        .await
+        .map_err(Error::TokioJoin)??;
+
+        Ok(Self {
+            signer: Arc::new(PqSigner::new(identity, seeds, vrf_tree_depth)),
+            keystore: Some(LockedPqKeystore { path, lockfile }),
+        })
+    }
+}
+
 /// A validator that is ready to sign messages.
 pub struct InitializedValidator {
-    signing_method: Arc<SigningMethod>,
+    /// Signs with the validator's BLS key. `None` for a validator that holds only post-quantum
+    /// keys.
+    signing_method: Option<Arc<SigningMethod>>,
+    /// Signs with the validator's post-quantum keys, from the Pq fork on.
+    pq: Option<InitializedPqSigner>,
     graffiti: Option<Graffiti>,
     suggested_fee_recipient: Option<Address>,
     gas_limit: Option<u64>,
@@ -159,19 +291,25 @@ pub struct InitializedValidator {
 }
 
 impl InitializedValidator {
-    /// Return a reference to this validator's lockfile if it has one.
+    /// Return a reference to the lockfile of this validator's BLS keystore if it has one.
     pub fn keystore_lockfile(&self) -> Option<MappedMutexGuard<'_, Lockfile>> {
-        match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore {
+        match self.signing_method.as_deref() {
+            Some(SigningMethod::LocalKeystore {
                 voting_keystore_lockfile,
                 ..
-            } => MutexGuard::try_map(voting_keystore_lockfile.lock(), |option_lockfile| {
+            }) => MutexGuard::try_map(voting_keystore_lockfile.lock(), |option_lockfile| {
                 option_lockfile.as_mut()
             })
             .ok(),
-            // Web3Signer validators do not have any lockfiles.
-            SigningMethod::Web3Signer { .. } => None,
+            // Web3Signer validators do not have any lockfiles, and a validator without a BLS
+            // key has no BLS keystore.
+            Some(SigningMethod::Web3Signer { .. }) | None => None,
         }
+    }
+
+    /// The validator's post-quantum signer, if it has one.
+    pub fn pq_signer(&self) -> Option<&Arc<PqSigner>> {
+        self.pq.as_ref().map(|pq| &pq.signer)
     }
 
     pub fn get_suggested_fee_recipient(&self) -> Option<Address> {
@@ -366,7 +504,8 @@ impl InitializedValidator {
         };
 
         Ok(Self {
-            signing_method: Arc::new(signing_method),
+            signing_method: Some(Arc::new(signing_method)),
+            pq: None,
             graffiti: def.graffiti.map(Into::into),
             suggested_fee_recipient: def.suggested_fee_recipient,
             gas_limit: def.gas_limit,
@@ -377,13 +516,14 @@ impl InitializedValidator {
         })
     }
 
-    /// Returns the voting public key for this validator.
-    pub fn voting_public_key(&self) -> &PublicKey {
-        match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore { voting_keypair, .. } => &voting_keypair.pk,
+    /// Returns the BLS voting public key for this validator. `None` for a validator that holds
+    /// only post-quantum keys.
+    pub fn voting_public_key(&self) -> Option<&PublicKey> {
+        match self.signing_method.as_deref()? {
+            SigningMethod::LocalKeystore { voting_keypair, .. } => Some(&voting_keypair.pk),
             SigningMethod::Web3Signer {
                 voting_public_key, ..
-            } => voting_public_key,
+            } => Some(voting_public_key),
         }
     }
 }
@@ -528,6 +668,9 @@ pub struct InitializedValidators {
     /// The clients used for communications with a remote signer.
     web3_signer_client_map: Option<HashMap<Web3SignerDefinition, Client>>,
     config: Config,
+    /// The count of definitions of ERC-8519 keystores, enabled or not, whose validator has no
+    /// definition in `self.definitions`.
+    pq_only_definitions_total: usize,
 }
 
 impl InitializedValidators {
@@ -543,9 +686,223 @@ impl InitializedValidators {
             validators: HashMap::default(),
             web3_signer_client_map: None,
             config,
+            pq_only_definitions_total: 0,
         };
         this.update_validators().await?;
         Ok(this)
+    }
+
+    /// Load the post-quantum signers that `definitions` defines, each for the validator that
+    /// its definition names.
+    ///
+    /// A signer is added to the validator that is already initialized under that name. A
+    /// validator that is not, because it has no BLS keystore here, is initialized with the
+    /// settings of the definition and holds only post-quantum keys.
+    ///
+    /// A validator that is disabled in `validator_definitions.yml` stays disabled: its signer is
+    /// not loaded, whatever its definition here says.
+    ///
+    /// Keystores are decrypted concurrently. Any keystore that cannot be locked, parsed or
+    /// decrypted fails the whole call, as for BLS keystores. So does an enabled definition
+    /// without a `vrf_tree_depth`, before any keystore is opened.
+    ///
+    /// Returns the count of signers added.
+    pub async fn add_pq_validators(
+        &mut self,
+        definitions: &PqValidatorDefinitions,
+    ) -> Result<usize, Error> {
+        let mut bls_pubkeys = HashSet::new();
+        let mut disabled_bls_pubkeys = HashSet::new();
+        for def in self.definitions.as_slice() {
+            let bls_pubkey = def.voting_public_key.compress();
+            bls_pubkeys.insert(bls_pubkey);
+            if !def.enabled {
+                disabled_bls_pubkeys.insert(bls_pubkey);
+            }
+        }
+
+        let mut xmss_public_keys = HashSet::new();
+        let mut registry_pubkeys = HashSet::new();
+        let mut definitions_to_load = vec![];
+        for def in definitions.as_slice() {
+            let registry_pubkey = def.registry_pubkey();
+            if !xmss_public_keys.insert(def.xmss_public_key) {
+                return Err(Error::DuplicatePqPublicKey(def.xmss_public_key));
+            }
+            if !registry_pubkeys.insert(registry_pubkey) {
+                return Err(Error::DuplicatePqSigner(registry_pubkey));
+            }
+            let loaded_public_key = self
+                .pq_signer(&registry_pubkey)
+                .map(|signer| signer.xmss_public_key());
+            if !def.enabled || disabled_bls_pubkeys.contains(&registry_pubkey) {
+                if loaded_public_key == Some(def.xmss_public_key) {
+                    self.remove_pq_signer(&registry_pubkey);
+                }
+                info!(
+                    validator = ?registry_pubkey,
+                    xmss_public_key = %def.xmss_public_key,
+                    "Disabled PQ validator keys"
+                );
+            } else if loaded_public_key != Some(def.xmss_public_key) {
+                definitions_to_load.push((def.clone(), pq_vrf_tree_depth(def)?));
+            }
+        }
+
+        let concurrency = std::thread::available_parallelism().map_or(1, usize::from);
+        let loaded: Vec<(PqValidatorDefinition, InitializedPqSigner)> =
+            futures::stream::iter(definitions_to_load)
+                .map(|(def, vrf_tree_depth)| async move {
+                    let pq =
+                        InitializedPqSigner::from_definition(def.clone(), vrf_tree_depth).await?;
+                    Ok::<_, Error>((def, pq))
+                })
+                .buffer_unordered(concurrency)
+                .try_collect()
+                .await?;
+
+        let added = loaded.len();
+        for (def, pq) in loaded {
+            let stale_lockfile_path = pq
+                .keystore
+                .as_ref()
+                .filter(|keystore| keystore.lockfile.file_existed())
+                .map(|keystore| keystore.lockfile.path().to_owned());
+            if let Some(lockfile_path) = stale_lockfile_path {
+                warn!(
+                    path = ?lockfile_path,
+                    "Ignored stale lockfile of a PQ keystore. Make sure no other signer \
+                     holds this keystore: a leanXMSS leaf signed twice allows forgeries"
+                );
+            }
+            let registry_pubkey = def.registry_pubkey();
+            self.insert_pq_signer(registry_pubkey, pq, Some(&def))?;
+            info!(
+                validator = ?registry_pubkey,
+                xmss_public_key = %def.xmss_public_key,
+                signing_method = "local_pq_keystore",
+                "Enabled PQ validator keys"
+            );
+        }
+
+        self.pq_only_definitions_total = registry_pubkeys.difference(&bls_pubkeys).count();
+
+        set_gauge(
+            &validator_metrics::ENABLED_VALIDATORS_COUNT,
+            self.num_enabled() as i64,
+        );
+        set_gauge(
+            &validator_metrics::TOTAL_VALIDATORS_COUNT,
+            self.num_total() as i64,
+        );
+        Ok(added)
+    }
+
+    /// Give the validator named by `validator_pubkey` a post-quantum signer that was not loaded
+    /// from a keystore, such as that of an interop validator.
+    ///
+    /// A validator that is not initialized is initialized without a BLS key and with no
+    /// settings of its own. As for any validator, the caller registers it with the slashing
+    /// protection database and with doppelganger protection.
+    pub fn set_pq_signer(
+        &mut self,
+        validator_pubkey: PublicKeyBytes,
+        signer: Arc<PqSigner>,
+    ) -> Result<(), Error> {
+        self.insert_pq_signer(
+            validator_pubkey,
+            InitializedPqSigner {
+                signer,
+                keystore: None,
+            },
+            None,
+        )
+    }
+
+    /// Returns an error if the validator already has a signer, or if another validator signs
+    /// with the same leanXMSS key: a key belongs to one validator, and a leaf of it must never
+    /// sign for two.
+    fn insert_pq_signer(
+        &mut self,
+        validator_pubkey: PublicKeyBytes,
+        pq: InitializedPqSigner,
+        def: Option<&PqValidatorDefinition>,
+    ) -> Result<(), Error> {
+        let xmss_public_key = pq.signer.xmss_public_key();
+        if self.validators.values().any(|validator| {
+            validator
+                .pq_signer()
+                .is_some_and(|signer| signer.xmss_public_key() == xmss_public_key)
+        }) {
+            return Err(Error::DuplicatePqPublicKey(xmss_public_key));
+        }
+
+        if let Some(validator) = self.validators.get_mut(&validator_pubkey) {
+            if validator.pq.is_some() {
+                return Err(Error::DuplicatePqSigner(validator_pubkey));
+            }
+            validator.pq = Some(pq);
+        } else {
+            self.validators.insert(
+                validator_pubkey,
+                InitializedValidator {
+                    signing_method: None,
+                    pq: Some(pq),
+                    graffiti: def.and_then(|def| def.graffiti.clone()).map(Into::into),
+                    suggested_fee_recipient: def.and_then(|def| def.suggested_fee_recipient),
+                    gas_limit: def.and_then(|def| def.gas_limit),
+                    builder_proposals: def.and_then(|def| def.builder_proposals),
+                    builder_boost_factor: def.and_then(|def| def.builder_boost_factor),
+                    prefer_builder_proposals: def.and_then(|def| def.prefer_builder_proposals),
+                    index: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Drop the post-quantum signer of a validator, and the validator itself if it holds no
+    /// BLS key.
+    fn remove_pq_signer(&mut self, validator_pubkey: &PublicKeyBytes) {
+        let Some(validator) = self.validators.get_mut(validator_pubkey) else {
+            return;
+        };
+        validator.pq = None;
+        if validator.signing_method.is_none() {
+            self.validators.remove(validator_pubkey);
+        }
+    }
+
+    /// The post-quantum signer of the validator named by `validator_pubkey`, if the validator
+    /// is enabled and has one.
+    pub fn pq_signer(&self, validator_pubkey: &PublicKeyBytes) -> Option<Arc<PqSigner>> {
+        self.validators
+            .get(validator_pubkey)
+            .and_then(|validator| validator.pq_signer().cloned())
+    }
+
+    /// The post-quantum signers of the enabled validators, each with the public key that names
+    /// its validator.
+    pub fn pq_signers(&self) -> Vec<(PublicKeyBytes, Arc<PqSigner>)> {
+        self.validators
+            .iter()
+            .filter_map(|(pubkey, validator)| Some((*pubkey, validator.pq_signer()?.clone())))
+            .collect()
+    }
+
+    /// Refuse every ERC-8519 keystore whose recorded ERC-8517 path is for another network or is
+    /// not a validator account. A pathless keystore records neither and is not refused here.
+    pub fn check_pq_network(&self, deposit_chain_id: u64) -> Result<(), String> {
+        for pq in self.validators.values().filter_map(|v| v.pq.as_ref()) {
+            pq.signer
+                .identity()
+                .check_network(deposit_chain_id)
+                .map_err(|error| match &pq.keystore {
+                    Some(keystore) => format!("PQ keystore {:?} refused: {error}", keystore.path),
+                    None => format!("PQ key {} refused: {error}", pq.signer.xmss_public_key()),
+                })?;
+        }
+        Ok(())
     }
 
     /// The count of enabled validators contained in `self`.
@@ -555,7 +912,10 @@ impl InitializedValidators {
 
     /// The total count of enabled and disabled validators contained in `self`.
     pub fn num_total(&self) -> usize {
-        self.definitions.as_slice().len()
+        self.definitions
+            .as_slice()
+            .len()
+            .saturating_add(self.pq_only_definitions_total)
     }
 
     /// Iterate through all voting public keys in `self` that should be used when querying for duties.
@@ -563,14 +923,15 @@ impl InitializedValidators {
         self.validators.keys()
     }
 
-    /// Returns the voting `Keypair` for a given voting `PublicKey`, if all are true:
+    /// Returns the BLS signing method for a given voting `PublicKey`, if all are true:
     ///
     ///  - The validator is known to `self`.
     ///  - The validator is enabled.
+    ///  - The validator has a BLS key.
     pub fn signing_method(&self, voting_public_key: &PublicKeyBytes) -> Option<Arc<SigningMethod>> {
         self.validators
             .get(voting_public_key)
-            .map(|v| v.signing_method.clone())
+            .and_then(|v| v.signing_method.clone())
     }
 
     /// Add a validator definition to `self`, replacing any disabled definition with the same
@@ -696,12 +1057,12 @@ impl InitializedValidators {
         // 3. Delete from `self.validators`, which holds the signing method.
         //    Delete the keystore files.
         if let Some(initialized_validator) = self.validators.remove(&pubkey.compress())
-            && let SigningMethod::LocalKeystore {
-                ref voting_keystore_path,
-                ref voting_keystore_lockfile,
-                ref voting_keystore,
+            && let Some(SigningMethod::LocalKeystore {
+                voting_keystore_path,
+                voting_keystore_lockfile,
+                voting_keystore,
                 ..
-            } = *initialized_validator.signing_method
+            }) = initialized_validator.signing_method.as_deref()
         {
             // Drop the lock file so that it may be deleted. This is particularly important on
             // Windows where the lockfile will fail to be deleted if it is still open.
@@ -1294,8 +1655,7 @@ impl InitializedValidators {
                                     .filter(|l| l.file_existed())
                                     .map(|l| l.path().to_owned());
 
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(pubkey_bytes, init);
                                 info!(
                                     signing_method = "local_keystore",
                                     voting_pubkey = format!("{:?}", def.voting_public_key),
@@ -1336,8 +1696,7 @@ impl InitializedValidators {
                         .await
                         {
                             Ok(init) => {
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(pubkey_bytes, init);
 
                                 info!(
                                     signing_method = "remote_signer",
@@ -1461,3 +1820,6 @@ impl InitializedValidators {
         self.definitions.as_mut_slice()
     }
 }
+
+#[cfg(test)]
+mod pq_tests;
