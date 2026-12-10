@@ -26,6 +26,7 @@ pub enum Error<T> {
     SpecificError(T),
     ExecutorError,
     Middleware(String),
+    PqNotImplemented,
 }
 
 impl<T> From<T> for Error<T> {

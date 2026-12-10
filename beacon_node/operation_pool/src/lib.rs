@@ -29,7 +29,6 @@ use parking_lot::{RwLock, RwLockWriteGuard};
 use rand::rng;
 use rand::seq::SliceRandom;
 use ssz::BitVector;
-use state_processing::per_block_processing::errors::AttestationValidationError;
 use state_processing::per_block_processing::{
     VerifySignatures, get_slashable_indices_modular, verify_exit,
 };
@@ -84,6 +83,9 @@ pub enum OpPoolError {
     EpochCacheNotInitialized,
     EpochCacheError(EpochCacheError),
     PayloadAttestationBitError,
+    /// The attestation is a Pq attestation. Its XMSS signatures do not aggregate, so the pool
+    /// neither stores it nor packs it into blocks.
+    PqNotImplemented,
 }
 
 #[derive(Default)]
@@ -297,15 +299,16 @@ impl<E: EthSpec> OperationPool<E> {
     /// ## Note
     ///
     /// This function assumes the given `attestation` is valid.
+    ///
+    /// Returns `OpPoolError::PqNotImplemented` for a Pq attestation, which the pool does not store.
     pub fn insert_attestation(
         &self,
         attestation: Attestation<E>,
         attesting_indices: Vec<u64>,
-    ) -> Result<(), AttestationValidationError> {
+    ) -> Result<(), OpPoolError> {
         self.attestations
             .write()
-            .insert(attestation, attesting_indices);
-        Ok(())
+            .insert(attestation, attesting_indices)
     }
 
     /// Total number of attestations in the pool, including attestations for the same data.
@@ -1047,8 +1050,9 @@ mod release_tests {
 
             let att1_indices = get_attesting_indices_from_state(&state, att1.to_ref()).unwrap();
             let att2_indices = get_attesting_indices_from_state(&state, att2).unwrap();
-            let att1_split = SplitAttestation::new(att1.clone(), att1_indices);
-            let att2_split = SplitAttestation::new(att2.clone_as_attestation(), att2_indices);
+            let att1_split = SplitAttestation::new(att1.clone(), att1_indices).unwrap();
+            let att2_split =
+                SplitAttestation::new(att2.clone_as_attestation(), att2_indices).unwrap();
 
             assert_eq!(
                 att1.num_set_aggregation_bits(),
@@ -1504,7 +1508,7 @@ mod release_tests {
 
         for att in best_attestations {
             let attesting_indices = get_attesting_indices_from_state(&state, att.to_ref()).unwrap();
-            let split_attestation = SplitAttestation::new(att, attesting_indices);
+            let split_attestation = SplitAttestation::new(att, attesting_indices).unwrap();
             let mut fresh_validators_rewards = AttMaxCover::new(
                 split_attestation.as_ref(),
                 &state,

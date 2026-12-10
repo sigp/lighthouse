@@ -334,6 +334,7 @@ pub enum BlockProductionError {
     FailedToBuildBlobSidecars(String),
     MissingExecutionRequests,
     SszTypesError(ssz_types::Error),
+    AttestationError(AttestationError),
     EnvelopeProcessingError(EnvelopeProcessingError),
     BlsError(bls::Error),
     MissingParentExecutionPayload,
@@ -352,3 +353,4 @@ easy_from_to!(SlotProcessingError, BlockProductionError);
 easy_from_to!(StateAdvanceError, BlockProductionError);
 easy_from_to!(ForkChoiceError, BlockProductionError);
 easy_from_to!(EpochCacheError, BlockProductionError);
+easy_from_to!(AttestationError, BlockProductionError);

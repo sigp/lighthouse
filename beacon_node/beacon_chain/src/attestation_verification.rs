@@ -48,7 +48,7 @@ use state_processing::{
     common::{
         attesting_indices_base,
         attesting_indices_electra::{self, get_committee_indices},
-        attesting_indices_gloas,
+        attesting_indices_gloas, attesting_indices_pq,
     },
     per_block_processing::errors::{AttestationValidationError, BlockOperationError},
     signature_sets::{
@@ -514,7 +514,12 @@ fn process_slash_info<T: BeaconChainTypes>(
         }
 
         // Supply to slasher.
-        slasher.accept_attestation(indexed_attestation);
+        if let Err(e) = slasher.accept_attestation(indexed_attestation) {
+            error!(
+                error = ?e,
+                "Slasher did not accept attestation"
+            );
+        }
 
         err
     } else {
@@ -860,8 +865,13 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
     }
 
     fn apply_to_slasher(self, chain: &BeaconChain<T>) -> Self {
-        if let Some(slasher) = chain.slasher.as_ref() {
-            slasher.accept_attestation(self.indexed_attestation.clone());
+        if let Some(slasher) = chain.slasher.as_ref()
+            && let Err(e) = slasher.accept_attestation(self.indexed_attestation.clone())
+        {
+            error!(
+                error = ?e,
+                "Slasher did not accept attestation"
+            );
         }
         self
     }
@@ -1212,8 +1222,13 @@ impl<'a, T: BeaconChainTypes> VerifiedUnaggregatedAttestation<'a, T> {
     }
 
     fn apply_to_slasher(self, chain: &BeaconChain<T>) -> Self {
-        if let Some(slasher) = chain.slasher.as_ref() {
-            slasher.accept_attestation(self.indexed_attestation.clone());
+        if let Some(slasher) = chain.slasher.as_ref()
+            && let Err(e) = slasher.accept_attestation(self.indexed_attestation.clone())
+        {
+            error!(
+                error = ?e,
+                "Slasher did not accept attestation"
+            );
         }
         self
     }
@@ -1399,7 +1414,9 @@ pub fn verify_attestation_signature<T: BeaconChainTypes>(
 
     let signature_set = indexed_attestation_signature_set_from_pubkeys(
         |validator_index| pubkeys.get(validator_index),
-        indexed_attestation.signature(),
+        indexed_attestation
+            .signature()
+            .map_err(BeaconChainError::from)?,
         indexed_attestation,
         &fork,
         chain.genesis_validators_root,
@@ -1516,7 +1533,9 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
         .map_err(BeaconChainError::SignatureSetError)?,
         indexed_attestation_signature_set_from_pubkeys(
             |validator_index| pubkeys.get(validator_index),
-            indexed_attestation.signature(),
+            indexed_attestation
+                .signature()
+                .map_err(BeaconChainError::from)?,
             indexed_attestation,
             &fork,
             chain.genesis_validators_root,
@@ -1631,6 +1650,20 @@ pub fn obtain_indexed_attestation_and_committees_per_slot<T: BeaconChainTypes>(
             }
             AttestationRef::Gloas(att) => {
                 attesting_indices_gloas::get_indexed_attestation(&committees, att)
+                    .map(|attestation| (attestation, committees_per_slot))
+                    .map_err(|e| {
+                        if let BlockOperationError::BeaconStateError(NoCommitteeFound(index)) = e {
+                            Error::NoCommitteeForSlotAndIndex {
+                                slot: att.data.slot,
+                                index,
+                            }
+                        } else {
+                            Error::Invalid(e)
+                        }
+                    })
+            }
+            AttestationRef::Pq(att) => {
+                attesting_indices_pq::get_indexed_attestation(&committees, att)
                     .map(|attestation| (attestation, committees_per_slot))
                     .map_err(|e| {
                         if let BlockOperationError::BeaconStateError(NoCommitteeFound(index)) = e {

@@ -874,6 +874,23 @@ pub type HarnessSyncContributions<E> = Vec<(
     Option<SignedContributionAndProof<E>>,
 )>;
 
+/// The attestation that a validator of the harness signs, given the empty attestation of its
+/// slot.
+///
+/// The harness holds BLS keys only and the Pq block body still carries Gloas attestations, so
+/// from Pq on its validators keep signing Gloas attestations.
+fn bls_attestation_for_signing<E: EthSpec>(attestation: Attestation<E>) -> Attestation<E> {
+    match attestation {
+        Attestation::Pq(attestation) => Attestation::Gloas(AttestationGloas {
+            aggregation_bits: attestation.aggregation_bits,
+            data: attestation.data,
+            signature: AggregateSignature::infinity(),
+            committee_bits: attestation.committee_bits,
+        }),
+        attestation => attestation,
+    }
+}
+
 fn pack_payload_attestation_vote(
     available_ptc_validators: &[(usize, usize, usize)],
     requested_weight: usize,
@@ -1907,19 +1924,20 @@ where
             *state.get_block_root(target_slot)?
         };
 
-        let attestation: Attestation<E> = Attestation::empty_for_signing(
-            index,
-            committee_len,
-            slot,
-            beacon_block_root,
-            state.current_justified_checkpoint(),
-            Checkpoint {
-                epoch,
-                root: target_root,
-            },
-            false,
-            &self.spec,
-        )?;
+        let attestation: Attestation<E> =
+            bls_attestation_for_signing(Attestation::empty_for_signing(
+                index,
+                committee_len,
+                slot,
+                beacon_block_root,
+                state.current_justified_checkpoint(),
+                Checkpoint {
+                    epoch,
+                    root: target_root,
+                },
+                false,
+                &self.spec,
+            )?);
 
         let attestation = match attestation {
             Attestation::Electra(mut attn) => {
@@ -1939,6 +1957,12 @@ where
                     .set(aggregation_bit_index, true)
                     .unwrap();
                 Attestation::Base(attn)
+            }
+            Attestation::Pq(mut attn) => {
+                attn.aggregation_bits
+                    .set(aggregation_bit_index, true)
+                    .unwrap();
+                Attestation::Pq(attn)
             }
         };
 
@@ -2046,7 +2070,7 @@ where
             }
         };
 
-        Ok(Attestation::empty_for_signing(
+        Ok(bls_attestation_for_signing(Attestation::empty_for_signing(
             index,
             committee_len,
             slot,
@@ -2058,7 +2082,7 @@ where
             },
             payload_present,
             &self.spec,
-        )?)
+        )?))
     }
 
     /// A list of attestations for each committee for the given slot.
@@ -2268,7 +2292,7 @@ where
 
                         attestation.set_aggregation_bit(i, true).unwrap();
 
-                        *attestation.signature_mut() = {
+                        *attestation.signature_mut().unwrap() = {
                             let domain = self.spec.get_domain(
                                 attestation.data().target.epoch,
                                 Domain::BeaconAttester,
@@ -2556,7 +2580,8 @@ where
                             &fork,
                             state.genesis_validators_root(),
                             &self.spec,
-                        );
+                        )
+                        .unwrap();
 
                         Some(signed_aggregate)
                     } else {
@@ -2902,7 +2927,10 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                attestation
+                    .signature_mut()
+                    .unwrap()
+                    .add_assign(&sk.sign(message));
             }
         }
 
@@ -3012,7 +3040,10 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                attestation
+                    .signature_mut()
+                    .unwrap()
+                    .add_assign(&sk.sign(message));
             }
         }
 

@@ -23,7 +23,9 @@ fn attestation_pruning_empty_wrap_around() {
 
     let mut current_epoch = Epoch::new(history_length - 1);
 
-    slasher.accept_attestation(indexed_att(v.clone(), 0, history_length - 1, 0));
+    slasher
+        .accept_attestation(indexed_att(v.clone(), 0, history_length - 1, 0))
+        .unwrap();
     slasher.process_queued(current_epoch).unwrap();
     slasher.prune_database(current_epoch).unwrap();
 
@@ -32,11 +34,13 @@ fn attestation_pruning_empty_wrap_around() {
     slasher.prune_database(current_epoch).unwrap();
 
     // Add an attestation that would be surrounded with the modulo considered
-    slasher.accept_attestation(indexed_att(
-        v,
-        2 * history_length - 3,
-        2 * history_length - 2,
-        1,
-    ));
+    slasher
+        .accept_attestation(indexed_att(
+            v,
+            2 * history_length - 3,
+            2 * history_length - 2,
+            1,
+        ))
+        .unwrap();
     slasher.process_queued(current_epoch).unwrap();
 }
