@@ -1242,13 +1242,13 @@ fn process_validator_pq_registration_request<E: EthSpec>(
     let validator_index = validator_index as u64;
     let registrations = state.validator_pq_registrations_mut()?;
 
-    // Verify the first 32 bytes of the PQ data are not already registered by another validator,
+    // Verify the first 36 bytes of the PQ data are not already registered by another validator,
     // and find any existing registration for this validator
     let mut existing_registration = None;
     for (i, registration) in registrations.iter().enumerate() {
         if registration.validator_index == validator_index {
             existing_registration = Some(i);
-        } else if registration.pq_data.get(..32) == request.pq_data.get(..32) {
+        } else if registration.pq_data.get(..36) == request.pq_data.get(..36) {
             return Ok(());
         }
     }
