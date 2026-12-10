@@ -225,7 +225,8 @@ where
                 })
                 .unwrap_or((None, false));
             let client = BuilderHttpClient::new(user_agent, disable_ssz)
-                .map_err(|e| format!("unable to start builder client: {:?}", e))?;
+                .map_err(|e| format!("unable to start builder client: {:?}", e))?
+                .with_bid_timeout(config.chain.builder_bid_timeout);
             let user_agent = client.get_user_agent().to_string();
             let mut builders = Builders::new(Arc::new(client));
             if config.chain.builder_bid_streaming {

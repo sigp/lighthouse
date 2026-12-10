@@ -315,6 +315,41 @@ fn builder_bid_streaming_flag() {
 }
 
 #[test]
+fn builder_bid_timeout_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(400))
+        });
+}
+
+#[test]
+fn builder_bid_timeout_flag() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("750"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(750))
+        });
+}
+
+#[test]
+#[should_panic(expected = "builder-bid-timeout must be greater than 0")]
+fn builder_bid_timeout_zero() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("0"))
+        .run_with_zero_port();
+}
+
+#[test]
+#[should_panic(expected = "builder-bid-timeout cannot exceed 3000ms")]
+fn builder_bid_timeout_above_max() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("3001"))
+        .run_with_zero_port();
+}
+
+#[test]
 fn paranoid_block_proposal_default() {
     CommandLineTest::new()
         .run_with_zero_port()
