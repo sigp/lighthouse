@@ -49,7 +49,7 @@ pub use payload::{
     NewPayloadRequest, OwnedExecPayload, VersionedHashes,
 };
 pub use signed_bls_to_execution_change::SignedBlsToExecutionChange;
-pub use signed_execution_payload_bid::SignedExecutionPayloadBid;
+pub use signed_execution_payload_bid::{SignedExecutionPayloadBid, SignedExecutionPayloadBidPq};
 pub use signed_execution_payload_envelope::{
     ExecutionPayloadBody, ExecutionPayloadHeaderGloas, SignedExecutionPayloadEnvelope,
     SignedExecutionPayloadEnvelopeSummary,

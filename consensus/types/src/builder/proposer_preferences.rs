@@ -1,3 +1,4 @@
+use crate::pq::{XmssPublicKey, XmssSignature, xmss_verify};
 use crate::{Address, ChainSpec, Domain, EthSpec, Fork, ForkName, Hash256, SignedRoot, Slot};
 use bls::{PublicKey, Signature};
 use context_deserialize::context_deserialize;
@@ -61,11 +62,54 @@ impl SignedProposerPreferences {
     }
 }
 
+/// The preferences of a proposer with its XMSS signature, as signed from Pq on.
+#[derive(TreeHash, Debug, Clone, Encode, Decode, Serialize, Deserialize, Educe)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[educe(PartialEq, Hash)]
+#[context_deserialize(ForkName)]
+pub struct SignedProposerPreferencesPq {
+    pub message: ProposerPreferences,
+    pub signature: XmssSignature,
+}
+
+impl SignedProposerPreferencesPq {
+    pub fn empty() -> Self {
+        Self {
+            message: ProposerPreferences::default(),
+            signature: XmssSignature::empty(),
+        }
+    }
+
+    /// Verify `self.signature` against the given `pubkey`, at a leaf that is not reserved.
+    pub fn verify_signature<E: EthSpec>(
+        &self,
+        pubkey: &XmssPublicKey,
+        fork: &Fork,
+        genesis_validators_root: Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
+        let proposal_epoch = self.message.proposal_slot.epoch(E::slots_per_epoch());
+        let domain = spec.get_domain(
+            proposal_epoch,
+            Domain::ProposerPreferences,
+            fork,
+            genesis_validators_root,
+        );
+        let message = self.message.signing_root(domain);
+        xmss_verify(pubkey, message, &self.signature)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     ssz_and_tree_hash_tests!(ProposerPreferences);
+
+    mod signed_pq {
+        use super::*;
+        ssz_and_tree_hash_tests!(SignedProposerPreferencesPq);
+    }
 
     /// `validator_index` and `target_gas_limit` must serialize as quoted JSON strings (Beacon API
     /// convention) and round-trip back to their numeric values.

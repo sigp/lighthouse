@@ -367,6 +367,19 @@ impl<T, E> SszStaticHandler<T, E> {
     pub fn pre_capella() -> Self {
         Self::for_forks(ForkName::list_all()[0..3].to_vec())
     }
+
+    /// The forks before Pq, whose containers carry BLS signatures.
+    pub fn pre_pq() -> Self {
+        Self::for_forks(ForkName::list_all()[0..9].to_vec())
+    }
+
+    pub fn electra_through_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[5..9].to_vec())
+    }
+
+    pub fn gloas_through_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[7..9].to_vec())
+    }
 }
 
 /// Handler for SSZ types that implement `CachedTreeHash`.

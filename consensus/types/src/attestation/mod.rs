@@ -24,7 +24,7 @@ pub use aggregate_and_proof::{
 pub use attestation::{
     Attestation, AttestationBase, AttestationElectra, AttestationGloas, AttestationOnDisk,
     AttestationRef, AttestationRefMut, AttestationRefOnDisk, Error as AttestationError,
-    SingleAttestation,
+    SingleAttestation, SingleAttestationPq,
 };
 pub use attestation_data::AttestationData;
 pub use attestation_duty::AttestationDuty;
@@ -38,7 +38,7 @@ pub use indexed_payload_attestation::IndexedPayloadAttestation;
 pub use participation_flags::ParticipationFlags;
 pub use payload_attestation::PayloadAttestation;
 pub use payload_attestation_data::PayloadAttestationData;
-pub use payload_attestation_message::PayloadAttestationMessage;
+pub use payload_attestation_message::{PayloadAttestationMessage, PayloadAttestationMessagePq};
 pub use pending_attestation::PendingAttestation;
 pub use ptc::PTC;
 pub use selection_proof::SelectionProof;

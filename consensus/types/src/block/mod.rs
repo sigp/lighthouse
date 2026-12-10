@@ -25,4 +25,4 @@ pub use signed_beacon_block::{
     SignedBeaconBlockPq, SignedBlindedBeaconBlock, ssz_tagged_signed_beacon_block,
     ssz_tagged_signed_beacon_block_arc,
 };
-pub use signed_beacon_block_header::SignedBeaconBlockHeader;
+pub use signed_beacon_block_header::{SignedBeaconBlockHeader, SignedBeaconBlockHeaderPq};

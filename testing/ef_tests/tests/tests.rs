@@ -287,13 +287,22 @@ mod ssz_static {
     fn pending_attestation() {
         SszStaticHandler::<PendingAttestation<Spec>, Spec>::base_only().run();
     }
-    ssz_static_test!(proposer_slashing, ProposerSlashing);
+    // From Pq on, block headers carry an XMSS signature.
+    #[test]
+    fn proposer_slashing() {
+        SszStaticHandler::<ProposerSlashing, Spec>::pre_pq().run();
+        SszStaticHandler::<ProposerSlashingPq, Spec>::pq_only().run();
+    }
     ssz_static_test!(
         signed_beacon_block,
         SszStaticWithSpecHandler,
         SignedBeaconBlock<_>
     );
-    ssz_static_test!(signed_beacon_block_header, SignedBeaconBlockHeader);
+    #[test]
+    fn signed_beacon_block_header() {
+        SszStaticHandler::<SignedBeaconBlockHeader, Spec>::pre_pq().run();
+        SszStaticHandler::<SignedBeaconBlockHeaderPq, Spec>::pq_only().run();
+    }
     ssz_static_test!(signed_voluntary_exit, SignedVoluntaryExit);
     ssz_static_test!(signing_data, SigningData);
     ssz_static_test!(validator, Validator);
@@ -308,7 +317,8 @@ mod ssz_static {
 
     #[test]
     fn single_attestation() {
-        SszStaticHandler::<SingleAttestation, Spec>::electra_and_later().run();
+        SszStaticHandler::<SingleAttestation, Spec>::electra_through_heze().run();
+        SszStaticHandler::<SingleAttestationPq, Spec>::pq_only().run();
     }
 
     #[test]
@@ -480,7 +490,8 @@ mod ssz_static {
 
     #[test]
     fn signed_execution_payload_bid() {
-        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<SignedExecutionPayloadBidPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
@@ -602,7 +613,8 @@ mod ssz_static {
 
     #[test]
     fn payload_attestation_message() {
-        SszStaticHandler::<PayloadAttestationMessage, Spec>::gloas_and_later().run();
+        SszStaticHandler::<PayloadAttestationMessage, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<PayloadAttestationMessagePq, Spec>::pq_only().run();
     }
 
     #[test]
@@ -627,7 +639,49 @@ mod ssz_static {
 
     #[test]
     fn signed_proposer_preferences() {
-        SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<SignedProposerPreferencesPq, Spec>::pq_only().run();
+    }
+
+    // New in Pq, with the EIP-8483 registrations of Heze.
+    #[test]
+    fn attester_record() {
+        SszStaticHandler::<AttesterRecord, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_pq_registration() {
+        SszStaticHandler::<ValidatorPqRegistration, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_pq_registration_request() {
+        SszStaticHandler::<ValidatorPqRegistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_pq_registration() {
+        SszStaticHandler::<BuilderPqRegistration, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_pq_registration_request() {
+        SszStaticHandler::<BuilderPqRegistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_preregistration() {
+        SszStaticHandler::<ValidatorPreregistration, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_preregistration_request() {
+        SszStaticHandler::<ValidatorPreregistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn voluntary_exit_request() {
+        SszStaticHandler::<VoluntaryExitRequest, Spec>::pq_only().run();
     }
 }
 
