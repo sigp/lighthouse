@@ -345,6 +345,7 @@ pub(crate) fn is_bid_compatible_with_head<T: BeaconChainTypes>(
             &head_block_root,
             cached_head.head_payload_status(),
             bid.slot,
+            spec,
         )
         .map_err(|e| {
             PayloadBidError::InternalError(format!("should_build_on_full failed: {e:?}"))

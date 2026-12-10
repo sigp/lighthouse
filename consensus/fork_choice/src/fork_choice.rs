@@ -1632,16 +1632,18 @@ where
     /// regardless of whether this node has received the payload itself.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256) -> bool {
-        self.proto_array.ptc_votes_payload_timely::<E>(block_root)
+    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256, spec: &ChainSpec) -> bool {
+        self.proto_array
+            .ptc_votes_payload_timely::<E>(block_root, spec)
     }
 
     /// Returns `true` if the PTC majority voted that the blob data for `block_root` was
     /// available, regardless of this node's own availability view.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_data_available(&self, block_root: &Hash256) -> bool {
-        self.proto_array.ptc_votes_data_available::<E>(block_root)
+    pub fn ptc_votes_data_available(&self, block_root: &Hash256, spec: &ChainSpec) -> bool {
+        self.proto_array
+            .ptc_votes_data_available::<E>(block_root, spec)
     }
 
     /// Returns `true` if the block's parent is imported (and, for a post-Gloas FULL child, its
@@ -1688,18 +1690,23 @@ where
         block_root: &Hash256,
         parent_payload_status: PayloadStatus,
         current_slot: Slot,
+        spec: &ChainSpec,
     ) -> Result<bool, Error<T::Error>> {
         self.proto_array
-            .should_build_on_full::<E>(block_root, parent_payload_status, current_slot)
+            .should_build_on_full::<E>(block_root, parent_payload_status, current_slot, spec)
             .map_err(Error::ProtoArrayStringError)
     }
 
     /// Returns whether the proposer should extend the execution payload chain of the given block.
-    pub fn should_extend_payload(&self, block_root: &Hash256) -> Result<bool, Error<T::Error>> {
+    pub fn should_extend_payload(
+        &self,
+        block_root: &Hash256,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error<T::Error>> {
         let current_slot = self.fc_store.get_current_slot();
         let proposer_boost_root = self.fc_store.proposer_boost_root();
         self.proto_array
-            .should_extend_payload::<E>(block_root, current_slot, proposer_boost_root)
+            .should_extend_payload::<E>(block_root, current_slot, proposer_boost_root, spec)
             .map_err(Error::ProtoArrayStringError)
     }
 

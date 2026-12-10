@@ -631,6 +631,7 @@ impl ForkChoiceTestDefinition {
                             &block_root,
                             parent_payload_status,
                             proposal_slot,
+                            &spec,
                         )
                         .unwrap_or_else(|e| {
                             panic!(
