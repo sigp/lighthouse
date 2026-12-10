@@ -1,6 +1,12 @@
 #![allow(clippy::arithmetic_side_effects)]
 
+use super::pq::is_valid_randao_reveal_pq;
 use super::signature_sets::{Error as SignatureSetError, *};
+use super::xmss_signature_sets::{
+    XmssSignatureSet, block_proposal_xmss_signature_set, execution_payload_bid_xmss_signature_set,
+    indexed_attestation_xmss_signature_sets, proposer_slashing_xmss_signature_sets,
+    verify_xmss_signature_sets,
+};
 use crate::per_block_processing::errors::{
     AttestationInvalid, BlockOperationError, PayloadAttestationInvalid,
 };
@@ -8,8 +14,8 @@ use crate::{ConsensusContext, ContextError};
 use bls::{PublicKey, PublicKeyBytes, SignatureSet, verify_signature_sets};
 use std::borrow::Cow;
 use types::{
-    AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, EthSpec, Hash256,
-    SignedBeaconBlock,
+    AbstractExecPayload, AttesterSlashingRef, BeaconState, BeaconStateError, ChainSpec, EthSpec,
+    Hash256, IndexedAttestationPq, IndexedAttestationRef, SignedBeaconBlock,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -80,6 +86,11 @@ impl From<BlockOperationError<PayloadAttestationInvalid>> for Error {
 ///
 /// This allows for optimizations related to batch BLS operations (see the
 /// `Self::verify_entire_block(..)` function).
+///
+/// The signatures of a Pq block are XMSS signatures, which are stored as `XmssSignatureSet`s
+/// and verified in parallel. Their public keys are read from the Pq registration cache of the
+/// state, not through `get_pubkey`. The RANDAO reveal of a Pq block is a VRF proof, which is
+/// checked when it is included.
 pub struct BlockSignatureVerifier<'a, E, F, D>
 where
     E: EthSpec,
@@ -96,11 +107,24 @@ where
 #[derive(Default)]
 pub struct ParallelSignatureSets<'a> {
     sets: Vec<SignatureSet<'a>>,
+    /// The XMSS signatures of a Pq block.
+    xmss_sets: Vec<XmssSignatureSet<'a>>,
+    /// Set for a Pq block, which has no BLS signature: `sets` is then empty, which is valid.
+    pq: bool,
+    /// Set if a Pq block was found invalid while its signatures were included: its RANDAO
+    /// reveal is not the VRF proof of its proposer, or one of its attestations does not carry
+    /// one signature for each attester. Verification then fails, as for an invalid signature.
+    invalid: bool,
 }
 
 impl<'a> From<Vec<SignatureSet<'a>>> for ParallelSignatureSets<'a> {
     fn from(sets: Vec<SignatureSet<'a>>) -> Self {
-        Self { sets }
+        Self {
+            sets,
+            xmss_sets: Vec::new(),
+            pq: false,
+            invalid: false,
+        }
     }
 }
 
@@ -147,30 +171,12 @@ where
         verifier.verify()
     }
 
-    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block: its signatures are XMSS
-    /// signatures and its RANDAO reveal is a VRF proof, none of which a BLS signature set
-    /// describes.
-    fn ensure_bls_signed<Payload: AbstractExecPayload<E>>(
-        block: &SignedBeaconBlock<E, Payload>,
-    ) -> Result<()> {
-        if block.fork_name_unchecked().pq_enabled() {
-            return Err(Error::SignatureSetError(
-                SignatureSetError::PqNotImplemented,
-            ));
-        }
-        Ok(())
-    }
-
     /// Includes all signatures on the block (except the deposit signatures) for verification.
-    ///
-    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block.
     pub fn include_all_signatures<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
-        Self::ensure_bls_signed(block)?;
-
         let block_root = Some(ctxt.get_current_block_root(block)?);
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
@@ -184,16 +190,26 @@ where
     /// Includes all signatures on the block (except the deposit signatures and the proposal
     /// signature) for verification.
     ///
-    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block.
+    /// For a Pq block these are the XMSS signatures of its proposer slashings, attester
+    /// slashings, attestations and bid, and its RANDAO reveal is checked right away.
     pub fn include_all_signatures_except_proposal<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
-        Self::ensure_bls_signed(block)?;
-
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
+
+        if block.fork_name_unchecked().pq_enabled() {
+            self.sets.pq = true;
+            self.include_randao_reveal(block, verified_proposer_index)?;
+            self.include_proposer_slashings(block)?;
+            self.include_attester_slashings(block)?;
+            self.include_attestations(block, ctxt)?;
+            self.include_execution_payload_bid(block)?;
+            return Ok(());
+        }
+
         self.include_randao_reveal(block, verified_proposer_index)?;
         self.include_proposer_slashings(block)?;
         self.include_attester_slashings(block)?;
@@ -215,6 +231,19 @@ where
         block_root: Option<Hash256>,
         verified_proposer_index: Option<u64>,
     ) -> Result<()> {
+        if block.fork_name_unchecked().pq_enabled() {
+            self.sets.pq = true;
+            let set = block_proposal_xmss_signature_set(
+                self.state,
+                block,
+                block_root,
+                verified_proposer_index,
+                self.spec,
+            )?;
+            self.sets.xmss_sets.push(set);
+            return Ok(());
+        }
+
         let set = block_proposal_signature_set(
             self.state,
             self.get_pubkey.clone(),
@@ -228,11 +257,29 @@ where
     }
 
     /// Includes the randao signature for `self.block` for verification.
+    ///
+    /// The RANDAO reveal of a Pq block is a VRF proof, not a signature. It is checked here, and
+    /// `Self::verify` fails if it is not valid.
     pub fn include_randao_reveal<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
         verified_proposer_index: Option<u64>,
     ) -> Result<()> {
+        if let Ok(randao_reveal) = block.message().body().randao_reveal_pq() {
+            let proposer_index = if let Some(proposer_index) = verified_proposer_index {
+                proposer_index
+            } else {
+                self.state
+                    .get_beacon_proposer_index(block.slot(), self.spec)? as u64
+            };
+            // The state need not have been advanced to the slot of the block.
+            if !is_valid_randao_reveal_pq(self.state, proposer_index, block.slot(), randao_reveal)?
+            {
+                self.sets.invalid = true;
+            }
+            return Ok(());
+        }
+
         let set = randao_signature_set(
             self.state,
             self.get_pubkey.clone(),
@@ -245,18 +292,24 @@ where
     }
 
     /// Includes all signatures in `self.block.body.proposer_slashings` for verification.
-    ///
-    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block, whose slashings are of
-    /// XMSS-signed headers.
     pub fn include_proposer_slashings<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
-        let proposer_slashings = block
-            .message()
-            .body()
-            .proposer_slashings()
-            .map_err(|_| SignatureSetError::PqNotImplemented)?;
+        if let Ok(proposer_slashings) = block.message().body().proposer_slashings_pq() {
+            for proposer_slashing in proposer_slashings.iter() {
+                let (set_1, set_2) = proposer_slashing_xmss_signature_sets(
+                    self.state,
+                    proposer_slashing,
+                    self.spec,
+                )?;
+                self.sets.xmss_sets.push(set_1);
+                self.sets.xmss_sets.push(set_2);
+            }
+            return Ok(());
+        }
+
+        let proposer_slashings = block.message().body().proposer_slashings()?;
 
         self.sets.sets.reserve(proposer_slashings.len() * 2);
 
@@ -289,6 +342,16 @@ where
             .body()
             .attester_slashings()
             .try_for_each(|attester_slashing| {
+                if let AttesterSlashingRef::Pq(attester_slashing) = attester_slashing {
+                    for indexed_attestation in [
+                        &attester_slashing.attestation_1,
+                        &attester_slashing.attestation_2,
+                    ] {
+                        self.include_indexed_attestation_pq(indexed_attestation)?;
+                    }
+                    return Ok(());
+                }
+
                 let (set_1, set_2) = attester_slashing_signature_sets(
                     self.state,
                     self.get_pubkey.clone(),
@@ -301,6 +364,24 @@ where
 
                 Ok(())
             })
+    }
+
+    /// Includes the XMSS signature of each attester of the Pq `indexed_attestation`.
+    ///
+    /// An attestation that does not carry one signature for each attester is invalid, and
+    /// `Self::verify` fails.
+    fn include_indexed_attestation_pq(
+        &mut self,
+        indexed_attestation: &IndexedAttestationPq<E>,
+    ) -> Result<()> {
+        match indexed_attestation_xmss_signature_sets(self.state, indexed_attestation, self.spec) {
+            Ok(signature_sets) => self.sets.xmss_sets.extend(signature_sets),
+            Err(SignatureSetError::XmssSignatureCountMismatch { .. }) => {
+                self.sets.invalid = true;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
     }
 
     /// Includes all signatures in `self.block.body.attestations` for verification.
@@ -319,6 +400,10 @@ where
             .attestations()
             .try_for_each(|attestation| {
                 let indexed_attestation = ctxt.get_indexed_attestation(self.state, attestation)?;
+
+                if let IndexedAttestationRef::Pq(indexed_attestation) = indexed_attestation {
+                    return self.include_indexed_attestation_pq(indexed_attestation);
+                }
 
                 self.sets.push(indexed_attestation_signature_set(
                     self.state,
@@ -426,14 +511,22 @@ where
     }
 
     /// Include the signature of the block's execution payload bid.
-    ///
-    /// Returns `SignatureSetError::PqNotImplemented` for a Pq block, whose bid carries an XMSS
-    /// signature.
     pub fn include_execution_payload_bid<Payload: AbstractExecPayload<E>>(
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
-        Self::ensure_bls_signed(block)?;
+        if let Ok(signed_execution_payload_bid) =
+            block.message().body().signed_execution_payload_bid_pq()
+        {
+            if let Some(signature_set) = execution_payload_bid_xmss_signature_set(
+                self.state,
+                signed_execution_payload_bid,
+                self.spec,
+            )? {
+                self.sets.xmss_sets.push(signature_set);
+            }
+            return Ok(());
+        }
 
         if let Ok(signed_execution_payload_bid) =
             block.message().body().signed_execution_payload_bid()
@@ -483,8 +576,20 @@ impl<'a> ParallelSignatureSets<'a> {
     ///
     /// Blst library spreads the signature verification work across multiple available cores, so
     /// this function is already parallelized.
+    ///
+    /// The XMSS signatures of a Pq block are verified in parallel on the rayon pool that the
+    /// caller runs in.
     #[must_use]
     pub fn verify(self) -> bool {
-        verify_signature_sets(self.sets.iter())
+        if self.invalid {
+            return false;
+        }
+        // A block before Pq always has a BLS signature, and no signature set is not valid.
+        let bls_valid = if self.pq && self.sets.is_empty() {
+            true
+        } else {
+            verify_signature_sets(self.sets.iter())
+        };
+        bls_valid && verify_xmss_signature_sets(&self.xmss_sets)
     }
 }

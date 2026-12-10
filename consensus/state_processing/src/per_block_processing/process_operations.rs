@@ -12,8 +12,7 @@ use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_
 use types::consts::gloas::PAYLOAD_BUILDER_VERSION;
 use types::is_builder_withdrawal_credential;
 
-/// Returns `BlockProcessingError::PqNotImplemented` for a Pq block body, whose operations are of
-/// the Pq types.
+/// The operations of a Pq block body are of the Pq types, see `pq::process_operations_pq`.
 pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block_body: BeaconBlockBodyRef<E, Payload>,
@@ -23,7 +22,14 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
     if block_body.fork_name().pq_enabled() {
-        return Err(BlockProcessingError::PqNotImplemented);
+        return pq::process_operations_pq(
+            state,
+            block_body,
+            verify_signatures,
+            parent_slot,
+            ctxt,
+            spec,
+        );
     }
 
     // [New in Gloas:EIP7688] The spec asserts the operation list lengths explicitly.
@@ -1064,11 +1070,18 @@ fn is_valid_switch_to_compounding_request<E: EthSpec>(
     };
 
     let source_validator = state.get_validator(source_index)?;
+    // [Modified in Pq] A compounding validator below the largest maximum effective balance can
+    // request the switch too, which raises its maximum effective balance to it.
+    let fork_name = state.fork_name_unchecked();
+    let can_raise_max_effective_balance = fork_name.pq_enabled()
+        && source_validator.has_compounding_withdrawal_credential(spec)
+        && source_validator.get_max_effective_balance(spec, fork_name)
+            < spec.max_effective_balance_pq;
     // Verify the source withdrawal credentials
     // Note: We need to specifically check for eth1 withdrawal credentials here
     // If the validator is already compounding, the compounding request is not valid.
-    if let Some(withdrawal_address) = source_validator
-        .has_eth1_withdrawal_credential(spec)
+    if let Some(withdrawal_address) = (source_validator.has_eth1_withdrawal_credential(spec)
+        || can_raise_max_effective_balance)
         .then(|| {
             source_validator
                 .withdrawal_credentials

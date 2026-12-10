@@ -301,7 +301,48 @@ impl<E: EthSpec> ExecutionRequestsGloas<E> {
     }
 }
 
+/// The Heze `ExecutionRequests`: those of Pq without the voluntary exits and the validator
+/// preregistrations. Heze has no variant of its own here, since it never activates. This type
+/// only gives the root that the bid of a parent from before the Pq fork commits to.
+#[derive(TreeHash)]
+#[tree_hash(
+    struct_behaviour = "progressive_container",
+    active_fields(1, 1, 1, 1, 1, 1, 1)
+)]
+struct ExecutionRequestsHeze<E: EthSpec> {
+    deposits: ProgressiveVariableList<DepositRequest>,
+    withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
+    consolidations:
+        ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
+    builder_deposits:
+        ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
+    builder_exits: ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
+    validator_pq_registrations: ProgressiveVariableList<
+        ValidatorPqRegistrationRequest,
+        E::MaxValidatorPqRegistrationRequestsPerPayload,
+    >,
+    builder_pq_registrations: ProgressiveVariableList<
+        BuilderPqRegistrationRequest,
+        E::MaxBuilderPqRegistrationRequestsPerPayload,
+    >,
+}
+
 impl<E: EthSpec> ExecutionRequestsPq<E> {
+    /// The root of these requests as the Heze `ExecutionRequests`, which the bid of a full
+    /// parent from before the Pq fork commits to. The voluntary exits and the validator
+    /// preregistrations, which the Heze type does not hold, are left out.
+    pub fn tree_hash_root_as_heze(&self) -> Hash256 {
+        tree_hash::TreeHash::tree_hash_root(&ExecutionRequestsHeze::<E> {
+            deposits: self.deposits.clone(),
+            withdrawals: self.withdrawals.clone(),
+            consolidations: self.consolidations.clone(),
+            builder_deposits: self.builder_deposits.clone(),
+            builder_exits: self.builder_exits.clone(),
+            validator_pq_registrations: self.validator_pq_registrations.clone(),
+            builder_pq_registrations: self.builder_pq_registrations.clone(),
+        })
+    }
+
     /// EIP-7685 requests list to send to the EL over the engine API.
     ///
     /// The requests are in ascending order of their type, which is not the order of the fields:

@@ -1,5 +1,7 @@
 use crate::VerifySignatures;
 use crate::per_block_processing::compute_timestamp_at_slot;
+use crate::per_block_processing::signature_sets::Error as SignatureSetError;
+use crate::per_block_processing::xmss_signature_sets::execution_payload_envelope_xmss_signature_set;
 use safe_arith::ArithError;
 use tree_hash::TreeHash;
 use types::{
@@ -105,8 +107,9 @@ impl From<ArithError> for EnvelopeProcessingError {
 /// for beacon_block_root verification). If `None`, the latest_block_header must already have
 /// its state_root filled in.
 ///
-/// Returns `EnvelopeProcessingError::PqNotImplemented` if asked to verify the signature of a Pq
-/// envelope.
+/// The signature of a Pq envelope is an XMSS signature, verified against the key that its
+/// builder, or the proposer for a self-build, registered. This requires the Pq registration
+/// cache of `state`.
 pub fn verify_execution_payload_envelope<E: EthSpec>(
     state: &BeaconState<E>,
     signed_envelope: &SignedExecutionPayloadEnvelope<E>,
@@ -119,8 +122,15 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
             SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
                 signed_envelope.verify_signature_with_state(state, spec)?
             }
-            SignedExecutionPayloadEnvelope::Pq(_) => {
-                return Err(EnvelopeProcessingError::PqNotImplemented);
+            SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
+                execution_payload_envelope_xmss_signature_set(state, signed_envelope, spec)
+                    .map_err(|e| match e {
+                        SignatureSetError::BeaconStateError(e) => {
+                            EnvelopeProcessingError::BeaconStateError(e)
+                        }
+                        _ => EnvelopeProcessingError::BadSignature,
+                    })?
+                    .verify()
             }
         };
         if !is_signature_valid {
