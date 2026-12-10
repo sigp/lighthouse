@@ -45,6 +45,9 @@ use crate::{
         FINALIZED_ROOT_INDEX, FINALIZED_ROOT_INDEX_ELECTRA, NEXT_SYNC_COMMITTEE_FIELD_INDEX,
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
+    pq::{
+        AttesterRecord, BuilderPqRegistration, ValidatorPqRegistration, ValidatorPreregistration,
+    },
     state::{
         BlockRootsIter, CommitteeCache, EpochCache, EpochCacheError, ExitCache, HistoricalBatch,
         HistoricalSummary, ProgressiveBalancesCache, PubkeyCache, SlashingsCache,
@@ -482,11 +485,13 @@ impl From<BeaconStateHash> for Hash256 {
                 )),
                 num_fields(all()),
             ),
+            // `active_fields(width=50, gaps=(8, 9, 10, 22, 23, 28))`: without the eth1 fields
+            // (8, 9, 10), the sync committees (22, 23) and `deposit_requests_start_index` (28).
             tree_hash(
                 struct_behaviour = "progressive_container",
                 active_fields(
-                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+                    1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
+                    1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
                 )
             )
         )
@@ -543,12 +548,17 @@ where
     #[compare_fields(as_iter)]
     pub historical_roots: List<Hash256, E::HistoricalRootsLimit>,
 
-    // Ethereum 1.0 chain data
+    // Ethereum 1.0 chain data, removed in Pq (EIP-8015)
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
     #[metastruct(exclude_from(tree_lists))]
     pub eth1_data: Eth1Data,
+    #[superstruct(only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub eth1_data_votes: List<Eth1Data, E::SlotsPerEth1VotingPeriod>,
-    #[superstruct(getter(copy))]
+    #[superstruct(
+        only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+        partial_getter(copy)
+    )]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub eth1_deposit_index: u64,
@@ -657,11 +667,11 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub inactivity_scores: ProgressiveList<u64>,
 
-    // Light-client sync committees
-    #[superstruct(only(Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq))]
+    // Light-client sync committees, removed in Pq
+    #[superstruct(only(Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
     #[metastruct(exclude_from(tree_lists))]
     pub current_sync_committee: Arc<SyncCommittee<E>>,
-    #[superstruct(only(Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq))]
+    #[superstruct(only(Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze))]
     #[metastruct(exclude_from(tree_lists))]
     pub next_sync_committee: Arc<SyncCommittee<E>>,
 
@@ -720,7 +730,8 @@ where
     pub historical_summaries: List<HistoricalSummary, E::HistoricalRootsLimit>,
 
     // Electra
-    #[superstruct(only(Electra, Fulu, Gloas, Heze, Pq), partial_getter(copy))]
+    // Removed in Pq (EIP-8015)
+    #[superstruct(only(Electra, Fulu, Gloas, Heze), partial_getter(copy))]
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
     pub deposit_requests_start_index: u64,
@@ -827,8 +838,38 @@ where
 
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Pq))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "ptc_window_gloas"))]
     pub ptc_window: Vector<FixedVector<u64, E::PTCSize>, E::PtcWindowLength>,
+    /// The payload timeliness committees have `PTC_SIZE_PQ` members in Pq.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq), partial_getter(rename = "ptc_window_pq"))]
+    pub ptc_window: Vector<FixedVector<u64, E::PtcSizePq>, E::PtcWindowLength>,
+
+    // Pq
+    /// The XMSS public keys and VRF roots that validators registered (EIP-8483), which every
+    /// validator signature is verified against.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq))]
+    pub validator_pq_registrations: ProgressiveList<ValidatorPqRegistration>,
+    /// The XMSS public keys that builders registered (EIP-8483).
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq))]
+    pub builder_pq_registrations: ProgressiveList<BuilderPqRegistration>,
+    /// The bindings of XMSS public keys to withdrawal credentials and VRF roots that await
+    /// their deposits (EIP-8205).
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq))]
+    pub validator_preregistrations: ProgressiveList<ValidatorPreregistration>,
+    /// One record for each validator that holds a seat in the attesting set, is handing one
+    /// over, or handed one over in the previous epoch.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq))]
+    pub attester_records: ProgressiveList<AttesterRecord>,
 
     // Caching (not in the spec)
     #[serde(skip_serializing, skip_deserializing)]
@@ -3587,9 +3628,35 @@ impl<E: EthSpec> BeaconState<E> {
         }
     }
 
+    /// The number of members of the payload timeliness committees of this state.
+    pub fn ptc_size(&self) -> usize {
+        if self.fork_name_unchecked().pq_enabled() {
+            E::ptc_size_pq()
+        } else {
+            E::ptc_size()
+        }
+    }
+
+    /// The payload timeliness committee at `index` of the `ptc_window`.
+    fn ptc_window_entry(&self, index: usize) -> Result<Vec<usize>, BeaconStateError> {
+        let members = match self {
+            BeaconState::Pq(state) => state
+                .ptc_window
+                .get(index)
+                .map(|ptc| ptc.iter().map(|&v| v as usize).collect()),
+            _ => self
+                .ptc_window_gloas()?
+                .get(index)
+                .map(|ptc| ptc.iter().map(|&v| v as usize).collect()),
+        };
+        members.ok_or(BeaconStateError::SlotOutOfBounds)
+    }
+
     /// Get the payload timeliness committee for the given `slot` from the `ptc_window`.
     pub fn get_ptc(&self, slot: Slot, spec: &ChainSpec) -> Result<PTC<E>, BeaconStateError> {
-        let ptc_window = self.ptc_window()?;
+        if !self.fork_name_unchecked().gloas_enabled() {
+            return Err(BeaconStateError::IncorrectStateVariant);
+        }
         let epoch = slot.epoch(E::slots_per_epoch());
         if spec
             .gloas_fork_epoch
@@ -3618,13 +3685,7 @@ impl<E: EthSpec> BeaconState<E> {
             offset.safe_add(slot_in_epoch)?
         };
 
-        let entry = ptc_window
-            .get(index)
-            .ok_or(BeaconStateError::SlotOutOfBounds)?;
-
-        // Convert from FixedVector<u64, PTCSize> to PTC<E> (FixedVector<usize, PTCSize>)
-        let indices: Vec<usize> = entry.iter().map(|&v| v as usize).collect();
-        Ok(PTC(FixedVector::new(indices)?))
+        Ok(PTC::new(self.ptc_window_entry(index)?))
     }
 
     /// Compute the payload timeliness committee for the given `slot` from scratch.
@@ -3653,12 +3714,12 @@ impl<E: EthSpec> BeaconState<E> {
         let selected_indices = self.compute_balance_weighted_selection(
             &committee_indices,
             &seed,
-            E::ptc_size(),
+            self.ptc_size(),
             false,
             spec,
         )?;
 
-        Ok(PTC(FixedVector::new(selected_indices)?))
+        Ok(PTC::new(selected_indices))
     }
 
     /// Compute the seed to use for the ptc attester selection at the given `slot`.
@@ -3816,8 +3877,19 @@ impl<E: EthSpec> ForkVersionDecode for BeaconState<E> {
 
 /// The `active_fields` of the progressive-container `BeaconState` variants (EIP-7688).
 ///
-/// Must match the `active_fields` attribute on the Gloas, Heze and Pq variants.
+/// Must match the `active_fields` attribute on the Gloas and Heze variants.
 pub const BEACON_STATE_ACTIVE_FIELDS: [bool; 46] = [true; 46];
+
+/// The `active_fields` of the Pq `BeaconState`: `active_fields(width=50, gaps=(8, 9, 10, 22, 23,
+/// 28))`.
+///
+/// Must match the `active_fields` attribute on the Pq variant.
+pub const BEACON_STATE_ACTIVE_FIELDS_PQ: [bool; 50] = [
+    true, true, true, true, true, true, true, true, false, false, false, true, true, true, true,
+    true, true, true, true, true, true, true, false, false, true, true, true, true, false, true,
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true,
+];
 
 impl<E: EthSpec> BeaconState<E> {
     /// The number of fields of the `BeaconState` rounded up to the nearest power of two.
@@ -3959,15 +4031,23 @@ impl<E: EthSpec> BeaconState<E> {
         field_index: usize,
         leaves: &[Hash256],
     ) -> Result<Vec<Hash256>, BeaconStateError> {
-        if field_index >= leaves.len() {
+        // The Pq state has inactive fields, so `field_index` can exceed the number of leaves.
+        // There it is checked against the active fields by `progressive_container_proof`.
+        let fork_name = self.fork_name_unchecked();
+        if !fork_name.pq_enabled() && field_index >= leaves.len() {
             return Err(BeaconStateError::IndexNotSupported(field_index));
         }
 
         // [Modified in Gloas:EIP7688] the state is a progressive container.
-        if self.fork_name_unchecked().gloas_enabled() {
+        if fork_name.gloas_enabled() {
+            let active_fields: &[bool] = if fork_name.pq_enabled() {
+                &BEACON_STATE_ACTIVE_FIELDS_PQ
+            } else {
+                &BEACON_STATE_ACTIVE_FIELDS
+            };
             return Ok(merkle_proof::progressive_container_proof(
                 leaves,
-                &BEACON_STATE_ACTIVE_FIELDS,
+                active_fields,
                 field_index,
             )?);
         }
@@ -4166,10 +4246,21 @@ mod progressive_container_tests {
             BEACON_STATE_ACTIVE_FIELDS.len(),
             BeaconStateHeze::<MainnetEthSpec>::NUM_FIELDS
         );
+        // The Pq state has gaps where fields were removed.
         assert_eq!(
-            BEACON_STATE_ACTIVE_FIELDS.len(),
+            BEACON_STATE_ACTIVE_FIELDS_PQ
+                .iter()
+                .filter(|active| **active)
+                .count(),
             BeaconStatePq::<MainnetEthSpec>::NUM_FIELDS
         );
+        let gaps: Vec<usize> = BEACON_STATE_ACTIVE_FIELDS_PQ
+            .iter()
+            .enumerate()
+            .filter(|(_, active)| !**active)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(gaps, [8, 9, 10, 22, 23, 28]);
     }
 }
 

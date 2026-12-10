@@ -10,8 +10,10 @@ use crate::{
 use itertools::izip;
 use milhouse::{Cow, List, Vector};
 use safe_arith::{SafeArith, SafeArithIter};
+use ssz_types::FixedVector;
 use std::cmp::{max, min};
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Debug;
 use std::sync::Arc;
 use tracing::instrument;
 use typenum::Unsigned;
@@ -542,15 +544,6 @@ pub fn process_ptc_window<E: EthSpec>(
 ) -> Result<Arc<CommitteeCache>, Error> {
     let slots_per_epoch = E::slots_per_epoch() as usize;
 
-    // Convert Vector -> List to use tree-efficient pop_front.
-    let ptc_window = state.ptc_window()?.clone();
-    let mut window: List<_, E::PtcWindowLength> = List::from(ptc_window);
-
-    // Drop the oldest epoch from the front (reuses shared tree nodes).
-    window
-        .pop_front(slots_per_epoch)
-        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
-
     // Compute PTC for the new lookahead epoch
     let next_epoch = state
         .current_epoch()
@@ -561,11 +554,45 @@ pub fn process_ptc_window<E: EthSpec>(
     // Build a committee cache for the lookahead epoch (beyond the normal Next bound)
     let committee_cache = state.initialize_committee_cache_for_lookahead(next_epoch, spec)?;
 
+    let mut lookahead_ptcs = Vec::with_capacity(slots_per_epoch);
     for i in 0..slots_per_epoch {
         let slot = start_slot.safe_add(i as u64)?;
         let ptc = state.compute_ptc_with_cache(slot, &committee_cache, spec)?;
-        let ptc_u64: Vec<u64> = ptc.into_iter().map(|v| v as u64).collect();
-        let entry = ssz_types::FixedVector::new(ptc_u64)
+        lookahead_ptcs.push(ptc.into_iter().map(|v| v as u64).collect::<Vec<u64>>());
+    }
+
+    // The committees have `PTC_SIZE_PQ` members from Pq on, so the window has another type.
+    match state {
+        BeaconState::Pq(state) => {
+            state.ptc_window =
+                rotate_ptc_window::<E, _>(&state.ptc_window, slots_per_epoch, lookahead_ptcs)?;
+        }
+        _ => {
+            let ptc_window = state.ptc_window_gloas_mut()?;
+            *ptc_window = rotate_ptc_window::<E, _>(ptc_window, slots_per_epoch, lookahead_ptcs)?;
+        }
+    }
+
+    Ok(committee_cache)
+}
+
+/// Drop the oldest epoch of `ptc_window` and append `lookahead_ptcs`, the committees of the new
+/// lookahead epoch.
+fn rotate_ptc_window<E: EthSpec, N: Unsigned + Clone + Sync + Send + Debug + PartialEq>(
+    ptc_window: &Vector<FixedVector<u64, N>, E::PtcWindowLength>,
+    slots_per_epoch: usize,
+    lookahead_ptcs: Vec<Vec<u64>>,
+) -> Result<Vector<FixedVector<u64, N>, E::PtcWindowLength>, Error> {
+    // Convert Vector -> List to use tree-efficient pop_front.
+    let mut window: List<_, E::PtcWindowLength> = List::from(ptc_window.clone());
+
+    // Drop the oldest epoch from the front (reuses shared tree nodes).
+    window
+        .pop_front(slots_per_epoch)
+        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
+
+    for ptc in lookahead_ptcs {
+        let entry = FixedVector::new(ptc)
             .map_err(|e| Error::BeaconStateError(BeaconStateError::SszTypesError(e)))?;
         window
             .push(entry)
@@ -573,10 +600,8 @@ pub fn process_ptc_window<E: EthSpec>(
     }
 
     // Convert List back to Vector.
-    *state.ptc_window_mut()? = Vector::try_from(window)
-        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
-
-    Ok(committee_cache)
+    Vector::try_from(window)
+        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))
 }
 
 /// Calculate the quorum threshold for builder payments based on total active balance.
@@ -1108,7 +1133,7 @@ impl PendingDepositsContext {
             // Support for the former Eth1 bridge deposit mechanism was removed in Fulu.
             if !state.fork_name_unchecked().fulu_enabled()
                 && deposit.slot > spec.genesis_slot
-                && state.eth1_deposit_index() < state.deposit_requests_start_index()?
+                && state.eth1_deposit_index()? < state.deposit_requests_start_index()?
             {
                 break;
             }
