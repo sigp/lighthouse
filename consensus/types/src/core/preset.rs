@@ -378,6 +378,16 @@ impl HezePreset {
     }
 }
 
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct PqPreset {}
+
+impl PqPreset {
+    pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
+        Self {}
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -431,6 +441,9 @@ mod test {
 
         let heze: HezePreset = preset_from_file(&preset_name, "heze.yaml");
         assert_eq!(heze, HezePreset::from_chain_spec::<E>(&spec));
+
+        let pq: PqPreset = preset_from_file(&preset_name, "pq.yaml");
+        assert_eq!(pq, PqPreset::from_chain_spec::<E>(&spec));
     }
 
     #[test]

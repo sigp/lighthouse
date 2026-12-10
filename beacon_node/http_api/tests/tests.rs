@@ -4303,7 +4303,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_config_spec(self) -> Self {
-        let result = if self.chain.spec.is_heze_scheduled() {
+        let result = if self.chain.spec.is_pq_scheduled() {
+            self.client
+                .get_config_spec::<ConfigAndPresetPq>()
+                .await
+                .map(|res| ConfigAndPreset::Pq(res.data))
+        } else if self.chain.spec.is_heze_scheduled() {
             self.client
                 .get_config_spec::<ConfigAndPresetHeze>()
                 .await

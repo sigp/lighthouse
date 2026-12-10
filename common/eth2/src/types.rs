@@ -1350,7 +1350,8 @@ impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Heze => {
+            | ForkName::Heze
+            | ForkName::Pq => {
                 Self::V3(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
@@ -2931,6 +2932,7 @@ mod test {
             ExecutionPayload::Fulu(ExecutionPayloadFulu::<Spec>::arbitrary(&mut u).unwrap()),
             ExecutionPayload::Gloas(ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap()),
             ExecutionPayload::Heze(ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Pq(ExecutionPayloadPq::<Spec>::arbitrary(&mut u).unwrap()),
         ];
         let merged_forks = &ForkName::list_all()[2..];
         assert_eq!(
@@ -2996,6 +2998,15 @@ mod test {
                 let execution_payload = ExecutionPayload::Heze(
                     ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap(),
                 );
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
+                ExecutionPayloadAndBlobs {
+                    execution_payload,
+                    blobs_bundle,
+                }
+            },
+            {
+                let execution_payload =
+                    ExecutionPayload::Pq(ExecutionPayloadPq::<Spec>::arbitrary(&mut u).unwrap());
                 let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,

@@ -50,6 +50,10 @@ pub trait Handler {
             if fork_name == ForkName::Heze {
                 continue;
             }
+            // There are no Pq spec test vectors in consensus-spec-tests.
+            if fork_name == ForkName::Pq {
+                continue;
+            }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
                 self.run_for_fork(fork_name);
             }
@@ -312,6 +316,10 @@ impl<T, E> SszStaticHandler<T, E> {
 
     pub fn heze_only() -> Self {
         Self::for_forks(vec![ForkName::Heze])
+    }
+
+    pub fn pq_only() -> Self {
+        Self::for_forks(vec![ForkName::Pq])
     }
 
     pub fn altair_and_later() -> Self {
@@ -873,7 +881,7 @@ impl<E: EthSpec + TypeName> Handler for OptimisticSyncHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas optimistic sync tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1159,7 +1167,7 @@ impl<E: EthSpec> Handler for KZGComputeCellsHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1184,7 +1192,7 @@ impl<E: EthSpec> Handler for KZGComputeCellsAndKZGProofHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1209,7 +1217,7 @@ impl<E: EthSpec> Handler for KZGVerifyCellKZGProofBatchHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1234,7 +1242,7 @@ impl<E: EthSpec> Handler for KZGRecoverCellsAndKZGProofHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1263,7 +1271,7 @@ impl<E: EthSpec + TypeName> Handler for KzgInclusionMerkleProofValidityHandler<E
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG merkle proof tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1292,7 +1300,7 @@ impl<E: EthSpec + TypeName> Handler for MerkleProofValidityHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Heze light client tests
-        vec![ForkName::Heze]
+        vec![ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1321,7 +1329,7 @@ impl<E: EthSpec + TypeName> Handler for LightClientUpdateHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        vec![ForkName::Heze]
+        vec![ForkName::Heze, ForkName::Pq]
     }
 }
 

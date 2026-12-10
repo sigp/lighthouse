@@ -2,17 +2,17 @@ use crate::{EthSpec, Withdrawals};
 use superstruct::superstruct;
 
 #[superstruct(
-    variants(Capella, Electra, Gloas, Heze),
+    variants(Capella, Electra, Gloas, Heze, Pq),
     variant_attributes(derive(Debug, PartialEq, Clone))
 )]
 #[derive(Debug, PartialEq, Clone)]
 pub struct ExpectedWithdrawals<E: EthSpec> {
     pub withdrawals: Withdrawals<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(copy))]
+    #[superstruct(only(Gloas, Heze, Pq), partial_getter(copy))]
     pub processed_builder_withdrawals_count: u64,
-    #[superstruct(only(Electra, Gloas, Heze), partial_getter(copy))]
+    #[superstruct(only(Electra, Gloas, Heze, Pq), partial_getter(copy))]
     pub processed_partial_withdrawals_count: u64,
-    #[superstruct(only(Gloas, Heze), partial_getter(copy))]
+    #[superstruct(only(Gloas, Heze, Pq), partial_getter(copy))]
     pub processed_builders_sweep_count: u64,
     #[superstruct(getter(copy))]
     pub processed_sweep_withdrawals_count: u64,

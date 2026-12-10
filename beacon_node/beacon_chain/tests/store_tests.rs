@@ -261,7 +261,7 @@ fn make_light_client_update<E: EthSpec>(
             update.signature_slot = marker_slot;
             LightClientUpdate::Fulu(update)
         }
-        ForkName::Gloas | ForkName::Heze => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             let mut update = test_arbitrary_instance::<LightClientUpdateGloas<E>>();
             update.signature_slot = marker_slot;
             LightClientUpdate::Gloas(update)
@@ -402,8 +402,11 @@ async fn light_client_finality_update_across_next_fork() {
         return;
     };
     // The harness cannot produce the merge transition block, and light client does not support
-    // Heze yet.
-    if matches!(next_fork_name, ForkName::Bellatrix | ForkName::Heze) {
+    // Heze or Pq yet.
+    if matches!(
+        next_fork_name,
+        ForkName::Bellatrix | ForkName::Heze | ForkName::Pq
+    ) {
         return;
     }
     // The first update of a sync committee period is the best update for that period, so start
@@ -477,6 +480,7 @@ fn set_fork_epoch(spec: &mut ChainSpec, fork_name: ForkName, epoch: Epoch) {
         ForkName::Fulu => spec.fulu_fork_epoch = Some(epoch),
         ForkName::Gloas => spec.gloas_fork_epoch = Some(epoch),
         ForkName::Heze => spec.heze_fork_epoch = Some(epoch),
+        ForkName::Pq => spec.pq_fork_epoch = Some(epoch),
     }
 }
 
@@ -2201,6 +2205,60 @@ async fn heze_block_production_across_boundary() {
             .unwrap()
             .is_some(),
         "the Heze block's execution payload envelope should be stored"
+    );
+}
+
+/// Ensure the harness can produce and import a chain across the Pq fork boundary
+#[tokio::test]
+async fn pq_block_production_across_boundary() {
+    let gloas_fork_epoch = Epoch::new(1);
+    let heze_fork_epoch = Epoch::new(2);
+    let pq_fork_epoch = Epoch::new(3);
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+    spec.heze_fork_epoch = Some(heze_fork_epoch);
+    spec.pq_fork_epoch = Some(pq_fork_epoch);
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, Default::default(), spec.clone());
+    let validators_keypairs =
+        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
+    let harness = TestHarness::builder(E::default())
+        .spec(spec.into())
+        .keypairs(validators_keypairs)
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .build();
+    let all_validators = harness.get_all_validators();
+
+    // Build through the first Pq epoch, ending at the first slot of the next epoch
+    let last_slot = (pq_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    let state = harness.get_current_state();
+    let (_, _, head_block_root, head_state) = harness
+        .add_attested_blocks_at_slots(state, &slots, &all_validators)
+        .await;
+
+    assert_eq!(head_state.current_epoch(), pq_fork_epoch + 1);
+
+    let head_block_root: Hash256 = head_block_root.into();
+    let head_block = harness
+        .chain
+        .store
+        .get_blinded_block(&head_block_root)
+        .unwrap()
+        .expect("head block should be stored");
+    assert!(
+        matches!(head_block, SignedBeaconBlock::Pq(_)),
+        "the head block should be a Pq block"
+    );
+    assert!(
+        harness
+            .chain
+            .get_payload_envelope(&head_block_root)
+            .unwrap()
+            .is_some(),
+        "the Pq block's execution payload envelope should be stored"
     );
 }
 

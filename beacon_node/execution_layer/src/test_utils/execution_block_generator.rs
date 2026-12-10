@@ -30,8 +30,9 @@ use types::data::Cell;
 use types::{
     Blob, ChainSpec, EthSpec, ExecutionBlockHash, ExecutionPayload, ExecutionPayloadBellatrix,
     ExecutionPayloadCapella, ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu,
-    ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeze, ExecutionRequests,
-    ExecutionRequestsRef, ForkName, Hash256, KzgProofs, Transaction, Transactions, Uint256,
+    ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeze, ExecutionPayloadPq,
+    ExecutionRequests, ExecutionRequestsRef, ForkName, Hash256, KzgProofs, Transaction,
+    Transactions, Uint256,
 };
 
 const TEST_BLOB_BUNDLE: &[u8] = include_bytes!("fixtures/mainnet/test_blobs_bundle.ssz");
@@ -170,6 +171,7 @@ pub struct ExecutionBlockGenerator<E: EthSpec> {
     pub osaka_time: Option<u64>,     // fulu
     pub amsterdam_time: Option<u64>, // gloas
     pub heze_time: Option<u64>,      // heze
+    pub pq_time: Option<u64>,        // pq
     /*
      * deneb stuff
      */
@@ -205,6 +207,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
         osaka_time: Option<u64>,
         amsterdam_time: Option<u64>,
         heze_time: Option<u64>,
+        pq_time: Option<u64>,
         kzg: Option<Arc<Kzg>>,
     ) -> Self {
         let mut generator = Self {
@@ -225,6 +228,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
             osaka_time,
             amsterdam_time,
             heze_time,
+            pq_time,
             blobs_bundles: <_>::default(),
             blob_cells: <_>::default(),
             kzg,
@@ -278,6 +282,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
 
     pub fn get_fork_at_timestamp(&self, timestamp: u64) -> ForkName {
         let forks = [
+            (self.pq_time, ForkName::Pq),
             (self.heze_time, ForkName::Heze),
             (self.amsterdam_time, ForkName::Gloas),
             (self.osaka_time, ForkName::Fulu),
@@ -861,6 +866,28 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                     block_access_list: ProgressiveVariableList::empty(),
                     slot_number: pa.slot_number.into(),
                 }),
+                ForkName::Pq => ExecutionPayload::Pq(ExecutionPayloadPq {
+                    parent_hash: head_block_hash,
+                    fee_recipient: pa.suggested_fee_recipient,
+                    receipts_root: Hash256::repeat_byte(42),
+                    state_root: Hash256::repeat_byte(43),
+                    logs_bloom: vec![0; 256].try_into().unwrap(),
+                    prev_randao: pa.prev_randao,
+                    block_number: parent.block_number() + 1,
+                    gas_limit: DEFAULT_GAS_LIMIT,
+                    gas_used: GAS_USED,
+                    timestamp: pa.timestamp,
+                    extra_data: "block gen was here".as_bytes().to_vec().try_into().unwrap(),
+                    base_fee_per_gas: Uint256::from(1u64),
+                    block_hash: ExecutionBlockHash::zero(),
+                    transactions: ProgressiveVariableList::empty(),
+                    withdrawals: ProgressiveVariableList::new(pa.withdrawals.clone())
+                        .map_err(|e| format!("invalid withdrawals: {e:?}"))?,
+                    blob_gas_used: 0,
+                    excess_blob_gas: 0,
+                    block_access_list: ProgressiveVariableList::empty(),
+                    slot_number: pa.slot_number.into(),
+                }),
                 _ => unreachable!(),
             },
         };
@@ -1111,6 +1138,14 @@ pub fn generate_genesis_header<E: EthSpec>(spec: &ChainSpec) -> Option<Execution
         }
         ForkName::Heze => {
             // TODO(heze): we are using a Fulu header for now, but this gets fixed up by the
+            // genesis builder anyway which translates it to bid/latest_block_hash.
+            let mut header = ExecutionPayloadHeader::Fulu(<_>::default());
+            *header.block_hash_mut() = genesis_block_hash.unwrap_or_default();
+            *header.transactions_root_mut() = empty_transactions_root;
+            Some(header)
+        }
+        ForkName::Pq => {
+            // As for Gloas and Heze, we are using a Fulu header, which gets fixed up by the
             // genesis builder anyway which translates it to bid/latest_block_hash.
             let mut header = ExecutionPayloadHeader::Fulu(<_>::default());
             *header.block_hash_mut() = genesis_block_hash.unwrap_or_default();
