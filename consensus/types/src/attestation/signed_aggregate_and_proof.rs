@@ -8,7 +8,7 @@ use tree_hash_derive::TreeHash;
 use crate::{
     attestation::{
         AggregateAndProof, AggregateAndProofBase, AggregateAndProofElectra, AggregateAndProofGloas,
-        AggregateAndProofRef, Attestation, AttestationRef, SelectionProof,
+        AggregateAndProofRef, Attestation, AttestationError, AttestationRef, SelectionProof,
     },
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot},
     fork::{Fork, ForkName},
@@ -65,6 +65,9 @@ impl<E: EthSpec> SignedAggregateAndProof<E> {
     /// `aggregate.data.slot` with `secret_key`.
     ///
     /// If `selection_proof.is_none()` it will be computed locally.
+    ///
+    /// Returns an `IncorrectStateVariant` error for a Pq attestation, see
+    /// [`AggregateAndProof::from_attestation`].
     pub fn from_aggregate(
         aggregator_index: u64,
         aggregate: AttestationRef<'_, E>,
@@ -73,7 +76,7 @@ impl<E: EthSpec> SignedAggregateAndProof<E> {
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> Self {
+    ) -> Result<Self, AttestationError> {
         let message = AggregateAndProof::from_aggregate(
             aggregator_index,
             aggregate,
@@ -82,7 +85,7 @@ impl<E: EthSpec> SignedAggregateAndProof<E> {
             fork,
             genesis_validators_root,
             spec,
-        );
+        )?;
         let target_epoch = message.aggregate().data().slot.epoch(E::slots_per_epoch());
         let domain = spec.get_domain(
             target_epoch,
@@ -92,7 +95,10 @@ impl<E: EthSpec> SignedAggregateAndProof<E> {
         );
         let signing_message = message.signing_root(domain);
 
-        Self::from_aggregate_and_proof(message, secret_key.sign(signing_message))
+        Ok(Self::from_aggregate_and_proof(
+            message,
+            secret_key.sign(signing_message),
+        ))
     }
 
     /// Produces a new `SignedAggregateAndProof` given a `signature` of `aggregate`

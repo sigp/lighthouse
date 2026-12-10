@@ -49,6 +49,9 @@ pub enum Error {
     BadBlsBytes { validator_index: u64 },
     /// The block structure is not appropriate for the fork at `block.slot()`.
     InconsistentBlockFork(InconsistentFork),
+    /// The attestation is a Pq attestation. It carries one XMSS signature for each attester,
+    /// which no `SignatureSet` describes, and verifying them is not supported.
+    PqNotImplemented,
 }
 
 impl From<BeaconStateError> for Error {
@@ -292,6 +295,8 @@ fn block_header_signature_set<'a, E: EthSpec>(
 }
 
 /// Returns the signature set for the given `indexed_attestation`.
+///
+/// Returns `Error::PqNotImplemented` for a Pq attestation, which has no BLS signature.
 pub fn indexed_attestation_signature_set<'a, 'b, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
@@ -303,6 +308,10 @@ where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
+    if let IndexedAttestationRef::Pq(_) = indexed_attestation {
+        return Err(Error::PqNotImplemented);
+    }
+
     let mut pubkeys = Vec::with_capacity(indexed_attestation.attesting_indices_len());
     for &validator_idx in indexed_attestation.attesting_indices_iter() {
         pubkeys.push(
@@ -324,6 +333,8 @@ where
 
 /// Returns the signature set for the given `indexed_attestation` but pubkeys are supplied directly
 /// instead of from the state.
+///
+/// Returns `Error::PqNotImplemented` for a Pq attestation, which has no BLS signature.
 pub fn indexed_attestation_signature_set_from_pubkeys<'a, 'b, E, F>(
     get_pubkey: F,
     signature: &'a AggregateSignature,
@@ -336,6 +347,10 @@ where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
+    if let IndexedAttestation::Pq(_) = indexed_attestation {
+        return Err(Error::PqNotImplemented);
+    }
+
     let mut pubkeys = Vec::with_capacity(indexed_attestation.attesting_indices_len());
     for &validator_idx in indexed_attestation.attesting_indices_iter() {
         pubkeys.push(
@@ -478,6 +493,9 @@ where
 }
 
 /// Returns the signature set for the given `attester_slashing` and corresponding `pubkeys`.
+///
+/// Returns `Error::PqNotImplemented` for a Pq attester slashing, whose attestations have no BLS
+/// signature.
 pub fn attester_slashing_signature_sets<'a, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
@@ -492,14 +510,20 @@ where
         indexed_attestation_signature_set(
             state,
             get_pubkey.clone(),
-            attester_slashing.attestation_1().signature(),
+            attester_slashing
+                .attestation_1()
+                .signature()
+                .map_err(|_| Error::PqNotImplemented)?,
             attester_slashing.attestation_1(),
             spec,
         )?,
         indexed_attestation_signature_set(
             state,
             get_pubkey,
-            attester_slashing.attestation_2().signature(),
+            attester_slashing
+                .attestation_2()
+                .signature()
+                .map_err(|_| Error::PqNotImplemented)?,
             attester_slashing.attestation_2(),
             spec,
         )?,

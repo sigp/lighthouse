@@ -60,6 +60,7 @@ impl TreeHash for AttestationKey {
 }
 
 impl AttestationKey {
+    /// Returns `Error::PqNotImplemented` for a Pq attestation, which the pool does not hold.
     pub fn from_attestation_ref<E: EthSpec>(attestation: AttestationRef<E>) -> Result<Self, Error> {
         let slot = attestation.data().slot;
         match attestation {
@@ -100,6 +101,7 @@ impl AttestationKey {
                     slot,
                 })
             }
+            AttestationRef::Pq(_) => Err(Error::PqNotImplemented),
         }
     }
 
@@ -185,6 +187,9 @@ pub enum Error {
     InconsistentBitfieldLengths,
     /// The given item was for the incorrect slot. This is an internal error.
     IncorrectSlot { expected: Slot, actual: Slot },
+    /// The attestation is a Pq attestation. Its XMSS signatures do not aggregate, so it has no
+    /// key in the pool and is not inserted.
+    PqNotImplemented,
 }
 
 /// Implemented for items in the `NaiveAggregationPool`. Requires that items implement `SlotData`,
@@ -671,6 +676,10 @@ mod tests {
                 .set(i, false)
                 .expect("should unset aggregation bit"),
             Attestation::Gloas(att) => att
+                .aggregation_bits
+                .set(i, false)
+                .expect("should unset aggregation bit"),
+            Attestation::Pq(att) => att
                 .aggregation_bits
                 .set(i, false)
                 .expect("should unset aggregation bit"),

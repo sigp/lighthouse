@@ -3585,6 +3585,9 @@ impl ApiTester {
             AttesterSlashing::Gloas(slashing) => {
                 slashing.attestation_1.data.slot += 1;
             }
+            AttesterSlashing::Pq(slashing) => {
+                slashing.attestation_1.data.slot += 1;
+            }
         }
 
         self.client
@@ -3610,6 +3613,9 @@ impl ApiTester {
                 slashing.attestation_1.data.slot += 1;
             }
             AttesterSlashing::Gloas(slashing) => {
+                slashing.attestation_1.data.slot += 1;
+            }
+            AttesterSlashing::Pq(slashing) => {
                 slashing.attestation_1.data.slot += 1;
             }
         }
@@ -7370,6 +7376,7 @@ impl ApiTester {
             genesis_validators_root,
             &self.chain.spec,
         )
+        .unwrap()
     }
 
     pub async fn test_get_validator_aggregate_and_proofs_valid_v1(mut self) -> Self {

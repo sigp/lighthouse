@@ -2,6 +2,7 @@ use clap::ArgMatches;
 use clap_utils::parse_required;
 use state_processing::common::{
     attesting_indices_base, attesting_indices_electra, attesting_indices_gloas,
+    attesting_indices_pq,
 };
 use std::fs::File;
 use std::io::Read;
@@ -45,6 +46,9 @@ pub fn run<E: EthSpec>(matches: &ArgMatches) -> Result<(), String> {
             }
             Attestation::Gloas(att) => {
                 attesting_indices_gloas::get_indexed_attestation_from_state(&state, &att)
+            }
+            Attestation::Pq(att) => {
+                attesting_indices_pq::get_indexed_attestation_from_state(&state, &att)
             }
         })
         .collect::<Result<Vec<_>, _>>()

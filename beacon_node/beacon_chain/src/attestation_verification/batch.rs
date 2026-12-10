@@ -90,7 +90,9 @@ where
             signature_sets.push(
                 indexed_attestation_signature_set_from_pubkeys(
                     |validator_index| pubkeys.get(validator_index),
-                    indexed_attestation.signature(),
+                    indexed_attestation
+                        .signature()
+                        .map_err(BeaconChainError::from)?,
                     indexed_attestation,
                     &fork,
                     chain.genesis_validators_root,
@@ -175,7 +177,9 @@ where
 
             let signature_set = indexed_attestation_signature_set_from_pubkeys(
                 |validator_index| pubkeys.get(validator_index),
-                indexed_attestation.signature(),
+                indexed_attestation
+                    .signature()
+                    .map_err(BeaconChainError::from)?,
                 indexed_attestation,
                 &fork,
                 chain.genesis_validators_root,

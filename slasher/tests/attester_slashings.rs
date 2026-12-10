@@ -275,7 +275,7 @@ fn slasher_test(
     let current_epoch = Epoch::new(current_epoch);
 
     for (i, attestation) in attestations.iter().enumerate() {
-        slasher.accept_attestation(attestation.clone());
+        slasher.accept_attestation(attestation.clone()).unwrap();
 
         if should_process_after(i) {
             slasher.process_queued(current_epoch).unwrap();
@@ -307,7 +307,7 @@ fn parallel_slasher_test(
     attestations
         .into_par_iter()
         .try_for_each(|attestation| {
-            slasher.accept_attestation(attestation.clone());
+            slasher.accept_attestation(attestation.clone())?;
             slasher.process_queued(current_epoch).map(|_| ())
         })
         .expect("parallel processing shouldn't race");

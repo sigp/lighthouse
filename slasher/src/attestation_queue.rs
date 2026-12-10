@@ -1,4 +1,4 @@
-use crate::{AttesterRecord, Config, IndexedAttesterRecord};
+use crate::{AttesterRecord, Config, Error, IndexedAttesterRecord};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -105,10 +105,12 @@ impl<E: EthSpec> AttestationBatch<E> {
 }
 
 impl<E: EthSpec> AttestationQueue<E> {
-    pub fn queue(&self, attestation: IndexedAttestation<E>) {
-        let attester_record = AttesterRecord::from(attestation.clone());
+    /// Returns `Error::PqNotImplemented` for a Pq attestation, which is not queued.
+    pub fn queue(&self, attestation: IndexedAttestation<E>) -> Result<(), Error> {
+        let attester_record = AttesterRecord::try_from(attestation.clone())?;
         let indexed_record = IndexedAttesterRecord::new(attestation, attester_record);
         self.queue.lock().push(indexed_record);
+        Ok(())
     }
 
     pub fn dequeue(&self) -> SimpleBatch<E> {

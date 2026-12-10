@@ -1,6 +1,6 @@
 use crate::config::{Config, DiskConfig};
 use std::io;
-use types::Epoch;
+use types::{AttestationError, Epoch};
 
 #[derive(Debug)]
 pub enum Error {
@@ -14,6 +14,7 @@ pub enum Error {
     DatabasePermissionsError(filesystem::Error),
     SszDecodeError(ssz::DecodeError),
     SszTypesError(ssz_types::Error),
+    AttestationError(AttestationError),
     BincodeError(bincode::Error),
     ArithError(safe_arith::ArithError),
     ChunkIndexOutOfBounds(usize),
@@ -68,6 +69,9 @@ pub enum Error {
     MissingIndexedAttestationIdKey,
     InconsistentAttestationDataRoot,
     MissingKey,
+    /// The attestation is a Pq attestation. Its XMSS signatures fit neither the attester records
+    /// nor the database, so the slasher does not handle it.
+    PqNotImplemented,
 }
 
 #[cfg(feature = "lmdb")]
@@ -130,6 +134,12 @@ impl From<ssz::DecodeError> for Error {
 impl From<ssz_types::Error> for Error {
     fn from(e: ssz_types::Error) -> Self {
         Error::SszTypesError(e)
+    }
+}
+
+impl From<AttestationError> for Error {
+    fn from(e: AttestationError) -> Self {
+        Error::AttestationError(e)
     }
 }
 

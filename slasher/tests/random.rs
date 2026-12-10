@@ -98,7 +98,7 @@ fn random_test(seed: u64, mut db: SlasherDB<E>, test_config: TestConfig) -> Slas
         }
 
         // Supply to slasher
-        slasher.accept_attestation(attestation);
+        slasher.accept_attestation(attestation).unwrap();
 
         // Maybe add a random block too
         if test_config.add_blocks && rng.random_bool(0.1) {

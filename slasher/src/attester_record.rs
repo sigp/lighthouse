@@ -87,21 +87,29 @@ struct IndexedAttestationHeader<E: EthSpec> {
     pub signature: AggregateSignature,
 }
 
-impl<E: EthSpec> From<IndexedAttestation<E>> for AttesterRecord {
-    fn from(indexed_attestation: IndexedAttestation<E>) -> AttesterRecord {
+impl<E: EthSpec> TryFrom<IndexedAttestation<E>> for AttesterRecord {
+    type Error = Error;
+
+    /// Returns `Error::PqNotImplemented` for a Pq attestation, whose XMSS signatures the header
+    /// that is hashed here does not hold.
+    fn try_from(indexed_attestation: IndexedAttestation<E>) -> Result<AttesterRecord, Error> {
+        let signature = indexed_attestation
+            .signature()
+            .map_err(|_| Error::PqNotImplemented)?
+            .clone();
         let attestation_data_hash = indexed_attestation.data().tree_hash_root();
         let attesting_indices =
             VariableList::new(indexed_attestation.attesting_indices_to_vec()).unwrap_or_default();
         let header = IndexedAttestationHeader::<E> {
             attesting_indices,
             data_root: attestation_data_hash,
-            signature: indexed_attestation.signature().clone(),
+            signature,
         };
         let indexed_attestation_hash = header.tree_hash_root();
-        AttesterRecord {
+        Ok(AttesterRecord {
             attestation_data_hash,
             indexed_attestation_hash,
-        }
+        })
     }
 }
 
@@ -121,7 +129,9 @@ mod test {
         for att in data {
             assert_eq!(
                 att.tree_hash_root(),
-                AttesterRecord::from(att).indexed_attestation_hash
+                AttesterRecord::try_from(att)
+                    .unwrap()
+                    .indexed_attestation_hash
             );
         }
     }

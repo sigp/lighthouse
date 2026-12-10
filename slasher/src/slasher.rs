@@ -80,8 +80,10 @@ impl<E: EthSpec> Slasher<E> {
     }
 
     /// Accept an attestation from the network and queue it for processing.
-    pub fn accept_attestation(&self, attestation: IndexedAttestation<E>) {
-        self.attestation_queue.queue(attestation);
+    ///
+    /// Returns `Error::PqNotImplemented` for a Pq attestation, which the slasher does not handle.
+    pub fn accept_attestation(&self, attestation: IndexedAttestation<E>) -> Result<(), Error> {
+        self.attestation_queue.queue(attestation)
     }
 
     /// Accept a block from the network and queue it for processing.

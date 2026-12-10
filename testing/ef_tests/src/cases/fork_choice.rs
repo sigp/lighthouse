@@ -27,6 +27,7 @@ use ssz_types::VariableList;
 use state_processing::VerifySignatures;
 use state_processing::common::{
     attesting_indices_base, attesting_indices_electra, attesting_indices_gloas,
+    attesting_indices_pq,
 };
 use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::per_block_processing::is_valid_indexed_payload_attestation;
@@ -1041,6 +1042,11 @@ impl<E: EthSpec> Tester<E> {
                 attesting_indices_gloas::get_indexed_attestation_from_state(state, att).map_err(
                     |e| Error::InternalError(format!("attestation indexing failed: {e:?}")),
                 )
+            }
+            AttestationRef::Pq(att) => {
+                attesting_indices_pq::get_indexed_attestation_from_state(state, att).map_err(|e| {
+                    Error::InternalError(format!("attestation indexing failed: {e:?}"))
+                })
             }
         }
     }

@@ -308,11 +308,13 @@ mod ssz_static {
     ssz_static_test!(validator, Validator);
     ssz_static_test!(voluntary_exit, VoluntaryExit);
 
+    // From Pq on, attestations carry the XMSS signatures of their attesters.
     #[test]
     fn attestation() {
         SszStaticHandler::<AttestationBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<AttestationElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<AttestationGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<AttestationGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<AttestationPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
@@ -325,14 +327,16 @@ mod ssz_static {
     fn attester_slashing() {
         SszStaticHandler::<AttesterSlashingBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<AttesterSlashingElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<AttesterSlashingGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<AttesterSlashingGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<AttesterSlashingPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
     fn indexed_attestation() {
         SszStaticHandler::<IndexedAttestationBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<IndexedAttestationElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<IndexedAttestationGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<IndexedAttestationGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<IndexedAttestationPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::AttestationStats;
+use crate::{AttestationStats, OpPoolError};
 use bls::AggregateSignature;
 use itertools::Itertools;
 use ssz::{BitList, BitVector, ProgressiveBitList};
@@ -67,7 +67,12 @@ pub struct AttestationDataMap<E: EthSpec> {
 }
 
 impl<E: EthSpec> SplitAttestation<E> {
-    pub fn new(attestation: Attestation<E>, attesting_indices: Vec<u64>) -> Self {
+    /// Returns `OpPoolError::PqNotImplemented` for a Pq attestation, whose XMSS signatures no
+    /// `CompactIndexedAttestation` holds.
+    pub fn new(
+        attestation: Attestation<E>,
+        attesting_indices: Vec<u64>,
+    ) -> Result<Self, OpPoolError> {
         let checkpoint = CheckpointKey {
             source: attestation.data().source,
             target_epoch: attestation.data().target.epoch,
@@ -79,19 +84,19 @@ impl<E: EthSpec> SplitAttestation<E> {
             target_root: attestation.data().target.root,
         };
 
-        let indexed = match attestation.clone() {
+        let indexed = match attestation {
             Attestation::Base(attn) => {
                 CompactIndexedAttestation::Base(CompactIndexedAttestationBase {
                     attesting_indices,
                     aggregation_bits: attn.aggregation_bits,
-                    signature: attestation.signature().clone(),
+                    signature: attn.signature,
                 })
             }
             Attestation::Electra(attn) => {
                 CompactIndexedAttestation::Electra(CompactIndexedAttestationElectra {
                     attesting_indices,
                     aggregation_bits: attn.aggregation_bits,
-                    signature: attestation.signature().clone(),
+                    signature: attn.signature,
                     committee_bits: attn.committee_bits,
                 })
             }
@@ -99,17 +104,18 @@ impl<E: EthSpec> SplitAttestation<E> {
                 CompactIndexedAttestation::Gloas(CompactIndexedAttestationGloas {
                     attesting_indices,
                     aggregation_bits: attn.aggregation_bits,
-                    signature: attestation.signature().clone(),
+                    signature: attn.signature,
                     committee_bits: attn.committee_bits,
                 })
             }
+            Attestation::Pq(_) => return Err(OpPoolError::PqNotImplemented),
         };
 
-        Self {
+        Ok(Self {
             checkpoint,
             data,
             indexed,
-        }
+        })
     }
 
     pub fn as_ref(&self) -> CompactAttestationRef<'_, E> {
@@ -454,12 +460,17 @@ fn progressive_bitlist_extend(
 }
 
 impl<E: EthSpec> AttestationMap<E> {
-    pub fn insert(&mut self, attestation: Attestation<E>, attesting_indices: Vec<u64>) {
+    /// Returns `OpPoolError::PqNotImplemented` for a Pq attestation, which is not stored.
+    pub fn insert(
+        &mut self,
+        attestation: Attestation<E>,
+        attesting_indices: Vec<u64>,
+    ) -> Result<(), OpPoolError> {
         let SplitAttestation {
             checkpoint,
             data,
             indexed,
-        } = SplitAttestation::new(attestation.clone(), attesting_indices);
+        } = SplitAttestation::new(attestation.clone(), attesting_indices)?;
 
         let attestation_map = self.checkpoint_map.entry(checkpoint).or_default();
         let attestations = attestation_map.attestations.entry(data).or_default();
@@ -480,6 +491,8 @@ impl<E: EthSpec> AttestationMap<E> {
         if !aggregated {
             attestations.push(indexed);
         }
+
+        Ok(())
     }
 
     /// Aggregate Electra/Gloas attestations for the same attestation data signed by different

@@ -1840,6 +1840,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         .committee_index()
                         .ok_or(Error::AttestationCommitteeIndexNotSet)?,
                 ),
+            // The naive aggregation pool holds no Pq attestations.
+            AttestationRef::Pq(_) => Err(Error::NaiveAggregationError(
+                NaiveAggregationError::PqNotImplemented,
+            )),
         }
     }
 
@@ -5118,7 +5122,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         continue;
                     }
                 };
-                slasher.accept_attestation(indexed_attestation.clone_as_indexed_attestation());
+                if let Err(e) =
+                    slasher.accept_attestation(indexed_attestation.clone_as_indexed_attestation())
+                {
+                    error!(
+                        purpose = "slasher",
+                        attestation_slot = %attestation.data().slot,
+                        error = ?e,
+                        "Slasher did not accept attestation"
+                    );
+                }
             }
         }
     }
@@ -5960,11 +5973,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let _unagg_import_timer =
                 metrics::start_timer(&metrics::BLOCK_PRODUCTION_UNAGGREGATED_TIMES);
             for attestation in self.naive_aggregation_pool.read().iter() {
-                let import = |attestation: &Attestation<T::EthSpec>| {
+                let import = |attestation: &Attestation<T::EthSpec>| -> Result<(), Error> {
                     let attesting_indices =
                         get_attesting_indices_from_state(&state, attestation.to_ref())?;
                     self.op_pool
-                        .insert_attestation(attestation.clone(), attesting_indices)
+                        .insert_attestation(attestation.clone(), attesting_indices)?;
+                    Ok(())
                 };
                 if let Err(e) = import(attestation) {
                     // Don't stop block production if there's an error, just create a log.
@@ -6159,6 +6173,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         IndexedAttestation::Gloas(slashing.attestation_1),
                         IndexedAttestation::Gloas(slashing.attestation_2),
                     ),
+                    // Pq slashings hold XMSS signatures, which no earlier slashing can.
+                    AttesterSlashing::Pq(_) => {
+                        warn!(
+                            block_slot = %slot,
+                            "Dropping Pq attester slashing in pre-Gloas block production"
+                        );
+                        continue;
+                    }
                 };
                 match (attestation_1.to_electra(), attestation_2.to_electra()) {
                     (Ok(attestation_1), Ok(attestation_2)) => {
@@ -6176,7 +6198,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 match slashing {
                     AttesterSlashing::Base(slashing) => attester_slashings_base.push(slashing),
                     // Post-Electra slashings cannot be included in pre-Electra blocks.
-                    AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => warn!(
+                    AttesterSlashing::Electra(_)
+                    | AttesterSlashing::Gloas(_)
+                    | AttesterSlashing::Pq(_) => warn!(
                         block_slot = %slot,
                         "Dropping post-Electra attester slashing in pre-Electra block production"
                     ),
@@ -6194,6 +6218,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Attestation::Gloas(_) => {
                     return Err(BlockProductionError::InvalidBlockVariant(
                         "Gloas attestation in pre-Gloas block production".to_owned(),
+                    ));
+                }
+                Attestation::Pq(_) => {
+                    return Err(BlockProductionError::InvalidBlockVariant(
+                        "Pq attestation in pre-Gloas block production".to_owned(),
                     ));
                 }
             }

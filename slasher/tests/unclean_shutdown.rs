@@ -49,7 +49,7 @@ fn redb_reopen_after_unclean_shutdown_without_repair() {
     let slasher = Slasher::open(config.clone(), spec.clone()).unwrap();
     copy_and_open_without_repair(&config.database_path);
 
-    slasher.accept_attestation(att1.clone());
+    slasher.accept_attestation(att1.clone()).unwrap();
     slasher.process_queued(current_epoch).unwrap();
     assert!(slasher.get_attester_slashings().is_empty());
     copy_and_open_without_repair(&config.database_path);
@@ -65,7 +65,7 @@ fn redb_reopen_after_unclean_shutdown_without_repair() {
     // `att1` must have been persisted: a conflicting attestation after the restart is slashable.
     config.database_path = reopen_dir.path().into();
     let slasher = Slasher::open(config, spec).unwrap();
-    slasher.accept_attestation(att2.clone());
+    slasher.accept_attestation(att2.clone()).unwrap();
     slasher.process_queued(current_epoch).unwrap();
     assert_eq!(
         slasher.get_attester_slashings(),

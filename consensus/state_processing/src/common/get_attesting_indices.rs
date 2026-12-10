@@ -211,6 +211,58 @@ pub mod attesting_indices_gloas {
     }
 }
 
+pub mod attesting_indices_pq {
+    use crate::common::attesting_indices_electra;
+    use crate::per_block_processing::errors::{AttestationInvalid as Invalid, BlockOperationError};
+    use ssz_types::ProgressiveVariableList;
+    use types::*;
+
+    /// Compute a Pq `IndexedAttestation` given a list of committees.
+    ///
+    /// The signatures of an `AttestationPq` are in the order of the attesters' validator
+    /// indices, so they are those of the indexed attestation unchanged.
+    ///
+    /// Committees must be sorted by ascending order 0..committees_per_slot
+    pub fn get_indexed_attestation<E: EthSpec>(
+        committees: &[BeaconCommittee],
+        attestation: &AttestationPq<E>,
+    ) -> Result<IndexedAttestation<E>, BlockOperationError<Invalid>> {
+        let attesting_indices = attesting_indices_electra::get_attesting_indices::<E, _>(
+            committees,
+            &attestation.aggregation_bits,
+            &attestation.committee_bits,
+        )?;
+
+        Ok(IndexedAttestation::Pq(IndexedAttestationPq {
+            attesting_indices: ProgressiveVariableList::new(attesting_indices)
+                .map_err(BeaconStateError::SszTypesError)?,
+            data: attestation.data.clone(),
+            signature: attestation.signature.clone(),
+        }))
+    }
+
+    pub fn get_indexed_attestation_from_state<E: EthSpec>(
+        beacon_state: &BeaconState<E>,
+        attestation: &AttestationPq<E>,
+    ) -> Result<IndexedAttestation<E>, BlockOperationError<Invalid>> {
+        let committees = beacon_state.get_beacon_committees_at_slot(attestation.data.slot)?;
+        get_indexed_attestation(&committees, attestation)
+    }
+
+    /// Shortcut for getting the attesting indices while fetching the committee from the state's cache.
+    pub fn get_attesting_indices_from_state<E: EthSpec>(
+        state: &BeaconState<E>,
+        att: &AttestationPq<E>,
+    ) -> Result<Vec<u64>, BeaconStateError> {
+        let committees = state.get_beacon_committees_at_slot(att.data.slot)?;
+        attesting_indices_electra::get_attesting_indices::<E, _>(
+            &committees,
+            &att.aggregation_bits,
+            &att.committee_bits,
+        )
+    }
+}
+
 /// Shortcut for getting the attesting indices while fetching the committee from the state's cache.
 pub fn get_attesting_indices_from_state<E: EthSpec>(
     state: &BeaconState<E>,
@@ -229,6 +281,9 @@ pub fn get_attesting_indices_from_state<E: EthSpec>(
         }
         AttestationRef::Gloas(att) => {
             attesting_indices_gloas::get_attesting_indices_from_state::<E>(state, att)
+        }
+        AttestationRef::Pq(att) => {
+            attesting_indices_pq::get_attesting_indices_from_state::<E>(state, att)
         }
     }
 }
