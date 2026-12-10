@@ -4299,6 +4299,8 @@ dependencies = [
  "tracing",
  "tree_hash",
  "types",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -10409,6 +10411,7 @@ dependencies = [
  "types",
  "xmss",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]

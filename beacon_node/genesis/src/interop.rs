@@ -1,9 +1,10 @@
 use crate::common::genesis_deposits;
+use crate::pq::{INTEROP_VRF_TREE_DEPTH, interop_pq_keys};
 use bls::{Keypair, PublicKey, Signature};
 use ethereum_hashing::hash;
 use rayon::prelude::*;
 use ssz::Encode;
-use state_processing::initialize_beacon_state_from_eth1;
+use state_processing::initialize_beacon_state_from_eth1_with_pq_data;
 use types::{BeaconState, ChainSpec, DepositData, EthSpec, ExecutionPayloadHeader, Hash256};
 
 pub const DEFAULT_ETH1_BLOCK_HASH: &[u8] = &[0x42; 32];
@@ -43,6 +44,12 @@ pub struct InteropGenesisBuilder<E: EthSpec> {
 
     /// The execution payload header to embed in the genesis state.
     execution_payload_header: Option<ExecutionPayloadHeader<E>>,
+
+    /// The depth of the populated part of the VRF trees of the validators, if Pq is active
+    /// from genesis.
+    ///
+    /// If `None`, then `INTEROP_VRF_TREE_DEPTH` will be used.
+    vrf_tree_depth: Option<usize>,
 }
 
 impl<E: EthSpec> InteropGenesisBuilder<E> {
@@ -82,6 +89,11 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
         self
     }
 
+    pub fn set_vrf_tree_depth(mut self, vrf_tree_depth: usize) -> Self {
+        self.vrf_tree_depth = Some(vrf_tree_depth);
+        self
+    }
+
     pub fn build_genesis_state(
         self,
         keypairs: &[Keypair],
@@ -89,10 +101,33 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
         eth1_block_hash: Hash256,
         spec: &ChainSpec,
     ) -> Result<BeaconState<E>, String> {
+        let pq_at_genesis = spec.pq_fork_epoch == Some(E::genesis_epoch());
+
         // Generate withdrawal credentials using provided function, or default BLS.
+        //
+        // From Pq on nothing changes BLS withdrawal credentials, so the default is an execution
+        // address if Pq is active from genesis.
         let withdrawal_credentials_fn = self.withdrawal_credentials_fn.unwrap_or_else(|| {
-            Box::new(|_, pubkey, spec| bls_withdrawal_credentials(pubkey, spec))
+            if pq_at_genesis {
+                Box::new(|_, pubkey, spec| eth1_withdrawal_credentials(pubkey, spec))
+            } else {
+                Box::new(|_, pubkey, spec| bls_withdrawal_credentials(pubkey, spec))
+            }
         });
+
+        // If Pq is active from genesis, each validator registers the XMSS public key and the
+        // VRF root derived from its BLS secret key.
+        let pq_data = if pq_at_genesis {
+            interop_pq_keys(
+                keypairs,
+                self.vrf_tree_depth.unwrap_or(INTEROP_VRF_TREE_DEPTH),
+            )
+            .iter()
+            .map(|keys| keys.pq_data())
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
 
         let withdrawal_credentials = keypairs
             .iter()
@@ -130,11 +165,12 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
             })
             .collect::<Vec<_>>();
 
-        let mut state = initialize_beacon_state_from_eth1(
+        let mut state = initialize_beacon_state_from_eth1_with_pq_data(
             eth1_block_hash,
             eth1_timestamp,
             genesis_deposits(datas, spec)?,
             self.execution_payload_header,
+            &pq_data,
             spec,
         )
         .map_err(|e| format!("Unable to initialize genesis state: {:?}", e))?;
@@ -352,6 +388,94 @@ mod test {
         let expected = tree_hash::mix_in_active_fields(&container_root, active_fields);
 
         assert_eq!(derived_root, expected);
+    }
+
+    #[test]
+    fn pq_interop_state() {
+        use state_processing::{GloasVerificationContext, per_slot_processing};
+        use types::{Epoch, Slot};
+
+        let validator_count = 16;
+        let spec = &types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
+        let keypairs = generate_deterministic_keypairs(validator_count);
+
+        let mut state = InteropGenesisBuilder::<TestEthSpec>::new()
+            .set_vrf_tree_depth(6)
+            .build_genesis_state(
+                &keypairs,
+                42,
+                Hash256::from_slice(DEFAULT_ETH1_BLOCK_HASH),
+                spec,
+            )
+            .expect("should build state");
+        assert!(state.as_pq().is_ok());
+
+        // Every validator registered its keys and is in the attesting set, with an execution
+        // withdrawal address.
+        let keys = interop_pq_keys(&keypairs, 6);
+        state.build_caches(spec).unwrap();
+        assert_eq!(
+            state.validator_pq_registrations().unwrap().len(),
+            validator_count
+        );
+        assert_eq!(state.attester_records().unwrap().len(), validator_count);
+        for (index, keys) in keys.iter().enumerate() {
+            assert_eq!(
+                state.get_validator_xmss_pubkey(index).unwrap(),
+                keys.xmss_pubkey()
+            );
+            assert_eq!(
+                state.get_validator_vrf_root(index).unwrap(),
+                keys.vrf_root()
+            );
+            assert!(
+                state
+                    .get_validator(index)
+                    .unwrap()
+                    .has_execution_withdrawal_credential(spec)
+            );
+        }
+        assert_eq!(
+            state
+                .get_active_validator_indices(Epoch::new(0), spec)
+                .unwrap(),
+            (0..validator_count).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            state.get_total_active_balance().unwrap(),
+            validator_count as u64 * spec.max_effective_balance
+        );
+
+        // Proposers and payload timeliness committees are drawn from the validators.
+        let slots_per_epoch = TestEthSpec::slots_per_epoch();
+        for slot in (0..slots_per_epoch).map(Slot::new) {
+            assert!(state.get_beacon_proposer_index(slot, spec).unwrap() < validator_count);
+            let ptc = state.get_ptc(slot, spec).unwrap();
+            assert_eq!(ptc.0.len(), TestEthSpec::ptc_size_pq());
+            assert!(ptc.0.iter().all(|&index| index < validator_count));
+        }
+
+        // The state advances through empty epochs, and the attesting set stays.
+        for _ in 0..3 * slots_per_epoch {
+            per_slot_processing(
+                &mut state,
+                None,
+                GloasVerificationContext::FullVerification,
+                spec,
+            )
+            .unwrap();
+        }
+        assert_eq!(state.current_epoch(), Epoch::new(3));
+        assert_eq!(state.attester_records().unwrap().len(), validator_count);
+        assert_eq!(
+            state
+                .get_active_validator_indices(Epoch::new(3), spec)
+                .unwrap()
+                .len(),
+            validator_count
+        );
+        let proposer = state.get_beacon_proposer_index(state.slot(), spec).unwrap();
+        assert!(proposer < validator_count);
     }
 
     #[test]

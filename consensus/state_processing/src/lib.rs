@@ -35,7 +35,8 @@ pub use all_caches::AllCaches;
 pub use block_replayer::{BlockReplayError, BlockReplayer};
 pub use consensus_context::{ConsensusContext, ContextError};
 pub use genesis::{
-    eth2_genesis_time, initialize_beacon_state_from_eth1, is_valid_genesis_state,
+    eth2_genesis_time, initialize_beacon_state_from_eth1,
+    initialize_beacon_state_from_eth1_with_pq_data, initialize_pq_genesis, is_valid_genesis_state,
     process_activations,
 };
 pub use per_block_processing::{
