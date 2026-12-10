@@ -178,11 +178,10 @@ fn merkle_root(mut nodes: Vec<Hash256>, mut index: usize, branch: &mut Vec<Hash2
             branch.push(*sibling);
         }
         nodes = nodes
-            .chunks_exact(2)
-            .filter_map(|pair| match pair {
-                [left, right] => Some(hash_vrf_nodes(left, right)),
-                _ => None,
-            })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[left, right]| hash_vrf_nodes(left, right))
             .collect();
         index /= 2;
     }

@@ -195,7 +195,7 @@ fn block_header_and_signature<E: EthSpec>(
     block: &SignedBlindedBeaconBlock<E>,
 ) -> Result<api_types::BlockHeaderAndSignature, Rejection> {
     let signature = match (block.signature_pq(), block.signature()) {
-        (Ok(signature), _) => api_types::BlockSignatureBytes::Xmss(signature.clone()),
+        (Ok(signature), _) => api_types::BlockSignatureBytes::Xmss(Box::new(signature.clone())),
         (_, Ok(signature)) => api_types::BlockSignatureBytes::from(signature.clone()),
         (Err(_), Err(e)) => {
             return Err(warp_utils::reject::custom_server_error(format!(

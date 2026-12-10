@@ -23,9 +23,11 @@ struct Dirs {
 /// if `with_pq_keystore`.
 fn dirs(with_pq_keystore: bool) -> Dirs {
     let root = tempfile::tempdir().unwrap();
-    let mut config = Config::default();
-    config.validator_dir = root.path().join("validators");
-    config.secrets_dir = root.path().join("secrets");
+    let config = Config {
+        validator_dir: root.path().join("validators"),
+        secrets_dir: root.path().join("secrets"),
+        ..Default::default()
+    };
     fs::create_dir_all(&config.validator_dir).unwrap();
     fs::create_dir_all(&config.secrets_dir).unwrap();
     if with_pq_keystore {

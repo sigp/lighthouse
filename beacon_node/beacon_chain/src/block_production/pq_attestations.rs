@@ -49,6 +49,11 @@ struct Group<'a> {
     signatures: BTreeMap<u64, (u64, &'a XmssSignature)>,
 }
 
+/// The key that orders the `AttestationData` of the pool: (priority, slot, more attesters first,
+/// data root). The slot comes before the number of attesters, which only orders the data of one
+/// slot.
+type DataRank = (u8, Slot, Reverse<usize>, Hash256);
+
 /// Returns the attestations to include in a block on `state`, built from the single
 /// attestations of `pool`.
 ///
@@ -152,9 +157,7 @@ fn rewarded_single_attestations<'a, E: EthSpec>(
     // The slot of the parent block, which the head flag of an attestation depends on.
     let parent_slot = state.latest_execution_payload_bid()?.slot;
 
-    // The order of the data: (priority, slot, more attesters first, data root). The slot comes
-    // before the number of attesters, which only orders the data of one slot.
-    let mut ranked: Vec<((u8, Slot, Reverse<usize>, Hash256), Vec<Candidate<'a>>)> = Vec::new();
+    let mut ranked: Vec<(DataRank, Vec<Candidate<'a>>)> = Vec::new();
 
     for pooled_attestation in pool.iter() {
         let data = &pooled_attestation.data;

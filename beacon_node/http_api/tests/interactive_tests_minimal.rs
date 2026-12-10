@@ -138,7 +138,7 @@ async fn pq_validator_endpoints() {
         assert_eq!(header.root, block_root);
         assert_eq!(
             header.header.signature,
-            BlockSignatureBytes::Xmss(signed_block.signature_pq().unwrap().clone())
+            BlockSignatureBytes::Xmss(Box::new(signed_block.signature_pq().unwrap().clone()))
         );
 
         // The envelope is published with the XMSS signature of the proposer, which built the
