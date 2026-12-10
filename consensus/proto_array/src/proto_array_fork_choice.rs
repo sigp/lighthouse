@@ -1124,6 +1124,7 @@ impl ProtoArrayForkChoice {
         block_root: &Hash256,
         parent_payload_status: PayloadStatus,
         current_slot: Slot,
+        spec: &ChainSpec,
     ) -> Result<bool, String> {
         let block_index = self
             .proto_array
@@ -1141,7 +1142,7 @@ impl ProtoArrayForkChoice {
             payload_status: parent_payload_status,
         };
         self.proto_array
-            .should_build_on_full::<E>(&fc_node, proto_node, current_slot)
+            .should_build_on_full::<E>(&fc_node, proto_node, current_slot, spec)
             .map_err(|e| format!("{e:?}"))
     }
 
@@ -1153,6 +1154,7 @@ impl ProtoArrayForkChoice {
         block_root: &Hash256,
         current_slot: Slot,
         proposer_boost_root: Hash256,
+        spec: &ChainSpec,
     ) -> Result<bool, String> {
         let block_index = self
             .proto_array
@@ -1174,7 +1176,13 @@ impl ProtoArrayForkChoice {
             },
         };
         self.proto_array
-            .should_extend_payload::<E>(&fc_node, proto_node, current_slot, proposer_boost_root)
+            .should_extend_payload::<E>(
+                &fc_node,
+                proto_node,
+                current_slot,
+                proposer_boost_root,
+                spec,
+            )
             .map_err(|e| format!("{e:?}"))
     }
 
@@ -1223,9 +1231,13 @@ impl ProtoArrayForkChoice {
     /// for `block_root` was timely. Ignores whether this node received the payload itself.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_payload_timely<E: EthSpec>(&self, block_root: &Hash256) -> bool {
+    pub fn ptc_votes_payload_timely<E: EthSpec>(
+        &self,
+        block_root: &Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
         self.get_proto_node(block_root)
-            .and_then(|node| node.ptc_votes_timeliness::<E>(true).ok())
+            .and_then(|node| node.ptc_votes_timeliness::<E>(true, spec).ok())
             .unwrap_or(false)
     }
 
@@ -1233,9 +1245,13 @@ impl ProtoArrayForkChoice {
     /// the blob data for `block_root` was available. Ignores this node's own availability view.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_data_available<E: EthSpec>(&self, block_root: &Hash256) -> bool {
+    pub fn ptc_votes_data_available<E: EthSpec>(
+        &self,
+        block_root: &Hash256,
+        spec: &ChainSpec,
+    ) -> bool {
         self.get_proto_node(block_root)
-            .and_then(|node| node.ptc_votes_data_availability::<E>(true).ok())
+            .and_then(|node| node.ptc_votes_data_availability::<E>(true, spec).ok())
             .unwrap_or(false)
     }
 
