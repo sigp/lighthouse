@@ -81,6 +81,13 @@ type_name!(BuilderDepositRequest);
 type_name!(BuilderExitRequest);
 type_name!(BuilderPendingPayment);
 type_name!(BuilderPendingWithdrawal);
+type_name!(BuilderPqRegistration, "BuilderPQRegistration");
+type_name!(BuilderPqRegistrationRequest, "BuilderPQRegistrationRequest");
+type_name!(ValidatorPqRegistration, "ValidatorPQRegistration");
+type_name!(
+    ValidatorPqRegistrationRequest,
+    "ValidatorPQRegistrationRequest"
+);
 type_name!(WithdrawalRequest);
 type_name_generic!(ExecutionPayload);
 type_name_generic!(ExecutionPayloadBellatrix, "ExecutionPayload");
@@ -98,13 +105,10 @@ type_name_generic!(ExecutionPayloadHeaderDeneb, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadHeaderElectra, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadHeaderFulu, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadBid);
-type_name_generic!(ExecutionPayloadBidGloas, "ExecutionPayloadBid");
-type_name_generic!(ExecutionPayloadBidHeze, "ExecutionPayloadBid");
 type_name_generic!(SignedExecutionPayloadBid);
-type_name_generic!(SignedExecutionPayloadBidGloas, "SignedExecutionPayloadBid");
-type_name_generic!(SignedExecutionPayloadBidHeze, "SignedExecutionPayloadBid");
 type_name_generic!(ExecutionRequestsElectra, "ExecutionRequests");
 type_name_generic!(ExecutionRequestsGloas, "ExecutionRequests");
+type_name_generic!(ExecutionRequestsHeze, "ExecutionRequests");
 type_name_generic!(ExecutionPayloadEnvelope);
 type_name_generic!(SignedExecutionPayloadEnvelope);
 type_name_generic!(BlindedPayload, "ExecutionPayloadHeader");

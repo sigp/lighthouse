@@ -195,7 +195,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         if state.fork_name_unchecked().gloas_enabled() {
             withdrawals::gloas::process_withdrawals::<E>(state, spec)?;
             let signed_bid = block.body().signed_execution_payload_bid()?;
-            parent_slot = Some(state.latest_execution_payload_bid()?.slot());
+            parent_slot = Some(state.latest_execution_payload_bid()?.slot);
             process_execution_payload_bid(state, signed_bid, verify_signatures, spec)?;
         } else {
             if state.fork_name_unchecked().capella_enabled() {
@@ -567,12 +567,12 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     let bid_parent_block_hash = block
         .body()
         .signed_execution_payload_bid()?
-        .message()
-        .parent_block_hash();
+        .message
+        .parent_block_hash;
     let parent_bid = state.latest_execution_payload_bid()?;
     let requests = block.body().parent_execution_requests()?;
 
-    if bid_parent_block_hash != parent_bid.block_hash() {
+    if bid_parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
         block_verify!(
             *requests == ExecutionRequestsGloas::default(),
@@ -584,14 +584,14 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     // Parent was FULL -- verify the bid commitment and apply the payload
     let requests_root = requests.tree_hash_root();
     block_verify!(
-        requests_root == parent_bid.execution_requests_root(),
+        requests_root == parent_bid.execution_requests_root,
         BlockProcessingError::ExecutionRequestsRootMismatch {
-            expected: parent_bid.execution_requests_root(),
+            expected: parent_bid.execution_requests_root,
             found: requests_root,
         }
     );
 
-    apply_parent_execution_payload(state, requests, spec)
+    apply_parent_execution_payload(state, ExecutionRequestsRef::Gloas(requests), spec)
 }
 
 /// Apply the parent execution payload's deferred effects to the state.
@@ -602,15 +602,15 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 /// 3. Updates `execution_payload_availability` and `latest_block_hash`
 pub fn apply_parent_execution_payload<E: EthSpec>(
     state: &mut BeaconState<E>,
-    requests: &ExecutionRequestsGloas<E>,
+    requests: ExecutionRequestsRef<'_, E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
     let parent_bid = state.latest_execution_payload_bid()?;
-    let parent_slot = parent_bid.slot();
-    let parent_value = parent_bid.value();
-    let parent_fee_recipient = parent_bid.fee_recipient();
-    let parent_builder_index = parent_bid.builder_index();
-    let parent_block_hash = parent_bid.block_hash();
+    let parent_slot = parent_bid.slot;
+    let parent_value = parent_bid.value;
+    let parent_fee_recipient = parent_bid.fee_recipient;
+    let parent_builder_index = parent_bid.builder_index;
+    let parent_block_hash = parent_bid.block_hash;
     let parent_epoch = parent_slot.epoch(E::slots_per_epoch());
 
     verify_execution_request_list_lengths(requests)?;
@@ -640,11 +640,32 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     }
 
     // Process execution requests from the parent's payload
-    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
-    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
-    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
-    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
-    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    process_operations::process_deposit_requests(state, requests.deposits_gloas()?, spec)?;
+    process_operations::process_withdrawal_requests(state, requests.withdrawals_gloas()?, spec)?;
+    process_operations::process_consolidation_requests(
+        state,
+        requests.consolidations_gloas()?,
+        spec,
+    )?;
+    process_operations::process_builder_deposit_requests(
+        state,
+        requests.builder_deposits()?,
+        spec,
+    )?;
+    process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
+    // [New in Heze:EIP8483]
+    if let ExecutionRequestsRef::Heze(requests) = requests {
+        process_operations::process_validator_pq_registration_requests(
+            state,
+            &requests.validator_pq_registrations,
+            spec,
+        )?;
+        process_operations::process_builder_pq_registration_requests(
+            state,
+            &requests.builder_pq_registrations,
+            spec,
+        )?;
+    }
 
     // Update execution payload availability for the parent slot
     let availability_index = parent_slot
@@ -664,30 +685,43 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
 /// Deposit requests are deliberately unbounded (see the `deposit_requests_greater_than_electra_max`
 /// spec test).
 pub fn verify_execution_request_list_lengths<E: EthSpec>(
-    requests: &ExecutionRequestsGloas<E>,
+    requests: ExecutionRequestsRef<'_, E>,
 ) -> Result<(), BlockProcessingError> {
-    let checks = [
+    let mut checks = vec![
         (
             "withdrawal_requests",
-            requests.withdrawals.len(),
+            requests.withdrawals_gloas()?.len(),
             E::MaxWithdrawalRequestsPerPayload::to_usize(),
         ),
         (
             "consolidation_requests",
-            requests.consolidations.len(),
+            requests.consolidations_gloas()?.len(),
             E::MaxConsolidationRequestsPerPayload::to_usize(),
         ),
         (
             "builder_deposit_requests",
-            requests.builder_deposits.len(),
+            requests.builder_deposits()?.len(),
             E::MaxBuilderDepositRequestsPerPayload::to_usize(),
         ),
         (
             "builder_exit_requests",
-            requests.builder_exits.len(),
+            requests.builder_exits()?.len(),
             E::MaxBuilderExitRequestsPerPayload::to_usize(),
         ),
     ];
+    // [New in Heze:EIP8483]
+    if let ExecutionRequestsRef::Heze(requests) = requests {
+        checks.push((
+            "validator_pq_registration_requests",
+            requests.validator_pq_registrations.len(),
+            E::MaxValidatorPqRegistrationRequestsPerPayload::to_usize(),
+        ));
+        checks.push((
+            "builder_pq_registration_requests",
+            requests.builder_pq_registrations.len(),
+            E::MaxBuilderPqRegistrationRequestsPerPayload::to_usize(),
+        ));
+    }
     for (kind, length, max) in checks {
         block_verify!(
             length <= max,
@@ -727,14 +761,14 @@ pub fn settle_builder_payment<E: EthSpec>(
 
 pub fn process_execution_payload_bid<E: EthSpec>(
     state: &mut BeaconState<E>,
-    signed_bid: SignedExecutionPayloadBidRef<E>,
+    signed_bid: &SignedExecutionPayloadBid<E>,
     verify_signatures: VerifySignatures,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
     // Verify the bid signature
-    let bid = signed_bid.message();
-    let amount = bid.value();
-    let builder_index = bid.builder_index();
+    let bid = &signed_bid.message;
+    let amount = bid.value;
+    let builder_index = bid.builder_index;
 
     // For self-builds, amount must be zero regardless of withdrawal credential prefix
     if builder_index == BUILDER_INDEX_SELF_BUILD {
@@ -743,7 +777,7 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             ExecutionPayloadBidInvalid::SelfBuildNonZeroAmount.into()
         );
         block_verify!(
-            signed_bid.signature().is_infinity(),
+            signed_bid.signature.is_infinity(),
             ExecutionPayloadBidInvalid::BadSignature.into()
         );
     } else {
@@ -796,19 +830,19 @@ pub fn process_execution_payload_bid<E: EthSpec>(
     // Verify commitments are under limit
     let max_blobs_per_block = spec.max_blobs_per_block(state.current_epoch()) as usize;
     block_verify!(
-        bid.blob_kzg_commitments().len() <= max_blobs_per_block,
+        bid.blob_kzg_commitments.len() <= max_blobs_per_block,
         ExecutionPayloadBidInvalid::ExcessBlobCommitments {
             max: max_blobs_per_block,
-            bid: bid.blob_kzg_commitments().len(),
+            bid: bid.blob_kzg_commitments.len(),
         }
         .into()
     );
 
     // Verify that the bid is for the current slot
     block_verify!(
-        bid.slot() == state.slot(),
+        bid.slot == state.slot(),
         ExecutionPayloadBidInvalid::SlotMismatch {
-            bid_slot: bid.slot(),
+            bid_slot: bid.slot,
             state_slot: state.slot(),
         }
         .into()
@@ -817,39 +851,39 @@ pub fn process_execution_payload_bid<E: EthSpec>(
     // Verify that the bid is for the right parent block
     let latest_block_hash = state.latest_block_hash()?;
     block_verify!(
-        bid.parent_block_hash() == *latest_block_hash,
+        bid.parent_block_hash == *latest_block_hash,
         ExecutionPayloadBidInvalid::ParentBlockHashMismatch {
             state_block_hash: *latest_block_hash,
-            bid_parent_hash: bid.parent_block_hash(),
+            bid_parent_hash: bid.parent_block_hash,
         }
         .into()
     );
 
     // Verify that the bid's block hash differs from its parent block hash
     block_verify!(
-        bid.block_hash() != bid.parent_block_hash(),
+        bid.block_hash != bid.parent_block_hash,
         ExecutionPayloadBidInvalid::BlockHashEqualsParentBlockHash {
-            block_hash: bid.block_hash(),
+            block_hash: bid.block_hash,
         }
         .into()
     );
 
     let expected_parent_root = *state.get_block_root(state.slot().safe_sub(1)?)?;
     block_verify!(
-        bid.parent_block_root() == expected_parent_root,
+        bid.parent_block_root == expected_parent_root,
         ExecutionPayloadBidInvalid::ParentBlockRootMismatch {
             block_parent_root: expected_parent_root,
-            bid_parent_root: bid.parent_block_root(),
+            bid_parent_root: bid.parent_block_root,
         }
         .into()
     );
 
     let expected_randao = *state.get_randao_mix(state.current_epoch())?;
     block_verify!(
-        bid.prev_randao() == expected_randao,
+        bid.prev_randao == expected_randao,
         ExecutionPayloadBidInvalid::PrevRandaoMismatch {
             expected: expected_randao,
-            bid: bid.prev_randao(),
+            bid: bid.prev_randao,
         }
         .into()
     );
@@ -860,18 +894,15 @@ pub fn process_execution_payload_bid<E: EthSpec>(
         let pending_payment = BuilderPendingPayment {
             weight: 0,
             withdrawal: BuilderPendingWithdrawal {
-                fee_recipient: bid.fee_recipient(),
+                fee_recipient: bid.fee_recipient,
                 amount,
                 builder_index,
             },
             proposer_index,
         };
 
-        let payment_index = E::SlotsPerEpoch::to_usize().safe_add(
-            bid.slot()
-                .as_usize()
-                .safe_rem(E::SlotsPerEpoch::to_usize())?,
-        )?;
+        let payment_index = E::SlotsPerEpoch::to_usize()
+            .safe_add(bid.slot.as_usize().safe_rem(E::SlotsPerEpoch::to_usize())?)?;
 
         *state
             .builder_pending_payments_mut()?
@@ -881,19 +912,8 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             ))? = pending_payment;
     }
 
-    // Cache the execution bid (the bid's fork must match the state's fork)
-    match (state.latest_execution_payload_bid_mut()?, bid) {
-        (ExecutionPayloadBidRefMut::Gloas(bid_mut), ExecutionPayloadBidRef::Gloas(cached)) => {
-            *bid_mut = cached.clone();
-        }
-        (ExecutionPayloadBidRefMut::Heze(bid_mut), ExecutionPayloadBidRef::Heze(cached)) => {
-            *bid_mut = cached.clone();
-        }
-        (ExecutionPayloadBidRefMut::Gloas(_), ExecutionPayloadBidRef::Heze(_))
-        | (ExecutionPayloadBidRefMut::Heze(_), ExecutionPayloadBidRef::Gloas(_)) => {
-            return Err(BlockProcessingError::IncorrectStateType);
-        }
-    }
+    // Cache the execution bid
+    *state.latest_execution_payload_bid_mut()? = bid.clone();
 
     Ok(())
 }

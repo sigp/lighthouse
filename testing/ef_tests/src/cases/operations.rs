@@ -10,7 +10,9 @@ use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::epoch_cache::initialize_epoch_cache;
 use state_processing::per_block_processing::process_operations::{
     process_builder_deposit_requests, process_builder_exit_requests,
-    process_consolidation_requests, process_deposit_requests, process_withdrawal_requests,
+    process_builder_pq_registration_requests, process_consolidation_requests,
+    process_deposit_requests, process_validator_pq_registration_requests,
+    process_withdrawal_requests,
 };
 use state_processing::{
     ConsensusContext,
@@ -31,10 +33,11 @@ use std::fmt::Debug;
 use types::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconBlockBodyBellatrix,
     BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
-    BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest, ConsolidationRequest,
-    Deposit, DepositRequest, ExecutionPayload, ForkVersionDecode, FullPayload, PayloadAttestation,
-    ProposerSlashing, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate, WithdrawalRequest,
+    BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest,
+    BuilderPqRegistrationRequest, ConsolidationRequest, Deposit, DepositRequest, ExecutionPayload,
+    ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashing,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedVoluntaryExit, SyncAggregate, ValidatorPqRegistrationRequest, WithdrawalRequest,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -64,7 +67,7 @@ pub struct VoluntaryExitChurn {
 }
 
 /// Newtype for testing execution payload bids.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ExecutionPayloadBidBlock<E: EthSpec> {
     signed_bid: SignedExecutionPayloadBid<E>,
 }
@@ -133,7 +136,7 @@ impl<E: EthSpec> Operation<E> for Attestation<E> {
         initialize_progressive_balances_cache(state, spec)?;
         let mut ctxt = ConsensusContext::new(state.slot());
         if state.fork_name_unchecked().gloas_enabled() {
-            let parent_slot = Some(state.latest_execution_payload_bid()?.slot());
+            let parent_slot = Some(state.latest_execution_payload_bid()?.slot);
             gloas::process_attestation(
                 state,
                 self.to_ref(),
@@ -551,11 +554,8 @@ impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlock<E> {
         fork_name.gloas_enabled()
     }
 
-    fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        ssz_decode_file_with(path, |bytes| {
-            SignedExecutionPayloadBid::from_ssz_bytes_by_fork(bytes, fork_name)
-        })
-        .map(|signed_bid| ExecutionPayloadBidBlock { signed_bid })
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path).map(|signed_bid| ExecutionPayloadBidBlock { signed_bid })
     }
 
     fn apply_to(
@@ -564,12 +564,7 @@ impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlock<E> {
         spec: &ChainSpec,
         _: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
-        process_execution_payload_bid(
-            state,
-            self.signed_bid.to_ref(),
-            VerifySignatures::True,
-            spec,
-        )?;
+        process_execution_payload_bid(state, &self.signed_bid, VerifySignatures::True, spec)?;
         Ok(())
     }
 }
@@ -810,6 +805,57 @@ impl<E: EthSpec> Operation<E> for BuilderExitRequest {
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         process_builder_exit_requests(state, std::slice::from_ref(self), spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for ValidatorPqRegistrationRequest {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "validator_pq_registration_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.heze_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        state.update_pubkey_cache()?;
+        process_validator_pq_registration_requests(state, std::slice::from_ref(self), spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for BuilderPqRegistrationRequest {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "builder_pq_registration_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.heze_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        process_builder_pq_registration_requests(state, std::slice::from_ref(self), spec)
     }
 }
 

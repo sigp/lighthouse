@@ -7,8 +7,8 @@ use strum::EnumString;
 use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
-    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ProgressiveTransactions,
-    RequestType,
+    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsHeze,
+    ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -578,7 +578,7 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
 /// Parse an EIP-7685 `JsonExecutionRequests` list using the request types for the fork.
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
-/// Builder requests are only valid from Gloas onwards.
+/// Builder requests are only valid from Gloas onwards, and PQ registration requests from Heze.
 fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
@@ -589,7 +589,9 @@ fn parse_execution_requests<E: EthSpec>(
         })
     }
 
-    let mut requests = if fork_name.gloas_enabled() {
+    let mut requests = if fork_name.heze_enabled() {
+        ExecutionRequests::Heze(ExecutionRequestsHeze::<E>::default())
+    } else if fork_name.gloas_enabled() {
         ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
     } else {
         ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default())
@@ -629,7 +631,10 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit | RequestType::BuilderExit => {
+                RequestType::BuilderDeposit
+                | RequestType::BuilderExit
+                | RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
@@ -649,6 +654,32 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::BuilderExit => {
                     requests.builder_exits = decode(request_bytes, current_prefix)?;
                 }
+                RequestType::ValidatorPqRegistration | RequestType::BuilderPqRegistration => {
+                    return Err(RequestsError::VariantMismatch);
+                }
+            },
+            ExecutionRequests::Heze(requests) => match current_prefix {
+                RequestType::Deposit => {
+                    requests.deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::Withdrawal => {
+                    requests.withdrawals = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::Consolidation => {
+                    requests.consolidations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderExit => {
+                    requests.builder_exits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::ValidatorPqRegistration => {
+                    requests.validator_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderPqRegistration => {
+                    requests.builder_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
             },
         }
     }
@@ -662,7 +693,9 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsElectra<E> 
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Electra)? {
             ExecutionRequests::Electra(requests) => Ok(requests),
-            ExecutionRequests::Gloas(_) => Err(RequestsError::VariantMismatch),
+            ExecutionRequests::Gloas(_) | ExecutionRequests::Heze(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
         }
     }
 }
@@ -673,7 +706,22 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsGloas<E> {
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Gloas)? {
             ExecutionRequests::Gloas(requests) => Ok(requests),
-            ExecutionRequests::Electra(_) => Err(RequestsError::VariantMismatch),
+            ExecutionRequests::Electra(_) | ExecutionRequests::Heze(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsHeze<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::Heze)? {
+            ExecutionRequests::Heze(requests) => Ok(requests),
+            ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
         }
     }
 }
@@ -875,7 +923,7 @@ impl<'a> From<&'a JsonWithdrawal> for EncodableJsonWithdrawal<'a> {
 }
 
 #[superstruct(
-    variants(V1, V2, V3, V4, V5),
+    variants(V1, V2, V3, V4),
     variant_attributes(
         derive(Debug, Clone, PartialEq, Serialize, Deserialize),
         serde(rename_all = "camelCase")
@@ -891,19 +939,16 @@ pub struct JsonPayloadAttributes {
     pub prev_randao: Hash256,
     #[serde(with = "serde_utils::address_hex")]
     pub suggested_fee_recipient: Address,
-    #[superstruct(only(V2, V3, V4, V5))]
+    #[superstruct(only(V2, V3, V4))]
     pub withdrawals: Vec<JsonWithdrawal>,
-    #[superstruct(only(V3, V4, V5))]
+    #[superstruct(only(V3, V4))]
     pub parent_beacon_block_root: Hash256,
-    #[superstruct(only(V4, V5))]
+    #[superstruct(only(V4))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub slot_number: u64,
-    #[superstruct(only(V4, V5))]
+    #[superstruct(only(V4))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub target_gas_limit: u64,
-    #[superstruct(only(V5))]
-    #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
-    pub inclusion_list_transactions: ProgressiveTransactions,
 }
 
 impl From<PayloadAttributes> for JsonPayloadAttributes {
@@ -935,16 +980,6 @@ impl From<PayloadAttributes> for JsonPayloadAttributes {
                 parent_beacon_block_root: pa.parent_beacon_block_root,
                 slot_number: pa.slot_number,
                 target_gas_limit: pa.target_gas_limit,
-            }),
-            PayloadAttributes::V5(pa) => Self::V5(JsonPayloadAttributesV5 {
-                timestamp: pa.timestamp,
-                prev_randao: pa.prev_randao,
-                suggested_fee_recipient: pa.suggested_fee_recipient,
-                withdrawals: pa.withdrawals.into_iter().map(Into::into).collect(),
-                parent_beacon_block_root: pa.parent_beacon_block_root,
-                slot_number: pa.slot_number,
-                target_gas_limit: pa.target_gas_limit,
-                inclusion_list_transactions: pa.inclusion_list_transactions,
             }),
         }
     }
@@ -979,16 +1014,6 @@ impl From<JsonPayloadAttributes> for PayloadAttributes {
                 parent_beacon_block_root: jpa.parent_beacon_block_root,
                 slot_number: jpa.slot_number,
                 target_gas_limit: jpa.target_gas_limit,
-            }),
-            JsonPayloadAttributes::V5(jpa) => Self::V5(PayloadAttributesV5 {
-                timestamp: jpa.timestamp,
-                prev_randao: jpa.prev_randao,
-                suggested_fee_recipient: jpa.suggested_fee_recipient,
-                withdrawals: jpa.withdrawals.into_iter().map(Into::into).collect(),
-                parent_beacon_block_root: jpa.parent_beacon_block_root,
-                slot_number: jpa.slot_number,
-                target_gas_limit: jpa.target_gas_limit,
-                inclusion_list_transactions: jpa.inclusion_list_transactions,
             }),
         }
     }
@@ -1173,15 +1198,6 @@ pub struct JsonPayloadStatusV1 {
     pub validation_error: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JsonPayloadStatusV2 {
-    pub status: JsonPayloadStatusV1Status,
-    pub latest_valid_hash: Option<ExecutionBlockHash>,
-    pub validation_error: Option<String>,
-    pub inclusion_list_satisfied: Option<bool>,
-}
-
 impl From<PayloadStatusV1Status> for JsonPayloadStatusV1Status {
     fn from(e: PayloadStatusV1Status) -> Self {
         match e {
@@ -1212,33 +1228,12 @@ impl From<PayloadStatusV1> for JsonPayloadStatusV1 {
             status,
             latest_valid_hash,
             validation_error,
-            // Deliberately dropped because the V1 wire format cannot carry it.
-            inclusion_list_satisfied: _,
         } = p;
 
         Self {
             status: status.into(),
             latest_valid_hash,
             validation_error,
-        }
-    }
-}
-
-impl From<PayloadStatusV2> for JsonPayloadStatusV2 {
-    fn from(p: PayloadStatusV2) -> Self {
-        // Use this verbose deconstruction pattern to ensure no field is left unused.
-        let PayloadStatusV2 {
-            status,
-            latest_valid_hash,
-            validation_error,
-            inclusion_list_satisfied,
-        } = p;
-
-        Self {
-            status: status.into(),
-            latest_valid_hash,
-            validation_error,
-            inclusion_list_satisfied,
         }
     }
 }
@@ -1256,36 +1251,8 @@ impl From<JsonPayloadStatusV1> for PayloadStatusV1 {
             status: status.into(),
             latest_valid_hash,
             validation_error,
-            // The V1 wire format carries no inclusion list information.
-            inclusion_list_satisfied: None,
         }
     }
-}
-
-impl From<JsonPayloadStatusV2> for PayloadStatusV2 {
-    fn from(j: JsonPayloadStatusV2) -> Self {
-        // Use this verbose deconstruction pattern to ensure no field is left unused.
-        let JsonPayloadStatusV2 {
-            status,
-            latest_valid_hash,
-            validation_error,
-            inclusion_list_satisfied,
-        } = j;
-
-        Self {
-            status: status.into(),
-            latest_valid_hash,
-            validation_error,
-            inclusion_list_satisfied,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JsonForkchoiceUpdatedV2Response {
-    pub payload_status: JsonPayloadStatusV2,
-    pub payload_id: Option<TransparentJsonPayloadId>,
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
@@ -1299,21 +1266,6 @@ impl From<JsonForkchoiceUpdatedV1Response> for ForkchoiceUpdatedResponse {
     fn from(j: JsonForkchoiceUpdatedV1Response) -> Self {
         // Use this verbose deconstruction pattern to ensure no field is left unused.
         let JsonForkchoiceUpdatedV1Response {
-            payload_status: status,
-            payload_id,
-        } = j;
-
-        Self {
-            payload_status: status.into(),
-            payload_id: payload_id.map(Into::into),
-        }
-    }
-}
-
-impl From<JsonForkchoiceUpdatedV2Response> for ForkchoiceUpdatedResponse {
-    fn from(j: JsonForkchoiceUpdatedV2Response) -> Self {
-        // Use this verbose deconstruction pattern to ensure no field is left unused.
-        let JsonForkchoiceUpdatedV2Response {
             payload_status: status,
             payload_id,
         } = j;
@@ -1496,20 +1448,14 @@ impl TryFrom<JsonClientVersionV1> for ClientVersionV1 {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct JsonInclusionListV1(
-    #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
-    pub  ProgressiveTransactions,
-);
-
 #[cfg(test)]
 mod tests {
     use bls::{PublicKeyBytes, SignatureBytes};
     use ssz::Encode;
     use types::{
-        BuilderDepositRequest, BuilderExitRequest, ConsolidationRequest, DepositRequest,
-        RequestType, Spec, WithdrawalRequest,
+        BuilderDepositRequest, BuilderExitRequest, BuilderPqRegistrationRequest, Bytes36, Bytes72,
+        ConsolidationRequest, DepositRequest, RequestType, Spec, ValidatorPqRegistrationRequest,
+        WithdrawalRequest,
     };
 
     use super::*;
@@ -1568,7 +1514,7 @@ mod tests {
                     )),
                     _ => assert!(matches!(
                         parsed.unwrap(),
-                        ExecutionRequests::Gloas(requests) if requests.deposits.to_vec() == deposits
+                        ExecutionRequests::Heze(requests) if requests.deposits.to_vec() == deposits
                     )),
                 }
             }
@@ -1914,6 +1860,116 @@ mod tests {
     }
 
     #[test]
+    fn test_heze_execution_requests() {
+        let deposit_request = DepositRequest {
+            pubkey: PublicKeyBytes::empty(),
+            withdrawal_credentials: Hash256::random(),
+            amount: 32,
+            signature: SignatureBytes::empty(),
+            index: 0,
+        };
+        let builder_exit_request = BuilderExitRequest {
+            source_address: Address::random(),
+            pubkey: PublicKeyBytes::empty(),
+        };
+        let validator_pq_registration_request = ValidatorPqRegistrationRequest {
+            source_address: Address::random(),
+            validator_pubkey: PublicKeyBytes::empty(),
+            pq_data: Bytes72::random(),
+        };
+        let builder_pq_registration_request = BuilderPqRegistrationRequest {
+            source_address: Address::random(),
+            builder_pubkey: PublicKeyBytes::empty(),
+            pq_data: Bytes36::random(),
+        };
+
+        fn check_limit<T: Encode + Clone>(kind: RequestType, request: T, max: usize) {
+            for count in [max, max + 1] {
+                let json = JsonExecutionRequests(vec![create_request_string(
+                    kind.to_u8(),
+                    &vec![request.clone(); count],
+                )]);
+                let result = ExecutionRequestsHeze::<Spec>::try_from(json);
+                if count == max {
+                    assert!(result.is_ok(), "{kind:?}: {result:?}");
+                } else {
+                    assert!(matches!(result, Err(RequestsError::DecodeError(_))));
+                }
+            }
+        }
+
+        check_limit(
+            RequestType::ValidatorPqRegistration,
+            validator_pq_registration_request.clone(),
+            Spec::max_validator_pq_registration_requests_per_payload(),
+        );
+        check_limit(
+            RequestType::BuilderPqRegistration,
+            builder_pq_registration_request.clone(),
+            Spec::max_builder_pq_registration_requests_per_payload(),
+        );
+
+        let json = JsonExecutionRequests(vec![
+            create_request_string(RequestType::Deposit.to_u8(), &deposit_request),
+            create_request_string(RequestType::BuilderExit.to_u8(), &builder_exit_request),
+            create_request_string(
+                RequestType::ValidatorPqRegistration.to_u8(),
+                &validator_pq_registration_request,
+            ),
+            create_request_string(
+                RequestType::BuilderPqRegistration.to_u8(),
+                &builder_pq_registration_request,
+            ),
+        ]);
+        let requests = ExecutionRequestsHeze::<Spec>::try_from(json.clone()).unwrap();
+        assert_eq!(
+            requests,
+            ExecutionRequestsHeze {
+                deposits: singleton_progressive_list(&deposit_request),
+                builder_exits: singleton_progressive_list(&builder_exit_request),
+                validator_pq_registrations: singleton_progressive_list(
+                    &validator_pq_registration_request
+                ),
+                builder_pq_registrations: singleton_progressive_list(
+                    &builder_pq_registration_request
+                ),
+                ..Default::default()
+            }
+        );
+
+        // Round trip through the engine API encoding.
+        assert_eq!(
+            JsonExecutionRequests::from(ExecutionRequests::Heze(requests)),
+            json
+        );
+
+        // PQ registration requests are not valid before Heze.
+        for request in [
+            create_request_string(
+                RequestType::ValidatorPqRegistration.to_u8(),
+                &validator_pq_registration_request,
+            ),
+            create_request_string(
+                RequestType::BuilderPqRegistration.to_u8(),
+                &builder_pq_registration_request,
+            ),
+        ] {
+            assert!(matches!(
+                ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
+                    request.clone()
+                ]))
+                .unwrap_err(),
+                RequestsError::VariantMismatch
+            ));
+            assert!(matches!(
+                ExecutionRequestsElectra::<Spec>::try_from(JsonExecutionRequests(vec![request]))
+                    .unwrap_err(),
+                RequestsError::VariantMismatch
+            ));
+        }
+    }
+
+    #[test]
     fn payload_body_block_access_list_round_trip() {
         use serde_json::json;
 
@@ -2000,73 +2056,5 @@ mod tests {
         let zero = CustodyColumnsBitArray::try_from([].as_slice()).unwrap();
         let zero_json = serde_json::to_string(&zero).unwrap();
         assert_eq!(zero_json, "\"0x00000000000000000000000000000000\"");
-    }
-}
-
-#[cfg(test)]
-mod payload_status_tests {
-    use super::*;
-
-    /// Engine responses before `engine_newPayloadV6` do not carry `inclusionListSatisfied`.
-    #[test]
-    fn v1_response_carries_no_inclusion_list_information() {
-        let json = serde_json::json!({
-            "status": "VALID",
-            "latestValidHash": null,
-            "validationError": null,
-        });
-
-        let status: JsonPayloadStatusV1 = serde_json::from_value(json).unwrap();
-
-        assert_eq!(PayloadStatusV1::from(status).inclusion_list_satisfied, None);
-    }
-
-    #[test]
-    fn v1_response_does_not_serialize_inclusion_list_satisfied() {
-        let status = PayloadStatusV1 {
-            status: PayloadStatusV1Status::Valid,
-            latest_valid_hash: None,
-            validation_error: None,
-            inclusion_list_satisfied: Some(true),
-        };
-
-        let json = serde_json::to_value(JsonPayloadStatusV1::from(status)).unwrap();
-
-        assert!(json.get("inclusionListSatisfied").is_none());
-    }
-
-    #[test]
-    fn v2_response_serializes_inclusion_list_satisfied() {
-        let status = PayloadStatusV1 {
-            status: PayloadStatusV1Status::Valid,
-            latest_valid_hash: None,
-            validation_error: None,
-            inclusion_list_satisfied: Some(true),
-        };
-
-        let json = serde_json::to_value(JsonPayloadStatusV2::from(status)).unwrap();
-
-        assert_eq!(
-            json.get("inclusionListSatisfied"),
-            Some(&serde_json::json!(true))
-        );
-    }
-
-    #[test]
-    fn v2_response_round_trips_inclusion_list_satisfied() {
-        let json = serde_json::json!({
-            "status": "VALID",
-            "latestValidHash": null,
-            "validationError": null,
-            "inclusionListSatisfied": true,
-        });
-
-        let status: JsonPayloadStatusV2 = serde_json::from_value(json).unwrap();
-
-        assert_eq!(status.inclusion_list_satisfied, Some(true));
-        assert_eq!(
-            PayloadStatusV1::from(status).inclusion_list_satisfied,
-            Some(true)
-        );
     }
 }

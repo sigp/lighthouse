@@ -103,9 +103,9 @@ use task_executor::JoinHandle;
 use tracing::{Instrument, Span, debug, debug_span, error, info_span, instrument};
 use types::{
     BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
-    DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
-    InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader, Slot,
-    data::DataColumnSidecarError,
+    DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, ExecutionRequestsRef, FullPayload,
+    Hash256, InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock,
+    SignedBeaconBlockHeader, Slot, data::DataColumnSidecarError,
 };
 
 /// Maximum block slot number. Block with slots bigger than this constant will NOT be processed.
@@ -944,8 +944,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         if let Ok(parent_execution_requests) = block.message().body().parent_execution_requests() {
             verify_operation_list_lengths(block.message().body())
                 .map_err(BlockError::PerBlockProcessingError)?;
-            verify_execution_request_list_lengths(parent_execution_requests)
-                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_execution_request_list_lengths(ExecutionRequestsRef::Gloas(
+                parent_execution_requests,
+            ))
+            .map_err(BlockError::PerBlockProcessingError)?;
         }
 
         // Do not gossip a block from a finalized slot.
@@ -981,9 +983,9 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
 
         if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
             // [New in Gloas]: Verify bid.parent_block_root matches block.parent_root.
-            if bid.message().parent_block_root() != block.message().parent_root() {
+            if bid.message.parent_block_root != block.message().parent_root() {
                 return Err(BlockError::BidParentRootMismatch {
-                    bid_parent_root: bid.message().parent_block_root(),
+                    bid_parent_root: bid.message.parent_block_root,
                     block_parent_root: block.message().parent_root(),
                 });
             }
@@ -997,10 +999,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 && !block.is_parent_block_full(parent_full_payload_hash)
                 && let PayloadBlockHash::Hash(parent_latest_block_hash) =
                     parent_block.head_payload_block_hash(proto_array::PayloadStatus::Empty)
-                && bid.message().parent_block_hash() != parent_latest_block_hash
+                && bid.message.parent_block_hash != parent_latest_block_hash
             {
                 return Err(BlockError::EmptyParentPayloadHashMismatch {
-                    bid_parent_block_hash: bid.message().parent_block_hash(),
+                    bid_parent_block_hash: bid.message.parent_block_hash,
                     parent_latest_block_hash,
                 });
             }
