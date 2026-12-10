@@ -314,7 +314,7 @@ async fn payload_db_write_failure_poisons_fork_choice_and_shuts_down() {
     assert!(
         harness
             .chain
-            .get_payload_envelope(&block_root)
+            .get_payload_envelope(&block_root, block.fork_name_unchecked())
             .unwrap()
             .is_none(),
         "the store should not contain the phantom payload"

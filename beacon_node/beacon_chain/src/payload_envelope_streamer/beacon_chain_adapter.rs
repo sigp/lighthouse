@@ -31,7 +31,12 @@ impl<T: BeaconChainTypes> EnvelopeStreamerBeaconAdapter<T> {
         &self,
         root: &Hash256,
     ) -> Result<Option<SignedExecutionPayloadEnvelopeSummary<T::EthSpec>>, store::Error> {
-        self.chain.store.get_payload_envelope_summary(root)
+        let Some(block) = self.chain.store.get_blinded_block(root)? else {
+            return Ok(None);
+        };
+        self.chain
+            .store
+            .get_payload_envelope_summary(root, block.fork_name_unchecked())
     }
 
     pub(crate) fn get_payload_body(
