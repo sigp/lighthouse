@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tracing::{debug, error, warn};
-use types::SingleAttestation;
+use types::{SingleAttestation, SingleAttestationPq, Slot};
 
 // Error variants are only used in `Debug` and considered `dead_code` by the compiler.
 #[derive(Debug)]
@@ -65,6 +65,95 @@ enum PublishAttestationResult {
     AlreadyKnown,
     Reprocessing(oneshot::Receiver<Result<(), Error>>),
     Failure(Error),
+}
+
+/// A single attestation as the pool endpoint takes it: with a BLS signature before Pq, with the
+/// XMSS signature of its attester from Pq on.
+pub trait PublishableAttestation: Send + Sync + 'static {
+    fn slot(&self) -> Slot;
+
+    fn committee_index(&self) -> u64;
+
+    /// Verifies the attestation as gossip does, publishes it, and imports it into fork choice
+    /// and the pool that block production reads.
+    fn verify_and_publish<T: BeaconChainTypes>(
+        &self,
+        chain: &Arc<BeaconChain<T>>,
+        seen_timestamp: Duration,
+        network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    ) -> Result<(), Error>;
+}
+
+impl PublishableAttestation for SingleAttestation {
+    fn slot(&self) -> Slot {
+        self.data.slot
+    }
+
+    fn committee_index(&self) -> u64 {
+        self.committee_index
+    }
+
+    fn verify_and_publish<T: BeaconChainTypes>(
+        &self,
+        chain: &Arc<BeaconChain<T>>,
+        seen_timestamp: Duration,
+        network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    ) -> Result<(), Error> {
+        verify_and_publish_attestation(chain, self, seen_timestamp, network_tx)
+    }
+}
+
+impl PublishableAttestation for SingleAttestationPq {
+    fn slot(&self) -> Slot {
+        self.data.slot
+    }
+
+    fn committee_index(&self) -> u64 {
+        self.committee_index
+    }
+
+    /// There is no aggregation from Pq on: the attestation goes to the pool of single
+    /// attestations, from which a proposer builds the attestations of its block.
+    fn verify_and_publish<T: BeaconChainTypes>(
+        &self,
+        chain: &Arc<BeaconChain<T>>,
+        seen_timestamp: Duration,
+        network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    ) -> Result<(), Error> {
+        let verified_attestation = chain
+            .verify_single_attestation_pq_for_gossip(self, None)
+            .map_err(Error::Validation)?;
+
+        network_tx
+            .send(NetworkMessage::Publish {
+                messages: vec![PubsubMessage::AttestationPq(Box::new((
+                    verified_attestation.subnet_id(),
+                    self.clone(),
+                )))],
+            })
+            .map_err(|_| Error::Publication)?;
+
+        // Notify the validator monitor.
+        chain
+            .validator_monitor
+            .read()
+            .register_api_unaggregated_attestation(
+                seen_timestamp,
+                verified_attestation.indexed_attestation(),
+                &chain.slot_clock,
+            );
+
+        let fc_result = chain.apply_attestation_to_fork_choice(&verified_attestation);
+        chain.add_to_single_attestation_pool(&verified_attestation);
+
+        fc_result.map_err(|e| {
+            warn!(
+                err = ?e,
+                "Attestation invalid for fork choice"
+            );
+            Error::ForkChoice(Box::new(e))
+        })
+    }
 }
 
 fn verify_and_publish_attestation<T: BeaconChainTypes>(
@@ -121,10 +210,10 @@ fn verify_and_publish_attestation<T: BeaconChainTypes>(
     }
 }
 
-pub async fn publish_attestations<T: BeaconChainTypes>(
+pub async fn publish_attestations<T: BeaconChainTypes, A: PublishableAttestation>(
     task_spawner: TaskSpawner<T::EthSpec>,
     chain: Arc<BeaconChain<T>>,
-    attestations: Vec<SingleAttestation>,
+    attestations: Vec<A>,
     network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
     allow_reprocess: bool,
 ) -> Result<(), warp::Rejection> {
@@ -132,7 +221,7 @@ pub async fn publish_attestations<T: BeaconChainTypes>(
     // move the `attestations` vec into the blocking task, so this small overhead is unavoidable.
     let attestation_metadata = attestations
         .iter()
-        .map(|att| (att.data.slot, Some(att.committee_index)))
+        .map(|att| (att.slot(), Some(att.committee_index())))
         .collect::<Vec<_>>();
 
     // Gossip validate and publish attestations that can be immediately processed.
@@ -143,12 +232,7 @@ pub async fn publish_attestations<T: BeaconChainTypes>(
             Ok(attestations
                 .into_iter()
                 .map(|attestation| {
-                    match verify_and_publish_attestation(
-                        &chain,
-                        &attestation,
-                        seen_timestamp,
-                        &network_tx,
-                    ) {
+                    match attestation.verify_and_publish(&chain, seen_timestamp, &network_tx) {
                         Ok(()) => PublishAttestationResult::Success,
                         Err(Error::Validation(AttestationError::UnknownHeadBlock {
                             beacon_block_root,
@@ -161,9 +245,8 @@ pub async fn publish_attestations<T: BeaconChainTypes>(
                             let reprocess_chain = chain.clone();
                             let reprocess_network_tx = network_tx.clone();
                             let reprocess_fn = move || {
-                                let result = verify_and_publish_attestation(
+                                let result = attestation.verify_and_publish(
                                     &reprocess_chain,
-                                    &attestation,
                                     seen_timestamp,
                                     &reprocess_network_tx,
                                 );
@@ -200,9 +283,8 @@ pub async fn publish_attestations<T: BeaconChainTypes>(
                             let reprocess_chain = chain.clone();
                             let reprocess_network_tx = network_tx.clone();
                             let reprocess_fn = move || {
-                                let result = verify_and_publish_attestation(
+                                let result = attestation.verify_and_publish(
                                     &reprocess_chain,
-                                    &attestation,
                                     seen_timestamp,
                                     &reprocess_network_tx,
                                 );

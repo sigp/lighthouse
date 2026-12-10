@@ -17,8 +17,8 @@ use store::{HotColdDB, MemoryStore};
 use task_executor::test_utils::TestRuntime;
 use tracing_subscriber::EnvFilter;
 use types::{
-    CommitteeIndex, Epoch, EthSpec, Hash256, Slot, Spec, SubnetId, SyncCommitteeSubscription,
-    SyncSubnetId, ValidatorSubscription,
+    ChainSpec, CommitteeIndex, Epoch, EthSpec, ForkName, Hash256, Slot, Spec, SubnetId,
+    SyncCommitteeSubscription, SyncSubnetId, ValidatorSubscription,
 };
 
 const SLOT_DURATION_MILLIS: u64 = 400;
@@ -34,11 +34,15 @@ pub struct TestBeaconChain {
 
 impl TestBeaconChain {
     pub fn new_with_system_clock() -> Self {
-        let spec = Arc::new(Spec::default_spec());
+        Self::new_with_spec(Spec::default_spec(), 1)
+    }
+
+    pub fn new_with_spec(spec: ChainSpec, validator_count: usize) -> Self {
+        let spec = Arc::new(spec);
 
         get_tracing_subscriber(TEST_LOG_LEVEL);
 
-        let keypairs = generate_deterministic_keypairs(1);
+        let keypairs = generate_deterministic_keypairs(validator_count);
 
         let store = HotColdDB::open_ephemeral(StoreConfig::default(), spec.clone()).unwrap();
 
@@ -98,6 +102,16 @@ fn get_tracing_subscriber(log_level: Option<&str>) {
 }
 
 static CHAIN: LazyLock<TestBeaconChain> = LazyLock::new(TestBeaconChain::new_with_system_clock);
+
+/// A chain with the Pq fork active from genesis. It has a validator for each slot of an epoch:
+/// from Gloas on the genesis state holds the payload timeliness committee of each slot, which
+/// is drawn from the attesters of the slot.
+static PQ_CHAIN: LazyLock<TestBeaconChain> = LazyLock::new(|| {
+    TestBeaconChain::new_with_spec(
+        ForkName::Pq.make_genesis_spec(Spec::default_spec()),
+        Spec::slots_per_epoch() as usize,
+    )
+});
 
 fn get_subnet_service() -> SubnetService<TestBeaconChainType> {
     let config = NetworkConfig::default();
@@ -185,6 +199,85 @@ mod test {
                 )
             })
             .collect()
+    }
+
+    /// From Pq on a node with attached validators subscribes to every attestation subnet and
+    /// sets every bit of `attnets`, and subscribes to no sync committee subnet.
+    #[tokio::test]
+    async fn pq_validator_subscription_subscribes_to_every_attestation_subnet() {
+        let mut subnet_service = SubnetService::new(
+            PQ_CHAIN.chain.clone(),
+            enr::NodeId::random(),
+            &NetworkConfig::default(),
+        );
+        let spec = subnet_service.beacon_chain.spec.clone();
+        let subnet_count = spec.attestation_subnet_count as usize;
+        let subnets_per_node = spec.subnets_per_node as usize;
+
+        // Before any validator subscribes, only the long-lived subnets of the node.
+        let _events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+        assert_eq!(
+            subnet_service.permanent_subscriptions().count(),
+            subnets_per_node
+        );
+
+        let current_slot = subnet_service
+            .beacon_chain
+            .slot_clock
+            .now()
+            .expect("Could not get current slot");
+        subnet_service.validator_subscriptions(
+            [
+                // Not an aggregator: there are none.
+                get_subscription(0, current_slot + 1, 1, false),
+                Subscription::SyncCommittee(SyncCommitteeSubscription {
+                    validator_index: 0,
+                    sync_committee_indices: vec![0],
+                    until_epoch: Epoch::new(10),
+                }),
+            ]
+            .into_iter(),
+        );
+
+        let events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+        let new_subnet_count = subnet_count - subnets_per_node;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    SubnetServiceMessage::Subscribe(Subnet::Attestation(_))
+                ))
+                .count(),
+            new_subnet_count
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    SubnetServiceMessage::EnrAdd(Subnet::Attestation(_))
+                ))
+                .count(),
+            new_subnet_count
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            SubnetServiceMessage::Subscribe(Subnet::SyncCommittee(_))
+                | SubnetServiceMessage::EnrAdd(Subnet::SyncCommittee(_))
+                | SubnetServiceMessage::Unsubscribe(_)
+        )));
+        for index in 0..spec.attestation_subnet_count {
+            assert!(
+                subnet_service.is_subscribed_permanent(&Subnet::Attestation(SubnetId::new(index)))
+            );
+        }
+
+        // A second subscription changes nothing.
+        subnet_service
+            .validator_subscriptions([get_subscription(1, current_slot + 2, 1, false)].into_iter());
+        let events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+        assert!(events.is_empty(), "unexpected events: {events:?}");
     }
 
     #[tokio::test]

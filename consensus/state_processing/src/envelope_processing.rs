@@ -81,8 +81,6 @@ pub enum EnvelopeProcessingError {
     },
     /// The envelope was deemed invalid by the execution engine.
     ExecutionInvalid,
-    /// The envelope is a Pq envelope, whose XMSS signature this crate does not verify.
-    PqNotImplemented,
 }
 
 impl From<BeaconStateError> for EnvelopeProcessingError {

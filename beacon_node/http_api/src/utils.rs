@@ -7,7 +7,7 @@ use network::{NetworkMessage, ValidatorSubscriptionMessage};
 use parking_lot::RwLock;
 use std::sync::Arc;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
-use types::{ChainSpec, EthSpec, ForkName};
+use types::{ChainSpec, EthSpec, ForkName, Slot};
 use warp::Rejection;
 use warp::filters::BoxedFilter;
 
@@ -22,6 +22,65 @@ pub type NetworkTxFilter<T> =
     BoxedFilter<(UnboundedSender<NetworkMessage<<T as BeaconChainTypes>::EthSpec>>,)>;
 pub type OptionalConsensusVersionHeaderFilter = BoxedFilter<(Option<ForkName>,)>;
 pub type ConsensusVersionHeaderFilter = BoxedFilter<(ForkName,)>;
+
+/// Rejects a request for `what` with a bad request if the Pq fork is active at `slot`.
+///
+/// Pq removes what only BLS can sign: aggregation, sync committees and the light client
+/// protocol, and the voluntary exit and BLS to execution change operations.
+pub fn reject_if_removed_in_pq<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    slot: Slot,
+    what: &str,
+) -> Result<(), Rejection> {
+    if chain
+        .spec
+        .fork_name_at_slot::<T::EthSpec>(slot)
+        .pq_enabled()
+    {
+        return Err(warp_utils::reject::custom_bad_request(format!(
+            "{what} are removed in the {} fork",
+            ForkName::Pq
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a request for `what` with a bad request if the Pq fork is active at the current
+/// slot, see [`reject_if_removed_in_pq`].
+pub fn reject_if_removed_in_pq_now<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    what: &str,
+) -> Result<(), Rejection> {
+    match chain.slot() {
+        Ok(slot) => reject_if_removed_in_pq(chain, slot, what),
+        // The slot clock reads before genesis: there is no fork to speak of yet.
+        Err(_) => Ok(()),
+    }
+}
+
+/// Rejects a request for `what` as not implemented if the Pq fork is active at the current slot.
+///
+/// The beacon chain does not verify the proposer and attester slashings, the builder bids and
+/// the proposer preferences of the Pq fork, which carry XMSS signatures. The node takes none of
+/// them, so that no message with a BLS signature goes out on a topic of the Pq fork.
+pub fn reject_if_not_implemented_in_pq_now<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    what: &str,
+) -> Result<(), Rejection> {
+    let pq_enabled = chain.slot().is_ok_and(|slot| {
+        chain
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(slot)
+            .pq_enabled()
+    });
+    if pq_enabled {
+        return Err(warp_utils::reject::pq_not_implemented(format!(
+            "{what} in the {} fork",
+            ForkName::Pq
+        )));
+    }
+    Ok(())
+}
 
 pub fn from_meta_data<E: EthSpec>(
     meta_data: &RwLock<MetaData<E>>,

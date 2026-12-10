@@ -5844,7 +5844,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &RandaoRevealQuery::from(&randao_reveal),
                 None,
                 SkipRandaoVerification::No,
                 false,
@@ -5891,7 +5891,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &RandaoRevealQuery::from(&randao_reveal),
                 None,
                 SkipRandaoVerification::No,
                 false,
@@ -5934,7 +5934,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &RandaoRevealQuery::from(&randao_reveal),
                 None,
                 SkipRandaoVerification::No,
                 false,
@@ -10529,7 +10529,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &RandaoRevealQuery::from(&randao_reveal),
                 graffiti.as_ref(),
                 SkipRandaoVerification::Yes,
                 false,
@@ -10543,7 +10543,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &RandaoRevealQuery::from(&randao_reveal),
                 graffiti.as_ref(),
                 SkipRandaoVerification::Yes,
                 false,
@@ -10567,7 +10567,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &RandaoRevealQuery::from(&randao_reveal),
                 graffiti.as_ref(),
                 SkipRandaoVerification::Yes,
                 false,

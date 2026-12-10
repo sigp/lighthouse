@@ -1999,6 +1999,32 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    /// `POST v2/beacon/pool/attestations` with the attestations of the Pq fork, each with the XMSS
+    /// signature of its attester.
+    pub async fn post_beacon_pool_attestations_pq(
+        &self,
+        attestations: &[SingleAttestationPq],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("attestations");
+
+        self.post_with_timeout_and_consensus_header(
+            path,
+            &attestations,
+            self.timeouts.attestation,
+            fork_name,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `GET v1/beacon/pool/attestations?slot,committee_index`
     pub async fn get_beacon_pool_attestations_v1<E: EthSpec>(
         &self,
@@ -2229,6 +2255,50 @@ impl BeaconNodeHttpClient {
     pub async fn post_beacon_pool_payload_attestations_ssz(
         &self,
         messages: &[PayloadAttestationMessage],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        let ssz_body: Vec<u8> = messages.iter().flat_map(|m| m.as_ssz_bytes()).collect();
+
+        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` with the payload attestation messages of the Pq
+    /// fork, each with the XMSS signature of its validator.
+    pub async fn post_beacon_pool_payload_attestations_pq(
+        &self,
+        messages: &[PayloadAttestationMessagePq],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        self.post_generic_with_consensus_version(path, &messages, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` (SSZ) with the payload attestation messages of the
+    /// Pq fork.
+    pub async fn post_beacon_pool_payload_attestations_pq_ssz(
+        &self,
+        messages: &[PayloadAttestationMessagePq],
         fork_name: ForkName,
     ) -> Result<(), Error> {
         let mut path = self.eth_path(V1)?;
@@ -3130,7 +3200,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_path(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: &RandaoRevealQuery,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3176,7 +3246,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         include_payload: bool,
         builder_config: &BuilderConfig,
@@ -3208,7 +3278,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_modular<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3219,7 +3289,7 @@ impl BeaconNodeHttpClient {
         let path = self
             .post_validator_blocks_v4_path(
                 slot,
-                randao_reveal,
+                &randao_reveal.into(),
                 graffiti,
                 skip_randao_verification,
                 include_payload,
@@ -3271,7 +3341,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_ssz<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         include_payload: bool,
         builder_config: &BuilderConfig,
@@ -3298,7 +3368,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_modular_ssz<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3309,7 +3379,7 @@ impl BeaconNodeHttpClient {
         let path = self
             .post_validator_blocks_v4_path(
                 slot,
-                randao_reveal,
+                &randao_reveal.into(),
                 graffiti,
                 skip_randao_verification,
                 include_payload,
