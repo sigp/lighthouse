@@ -49,6 +49,12 @@ pub enum Error {
     BadBlsBytes { validator_index: u64 },
     /// The block structure is not appropriate for the fork at `block.slot()`.
     InconsistentBlockFork(InconsistentFork),
+    /// A Pq attestation does not carry exactly one XMSS signature for each of its attesting
+    /// indices. The attestation is invalid.
+    XmssSignatureCountMismatch {
+        signature_bytes: usize,
+        indices: usize,
+    },
     /// The object is a Pq object. It carries XMSS signatures (one for each attester of an
     /// attestation) or a VRF proof (the RANDAO reveal of a block), which no `SignatureSet`
     /// describes, and verifying them is not supported.

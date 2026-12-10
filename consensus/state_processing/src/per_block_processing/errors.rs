@@ -121,6 +121,16 @@ pub enum BlockProcessingError {
     },
     /// Parent was not full but non-empty execution requests were provided
     NonEmptyParentExecutionRequests,
+    /// The block carries more attestation signatures, in its attestations and its attester
+    /// slashings, than `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`.
+    AttestationSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
+    /// The Pq block builds on a full parent from before the Pq fork, and carries voluntary exit
+    /// or validator preregistration requests for it. The bid of that parent commits to the Heze
+    /// type of the execution requests, which holds neither.
+    InvalidPreForkParentExecutionRequests,
     /// The block is a Pq block, and processing it is not implemented: its RANDAO reveal is a VRF
     /// proof, its signatures are XMSS signatures, and its operations, payload bid and parent
     /// execution requests are of the Pq types. Block validity was not determined.
@@ -441,6 +451,11 @@ pub enum IndexedAttestationInvalid {
     UnknownValidator(u64),
     /// The indexed attestation aggregate signature was not valid.
     BadSignature,
+    /// A Pq indexed attestation does not carry exactly one XMSS signature for each index.
+    SignatureCountMismatch {
+        signature_bytes: usize,
+        indices: usize,
+    },
     /// There was an error whilst attempting to get a set of signatures. The signatures may have
     /// been invalid or an internal error occurred.
     SignatureSetError(SignatureSetError),

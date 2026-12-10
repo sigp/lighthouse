@@ -2,6 +2,9 @@ use super::errors::{BlockOperationError, IndexedAttestationInvalid as Invalid};
 use super::signature_sets::{
     Error as SignatureSetError, get_pubkey_from_state, indexed_attestation_signature_set,
 };
+use super::xmss_signature_sets::{
+    indexed_attestation_xmss_signature_sets, verify_xmss_signature_sets,
+};
 use crate::VerifySignatures;
 use itertools::Itertools;
 use typenum::Unsigned;
@@ -52,11 +55,27 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     };
     check_sorted(&indices)?;
 
-    // [Modified in Pq] A Pq attestation has one XMSS signature for each index. Neither their
-    // number nor the signatures themselves are checked, so no Pq attestation is accepted,
-    // whether or not `verify_signatures` is set.
-    if let IndexedAttestationRef::Pq(_) = indexed_attestation {
-        return Err(SignatureSetError::PqNotImplemented.into());
+    // [Modified in Pq] A Pq attestation has one XMSS signature for each index, in the same
+    // order. Their number is checked whether or not `verify_signatures` is set.
+    if let IndexedAttestationRef::Pq(indexed_attestation) = indexed_attestation {
+        verify!(
+            indexed_attestation
+                .signatures()
+                .is_some_and(|signatures| signatures.len() == indices.len()),
+            Invalid::SignatureCountMismatch {
+                signature_bytes: indexed_attestation.signature.len(),
+                indices: indices.len(),
+            }
+        );
+        if verify_signatures.is_true() {
+            let signature_sets =
+                indexed_attestation_xmss_signature_sets(state, indexed_attestation, spec)?;
+            verify!(
+                verify_xmss_signature_sets(&signature_sets),
+                Invalid::BadSignature
+            );
+        }
+        return Ok(());
     }
 
     if verify_signatures.is_true() {
