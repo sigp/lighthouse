@@ -21,7 +21,7 @@ pub use registration::{
 pub use signatures::{XmssSignatures, split_xmss_signatures, xmss_verify};
 pub use voluntary_exit_request::VoluntaryExitRequest;
 pub use vrf::{
-    VrfProof, VrfProofLength, compute_vrf_leaf, compute_vrf_proof_root, compute_vrf_secret,
-    hash_vrf_nodes, is_valid_vrf_proof,
+    VrfProof, VrfProofLength, VrfTree, compute_vrf_leaf, compute_vrf_proof_root,
+    compute_vrf_secret, hash_vrf_nodes, is_valid_vrf_proof,
 };
 pub use xmss::{XmssPublicKey, XmssSignature};

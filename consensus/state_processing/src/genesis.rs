@@ -10,16 +10,44 @@ use crate::upgrade::{
 };
 use fixed_bytes::FixedBytesExtended;
 use safe_arith::{ArithError, SafeArith};
+use ssz_types::FixedVector;
+use std::cmp::Reverse;
 use std::sync::Arc;
 use tree_hash::TreeHash;
 use types::*;
 
 /// Initialize a `BeaconState` from genesis data.
+///
+/// A genesis state at the Pq fork needs the XMSS keys and VRF roots of its validators, see
+/// [`initialize_beacon_state_from_eth1_with_pq_data`]. Without them it has no attesting set,
+/// and this function returns an error.
 pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
     eth1_block_hash: Hash256,
     eth1_timestamp: u64,
     deposits: Vec<Deposit>,
     execution_payload_header: Option<ExecutionPayloadHeader<E>>,
+    spec: &ChainSpec,
+) -> Result<BeaconState<E>, BlockProcessingError> {
+    initialize_beacon_state_from_eth1_with_pq_data(
+        eth1_block_hash,
+        eth1_timestamp,
+        deposits,
+        execution_payload_header,
+        &[],
+        spec,
+    )
+}
+
+/// Initialize a `BeaconState` from genesis data, as `initialize_beacon_state_from_eth1`.
+///
+/// If Pq is active from genesis, `pq_data[i]` is registered for the validator at index `i`: its
+/// XMSS public key followed by its VRF root. `pq_data` is ignored otherwise.
+pub fn initialize_beacon_state_from_eth1_with_pq_data<E: EthSpec>(
+    eth1_block_hash: Hash256,
+    eth1_timestamp: u64,
+    deposits: Vec<Deposit>,
+    execution_payload_header: Option<ExecutionPayloadHeader<E>>,
+    pq_data: &[ValidatorPqData],
     spec: &ChainSpec,
 ) -> Result<BeaconState<E>, BlockProcessingError> {
     let genesis_time = eth2_genesis_time(eth1_timestamp, spec)?;
@@ -198,6 +226,8 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
 
         // Remove intermediate Heze fork from `state.fork`.
         state.fork_mut().previous_version = spec.pq_fork_version;
+
+        initialize_pq_genesis(&mut state, pq_data, spec)?;
     }
 
     // From Gloas onwards the genesis block body embeds `state.latest_execution_payload_bid`
@@ -215,6 +245,90 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
     *state.genesis_validators_root_mut() = state.update_validators_tree_hash_cache()?;
 
     Ok(state)
+}
+
+/// Completes a genesis state at the Pq fork, as the upgrade to Pq does for a Heze state whose
+/// validators all registered.
+///
+/// - `pq_data[i]`, an XMSS public key followed by a VRF root, is registered for the validator
+///   at index `i`.
+/// - The registered validators that are active, up to `MAX_ACTIVE_VALIDATORS`, largest
+///   effective balance first and ties by lowest index, form the attesting set (the spec's
+///   `compute_attester_records`).
+/// - The PTC window and the proposer lookahead are computed again: committees are drawn from
+///   the attesting set, the payload timeliness committees have `PTC_SIZE_PQ` members, and
+///   proposers are drawn from the registered validators.
+pub fn initialize_pq_genesis<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    pq_data: &[ValidatorPqData],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let current_epoch = state.current_epoch();
+    let validator_count = state.validators().len();
+
+    for (validator_index, pq_data) in pq_data.iter().take(validator_count).enumerate() {
+        state.add_validator_pq_registration(validator_index, pq_data.clone())?;
+    }
+    state.update_pq_registration_cache()?;
+
+    let registrations = state.pq_registration_cache_checked()?;
+    let mut ranked = state
+        .validators()
+        .iter()
+        .enumerate()
+        .filter(|(validator_index, validator)| {
+            registrations.is_registered_validator(*validator_index as u64)
+                && validator.is_active_at(current_epoch)
+        })
+        .map(|(validator_index, validator)| {
+            (Reverse(validator.effective_balance), validator_index as u64)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_unstable();
+    ranked.truncate(spec.max_active_validators as usize);
+    let mut seated = ranked
+        .into_iter()
+        .map(|(_, validator_index)| validator_index)
+        .collect::<Vec<_>>();
+    seated.sort_unstable();
+    *state.attester_records_mut()? =
+        milhouse::ProgressiveList::try_from_iter(seated.into_iter().map(|validator_index| {
+            AttesterRecord {
+                validator_index,
+                attester_activation_epoch: current_epoch,
+                attester_exit_epoch: spec.far_future_epoch,
+            }
+        }))?;
+
+    // The caches built so far count every active validator.
+    state.drop_all_caches()?;
+    state.build_caches(spec)?;
+
+    // One epoch of empty committees for the previous epoch, then those of the current epoch
+    // through the lookahead.
+    let slots_per_epoch = E::slots_per_epoch() as usize;
+    let mut ptc_window = vec![FixedVector::<u64, E::PtcSizePq>::from_elem(0); slots_per_epoch];
+    let mut proposer_lookahead = Vec::with_capacity(E::proposer_lookahead_slots());
+    for i in 0..=spec.min_seed_lookahead.as_u64() {
+        let epoch = current_epoch.safe_add(i)?;
+        let committee_cache = state.initialize_committee_cache_for_lookahead(epoch, spec)?;
+        for slot in epoch.slot_iter(E::slots_per_epoch()) {
+            let ptc = state.compute_ptc_with_cache(slot, &committee_cache, spec)?;
+            ptc_window.push(FixedVector::new(
+                ptc.into_iter().map(|index| index as u64).collect(),
+            )?);
+        }
+        proposer_lookahead.extend(
+            state
+                .compute_beacon_proposer_indices(epoch, spec)?
+                .into_iter()
+                .map(|index| index as u64),
+        );
+    }
+    *state.ptc_window_pq_mut()? = milhouse::Vector::new(ptc_window)?;
+    *state.proposer_lookahead_mut()? = milhouse::Vector::new(proposer_lookahead)?;
+
+    Ok(())
 }
 
 /// Create an unsigned genesis `BeaconBlock`.

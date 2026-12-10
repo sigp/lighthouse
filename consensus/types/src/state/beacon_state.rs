@@ -1759,6 +1759,18 @@ impl<E: EthSpec> BeaconState<E> {
                 .collect());
         }
 
+        self.compute_beacon_proposer_indices(epoch, spec)
+    }
+
+    /// Computes the beacon proposer index for each `slot` in `epoch` from the registry, without
+    /// reading `proposer_lookahead` (the spec's `get_beacon_proposer_indices`).
+    ///
+    /// Use [`Self::get_beacon_proposer_indices`] unless the lookahead itself is being computed.
+    pub fn compute_beacon_proposer_indices(
+        &self,
+        epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<Vec<usize>, BeaconStateError> {
         let indices = if self.fork_name_unchecked().pq_enabled() {
             self.get_proposer_candidate_indices_pq(epoch, spec)?
         } else {
