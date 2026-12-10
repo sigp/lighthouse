@@ -370,21 +370,56 @@ impl GloasPreset {
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct HezePreset {}
+pub struct HezePreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_validator_pq_registration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_builder_pq_registration_requests_per_payload: u64,
+}
 
 impl HezePreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+        Self {
+            max_validator_pq_registration_requests_per_payload:
+                E::max_validator_pq_registration_requests_per_payload() as u64,
+            max_builder_pq_registration_requests_per_payload:
+                E::max_builder_pq_registration_requests_per_payload() as u64,
+        }
     }
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct PqPreset {}
+pub struct PqPreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub ptc_size_pq: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_effective_balance_pq: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestation_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_voluntary_exit_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_validator_preregistration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub validator_preregistrations_limit: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub preregistration_expiry_epochs: u64,
+}
 
 impl PqPreset {
-    pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+    pub fn from_chain_spec<E: EthSpec>(spec: &ChainSpec) -> Self {
+        Self {
+            ptc_size_pq: E::ptc_size_pq() as u64,
+            max_effective_balance_pq: spec.max_effective_balance_pq,
+            max_attestation_signatures_per_block: spec.max_attestation_signatures_per_block,
+            max_voluntary_exit_requests_per_payload: E::max_voluntary_exit_requests_per_payload()
+                as u64,
+            max_validator_preregistration_requests_per_payload:
+                E::max_validator_preregistration_requests_per_payload() as u64,
+            validator_preregistrations_limit: spec.validator_preregistrations_limit,
+            preregistration_expiry_epochs: spec.preregistration_expiry_epochs.as_u64(),
+        }
     }
 }
 

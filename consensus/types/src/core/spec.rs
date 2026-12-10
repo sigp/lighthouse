@@ -73,6 +73,11 @@ macro_rules! all_spec_consts {
             MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16384,
             MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD = 64,
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD = 16,
+            MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
+            MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
+            PTC_SIZE_PQ = 128,
+            MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD = 16,
+            MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD = 64,
         );
     };
 }
@@ -131,6 +136,7 @@ define_spec!(MinimalEthSpec, {
     PTC_SIZE = 16,
     PTC_WINDOW_LENGTH = 24,
     MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16,
+    PTC_SIZE_PQ = 8,
 });
 
 define_spec!(GnosisEthSpec, {
@@ -166,6 +172,7 @@ pub type Spec = GnosisEthSpec;
 mod test {
     use super::Spec;
     use crate::{EthSpec, EthSpecId, GnosisEthSpec, MainnetEthSpec, MinimalEthSpec};
+    use typenum::Unsigned;
 
     /// `Spec` must follow the preset feature this build was compiled with.
     #[test]
@@ -218,6 +225,14 @@ mod test {
                 );
                 assert!($spec::BUILDER_PENDING_PAYMENTS_LIMIT == 2 * $spec::SLOTS_PER_EPOCH);
             }
+
+            // One signature for each validator of each committee of a slot.
+            assert_eq!(
+                <$spec as EthSpec>::MaxXmssSignaturesBytes::to_usize(),
+                $spec::MAX_VALIDATORS_PER_COMMITTEE
+                    * $spec::MAX_COMMITTEES_PER_SLOT
+                    * crate::consts::pq::XMSS_SIGNATURE_SIZE
+            );
 
             assert_eq!(
                 $spec::PROPOSER_LOOKAHEAD_SLOTS,
