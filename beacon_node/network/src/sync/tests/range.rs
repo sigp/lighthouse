@@ -26,7 +26,7 @@ use crate::sync::{
     network_context::RpcResponseError, range_sync::RangeSyncType,
 };
 use lighthouse_network::{
-    PeerId, SyncInfo,
+    PeerId, SyncInfo, SyncStatus,
     rpc::{
         RPCError, RequestType,
         methods::{DataColumnsByRangeRequest, StatusMessageV2},
@@ -42,13 +42,20 @@ use types::{DataColumnSubnetId, Epoch, EthSpec, ForkName, Hash256, Slot, Spec as
 const SLOTS_PER_EPOCH: usize = E::SLOTS_PER_EPOCH;
 
 impl TestRig {
-    fn add_head_peer(&mut self) -> PeerId {
+    /// The sync info of a peer that requires a head sync: it has our finalized checkpoint, but an
+    /// unknown head beyond the import tolerance.
+    fn head_remote_info(&self) -> SyncInfo {
         let local_info = self.local_info();
-        self.add_supernode_peer(SyncInfo {
+        SyncInfo {
             head_root: Hash256::random(),
             head_slot: local_info.head_slot + 1 + Slot::new(SLOT_IMPORT_TOLERANCE as u64),
             ..local_info
-        })
+        }
+    }
+
+    fn add_head_peer(&mut self) -> PeerId {
+        let remote_info = self.head_remote_info();
+        self.add_supernode_peer(remote_info)
     }
 
     fn finalized_remote_info_advanced_by(&self, advanced_epochs: Epoch) -> SyncInfo {
@@ -91,6 +98,31 @@ impl TestRig {
         let peer_id = self.new_connected_supernode_peer();
         self.send_sync_message(SyncMessage::AddPeer(peer_id, remote_info));
         peer_id
+    }
+
+    /// Add a supernode peer whose metadata is received before its status is processed: sync knows
+    /// its custody subnets, but the peer has no sync status yet.
+    fn add_supernode_peer_awaiting_status(&mut self) -> PeerId {
+        let peer_id = self.new_connected_supernode_peer();
+        self.network_globals
+            .peers
+            .write()
+            .update_sync_status(&peer_id, SyncStatus::Unknown);
+        self.send_sync_message(SyncMessage::UpdatedPeerCgc(peer_id));
+        peer_id
+    }
+
+    /// The status of a peer that is synced with respect to our chain is processed.
+    fn add_synced_status(&mut self, peer_id: PeerId) {
+        let remote_info = self.local_info();
+        self.send_sync_message(SyncMessage::AddPeer(peer_id, remote_info));
+    }
+
+    /// The status of a peer that is advanced with respect to our chain and requires a head sync
+    /// is processed.
+    fn add_head_status(&mut self, peer_id: PeerId) {
+        let remote_info = self.head_remote_info();
+        self.send_sync_message(SyncMessage::AddPeer(peer_id, remote_info));
     }
 
     fn add_fullnode_peers(&mut self, remote_info: SyncInfo, peer_count: usize) {
@@ -848,6 +880,44 @@ async fn finalized_sync_not_enough_custody_peers_resume_after_peer_cgc_update() 
     r.send_peer_cgc_update_to_sync(&peer_2, all_custody_subnets.clone());
     r.send_peer_cgc_update_to_sync(&peer_3, all_custody_subnets);
 
+    r.simulate(SimulateConfig::happy_path()).await;
+    r.assert_range_sync_completed();
+}
+
+/// PeerDAS only: regression test for a custody peer whose metadata is received before its status
+/// is processed.
+/// 1. A finalized chain waits for peers on all sampling subnets.
+/// 2. The metadata of a supernode peer is received. The peer has no sync status yet, so it is not
+///    considered a good custody peer and the chain keeps waiting.
+/// 3. The status of the peer is processed. The peer is synced, so it does not join the chain, but
+///    the chain must resume as there now is a good peer on all sampling subnets.
+#[tokio::test]
+async fn not_enough_custody_peers_resume_after_synced_peer_status() {
+    let mut r = TestRig::default();
+    if !r.fork_name.fulu_enabled() {
+        return;
+    }
+    r.setup_finalized_sync_insufficient_peers().await;
+    let peer = r.add_supernode_peer_awaiting_status();
+    r.assert_empty_network();
+    r.add_synced_status(peer);
+    r.simulate(SimulateConfig::happy_path()).await;
+    r.assert_range_sync_completed();
+}
+
+/// PeerDAS only: same as `not_enough_custody_peers_resume_after_synced_peer_status`, but the peer
+/// is advanced. It requires a head sync, which waits for the finalized sync to complete, so the
+/// peer does not join the finalized chain either and the chain must still resume.
+#[tokio::test]
+async fn not_enough_custody_peers_resume_after_head_peer_status() {
+    let mut r = TestRig::default();
+    if !r.fork_name.fulu_enabled() {
+        return;
+    }
+    r.setup_finalized_sync_insufficient_peers().await;
+    let peer = r.add_supernode_peer_awaiting_status();
+    r.assert_empty_network();
+    r.add_head_status(peer);
     r.simulate(SimulateConfig::happy_path()).await;
     r.assert_range_sync_completed();
 }
