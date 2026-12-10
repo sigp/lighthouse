@@ -41,9 +41,10 @@ use std::time::Duration;
 use types::{
     Attestation, AttestationRef, AttesterSlashing, AttesterSlashingRef, BeaconBlock, BeaconState,
     BlobSidecar, BlobsList, BlockImportSource, Checkpoint, DataColumnSidecar,
-    DataColumnSidecarList, DataColumnSubnetId, ExecutionBlockHash, ForkVersionDecode, Hash256,
-    IndexedAttestation, IndexedPayloadAttestation, KzgProof, PayloadAttestationMessage,
-    ProposerPreparationData, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot, Uint256,
+    DataColumnSidecarList, DataColumnSubnetId, Domain, ExecutionBlockHash, ForkVersionDecode,
+    Hash256, IndexedAttestation, IndexedPayloadAttestation, KzgProof, PayloadAttestationData,
+    PayloadAttestationMessage, PayloadAttestationMessagePq, ProposerPreparationData,
+    SignedBeaconBlock, SignedExecutionPayloadEnvelope, SignedRoot, Slot, Uint256, xmss_verify,
 };
 
 // When set to true, cache any states fetched from the db.
@@ -200,6 +201,30 @@ fn default_true() -> bool {
     true
 }
 
+/// A vote of a member of the payload timeliness committee as it arrives on the wire: with a BLS
+/// signature before Pq, with an XMSS signature from Pq on.
+#[derive(Debug, Clone)]
+pub enum PayloadAttestationMessageStep {
+    Bls(PayloadAttestationMessage),
+    Xmss(PayloadAttestationMessagePq),
+}
+
+impl PayloadAttestationMessageStep {
+    fn data(&self) -> &PayloadAttestationData {
+        match self {
+            Self::Bls(message) => &message.data,
+            Self::Xmss(message) => &message.data,
+        }
+    }
+
+    fn validator_index(&self) -> u64 {
+        match self {
+            Self::Bls(message) => message.validator_index,
+            Self::Xmss(message) => message.validator_index,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Meta {
     #[serde(default, rename(deserialize = "description"))]
@@ -228,7 +253,7 @@ pub struct ForkChoiceTest<E: EthSpec> {
             AttesterSlashing<E>,
             PowBlock,
             SignedExecutionPayloadEnvelope<E>,
-            PayloadAttestationMessage,
+            PayloadAttestationMessageStep,
         >,
     >,
 }
@@ -285,7 +310,14 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     })
                 }
                 Step::Attestation { attestation, valid } => {
-                    if fork_name.gloas_enabled() {
+                    if fork_name.pq_enabled() {
+                        ssz_decode_file(&path.join(format!("{}.ssz_snappy", attestation))).map(
+                            |attestation| Step::Attestation {
+                                attestation: Attestation::Pq(attestation),
+                                valid,
+                            },
+                        )
+                    } else if fork_name.gloas_enabled() {
                         ssz_decode_file(&path.join(format!("{}.ssz_snappy", attestation))).map(
                             |attestation| Step::Attestation {
                                 attestation: Attestation::Gloas(attestation),
@@ -312,7 +344,13 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     attester_slashing,
                     valid,
                 } => {
-                    if fork_name.gloas_enabled() {
+                    if fork_name.pq_enabled() {
+                        ssz_decode_file(&path.join(format!("{}.ssz_snappy", attester_slashing)))
+                            .map(|attester_slashing| Step::AttesterSlashing {
+                                attester_slashing: AttesterSlashing::Pq(attester_slashing),
+                                valid,
+                            })
+                    } else if fork_name.gloas_enabled() {
                         ssz_decode_file(&path.join(format!("{}.ssz_snappy", attester_slashing)))
                             .map(|attester_slashing| Step::AttesterSlashing {
                                 attester_slashing: AttesterSlashing::Gloas(attester_slashing),
@@ -396,11 +434,15 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     payload_attestation_message,
                     valid,
                 } => {
-                    let msg: PayloadAttestationMessage = ssz_decode_file(
-                        &path.join(format!("{payload_attestation_message}.ssz_snappy")),
-                    )?;
+                    let message_path =
+                        path.join(format!("{payload_attestation_message}.ssz_snappy"));
+                    let payload_attestation_message = if fork_name.pq_enabled() {
+                        PayloadAttestationMessageStep::Xmss(ssz_decode_file(&message_path)?)
+                    } else {
+                        PayloadAttestationMessageStep::Bls(ssz_decode_file(&message_path)?)
+                    };
                     Ok(Step::PayloadAttestationMessage {
-                        payload_attestation_message: msg,
+                        payload_attestation_message,
                         valid,
                     })
                 }
@@ -1640,11 +1682,13 @@ impl<E: EthSpec> Tester<E> {
     }
     pub fn process_payload_attestation_message(
         &self,
-        msg: &PayloadAttestationMessage,
+        message: &PayloadAttestationMessageStep,
         valid: bool,
     ) -> Result<(), Error> {
-        let slot = msg.data.slot;
-        let block_root = msg.data.beacon_block_root;
+        let data = message.data();
+        let validator_index = message.validator_index();
+        let slot = data.slot;
+        let block_root = data.beacon_block_root;
 
         // Get the state at the block to compute the PTC and verify signature.
         let store = &self.harness.chain.store;
@@ -1658,51 +1702,33 @@ impl<E: EthSpec> Tester<E> {
                 .ok()?
         });
 
-        // Build IndexedPayloadAttestation from the message.
-        let indexed = IndexedPayloadAttestation::<E> {
-            attesting_indices: VariableList::new(vec![msg.validator_index]).unwrap(),
-            data: msg.data.clone(),
-            signature: AggregateSignature::from(&msg.signature),
-        };
-
         let result = if let Some(ref state) = state_opt {
-            is_valid_indexed_payload_attestation(
-                state,
-                &indexed,
-                VerifySignatures::True,
-                &self.spec,
-            )
-            .map_err(|e| {
-                Error::InternalError(format!(
-                    "payload attestation signature verification failed for validator {}: {:?}",
-                    msg.validator_index, e
-                ))
-            })
-            .and_then(|_| {
-                let ptc = state.get_ptc(slot, &self.spec).map_err(|e| {
-                    Error::InternalError(format!(
-                        "Could not compute PTC for block root {block_root:?} at slot {slot:?}: {e:?}"
-                    ))
-                })?;
-
-                self.harness
-                    .chain
-                    .canonical_head
-                    .fork_choice_write_lock()
-                    .on_payload_attestation(
-                        self.harness.chain.slot().unwrap(),
-                        &indexed.data,
-                        &indexed.attesting_indices,
-                        AttestationFromBlock::False,
-                        &ptc.0,
-                    )
-                    .map_err(|e| {
+            self.verify_payload_attestation_message_signature(state, message)
+                .and_then(|_| {
+                    let ptc = state.get_ptc(slot, &self.spec).map_err(|e| {
                         Error::InternalError(format!(
-                            "on_payload_attestation for validator {} failed: {:?}",
-                            msg.validator_index, e
+                            "Could not compute PTC for block root {block_root:?} at slot {slot:?}: {e:?}"
                         ))
-                    })
-            })
+                    })?;
+
+                    self.harness
+                        .chain
+                        .canonical_head
+                        .fork_choice_write_lock()
+                        .on_payload_attestation(
+                            self.harness.chain.slot().unwrap(),
+                            data,
+                            &[validator_index],
+                            AttestationFromBlock::False,
+                            &ptc.0,
+                        )
+                        .map_err(|e| {
+                            Error::InternalError(format!(
+                                "on_payload_attestation for validator {} failed: {:?}",
+                                validator_index, e
+                            ))
+                        })
+                })
         } else {
             Err(Error::InternalError(format!(
                 "Could not get state for block root {block_root:?} at slot {slot:?}"
@@ -1714,11 +1740,69 @@ impl<E: EthSpec> Tester<E> {
         } else if result.is_ok() {
             return Err(Error::DidntFail(format!(
                 "payload_attestation_message for validator {} should have failed",
-                msg.validator_index
+                validator_index
             )));
         }
 
         Ok(())
+    }
+
+    /// Verifies the signature of a payload timeliness vote against `state`, the post-state of the
+    /// block that it votes for.
+    fn verify_payload_attestation_message_signature(
+        &self,
+        state: &BeaconState<E>,
+        message: &PayloadAttestationMessageStep,
+    ) -> Result<(), Error> {
+        let validator_index = message.validator_index();
+        match message {
+            PayloadAttestationMessageStep::Bls(message) => {
+                let indexed = IndexedPayloadAttestation::<E> {
+                    attesting_indices: VariableList::new(vec![validator_index]).unwrap(),
+                    data: message.data.clone(),
+                    signature: AggregateSignature::from(&message.signature),
+                };
+                is_valid_indexed_payload_attestation(
+                    state,
+                    &indexed,
+                    VerifySignatures::True,
+                    &self.spec,
+                )
+                .map_err(|e| {
+                    Error::InternalError(format!(
+                        "payload attestation signature verification failed for validator {}: {:?}",
+                        validator_index, e
+                    ))
+                })
+            }
+            PayloadAttestationMessageStep::Xmss(message) => {
+                let xmss_pubkey = state
+                    .get_validator_xmss_pubkey(validator_index as usize)
+                    .map_err(|e| {
+                        Error::InternalError(format!(
+                            "no XMSS public key for validator {validator_index}: {e:?}"
+                        ))
+                    })?;
+                let domain = self.spec.get_domain(
+                    message.data.slot.epoch(E::slots_per_epoch()),
+                    Domain::PTCAttester,
+                    &state.fork(),
+                    state.genesis_validators_root(),
+                );
+                if xmss_verify(
+                    &xmss_pubkey,
+                    message.data.signing_root(domain),
+                    &message.signature,
+                ) {
+                    Ok(())
+                } else {
+                    Err(Error::InternalError(format!(
+                        "payload attestation signature verification failed for validator \
+                         {validator_index}"
+                    )))
+                }
+            }
+        }
     }
 
     pub fn check_payload_timeliness_vote(&self, expected: &PayloadVoteCheck) -> Result<(), Error> {

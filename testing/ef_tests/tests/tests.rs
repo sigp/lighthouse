@@ -965,6 +965,13 @@ fn fork_choice_should_apply_proposer_boost() {
 
 #[test]
 #[cfg(feature = "spec-minimal")]
+fn fork_choice_payload_boost() {
+    ForkChoiceHandler::<Spec>::new("payload_boost").run();
+    // There is no mainnet variant for this test.
+}
+
+#[test]
+#[cfg(feature = "spec-minimal")]
 fn fork_choice_filter_node_tree_variants() {
     ForkChoiceHandler::<Spec>::new("filter_node_tree_variants").run();
     // There is no mainnet variant for this test.
@@ -1063,14 +1070,15 @@ fn gossip_beacon_block() {
     GossipValidationHandler::<Spec>::new("gossip_beacon_block").run();
 }
 
+// Slashings are decoded and ignored on gossip at Pq: their verification does not exist yet.
 #[test]
 fn gossip_proposer_slashing() {
-    GossipValidationHandler::<Spec>::new("gossip_proposer_slashing").run();
+    GossipValidationHandler::<Spec>::pre_pq("gossip_proposer_slashing").run();
 }
 
 #[test]
 fn gossip_attester_slashing() {
-    GossipValidationHandler::<Spec>::new("gossip_attester_slashing").run();
+    GossipValidationHandler::<Spec>::pre_pq("gossip_attester_slashing").run();
 }
 
 #[test]
@@ -1080,7 +1088,7 @@ fn gossip_voluntary_exit() {
 
 #[test]
 fn gossip_beacon_attestation() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_attestation").run();
+    GossipValidationHandler::<Spec>::latest_stable_gloas_and_pq("gossip_beacon_attestation").run();
 }
 
 #[test]
@@ -1110,15 +1118,18 @@ fn gossip_sync_committee_contribution_and_proof() {
 
 #[test]
 fn gossip_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_data_column_sidecar").run();
+    GossipValidationHandler::<Spec>::latest_stable_gloas_and_pq("gossip_data_column_sidecar").run();
 }
 
 #[test]
 fn gossip_partial_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_partial_data_column_sidecar")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_gloas_and_pq(
+        "gossip_partial_data_column_sidecar",
+    )
+    .run();
 }
 
+// Builder bids are decoded and ignored on gossip at Pq: their verification does not exist yet.
 #[test]
 fn gossip_execution_payload_bid() {
     GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_bid").run();
@@ -1126,14 +1137,16 @@ fn gossip_execution_payload_bid() {
 
 #[test]
 fn gossip_execution_payload_envelope() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_envelope").run();
+    GossipValidationHandler::<Spec>::gloas_and_pq("gossip_execution_payload_envelope").run();
 }
 
 #[test]
 fn gossip_payload_attestation_message() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_payload_attestation_message").run();
+    GossipValidationHandler::<Spec>::gloas_and_pq("gossip_payload_attestation_message").run();
 }
 
+// Proposer preferences are decoded and ignored on gossip at Pq: their verification does not exist
+// yet.
 #[test]
 fn gossip_proposer_preferences() {
     GossipValidationHandler::<Spec>::gloas_only("gossip_proposer_preferences").run();
