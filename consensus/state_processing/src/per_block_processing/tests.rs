@@ -254,7 +254,7 @@ async fn invalid_deposit_deposit_count_too_big() {
         .unwrap();
 
     let big_deposit_count = NUM_DEPOSITS + 1;
-    state.eth1_data_mut().deposit_count = big_deposit_count;
+    state.eth1_data_mut().unwrap().deposit_count = big_deposit_count;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we incremented the deposit_count
@@ -289,7 +289,7 @@ async fn invalid_deposit_count_too_small() {
         .unwrap();
 
     let small_deposit_count = NUM_DEPOSITS - 1;
-    state.eth1_data_mut().deposit_count = small_deposit_count;
+    state.eth1_data_mut().unwrap().deposit_count = small_deposit_count;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we decremented the deposit_count
@@ -322,11 +322,11 @@ async fn invalid_deposit_bad_merkle_proof() {
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
-    let bad_index = state.eth1_deposit_index() as usize;
+    let bad_index = state.eth1_deposit_index().unwrap() as usize;
 
     // Manually offsetting deposit count and index to trigger bad merkle proof
-    state.eth1_data_mut().deposit_count += 1;
-    *state.eth1_deposit_index_mut() += 1;
+    state.eth1_data_mut().unwrap().deposit_count += 1;
+    *state.eth1_deposit_index_mut().unwrap() += 1;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting BadMerkleProof because the proofs were created with different indices

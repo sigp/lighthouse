@@ -448,7 +448,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         drop(slashings_and_exits_span);
 
-        let eth1_data = state.eth1_data().clone();
+        // The Pq state has no eth1 data (EIP-8015).
+        let eth1_data = state.eth1_data().cloned().unwrap_or_default();
 
         let deposits = vec![];
 

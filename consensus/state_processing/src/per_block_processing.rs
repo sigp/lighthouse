@@ -210,7 +210,10 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
-    process_eth1_data(state, block.body().eth1_data())?;
+    // The eth1 data and its votes are removed in Pq (EIP-8015).
+    if !state.fork_name_unchecked().pq_enabled() {
+        process_eth1_data(state, block.body().eth1_data())?;
+    }
     process_operations(
         state,
         block.body(),
@@ -220,7 +223,10 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         spec,
     )?;
 
-    if let Ok(sync_aggregate) = block.body().sync_aggregate() {
+    // Sync committees are removed in Pq.
+    if !state.fork_name_unchecked().pq_enabled()
+        && let Ok(sync_aggregate) = block.body().sync_aggregate()
+    {
         process_sync_aggregate(
             state,
             sync_aggregate,
@@ -360,10 +366,10 @@ pub fn process_eth1_data<E: EthSpec>(
     eth1_data: &Eth1Data,
 ) -> Result<(), BeaconStateError> {
     if let Some(new_eth1_data) = get_new_eth1_data(state, eth1_data)? {
-        *state.eth1_data_mut() = new_eth1_data;
+        *state.eth1_data_mut()? = new_eth1_data;
     }
 
-    state.eth1_data_votes_mut().push(eth1_data.clone())?;
+    state.eth1_data_votes_mut()?.push(eth1_data.clone())?;
 
     Ok(())
 }
@@ -373,9 +379,9 @@ pub fn process_eth1_data<E: EthSpec>(
 pub fn get_new_eth1_data<E: EthSpec>(
     state: &BeaconState<E>,
     eth1_data: &Eth1Data,
-) -> Result<Option<Eth1Data>, ArithError> {
+) -> Result<Option<Eth1Data>, BeaconStateError> {
     let num_votes = state
-        .eth1_data_votes()
+        .eth1_data_votes()?
         .iter()
         .filter(|vote| *vote == eth1_data)
         .count();

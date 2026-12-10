@@ -219,7 +219,7 @@ fn initialize_ptc_window<E: EthSpec>(
         }
     }
 
-    *state.ptc_window_mut()? = Vector::new(ptcs)?;
+    *state.ptc_window_gloas_mut()? = Vector::new(ptcs)?;
 
     Ok(())
 }

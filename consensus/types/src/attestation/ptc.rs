@@ -1,8 +1,18 @@
 use crate::EthSpec;
-use ssz_types::FixedVector;
+use std::marker::PhantomData;
 
+/// The payload timeliness committee of a slot, with possible duplicates.
+///
+/// It has `PTC_SIZE` members before Pq and `PTC_SIZE_PQ` members from Pq on, so its length is
+/// that of the state it was read from.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PTC<E: EthSpec>(pub FixedVector<usize, E::PTCSize>);
+pub struct PTC<E: EthSpec>(pub Vec<usize>, PhantomData<E>);
+
+impl<E: EthSpec> PTC<E> {
+    pub fn new(members: Vec<usize>) -> Self {
+        Self(members, PhantomData)
+    }
+}
 
 impl<'a, E: EthSpec> IntoIterator for &'a PTC<E> {
     type Item = &'a usize;

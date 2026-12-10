@@ -369,7 +369,9 @@ where
         &mut self,
         block: &'a SignedBeaconBlock<E, Payload>,
     ) -> Result<()> {
-        if let Ok(sync_aggregate) = block.message().body().sync_aggregate()
+        // Sync committees are removed in Pq.
+        if !self.state.fork_name_unchecked().pq_enabled()
+            && let Ok(sync_aggregate) = block.message().body().sync_aggregate()
             && let Some(signature_set) = sync_aggregate_signature_set(
                 &self.decompressor,
                 sync_aggregate,

@@ -34,7 +34,13 @@ pub fn process_epoch<E: EthSpec>(
     initialize_epoch_cache(state, spec)?;
     initialize_progressive_balances_cache::<E>(state, spec)?;
 
-    let sync_committee = state.current_sync_committee()?.clone();
+    // Sync committees are removed in Pq.
+    let has_sync_committees = !state.fork_name_unchecked().pq_enabled();
+    let sync_committee = if has_sync_committees {
+        Some(state.current_sync_committee()?.clone())
+    } else {
+        None
+    };
 
     // Justification and finalization.
     let justification_and_finalization_state = process_justification_and_finalization(state)?;
@@ -75,7 +81,9 @@ pub fn process_epoch<E: EthSpec>(
     // Rotate current/previous epoch participation
     process_participation_flag_updates(state)?;
 
-    process_sync_committee_updates(state, spec)?;
+    if has_sync_committees {
+        process_sync_committee_updates(state, spec)?;
+    }
 
     // Rotate the epoch caches to suit the epoch transition.
     state.advance_caches()?;

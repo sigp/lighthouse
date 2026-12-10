@@ -50,8 +50,10 @@ pub trait Handler {
             if fork_name == ForkName::Heze {
                 continue;
             }
-            // There are no Pq spec test vectors in consensus-spec-tests.
-            if fork_name == ForkName::Pq {
+            // The Pq vectors are not part of a consensus-spec-tests release: they are generated
+            // from the consensus-specs branch of `specs/_features/pq` and placed under
+            // `tests/<config>/pq` by hand. Run the handlers that those vectors have, if present.
+            if fork_name == ForkName::Pq && !self.handler_path(&fork_name.to_string()).exists() {
                 continue;
             }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
