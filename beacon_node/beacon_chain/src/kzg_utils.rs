@@ -6,7 +6,6 @@ use rayon::prelude::*;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use std::sync::Arc;
 use tracing::instrument;
-use tree_hash::TreeHash;
 use types::data::{
     Cell, CellBitmap, ColumnIndex, DataColumn, DataColumnSidecarError, PartialDataColumn,
     PartialDataColumnHeader, PartialDataColumnView,
@@ -301,20 +300,20 @@ pub fn blobs_to_data_column_sidecars<E: EthSpec>(
         .body()
         .blob_kzg_commitments()
         .map_err(|_err| DataColumnSidecarError::PreDeneb)?;
-    let signed_block_header = block.signed_block_header();
-
     let blob_cells_and_proofs_vec =
         compute_cells_with_provided_proofs::<E>(blobs, cell_proofs, kzg)?;
 
     if block.fork_name_unchecked().gloas_enabled() {
         build_data_column_sidecars_gloas(
-            signed_block_header.message.tree_hash_root(),
+            // The root of the block's header, which a Gloas column refers to its block by.
+            block.canonical_root(),
             block.slot(),
             blob_cells_and_proofs_vec,
             spec,
         )
         .map_err(DataColumnSidecarError::BuildSidecarFailed)
     } else {
+        let signed_block_header = block.signed_block_header()?;
         let kzg_commitments_inclusion_proof =
             block.message().body().kzg_commitments_merkle_proof()?;
         build_data_column_sidecars_fulu(
@@ -1348,7 +1347,7 @@ mod test {
             KzgCommitments::<E>::new(vec![KzgCommitment::empty_for_testing(); num_of_blobs])
                 .unwrap();
 
-        let mut signed_block = SignedBeaconBlock::from_block(block, Signature::empty());
+        let mut signed_block = SignedBeaconBlock::from_block(block, Signature::empty()).unwrap();
         let fork = signed_block.fork_name_unchecked();
         let (blobs_bundle, _) = generate_blobs::<E>(num_of_blobs, fork).unwrap();
         let BlobsBundle {

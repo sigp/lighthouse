@@ -189,6 +189,24 @@ impl From<String> for Error {
     }
 }
 
+/// The header of `block` with its BLS signature, as the `beacon/headers` endpoints serve it.
+///
+/// Returns a `PqNotImplemented` rejection for a Pq block: its header carries an XMSS signature,
+/// which `BlockHeaderAndSignature` cannot hold.
+fn block_header_and_signature<E: EthSpec>(
+    block: &SignedBlindedBeaconBlock<E>,
+) -> Result<api_types::BlockHeaderAndSignature, Rejection> {
+    let signature = block.signature().map_err(|_| {
+        warp_utils::reject::pq_not_implemented(
+            "the header of a Pq block, which carries an XMSS signature".to_owned(),
+        )
+    })?;
+    Ok(api_types::BlockHeaderAndSignature {
+        message: block.message().block_header(),
+        signature: signature.clone().into(),
+    })
+}
+
 /// Creates a `warp` logging wrapper which we use for Prometheus metrics (not necessarily logging,
 /// per say).
 pub fn prometheus_metrics() -> warp::filters::log::Log<impl Fn(warp::filters::log::Info) + Clone> {
@@ -781,10 +799,7 @@ pub async fn serve<T: BeaconChainTypes>(
                     let data = api_types::BlockHeaderData {
                         root,
                         canonical: true,
-                        header: api_types::BlockHeaderAndSignature {
-                            message: block.message().block_header(),
-                            signature: block.signature().clone().into(),
-                        },
+                        header: block_header_and_signature(&block)?,
                     };
 
                     Ok(api_types::GenericResponse::from(vec![data])
@@ -825,10 +840,7 @@ pub async fn serve<T: BeaconChainTypes>(
                     let data = api_types::BlockHeaderData {
                         root,
                         canonical,
-                        header: api_types::BlockHeaderAndSignature {
-                            message: block.message().block_header(),
-                            signature: block.signature().clone().into(),
-                        },
+                        header: block_header_and_signature(&block)?,
                     };
 
                     Ok(api_types::ExecutionOptimisticFinalizedResponse {

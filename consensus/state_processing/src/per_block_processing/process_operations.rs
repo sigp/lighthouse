@@ -12,6 +12,8 @@ use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_
 use types::consts::gloas::PAYLOAD_BUILDER_VERSION;
 use types::is_builder_withdrawal_credential;
 
+/// Returns `BlockProcessingError::PqNotImplemented` for a Pq block body, whose operations are of
+/// the Pq types.
 pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block_body: BeaconBlockBodyRef<E, Payload>,
@@ -20,6 +22,10 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if block_body.fork_name().pq_enabled() {
+        return Err(BlockProcessingError::PqNotImplemented);
+    }
+
     // [New in Gloas:EIP7688] The spec asserts the operation list lengths explicitly.
     if state.fork_name_unchecked().gloas_enabled() {
         verify_operation_list_lengths(block_body)?;
@@ -27,7 +33,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
     process_proposer_slashings(
         state,
-        &block_body.proposer_slashings().to_cow_slice(),
+        &block_body.proposer_slashings()?.to_cow_slice(),
         verify_signatures,
         ctxt,
         spec,
@@ -47,13 +53,10 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
-    // The former deposit mechanism and its state fields are removed in Pq (EIP-8015).
-    if !state.fork_name_unchecked().pq_enabled() {
-        process_deposits(state, block_body.deposits(), spec)?;
-    }
+    process_deposits(state, block_body.deposits(), spec)?;
     process_exits(
         state,
-        &block_body.voluntary_exits().to_cow_slice(),
+        &block_body.voluntary_exits()?.to_cow_slice(),
         verify_signatures,
         spec,
     )?;
@@ -94,13 +97,15 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 ///
 /// The progressive list types enforce the same limits on decoding, construction and mutation, so
 /// these checks are redundant with the types and are not expected to fail.
+///
+/// The lists that a Pq body does not have count as empty.
 pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>>(
     block_body: BeaconBlockBodyRef<E, Payload>,
 ) -> Result<(), BlockProcessingError> {
     let checks: [(&str, usize, usize); 7] = [
         (
             "proposer_slashings",
-            block_body.proposer_slashings().len(),
+            block_body.proposer_slashings_len(),
             E::MaxProposerSlashings::to_usize(),
         ),
         (
@@ -117,7 +122,10 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits().len(),
+            block_body
+                .voluntary_exits()
+                .map(|exits| exits.len())
+                .unwrap_or(0),
             E::MaxVoluntaryExits::to_usize(),
         ),
         (

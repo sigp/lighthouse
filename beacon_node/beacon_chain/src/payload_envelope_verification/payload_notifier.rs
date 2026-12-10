@@ -84,12 +84,11 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             }
         };
 
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .map_err(|e| PayloadVerificationError::BeaconChainError(Box::new(e.into())))?
-            .message;
+            .execution_payload_bid()
+            .map_err(|e| PayloadVerificationError::BeaconChainError(Box::new(e.into())))?;
 
         let versioned_hashes = bid
             .blob_kzg_commitments

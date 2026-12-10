@@ -133,6 +133,12 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         .fork_name(spec)
         .map_err(BlockProcessingError::InconsistentStateFork)?;
 
+    // Processing a Pq block is not implemented. Everything below is for the blocks of the
+    // earlier forks.
+    if fork_name.pq_enabled() {
+        return Err(BlockProcessingError::PqNotImplemented);
+    }
+
     // Process deferred execution requests from the parent's envelope.
     if fork_name.gloas_enabled() {
         process_parent_execution_payload(state, block, spec)?;
@@ -210,10 +216,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
-    // The eth1 data and its votes are removed in Pq (EIP-8015).
-    if !state.fork_name_unchecked().pq_enabled() {
-        process_eth1_data(state, block.body().eth1_data())?;
-    }
+    process_eth1_data(state, block.body().eth1_data()?)?;
     process_operations(
         state,
         block.body(),
@@ -223,10 +226,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         spec,
     )?;
 
-    // Sync committees are removed in Pq.
-    if !state.fork_name_unchecked().pq_enabled()
-        && let Ok(sync_aggregate) = block.body().sync_aggregate()
-    {
+    if let Ok(sync_aggregate) = block.body().sync_aggregate() {
         process_sync_aggregate(
             state,
             sync_aggregate,
@@ -331,6 +331,9 @@ pub fn verify_block_signature<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
 /// Verifies the `randao_reveal` against the block's proposer pubkey and updates
 /// `state.latest_randao_mixes`.
+///
+/// Returns `BlockProcessingError::PqNotImplemented` for a Pq block, whose RANDAO reveal is a VRF
+/// proof rather than a BLS signature.
 pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block: BeaconBlockRef<'_, E, Payload>,
@@ -338,6 +341,11 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    let randao_reveal = block
+        .body()
+        .randao_reveal()
+        .map_err(|_| BlockProcessingError::PqNotImplemented)?;
+
     if verify_signatures.is_true() {
         // Verify RANDAO reveal signature.
         let proposer_index = ctxt.get_proposer_index(state, spec)?;
@@ -355,7 +363,7 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     // Update the current epoch RANDAO mix.
-    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal())?;
+    state.update_randao_mix(state.current_epoch(), randao_reveal)?;
 
     Ok(())
 }
@@ -565,11 +573,18 @@ pub fn compute_timestamp_at_slot<E: EthSpec>(
 ///
 /// `process_parent_execution_payload` must be called before `process_execution_payload_bid`
 /// (which overwrites `state.latest_execution_payload_bid`).
+///
+/// Returns `BlockProcessingError::PqNotImplemented` for a Pq block, whose parent execution
+/// requests are of the Pq type.
 pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block: BeaconBlockRef<'_, E, Payload>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if block.fork_name_unchecked().pq_enabled() {
+        return Err(BlockProcessingError::PqNotImplemented);
+    }
+
     let bid_parent_block_hash = block
         .body()
         .signed_execution_payload_bid()?

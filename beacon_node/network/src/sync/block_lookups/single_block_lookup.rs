@@ -260,9 +260,9 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                 block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .ok()
-                    .map(|bid| bid.message.block_hash)
+                    .map(|bid| bid.block_hash)
             })
     }
 

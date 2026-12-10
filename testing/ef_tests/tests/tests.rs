@@ -365,6 +365,7 @@ mod ssz_static {
         SszStaticHandler::<BeaconBlockBodyFulu<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<BeaconBlockBodyGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<BeaconBlockBodyHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<BeaconBlockBodyPq<Spec>, Spec>::pq_only().run();
     }
 
     // Altair and later

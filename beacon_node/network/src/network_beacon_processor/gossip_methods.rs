@@ -1777,6 +1777,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
                 return None;
             }
+            // A Pq block that this node cannot verify is neither valid nor invalid.
+            Err(e @ BlockError::PqNotImplemented(_)) => {
+                warn!(
+                    error = ?e,
+                    %block_root,
+                    "Gossip block verification not implemented"
+                );
+                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
+                return None;
+            }
             Err(
                 BlockError::DuplicateFullyImported(_)
                 | BlockError::DuplicateImportStatusUnknown(..),

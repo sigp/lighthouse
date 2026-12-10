@@ -421,12 +421,12 @@ where
                 .map_err(Error::BeaconStateError)?;
 
         let (execution_status, execution_payload_parent_hash, execution_payload_block_hash) =
-            if let Ok(signed_bid) = anchor_block.message().body().signed_execution_payload_bid() {
+            if let Ok(bid) = anchor_block.message().body().execution_payload_bid() {
                 // Gloas: checkpoint sync fetches the anchor's payload later.
                 (
-                    ExecutionStatus::NotYetRevealed(signed_bid.message.block_hash),
-                    Some(signed_bid.message.parent_block_hash),
-                    Some(signed_bid.message.block_hash),
+                    ExecutionStatus::NotYetRevealed(bid.block_hash),
+                    Some(bid.parent_block_hash),
+                    Some(bid.block_hash),
                 )
             } else if let Ok(execution_payload) = anchor_block.message().execution_payload() {
                 // Pre-Gloas forks: do not set payload hashes, they are only used post-Gloas.
@@ -829,8 +829,8 @@ where
         if let Some(parent_block_hash) = parent_block.execution_payload_block_hash {
             let builds_on_full = block
                 .body()
-                .signed_execution_payload_bid()
-                .is_ok_and(|bid| bid.message.parent_block_hash == parent_block_hash);
+                .execution_payload_bid()
+                .is_ok_and(|bid| bid.parent_block_hash == parent_block_hash);
             if builds_on_full && !self.is_payload_received(&block.parent_root()) {
                 return Err(Error::InvalidBlock(InvalidBlock::ParentPayloadNotVerified(
                     block.parent_root(),
@@ -929,8 +929,8 @@ where
         // This is an optimization. It should reduce the amount of times we run
         // `process_justification_and_finalization` by approximately 1/3rd when the chain is
         // performing optimally.
-        let has_slashings = !block.body().proposer_slashings().is_empty()
-            || block.body().attester_slashings_len() > 0;
+        let has_slashings =
+            block.body().proposer_slashings_len() > 0 || block.body().attester_slashings_len() > 0;
         let parent_checkpoints = parent_block
             .unrealized_justified_checkpoint
             .zip(parent_block.unrealized_finalized_checkpoint)
@@ -1054,11 +1054,8 @@ where
         };
 
         let (execution_payload_parent_hash, execution_payload_block_hash) =
-            if let Ok(signed_bid) = block.body().signed_execution_payload_bid() {
-                (
-                    Some(signed_bid.message.parent_block_hash),
-                    Some(signed_bid.message.block_hash),
-                )
+            if let Ok(bid) = block.body().execution_payload_bid() {
+                (Some(bid.parent_block_hash), Some(bid.block_hash))
             } else {
                 (None, None)
             };

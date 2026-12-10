@@ -95,7 +95,7 @@ mod tests {
 
         GossipVerifiedEnvelope {
             signed_envelope: Arc::new(signed_envelope.into()),
-            block: Arc::new(SignedBeaconBlock::from_block(block, Signature::empty())),
+            block: Arc::new(SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()),
             snapshot: None,
         }
     }

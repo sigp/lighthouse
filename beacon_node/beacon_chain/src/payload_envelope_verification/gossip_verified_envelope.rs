@@ -432,11 +432,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 )));
             }
         };
-        let execution_bid = &block
-            .message()
-            .body()
-            .signed_execution_payload_bid()?
-            .message;
+        let execution_bid = block.message().body().execution_payload_bid()?;
 
         verify_envelope_consistency(envelope, &block, execution_bid, latest_finalized_slot)?;
         verify_payload_timestamp(envelope, block_slot, ctx)?;
@@ -737,7 +733,7 @@ mod tests {
                 _phantom: PhantomData,
             },
         });
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()
     }
 
     fn make_bid(builder_index: u64, block_hash: ExecutionBlockHash) -> ExecutionPayloadBid<E> {

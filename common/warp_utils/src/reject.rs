@@ -137,6 +137,16 @@ pub fn unsupported_media_type(msg: String) -> warp::reject::Rejection {
     warp::reject::custom(UnsupportedMediaType(msg))
 }
 
+/// The named handling of a Pq container is not implemented.
+#[derive(Debug)]
+pub struct PqNotImplemented(pub String);
+
+impl Reject for PqNotImplemented {}
+
+pub fn pq_not_implemented(what: String) -> warp::reject::Rejection {
+    warp::reject::custom(PqNotImplemented(what))
+}
+
 #[derive(Debug)]
 pub struct IndexedBadRequestErrors {
     pub message: String,
@@ -211,6 +221,9 @@ pub async fn handle_rejection(err: warp::Rejection) -> Result<impl warp::Reply, 
     } else if let Some(e) = err.find::<crate::reject::NotSynced>() {
         code = StatusCode::SERVICE_UNAVAILABLE;
         message = format!("SERVICE_UNAVAILABLE: beacon node is syncing: {}", e.0);
+    } else if let Some(e) = err.find::<crate::reject::PqNotImplemented>() {
+        code = StatusCode::NOT_IMPLEMENTED;
+        message = format!("NOT_IMPLEMENTED: {}", e.0);
     } else if let Some(e) = err.find::<crate::reject::InvalidAuthorization>() {
         code = StatusCode::FORBIDDEN;
         message = format!("FORBIDDEN: Invalid auth token: {}", e.0);

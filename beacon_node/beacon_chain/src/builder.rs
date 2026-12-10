@@ -50,8 +50,8 @@ use tracing::{debug, error, info, warn};
 use tree_hash::TreeHash;
 use types::data::CustodyIndex;
 use types::{
-    BeaconState, BlobSidecarList, ChainSpec, ColumnIndex, DataColumnSidecarList, EthSpec, Hash256,
-    SignedBeaconBlock, Slot,
+    BeaconBlock, BeaconState, BlobSidecarList, ChainSpec, ColumnIndex, DataColumnSidecarList,
+    EthSpec, Hash256, SignedBeaconBlock, Slot, XmssSignature,
 };
 
 /// An empty struct used to "witness" all the `BeaconChainTypes` traits. It has no user-facing
@@ -1447,12 +1447,15 @@ fn make_genesis_block<E: EthSpec>(
         .update_tree_hash_cache()
         .map_err(|e| format!("Error hashing genesis state: {:?}", e))?;
 
-    Ok(SignedBeaconBlock::from_block(
-        block,
-        // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
-        // block consistent with every other block.
-        Signature::empty(),
-    ))
+    // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
+    // block consistent with every other block. It is of the scheme of the genesis fork.
+    match block {
+        block @ BeaconBlock::Pq(_) => {
+            SignedBeaconBlock::from_block_pq(block, XmssSignature::empty())
+        }
+        block => SignedBeaconBlock::from_block(block, Signature::empty()),
+    }
+    .map_err(|e| format!("Error building signed genesis block: {:?}", e))
 }
 
 // Helper function to return more useful errors when reading from the database.
@@ -1512,10 +1515,14 @@ fn build_data_columns_from_blobs<E: EthSpec>(
                 .kzg_commitments_merkle_proof()
                 .map_err(|e| format!("Failed to compute kzg commitments merkle proof: {e:?}"))?;
 
+            let signed_block_header = block
+                .signed_block_header()
+                .map_err(|e| format!("Failed to build signed block header: {e:?}"))?;
+
             build_data_column_sidecars_fulu(
                 kzg_commitments,
                 kzg_commitments_inclusion_proof,
-                block.signed_block_header(),
+                signed_block_header,
                 blob_cells_and_proofs_vec,
                 spec,
             )

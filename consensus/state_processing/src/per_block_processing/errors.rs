@@ -121,6 +121,10 @@ pub enum BlockProcessingError {
     },
     /// Parent was not full but non-empty execution requests were provided
     NonEmptyParentExecutionRequests,
+    /// The block is a Pq block, and processing it is not implemented: its RANDAO reveal is a VRF
+    /// proof, its signatures are XMSS signatures, and its operations, payload bid and parent
+    /// execution requests are of the Pq types. Block validity was not determined.
+    PqNotImplemented,
 }
 
 impl From<BeaconStateError> for BlockProcessingError {

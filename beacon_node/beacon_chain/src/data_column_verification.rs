@@ -2223,7 +2223,7 @@ mod test {
                 column: vec![].try_into().unwrap(),
                 kzg_commitments: commitments.try_into().unwrap(),
                 kzg_proofs: vec![].try_into().unwrap(),
-                signed_block_header: block.signed_block_header(),
+                signed_block_header: block.signed_block_header().unwrap(),
                 kzg_commitments_inclusion_proof: block
                     .message()
                     .body()
@@ -2699,7 +2699,7 @@ mod test {
         bid.blob_kzg_commitments = ProgressiveVariableList::new(commitments).unwrap();
         harness.chain.pending_payload_cache.insert_block(
             block_root,
-            Arc::new(SignedBeaconBlock::from_block(block, Signature::empty())),
+            Arc::new(SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()),
             BlockImportSource::Gossip,
         );
     }
