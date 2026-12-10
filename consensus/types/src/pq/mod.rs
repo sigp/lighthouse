@@ -11,7 +11,7 @@ mod signatures;
 mod voluntary_exit_request;
 mod vrf;
 
-pub use attester_record::{AttesterRecord, AttesterRecordMap};
+pub use attester_record::{AttesterRecord, AttesterRecordMap, AttestingSet};
 pub use preregistration::{ValidatorPreregistration, ValidatorPreregistrationRequest};
 pub use registration::{
     BuilderPqRegistration, BuilderPqRegistrationRequest, ValidatorPqData, ValidatorPqRegistration,

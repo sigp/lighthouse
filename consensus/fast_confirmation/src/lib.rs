@@ -81,6 +81,8 @@ pub enum Error {
     IndexOutOfBounds(usize),
     AttestationShufflingIdError(BeaconStateError),
     CommitteeCacheError(BeaconStateError),
+    /// The attester records of a Pq state could not be read.
+    AttestingSetError(BeaconStateError),
     SupportDiscountExceedsMaximumSupport {
         support_discount: u64,
         maximum_support: u64,

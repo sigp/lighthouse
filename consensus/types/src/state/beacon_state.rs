@@ -46,7 +46,7 @@ use crate::{
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
     pq::{
-        AttesterRecord, AttesterRecordMap, BuilderPqRegistration, ValidatorPqData,
+        AttesterRecord, AttesterRecordMap, AttestingSet, BuilderPqRegistration, ValidatorPqData,
         ValidatorPqRegistration, ValidatorPreregistration, XmssPublicKey,
     },
     state::{
@@ -1279,6 +1279,16 @@ impl<E: EthSpec> BeaconState<E> {
     /// The attester records of a Pq state by validator index.
     pub fn attester_record_map(&self) -> Result<AttesterRecordMap, BeaconStateError> {
         Ok(AttesterRecordMap::new(self.attester_records()?.iter()))
+    }
+
+    /// The test for the validators that votes and totals of active stake count: the active
+    /// validators before Pq, those of the attesting set from Pq on.
+    pub fn attesting_set(&self) -> Result<AttestingSet, BeaconStateError> {
+        if self.fork_name_unchecked().pq_enabled() {
+            Ok(AttestingSet::Records(self.attester_record_map()?))
+        } else {
+            Ok(AttestingSet::Active)
+        }
     }
 
     /// The validators of the attesting set at `epoch`, in the order of their indices: those
