@@ -288,6 +288,20 @@ pub struct ChainSpec {
     pub pq_fork_version: [u8; 4],
     /// The Pq fork epoch is optional, with `None` representing "Pq never happens".
     pub pq_fork_epoch: Option<Epoch>,
+    /// The largest maximum effective balance that compounding withdrawal credentials can
+    /// choose.
+    pub max_effective_balance_pq: u64,
+    /// The attestation signatures that a block can carry, those of its attester slashings
+    /// included.
+    pub max_attestation_signatures_per_block: u64,
+    pub validator_preregistrations_limit: u64,
+    pub preregistration_expiry_epochs: Epoch,
+    pub unregistered_validator_withdrawability_delay: Epoch,
+    /// The number of seats in the attesting set.
+    pub max_active_validators: u64,
+    /// A validator in the reserve earns the attestation reward of a validator that attested,
+    /// less `1 / RESERVE_REWARD_QUOTIENT` of it.
+    pub reserve_reward_quotient: u64,
 
     /*
      * Networking
@@ -1490,6 +1504,16 @@ impl ChainSpec {
              */
             pq_fork_version: [0xef, 0x00, 0x00, 0x00],
             pq_fork_epoch: None,
+            max_effective_balance_pq: option_wrapper(|| {
+                u64::checked_pow(2, 13)?.checked_mul(u64::checked_pow(10, 9)?)
+            })
+            .expect("calculation does not overflow"),
+            max_attestation_signatures_per_block: 1024,
+            validator_preregistrations_limit: 524_288,
+            preregistration_expiry_epochs: Epoch::new(8192),
+            unregistered_validator_withdrawability_delay: Epoch::new(16_384),
+            max_active_validators: 16_384,
+            reserve_reward_quotient: 10,
 
             /*
              * Network specific
@@ -1650,6 +1674,9 @@ impl ChainSpec {
             // Pq
             pq_fork_version: [0xef, 0x00, 0x00, 0x01],
             pq_fork_epoch: None,
+            max_attestation_signatures_per_block: 128,
+            validator_preregistrations_limit: 64,
+            preregistration_expiry_epochs: Epoch::new(8),
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -1953,6 +1980,16 @@ impl ChainSpec {
              */
             pq_fork_version: [0xef, 0x00, 0x00, 0x64],
             pq_fork_epoch: None,
+            max_effective_balance_pq: option_wrapper(|| {
+                u64::checked_pow(2, 13)?.checked_mul(u64::checked_pow(10, 9)?)
+            })
+            .expect("calculation does not overflow"),
+            max_attestation_signatures_per_block: 1024,
+            validator_preregistrations_limit: 524_288,
+            preregistration_expiry_epochs: Epoch::new(8192),
+            unregistered_validator_withdrawability_delay: Epoch::new(16_384),
+            max_active_validators: 16_384,
+            reserve_reward_quotient: 10,
 
             /*
              * Network specific
@@ -2281,6 +2318,15 @@ pub struct Config {
     #[serde(serialize_with = "serialize_fork_epoch")]
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub pq_fork_epoch: Option<MaybeQuoted<Epoch>>,
+    #[serde(default = "default_unregistered_validator_withdrawability_delay")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    unregistered_validator_withdrawability_delay: u64,
+    #[serde(default = "default_max_active_validators")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    max_active_validators: u64,
+    #[serde(default = "default_reserve_reward_quotient")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    reserve_reward_quotient: u64,
 
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2533,6 +2579,18 @@ fn default_heze_fork_version() -> [u8; 4] {
 fn default_pq_fork_version() -> [u8; 4] {
     // This value shouldn't be used.
     [0xff, 0xff, 0xff, 0xff]
+}
+
+const fn default_unregistered_validator_withdrawability_delay() -> u64 {
+    16_384
+}
+
+const fn default_max_active_validators() -> u64 {
+    16_384
+}
+
+const fn default_reserve_reward_quotient() -> u64 {
+    10
 }
 
 /// Placeholder value: 2^256-2^10 (115792089237316195423570985008687907853269984665640564039457584007913129638912).
@@ -2966,6 +3024,11 @@ impl Config {
 
             pq_fork_version: spec.pq_fork_version,
             pq_fork_epoch: spec.pq_fork_epoch.map(|epoch| MaybeQuoted { value: epoch }),
+            unregistered_validator_withdrawability_delay: spec
+                .unregistered_validator_withdrawability_delay
+                .as_u64(),
+            max_active_validators: spec.max_active_validators,
+            reserve_reward_quotient: spec.reserve_reward_quotient,
 
             seconds_per_slot: Some(MaybeQuoted {
                 value: spec.seconds_per_slot,
@@ -3098,6 +3161,9 @@ impl Config {
             heze_fork_epoch,
             pq_fork_version,
             pq_fork_epoch,
+            unregistered_validator_withdrawability_delay,
+            max_active_validators,
+            reserve_reward_quotient,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3236,6 +3302,11 @@ impl Config {
             heze_fork_epoch: heze_fork_epoch.map(|q| q.value),
             pq_fork_version,
             pq_fork_epoch: pq_fork_epoch.map(|q| q.value),
+            unregistered_validator_withdrawability_delay: Epoch::new(
+                unregistered_validator_withdrawability_delay,
+            ),
+            max_active_validators,
+            reserve_reward_quotient,
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,

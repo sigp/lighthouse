@@ -5,7 +5,7 @@ use std::{
 
 use safe_arith::{ArithError, SafeArith};
 use serde::{Deserialize, Serialize};
-use typenum::{U, Unsigned};
+use typenum::{Prod, U, Unsigned};
 
 use crate::core::{ChainSpec, Epoch};
 
@@ -171,6 +171,33 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     type MaxBuildersPerWithdrawalsSweep: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxBuilderDepositRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxBuilderExitRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+
+    /*
+     * New in Pq, with the EIP-8483 registrations of Heze
+     */
+    type MaxValidatorPqRegistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    type MaxBuilderPqRegistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    type PtcSizePq: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxVoluntaryExitRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxValidatorPreregistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    /// The limit of `XMSSSignatures`: one signature for each validator of each committee of a
+    /// slot.
+    type MaxXmssSignaturesBytes: Unsigned + Clone + Sync + Send + Debug + PartialEq + Eq;
 
     fn default_spec() -> ChainSpec;
 
@@ -439,6 +466,34 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::MaxBuilderExitRequestsPerPayload::to_usize()
     }
 
+    /// Returns the `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_validator_pq_registration_requests_per_payload() -> usize {
+        Self::MaxValidatorPqRegistrationRequestsPerPayload::to_usize()
+    }
+
+    /// Returns the `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_builder_pq_registration_requests_per_payload() -> usize {
+        Self::MaxBuilderPqRegistrationRequestsPerPayload::to_usize()
+    }
+
+    /// Returns the `PTC_SIZE_PQ` constant for this specification.
+    fn ptc_size_pq() -> usize {
+        Self::PtcSizePq::to_usize()
+    }
+
+    /// Returns the `MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD` constant for this specification.
+    fn max_voluntary_exit_requests_per_payload() -> usize {
+        Self::MaxVoluntaryExitRequestsPerPayload::to_usize()
+    }
+
+    /// Returns the `MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_validator_preregistration_requests_per_payload() -> usize {
+        Self::MaxValidatorPreregistrationRequestsPerPayload::to_usize()
+    }
+
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE` constant for this specification.
     fn max_signed_aggregate_and_proof_size() -> usize;
 
@@ -524,6 +579,19 @@ macro_rules! preset_types {
         type MaxBuilderDepositRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
         type MaxBuilderExitRequestsPerPayload = U<{ $spec::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD }>;
+        type MaxValidatorPqRegistrationRequestsPerPayload =
+            U<{ $spec::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        type MaxBuilderPqRegistrationRequestsPerPayload =
+            U<{ $spec::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        type PtcSizePq = U<{ $spec::PTC_SIZE_PQ }>;
+        type MaxVoluntaryExitRequestsPerPayload =
+            U<{ $spec::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD }>;
+        type MaxValidatorPreregistrationRequestsPerPayload =
+            U<{ $spec::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        // `MAX_VALIDATORS_PER_SLOT * XMSS_SIGNATURE_SIZE`, with 2404 as 4 * 601: typenum has
+        // no constant for the product, nor for 2404.
+        type MaxXmssSignaturesBytes =
+            Prod<Prod<U<{ $spec::MAX_VALIDATORS_PER_SLOT }>, U<4>>, U<601>>;
     };
 }
 

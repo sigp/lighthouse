@@ -21,6 +21,7 @@ arbitrary = [
     "dep:arbitrary",
     "bls/arbitrary",
     "kzg/arbitrary",
+    "xmss/arbitrary",
     "ethereum_ssz/arbitrary",
     "milhouse/arbitrary",
     "ssz_types/arbitrary",
@@ -70,6 +71,7 @@ tracing = { workspace = true }
 tree_hash = { workspace = true }
 tree_hash_derive = { workspace = true }
 typenum = { workspace = true }
+xmss = { workspace = true }
 yaml_serde = { workspace = true }
 
 [dev-dependencies]
