@@ -9,10 +9,11 @@ use std::sync::Arc;
 use types::{
     Address, Attestation, AttestationData, BlindedBeaconBlock, Epoch, EthSpec,
     ExecutionPayloadEnvelope, Graffiti, Hash256, PayloadAttestationData, PayloadAttestationMessage,
-    ProposerPreferences, SelectionProof, SignedAggregateAndProof, SignedBlindedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedValidatorRegistrationData, SingleAttestation, Slot, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    PayloadAttestationMessagePq, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
+    SignedBlindedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedProposerPreferencesPq, SignedValidatorRegistrationData,
+    SingleAttestation, SingleAttestationPq, Slot, SyncCommitteeContribution, SyncCommitteeMessage,
+    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VrfProof,
 };
 
 #[derive(Debug, PartialEq, Clone)]
@@ -20,9 +21,14 @@ pub enum Error<T> {
     DoppelgangerProtected(PublicKeyBytes),
     UnknownToDoppelgangerService(PublicKeyBytes),
     UnknownPubkey(PublicKeyBytes),
+    /// The validator has no post-quantum signer, so it cannot sign from the Pq fork on.
+    NoPqSigner(PublicKeyBytes),
     Slashable(NotSafe),
     SameData,
-    GreaterThanCurrentSlot { slot: Slot, current_slot: Slot },
+    GreaterThanCurrentSlot {
+        slot: Slot,
+        current_slot: Slot,
+    },
     SpecificError(T),
     ExecutorError,
     Middleware(String),
@@ -124,15 +130,29 @@ pub trait ValidatorStore: Send + Sync {
     /// - Else return `None` to indicate no preference between builder and local payloads.
     fn determine_builder_boost_factor(&self, validator_pubkey: &PublicKeyBytes) -> Option<u64>;
 
+    /// The RANDAO reveal of a block before the Pq fork: a BLS signature of `signing_epoch`.
     fn randao_reveal(
         &self,
         validator_pubkey: PublicKeyBytes,
         signing_epoch: Epoch,
     ) -> impl Future<Output = Result<Signature, Error<Self::Error>>> + Send;
 
+    /// The RANDAO reveal of the block that `validator_pubkey` proposes at `slot`, from the Pq
+    /// fork on: the validator's VRF proof for the slot.
+    ///
+    /// Returns `Error::PqNotImplemented` in a store that holds no post-quantum keys.
+    fn randao_vrf_proof(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _slot: Slot,
+    ) -> impl Future<Output = Result<VrfProof, Error<Self::Error>>> + Send {
+        std::future::ready(Err(Error::PqNotImplemented))
+    }
+
     fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: u64);
 
-    /// Sign `block` and apply slashing protection.
+    /// Sign `block` and apply slashing protection. A block of the Pq fork gets an XMSS
+    /// signature.
     ///
     /// `local_payload_root` is the `hash_tree_root` of the locally built execution payload, `Some`
     /// only for a self-build Gloas bid in stateless block production mode. Lighthouse's store
@@ -153,6 +173,16 @@ pub trait ValidatorStore: Send + Sync {
         self: &Arc<Self>,
         attestations: Vec<AttestationToSign>,
     ) -> impl Stream<Item = Result<Vec<SingleAttestation>, Error<Self::Error>>> + Send;
+
+    /// As `sign_attestations`, for attestations of the Pq fork, which carry XMSS signatures.
+    ///
+    /// Returns `Error::PqNotImplemented` in a store that holds no post-quantum keys.
+    fn sign_pq_attestations(
+        self: &Arc<Self>,
+        _attestations: Vec<AttestationToSign>,
+    ) -> impl Stream<Item = Result<Vec<SingleAttestationPq>, Error<Self::Error>>> + Send {
+        futures::stream::once(std::future::ready(Err(Error::PqNotImplemented)))
+    }
 
     fn sign_validator_registration_data(
         &self,
@@ -200,7 +230,8 @@ pub trait ValidatorStore: Send + Sync {
     /// runs.
     fn prune_slashing_protection_db(&self, current_epoch: Epoch, first_run: bool);
 
-    /// Sign an `ExecutionPayloadEnvelope` for Gloas.
+    /// Sign an `ExecutionPayloadEnvelope` that the proposer built itself, from Gloas on. An
+    /// envelope of the Pq fork gets an XMSS signature.
     fn sign_execution_payload_envelope(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -214,12 +245,36 @@ pub trait ValidatorStore: Send + Sync {
         data: PayloadAttestationData,
     ) -> impl Future<Output = Result<PayloadAttestationMessage, Error<Self::Error>>> + Send;
 
+    /// As `sign_payload_attestation`, for a vote of the Pq fork, which carries an XMSS
+    /// signature.
+    ///
+    /// Returns `Error::PqNotImplemented` in a store that holds no post-quantum keys.
+    fn sign_pq_payload_attestation(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _data: PayloadAttestationData,
+    ) -> impl Future<Output = Result<PayloadAttestationMessagePq, Error<Self::Error>>> + Send {
+        std::future::ready(Err(Error::PqNotImplemented))
+    }
+
     /// Sign a `ProposerPreferences` message.
     fn sign_proposer_preferences(
         &self,
         validator_pubkey: PublicKeyBytes,
         preferences: ProposerPreferences,
     ) -> impl Future<Output = Result<SignedProposerPreferences, Error<Self::Error>>> + Send;
+
+    /// As `sign_proposer_preferences`, for preferences of a proposal of the Pq fork, which
+    /// carry an XMSS signature.
+    ///
+    /// Returns `Error::PqNotImplemented` in a store that holds no post-quantum keys.
+    fn sign_pq_proposer_preferences(
+        &self,
+        _validator_pubkey: PublicKeyBytes,
+        _preferences: ProposerPreferences,
+    ) -> impl Future<Output = Result<SignedProposerPreferencesPq, Error<Self::Error>>> + Send {
+        std::future::ready(Err(Error::PqNotImplemented))
+    }
 
     fn sign_request_auth_v1(
         &self,

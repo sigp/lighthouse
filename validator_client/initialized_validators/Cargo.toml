@@ -10,6 +10,7 @@ bincode = { workspace = true }
 bls = { workspace = true }
 eth2_keystore = { workspace = true }
 filesystem = { workspace = true }
+futures = { workspace = true }
 lockfile = { workspace = true }
 metrics = { workspace = true }
 p12-keystore = "0.2"
@@ -27,3 +28,6 @@ url = { workspace = true }
 validator_dir = { workspace = true }
 validator_metrics = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -24,6 +24,10 @@ use validator_http_metrics;
 
 pub const DEFAULT_BEACON_NODE: &str = "http://localhost:5052/";
 
+/// The name, in the validator directory, of the directory of the cache of the trees of
+/// leanXMSS keys.
+pub const XMSS_CACHE_DIR: &str = "xmss-cache";
+
 /// Stores the core configuration for this validator instance.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -195,6 +199,10 @@ impl Config {
             fs::create_dir_all(&config.validator_dir)
                 .map_err(|e| format!("Failed to create {:?}: {:?}", config.validator_dir, e))?;
         }
+
+        // The directory is created when the first tree is cached, so a validator client
+        // without post-quantum keys has none.
+        config.validator_store.xmss_cache_dir = Some(config.validator_dir.join(XMSS_CACHE_DIR));
 
         if let Some(beacon_nodes) = validator_client_config.beacon_nodes.as_ref() {
             config.beacon_nodes = beacon_nodes
@@ -423,10 +431,70 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::FromArgMatches;
+    use clap::{Arg, ArgAction, Command, CommandFactory};
 
     #[test]
     // Ensures the default config does not panic.
     fn default_config() {
         Config::default();
+    }
+
+    /// The config for `args`, parsed by the `validator_client` command under the global flags
+    /// of `lighthouse` that it and `Config::from_cli` read.
+    fn config_from_cli(args: &[&str]) -> Config {
+        let cli_args = Command::new("lighthouse")
+            .arg(Arg::new("datadir").long("datadir").global(true))
+            .arg(Arg::new("network").long("network").global(true))
+            .arg(Arg::new("testnet-dir").long("testnet-dir").global(true))
+            .arg(
+                Arg::new(DISABLE_MALLOC_TUNING_FLAG)
+                    .long(DISABLE_MALLOC_TUNING_FLAG)
+                    .action(ArgAction::SetTrue)
+                    .global(true),
+            )
+            .subcommand(ValidatorClient::command())
+            .get_matches_from(args);
+        let validator_client_args = cli_args
+            .subcommand_matches("validator_client")
+            .expect("the validator_client command is given");
+        let validator_client_config =
+            ValidatorClient::from_arg_matches(validator_client_args).unwrap();
+        Config::from_cli(&cli_args, &validator_client_config).unwrap()
+    }
+
+    #[test]
+    fn xmss_tree_cache_is_in_the_validator_dir() {
+        let datadir = tempfile::tempdir().unwrap();
+        let config = config_from_cli(&[
+            "lighthouse",
+            "--datadir",
+            datadir.path().to_str().unwrap(),
+            "validator_client",
+        ]);
+        assert_eq!(
+            config.validator_dir,
+            datadir.path().join(DEFAULT_VALIDATOR_DIR)
+        );
+        assert_eq!(
+            config.validator_store.xmss_cache_dir,
+            Some(config.validator_dir.join(XMSS_CACHE_DIR))
+        );
+        // The directory is created only when a tree is cached.
+        assert!(!config.validator_dir.join(XMSS_CACHE_DIR).exists());
+
+        // The cache follows `--validators-dir`.
+        let validators_dir = datadir.path().join("other-validators");
+        let config = config_from_cli(&[
+            "lighthouse",
+            "validator_client",
+            "--validators-dir",
+            validators_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(config.validator_dir, validators_dir);
+        assert_eq!(
+            config.validator_store.xmss_cache_dir,
+            Some(validators_dir.join(XMSS_CACHE_DIR))
+        );
     }
 }

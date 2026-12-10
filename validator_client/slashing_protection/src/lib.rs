@@ -8,6 +8,7 @@ mod signed_attestation;
 mod signed_block;
 mod slashing_database;
 pub mod test_utils;
+mod xmss_leaf_tests;
 
 pub mod interchange {
     pub use eip_3076::{Interchange, InterchangeMetadata};
@@ -37,6 +38,9 @@ pub enum NotSafe {
     DisabledValidator(PublicKeyBytes),
     InvalidBlock(InvalidBlock),
     InvalidAttestation(InvalidAttestation),
+    /// The XMSS key already signed another message at this leaf. A second signature at the leaf
+    /// would let anyone forge signatures at it.
+    ConflictingXmssLeaf(u32),
     PermissionsError,
     IOError(ErrorKind),
     SQLError(String),

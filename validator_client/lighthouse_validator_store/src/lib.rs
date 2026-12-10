@@ -3,7 +3,7 @@ use bls::{AggregateSignature, PublicKeyBytes, Signature};
 use builder_types::{RequestAuth, SignedRequestAuth};
 use doppelganger_service::DoppelgangerService;
 use eth2::types::PublishBlockRequest;
-use futures::{Stream, future::join_all, stream};
+use futures::{Stream, StreamExt, future::join_all, stream};
 use initialized_validators::InitializedValidators;
 use logging::crit;
 use parking_lot::{Mutex, RwLock};
@@ -15,7 +15,7 @@ use slashing_protection::{
 };
 use slot_clock::SlotClock;
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use task_executor::TaskExecutor;
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
@@ -23,19 +23,27 @@ use types::{
     AbstractExecPayload, Address, AggregateAndProof, Attestation, AttestationData, BeaconBlock,
     BlindedPayload, ChainSpec, ContributionAndProof, Domain, Epoch, EthSpec,
     ExecutionPayloadEnvelope, Fork, FullPayload, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessage, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope,
-    SignedExecutionPayloadEnvelopeGloas, SignedProposerPreferences, SignedRoot,
-    SignedValidatorRegistrationData, SignedVoluntaryExit, SingleAttestation, Slot,
-    SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
-    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VoluntaryExit,
-    graffiti::GraffitiString,
+    PayloadAttestationMessage, PayloadAttestationMessagePq, ProposerPreferences, SelectionProof,
+    SignedAggregateAndProof, SignedBeaconBlock, SignedContributionAndProof,
+    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas,
+    SignedExecutionPayloadEnvelopePq, SignedProposerPreferences, SignedProposerPreferencesPq,
+    SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit, SingleAttestation,
+    SingleAttestationPq, Slot, SyncAggregatorSelectionData, SyncCommitteeContribution,
+    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    VoluntaryExit, VrfProof, XmssSlotLeaf, graffiti::GraffitiString, xmss_slot_leaf_index,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
     Error as ValidatorStoreError, ProposalData, SignedBlock, SyncMessageToSign, UnsignedBlock,
     ValidatorStore,
 };
+
+mod pq;
+mod pq_work;
+mod xmss_cache;
+
+#[cfg(test)]
+mod pq_tests;
 
 pub type Error = ValidatorStoreError<SigningError>;
 
@@ -53,6 +61,9 @@ pub struct Config {
     pub prefer_builder_proposals: bool,
     /// Specifies the boost factor, a percentage multiplier to apply to the builder's payload value.
     pub builder_boost_factor: Option<u64>,
+    /// Directory for the cache of the trees of local leanXMSS keys. No cache is kept on disk
+    /// if this is `None`.
+    pub xmss_cache_dir: Option<PathBuf>,
 }
 
 /// Number of epochs of slashing protection history to keep.
@@ -77,6 +88,7 @@ pub struct LighthouseValidatorStore<T, E> {
     prefer_builder_proposals: bool,
     builder_boost_factor: Option<u64>,
     task_executor: TaskExecutor,
+    pq_keys: pq::Keys,
     _phantom: PhantomData<E>,
 }
 
@@ -109,6 +121,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             prefer_builder_proposals: config.prefer_builder_proposals,
             builder_boost_factor: config.builder_boost_factor,
             task_executor,
+            pq_keys: pq::Keys::new(config),
             _phantom: PhantomData,
         }
     }
@@ -470,18 +483,14 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         })
     }
 
-    /// Returns `Error::PqNotImplemented` for a Pq block, which carries an XMSS signature.
+    /// A block of the Pq fork is signed with the validator's XMSS key, at the block proposal
+    /// leaf of its slot.
     async fn sign_abstract_block<Payload: AbstractExecPayload<E>>(
         &self,
         validator_pubkey: PublicKeyBytes,
         block: BeaconBlock<E, Payload>,
         current_slot: Slot,
     ) -> Result<SignedBeaconBlock<E, Payload>, Error> {
-        // Checked before anything is recorded in the slashing protection database.
-        if block.to_ref().fork_name_unchecked().pq_enabled() {
-            return Err(Error::PqNotImplemented);
-        }
-
         // Make sure the block slot is not higher than the current slot to avoid potential attacks.
         if block.slot() > current_slot {
             warn!(
@@ -498,6 +507,27 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let signing_epoch = block.epoch();
         let signing_context = self.signing_context(Domain::BeaconProposer, signing_epoch);
         let domain_hash = signing_context.domain_hash(&self.spec);
+
+        if block.to_ref().fork_name_unchecked().pq_enabled() {
+            let leaf_index = xmss_slot_leaf_index(block.slot(), XmssSlotLeaf::BlockProposal)
+                .map_err(pq::pq_leaf_error)?;
+            let result = self
+                .sign_pq(
+                    validator_pubkey,
+                    leaf_index,
+                    block.signing_root(domain_hash),
+                    pq::PqSlashable::Block { slot: block.slot() },
+                )
+                .await;
+            pq::record_pq_signing_result(
+                &validator_metrics::SIGNED_BLOCKS_TOTAL,
+                "block",
+                validator_pubkey,
+                &result,
+            );
+            return SignedBeaconBlock::from_block_pq(block, result?)
+                .map_err(|error| Error::Middleware(format!("{error:?}")));
+        }
 
         let signing_method = self.doppelganger_checked_signing_method(validator_pubkey)?;
 
@@ -530,7 +560,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                         &self.task_executor,
                     )
                     .await?;
-                SignedBeaconBlock::from_block(block, signature).map_err(|_| Error::PqNotImplemented)
+                SignedBeaconBlock::from_block(block, signature)
+                    .map_err(|error| Error::Middleware(format!("{error:?}")))
             }
             Ok(Safe::SameData) => {
                 warn!("Skipping signing of previously signed block");
@@ -980,7 +1011,8 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     }
 
     /// Returns `Error::PqNotImplemented` for an epoch of the Pq fork, where the RANDAO reveal is
-    /// a VRF proof for the slot rather than a BLS signature of the epoch.
+    /// a VRF proof for the slot rather than a BLS signature of the epoch: see
+    /// `randao_vrf_proof`.
     async fn randao_reveal(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -1003,6 +1035,19 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await?;
 
         Ok(signature)
+    }
+
+    async fn randao_vrf_proof(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        slot: Slot,
+    ) -> Result<VrfProof, Error> {
+        if !self.spec.fork_name_at_slot::<E>(slot).pq_enabled() {
+            return Err(Error::Middleware(format!(
+                "the RANDAO reveal of slot {slot} is not a VRF proof"
+            )));
+        }
+        self.pq_vrf_proof(validator_pubkey, slot).await
     }
 
     fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: u64) {
@@ -1040,8 +1085,7 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     ) -> impl Stream<Item = Result<Vec<SingleAttestation>, Error>> + Send {
         let store = self.clone();
         stream::once(async move {
-            // From Pq on an attestation carries an XMSS signature, which this store does not
-            // produce.
+            // From Pq on an attestation carries an XMSS signature: see `sign_pq_attestations`.
             if attestations.iter().any(|attestation| {
                 store
                     .spec
@@ -1117,6 +1161,13 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
                 .map_err(|_| Error::ExecutorError)??;
             Ok(safe_attestations)
         })
+    }
+
+    fn sign_pq_attestations(
+        self: &Arc<Self>,
+        attestations: Vec<AttestationToSign>,
+    ) -> impl Stream<Item = Result<Vec<SingleAttestationPq>, Error>> + Send {
+        self.clone().sign_pq_attestation_batch(attestations).map(Ok)
     }
 
     async fn sign_validator_registration_data(
@@ -1496,17 +1547,73 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         })
     }
 
+    async fn sign_pq_payload_attestation(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        data: PayloadAttestationData,
+    ) -> Result<PayloadAttestationMessagePq, Error> {
+        let signing_epoch = data.slot.epoch(E::slots_per_epoch());
+        self.check_pq_signing_epoch(signing_epoch)?;
+        let domain_hash = self
+            .signing_context(Domain::PTCAttester, signing_epoch)
+            .domain_hash(&self.spec);
+
+        let validator_index = self
+            .validator_index(&validator_pubkey)
+            .ok_or(ValidatorStoreError::UnknownPubkey(validator_pubkey))?;
+
+        let signature = self
+            .sign_pq(
+                validator_pubkey,
+                xmss_slot_leaf_index(data.slot, XmssSlotLeaf::PayloadAttestation)
+                    .map_err(pq::pq_leaf_error)?,
+                data.signing_root(domain_hash),
+                pq::PqSlashable::No,
+            )
+            .await?;
+
+        Ok(PayloadAttestationMessagePq {
+            validator_index,
+            data,
+            signature,
+        })
+    }
+
     /// Sign an `ExecutionPayloadEnvelope` for Gloas (local building).
     /// The proposer acts as the builder and signs with the BeaconBuilder domain.
     ///
-    /// Returns `Error::PqNotImplemented` for a Pq envelope, which carries an XMSS signature.
+    /// An envelope of the Pq fork is signed with the validator's XMSS key, at the payload
+    /// envelope leaf of its slot.
     async fn sign_execution_payload_envelope(
         &self,
         validator_pubkey: PublicKeyBytes,
         envelope: ExecutionPayloadEnvelope<E>,
     ) -> Result<SignedExecutionPayloadEnvelope<E>, Error> {
-        let ExecutionPayloadEnvelope::Gloas(envelope) = envelope else {
-            return Err(Error::PqNotImplemented);
+        let envelope = match envelope {
+            ExecutionPayloadEnvelope::Gloas(envelope) => envelope,
+            ExecutionPayloadEnvelope::Pq(envelope) => {
+                let slot = envelope.slot();
+                let signing_epoch = slot.epoch(E::slots_per_epoch());
+                self.check_pq_signing_epoch(signing_epoch)?;
+                let domain_hash = self
+                    .signing_context(Domain::BeaconBuilder, signing_epoch)
+                    .domain_hash(&self.spec);
+                let signature = self
+                    .sign_pq(
+                        validator_pubkey,
+                        xmss_slot_leaf_index(slot, XmssSlotLeaf::PayloadEnvelope)
+                            .map_err(pq::pq_leaf_error)?,
+                        envelope.signing_root(domain_hash),
+                        pq::PqSlashable::No,
+                    )
+                    .await?;
+                return Ok(SignedExecutionPayloadEnvelope::Pq(
+                    SignedExecutionPayloadEnvelopePq {
+                        message: envelope,
+                        signature,
+                    },
+                ));
+            }
         };
 
         let signing_context = self.signing_context(
@@ -1558,6 +1665,34 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .map_err(Error::SpecificError)?;
 
         Ok(SignedProposerPreferences {
+            message: preferences,
+            signature,
+        })
+    }
+
+    async fn sign_pq_proposer_preferences(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        preferences: ProposerPreferences,
+    ) -> Result<SignedProposerPreferencesPq, Error> {
+        let proposal_slot = preferences.proposal_slot;
+        let signing_epoch = proposal_slot.epoch(E::slots_per_epoch());
+        self.check_pq_signing_epoch(signing_epoch)?;
+        let domain_hash = self
+            .signing_context(Domain::ProposerPreferences, signing_epoch)
+            .domain_hash(&self.spec);
+
+        let signature = self
+            .sign_pq(
+                validator_pubkey,
+                xmss_slot_leaf_index(proposal_slot, XmssSlotLeaf::ProposerPreferences)
+                    .map_err(pq::pq_leaf_error)?,
+                preferences.signing_root(domain_hash),
+                pq::PqSlashable::No,
+            )
+            .await?;
+
+        Ok(SignedProposerPreferencesPq {
             message: preferences,
             signature,
         })

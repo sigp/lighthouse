@@ -2,6 +2,7 @@
 //!
 //! - Via a local `Keypair`.
 //! - Via a remote signer (Web3Signer)
+//! - Via local post-quantum keys, from the Pq fork on: see [`PqSigner`].
 
 use bls::{Keypair, PublicKey, Signature};
 use builder_types::RequestAuth;
@@ -17,8 +18,10 @@ use types::*;
 use url::Url;
 use web3signer::{ForkInfo, MessageType, SigningRequest, SigningResponse};
 
+pub use pq::{PqIdentityError, PqSeeds, PqSigner, PqValidatorIdentity};
 pub use web3signer::Web3SignerObject;
 
+mod pq;
 mod web3signer;
 
 #[derive(Debug, PartialEq)]
@@ -33,6 +36,18 @@ pub enum Error {
     TokioJoin(String),
     MergeForkNotSupported,
     GenesisForkVersionRequired,
+    /// The post-quantum keys of a validator are not those that its keystore names, or are for
+    /// another network or role.
+    PqIdentity(PqIdentityError),
+    /// leanXMSS could not sign or prepare a tree.
+    Xmss(xmss::Error),
+    /// The leaf is reserved for the messages that system contracts verify.
+    ReservedXmssLeaf(xmss::LeafIndex),
+    /// The validator's VRF tree has a proof for the first `populated_slots` slots only.
+    VrfSlotNotPopulated {
+        slot: Slot,
+        populated_slots: u64,
+    },
 }
 
 /// Enumerates all messages that can be signed by a validator.

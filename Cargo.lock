@@ -5184,6 +5184,7 @@ dependencies = [
  "bls",
  "eth2_keystore",
  "filesystem",
+ "futures",
  "lockfile",
  "metrics",
  "p12-keystore",
@@ -5194,6 +5195,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signing_method",
+ "tempfile",
  "tokio",
  "tracing",
  "types",
@@ -6145,6 +6147,7 @@ dependencies = [
  "initialized_validators",
  "logging",
  "parking_lot",
+ "ring",
  "serde",
  "signing_method",
  "slashing_protection",
@@ -6156,6 +6159,8 @@ dependencies = [
  "types",
  "validator_metrics",
  "validator_store",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -9135,6 +9140,8 @@ dependencies = [
  "types",
  "url",
  "validator_metrics",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -10593,6 +10600,7 @@ dependencies = [
  "serde",
  "slashing_protection",
  "slot_clock",
+ "tempfile",
  "tokio",
  "tracing",
  "types",

@@ -40,8 +40,25 @@ pub const ATTESTATION_SELECTION_PROOFS: &str = "attestation_selection_proofs";
 pub const SUBSCRIPTIONS: &str = "subscriptions";
 pub const LOCAL_KEYSTORE: &str = "local_keystore";
 pub const WEB3SIGNER: &str = "web3signer";
+pub const LOCAL_PQ_KEYSTORE: &str = "local_pq_keystore";
 
 pub use metrics::*;
+
+pub static PQ_KEY_WORK_WAIT_SECONDS: LazyLock<Result<HistogramVec>> = LazyLock::new(|| {
+    try_create_histogram_vec(
+        "vc_pq_key_work_wait_seconds",
+        "Time that work on post-quantum keys waited for a CPU",
+        &["class"],
+    )
+});
+
+pub static PQ_KEY_WORK_RUNNING: LazyLock<Result<IntGaugeVec>> = LazyLock::new(|| {
+    try_create_int_gauge_vec(
+        "vc_pq_key_work_running",
+        "Number of running jobs on post-quantum keys",
+        &["class"],
+    )
+});
 
 pub static GENESIS_DISTANCE: LazyLock<Result<IntGauge>> = LazyLock::new(|| {
     try_create_int_gauge(

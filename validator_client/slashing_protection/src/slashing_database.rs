@@ -9,11 +9,12 @@ use eip_3076::{
 use filesystem::restrict_file_permissions;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 use tracing::instrument;
-use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot};
+use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot, XmssPublicKey};
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 
@@ -151,6 +152,20 @@ impl SlashingDatabase {
                 params![],
             )?;
         }
+
+        // Add the table of the leaves that XMSS keys have signed at, if it does not already
+        // exist. A leaf belongs to its key, so a row is found by the key and the leaf alone.
+        // `validator_id` is the validator that the key signed for.
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS signed_leaves (
+                xmss_public_key BLOB NOT NULL CHECK(length(xmss_public_key) = 32),
+                leaf_index INTEGER NOT NULL,
+                signing_root BLOB NOT NULL CHECK(length(signing_root) = 32),
+                validator_id INTEGER NOT NULL REFERENCES validators(id),
+                PRIMARY KEY (xmss_public_key, leaf_index)
+            )",
+            params![],
+        )?;
 
         Ok(())
     }
@@ -334,6 +349,56 @@ impl SlashingDatabase {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// Record that the XMSS key `xmss_public_key` signs `signing_root` at `leaf_index`, for the
+    /// validator `validator_pubkey`.
+    ///
+    /// An XMSS key must never sign two different messages at one leaf, so:
+    ///
+    /// - `Ok(Safe::Valid)`: the key has not signed at the leaf, which is now recorded.
+    /// - `Ok(Safe::SameData)`: the key already signed `signing_root` at the leaf.
+    /// - `Err(NotSafe::ConflictingXmssLeaf)`: the key already signed another message at the leaf.
+    ///
+    /// The caller must commit `txn` before it signs, so that no signature exists for a leaf that
+    /// is not recorded. A leaf that is recorded stays reserved for its message even if the
+    /// signature is never made.
+    ///
+    /// A leaf is looked up by the key alone, whichever validator the key signed for. Records are
+    /// never pruned. The interchange format cannot represent them, see
+    /// `Self::export_interchange_info_in_txn`.
+    pub fn reserve_xmss_leaf(
+        &self,
+        txn: &Transaction,
+        validator_pubkey: &PublicKeyBytes,
+        xmss_public_key: &XmssPublicKey,
+        leaf_index: u32,
+        signing_root: Hash256,
+    ) -> Result<Safe, NotSafe> {
+        let validator_id = self.get_validator_id_in_txn(txn, validator_pubkey)?;
+        let xmss_public_key = xmss_public_key.as_bytes().as_slice();
+        let signing_root = signing_root.as_slice();
+        let inserted = txn.execute(
+            "INSERT INTO signed_leaves (xmss_public_key, leaf_index, signing_root, validator_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (xmss_public_key, leaf_index) DO NOTHING",
+            params![xmss_public_key, leaf_index, signing_root, validator_id],
+        )?;
+        if inserted == 1 {
+            return Ok(Safe::Valid);
+        }
+
+        let existing_root = txn.query_row(
+            "SELECT signing_root FROM signed_leaves
+             WHERE xmss_public_key = ?1 AND leaf_index = ?2",
+            params![xmss_public_key, leaf_index],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        if existing_root == signing_root {
+            Ok(Safe::SameData)
+        } else {
+            Err(NotSafe::ConflictingXmssLeaf(leaf_index))
+        }
     }
 
     /// Check a block proposal from `validator_pubkey` for slash safety.
@@ -939,6 +1004,12 @@ impl SlashingDatabase {
         self.export_interchange_info_in_txn(genesis_validators_root, selected_pubkeys, txn)
     }
 
+    /// Export the signed blocks and attestations of `selected_pubkeys`, or of every registered
+    /// validator.
+    ///
+    /// Returns `InterchangeError::XmssLeavesNotRepresentable` for a validator that an XMSS key
+    /// has signed for. The interchange format has no record of XMSS leaves, so a signer that
+    /// imported the export could sign again at the leaves this one used.
     pub fn export_interchange_info_in_txn(
         &self,
         genesis_validators_root: Hash256,
@@ -958,9 +1029,17 @@ impl SlashingDatabase {
             self.list_all_registered_validators(txn)?
         };
 
+        let validators_with_xmss_leaves = txn
+            .prepare("SELECT DISTINCT validator_id FROM signed_leaves")?
+            .query_and_then(params![], |row| row.get::<_, i64>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+
         let data = to_export
             .into_iter()
             .map(|(validator_id, pubkey)| {
+                if validators_with_xmss_leaves.contains(&validator_id) {
+                    return Err(InterchangeError::XmssLeavesNotRepresentable(pubkey));
+                }
                 let signed_blocks =
                     self.export_interchange_blocks_for_validator(validator_id, txn)?;
                 let signed_attestations =
@@ -1268,6 +1347,9 @@ impl InterchangeImportOutcome {
 #[derive(Debug)]
 pub enum InterchangeError {
     UnsupportedVersion(u64),
+    /// The validator has signed with an XMSS key. The interchange format cannot represent the
+    /// leaves that the key signed at.
+    XmssLeavesNotRepresentable(PublicKeyBytes),
     GenesisValidatorsMismatch {
         interchange_file: Hash256,
         client: Hash256,
@@ -1365,6 +1447,60 @@ mod tests {
         drop(db1);
         let db2 = SlashingDatabase::open(&file).unwrap();
         check(&db2);
+    }
+
+    // A database from before the `signed_leaves` table existed gets the table when it is opened.
+    #[test]
+    fn signed_leaves_table_is_added_on_open() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("db.sqlite");
+        let table_exists = |db: &SlashingDatabase| -> bool {
+            db.conn_pool
+                .get()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = 'signed_leaves'
+                    )",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        let db = SlashingDatabase::create(&file).unwrap();
+        assert!(table_exists(&db));
+        db.conn_pool
+            .get()
+            .unwrap()
+            .execute("DROP TABLE signed_leaves", params![])
+            .unwrap();
+        assert!(!table_exists(&db));
+        drop(db);
+
+        let db = SlashingDatabase::open(&file).unwrap();
+        assert!(table_exists(&db));
+
+        let validator = PublicKeyBytes::empty();
+        let xmss_key = XmssPublicKey::from([1; 32]);
+        db.register_validator(validator).unwrap();
+        assert_eq!(
+            db.with_transaction(|txn| {
+                db.reserve_xmss_leaf(txn, &validator, &xmss_key, 1 << 15, Hash256::ZERO)
+            }),
+            Ok(Safe::Valid)
+        );
+
+        // Opening again keeps the table and its records.
+        drop(db);
+        let db = SlashingDatabase::open(&file).unwrap();
+        assert_eq!(
+            db.with_transaction(|txn| {
+                db.reserve_xmss_leaf(txn, &validator, &xmss_key, 1 << 15, Hash256::ZERO)
+            }),
+            Ok(Safe::SameData)
+        );
     }
 
     #[test]

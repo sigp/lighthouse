@@ -308,14 +308,21 @@ impl ValidatorDefinitions {
                     return None;
                 }
 
-                let keystore_result = File::options()
-                    .read(true)
-                    .create(false)
-                    .open(&voting_keystore_path)
-                    .map_err(|e| format!("{:?}", e))
-                    .and_then(|file| {
-                        Keystore::from_json_reader(file).map_err(|e| format!("{:?}", e))
-                    });
+                let json_result =
+                    fs::read_to_string(&voting_keystore_path).map_err(|e| format!("{:?}", e));
+
+                // An ERC-8519 keystore has no BLS key. It is defined in
+                // `pq_validator_definitions.yml` by `PqValidatorDefinitions`.
+                if let Ok(json) = &json_result
+                    && eth2_keystore::keystore_version(json)
+                        == Some(eth2_keystore::pq::PQ_KEYSTORE_VERSION)
+                {
+                    return None;
+                }
+
+                let keystore_result = json_result.and_then(|json| {
+                    Keystore::from_json_str(&json).map_err(|e| format!("{:?}", e))
+                });
 
                 let keystore = match keystore_result {
                     Ok(keystore) => keystore,
