@@ -6523,6 +6523,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     "Attempting to produce heze beacon block via non heze code path".to_owned(),
                 ));
             }
+            BeaconState::Pq(_) => {
+                return Err(BlockProductionError::PqNotImplemented(
+                    "Attempting to produce pq beacon block via non pq code path".to_owned(),
+                ));
+            }
         };
 
         let block = SignedBeaconBlock::from_block(

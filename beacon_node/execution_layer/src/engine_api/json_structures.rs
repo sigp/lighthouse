@@ -67,7 +67,7 @@ pub struct JsonPayloadIdResponse {
 }
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq),
     variant_attributes(
         derive(Debug, PartialEq, Default, Serialize, Deserialize,),
         serde(bound = "E: EthSpec", rename_all = "camelCase"),
@@ -106,7 +106,10 @@ pub struct JsonExecutionPayload<E: EthSpec> {
     )]
     #[serde(with = "ssz_types::serde_utils::list_of_hex_var_list")]
     pub transactions: Transactions<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "transactions_progressive"))]
+    #[superstruct(
+        only(Gloas, Heze, Pq),
+        partial_getter(rename = "transactions_progressive")
+    )]
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
     pub transactions: ProgressiveTransactions,
     #[superstruct(
@@ -114,18 +117,21 @@ pub struct JsonExecutionPayload<E: EthSpec> {
         partial_getter(rename = "withdrawals_bounded")
     )]
     pub withdrawals: VariableList<JsonWithdrawal, E::MaxWithdrawalsPerPayload>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "withdrawals_progressive"))]
+    #[superstruct(
+        only(Gloas, Heze, Pq),
+        partial_getter(rename = "withdrawals_progressive")
+    )]
     pub withdrawals: ProgressiveVariableList<JsonWithdrawal, E::MaxWithdrawalsPerPayload>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub blob_gas_used: u64,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub excess_blob_gas: u64,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Pq))]
     #[serde(with = "ssz_types::serde_utils::hex_prog_var_list")]
     pub block_access_list: BlockAccessList,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Pq))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub slot_number: u64,
 }
@@ -311,6 +317,36 @@ impl<E: EthSpec> TryFrom<ExecutionPayloadHeze<E>> for JsonExecutionPayloadHeze<E
     }
 }
 
+impl<E: EthSpec> TryFrom<ExecutionPayloadPq<E>> for JsonExecutionPayloadPq<E> {
+    type Error = ssz_types::Error;
+
+    fn try_from(payload: ExecutionPayloadPq<E>) -> Result<Self, Self::Error> {
+        Ok(JsonExecutionPayloadPq {
+            parent_hash: payload.parent_hash,
+            fee_recipient: payload.fee_recipient,
+            state_root: payload.state_root,
+            receipts_root: payload.receipts_root,
+            logs_bloom: payload.logs_bloom,
+            prev_randao: payload.prev_randao,
+            block_number: payload.block_number,
+            gas_limit: payload.gas_limit,
+            gas_used: payload.gas_used,
+            timestamp: payload.timestamp,
+            extra_data: payload.extra_data,
+            base_fee_per_gas: payload.base_fee_per_gas,
+            block_hash: payload.block_hash,
+            transactions: payload.transactions,
+            withdrawals: ProgressiveVariableList::try_from_iter(
+                payload.withdrawals.into_iter().map(Into::into),
+            )?,
+            blob_gas_used: payload.blob_gas_used,
+            excess_blob_gas: payload.excess_blob_gas,
+            block_access_list: payload.block_access_list,
+            slot_number: payload.slot_number.into(),
+        })
+    }
+}
+
 impl<E: EthSpec> TryFrom<ExecutionPayload<E>> for JsonExecutionPayload<E> {
     type Error = ssz_types::Error;
 
@@ -333,6 +369,7 @@ impl<E: EthSpec> TryFrom<ExecutionPayload<E>> for JsonExecutionPayload<E> {
                 Ok(JsonExecutionPayload::Gloas(payload.try_into()?))
             }
             ExecutionPayload::Heze(payload) => Ok(JsonExecutionPayload::Heze(payload.try_into()?)),
+            ExecutionPayload::Pq(payload) => Ok(JsonExecutionPayload::Pq(payload.try_into()?)),
         }
     }
 }
@@ -519,6 +556,36 @@ impl<E: EthSpec> TryFrom<JsonExecutionPayloadHeze<E>> for ExecutionPayloadHeze<E
     }
 }
 
+impl<E: EthSpec> TryFrom<JsonExecutionPayloadPq<E>> for ExecutionPayloadPq<E> {
+    type Error = ssz_types::Error;
+
+    fn try_from(payload: JsonExecutionPayloadPq<E>) -> Result<Self, Self::Error> {
+        Ok(ExecutionPayloadPq {
+            parent_hash: payload.parent_hash,
+            fee_recipient: payload.fee_recipient,
+            state_root: payload.state_root,
+            receipts_root: payload.receipts_root,
+            logs_bloom: payload.logs_bloom,
+            prev_randao: payload.prev_randao,
+            block_number: payload.block_number,
+            gas_limit: payload.gas_limit,
+            gas_used: payload.gas_used,
+            timestamp: payload.timestamp,
+            extra_data: payload.extra_data,
+            base_fee_per_gas: payload.base_fee_per_gas,
+            block_hash: payload.block_hash,
+            transactions: payload.transactions,
+            withdrawals: ProgressiveVariableList::try_from_iter(
+                payload.withdrawals.into_iter().map(Into::into),
+            )?,
+            blob_gas_used: payload.blob_gas_used,
+            excess_blob_gas: payload.excess_blob_gas,
+            block_access_list: payload.block_access_list,
+            slot_number: payload.slot_number.into(),
+        })
+    }
+}
+
 impl<E: EthSpec> TryFrom<JsonExecutionPayload<E>> for ExecutionPayload<E> {
     type Error = ssz_types::Error;
 
@@ -541,6 +608,7 @@ impl<E: EthSpec> TryFrom<JsonExecutionPayload<E>> for ExecutionPayload<E> {
                 Ok(ExecutionPayload::Gloas(payload.try_into()?))
             }
             JsonExecutionPayload::Heze(payload) => Ok(ExecutionPayload::Heze(payload.try_into()?)),
+            JsonExecutionPayload::Pq(payload) => Ok(ExecutionPayload::Pq(payload.try_into()?)),
         }
     }
 }
@@ -679,7 +747,7 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsGloas<E> {
 }
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq),
     variant_attributes(
         derive(Debug, PartialEq, Serialize, Deserialize),
         serde(bound = "E: EthSpec", rename_all = "camelCase")
@@ -707,13 +775,15 @@ pub struct JsonGetPayloadResponse<E: EthSpec> {
     pub execution_payload: JsonExecutionPayloadGloas<E>,
     #[superstruct(only(Heze), partial_getter(rename = "execution_payload_heze"))]
     pub execution_payload: JsonExecutionPayloadHeze<E>,
+    #[superstruct(only(Pq), partial_getter(rename = "execution_payload_pq"))]
+    pub execution_payload: JsonExecutionPayloadPq<E>,
     #[serde(with = "serde_utils::u256_hex_be")]
     pub block_value: Uint256,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     pub blobs_bundle: JsonBlobsBundleV1<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     pub should_override_builder: bool,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Pq))]
     pub execution_requests: JsonExecutionRequests,
 }
 
@@ -786,6 +856,19 @@ impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
             }
             JsonGetPayloadResponse::Heze(response) => {
                 Ok(GetPayloadResponse::Heze(GetPayloadResponseHeze {
+                    execution_payload: response.execution_payload.try_into().map_err(|e| {
+                        format!("Failed to convert json to execution payload: {:?}", e)
+                    })?,
+                    block_value: response.block_value,
+                    blobs_bundle: response.blobs_bundle.into(),
+                    should_override_builder: response.should_override_builder,
+                    requests: response.execution_requests.try_into().map_err(|e| {
+                        format!("Failed to convert json to execution requests: {:?}", e)
+                    })?,
+                }))
+            }
+            JsonGetPayloadResponse::Pq(response) => {
+                Ok(GetPayloadResponse::Pq(GetPayloadResponsePq {
                     execution_payload: response.execution_payload.try_into().map_err(|e| {
                         format!("Failed to convert json to execution payload: {:?}", e)
                     })?,
@@ -1452,7 +1535,7 @@ mod tests {
             let gloas = ExecutionRequestsGloas::<Spec>::try_from(json.clone()).unwrap();
             assert_eq!(gloas.deposits.to_vec(), deposits);
 
-            for fork in [ForkName::Fulu, ForkName::Heze] {
+            for fork in [ForkName::Fulu, ForkName::Heze, ForkName::Pq] {
                 let parsed = parse_execution_requests::<Spec>(json.clone(), fork);
                 match fork {
                     ForkName::Fulu if count > max => {

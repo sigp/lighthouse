@@ -1082,7 +1082,7 @@ impl HttpJsonRpc {
         match fork_name {
             // TODO(heze): deliberately reusing the Gloas response containers while the Heze
             // payload is identical to the Gloas one. Switch to the Heze types if it diverges
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
                 let response: JsonGetPayloadResponseGloas<E> = self
                     .rpc_request(
                         ENGINE_GET_PAYLOAD_V6,
@@ -1439,6 +1439,9 @@ impl HttpJsonRpc {
             NewPayloadRequest::Heze(_) => Err(Error::UnsupportedForkVariant(
                 "newPayload not implemented for Heze".to_string(),
             )),
+            NewPayloadRequest::Pq(_) => Err(Error::UnsupportedForkVariant(
+                "newPayload not implemented for Pq".to_string(),
+            )),
         }
     }
 
@@ -1481,7 +1484,7 @@ impl HttpJsonRpc {
                     Err(Error::RequiredMethodUnsupported("engine_getPayloadv5"))
                 }
             }
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
                 if engine_capabilities.get_payload_v6 {
                     self.get_payload_v6(fork_name, payload_id).await
                 } else {

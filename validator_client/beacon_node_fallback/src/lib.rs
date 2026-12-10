@@ -447,6 +447,13 @@ impl CandidateBeaconNode {
             hint = UPDATE_REQUIRED_LOG_HINT,
             "Beacon node has mismatched Heze fork epoch"
             );
+        } else if beacon_node_spec.pq_fork_epoch != spec.pq_fork_epoch {
+            warn!(
+            endpoint = %self.beacon_node,
+            endpoint_pq_fork_epoch = ?beacon_node_spec.pq_fork_epoch,
+            hint = UPDATE_REQUIRED_LOG_HINT,
+            "Beacon node has mismatched Pq fork epoch"
+            );
         }
 
         Ok(())

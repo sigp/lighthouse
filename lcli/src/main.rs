@@ -588,6 +588,15 @@ fn main() {
                                 until Heze is triggered on mainnet.")
                         .display_order(0)
                 )
+                .arg(
+                    Arg::new("pq-time")
+                        .long("pq-time")
+                        .value_name("UNIX_TIMESTAMP")
+                        .action(ArgAction::Set)
+                        .help("The payload timestamp that enables Pq. No default is provided \
+                                until Pq is triggered on mainnet.")
+                        .display_order(0)
+                )
         )
         .subcommand(
             Command::new("http-sync")

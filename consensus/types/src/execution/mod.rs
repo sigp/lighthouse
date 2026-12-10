@@ -21,8 +21,9 @@ pub use execution_block_header::{EncodableExecutionBlockHeader, ExecutionBlockHe
 pub use execution_payload::{
     BlockAccessList, ExecutionPayload, ExecutionPayloadBellatrix, ExecutionPayloadCapella,
     ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas,
-    ExecutionPayloadHeze, ExecutionPayloadRef, ProgressiveTransactions, ProgressiveWithdrawals,
-    Transaction, Transactions, TransactionsIter, TransactionsRef, WithdrawalsRef,
+    ExecutionPayloadHeze, ExecutionPayloadPq, ExecutionPayloadRef, ProgressiveTransactions,
+    ProgressiveWithdrawals, Transaction, Transactions, TransactionsIter, TransactionsRef,
+    WithdrawalsRef,
 };
 pub use execution_payload_bid::{EXECUTION_PAYLOAD_BID_ACTIVE_FIELDS, ExecutionPayloadBid};
 pub use execution_payload_envelope::ExecutionPayloadEnvelope;
