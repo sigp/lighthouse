@@ -1,0 +1,141 @@
+# Kurtosis args for a 4-node Lighthouse devnet that runs the Pq fork from genesis.
+# UNTESTED: nothing was started to write this file. See README.md in this directory.
+#
+# Package: github.com/ethpandaops/ethereum-package, branch `pq`, pinned at
+#   a2ad4ea0558ef2b8912333d8f09b3579c264c205 (2026-12-03, the branch head when this was written).
+#   The old Lighthouse branch (`pq-devnet-2@upstream`) ran against 85627e652359da1fb019c4a71861c4b5eb2a3bb6,
+#   two commits earlier; nothing Lighthouse-specific changed in between.
+#
+# NOT for the local checkout /home/daniel/CLionProjects/ethereum-package (branch `fork-config`,
+# b046c396, 2025-02-20): that version stops at Fulu. Its `src/package_io/sanity_check.star`
+# (the `network_params` allowlist at lines 140-175, enforced by `validate_params`) rejects
+# `gloas_fork_epoch`, `heze_fork_epoch`, `pq_fork_epoch`, `slot_duration_ms` and `builder_count`
+# with "Invalid parameter ... for network_params", and its generator is
+# `ethpandaops/ethereum-genesis-generator:3.5.4` (`src/package_io/constants.star:91`), which
+# writes neither an Amsterdam execution genesis nor a Gloas/Pq beacon state.
+#
+# Markers used below:
+#   PLACEHOLDER  a value that does not exist yet (an image to build, a flag to add)
+#   GAP <id>     depends on the gap with that id in README.md, section 5
+#
+# This file is the "ERC-8519 keystore" variant (README option C under Kurtosis): on a network with
+# `pq_fork_epoch: 0` the package points the Lighthouse validator client at ERC-8519 keystores
+# (`<keys>/pq-keys/keys`, made by `eth2-val-tools pq-keys`), not at BLS keystores. The "interop
+# signer" variant (README option A under Kurtosis) is the commented block at the end.
+
+participants:
+  - el_type: geth
+    # As pq-devnet-2 (`ansible/inventories/devnet-2/group_vars/all/images.yaml`). Stock geth; it
+    # must know Amsterdam (the execution-layer side of Gloas). Not verified against this tree:
+    # GAP G6. The old handover config used `ethpandaops/geth:master` instead.
+    el_image: ethereum/client-go:stable
+    cl_type: lighthouse
+    # PLACEHOLDER, GAP G5: built from this tree with FEATURES=spec-minimal. Do not reuse the
+    # local tag `lighthouse:pq-devnet-2-minimal`, which is the old branch.
+    cl_image: lighthouse:pq-local-minimal
+    vc_type: lighthouse
+    vc_image: lighthouse:pq-local-minimal        # PLACEHOLDER, GAP G5
+    use_separate_vc: true
+    count: 4                                     # 4 x (geth + beacon node + validator client)
+    validator_count: 64                          # 256 validators; see README section 3 for a smaller first run
+    # Every node custodies all data columns, as in the old smoke config. With 4 nodes there is
+    # no other way to cover all columns.
+    supernode: true
+    cl_extra_params:
+      # pq-sim turns the light client server off: Pq has no light client protocol.
+      - --disable-light-client-server
+      - --target-peers=3
+      # The package itself adds, on a pq network: `--subscribe-all-subnets`, and it starts the
+      # node with `$(command -v lighthouse-pq-bn || echo lighthouse beacon_node)`, which falls
+      # back to plain `lighthouse beacon_node` for an image of this tree.
+    vc_extra_params:
+      # PLACEHOLDER, GAP K3: the depth of the populated part of the VRF tree for keystores found
+      # by discovery. Without it the client refuses to load an ERC-8519 definition
+      # (`MissingPqVrfTreeDepth`). Must equal the depth the genesis was built with.
+      - --pq-vrf-tree-depth=14
+
+network_params:
+  preset: minimal                                # the image must be built with spec-minimal
+  # Not the package default ("3151908") on purpose. With the default mnemonic AND the default
+  # network id the package fills in `vrf_state_url` and `xmss_cache_url`
+  # (`src/package_io/input_parser.star:538-553`) and then passes `--vrf-state-url` and
+  # `--xmss-cache-url` to the Lighthouse validator client (`src/vc/lighthouse.star:90-100`).
+  # This tree has neither flag, so the client would exit.
+  network_id: "3151977"
+  seconds_per_slot: 6
+  slot_duration_ms: 6000                         # minimal preset default
+  num_validator_keys_per_node: 64
+  # Covers: keystore generation, the genesis image (XMSS keys for 256 validators), 4 nodes
+  # started one after the other, and each validator client expanding 64 XMSS keys.
+  # The old 2-node smoke config used 120 with precomputed key caches. Not measured.
+  genesis_delay: 240
+  altair_fork_epoch: 0
+  bellatrix_fork_epoch: 0
+  capella_fork_epoch: 0
+  deneb_fork_epoch: 0
+  electra_fork_epoch: 0
+  fulu_fork_epoch: 0
+  gloas_fork_epoch: 0
+  # Heze stays unscheduled for the package, as in pq-devnet-2: the generator would otherwise
+  # put `bogotaTime` and the Heze system contracts into the execution genesis. This tree,
+  # however, builds a Pq genesis by upgrading a Heze state (`upgrade_to_pq` takes
+  # `as_heze_mut`), so it needs HEZE_FORK_EPOCH: 0 next to PQ_FORK_EPOCH: 0 in config.yaml, as
+  # `ForkName::Pq.make_genesis_spec` sets it. The genesis shim has to rewrite that one key in
+  # the generated config.yaml: GAP G4 (and K1).
+  heze_fork_epoch: 18446744073709551615
+  pq_fork_epoch: 0
+  builder_count: 0                               # block production is self-build only
+  shuffle_genesis_validators: false
+  # Left unset on purpose (parameters of the older, aggregating spec; this tree ignores the
+  # config keys the generator writes for them): x_committee_counts, aggregation_cutoff_bps,
+  # aggregate_due_bps_pq, aggregator_delay_bps, attestation_subnet_count_pq, xmss_pubkey_url,
+  # vrf_state_url, xmss_cache_url.
+
+ethereum_genesis_generator_params:
+  # PLACEHOLDER, GAP K1 (which needs G2 and K2): an image FROM
+  # `ethpandaops/ethereum-genesis-generator:pq` whose `/usr/local/bin/eth-genesis-state-generator`
+  # is replaced by a shim that builds `genesis.ssz` with this tree's own code. The stock `:pq`
+  # image builds the beacon state of the older spec, which this tree cannot decode.
+  image: lighthouse-pq-genesis:local
+  # Appended to the generator's values.env (`ExtraEnvVars`). The LH_* names are a proposal for
+  # the shim, nothing reads them yet: PLACEHOLDER, GAP K1.
+  extra_env:
+    LH_PQ_VRF_TREE_DEPTH: "14"
+    # Config keys the stock template does not write. The names depend on the spec commit:
+    # MAX_ACTIVE_VALIDATORS today, CORE_SIZE and ORBIT_SIZE on `pq-orbit`. Empty = defaults,
+    # which seat all 256 validators in the attesting set.
+    LH_PQ_CONFIG_OVERRIDES: ""
+
+# No checkpoint sync at Pq yet (untested, GAP G8): every node starts from genesis.
+checkpoint_sync_enabled: false
+
+# Left out on purpose:
+#   dora      on a pq network the package switches to `ethpandaops/dora:pq`, which decodes the
+#             blocks of the older spec
+#   weaver / telemetry_events   this tree has no `--telemetry-events` flag
+# Safe to add once the chain runs (they talk to the execution layer or scrape metrics only):
+#   spamoor, prometheus, grafana
+additional_services: []
+
+global_log_level: debug
+
+# ---------------------------------------------------------------------------------------------
+# Interop-signer variant (README option A under Kurtosis). Differences from the above:
+#
+#   network_params:
+#     # Do NOT set pq_fork_epoch. The package then treats the network as Gloas-from-genesis and
+#     # gives the validator client the BLS keystores of the mnemonic. The genesis shim adds
+#     # PQ_FORK_VERSION / PQ_FORK_EPOCH: 0 to config.yaml itself and derives every validator's
+#     # XMSS key and VRF root from its BLS secret key (PLACEHOLDER, GAP K1 + K2a).
+#     network_id: "3151908"                      # the default is fine in this variant
+#   participants[0].vc_extra_params:
+#     - --insecure-interop-pq-signers            # PLACEHOLDER, GAP G1
+#     - --interop-pq-vrf-tree-depth=14           # PLACEHOLDER, GAP G1
+#   participants[0].cl_extra_params: add
+#     - --subscribe-all-subnets                  # the package only adds it on pq networks
+#   ethereum_genesis_generator_params.extra_env: add
+#     LH_PQ_FORK_EPOCH: "0"
+#     DEPLOY_EIP7002_CONTRACTS: "stub"           # the package only stubs these on pq networks
+#     DEPLOY_EIP7251_CONTRACTS: "stub"
+#     DEPLOY_EIP8282_CONTRACTS: "stub"
+# ---------------------------------------------------------------------------------------------
