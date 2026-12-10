@@ -30,12 +30,12 @@ use types::{
     Checkpoint, DataColumnSidecar, DataColumnSubnetId, EthSpec, ExecPayload, ForkName,
     ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
     PartialDataColumnGroupId, PartialDataColumnHeader, PartialDataColumnSidecarFulu,
-    PartialDataColumnSidecarGloas, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
-    XmssSignature,
+    PartialDataColumnSidecarGloas, PayloadAttestationMessage, PayloadAttestationMessagePq,
+    ProposerSlashing, SignedAggregateAndProof, SignedAggregateAndProofElectra,
+    SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot,
+    SubnetId, SyncCommitteeMessage, SyncSubnetId, XmssSignature,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -482,9 +482,13 @@ impl<E: EthSpec> GossipTester<E> {
             Topic::VoluntaryExit => {
                 self.process_voluntary_exit(path, message_meta, message_id.clone(), peer_id)?
             }
-            Topic::BeaconAttestation => {
-                self.process_beacon_attestation(path, message_meta, message_id.clone(), peer_id)?
-            }
+            Topic::BeaconAttestation => self.process_beacon_attestation(
+                path,
+                message_meta,
+                fork_name,
+                message_id.clone(),
+                peer_id,
+            )?,
             Topic::BeaconAggregateAndProof => self.process_beacon_aggregate_and_proof(
                 path,
                 message_meta,
@@ -537,6 +541,7 @@ impl<E: EthSpec> GossipTester<E> {
             Topic::PayloadAttestationMessage => self.process_payload_attestation_message(
                 path,
                 message_meta,
+                fork_name,
                 message_id.clone(),
                 peer_id,
             )?,
@@ -939,14 +944,33 @@ impl<E: EthSpec> GossipTester<E> {
         &self,
         path: &Path,
         message_meta: &MessageMeta,
+        fork_name: ForkName,
         message_id: MessageId,
         peer_id: PeerId,
     ) -> Result<(), Error> {
-        let attestation: SingleAttestation =
-            ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
+        let ssz_path = path.join(format!("{}.ssz_snappy", message_meta.message));
         let subnet_id = SubnetId::new(message_meta.subnet_id.ok_or_else(|| {
             Error::FailedToParseTest("missing beacon_attestation subnet_id".into())
         })?);
+
+        // From Pq on an attestation carries the XMSS signature of its attester.
+        if fork_name.pq_enabled() {
+            let attestation: SingleAttestationPq = ssz_decode_file(&ssz_path)?;
+            let seen_timestamp = self.set_message_time(message_meta)?;
+            self.network_beacon_processor
+                .clone()
+                .process_gossip_attestation_pq(
+                    message_id,
+                    peer_id,
+                    Box::new(attestation),
+                    subnet_id,
+                    ReprocessAllowance::None,
+                    seen_timestamp,
+                );
+            return Ok(());
+        }
+
+        let attestation: SingleAttestation = ssz_decode_file(&ssz_path)?;
         let seen_timestamp = self.set_message_time(message_meta)?;
 
         self.network_beacon_processor
@@ -1060,11 +1084,28 @@ impl<E: EthSpec> GossipTester<E> {
         &self,
         path: &Path,
         message_meta: &MessageMeta,
+        fork_name: ForkName,
         message_id: MessageId,
         peer_id: PeerId,
     ) -> Result<(), Error> {
-        let payload_attestation_message: PayloadAttestationMessage =
-            ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
+        let ssz_path = path.join(format!("{}.ssz_snappy", message_meta.message));
+
+        // From Pq on a payload timeliness vote carries an XMSS signature.
+        if fork_name.pq_enabled() {
+            let payload_attestation_message: PayloadAttestationMessagePq =
+                ssz_decode_file(&ssz_path)?;
+            self.set_message_time(message_meta)?;
+            self.network_beacon_processor
+                .process_gossip_payload_attestation_pq(
+                    message_id,
+                    peer_id,
+                    Box::new(payload_attestation_message),
+                    ReprocessAllowance::None,
+                );
+            return Ok(());
+        }
+
+        let payload_attestation_message: PayloadAttestationMessage = ssz_decode_file(&ssz_path)?;
         self.set_message_time(message_meta)?;
 
         self.network_beacon_processor

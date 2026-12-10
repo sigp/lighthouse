@@ -805,6 +805,11 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceHandler<E> {
             return false;
         }
 
+        // The payload vote margin of `should_extend_payload` is new in Pq, and so are its tests.
+        if self.handler_name == "payload_boost" && !fork_name.pq_enabled() {
+            return false;
+        }
+
         // These tests check block validity (which may include signatures) and there is no need to
         // run them with fake crypto.
         cfg!(not(feature = "fake_crypto"))
@@ -1166,6 +1171,28 @@ impl<E> GossipValidationHandler<E> {
 
     pub fn gloas_only(handler_name: &'static str) -> Self {
         Self::for_forks(handler_name, vec![ForkName::Gloas])
+    }
+
+    pub fn latest_stable_gloas_and_pq(handler_name: &'static str) -> Self {
+        Self::for_forks(
+            handler_name,
+            vec![ForkName::latest_stable(), ForkName::Gloas, ForkName::Pq],
+        )
+    }
+
+    pub fn gloas_and_pq(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas, ForkName::Pq])
+    }
+
+    /// The forks before Pq, for the topics whose messages Lighthouse does not verify at Pq.
+    pub fn pre_pq(handler_name: &'static str) -> Self {
+        Self::for_forks(
+            handler_name,
+            ForkName::list_all()
+                .into_iter()
+                .filter(|fork_name| !fork_name.pq_enabled())
+                .collect(),
+        )
     }
 }
 
