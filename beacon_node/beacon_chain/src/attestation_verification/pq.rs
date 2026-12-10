@@ -1,0 +1,224 @@
+//! Gossip verification of the attestations of the Pq fork (consensus-specs
+//! `specs/_features/pq/p2p-interface.md`, `beacon_attestation_{subnet_id}`).
+//!
+//! From Pq on an attestation is broadcast as a `SingleAttestationPq`, which carries the XMSS
+//! signature of its attester. There are no aggregates: a verified single attestation goes to
+//! fork choice and to the `SingleAttestationPool`, from which a proposer builds the
+//! attestations of its block.
+//!
+//! The signature is checked against the key that the attester registered, as the head state
+//! has it. Another branch can hold another key for the attester, so block production checks
+//! the signature again against the state the block is built on, unless it is the same key.
+
+use super::{Error, VerifiedAttestation, verify_unaggregated_attestation_data};
+use crate::{BeaconChain, BeaconChainError, BeaconChainTypes, metrics};
+use ssz::ProgressiveBitList;
+use ssz_types::BitVector;
+use types::{
+    Attestation, AttestationPq, AttestationRef, Domain, EthSpec, Hash256, IndexedAttestation,
+    SignedRoot, SingleAttestationPq, SubnetId, XmssPublicKey, XmssSignatures, xmss_verify,
+};
+
+/// A `SingleAttestationPq` that has been verified for propagation on the gossip network.
+#[derive(Clone)]
+pub struct VerifiedSingleAttestationPq<T: BeaconChainTypes> {
+    single_attestation: SingleAttestationPq,
+    /// The attestation as a block carries it, with the bit and the signature of the one
+    /// attester.
+    attestation: Attestation<T::EthSpec>,
+    indexed_attestation: IndexedAttestation<T::EthSpec>,
+    subnet_id: SubnetId,
+    /// The key that the signature was verified against.
+    xmss_pubkey: XmssPublicKey,
+    /// The signing root that the signature was verified for.
+    signing_root: Hash256,
+}
+
+impl<T: BeaconChainTypes> VerifiedSingleAttestationPq<T> {
+    /// Returns `Ok(Self)` if `attestation` is valid to be (re)published on the gossip network.
+    ///
+    /// `subnet_id` is the subnet that the attestation was received on, if any: it must be the
+    /// subnet of the attestation's committee.
+    pub fn verify(
+        attestation: &SingleAttestationPq,
+        subnet_id: Option<SubnetId>,
+        chain: &BeaconChain<T>,
+    ) -> Result<Self, Error> {
+        let data = &attestation.data;
+        let attester_index = attestation.attester_index;
+        let committee_index = attestation.committee_index;
+
+        // Before Pq an attestation carries a BLS signature. One with an XMSS signature is signed
+        // by nothing the chain accepts.
+        if !chain
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(data.slot)
+            .pq_enabled()
+        {
+            return Err(Error::InvalidSignature);
+        }
+
+        // The slot, the target and the block of the attestation.
+        verify_unaggregated_attestation_data(data, chain)?;
+
+        // [REJECT] The attester is a known validator.
+        let head = chain.canonical_head.cached_head();
+        let head_state = &head.snapshot.beacon_state;
+        if attester_index as usize >= head_state.validators().len() {
+            return Err(Error::ValidatorIndexTooHigh(attester_index as usize));
+        }
+
+        // [IGNORE] No other valid attestation was seen for this target epoch and validator.
+        if chain
+            .observed_gossip_attesters
+            .read()
+            .validator_has_been_observed(data.target.epoch, attester_index as usize)
+            .map_err(BeaconChainError::from)?
+        {
+            return Err(Error::PriorAttestationKnown {
+                validator_index: attester_index,
+                epoch: data.target.epoch,
+            });
+        }
+
+        // [REJECT] The committee index is in range, and the attester is a member of the
+        // committee. Committees are drawn from the attesting set.
+        let (committee_opt, committees_per_slot) = chain.with_committee_cache(
+            data.target.root,
+            data.slot.epoch(T::EthSpec::slots_per_epoch()),
+            |cached_shuffling, _| {
+                let committee_cache = cached_shuffling.committee_cache.as_ref();
+                let committee_opt = committee_cache
+                    .get_beacon_committee(data.slot, committee_index)
+                    .map(|beacon_committee| beacon_committee.committee.to_vec());
+
+                Ok((committee_opt, committee_cache.committees_per_slot()))
+            },
+        )?;
+        let Some(committee) = committee_opt else {
+            return Err(Error::NoCommitteeForSlotAndIndex {
+                slot: data.slot,
+                index: committee_index,
+            });
+        };
+        let Some(committee_position) = committee
+            .iter()
+            .position(|&validator_index| validator_index == attester_index as usize)
+        else {
+            return Err(Error::AttesterNotInCommittee {
+                attester_index,
+                committee_index,
+                slot: data.slot,
+            });
+        };
+
+        // [REJECT] The attestation is for the correct subnet.
+        let expected_subnet_id = SubnetId::compute_subnet::<T::EthSpec>(
+            data.slot,
+            committee_index,
+            committees_per_slot,
+            &chain.spec,
+        )
+        .map_err(BeaconChainError::from)?;
+        if let Some(subnet_id) = subnet_id
+            && subnet_id != expected_subnet_id
+        {
+            return Err(Error::InvalidSubnetId {
+                received: subnet_id,
+                expected: expected_subnet_id,
+            });
+        }
+
+        // [REJECT] The signature is valid for the key that the attester registered.
+        let xmss_pubkey = head_state
+            .get_validator_xmss_pubkey(attester_index as usize)
+            .map_err(BeaconChainError::from)?;
+        let domain = chain.spec.get_domain(
+            data.target.epoch,
+            Domain::BeaconAttester,
+            &chain.spec.fork_at_epoch(data.target.epoch),
+            chain.genesis_validators_root,
+        );
+        let signing_root = data.signing_root(domain);
+        {
+            let _signature_verification_timer =
+                metrics::start_timer(&metrics::ATTESTATION_PROCESSING_SIGNATURE_TIMES);
+            if !xmss_verify(&xmss_pubkey, signing_root, &attestation.signature) {
+                return Err(Error::InvalidSignature);
+            }
+        }
+
+        // Now that the attestation is verified, record its attester. Check again that it was
+        // not observed: two attestations of a validator can be verified at the same time.
+        if chain
+            .observed_gossip_attesters
+            .write()
+            .observe_validator(data.target.epoch, attester_index as usize)
+            .map_err(BeaconChainError::from)?
+        {
+            return Err(Error::PriorAttestationKnown {
+                validator_index: attester_index,
+                epoch: data.target.epoch,
+            });
+        }
+
+        let mut committee_bits: BitVector<<T::EthSpec as EthSpec>::MaxCommitteesPerSlot> =
+            BitVector::default();
+        committee_bits
+            .set(committee_index as usize, true)
+            .map_err(|e| Error::Invalid(e.into()))?;
+        let mut aggregation_bits = ProgressiveBitList::with_capacity(committee.len());
+        aggregation_bits
+            .set(committee_position, true)
+            .map_err(|e| Error::Invalid(e.into()))?;
+
+        Ok(Self {
+            attestation: Attestation::Pq(AttestationPq {
+                aggregation_bits,
+                data: data.clone(),
+                signature: XmssSignatures::<T::EthSpec>::new(
+                    attestation.signature.as_bytes().to_vec(),
+                )?,
+                committee_bits,
+            }),
+            indexed_attestation: attestation.to_indexed()?,
+            single_attestation: attestation.clone(),
+            subnet_id: expected_subnet_id,
+            xmss_pubkey,
+            signing_root,
+        })
+    }
+
+    pub fn single_attestation(&self) -> &SingleAttestationPq {
+        &self.single_attestation
+    }
+
+    /// The subnet of the attestation's committee.
+    pub fn subnet_id(&self) -> SubnetId {
+        self.subnet_id
+    }
+
+    /// The XMSS public key that the signature was verified against.
+    pub fn xmss_pubkey(&self) -> XmssPublicKey {
+        self.xmss_pubkey
+    }
+
+    /// The signing root that the signature was verified for.
+    pub fn signing_root(&self) -> Hash256 {
+        self.signing_root
+    }
+
+    pub fn indexed_attestation(&self) -> &IndexedAttestation<T::EthSpec> {
+        &self.indexed_attestation
+    }
+}
+
+impl<T: BeaconChainTypes> VerifiedAttestation<T> for VerifiedSingleAttestationPq<T> {
+    fn attestation(&self) -> AttestationRef<'_, T::EthSpec> {
+        self.attestation.to_ref()
+    }
+
+    fn indexed_attestation(&self) -> &IndexedAttestation<T::EthSpec> {
+        &self.indexed_attestation
+    }
+}

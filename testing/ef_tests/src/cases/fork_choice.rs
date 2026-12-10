@@ -1691,7 +1691,8 @@ impl<E: EthSpec> Tester<E> {
                     .fork_choice_write_lock()
                     .on_payload_attestation(
                         self.harness.chain.slot().unwrap(),
-                        &indexed,
+                        &indexed.data,
+                        &indexed.attesting_indices,
                         AttestationFromBlock::False,
                         &ptc.0,
                     )

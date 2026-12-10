@@ -63,6 +63,7 @@ pub mod proposer_prep_service;
 pub mod schema_change;
 pub mod shuffling_cache;
 pub mod single_attestation;
+pub mod single_attestation_pool;
 pub mod state_advance_timer;
 pub mod summaries_dag;
 pub mod sync_committee_rewards;

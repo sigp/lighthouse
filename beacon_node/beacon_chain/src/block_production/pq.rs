@@ -31,6 +31,7 @@ use types::{
 };
 
 use super::gloas::{BID_VALUE_SELF_BUILD, BlockProductionResult, LocalBuildResult};
+use super::pq_attestations::compute_block_attestations;
 use crate::pending_payload_envelopes::PendingEnvelopeData;
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, BlockProductionError,
@@ -214,12 +215,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         drop(slot_timer);
 
+        state.build_committee_cache(RelativeEpoch::Previous, &self.spec)?;
         state.build_committee_cache(RelativeEpoch::Current, &self.spec)?;
         state.update_pq_registration_cache()?;
         state.apply_pending_mutations()?;
 
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
-        let operations = self.get_pq_block_operations(&state);
+        let operations = self.get_pq_block_operations(&state)?;
 
         Ok((
             PartialBeaconBlockPq {
@@ -234,14 +236,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         ))
     }
 
-    /// The slashings and the attestations to include in a Pq block on `state`.
+    /// The slashings and the attestations to include in a Pq block on `state`, the state at the
+    /// slot of the block.
     ///
-    /// None are included: the pools of this node hold no Pq operations.
+    /// The attestations are built from the single attestations that this node verified. No
+    /// slashings are included: the operation pool holds none of the Pq types.
     fn get_pq_block_operations(
         &self,
-        _state: &BeaconState<T::EthSpec>,
-    ) -> PqBlockOperations<T::EthSpec> {
-        PqBlockOperations::default()
+        state: &BeaconState<T::EthSpec>,
+    ) -> Result<PqBlockOperations<T::EthSpec>, BlockProductionError> {
+        let attestation_packing_timer =
+            metrics::start_timer(&metrics::BLOCK_PRODUCTION_ATTESTATION_TIMES);
+        let attestations =
+            compute_block_attestations(state, &self.single_attestation_pool.read(), &self.spec)?;
+        drop(attestation_packing_timer);
+
+        Ok(PqBlockOperations {
+            proposer_slashings: Vec::new(),
+            attester_slashings: Vec::new(),
+            attestations,
+        })
     }
 
     /// Completes a Pq block with the self-build `bid` and computes its state root, then builds

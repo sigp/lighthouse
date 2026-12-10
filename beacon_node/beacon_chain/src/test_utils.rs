@@ -65,7 +65,7 @@ use state_processing::per_block_processing::{
 };
 use state_processing::state_advance::complete_state_advance;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1978,7 +1978,7 @@ where
     }
 
     /// Returns `BeaconChainError::PqNotImplemented` for a slot of the Pq fork, where a single
-    /// attestation carries an XMSS signature, which this helper does not make.
+    /// attestation carries an XMSS signature: see `Self::make_single_attestations_pq`.
     #[allow(clippy::too_many_arguments)]
     pub fn produce_single_attestation_for_block(
         &self,
@@ -2822,6 +2822,81 @@ where
         }
 
         (messages, attesters)
+    }
+
+    /// The vote `data` of the member of the payload timeliness committee at `validator_index`,
+    /// with its XMSS signature, as from Pq on.
+    pub fn make_payload_attestation_message_pq(
+        &self,
+        validator_index: usize,
+        data: PayloadAttestationData,
+    ) -> PayloadAttestationMessagePq {
+        let epoch = data.slot.epoch(E::slots_per_epoch());
+        let domain = self.spec.get_domain(
+            epoch,
+            Domain::PTCAttester,
+            &self.spec.fork_at_epoch(epoch),
+            self.chain.genesis_validators_root,
+        );
+        let signature = self.sign_xmss_at_slot(
+            validator_index,
+            data.signing_root(domain),
+            data.slot,
+            XmssSlotLeaf::PayloadAttestation,
+        );
+
+        PayloadAttestationMessagePq {
+            validator_index: validator_index as u64,
+            data,
+            signature,
+        }
+    }
+
+    /// The votes of the members of the payload timeliness committee of `slot` for the block
+    /// with root `beacon_block_root`, one for each member, as from Pq on. `state` is the state
+    /// of the block.
+    pub fn make_payload_attestation_messages_pq(
+        &self,
+        state: &BeaconState<E>,
+        beacon_block_root: Hash256,
+        slot: Slot,
+        payload_present: bool,
+        blob_data_available: bool,
+    ) -> Vec<PayloadAttestationMessagePq> {
+        let ptc = state
+            .get_ptc(slot, &self.spec)
+            .expect("should get payload timeliness committee");
+        // A validator can hold several positions of the committee, and casts one vote.
+        let members = ptc.0.iter().copied().collect::<BTreeSet<_>>();
+        let data = PayloadAttestationData {
+            beacon_block_root,
+            slot,
+            payload_present,
+            blob_data_available,
+        };
+
+        members
+            .into_par_iter()
+            .map(|validator_index| {
+                self.make_payload_attestation_message_pq(validator_index, data.clone())
+            })
+            .collect()
+    }
+
+    /// Verifies a vote of the payload timeliness committee of the Pq fork as if it was
+    /// received on gossip, and applies it to fork choice.
+    pub fn import_payload_attestation_message_pq(
+        &self,
+        message: PayloadAttestationMessagePq,
+    ) -> Result<(), PayloadAttestationImportError> {
+        let verified = self
+            .chain
+            .verify_payload_attestation_message_pq_for_gossip(message)
+            .map_err(PayloadAttestationImportError::Verification)?;
+
+        self.chain
+            .apply_payload_attestation_message_pq_to_fork_choice(&verified)
+            .map_err(|e| PayloadAttestationImportError::ForkChoice(Box::new(e)))
     }
 
     pub fn import_payload_attestation_message(
@@ -3931,9 +4006,129 @@ where
         block: &SignedBeaconBlock<E>,
         validators: &[usize],
     ) {
+        // From Pq on attestations are not aggregated: each attester broadcasts its own, with
+        // its XMSS signature.
+        if self.spec.fork_name_at_slot::<E>(block.slot()).pq_enabled() {
+            let attestations = self.make_single_attestations_pq(
+                validators,
+                state,
+                state_root,
+                block_hash,
+                block.slot(),
+            );
+            self.process_single_attestations_pq(&attestations);
+            return;
+        }
+
         let attestations =
             self.make_attestations(validators, state, state_root, block_hash, block.slot());
         self.process_attestations(attestations, state);
+    }
+
+    /// The attestations of the Pq fork for `attestation_slot` to the block with root
+    /// `head_block_root`, of those of `attesting_validators` that are in a committee of the
+    /// slot, each with the subnet of its committee.
+    ///
+    /// Committees are drawn from the attesting set, so a validator of the reserve does not
+    /// attest. `state` is the state of the block.
+    pub fn make_single_attestations_pq(
+        &self,
+        attesting_validators: &[usize],
+        state: &BeaconState<E>,
+        state_root: Hash256,
+        head_block_root: SignedBeaconBlockHash,
+        attestation_slot: Slot,
+    ) -> Vec<(SingleAttestationPq, SubnetId)> {
+        let committee_count = state.get_committee_count_at_slot(state.slot()).unwrap();
+        let fork = self
+            .spec
+            .fork_at_epoch(attestation_slot.epoch(E::slots_per_epoch()));
+
+        state
+            .get_beacon_committees_at_slot(attestation_slot)
+            .expect("should get committees")
+            .iter()
+            .flat_map(|beacon_committee| {
+                let data = self
+                    .produce_unaggregated_attestation_for_block(
+                        attestation_slot,
+                        beacon_committee.index,
+                        head_block_root.into(),
+                        Cow::Borrowed(state),
+                        state_root,
+                        None,
+                    )
+                    .unwrap()
+                    .data()
+                    .clone();
+                let subnet_id = SubnetId::compute_subnet::<E>(
+                    attestation_slot,
+                    beacon_committee.index,
+                    committee_count,
+                    &self.spec,
+                )
+                .unwrap();
+                let domain = self.spec.get_domain(
+                    data.target.epoch,
+                    Domain::BeaconAttester,
+                    &fork,
+                    state.genesis_validators_root(),
+                );
+                let signing_root = data.signing_root(domain);
+
+                beacon_committee
+                    .committee
+                    .par_iter()
+                    .filter(|validator_index| attesting_validators.contains(validator_index))
+                    .map(|&validator_index| {
+                        let attestation = SingleAttestationPq {
+                            committee_index: beacon_committee.index,
+                            attester_index: validator_index as u64,
+                            data: data.clone(),
+                            signature: self.sign_xmss_attestation(
+                                validator_index,
+                                signing_root,
+                                data.target.epoch,
+                            ),
+                        };
+                        (attestation, subnet_id)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The XMSS signature of `signing_root` by the validator at `validator_index`, at the leaf
+    /// of its key for the attestation with target `epoch`.
+    pub fn sign_xmss_attestation(
+        &self,
+        validator_index: usize,
+        signing_root: Hash256,
+        epoch: Epoch,
+    ) -> XmssSignature {
+        let leaf_index = xmss_attestation_leaf_index(epoch).expect("leaf index of the epoch");
+        self.pq_keys(validator_index)
+            .xmss
+            .sign(
+                &signing_root.0,
+                leaf_index.try_into().expect("leaf index fits the key"),
+            )
+            .expect("XMSS signing succeeds")
+    }
+
+    /// Verifies each attestation of the Pq fork as if it was received on its subnet, and
+    /// applies it to fork choice and to the pool that blocks are built from.
+    pub fn process_single_attestations_pq(&self, attestations: &[(SingleAttestationPq, SubnetId)]) {
+        for (attestation, subnet_id) in attestations {
+            let verified = self
+                .chain
+                .verify_single_attestation_pq_for_gossip(attestation, Some(*subnet_id))
+                .unwrap();
+            self.chain
+                .apply_attestation_to_fork_choice(&verified)
+                .unwrap();
+            self.chain.add_to_single_attestation_pool(&verified);
+        }
     }
 
     pub fn sync_committee_sign_block(

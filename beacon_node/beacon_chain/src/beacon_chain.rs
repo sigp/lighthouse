@@ -1,7 +1,7 @@
 use crate::attestation_verification::{
     Error as AttestationError, VerifiedAggregatedAttestation, VerifiedAttestation,
-    VerifiedUnaggregatedAttestation, batch_verify_aggregated_attestations,
-    batch_verify_unaggregated_attestations,
+    VerifiedSingleAttestationPq, VerifiedUnaggregatedAttestation,
+    batch_verify_aggregated_attestations, batch_verify_unaggregated_attestations,
 };
 use crate::beacon_block_streamer::{BeaconBlockStreamer, CheckCaches};
 use crate::beacon_proposer_cache::{BeaconProposerCache, EpochBlockProposers};
@@ -66,7 +66,10 @@ use crate::observed_execution_payloads::ObservedExecutionPayloads;
 use crate::observed_operations::{ObservationOutcome, ObservedOperations};
 use crate::observed_slashable::ObservedSlashable;
 use crate::partial_data_column_assembler::PartialMergeResult;
-use crate::payload_attestation_verification::VerifiedPayloadAttestationMessage;
+use crate::payload_attestation_verification::{
+    Error as PayloadAttestationError, VerifiedPayloadAttestationMessage,
+    VerifiedPayloadAttestationMessagePq,
+};
 use crate::payload_bid_verification::payload_bid_cache::GossipVerifiedPayloadBidCache;
 #[cfg(not(test))]
 use crate::payload_envelope_streamer::{EnvelopeRequestSource, launch_payload_envelope_stream};
@@ -83,6 +86,7 @@ use crate::persisted_fork_choice::PersistedForkChoice;
 use crate::pre_finalization_cache::PreFinalizationBlockCache;
 use crate::proposer_preferences_verification::proposer_preference_cache::GossipVerifiedProposerPreferenceCache;
 use crate::shuffling_cache::{CachedPTCs, CachedShuffling, ShufflingCache, with_cached_shuffling};
+use crate::single_attestation_pool::SingleAttestationPool;
 use crate::sync_committee_verification::{
     Error as SyncCommitteeError, VerifiedSyncCommitteeMessage, VerifiedSyncContribution,
 };
@@ -416,6 +420,9 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     /// This pool accepts `Attestation` objects that only have one aggregation bit set and provides
     /// a method to get an aggregated `Attestation` for some `AttestationData`.
     pub naive_aggregation_pool: RwLock<NaiveAggregationPool<AggregatedAttestationMap<T::EthSpec>>>,
+    /// The verified single attestations of the Pq fork, which are not aggregated. A proposer
+    /// builds the attestations of its block from this pool.
+    pub single_attestation_pool: RwLock<SingleAttestationPool>,
     /// A pool of `SyncCommitteeContribution` dedicated to the "naive aggregation strategy" defined in the eth2
     /// specs.
     ///
@@ -2339,6 +2346,45 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         )
     }
 
+    /// Accepts a `SingleAttestationPq` from the network and attempts to verify it, returning
+    /// `Ok(_)` if it is valid to be (re)broadcast on the gossip network.
+    ///
+    /// This verifies an XMSS signature: do not call it on an async executor thread.
+    pub fn verify_single_attestation_pq_for_gossip(
+        &self,
+        single_attestation: &SingleAttestationPq,
+        subnet_id: Option<SubnetId>,
+    ) -> Result<VerifiedSingleAttestationPq<T>, AttestationError> {
+        metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer =
+            metrics::start_timer(&metrics::UNAGGREGATED_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        VerifiedSingleAttestationPq::verify(single_attestation, subnet_id, self).inspect(|_| {
+            metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_SUCCESSES);
+        })
+    }
+
+    /// Adds a verified attestation of the Pq fork to the pool that block production builds the
+    /// attestations of a block from.
+    ///
+    /// An attestation that is too old for the pool, or already in it, is dropped.
+    pub fn add_to_single_attestation_pool(&self, verified: &VerifiedSingleAttestationPq<T>) {
+        let _timer = metrics::start_timer(&metrics::ATTESTATION_PROCESSING_APPLY_TO_AGG_POOL);
+
+        let single_attestation = verified.single_attestation();
+        let outcome = self.single_attestation_pool.write().insert::<T::EthSpec>(
+            single_attestation,
+            verified.xmss_pubkey(),
+            verified.signing_root(),
+        );
+        trace!(
+            ?outcome,
+            attester_index = single_attestation.attester_index,
+            slot = single_attestation.data.slot.as_u64(),
+            "Stored single attestation"
+        );
+    }
+
     /// Performs the same validation as `Self::verify_aggregated_attestation_for_gossip`, but for
     /// multiple attestations using batch BLS verification. Batch verification can provide
     /// significant CPU-time savings compared to individual verification.
@@ -2391,15 +2437,63 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         indexed_payload_attestation: &IndexedPayloadAttestation<T::EthSpec>,
         ptc: &PTC<T::EthSpec>,
     ) -> Result<(), Error> {
+        self.apply_payload_votes_to_fork_choice(
+            &indexed_payload_attestation.data,
+            &indexed_payload_attestation.attesting_indices,
+            ptc,
+        )
+    }
+
+    /// Applies the payload timeliness vote `data` of the validators at `attesting_indices`,
+    /// which were received on the wire and verified, to fork choice. `ptc` is the payload
+    /// timeliness committee of the slot of the vote.
+    pub fn apply_payload_votes_to_fork_choice(
+        &self,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
+        ptc: &PTC<T::EthSpec>,
+    ) -> Result<(), Error> {
         self.canonical_head
             .fork_choice_write_lock()
             .on_payload_attestation(
                 self.slot()?,
-                indexed_payload_attestation,
+                data,
+                attesting_indices,
                 AttestationFromBlock::False,
                 &ptc.0,
             )
             .map_err(Into::into)
+    }
+
+    /// Accepts a `PayloadAttestationMessagePq` from the network and attempts to verify it,
+    /// returning `Ok(_)` if it is valid to be (re)broadcast on the gossip network.
+    ///
+    /// This verifies an XMSS signature: do not call it on an async executor thread.
+    pub fn verify_payload_attestation_message_pq_for_gossip(
+        &self,
+        payload_attestation_message: PayloadAttestationMessagePq,
+    ) -> Result<VerifiedPayloadAttestationMessagePq<T>, PayloadAttestationError> {
+        metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer = metrics::start_timer(&metrics::PAYLOAD_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        let ctx = self.payload_attestation_gossip_context();
+        VerifiedPayloadAttestationMessagePq::new(payload_attestation_message, &ctx).inspect(|_| {
+            metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_SUCCESSES);
+        })
+    }
+
+    /// Applies a verified payload timeliness vote of the Pq fork to fork choice. From Pq on
+    /// blocks carry no payload attestations, so the votes reach fork choice only this way.
+    pub fn apply_payload_attestation_message_pq_to_fork_choice(
+        &self,
+        verified: &VerifiedPayloadAttestationMessagePq<T>,
+    ) -> Result<(), Error> {
+        let message = verified.payload_attestation_message();
+        self.apply_payload_votes_to_fork_choice(
+            &message.data,
+            &[message.validator_index],
+            verified.ptc(),
+        )
     }
 
     /// Add a verified payload attestation message to the operation pool for block inclusion.
@@ -7472,6 +7566,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // Always run the light-weight pruning tasks (these structures should be empty during
             // sync anyway).
             self.naive_aggregation_pool.write().prune(slot);
+            self.single_attestation_pool
+                .write()
+                .prune::<T::EthSpec>(slot);
             self.block_times_cache.write().prune(slot);
             self.envelope_times_cache.write().prune(slot);
             self.gossip_verified_payload_bid_cache.prune(slot);
