@@ -1,0 +1,212 @@
+# 4-node Lighthouse Pq devnet without Kurtosis: 4 x (geth + beacon node + validator client).
+# UNTESTED: checked with `docker compose config` only, never started. See README.md.
+#
+# It runs from a Lighthouse-built testnet directory (README option A, the interop genesis):
+#   ${DEVNET_DIR}/testnet/      config.yaml, genesis.ssz, deposit_contract_block.txt (GAP G2),
+#                               genesis.json (execution genesis), bootstrap_nodes.yaml
+#   ${DEVNET_DIR}/jwt/jwtsecret
+#   ${DEVNET_DIR}/node_<n>/     validators/ and secrets/ (GAP G2), geth/ and beacon/ (data)
+# `start_pq_devnet.sh compose` creates all of it and starts the services in the right order.
+# Starting everything with a bare `docker compose up` skips the ordering that the script does
+# (execution genesis block -> beacon genesis -> first node's ENR -> the rest).
+#
+# Variables (the script writes them to `.env` next to this file):
+#   DEVNET_DIR   absolute path of the data directory (required)
+#   LH_IMAGE     Lighthouse image built from this tree with FEATURES=spec-minimal (GAP G5)
+#   GETH_IMAGE   execution client image
+#   CHAIN_ID     execution chain id, also DEPOSIT_CHAIN_ID in config.yaml
+#   NET_PREFIX   first three octets of the /24 the containers get static addresses in
+#
+# Host ports, node n = 1..4:  n8545 geth JSON-RPC, n5052 beacon HTTP API, n5054 beacon metrics,
+#                             n5064 validator client metrics. All bound to 127.0.0.1.
+
+name: lh-pq-devnet
+
+networks:
+  devnet:
+    ipam:
+      config:
+        - subnet: ${NET_PREFIX:-10.77.0}.0/24
+
+x-geth: &geth
+  image: ${GETH_IMAGE:-ethereum/client-go:stable}
+  entrypoint: ["/bin/sh", "-c"]
+  command:
+    - |
+      set -e
+      [ -d /data/geth/chaindata ] || geth init --datadir /data /testnet/genesis.json
+      exec geth \
+        --datadir /data \
+        --networkid "$$CHAIN_ID" \
+        --syncmode full \
+        --port 30303 --nat "extip:$$NODE_IP" --nodiscover \
+        --http --http.addr 0.0.0.0 --http.port 8545 --http.vhosts '*' --http.corsdomain '*' \
+        --http.api admin,eth,net,web3,debug,txpool \
+        --authrpc.addr 0.0.0.0 --authrpc.port 8551 --authrpc.vhosts '*' \
+        --authrpc.jwtsecret /jwt/jwtsecret \
+        --metrics --metrics.addr 0.0.0.0 --metrics.port 6060
+
+x-bn: &bn
+  image: ${LH_IMAGE:-lighthouse:pq-local-minimal}
+  entrypoint: ["/bin/sh", "-c"]
+  command:
+    # Flags as the ethereum-package Lighthouse launcher passes them, plus what pq-sim sets.
+    # --disable-light-client-server: Pq has no light client protocol.
+    # --subscribe-all-subnets + --supernode: 4 nodes, every node sees every vote and column.
+    # bootstrap_nodes.yaml in the testnet directory supplies the boot ENR (node 1).
+    - |
+      exec lighthouse --debug-level "$$LH_DEBUG_LEVEL" beacon_node \
+        --datadir /data \
+        --testnet-dir /testnet \
+        --listen-address 0.0.0.0 --port 9000 --quic-port 9001 \
+        --enr-address "$$NODE_IP" --enr-udp-port 9000 --enr-tcp-port 9000 --enr-quic-port 9001 \
+        --disable-enr-auto-update \
+        --enable-private-discovery --disable-packet-filter --disable-peer-scoring \
+        --target-peers 3 \
+        --subscribe-all-subnets --supernode \
+        --disable-light-client-server \
+        --allow-insecure-genesis-sync \
+        --execution-endpoint "http://$$EL_HOST:8551" --execution-jwt /jwt/jwtsecret \
+        --suggested-fee-recipient "$$FEE_RECIPIENT" \
+        --http --http-address 0.0.0.0 --http-port 5052 --http-allow-origin '*' \
+        --metrics --metrics-address 0.0.0.0 --metrics-port 5054 --metrics-allow-origin '*'
+
+x-vc: &vc
+  image: ${LH_IMAGE:-lighthouse:pq-local-minimal}
+  entrypoint: ["/bin/sh", "-c"]
+  command:
+    # PLACEHOLDER, GAP G1: --insecure-interop-pq-signers and --interop-pq-vrf-tree-depth do not
+    # exist yet (today the option is `Config::insecure_interop_pq_signers`, set in code only).
+    # The depth must be the one the genesis was built with (INTEROP_VRF_TREE_DEPTH = 14).
+    - |
+      exec lighthouse --debug-level "$$LH_DEBUG_LEVEL" validator_client \
+        --testnet-dir /testnet \
+        --validators-dir /validators --secrets-dir /secrets \
+        --init-slashing-protection \
+        --beacon-nodes "http://$$BN_HOST:5052" \
+        --suggested-fee-recipient "$$FEE_RECIPIENT" \
+        --insecure-interop-pq-signers \
+        --interop-pq-vrf-tree-depth "$$VRF_TREE_DEPTH" \
+        --metrics --metrics-address 0.0.0.0 --metrics-port 5064 --metrics-allow-origin '*'
+
+x-lh-env: &lh-env
+  LH_DEBUG_LEVEL: ${LH_DEBUG_LEVEL:-info}
+  FEE_RECIPIENT: ${FEE_RECIPIENT:-0x8943545177806ED17B9F23F0a21ee5948eCaa776}
+  VRF_TREE_DEPTH: ${VRF_TREE_DEPTH:-14}
+
+services:
+  # ------------------------------------------------------------------ node 1
+  geth-1:
+    <<: *geth
+    environment: { CHAIN_ID: "${CHAIN_ID:-3151977}", NODE_IP: "${NET_PREFIX:-10.77.0}.11" }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.11" } }
+    ports: ["127.0.0.1:18545:8545"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_1/geth:/data
+  bn-1:
+    <<: *bn
+    environment: { <<: *lh-env, NODE_IP: "${NET_PREFIX:-10.77.0}.21", EL_HOST: geth-1 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.21" } }
+    ports: ["127.0.0.1:15052:5052", "127.0.0.1:15054:5054"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_1/beacon:/data
+  vc-1:
+    <<: *vc
+    environment: { <<: *lh-env, BN_HOST: bn-1 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.31" } }
+    ports: ["127.0.0.1:15064:5064"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_1/validators:/validators
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_1/secrets:/secrets:ro
+
+  # ------------------------------------------------------------------ node 2
+  geth-2:
+    <<: *geth
+    environment: { CHAIN_ID: "${CHAIN_ID:-3151977}", NODE_IP: "${NET_PREFIX:-10.77.0}.12" }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.12" } }
+    ports: ["127.0.0.1:28545:8545"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_2/geth:/data
+  bn-2:
+    <<: *bn
+    environment: { <<: *lh-env, NODE_IP: "${NET_PREFIX:-10.77.0}.22", EL_HOST: geth-2 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.22" } }
+    ports: ["127.0.0.1:25052:5052", "127.0.0.1:25054:5054"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_2/beacon:/data
+  vc-2:
+    <<: *vc
+    environment: { <<: *lh-env, BN_HOST: bn-2 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.32" } }
+    ports: ["127.0.0.1:25064:5064"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_2/validators:/validators
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_2/secrets:/secrets:ro
+
+  # ------------------------------------------------------------------ node 3
+  geth-3:
+    <<: *geth
+    environment: { CHAIN_ID: "${CHAIN_ID:-3151977}", NODE_IP: "${NET_PREFIX:-10.77.0}.13" }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.13" } }
+    ports: ["127.0.0.1:38545:8545"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_3/geth:/data
+  bn-3:
+    <<: *bn
+    environment: { <<: *lh-env, NODE_IP: "${NET_PREFIX:-10.77.0}.23", EL_HOST: geth-3 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.23" } }
+    ports: ["127.0.0.1:35052:5052", "127.0.0.1:35054:5054"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_3/beacon:/data
+  vc-3:
+    <<: *vc
+    environment: { <<: *lh-env, BN_HOST: bn-3 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.33" } }
+    ports: ["127.0.0.1:35064:5064"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_3/validators:/validators
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_3/secrets:/secrets:ro
+
+  # ------------------------------------------------------------------ node 4
+  geth-4:
+    <<: *geth
+    environment: { CHAIN_ID: "${CHAIN_ID:-3151977}", NODE_IP: "${NET_PREFIX:-10.77.0}.14" }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.14" } }
+    ports: ["127.0.0.1:48545:8545"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_4/geth:/data
+  bn-4:
+    <<: *bn
+    environment: { <<: *lh-env, NODE_IP: "${NET_PREFIX:-10.77.0}.24", EL_HOST: geth-4 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.24" } }
+    ports: ["127.0.0.1:45052:5052", "127.0.0.1:45054:5054"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_4/beacon:/data
+  vc-4:
+    <<: *vc
+    environment: { <<: *lh-env, BN_HOST: bn-4 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.34" } }
+    ports: ["127.0.0.1:45064:5064"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_4/validators:/validators
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_4/secrets:/secrets:ro

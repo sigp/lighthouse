@@ -2,17 +2,57 @@
 
 Working notes for the experimental `Pq` fork. Not for merging.
 
-- **Spec:** `ethereum/consensus-specs` commit `c3bc148065df6c489758438de8de2c1a50321fed`,
-  `specs/_features/pq` (XMSS signatures, no aggregation, capped attesting set).
+- **Spec:** `ethereum/consensus-specs` branch `pq-orbit`, commit
+  `fc4c91add1d417ef6850d603e69fd7fadcd334a1` (its head on 2026-12-11), `specs/_features/pq`:
+  XMSS signatures, no aggregation, a capped attesting set made of a "core" and an "orbit".
+  The stack was first written against `c3bc148065df6c489758438de8de2c1a50321fed`, an earlier
+  state of that branch from before it was squashed; the re-sync to the new commit is half done
+  (see "Where things stand").
 - **Base:** sigp/lighthouse PR 10751 ("Remove FOCIL", head `a596f52f`). When it merges, rebase
   the stack onto `unstable` and it drops out.
 - **Scope decisions:** PQ starts at genesis only (no live Heze→PQ transition). Heze stays an
-  inert, never-activated fork; the Heze EIPs that PQ builds on (8015, 8365, 8483) are folded
-  into the `Pq` variants. Measurement/telemetry from `pq-devnet-2` is left out. Stock geth with
-  Gloas support is enough; exits and preregistrations need system contracts and are not needed
-  for a devnet.
+  inert, never-activated fork; the Heze EIPs that PQ builds on are folded into the `Pq`
+  variants. Measurement/telemetry from `pq-devnet-2` is left out. Exits and preregistrations
+  need system contracts and are not needed for a devnet.
+- **Working documents** (in this change, next to this file):
+  `pq-notes/spec-resync/CHANGES.md` (old → new spec inventory with Rust locations and a work
+  breakdown), `pq-notes/spec-resync/HANDOVER.md` (what re-sync tasks 1 and 2 left for tasks 3
+  and 4, with the helper APIs they added), `pq-notes/spec-resync/VECTORS.md` with `gen.sh` and
+  `install.sh` (how the test vectors were generated), `pq-notes/devnet/` (ethpandaops
+  pq-devnet-2 facts, the plan and gap list for a 4-node local devnet, untested config files).
+
+## Where things stand
+
+Against the OLD spec commit (stack up to `rtqokuom`) everything worked end to end: all PQ
+spec-test runners passed, a harness chain finalized, slashings, backfill and rewards worked,
+`simulator pq-sim` ran beacon nodes and validator clients to finality, and the release check
+and the three lint targets were clean.
+
+The re-sync to `pq-orbit` is split into four tasks (`CHANGES.md` section 9):
+
+1. **Crypto, types, constants, state layout: done** (`ukukulrp`).
+2. **State transition: done** (`rvzxrtzt`). Every PQ vector under `ssz_static`, `operations`,
+   `epoch_processing`, `sanity`, `rewards` and `finality` of the new commit passes, with
+   `fake_crypto` and with real XMSS, and the Gloas vectors of the same runners still pass.
+3. **Fork choice, fast confirmation, networking, beacon node: not started.**
+4. **Validator client, genesis tooling, simulation: not started.**
+
+Until task 3 lands, **a PQ beacon chain does not start**: `beacon_chain::ValidatorPubkeyCache`
+decompresses every registry key as a BLS key, and a PQ validator is now named by 12 zero bytes
+followed by its XMSS key. So `store_tests::pq_*`, the PQ HTTP API test and `pq-sim` are
+expected to fail now, and the PQ `fork_choice`, `fast_confirmation` and `networking` vectors
+of the new commit have not been run. The validator client compiles but still follows the old
+key model.
+
+Not run since the re-sync began: `make lint` (any target), `cargo check --release --workspace
+--all-targets` (task 1 ran release checks of `beacon_chain`, `http_api`, `network` and
+`ef_tests` only), `make test-release`, and every beacon-node or simulator test.
 
 ## The stack
+
+Rows up to `rtqokuom` describe the implementation against the old spec commit; the two re-sync
+changes rewrote parts of it (registrations, attester records, seat updates, reserve rewards,
+the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 
 | Change | Content |
 |---|---|
@@ -25,233 +65,173 @@ Working notes for the experimental `Pq` fork. Not for merging.
 | `kmuwyvov` | `Attestation`, `IndexedAttestation`, `AttesterSlashing` PQ variants |
 | `vwunpown` | `ExecutionRequests`, `ExecutionPayloadEnvelope`, `SignedExecutionPayloadEnvelope` PQ variants |
 | `ortotmwq` | `BeaconBlockBodyPq`, `SignedBeaconBlockPq`; fork PQ selects PQ types everywhere |
+| `qnzxunvo` | These notes (bookmark `pq-fast`; immutable, so later note updates are a change at the top) |
+| `wwvouxkk` | `xmss/no_verify`: accept every signature, as the pyspec with XMSS inactive; enabled by `fake_crypto` of state_processing and ef_tests |
+| `slpskqyo` | `PqRegistrationCache` on the state; `get_active_validator_indices`, committees and total active balance are the attesting set; PQ proposer candidates; max effective balance from credentials |
+| `rupvopos` | PQ block processing: XMSS signature sets in `BlockSignatureVerifier`, VRF RANDAO, bid, envelope signature, signature cap, PQ execution requests, sweep above the effective balance cap |
+| `pzkstwrr` | PQ epoch processing: reserve rewards, no activations, XMSS deposits, seat updates, exit of unseated entrants, capped effective balances, preregistration expiry |
+| `uuslquxo` | Spec-test harness: PQ operations and epoch handlers, `EF_TESTS_FORK` |
+| `wsmxqnxr` | PQ genesis: `VrfTree`, `initialize_pq_genesis`, interop XMSS/VRF keys (`genesis::PqKeys`) |
+| `pllkxptv` | Fork-choice justified balances and the fast-confirmation balance source count only the attesting set (`BeaconState::attesting_set`) |
+| `wzotsvvw` | Fork choice: PTC thresholds from `PTC_SIZE_PQ`, `has_payload_vote_margin` in `should_extend_payload`; proto-array vote functions take the spec |
+| `ulvnswsz` | Beacon chain: PQ block production (`block_production/pq.rs`, self-build, `types::RandaoReveal`), gossip/RPC block verification, envelope verification, engine API new-payload at PQ, unsigned bid in the data-availability code, harness signing |
+| `tunlzyuz` | Beacon chain: `SingleAttestationPq` gossip verification, `SingleAttestationPool`, block packing (`block_production/pq_attestations.rs`), PTC votes with XMSS into fork choice; the harness attests and a PQ chain finalizes |
+| `zxrxlllq` | Network and HTTP API: PQ pubsub types and topics, all-subnets policy, `GossipAttestationPq` work, block production v4 with a VRF proof, PQ pool endpoints, 4xx/501 for what PQ removes or lacks |
+| `nortymwu` | Validator client: `types::pq::leaf_schedule`, `signed_leaves` in slashing protection, `PqSigner`, ERC-8519 definitions and loading, XMSS tree cache, PQ signing in `LighthouseValidatorStore`, startup wiring |
+| `ysnkvkwz` | Validator client duty services at PQ; `insecure_interop_pq_signers` (config only); `simulator pq-sim` |
+| `zqtmlzko` | Clippy fixes for the changes above |
+| `pspxmros` | Spec-test harness: PQ `fork_choice`, `fast_confirmation` and `networking` runners |
+| `zqqwmvlz` | Slashings at PQ: `VerifyOperation`, gossip and API verification, operation pool with trim-and-split, inclusion in blocks, the slashing gossip spec runners |
+| `rtqokuom` | Backfill signature checks at PQ, block rewards, attestation rewards on the attesting set; two clippy fixes |
+| `ukukulrp` | Re-sync task 1: leanXMSS 144-bit (leanVM bindings v0.23.0-beta.3), keys and VRF roots in the registry (`ValidatorPq` / `BuilderPq` encodings), SHAKE256 VRF tree, `attesting_sets`, new presets and configs; everything else adapted to compile; `ssz_static` with `ssz_limit` |
+| `rvzxrtzt` | Re-sync task 2: state transition of the new spec (core and orbit, orbit reward scaling, core-only justification, new deposit and request rules, builder preregistrations, weak subjectivity period), PQ genesis attesting sets, spec-test harness |
 
-State after the last change: PQ containers encode, decode, hash and store per the spec (all 79
-SSZ container spec tests pass against the PQ vectors). Producing, signing, verifying and
-processing PQ blocks returns `PqNotImplemented`. The authoritative list of what is stubbed is
-`grep -rn PqNotImplemented --include='*.rs' .` (see the appendix for a map).
+## Resume here
 
-The last change (`ortotmwq`) was verified by the subagent that wrote it (workspace checks in
-debug and release, `make lint`, the types, state_processing, execution_layer,
-lighthouse_network, store and operation_pool suites, the full `beacon_chain` suite at
-`FORK_NAME=gloas`); it was not re-run independently.
+### A. Re-sync task 3: fork choice, fast confirmation, networking, beacon node
 
-## Open items from the last change
+Work list: `HANDOVER.md`, table "Task 3" and section "After task 2"; spec changes:
+`CHANGES.md` 5.3, 5.4, 5.7. In short:
 
-- [ ] Run `make lint-full` and `make lint-spec-minimal`. `make lint` does not compile the
-      release-only tests that were edited (`store_tests.rs`, `block_verification.rs`,
-      state_processing `tests.rs`, http_api tests).
-- [ ] Two non-PQ spec-test failures seen in a partial full run (minimal, fake_crypto) have no
-      baseline: `altair/fast_confirmation/empty_slots` (1 of 5) and
-      `electra/fast_confirmation/is_one_confirmed` (4 of 19). Check them on the parent change
-      `vwunpown` or on the PR base to see whether they pre-date this stack.
-- [ ] PQ vectors that fail to load: eight `pq/fast_confirmation/*` handlers cannot parse their
-      attestation files (the fork-choice case loader does not decode `AttestationPq` at fork
-      PQ), and `pq/operations/parent_execution_payload` cannot parse `pre.ssz_snappy`
-      (`OffsetOutOfBounds`, unexplained: other PQ operations handlers load their pre-state).
-- [ ] Block production and block rewards at PQ surface as HTTP 500; the headers endpoints return
-      501. Give production a proper error once it exists.
+- [ ] `beacon_chain::ValidatorPubkeyCache` at PQ (the blocker above).
+- [ ] Fork-choice weights and fast confirmation count the core only (today: core + orbit);
+      `get_slot_committee` reads committees from the head's ancestor at the slot; the
+      whole-epoch shortcut is removed.
+- [ ] Attestation packing with `MAX_ATTESTATIONS_PQ`; attestation rewards, block rewards and
+      the operation pool's max cover with the orbit scaling and the new weights;
+      `validator_inclusion` and metrics report the whole-set target balance.
+- [ ] `store` hdiff: validator diffs use the pre-PQ encoding and drop `vrf_root` for
+      validators added since the snapshot.
+- [ ] Networking: one attestation subnet for every node (`ATTESTATION_SUBNET_COUNT_PQ`,
+      `SUBNETS_PER_NODE_PQ`), `MetaData` without `syncnets` and `GetMetaData v4`, the reordered
+      attestation gossip rules with the new IGNORE, attester slashing structure checked before
+      signatures, envelope signature after the consistency checks, Gloas backfill verification
+      of envelopes.
+- [ ] Harness signing with pruned keys (interop keys cover 4,096 slots).
+- Acceptance: the PQ `fork_choice`, `fast_confirmation` and `networking` vectors (commands
+  under "Spec test vectors"), `store_tests::pq_*` and `pq_validator_endpoints`:
 
-Measured on this machine, single-threaded: XMSS verify 26 µs, sign 61 ms, key generation 0.6 s.
-A full block of 1,024 attestation signatures verifies in about 27 ms serially, so no
-verified-signature cache is needed. Signing is the constraint (validator client).
+```sh
+cargo nextest run --release --features spec-minimal -p beacon_chain \
+    --test beacon_chain_spec_minimal_tests --no-fail-fast -E 'test(/store_tests::pq_/)'
+cargo nextest run --release --features spec-minimal -p http_api \
+    --test bn_http_api_spec_minimal_tests --no-fail-fast -E 'test(/pq_validator_endpoints/)'
+```
+
+### B. Re-sync task 4: validator client, genesis tooling, simulation
+
+Work list: `HANDOVER.md`, table "Task 4"; spec changes: `CHANGES.md` 5.5. In short:
+
+- [ ] Signers are still keyed by the BLS pubkey, which no PQ state contains: key them by the
+      registry name (prefix + XMSS key).
+- [ ] Leaf use: the spec now suggests a plain leaf counter. The tree has a compacted schedule
+      (`types::pq::leaf_schedule`: from leaf 2^15, 8 leaves per slot or epoch number) so that a
+      pruned key can cover it; decide between the two. `signed_leaves` has no migration.
+- [ ] Key ranges: an XMSS key is pruned to a leaf range and the public key depends on it.
+      Key generation takes 20 ms for 2^10 leaves, 1.8 s for 2^16, 19.5 s for 2^20. Interop
+      keys cover 4,096 slots (`genesis::INTEROP_XMSS_SLOTS`); keystore definitions need
+      `xmss_leaves: { first, last }`. The range must match whatever builds the genesis.
+- [ ] The keystore public key is 36 bytes, which departs from ERC-8519's schema. No key cache
+      on disk (the tree cache of the old binding is gone).
+- [ ] `pq-sim` with an orbit (it runs `core_size = n, orbit_size = 0` since task 1).
+- [ ] The devnet gaps of section D.
+
+### C. Then: checks and release tests
+
+- [ ] `cargo check --release --workspace --all-targets`, `make lint`, `make lint-full`,
+      `make lint-spec-minimal`, `cargo sort --workspace --check`.
+- [ ] `make test-release` (the release tests of the workspace; requested, not run yet), the PQ
+      suites above, `simulator pq-sim`, and one `basic-sim` run as a regression.
+- [ ] Full suites of the other forks have never been run on this stack: only targeted Gloas
+      regressions, the whole `fork_choice` crate and one `basic-sim` run (which logged 5 ERROR
+      lines with no baseline).
+
+### D. 4-node local devnet
+
+Facts, plan, gap list and untested files: `pq-notes/devnet/README.md`. Summary:
+
+- ethpandaops pq-devnet-2 (`ethpandaops/pq-devnets`): stock `ethereum/client-go:stable`,
+  `ethereum-genesis-generator:pq`, mainnet preset, keys from a mnemonic (ERC-8517), Kurtosis
+  branch `pq` of `ethereum-package`. That generator builds a state this tree cannot read.
+- Recommended: build the genesis with Lighthouse itself (interop keys), run 4 × (geth + beacon
+  node + validator client) with docker compose (`pq-notes/devnet/docker-compose.yaml`), use
+  the generator only for the execution genesis. The local `ethereum-package` checkout stops
+  at Fulu and cannot run it.
+- [ ] G1: CLI flags for `insecure_interop_pq_signers` and its VRF tree depth (config only
+      today), with `make cli-local`.
+- [ ] G2: `lcli pq-testnet`: write `config.yaml`, `genesis.ssz`, the deposit contract block
+      and per-node validator directories from the execution genesis block (about 300 lines).
+- [ ] G3: starting from an external PQ `genesis.ssz` is untested.
+- [ ] G4: Heze must be at epoch 0 next to PQ to build the genesis (`upgrade_to_pq` takes a
+      Heze state), unlike the ethpandaops config (Heze never).
+- [ ] G5: the Docker image lacks `lcli`; check the builder's Rust version against leanVM.
+- [ ] G6: a real execution client has never run against this tree (it sends a third
+      `custodyColumns` parameter with `engine_forkchoiceUpdatedV4`; `lcli mock-el` is a
+      fallback).
+- The config files name `MAX_ACTIVE_VALIDATORS`, which is now `CORE_SIZE` / `ORBIT_SIZE`.
+
+### E. Carried over from before the re-sync
+
+- [ ] Not done at PQ: the slasher, builder bids and proposer preferences (decoded and ignored
+      on gossip, 501 on the API; production is self-build only), persistence of PQ proposer
+      slashings (needs a database schema bump), keystore-based validators end to end, the
+      keymanager API for PQ keys, exit and preregistration tooling.
+- [ ] Block production lets slashings use at most half of the attestation-signature cap
+      (`ATTESTER_SLASHING_SIGNATURES_DIVISOR`); the spec text reads as slashings first.
+- [ ] `upgrade_to_pq` is structural only and leaves empty attesting sets
+      (`initialize_attesting_sets` is ready to call). Real Heze is needed for the `fork`,
+      `transition` and `fork_choice/upgrade` vectors.
+- [ ] Two Gloas-inherited types decode over-limit encodings (`ProgressiveBitList`, milhouse
+      `ProgressiveList`): 2 `ssz_limit` cases are skipped; 31 `ssz_static` handler directories
+      have no runner (22 bare list types and 9 others).
+- [ ] `check_all_files_accessed.py` still excludes `tests/.*/pq/.*`.
+
+### F. To decide
+
+- Which leaf range XMSS keys use (it fixes each public key; other clients and any genesis
+  generator must agree), and schedule versus counter.
+- The leanVM pin is a prerelease tag on an unmerged branch (`bindings-v0.23.0-beta.3`), the
+  only revision whose known-answer file matches the spec; re-pin at the 0.23.0 release.
+- Keystore format (36-byte public key versus ERC-8519).
+- PQ keys on a network without a PQ fork load with a warning (`pq-devnet-2` failed startup).
+- Spec-side findings worth raising upstream: 78 pyspec tests fail on `pq` at this commit (71
+  on `assert attesting_set.epoch == epoch` in `get_attesting_set`, which leaves most
+  consolidation-request and withdrawal-request tests without a vector); the minimal preset
+  breaks the stated `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` invariant; others in the "Open
+  questions" of `CHANGES.md`.
 
 ## Spec test vectors
 
-Generated locally from the spec commit (minimal preset), copied to the git-ignored
-`testing/ef_tests/consensus-spec-tests/tests/minimal/pq/`. `make` in `testing/ef_tests` wipes
-that directory, so regenerate or keep a copy.
+Generated locally from the spec commit (minimal preset): 8,808 cases in 11 runners, about 50
+minutes. `testing/ef_tests/consensus-spec-tests` is a real, git-ignored directory in this
+worktree: `tests/minimal/pq` holds the new vectors (with a `SPEC_COMMIT` file), every other
+entry is a symlink into the `lighthouse` checkout, which still holds the vectors of the other
+forks and the old PQ ones. `make` in `testing/ef_tests` wipes the directory: never run it
+here. To regenerate, see `pq-notes/spec-resync/VECTORS.md` (`gen.sh` runs one runner at a
+time with a time limit; `fast_confirmation` is the slow one).
+
+`EF_TESTS_FORK=<fork>` restricts a run to one fork. `fake_crypto` runs the `bls_setting: 2`
+cases, real crypto the `bls_setting: 1` cases; each mode is its own release build.
 
 ```sh
-# In a checkout of the spec commit:
-make build
-uv run pytest -n 6 --dist=worksteal --fork=pq --preset=minimal --reftests \
-    --reftests-output=<out> tests/core/pyspec/eth_consensus_specs
-# Then copy <out>/minimal/pq to testing/ef_tests/consensus-spec-tests/tests/minimal/pq
+# Containers and state transition (pass on the new commit, both modes):
+EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
+    --features "ef_tests,spec-minimal,fake_crypto" --no-fail-fast \
+    -E 'test(/ssz_static::/) | test(/^(operations_|epoch_processing_|sanity_|rewards|finality)/)'
 
-# Container tests (need fake_crypto):
-cargo nextest run --release -p ef_tests --features "ef_tests,spec-minimal,fake_crypto" \
-    --no-fail-fast -E 'test(/ssz_static::/)'
+# Fast confirmation and gossip validation (fake_crypto), fork choice and gossip validation
+# (real crypto): passed on the old commit, not run on the new one (task 3):
+EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
+    --features "ef_tests,spec-minimal,fake_crypto" --no-fail-fast \
+    -E 'test(/^(fast_confirmation|gossip_|get_custody_groups|compute_columns_for_custody_group)/)'
+EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
+    --features "ef_tests,spec-minimal" --no-fail-fast \
+    -E 'test(/^(fork_choice_|gossip_)/) and not test(/^fork_choice_compliance/)'
 ```
 
-Open points on the vectors:
-
-- [ ] The generator ran for 1.5 h on its last 1% (tail of `fast_confirmation` / `fork_choice`)
-      without output and was killed. It also printed one failure. Rerun those suites alone with
-      `-k` to see whether they hang or are just slow, and what failed.
-- [ ] Mainnet-preset vectors are not generated.
-- [ ] `check_all_files_accessed.py` excludes `tests/.*/pq/.*`. Remove the exclusion once the
-      state-transition tests run, so that unread PQ vectors are reported.
-- [ ] Document vector generation in `testing/ef_tests/README.md`.
-
-## Remaining work, in order
-
-### 1. State transition (`consensus/state_processing`, `consensus/types`)
-
-Acceptance: the PQ vectors under `operations`, `epoch_processing`, `sanity`, `rewards`,
-`finality`. (`fork` and `transition` need a real Heze pre-state, see section 5.)
-
-Registrations and signatures
-
-- [ ] State-local registration cache: validator index ↔ XMSS key and VRF root, builder BLS key →
-      XMSS key (`get_validator_xmss_pubkey`, `get_validator_vrf_root`,
-      `get_builder_xmss_pubkey`, `is_registered_validator`). State-local because registrations
-      can differ across branches until finalized.
-- [ ] XMSS as a second signature-set kind in `BlockSignatureVerifier`, verified in parallel on
-      the beacon processor's scoped rayon pool. Covers the block signature, proposer slashings,
-      bid, envelope and indexed attestations.
-- [ ] `is_valid_indexed_attestation`: length check `len(signature) == len(indices) * 2404`, then
-      `xmss_verify` per index.
-- [ ] `fake_crypto` for XMSS in spec tests must make verification pass, as the pyspec does when
-      XMSS is inactive (stub signature `0x11…`). The xmss crate's current fake backend is a
-      binding SHA-256 stand-in, which is a different thing.
-
-Block processing
-
-`per_block_processing` returns `PqNotImplemented` early for a PQ block. The PQ path that
-replaces that return must not call `process_eth1_data`, `process_deposits` or
-`process_sync_aggregate` (the earlier `!pq_enabled()` guards around them were removed as dead
-code behind the early return).
-
-- [ ] `process_randao`: `is_valid_vrf_proof` against the proposer's VRF root;
-      mix = `sha256(prev_randao + secret + DOMAIN_RANDAO)`.
-- [ ] `process_operations`: `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` cap counting attester
-      slashings; no exits, BLS changes, payload attestations, deposits.
-- [ ] `process_proposer_slashing` and `verify_block_signature` with XMSS keys.
-- [ ] `process_execution_payload_bid`: self-build requires the empty XMSS signature; builder bids
-      verify against `get_builder_xmss_pubkey`.
-- [ ] `apply_parent_execution_payload` / `process_parent_execution_payload` for
-      `ExecutionRequestsPq`: validator PQ registration requests (late registration rules),
-      validator preregistration requests, voluntary exit requests; builder PQ registration
-      requests are no longer processed. `process_deposit_request` consumes a matching
-      preregistration.
-- [ ] `verify_execution_payload_envelope_signature` with XMSS.
-- [ ] Withdrawal sweep uses `get_effective_balance_cap`.
-
-Attesting set (largest consensus-risk item)
-
-- [ ] `get_active_validator_indices` means the attesting set from `attester_records`
-      (`is_attesting_validator`, `is_reserve_validator`, `has_seat`). Add a state cache over the
-      records.
-- [ ] Audit every direct `is_active_at` use and classify it as "attesting" or "active":
-      `types/src/state/{beacon_state,committee_cache}.rs`,
-      `state_processing/src/common/update_progressive_balances_cache.rs`,
-      `per_epoch_processing/{single_pass,registry_updates,effective_balance_updates,epoch_processing_summary}.rs`,
-      `per_block_processing/{process_operations,verify_exit}.rs`,
-      `proto_array/src/justified_balances.rs`, `fast_confirmation/src/balance_source.rs`,
-      `beacon_chain/src/{metrics,validator_monitor,validator_pubkey_cache}.rs`,
-      `common/eth2/src/types.rs`.
-- [ ] Same for users of total active balance: `epoch_cache.rs`,
-      `justification_and_finalization.rs`, `beacon_chain/src/{attestation_rewards,beacon_block_reward,canonical_head,circuit_breaker}.rs`,
-      `operation_pool/src/lib.rs`, `beacon_processor/src/scheduler/work_queue.rs`.
-- [ ] `get_base_reward_per_increment` adds the reserve balance; `get_eligible_validator_indices`.
-- [ ] `get_beacon_proposer_indices`: registered, unslashed, eligibility finalized.
-- [ ] `compute_balance_weighted_selection` threshold `MAX_EFFECTIVE_BALANCE_PQ`
-      (`BeaconState::compute_balance_weighted_selection`).
-- [ ] `get_max_effective_balance` from bytes 1–2 of compounding credentials;
-      `set_max_effective_balance`, `switch_to_compounding_validator`,
-      `is_valid_switch_to_compounding_request`.
-
-Epoch processing
-
-- [ ] `process_reserve_rewards`.
-- [ ] `process_registry_updates` without activations.
-- [ ] `prune_attester_records`, `process_seat_updates` (`get_top_seat_candidates`,
-      `get_seat_effective_balance`, `move_to_attesting_set`, `replace_attesting_validator`),
-      `exit_unseated_entrants`.
-- [ ] `apply_pending_deposit`: XMSS deposits (`XMSS_DEPOSIT_PREFIX`, VRF root from the signature
-      field), no new `0x00` validators.
-- [ ] `process_pending_consolidations` with `increase_frozen_effective_balance`.
-- [ ] `process_effective_balance_updates` with the effective balance cap.
-- [ ] `process_preregistration_expiry`.
-- [ ] Exits and consolidations no longer remove registrations (nothing to do while Heze is
-      inert; noted for when it is not).
-
-Genesis and upgrade
-
-- [ ] PQ genesis: interop keys (XMSS seed and VRF seed per validator), registrations, attester
-      records for the top `MAX_ACTIVE_VALIDATORS`, proposer lookahead, PTC window. Also loading
-      an external `genesis.ssz`.
-- [ ] `upgrade_to_pq` is structural only (drops fields, empty new lists, truncates the PTC
-      window). The spec's logic (`merge_consolidation_registrations`, `compute_validators`,
-      `compute_attester_records`, lookahead, exit-queue reset) only matters with a real Heze.
-
-Spec tests
-
-- [ ] Wire the new PQ handlers: `validator_preregistration_request`, `voluntary_exit_request`,
-      `validator_pq_registration_request`, `reserve_rewards`, `seat_updates`,
-      `exit_unseated_entrants`, `preregistration_expiry`, and the rest under
-      `tests/minimal/pq/{operations,epoch_processing}`.
-
-### 2. Beacon node
-
-- [ ] Gossip verification with XMSS: `SingleAttestationPq`, blocks (signature-count check
-      before signature work), proposer and attester slashings (count cap on the topic), PTC
-      messages, proposer preferences (ignore for the fork epoch unless genesis), bids, envelopes.
-- [ ] Single-attestation pool keyed data → attester → signature; block packing per the spec's
-      `compute_block_attestations` with the reward ordering; `AttestationPq` built from singles.
-      Reference: `ProposalView` and credits in `pq-devnet-2`'s
-      `block_production/pq/attestation_packing.rs`.
-- [ ] Attester slashings trimmed to shared indices and split to at most 512 indices each.
-- [ ] Block production at PQ: VRF proof from the validator client, self-build bid, envelope.
-      Reference: `pq-devnet-2`'s `block_production/pq.rs`.
-- [ ] Fork choice: PTC vote lists of `PTC_SIZE_PQ` (proto_array holds `E::PTCSize` bits),
-      thresholds from the vote-list length, `has_payload_vote_margin` in
-      `should_extend_payload`, PTC votes only from the wire with signature check, reject
-      attestations with a target before the fork epoch, fast-confirmation filters on the
-      attesting set.
-- [ ] Engine API: `NewPayloadRequest::Pq` (currently `UnsupportedForkVariant`), EL responses
-      carrying `ExecutionRequestsPq`.
-- [ ] Networking: no aggregate, sync-committee, voluntary-exit, BLS-change or light-client
-      topics at PQ; nodes with validators subscribe to all 64 attestation subnets and set all
-      `attnets`; `syncnets` zero.
-- [ ] HTTP API: headers endpoint shape for XMSS signatures, block production with a VRF proof,
-      pool endpoints, duties without aggregator and sync duties, validator lookup through
-      registrations (the registry still names validators by BLS key).
-- [ ] Operation pool persistence, slasher ingestion and `AttesterSlashingPq` construction,
-      historical backfill signature checks.
-- [ ] Data-availability code still holds BLS-signed bids: `pending_payload_cache`, data column
-      verification, `fetch_blobs::PartialHeaderOrBid`, `AvailableEnvelope::new`,
-      `block_sidecar_coupling`. For a PQ block they return an error or `None`. Switch them to
-      the unsigned `ExecutionPayloadBid` (the body types now have `execution_payload_bid()`)
-      when PQ block import exists.
-- [ ] Standalone gossip and HTTP messages still decode the BLS types at fork PQ: builder bids,
-      single attestations, payload attestation messages, proposer preferences.
-
-### 3. Validator client
-
-Port from `pq-devnet-2` (`343c977b`) by file, minus the aggregation parts:
-`signing_method/src/pq.rs`, `account_utils/src/pq_validator_definitions.rs`, the
-`signed_leaves` table in `slashing_protection`,
-`lighthouse_validator_store/src/{pq,pq_work,xmss_cache,xmss_cache_source,vrf_state}.rs`,
-`validator_services/src/pq_duty.rs`, `beacon_node/genesis/src/pq.rs` (VRF tree).
-
-- [ ] ERC-8519 keystore loading; XMSS key preparation and tree caches; sign on all cores.
-- [ ] Leaf schedule: keep the deterministic one (attestation leaf `2^15 + epoch`, slot leaves
-      above it) with the `signed_leaves` reservation committed before signing. The spec accepts
-      any leaf at or above `2^15`.
-- [ ] Signing: block, single attestation, PTC message, proposer preferences, envelope. RANDAO
-      reveal is a VRF proof, not a signature.
-- [ ] No aggregation and no sync-committee duties at PQ. Reserve validators propose but do not
-      attest.
-- [ ] The branch's VRF tree only populates the first 2^20 leaves (about 145 days at 12 s); fine
-      for devnets.
-
-### 4. Devnet tooling
-
-- [ ] Genesis generation for a PQ-at-genesis network (in-tree or an updated generator; the
-      ethpandaops `:pq` generator targets the older spec).
-- [ ] Local testnet config with stock geth (see `scripts/local_testnet/pq-devnet-2/smoke.yaml`
-      on `pq-devnet-2`); confirm that listing Heze at epoch 0 next to PQ is harmless.
-- [ ] Simulator run; then interop with another client.
-
-### 5. Deferred or to decide
-
-- Real Heze (EIP-8015, EIP-8365, EIP-8483 as its own fork): needed for the `fork` and
-  `transition` spec tests, for `fork_choice/test_upgrade`, and for any live transition.
-- Tools for the reserved leaves: registration proof of possession (leaf 0), voluntary exit
-  (leaf 1), preregistration (leaf 2). Need EL system contracts.
-- Measurement/telemetry, behind a cargo feature if it comes back.
+Runners that do not run at PQ: `fork`, `transition`, `fork_choice/upgrade` (need a real Heze),
+`networking/gossip_execution_payload_bid` and `gossip_proposer_preferences` (no beacon-chain
+side). `light_client`, `genesis` and `random` have no PQ vectors at this commit.
 
 ## Things to know
 
@@ -265,34 +245,30 @@ Port from `pq-devnet-2` (`343c977b`) by file, minus the aggregation parts:
 - Many test files only compile in release (`cfg(not(debug_assertions))`); use
   `cargo check --release --workspace --all-targets` as well as the debug check.
 - Lint with `make lint`; plain `cargo clippy -D warnings` trips on lints the Makefile allows.
+- `types` dev-depends on `beacon_chain`, so building its unit tests builds the beacon chain.
+  SHAKE256 is slow in debug builds (the VRF tree tests are sized for it).
+- The Gloas `gossip_execution_payload_envelope` and `gossip_execution_payload_bid` runners fail
+  on the local Gloas vectors, which look older than the code (two of the four runners above).
+- `kurtosis enclave ls` starts the Kurtosis engine if none is running.
+- The `target` directory holds two release builds of most of the client and is large (over
+  50 GB); `target/pq-spec/` holds the spec checkout used for the vectors.
 
 ## Appendix: where `PqNotImplemented` lives
 
-Run `grep -rn PqNotImplemented --include='*.rs' .` for exact lines. By area:
+Run `grep -rn PqNotImplemented --include='*.rs' .` for exact lines. The list below was written
+before the re-sync and has not been re-checked since. By area:
 
-- **State transition:** `per_block_processing.rs`, `per_block_processing/{signature_sets,block_signature_verifier,is_valid_indexed_attestation,process_operations}.rs`,
-  `envelope_processing.rs`.
-- **Beacon chain:** `block_production/gloas.rs`, `block_verification.rs`, `beacon_chain.rs`,
-  `payload_envelope_verification/{mod,gossip_verified_envelope,payload_notifier}.rs`,
-  `historical_blocks.rs`, `naive_aggregation_pool.rs`, `beacon_block_reward.rs`,
-  `execution_proof_verification/gossip_verified_execution_proof.rs`.
-- **Other node crates:** `operation_pool/src/{lib,attestation_storage}.rs`,
-  `network/src/network_beacon_processor/{gossip_methods,sync_methods}.rs`,
-  `slasher/src/{lib,attester_record}.rs`, `common/warp_utils/src/reject.rs`.
-- **Validator client:** `lighthouse_validator_store/src/lib.rs`, `validator_store/src/lib.rs`.
+- **State transition:** only the BLS functions that are handed a PQ object
+  (`signature_sets.rs`, and the BLS arms of `is_valid_indexed_attestation.rs` and
+  `block_signature_verifier.rs`).
+- **Beacon chain:** `naive_aggregation_pool.rs` (PQ attestations live in the single attestation
+  pool), `execution_proof_verification/gossip_verified_execution_proof.rs`, the pre-Gloas
+  production guard in `beacon_chain.rs`, a BLS-only harness helper in `test_utils.rs`.
+- **Other node crates:** `operation_pool/src/{lib,attestation_storage}.rs` (PQ attestations),
+  `slasher/src/*`, `http_api/src/utils.rs` (501 for bids and proposer preferences),
+  `common/warp_utils/src/reject.rs` (the 501 rejection).
+- **Validator client:** the defaults of the `ValidatorStore` trait, and the BLS methods of
+  `LighthouseValidatorStore` that have a PQ counterpart (`randao_reveal`, `sign_attestations`,
+  aggregate production).
 - **Types:** light-client types (not planned: PQ has no light-client protocol), and
-  `AttestationError::IncorrectStateVariant` on the BLS-only attestation helpers (`sign`,
-  `add_signature`, `aggregate`, `to_single_attestation_with_attester_index`).
-- **Entry-point gates added with the body change:** `ensure_block_verification_implemented`
-  (`beacon_chain/src/block_verification.rs`), `ensure_block_production_implemented`
-  (`beacon_chain/src/beacon_chain.rs`), `ensure_bls_signed`
-  (`state_processing/.../block_signature_verifier.rs`), and the early return in
-  `per_block_processing`. Removing these is what "PQ works" means for each path.
-- **Still selecting Gloas/BLS types by `gloas_enabled()`:** `beacon_chain/src/single_attestation.rs`,
-  `SingleAttestation::to_indexed`, `slasher/src/database.rs`, `lighthouse_network` pubsub
-  attestation decoding, `http_api/src/beacon/pool.rs`, and the ef-test decoders in
-  `testing/ef_tests/src/cases/{fork_choice,gossip_validation}.rs`.
-- **Tests that pin the current behaviour:** `store_tests::pq_state_advance_across_boundary` and
-  `store_tests::pq_genesis_block_is_stored_and_pq_blocks_are_refused` assert that PQ block
-  production, gossip verification, import and processing return `PqNotImplemented`. Update them
-  as each path is implemented.
+  `AttestationError::IncorrectStateVariant` on the BLS-only attestation helpers.

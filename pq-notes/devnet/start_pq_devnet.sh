@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+
+# Start the 4-node Lighthouse Pq devnet described in README.md.
+#
+# UNTESTED. Written from reading the code and the old `pq-devnet-2` scripts
+# (`scripts/local_testnet/pq-devnet-2/start_smoke.sh` at revision 343c977b); it has never been
+# run. It cannot work before the gaps in README.md section 5 are closed, and it checks for
+# them first and stops with the gap id instead of starting half a network.
+#
+#   start_pq_devnet.sh compose    docker compose, interop genesis built by Lighthouse (option A)
+#   start_pq_devnet.sh kurtosis   ethereum-package@pq with network_params_pq.yaml
+#   start_pq_devnet.sh stop       stop the compose network (keeps the data directory)
+#
+# Build the image first, from the repository root (README.md section 6):
+#   docker build --build-arg FEATURES=spec-minimal -t lighthouse:pq-local-minimal .
+# The image must also contain `lcli` (gap G5).
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+MODE=${1:-}
+
+LH_IMAGE=${LH_IMAGE:-lighthouse:pq-local-minimal}
+GETH_IMAGE=${GETH_IMAGE:-ethereum/client-go:stable}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+require_tools() {
+    for tool in "$@"; do
+        command -v "$tool" &> /dev/null || die "$tool command not found"
+    done
+}
+
+require_image() {
+    docker image inspect "$1" &> /dev/null || die "image $1 not found. $2"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Kurtosis
+# ---------------------------------------------------------------------------------------------
+
+start_kurtosis() {
+    local enclave=${ENCLAVE_NAME:-lh-pq-devnet}
+    local params=${NETWORK_PARAMS_FILE:-$SCRIPT_DIR/network_params_pq.yaml}
+    # Branch `pq` of the upstream package. The local checkout in ~/CLionProjects/ethereum-package
+    # is a Fulu-era fork and rejects gloas_fork_epoch / pq_fork_epoch.
+    local package=${ETHEREUM_PACKAGE:-github.com/ethpandaops/ethereum-package@a2ad4ea0558ef2b8912333d8f09b3579c264c205}
+    local genesis_image=${GENESIS_IMAGE:-lighthouse-pq-genesis:local}
+
+    require_tools docker kurtosis
+    require_image "$LH_IMAGE" "Build it with: docker build --build-arg FEATURES=spec-minimal -t $LH_IMAGE ."
+    require_image "$genesis_image" "It is the genesis shim of gap K1 (README.md section 5); it does not exist yet."
+
+    # Note: any kurtosis command starts the Kurtosis engine containers if they are not running.
+    kurtosis run --enclave "$enclave" --image-download missing "$package" --args-file "$params"
+
+    echo "Started. Inspect with: kurtosis enclave inspect $enclave"
+    echo "Stop with: kurtosis enclave rm -f $enclave"
+}
+
+# ---------------------------------------------------------------------------------------------
+# docker compose
+# ---------------------------------------------------------------------------------------------
+
+dc() { docker compose -f "$SCRIPT_DIR/docker-compose.yaml" "$@"; }
+
+# rpc <host port> <method> <params as JSON>
+rpc() {
+    curl -sf -X POST -H 'content-type: application/json' \
+        --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":$3}" \
+        "http://127.0.0.1:$1"
+}
+
+# wait_for <description> <command...>: retry once a second for two minutes.
+wait_for() {
+    local what=$1
+    shift
+    for _ in $(seq 1 120); do
+        if "$@" &> /dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    die "timed out waiting for $what"
+}
+
+start_compose() {
+    local devnet_dir=${DEVNET_DIR:-$SCRIPT_DIR/data}
+    local generator_image=${GENESIS_GENERATOR_IMAGE:-ethpandaops/ethereum-genesis-generator:pq}
+    local chain_id=${CHAIN_ID:-3151977}
+    local net_prefix=${NET_PREFIX:-10.77.0}
+    local validators_per_node=${VALIDATORS_PER_NODE:-64}
+    local vrf_tree_depth=${VRF_TREE_DEPTH:-14}
+    # Must cover everything below up to the last `dc up`, plus each validator client expanding
+    # its XMSS keys (about 0.6 CPU seconds per key). Not measured.
+    local genesis_delay=${GENESIS_DELAY:-180}
+    local far_future=18446744073709551615
+
+    require_tools docker curl jq openssl
+    require_image "$LH_IMAGE" "Build it with: docker build --build-arg FEATURES=spec-minimal -t $LH_IMAGE ."
+    require_image "$GETH_IMAGE" "Pull it with: docker pull $GETH_IMAGE"
+    require_image "$generator_image" "Pull it with: docker pull $generator_image"
+
+    # The two pieces of Lighthouse work this mode needs. Fail before anything is started.
+    docker run --rm "$LH_IMAGE" lcli pq-testnet --help &> /dev/null \
+        || die "the image has no 'lcli pq-testnet' (gaps G2 and G5 in README.md)"
+    docker run --rm "$LH_IMAGE" lighthouse validator_client --help 2> /dev/null \
+        | grep -q -- '--insecure-interop-pq-signers' \
+        || die "the validator client has no --insecure-interop-pq-signers flag (gap G1 in README.md)"
+
+    if [ -e "$devnet_dir" ]; then
+        die "$devnet_dir exists. Stop the network and remove it first (files in it belong to root)."
+    fi
+    mkdir -p "$devnet_dir"/{testnet,jwt,generator}
+    for node in 1 2 3 4; do
+        mkdir -p "$devnet_dir/node_$node"/{geth,beacon}
+    done
+    openssl rand -hex 32 | tr -d '\n' > "$devnet_dir/jwt/jwtsecret"
+
+    cat > "$SCRIPT_DIR/.env" <<EOF
+DEVNET_DIR=$devnet_dir
+LH_IMAGE=$LH_IMAGE
+GETH_IMAGE=$GETH_IMAGE
+CHAIN_ID=$chain_id
+NET_PREFIX=$net_prefix
+VRF_TREE_DEPTH=$vrf_tree_depth
+EOF
+
+    local genesis_time=$(( $(date +%s) + genesis_delay ))
+    echo "Genesis time: $genesis_time ($(date -d "@$genesis_time"))"
+
+    # 1. Execution genesis with every fork up to Amsterdam (Gloas) at genesis, from the
+    #    ethpandaops generator in `el` mode. Heze stays unscheduled (no `bogotaTime`). The blob
+    #    parameter forks are switched off so that the blob limits are the ones of the minimal
+    #    beacon config; the request contracts are inert stubs as on pq-devnet-2.
+    docker run --rm \
+        -e PRESET_BASE=minimal \
+        -e CHAIN_ID="$chain_id" \
+        -e GENESIS_TIMESTAMP="$genesis_time" \
+        -e GENESIS_DELAY=0 \
+        -e SLOT_DURATION_MS=6000 \
+        -e FULU_FORK_EPOCH=0 \
+        -e GLOAS_FORK_EPOCH=0 \
+        -e HEZE_FORK_EPOCH="$far_future" \
+        -e BPO_1_EPOCH="$far_future" \
+        -e BPO_2_EPOCH="$far_future" \
+        -e DEPLOY_EIP7002_CONTRACTS=stub \
+        -e DEPLOY_EIP7251_CONTRACTS=stub \
+        -e DEPLOY_EIP8282_CONTRACTS=stub \
+        -v "$devnet_dir/generator:/data" \
+        "$generator_image" el
+    cp "$devnet_dir/generator/metadata/genesis.json" "$devnet_dir/testnet/genesis.json"
+
+    # 2. The beacon genesis state commits to the execution genesis block, so ask geth for it.
+    dc up -d geth-1 geth-2 geth-3 geth-4
+    wait_for "the JSON-RPC of geth-1" rpc 18545 eth_blockNumber '[]'
+    rpc 18545 eth_getBlockByNumber '["0x0",false]' | jq -e '.result' \
+        > "$devnet_dir/testnet/el_genesis_block.json"
+
+    # 3. Beacon genesis, config.yaml and the validator directories.
+    #    PLACEHOLDER (gap G2): `lcli pq-testnet` and its flags are a proposal, see README.md.
+    docker run --rm -v "$devnet_dir:/devnet" "$LH_IMAGE" lcli --spec minimal pq-testnet \
+        --output-dir /devnet/testnet \
+        --validators-dir /devnet \
+        --node-count 4 \
+        --validators-per-node "$validators_per_node" \
+        --genesis-time "$genesis_time" \
+        --execution-genesis-block /devnet/testnet/el_genesis_block.json \
+        --deposit-chain-id "$chain_id" \
+        --vrf-tree-depth "$vrf_tree_depth"
+
+    # 4. Node 1 first: its ENR is the boot node of the others, read from the testnet directory.
+    dc up -d bn-1
+    wait_for "the HTTP API of bn-1" curl -sf http://127.0.0.1:15052/eth/v1/node/identity
+    local enr
+    enr=$(curl -sf http://127.0.0.1:15052/eth/v1/node/identity | jq -er '.data.enr')
+    printf -- '- "%s"\n' "$enr" > "$devnet_dir/testnet/bootstrap_nodes.yaml"
+    dc up -d
+
+    # 5. The geth nodes run with --nodiscover: connect 2..4 to 1.
+    local enode
+    enode=$(rpc 18545 admin_nodeInfo '[]' | jq -er '.result.enode')
+    for port in 28545 38545 48545; do
+        wait_for "the JSON-RPC on port $port" rpc "$port" eth_blockNumber '[]'
+        rpc "$port" admin_addPeer "[\"$enode\"]" > /dev/null
+    done
+
+    local now
+    now=$(date +%s)
+    if [ "$now" -ge "$genesis_time" ]; then
+        echo "WARNING: genesis time passed $(( now - genesis_time )) s ago. Raise GENESIS_DELAY and start again."
+    else
+        echo "Started. Genesis in $(( genesis_time - now )) s."
+    fi
+    echo "Beacon APIs: http://127.0.0.1:{15052,25052,35052,45052}"
+    echo "Logs:        docker compose -f $SCRIPT_DIR/docker-compose.yaml logs -f bn-1 vc-1"
+    echo "Stop:        $0 stop"
+}
+
+stop_compose() {
+    require_tools docker
+    dc down
+    echo "Stopped. The data directory is kept; its files belong to root."
+}
+
+case "$MODE" in
+    compose) start_compose ;;
+    kurtosis) start_kurtosis ;;
+    stop) stop_compose ;;
+    *)
+        echo "usage: $0 compose|kurtosis|stop"
+        exit 1
+        ;;
+esac
