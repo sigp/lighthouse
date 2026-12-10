@@ -1373,7 +1373,11 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
+            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot).heze_enabled() {
+                ExecutionRequestsHeze::<E>::default().tree_hash_root()
+            } else {
+                ExecutionRequestsGloas::<E>::default().tree_hash_root()
+            },
         };
 
         let builder_pubkey = state
@@ -1433,12 +1437,25 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let envelope = ExecutionPayloadEnvelope {
-            payload,
-            execution_requests: ExecutionRequestsGloas::default(),
-            builder_index: bid.builder_index,
-            beacon_block_root: block.canonical_root(),
-            parent_beacon_block_root: post_state.latest_block_header().parent_root,
+        let builder_index = bid.builder_index;
+        let beacon_block_root = block.canonical_root();
+        let parent_beacon_block_root = post_state.latest_block_header().parent_root;
+        let envelope = if block.fork_name_unchecked().heze_enabled() {
+            ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
+                payload,
+                execution_requests: ExecutionRequestsHeze::default(),
+                builder_index,
+                beacon_block_root,
+                parent_beacon_block_root,
+            })
+        } else {
+            ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+                payload,
+                execution_requests: ExecutionRequestsGloas::default(),
+                builder_index,
+                beacon_block_root,
+                parent_beacon_block_root,
+            })
         };
 
         let builder_pubkey = post_state
@@ -1458,10 +1475,7 @@ where
             post_state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
-        SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        }
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1583,9 +1597,12 @@ where
             .get_block_root(state.slot() - 1)
             .expect("should get parent block root");
         let parent_envelope = if parent_payload_status == PayloadStatus::Full {
+            let parent_fork = self
+                .spec
+                .fork_name_at_slot::<E>(state.latest_block_header().slot);
             self.chain
                 .store
-                .get_payload_envelope_summary(&parent_root)
+                .get_payload_envelope_summary(&parent_root, parent_fork)
                 .expect("should load parent payload envelope summary")
                 .map(Arc::new)
         } else {
@@ -1638,10 +1655,10 @@ where
                 );
                 let message = envelope.signing_root(domain);
                 let signature = self.validator_keypairs[proposer_index].sk.sign(message);
-                SignedExecutionPayloadEnvelope {
-                    message: Arc::unwrap_or_clone(envelope),
+                SignedExecutionPayloadEnvelope::from_envelope(
+                    Arc::unwrap_or_clone(envelope),
                     signature,
-                }
+                )
             });
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
@@ -3416,7 +3433,7 @@ where
             slot = %signed_envelope.slot(),
             "Processing execution payload envelope"
         );
-        let payload_block_hash = signed_envelope.message.payload.block_hash;
+        let payload_block_hash = signed_envelope.payload().block_hash;
 
         state_processing::envelope_processing::verify_execution_payload_envelope(
             state,
@@ -3449,10 +3466,10 @@ where
             .collect();
 
         let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &signed_envelope.message.payload,
+            execution_payload: signed_envelope.payload(),
             versioned_hashes,
             parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &signed_envelope.message.execution_requests,
+            execution_requests: signed_envelope.execution_requests(),
         });
 
         self.chain
@@ -3531,7 +3548,7 @@ where
             return if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
                 let envelope = self
                     .chain
-                    .get_payload_envelope(&block_root)
+                    .get_payload_envelope(&block_root, block.fork_name_unchecked())
                     .unwrap()
                     .map(Arc::new)
                     .map(|envelope| {
@@ -3563,7 +3580,7 @@ where
             if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
                 let envelope = self
                     .chain
-                    .get_payload_envelope(&block_root)
+                    .get_payload_envelope(&block_root, block.fork_name_unchecked())
                     .unwrap()
                     .map(Arc::new)
                     .map(|envelope| {
@@ -3607,7 +3624,7 @@ where
                 .unwrap_or_default();
             let envelope = self
                 .chain
-                .get_payload_envelope(&block_root)
+                .get_payload_envelope(&block_root, block.fork_name_unchecked())
                 .map_err(|e| BlockError::BeaconChainError(Box::new(e)))?
                 .map(Arc::new)
                 .map(|envelope| {

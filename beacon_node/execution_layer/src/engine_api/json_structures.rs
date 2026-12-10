@@ -579,7 +579,7 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
 /// Builder requests are only valid from Gloas onwards, and PQ registration requests from Heze.
-fn parse_execution_requests<E: EthSpec>(
+pub(crate) fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
 ) -> Result<ExecutionRequests<E>, RequestsError> {
@@ -820,17 +820,7 @@ impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
                 }))
             }
             JsonGetPayloadResponse::Gloas(response) => {
-                Ok(GetPayloadResponse::Gloas(GetPayloadResponseGloas {
-                    execution_payload: response.execution_payload.try_into().map_err(|e| {
-                        format!("Failed to convert json to execution payload: {:?}", e)
-                    })?,
-                    block_value: response.block_value,
-                    blobs_bundle: response.blobs_bundle.into(),
-                    should_override_builder: response.should_override_builder,
-                    requests: response.execution_requests.try_into().map_err(|e| {
-                        format!("Failed to convert json to execution requests: {:?}", e)
-                    })?,
-                }))
+                response.into_get_payload_response(ForkName::Gloas)
             }
             JsonGetPayloadResponse::Heze(response) => {
                 Ok(GetPayloadResponse::Heze(GetPayloadResponseHeze {
@@ -840,12 +830,34 @@ impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
                     block_value: response.block_value,
                     blobs_bundle: response.blobs_bundle.into(),
                     should_override_builder: response.should_override_builder,
-                    requests: response.execution_requests.try_into().map_err(|e| {
-                        format!("Failed to convert json to execution requests: {:?}", e)
-                    })?,
+                    requests: parse_execution_requests(response.execution_requests, ForkName::Heze)
+                        .map_err(|e| {
+                            format!("Failed to convert json to execution requests: {:?}", e)
+                        })?,
                 }))
             }
         }
+    }
+}
+
+impl<E: EthSpec> JsonGetPayloadResponseGloas<E> {
+    /// Convert the response, parsing the execution requests with the request types of
+    /// `fork_name`.
+    pub fn into_get_payload_response(
+        self,
+        fork_name: ForkName,
+    ) -> Result<GetPayloadResponse<E>, String> {
+        Ok(GetPayloadResponse::Gloas(GetPayloadResponseGloas {
+            execution_payload: self
+                .execution_payload
+                .try_into()
+                .map_err(|e| format!("Failed to convert json to execution payload: {:?}", e))?,
+            block_value: self.block_value,
+            blobs_bundle: self.blobs_bundle.into(),
+            should_override_builder: self.should_override_builder,
+            requests: parse_execution_requests(self.execution_requests, fork_name)
+                .map_err(|e| format!("Failed to convert json to execution requests: {:?}", e))?,
+        }))
     }
 }
 
