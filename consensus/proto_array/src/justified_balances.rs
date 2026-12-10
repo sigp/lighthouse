@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 
 use safe_arith::{ArithError, SafeArith};
-use types::{BeaconState, EthSpec};
+use types::{BeaconState, BeaconStateError, EthSpec};
 
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct JustifiedBalances {
     /// The effective balances for every validator in a given justified state.
     ///
     /// Any validator who is not active in the epoch of the justified state is assigned a balance of
-    /// zero.
+    /// zero. From Pq on, so is any validator outside of the attesting set: an active validator
+    /// of the reserve does not attest, and its stake weighs nothing.
     pub effective_balances: Vec<u64>,
     /// The sum of `self.effective_balances`.
     pub total_effective_balance: u64,
@@ -20,8 +21,11 @@ pub struct JustifiedBalances {
 }
 
 impl JustifiedBalances {
-    pub fn from_justified_state<E: EthSpec>(state: &BeaconState<E>) -> Result<Self, ArithError> {
+    pub fn from_justified_state<E: EthSpec>(
+        state: &BeaconState<E>,
+    ) -> Result<Self, BeaconStateError> {
         let current_epoch = state.current_epoch();
+        let attesting_set = state.attesting_set()?;
         let mut total_effective_balance = 0u64;
         let mut num_active_validators = 0u64;
         let mut slashed_balances = BTreeMap::new();
@@ -31,19 +35,20 @@ impl JustifiedBalances {
             .iter()
             .enumerate()
             .map(|(i, validator)| {
-                if !validator.slashed && validator.is_active_at(current_epoch) {
+                let is_active = attesting_set.contains(i, validator, current_epoch);
+                if !validator.slashed && is_active {
                     total_effective_balance.safe_add_assign(validator.effective_balance)?;
                     num_active_validators.safe_add_assign(1)?;
 
                     Ok(validator.effective_balance)
                 } else {
-                    if validator.slashed && validator.is_active_at(current_epoch) {
+                    if validator.slashed && is_active {
                         slashed_balances.insert(i as u64, validator.effective_balance);
                     }
                     Ok(0)
                 }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, ArithError>>()?;
 
         Ok(Self {
             effective_balances,

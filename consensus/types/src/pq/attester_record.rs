@@ -105,6 +105,31 @@ impl AttesterRecordMap {
     }
 }
 
+/// The validators that committees and every total of active stake count at an epoch (the
+/// spec's `get_active_validator_indices`), as a test on a validator.
+///
+/// Before Pq these are the active validators. From Pq on they are those of the attesting set,
+/// and an active validator outside of it is in the reserve. See `BeaconState::attesting_set`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttestingSet {
+    /// Before Pq: every active validator.
+    Active,
+    /// From Pq on: the active validators whose attester record covers the epoch.
+    Records(AttesterRecordMap),
+}
+
+impl AttestingSet {
+    /// Whether `validator`, the validator at `validator_index`, is counted at `epoch`.
+    pub fn contains(&self, validator_index: usize, validator: &Validator, epoch: Epoch) -> bool {
+        match self {
+            Self::Active => validator.is_active_at(epoch),
+            Self::Records(attester_records) => {
+                attester_records.is_attesting_validator(validator_index as u64, validator, epoch)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

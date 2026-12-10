@@ -82,10 +82,13 @@ impl BalanceSourceData {
         let mut slashed = Vec::with_capacity(validators.len());
         let mut total_active_balance = 0u64;
         let mut total_unslashed_active_balance = 0u64;
+        // [Modified in Pq] Fast confirmation weighs only the attesting set, as every total of
+        // active stake does.
+        let attesting_set = state.attesting_set().map_err(Error::AttestingSetError)?;
 
-        for validator in validators.iter() {
+        for (index, validator) in validators.iter().enumerate() {
             slashed.push(validator.slashed);
-            if validator.is_active_at(current_epoch) {
+            if attesting_set.contains(index, validator, current_epoch) {
                 effective_balances.push(validator.effective_balance);
                 total_active_balance =
                     total_active_balance.saturating_add(validator.effective_balance);
