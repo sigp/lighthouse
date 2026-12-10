@@ -17,7 +17,7 @@ use eth2_network_config::{DEFAULT_HARDCODED_NETWORK, Eth2NetworkConfig, HARDCODE
 use ethereum_hashing::have_sha_extensions;
 use futures::TryFutureExt;
 use lighthouse_version::VERSION;
-use logging::{MetricsLayer, build_workspace_filter, crit};
+use logging::{MetricsLayer, build_libp2p_discv5_filter, build_workspace_filter, crit};
 use malloc_utils::configure_memory_allocator;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
@@ -28,9 +28,9 @@ use std::path::PathBuf;
 use std::process::exit;
 use std::sync::LazyLock;
 use task_executor::ShutdownReason;
-use tracing::{Level, info};
+use tracing::info;
 use tracing_samplers::PrefixBasedSampler;
-use tracing_subscriber::{Layer, filter::EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 use types::{EthSpec, EthSpecId};
 use validator_client::ProductionValidatorClient;
 
@@ -638,11 +638,7 @@ fn run<E: EthSpec>(
     if let Some(libp2p_discv5_layer) = libp2p_discv5_layer {
         logging_layers.push(
             libp2p_discv5_layer
-                .with_filter(
-                    EnvFilter::builder()
-                        .with_default_directive(Level::DEBUG.into())
-                        .from_env_lossy(),
-                )
+                .with_filter(build_libp2p_discv5_filter())
                 .boxed(),
         );
     }
