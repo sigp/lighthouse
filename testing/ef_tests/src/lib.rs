@@ -1,12 +1,13 @@
 pub use case_result::CaseResult;
 pub use cases::{
-    BuilderPendingPayments, Case, EffectiveBalanceUpdates, Eth1DataReset, ExecutionPayloadBidBlock,
-    FeatureName, HistoricalRootsUpdate, HistoricalSummariesUpdate, InactivityUpdates,
+    BuilderPendingPayments, Case, DepositRequestPq, EffectiveBalanceUpdates, Eth1DataReset,
+    ExecutionPayloadBidBlock, ExecutionPayloadBidBlockPq, ExitUnseatedEntrants, FeatureName,
+    HistoricalRootsUpdate, HistoricalSummariesUpdate, InactivityUpdates,
     JustificationAndFinalization, ParentExecutionPayloadBlock, ParticipationFlagUpdates,
     ParticipationRecordUpdates, PendingBalanceDeposits, PendingConsolidations,
-    PendingDepositsChurn, ProposerLookahead, PtcWindow, RandaoMixesReset, RegistryUpdates,
-    RewardsAndPenalties, Slashings, SlashingsReset, SyncCommitteeUpdates, VoluntaryExitChurn,
-    WithdrawalsPayload,
+    PendingDepositsChurn, PreregistrationExpiry, ProposerLookahead, PtcWindow, RandaoBodyPq,
+    RandaoMixesReset, RegistryUpdates, ReserveRewards, RewardsAndPenalties, SeatUpdates, Slashings,
+    SlashingsReset, SyncCommitteeUpdates, VoluntaryExitChurn, WithdrawalsPayload,
 };
 pub use decode::log_file_access;
 pub use error::Error;
