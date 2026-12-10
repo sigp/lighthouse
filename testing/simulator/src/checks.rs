@@ -1,5 +1,6 @@
 use crate::local_network::LocalNetwork;
 use node_test_rig::eth2::types::{BlockId, FinalityCheckpointsData, StateId};
+use std::collections::HashSet;
 use std::time::Duration;
 use typenum::Unsigned;
 use types::{Epoch, EthSpec, ExecPayload, ExecutionBlockHash, Slot};
@@ -549,6 +550,138 @@ pub async fn check_attestation_correctness<E: EthSpec>(
     }
     if source_percent < acceptable_attestation_performance {
         return Err("Source percent was below required level".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies block and payload production from slot 1 up to and including `upto_slot`, for a
+/// chain whose blocks carry a payload bid (Gloas and later):
+///
+/// - At most `max_missed_slots` slots have no canonical block.
+/// - At most `max_missing_payloads` canonical blocks have a payload that their child does not
+///   build on, which is the case if the payload was not revealed or not imported in time.
+/// - On every node, the `latest_block_hash` of the state at `upto_slot` is the block hash of
+///   the bid of a block of the last epoch, so the execution chain advances with the beacon
+///   chain.
+/// - The blocks include the votes of at least `min_attester_inclusion_percent` percent of the
+///   attesters of the slots before `upto_slot`, of which each of the
+///   `attesting_validator_count` validators is one per epoch. The attesters of the validator
+///   clients of one node only reach the blocks of the proposers of another node over the
+///   attestation subnets.
+///
+/// The blocks are read from the first node. Prints the counts.
+pub async fn verify_block_and_payload_production_up_to<E: EthSpec>(
+    network: LocalNetwork<E>,
+    upto_slot: Slot,
+    slot_duration: Duration,
+    max_missed_slots: usize,
+    max_missing_payloads: usize,
+    attesting_validator_count: usize,
+    min_attester_inclusion_percent: usize,
+) -> Result<(), String> {
+    slot_delay(upto_slot, slot_duration).await;
+    let remote_nodes = network.remote_nodes()?;
+    let first_node = remote_nodes.first().ok_or("No beacon node to query")?;
+
+    let mut blocks = vec![];
+    let mut missed_slots = vec![];
+    for slot in 1..=upto_slot.as_u64() {
+        let block = first_node
+            .get_beacon_blocks::<E>(BlockId::Slot(Slot::new(slot)))
+            .await
+            .map_err(|e| format!("Failed to get the block at slot {slot}: {e:?}"))?;
+        match block {
+            Some(block) => blocks.push(block.into_data()),
+            None => missed_slots.push(slot),
+        }
+    }
+
+    // A block builds on the payload of its parent if its bid names the block hash of the bid
+    // of its parent as the parent of its own payload.
+    let mut missing_payload_slots = vec![];
+    for (parent, child) in blocks.iter().zip(blocks.iter().skip(1)) {
+        let parent_block_hash = parent
+            .payload_bid_block_hash()
+            .map_err(|e| format!("Block at slot {} has no payload bid: {e:?}", parent.slot()))?;
+        if !child.is_parent_block_full(parent_block_hash) {
+            missing_payload_slots.push(parent.slot().as_u64());
+        }
+    }
+
+    // An attester is named by the slot and the committee of its attestation and its position
+    // in the aggregation bits. That holds for attestations of one committee each, which is what
+    // a network of the size of a simulation has: one committee per slot.
+    let included_attesters = blocks
+        .iter()
+        .flat_map(|block| block.message().body().attestations())
+        .flat_map(|attestation| {
+            let attestation_slot = attestation.data().slot;
+            let committee_index = attestation.committee_index();
+            attestation
+                .set_aggregation_bits()
+                .into_iter()
+                .map(move |position| (attestation_slot, committee_index, position))
+        })
+        .filter(|(attestation_slot, _, _)| *attestation_slot < upto_slot)
+        .collect::<HashSet<_>>()
+        .len();
+    // The attesters of the slots from 1 to the one before `upto_slot`.
+    let expected_attesters = attesting_validator_count * (upto_slot.as_usize().saturating_sub(1))
+        / E::slots_per_epoch() as usize;
+
+    println!(
+        "Block and payload production up to slot {upto_slot}: {} blocks, missed slots {:?}, \
+         blocks whose payload is not built on {:?}, votes of {included_attesters} of \
+         {expected_attesters} attesters included",
+        blocks.len(),
+        missed_slots,
+        missing_payload_slots
+    );
+
+    if missed_slots.len() > max_missed_slots {
+        return Err(format!(
+            "Blocks are missing at {} slots, more than the {max_missed_slots} tolerated: \
+             {missed_slots:?}",
+            missed_slots.len()
+        ));
+    }
+    if missing_payload_slots.len() > max_missing_payloads {
+        return Err(format!(
+            "The payloads of {} blocks are not built on, more than the {max_missing_payloads} \
+             tolerated. Slots: {missing_payload_slots:?}",
+            missing_payload_slots.len()
+        ));
+    }
+
+    if included_attesters * 100 < expected_attesters * min_attester_inclusion_percent {
+        return Err(format!(
+            "The blocks include the votes of {included_attesters} of {expected_attesters} \
+             attesters, fewer than {min_attester_inclusion_percent}%"
+        ));
+    }
+
+    let recent_block_hashes = blocks
+        .iter()
+        .filter(|block| block.slot() + E::slots_per_epoch() >= upto_slot)
+        .filter_map(|block| block.payload_bid_block_hash().ok())
+        .collect::<Vec<_>>();
+    for (node_index, remote_node) in remote_nodes.iter().enumerate() {
+        let state = remote_node
+            .get_debug_beacon_states::<E>(StateId::Slot(upto_slot))
+            .await
+            .map_err(|e| format!("Failed to get the state at slot {upto_slot}: {e:?}"))?
+            .ok_or_else(|| format!("Node {node_index} has no state at slot {upto_slot}"))?
+            .into_data();
+        let latest_block_hash = *state
+            .latest_block_hash()
+            .map_err(|e| format!("The state has no latest block hash: {e:?}"))?;
+        if !recent_block_hashes.contains(&latest_block_hash) {
+            return Err(format!(
+                "The latest block hash {latest_block_hash:?} of node {node_index} at slot \
+                 {upto_slot} is not the payload of a block of the last epoch"
+            ));
+        }
     }
 
     Ok(())

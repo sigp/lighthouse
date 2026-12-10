@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
 use tree_hash::TreeHash;
-use types::{AttestationData, ChainSpec, CommitteeIndex, EthSpec, Hash256, Slot};
+use types::{AttestationData, ChainSpec, CommitteeIndex, EthSpec, ForkName, Hash256, Slot};
 use validator_store::{AggregateToSign, AttestationToSign, ValidatorStore};
 
 /// Builds an `AttestationService`.
@@ -378,16 +378,22 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                 .and_then(|offset| offset.checked_sub(self.chain_spec.get_slot_duration()))
                 .unwrap_or_else(|| Duration::from_secs(0));
 
-        let aggregate_duties_by_committee_index: HashMap<CommitteeIndex, Vec<DutyAndProof>> = self
-            .duties_service
-            .attesters(slot)
-            .into_iter()
-            .fold(HashMap::new(), |mut map, duty_and_proof| {
-                map.entry(duty_and_proof.duty.committee_index)
-                    .or_default()
-                    .push(duty_and_proof);
-                map
-            });
+        // Attestations are not aggregated from Pq on: a validator is never an aggregator, so no
+        // aggregate is produced for any committee.
+        let aggregate_duties_by_committee_index: HashMap<CommitteeIndex, Vec<DutyAndProof>> =
+            if self.chain_spec.fork_name_at_slot::<S::E>(slot).pq_enabled() {
+                HashMap::new()
+            } else {
+                self.duties_service.attesters(slot).into_iter().fold(
+                    HashMap::new(),
+                    |mut map, duty_and_proof| {
+                        map.entry(duty_and_proof.duty.committee_index)
+                            .or_default()
+                            .push(duty_and_proof);
+                        map
+                    },
+                )
+            };
 
         // Spawn a task that awaits the attestation data handle and then spawns aggregate tasks
         let attestation_service_clone = self.clone();
@@ -551,12 +557,23 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             return Ok(());
         }
 
-        let attestation_stream = self.validator_store.sign_attestations(attestations_to_sign);
-        tokio::pin!(attestation_stream);
-
         let fork_name = self
             .chain_spec
             .fork_name_at_slot::<S::E>(attestation_data.slot);
+
+        if fork_name.pq_enabled() {
+            self.sign_and_publish_pq_attestations(
+                slot,
+                attestations_to_sign,
+                &attestation_data,
+                fork_name,
+            )
+            .await;
+            return Ok(());
+        }
+
+        let attestation_stream = self.validator_store.sign_attestations(attestations_to_sign);
+        tokio::pin!(attestation_stream);
 
         // Publish each batch as it arrives from the stream.
         let mut received_non_empty_batch = false;
@@ -621,6 +638,82 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         }
 
         Ok(())
+    }
+
+    /// Signs `attestations_to_sign` with the XMSS keys of their validators and publishes them
+    /// to the BN as single attestations of the Pq fork, batch by batch as their signatures are
+    /// made.
+    ///
+    /// These attestations are what the proposer of the next slot packs into its block: nothing
+    /// aggregates them.
+    async fn sign_and_publish_pq_attestations(
+        &self,
+        slot: Slot,
+        attestations_to_sign: Vec<AttestationToSign>,
+        attestation_data: &AttestationData,
+        fork_name: ForkName,
+    ) {
+        let attestation_stream = self
+            .validator_store
+            .sign_pq_attestations(attestations_to_sign);
+        tokio::pin!(attestation_stream);
+
+        let mut received_non_empty_batch = false;
+        while let Some(result) = attestation_stream.next().await {
+            match result {
+                Ok(batch) if !batch.is_empty() => {
+                    received_non_empty_batch = true;
+
+                    let single_attestations = batch.as_slice();
+                    let validator_indices = single_attestations
+                        .iter()
+                        .map(|attestation| attestation.attester_index)
+                        .collect::<Vec<_>>();
+                    let published_count = single_attestations.len();
+
+                    match self
+                        .beacon_nodes
+                        .request(ApiTopic::Attestations, |beacon_node| async move {
+                            let _timer = validator_metrics::start_timer_vec(
+                                &validator_metrics::ATTESTATION_SERVICE_TIMES,
+                                &[validator_metrics::ATTESTATIONS_HTTP_POST],
+                            );
+
+                            beacon_node
+                                .post_beacon_pool_attestations_pq(single_attestations, fork_name)
+                                .await
+                        })
+                        .instrument(info_span!("publish_attestations", count = published_count))
+                        .await
+                    {
+                        Ok(()) => info!(
+                            count = published_count,
+                            validator_indices = ?validator_indices,
+                            head_block = ?attestation_data.beacon_block_root,
+                            committee_index = attestation_data.index,
+                            slot = attestation_data.slot.as_u64(),
+                            "type" = "unaggregated",
+                            "Successfully published attestations"
+                        ),
+                        Err(e) => error!(
+                            error = %e,
+                            committee_index = attestation_data.index,
+                            slot = slot.as_u64(),
+                            "type" = "unaggregated",
+                            "Unable to publish attestations"
+                        ),
+                    }
+                }
+                Err(e) => {
+                    crit!(error = ?e, "Failed to sign attestations");
+                }
+                _ => {}
+            }
+        }
+
+        if !received_non_empty_batch {
+            warn!("No attestations were published");
+        }
     }
 
     /// Performs the second step of the attesting process: downloading an aggregated `Attestation`,

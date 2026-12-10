@@ -314,6 +314,11 @@ pub async fn poll_sync_committee_duties<S: ValidatorStore + 'static, T: SlotCloc
         return Ok(());
     }
 
+    // Sync committees are removed at the Pq fork, so there are no duties to poll for.
+    if spec.fork_name_at_epoch(current_epoch).pq_enabled() {
+        return Ok(());
+    }
+
     let current_sync_committee_period = current_epoch.sync_committee_period(spec)?;
     let next_sync_committee_period = current_sync_committee_period + 1;
 

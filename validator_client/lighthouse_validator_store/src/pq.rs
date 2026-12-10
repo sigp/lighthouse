@@ -521,18 +521,15 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     }
 
     /// Expand the XMSS keys of the validators that are not expanded yet, and build the trees
-    /// that they sign with at the current slot. Returns once that is done.
+    /// that the validators sign with at the current slot. Returns once that is done.
+    ///
+    /// A key that is already expanded, as that of a signer made from its seeds, still needs
+    /// those trees. Building a tree that the key holds costs nothing.
     ///
     /// Call this when validators are loaded, so that their first duty does not wait for it. It
     /// uses every CPU of the work pool that no duty is using.
     pub async fn prepare_pq_keys(&self) {
-        let signers: Vec<_> = self
-            .validators
-            .read()
-            .pq_signers()
-            .into_iter()
-            .filter(|(_, signer)| signer.expanded_xmss_key().is_none())
-            .collect();
+        let signers = self.validators.read().pq_signers();
         let Some(window) = self.pq_preparation_window() else {
             return;
         };

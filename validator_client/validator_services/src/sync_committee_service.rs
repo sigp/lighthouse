@@ -170,6 +170,17 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> SyncCommitteeService<S
                     continue;
                 }
 
+                // Sync committees are removed at the Pq fork: there are no messages or
+                // contributions to produce and no subnets to subscribe to.
+                if self
+                    .duties_service
+                    .spec
+                    .fork_name_at_slot::<S::E>(current_slot)
+                    .pq_enabled()
+                {
+                    continue;
+                }
+
                 self.spawn_contribution_tasks(current_slot, head_event_root)
                     .await;
                 last_processed_slot = Some(current_slot);
@@ -683,7 +694,7 @@ mod tests {
     };
     use bls::FixedBytesExtended;
     use slot_clock::ManualSlotClock;
-    use types::{Epoch, SignedContributionAndProof, Spec, SyncCommitteeContribution};
+    use types::{Epoch, ForkName, SignedContributionAndProof, Spec, SyncCommitteeContribution};
     use validator_test_rig::validator_client_harness::{S, ValidatorClientHarness};
 
     type E = Spec;
@@ -1125,6 +1136,39 @@ mod tests {
         assert_eq!(messages[0].slot, Slot::new(1));
         assert_eq!(messages[0].beacon_block_root, expected_root);
         post_mock.expect(1).assert();
+    }
+
+    /// Sync committees are removed at the Pq fork: for a validator with a sync duty left in
+    /// the map, the beacon node is not asked for the head to sign, and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_published_at_the_pq_fork() {
+        let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+        let mut harness = TestHarness::new_with_spec(false, spec).await;
+        harness.insert_duties().await;
+        let root_mock = harness
+            .harness
+            .mock_beacon_node_1
+            .mock_get_head_block_root(Hash256::from_low_u64_be(22));
+        let post_mock = harness
+            .harness
+            .mock_beacon_node_1
+            .mock_post_sync_committee_messages();
+        harness.start();
+        yield_to_service().await;
+
+        // Past the sync message deadlines of two slots.
+        for _ in 0..2 {
+            harness
+                .advance_time(
+                    harness.slot_duration() + harness.sync_message_due() + Duration::from_millis(1),
+                )
+                .await;
+            yield_to_service().await;
+        }
+
+        assert!(harness.messages().is_empty());
+        root_mock.expect(0).assert();
+        post_mock.expect(0).assert();
     }
 
     #[tokio::test(start_paused = true)]

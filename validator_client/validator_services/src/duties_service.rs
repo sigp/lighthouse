@@ -1224,6 +1224,12 @@ async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClo
     }
     drop(attesters);
 
+    // Attestations are not aggregated from Pq on: a validator is never an aggregator, so its
+    // duties of a Pq epoch get no selection proof.
+    if duties_service.spec.fork_name_at_epoch(epoch).pq_enabled() {
+        return Ok(());
+    }
+
     // Spawn the background task to compute selection proofs.
     let subservice = duties_service.clone();
     duties_service.executor.spawn(
