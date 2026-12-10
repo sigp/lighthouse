@@ -11,7 +11,7 @@ use http_api::{Config, ProvenancedBlock, publish_block};
 use network::NetworkMessage;
 use reqwest::{Response, StatusCode};
 use std::collections::HashSet;
-use types::{ColumnIndex, Epoch, EthSpec, ForkName, Hash256, Slot, Spec};
+use types::{BeaconBlock, ColumnIndex, Epoch, EthSpec, ForkName, Hash256, Slot, Spec};
 use warp_utils::reject::CustomBadRequest;
 
 type E = Spec;
@@ -164,18 +164,83 @@ pub async fn gossip_invalid_columns_not_published() {
     let error_response: eth2::Error = response.unwrap_err();
     assert_eq!(error_response.status(), Some(StatusCode::BAD_REQUEST));
 
-    // Neither the block nor its columns reach the network.
-    while let Ok(message) = tester.network_rx.network_recv.try_recv() {
-        match message {
-            NetworkMessage::Publish { messages } => assert!(
-                messages.is_empty(),
-                "published {messages:?} for a gossip-invalid block"
-            ),
-            NetworkMessage::PublishPartialColumns { .. } => {
-                panic!("published partial columns for a gossip-invalid block")
-            }
-            _ => {}
-        }
+    assert_nothing_published(&mut tester, "request");
+}
+
+/// This test checks that the data columns of a block that fails gossip verification after its
+/// proposer signature has been verified are not published when the same block is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+pub async fn gossip_invalid_resent_block_columns_not_published() {
+    let validation_level: Option<BroadcastValidation> = Some(BroadcastValidation::Gossip);
+
+    // Validator count needs to be at least 32 or proposer boost gets set to 0 when computing
+    // `validator_count // 32`.
+    let validator_count = 64;
+    let num_initial: u64 = 31;
+    let mut tester = InteractiveTester::<E>::new(None, validator_count).await;
+    let state = tester.harness.get_current_state();
+    let fork_name = state.fork_name(&tester.harness.spec).unwrap();
+    // Gloas blocks don't carry blobs (execution data comes via envelopes).
+    if !fork_name.fulu_enabled() || fork_name.gloas_enabled() {
+        return;
+    }
+
+    // Create some chain depth.
+    tester.harness.advance_slot();
+    tester
+        .harness
+        .extend_chain(
+            num_initial as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let chain_state_before = tester.harness.get_current_state();
+    let slot = chain_state_before.slot() + 1;
+
+    tester.harness.advance_slot();
+
+    // The block is signed by the expected proposer after the payload timestamp is changed, so it
+    // only fails the payload timestamp check.
+    let ((block, blobs), _) = tester
+        .harness
+        .make_block_with_modifier(chain_state_before, slot, |b| {
+            let BeaconBlock::Fulu(b) = b else {
+                panic!("should be a Fulu block");
+            };
+            b.body.execution_payload.execution_payload.timestamp += 1;
+        })
+        .await;
+    let blobs = blobs.expect("should have some blobs");
+    assert_ne!(blobs.0.len(), 0);
+
+    while tester.network_rx.network_recv.try_recv().is_ok() {}
+
+    for attempt in ["first", "second"] {
+        let response: Result<Response, eth2::Error> = tester
+            .client
+            .post_beacon_blocks_v2_ssz(
+                &PublishBlockRequest::new(block.clone(), Some(blobs.clone())),
+                validation_level,
+                None,
+            )
+            .await;
+
+        let error_response: eth2::Error = response.unwrap_err();
+        assert_eq!(
+            error_response.status(),
+            Some(StatusCode::BAD_REQUEST),
+            "{attempt} request"
+        );
+        assert!(
+            error_response
+                .to_string()
+                .contains("InvalidPayloadTimestamp"),
+            "{attempt} request failed with {error_response}"
+        );
+
+        assert_nothing_published(&mut tester, &format!("{attempt} request"));
     }
 }
 
@@ -2013,6 +2078,22 @@ pub async fn duplicate_block_status_code() {
         .await;
     let err = duplicate_response.unwrap_err();
     assert_eq!(err.status().unwrap(), duplicate_block_status_code);
+}
+
+/// Asserts that neither the block nor its columns reached the network.
+fn assert_nothing_published(tester: &mut InteractiveTester<E>, request: &str) {
+    while let Ok(message) = tester.network_rx.network_recv.try_recv() {
+        match message {
+            NetworkMessage::Publish { messages } => assert!(
+                messages.is_empty(),
+                "{request} published {messages:?} for a gossip-invalid block"
+            ),
+            NetworkMessage::PublishPartialColumns { .. } => {
+                panic!("{request} published partial columns for a gossip-invalid block")
+            }
+            _ => {}
+        }
+    }
 }
 
 fn assert_server_message_error(error_response: eth2::Error, expected_message: String) {
