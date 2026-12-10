@@ -50,7 +50,8 @@ pub enum SignableMessage<'a, E: EthSpec, Payload: AbstractExecPayload<E> = FullP
     SignedContributionAndProof(&'a ContributionAndProof<E>),
     ValidatorRegistration(&'a ValidatorRegistrationData),
     VoluntaryExit(&'a VoluntaryExit),
-    ExecutionPayloadEnvelope(&'a ExecutionPayloadEnvelope<E>),
+    /// A Pq envelope carries an XMSS signature, so only a Gloas envelope is signable.
+    ExecutionPayloadEnvelope(&'a ExecutionPayloadEnvelopeGloas<E>),
     PayloadAttestationData(&'a PayloadAttestationData),
     ProposerPreferences(&'a ProposerPreferences),
     RequestAuth(&'a RequestAuth),

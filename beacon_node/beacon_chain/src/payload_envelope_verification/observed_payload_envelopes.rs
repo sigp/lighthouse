@@ -26,12 +26,12 @@ impl ObservedPayloadEnvelopes {
         &self,
         envelope: &GossipVerifiedEnvelope<T>,
     ) -> bool {
-        let message = &envelope.signed_envelope.message;
+        let message = envelope.signed_envelope.message();
         self.seen_envelopes
             .write()
             .entry(envelope.block.slot())
             .or_default()
-            .insert((message.beacon_block_root, message.builder_index))
+            .insert((message.beacon_block_root(), message.builder_index()))
     }
 
     /// Checks if a payload envelope revealed by `builder_index` at `block_root`
@@ -65,9 +65,9 @@ mod tests {
     use bls::Signature;
     use std::sync::Arc;
     use types::{
-        BeaconBlock, BuilderIndex, EthSpec, ExecutionPayloadEnvelope, ExecutionPayloadGloas,
-        ExecutionRequestsGloas, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
-        Spec,
+        BeaconBlock, BuilderIndex, EthSpec, ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas,
+        ExecutionRequestsGloas, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelopeGloas,
+        Slot, Spec,
     };
 
     type E = Spec;
@@ -77,8 +77,8 @@ mod tests {
         block_root: Hash256,
         builder_index: BuilderIndex,
     ) -> GossipVerifiedEnvelope<EphemeralHarnessType<E>> {
-        let signed_envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let signed_envelope = SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload: ExecutionPayloadGloas {
                     slot_number: slot,
                     ..ExecutionPayloadGloas::default()
@@ -94,7 +94,7 @@ mod tests {
         *block.slot_mut() = slot;
 
         GossipVerifiedEnvelope {
-            signed_envelope: Arc::new(signed_envelope),
+            signed_envelope: Arc::new(signed_envelope.into()),
             block: Arc::new(SignedBeaconBlock::from_block(block, Signature::empty())),
             snapshot: None,
         }

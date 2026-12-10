@@ -25,10 +25,11 @@ use types::{
     ExecutionPayloadEnvelope, Fork, FullPayload, Graffiti, Hash256, PayloadAttestationData,
     PayloadAttestationMessage, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
     SignedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit,
-    SingleAttestation, Slot, SyncAggregatorSelectionData, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
-    VoluntaryExit, graffiti::GraffitiString,
+    SignedExecutionPayloadEnvelopeGloas, SignedProposerPreferences, SignedRoot,
+    SignedValidatorRegistrationData, SignedVoluntaryExit, SingleAttestation, Slot,
+    SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
+    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VoluntaryExit,
+    graffiti::GraffitiString,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
@@ -1474,11 +1475,17 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
 
     /// Sign an `ExecutionPayloadEnvelope` for Gloas (local building).
     /// The proposer acts as the builder and signs with the BeaconBuilder domain.
+    ///
+    /// Returns `Error::PqNotImplemented` for a Pq envelope, which carries an XMSS signature.
     async fn sign_execution_payload_envelope(
         &self,
         validator_pubkey: PublicKeyBytes,
         envelope: ExecutionPayloadEnvelope<E>,
     ) -> Result<SignedExecutionPayloadEnvelope<E>, Error> {
+        let ExecutionPayloadEnvelope::Gloas(envelope) = envelope else {
+            return Err(Error::PqNotImplemented);
+        };
+
         let signing_context = self.signing_context(
             Domain::BeaconBuilder,
             envelope.slot().epoch(E::slots_per_epoch()),
@@ -1497,10 +1504,12 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await
             .map_err(Error::SpecificError)?;
 
-        Ok(SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        })
+        Ok(SignedExecutionPayloadEnvelope::Gloas(
+            SignedExecutionPayloadEnvelopeGloas {
+                message: envelope,
+                signature,
+            },
+        ))
     }
 
     async fn sign_proposer_preferences(

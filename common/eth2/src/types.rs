@@ -2062,7 +2062,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
         #[serde(bound = "E: EthSpec")]
         struct Helper<E: EthSpec> {
             block: serde_json::Value,
-            execution_payload_envelope: ExecutionPayloadEnvelope<E>,
+            execution_payload_envelope: serde_json::Value,
             kzg_proofs: KzgProofs<E>,
             #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
             blobs: BlobsList<E>,
@@ -2071,10 +2071,15 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
 
         let block = BeaconBlock::context_deserialize(helper.block, context)
             .map_err(serde::de::Error::custom)?;
+        let execution_payload_envelope = ExecutionPayloadEnvelope::context_deserialize(
+            helper.execution_payload_envelope,
+            context,
+        )
+        .map_err(serde::de::Error::custom)?;
 
         Ok(Self {
             block,
-            execution_payload_envelope: helper.execution_payload_envelope,
+            execution_payload_envelope,
             kzg_proofs: helper.kzg_proofs,
             blobs: helper.blobs,
         })
@@ -2082,19 +2087,22 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
 }
 
 impl<E: EthSpec> BlockAndEnvelope<E> {
-    /// SSZ decode with fork variant passed in explicitly (the `block` field is fork-versioned).
+    /// SSZ decode with fork variant passed in explicitly (the `block` and
+    /// `execution_payload_envelope` fields are fork-versioned).
     pub fn from_ssz_bytes_for_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, DecodeError> {
         let mut builder = ssz::SszDecoderBuilder::new(bytes);
 
         builder.register_anonymous_variable_length_item()?;
-        builder.register_type::<ExecutionPayloadEnvelope<E>>()?;
+        builder.register_anonymous_variable_length_item()?;
         builder.register_type::<KzgProofs<E>>()?;
         builder.register_type::<BlobsList<E>>()?;
 
         let mut decoder = builder.build()?;
         let block = decoder
             .decode_next_with(|bytes| BeaconBlock::from_ssz_bytes_for_fork(bytes, fork_name))?;
-        let execution_payload_envelope = decoder.decode_next()?;
+        let execution_payload_envelope = decoder.decode_next_with(|bytes| {
+            ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+        })?;
         let kzg_proofs = decoder.decode_next()?;
         let blobs = decoder.decode_next()?;
 
@@ -2136,13 +2144,70 @@ impl<E: EthSpec> ProduceBlockV4Response<E> {
 /// A signed execution payload envelope bundled with blobs and KZG proofs for stateless
 /// publishing via `POST beacon/execution_payload_envelopes`, used when the receiving beacon node
 /// does not have the blobs cached.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Encode)]
 #[serde(bound = "E: EthSpec")]
 pub struct SignedExecutionPayloadEnvelopeContents<E: EthSpec> {
     pub signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<E>,
     pub kzg_proofs: KzgProofs<E>,
     #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
     pub blobs: BlobsList<E>,
+}
+
+impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName>
+    for SignedExecutionPayloadEnvelopeContents<E>
+{
+    fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(bound = "E: EthSpec")]
+        struct Helper<E: EthSpec> {
+            signed_execution_payload_envelope: serde_json::Value,
+            kzg_proofs: KzgProofs<E>,
+            #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
+            blobs: BlobsList<E>,
+        }
+        let helper = Helper::<E>::deserialize(deserializer).map_err(serde::de::Error::custom)?;
+
+        let signed_execution_payload_envelope =
+            SignedExecutionPayloadEnvelope::context_deserialize(
+                helper.signed_execution_payload_envelope,
+                context,
+            )
+            .map_err(serde::de::Error::custom)?;
+
+        Ok(Self {
+            signed_execution_payload_envelope,
+            kzg_proofs: helper.kzg_proofs,
+            blobs: helper.blobs,
+        })
+    }
+}
+
+impl<E: EthSpec> SignedExecutionPayloadEnvelopeContents<E> {
+    /// SSZ decode with fork variant passed in explicitly (the
+    /// `signed_execution_payload_envelope` field is fork-versioned).
+    pub fn from_ssz_bytes_for_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, DecodeError> {
+        let mut builder = ssz::SszDecoderBuilder::new(bytes);
+
+        builder.register_anonymous_variable_length_item()?;
+        builder.register_type::<KzgProofs<E>>()?;
+        builder.register_type::<BlobsList<E>>()?;
+
+        let mut decoder = builder.build()?;
+        let signed_execution_payload_envelope = decoder.decode_next_with(|bytes| {
+            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+        })?;
+        let kzg_proofs = decoder.decode_next()?;
+        let blobs = decoder.decode_next()?;
+
+        Ok(Self {
+            signed_execution_payload_envelope,
+            kzg_proofs,
+            blobs,
+        })
+    }
 }
 
 impl<E: EthSpec> FullBlockContents<E> {
@@ -2802,6 +2867,80 @@ mod test {
             let expected = [&response_chunk_len.to_le_bytes()[..], &context, &payload].concat();
             assert_eq!(chunk.as_ssz_bytes(), expected);
             assert_eq!(chunk.ssz_bytes_len(), expected.len());
+        }
+    }
+
+    #[test]
+    fn envelope_containers_decode_by_fork() {
+        let mut u = types::test_utils::test_unstructured();
+        let gloas_envelope =
+            SignedExecutionPayloadEnvelope::<Spec>::Gloas(<_>::arbitrary(&mut u).unwrap());
+        let pq_envelope =
+            SignedExecutionPayloadEnvelope::<Spec>::Pq(<_>::arbitrary(&mut u).unwrap());
+
+        for (fork_name, envelope, other_fork_name) in [
+            (ForkName::Gloas, gloas_envelope, ForkName::Pq),
+            (ForkName::Pq, pq_envelope, ForkName::Gloas),
+        ] {
+            let signed_contents = SignedExecutionPayloadEnvelopeContents {
+                signed_execution_payload_envelope: envelope.clone(),
+                kzg_proofs: KzgProofs::<Spec>::default(),
+                blobs: BlobsList::<Spec>::default(),
+            };
+            let ssz_bytes = signed_contents.as_ssz_bytes();
+            let json = serde_json::to_value(&signed_contents).unwrap();
+            assert_eq!(
+                SignedExecutionPayloadEnvelopeContents::from_ssz_bytes_for_fork(
+                    &ssz_bytes, fork_name
+                ),
+                Ok(signed_contents.clone())
+            );
+            assert_eq!(
+                SignedExecutionPayloadEnvelopeContents::<Spec>::context_deserialize(
+                    json.clone(),
+                    fork_name
+                )
+                .unwrap(),
+                signed_contents
+            );
+            // The envelope of another fork is another container.
+            assert!(
+                SignedExecutionPayloadEnvelopeContents::<Spec>::from_ssz_bytes_for_fork(
+                    &ssz_bytes,
+                    other_fork_name
+                )
+                .is_err()
+            );
+            assert!(
+                SignedExecutionPayloadEnvelopeContents::<Spec>::context_deserialize(
+                    json,
+                    other_fork_name
+                )
+                .is_err()
+            );
+
+            let spec = fork_name.make_genesis_spec(Spec::default_spec());
+            let block_and_envelope = BlockAndEnvelope {
+                block: BeaconBlock::<Spec>::empty(&spec),
+                execution_payload_envelope: envelope.into_message(),
+                kzg_proofs: KzgProofs::<Spec>::default(),
+                blobs: BlobsList::<Spec>::default(),
+            };
+            assert_eq!(
+                BlockAndEnvelope::from_ssz_bytes_for_fork(
+                    &block_and_envelope.as_ssz_bytes(),
+                    fork_name
+                ),
+                Ok(block_and_envelope.clone())
+            );
+            assert_eq!(
+                BlockAndEnvelope::<Spec>::context_deserialize(
+                    serde_json::to_value(&block_and_envelope).unwrap(),
+                    fork_name
+                )
+                .unwrap(),
+                block_and_envelope
+            );
         }
     }
 

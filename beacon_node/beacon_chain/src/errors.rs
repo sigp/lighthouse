@@ -263,6 +263,8 @@ pub enum BeaconChainError {
     },
     SkipProposerPreparation,
     FailedColumnCustodyInfoUpdate,
+    /// The named handling of a Pq container is not implemented.
+    PqNotImplemented(String),
 }
 
 easy_from_to!(SlotProcessingError, BeaconChainError);

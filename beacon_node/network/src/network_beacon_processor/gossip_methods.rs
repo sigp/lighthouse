@@ -4078,6 +4078,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | EnvelopeError::EnvelopeAlreadySeen { .. }
                     | EnvelopeError::BeaconChainError(_)
                     | EnvelopeError::BeaconStateError(_)
+                    // A Pq envelope that this node cannot verify is neither valid nor invalid.
+                    | EnvelopeError::PqNotImplemented(_)
                     // The following variants are produced during envelope import, not gossip
                     // verification, so they cannot be reached here. Ignore them to be safe.
                     | EnvelopeError::BlockRootNotInForkChoice(_)

@@ -12,9 +12,19 @@ use tree_hash_derive::TreeHash;
 use crate::{
     builder::{BuilderDepositRequest, BuilderExitRequest},
     consolidation::ConsolidationRequest,
-    core::{EthSpec, Hash256},
+    core::{
+        EthSpec, Hash256,
+        consts::pq::{
+            BUILDER_PQ_REGISTRATION_REQUEST_TYPE, VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+            VALIDATOR_PREREGISTRATION_REQUEST_TYPE, VOLUNTARY_EXIT_REQUEST_TYPE,
+        },
+    },
     deposit::DepositRequest,
     fork::{ForkName, ForkVersionDecode},
+    pq::{
+        BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest,
+        ValidatorPreregistrationRequest, VoluntaryExitRequest,
+    },
     state::BeaconStateError,
     withdrawal::WithdrawalRequest,
 };
@@ -34,9 +44,11 @@ pub type BuilderExitRequests<E> =
 ///
 /// The `Electra` variant is used from Electra through Fulu. The `Gloas` variant uses progressive
 /// lists (EIP-7688) with decoder limits, except for deposit requests which are unbounded. The
-/// builder request lists are new in Gloas (EIP-8282).
+/// builder request lists are new in Gloas (EIP-8282). The `Pq` variant adds the EIP-8483
+/// registrations of Heze, and the voluntary exits and the validator preregistrations (EIP-8205)
+/// of Pq.
 #[superstruct(
-    variants(Electra, Gloas),
+    variants(Electra, Gloas, Pq),
     variant_attributes(
         derive(
             Default,
@@ -58,10 +70,16 @@ pub type BuilderExitRequests<E> =
             arbitrary(bound = "E: EthSpec"),
         ),
     ),
-    specific_variant_attributes(Gloas(tree_hash(
-        struct_behaviour = "progressive_container",
-        active_fields(1, 1, 1, 1, 1)
-    ))),
+    specific_variant_attributes(
+        Gloas(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1)
+        )),
+        Pq(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1, 1, 1, 1, 1)
+        ))
+    ),
     cast_error(
         ty = "BeaconStateError",
         expr = "BeaconStateError::IncorrectStateVariant"
@@ -84,24 +102,45 @@ pub type BuilderExitRequests<E> =
 pub struct ExecutionRequests<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "deposits_electra"))]
     pub deposits: DepositRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "deposits_gloas"))]
+    #[superstruct(only(Gloas, Pq), partial_getter(rename = "deposits_gloas"))]
     pub deposits: ProgressiveVariableList<DepositRequest>,
     #[superstruct(only(Electra), partial_getter(rename = "withdrawals_electra"))]
     pub withdrawals: WithdrawalRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "withdrawals_gloas"))]
+    #[superstruct(only(Gloas, Pq), partial_getter(rename = "withdrawals_gloas"))]
     pub withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
     #[superstruct(only(Electra), partial_getter(rename = "consolidations_electra"))]
     pub consolidations: ConsolidationRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "consolidations_gloas"))]
+    #[superstruct(only(Gloas, Pq), partial_getter(rename = "consolidations_gloas"))]
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
-    // [New in Gloas:EIP8282] The builder request lists are only present on the Gloas variant.
-    #[superstruct(only(Gloas))]
+    // [New in Gloas:EIP8282] The builder request lists are present from the Gloas variant on.
+    #[superstruct(only(Gloas, Pq))]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
-    #[superstruct(only(Gloas))]
+    #[superstruct(only(Gloas, Pq))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
+    // [New in Heze:EIP8483] The registration lists are only present on the Pq variant.
+    #[superstruct(only(Pq))]
+    pub validator_pq_registrations: ProgressiveVariableList<
+        ValidatorPqRegistrationRequest,
+        E::MaxValidatorPqRegistrationRequestsPerPayload,
+    >,
+    #[superstruct(only(Pq))]
+    pub builder_pq_registrations: ProgressiveVariableList<
+        BuilderPqRegistrationRequest,
+        E::MaxBuilderPqRegistrationRequestsPerPayload,
+    >,
+    // [New in Pq]
+    #[superstruct(only(Pq))]
+    pub voluntary_exits:
+        ProgressiveVariableList<VoluntaryExitRequest, E::MaxVoluntaryExitRequestsPerPayload>,
+    // [New in Pq:EIP8205]
+    #[superstruct(only(Pq))]
+    pub validator_preregistrations: ProgressiveVariableList<
+        ValidatorPreregistrationRequest,
+        E::MaxValidatorPreregistrationRequestsPerPayload,
+    >,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E> {
@@ -109,7 +148,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.gloas_enabled() {
+        if context.pq_enabled() {
+            ExecutionRequestsPq::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(ExecutionRequests::Pq)
+        } else if context.gloas_enabled() {
             ExecutionRequestsGloas::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Gloas)
@@ -135,9 +178,10 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
             ForkName::Electra | ForkName::Fulu => {
                 ExecutionRequestsElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
-            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+            ForkName::Gloas | ForkName::Heze => {
                 ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas)
             }
+            ForkName::Pq => ExecutionRequestsPq::from_ssz_bytes(bytes).map(Self::Pq),
         }
     }
 }
@@ -172,6 +216,7 @@ impl<E: EthSpec> ExecutionRequests<E> {
         match self {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
+            Self::Pq(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -188,6 +233,7 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
         match self {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
+            Self::Pq(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -255,6 +301,66 @@ impl<E: EthSpec> ExecutionRequestsGloas<E> {
     }
 }
 
+impl<E: EthSpec> ExecutionRequestsPq<E> {
+    /// EIP-7685 requests list to send to the EL over the engine API.
+    ///
+    /// The requests are in ascending order of their type, which is not the order of the fields:
+    /// the validator preregistrations come before the voluntary exits.
+    pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
+        build_execution_requests_list(vec![
+            (
+                RequestType::Deposit,
+                self.deposits.is_empty(),
+                self.deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Withdrawal,
+                self.withdrawals.is_empty(),
+                self.withdrawals.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Consolidation,
+                self.consolidations.is_empty(),
+                self.consolidations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderDeposit,
+                self.builder_deposits.is_empty(),
+                self.builder_deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderExit,
+                self.builder_exits.is_empty(),
+                self.builder_exits.as_ssz_bytes(),
+            ),
+            // [New in Heze:EIP8483]
+            (
+                RequestType::ValidatorPqRegistration,
+                self.validator_pq_registrations.is_empty(),
+                self.validator_pq_registrations.as_ssz_bytes(),
+            ),
+            // [New in Heze:EIP8483]
+            (
+                RequestType::BuilderPqRegistration,
+                self.builder_pq_registrations.is_empty(),
+                self.builder_pq_registrations.as_ssz_bytes(),
+            ),
+            // [New in Pq:EIP8205]
+            (
+                RequestType::ValidatorPreregistration,
+                self.validator_preregistrations.is_empty(),
+                self.validator_preregistrations.as_ssz_bytes(),
+            ),
+            // [New in Pq]
+            (
+                RequestType::VoluntaryExit,
+                self.voluntary_exits.is_empty(),
+                self.voluntary_exits.as_ssz_bytes(),
+            ),
+        ])
+    }
+}
+
 impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloas<E> {
     type Error = ssz_types::Error;
 
@@ -271,14 +377,101 @@ impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloa
     }
 }
 
+impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsPq<E> {
+    /// Re-type the Gloas requests as the Pq variant. The Pq-only request lists start empty.
+    fn from(requests: ExecutionRequestsGloas<E>) -> Self {
+        let ExecutionRequestsGloas {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+        } = requests;
+        Self {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations: ProgressiveVariableList::default(),
+            builder_pq_registrations: ProgressiveVariableList::default(),
+            voluntary_exits: ProgressiveVariableList::default(),
+            validator_preregistrations: ProgressiveVariableList::default(),
+        }
+    }
+}
+
+/// The type of the requests, of a kind that only the Pq variant carries, that kept
+/// `ExecutionRequestsPq` from being re-typed as `ExecutionRequestsGloas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonEmptyPqRequests(pub RequestType);
+
+impl<E: EthSpec> TryFrom<ExecutionRequestsPq<E>> for ExecutionRequestsGloas<E> {
+    type Error = NonEmptyPqRequests;
+
+    /// Re-type the Pq requests as the Gloas variant, which cannot carry the Pq-only requests.
+    ///
+    /// Returns an error naming the first of the Pq-only request lists that is not empty.
+    fn try_from(requests: ExecutionRequestsPq<E>) -> Result<Self, Self::Error> {
+        let ExecutionRequestsPq {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations,
+            builder_pq_registrations,
+            voluntary_exits,
+            validator_preregistrations,
+        } = requests;
+        let pq_only_requests = [
+            (
+                RequestType::ValidatorPqRegistration,
+                validator_pq_registrations.is_empty(),
+            ),
+            (
+                RequestType::BuilderPqRegistration,
+                builder_pq_registrations.is_empty(),
+            ),
+            (
+                RequestType::ValidatorPreregistration,
+                validator_preregistrations.is_empty(),
+            ),
+            (RequestType::VoluntaryExit, voluntary_exits.is_empty()),
+        ];
+        for (request_type, is_empty) in pq_only_requests {
+            if !is_empty {
+                return Err(NonEmptyPqRequests(request_type));
+            }
+        }
+        Ok(Self {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+        })
+    }
+}
+
 /// The prefix types for `ExecutionRequest` objects.
-#[derive(Debug, Copy, Clone)]
+///
+/// No request has type `0x08`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RequestType {
     Deposit,
     Withdrawal,
     Consolidation,
     BuilderDeposit,
     BuilderExit,
+    // [New in Heze:EIP8483]
+    ValidatorPqRegistration,
+    // [New in Heze:EIP8483]
+    BuilderPqRegistration,
+    // [New in Pq:EIP8205]
+    ValidatorPreregistration,
+    // [New in Pq]
+    VoluntaryExit,
 }
 
 impl RequestType {
@@ -289,6 +482,10 @@ impl RequestType {
             2 => Some(Self::Consolidation),
             3 => Some(Self::BuilderDeposit),
             4 => Some(Self::BuilderExit),
+            VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE => Some(Self::ValidatorPqRegistration),
+            BUILDER_PQ_REGISTRATION_REQUEST_TYPE => Some(Self::BuilderPqRegistration),
+            VALIDATOR_PREREGISTRATION_REQUEST_TYPE => Some(Self::ValidatorPreregistration),
+            VOLUNTARY_EXIT_REQUEST_TYPE => Some(Self::VoluntaryExit),
             _ => None,
         }
     }
@@ -299,6 +496,10 @@ impl RequestType {
             Self::Consolidation => 2,
             Self::BuilderDeposit => 3,
             Self::BuilderExit => 4,
+            Self::ValidatorPqRegistration => VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+            Self::BuilderPqRegistration => BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
+            Self::ValidatorPreregistration => VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
+            Self::VoluntaryExit => VOLUNTARY_EXIT_REQUEST_TYPE,
         }
     }
 }
@@ -317,4 +518,199 @@ mod gloas_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(ExecutionRequestsGloas<Spec>);
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+    use crate::{Spec, test_utils::test_arbitrary_instance};
+    use tree_hash::TreeHash;
+
+    ssz_and_tree_hash_tests!(ExecutionRequestsPq<Spec>);
+
+    /// Requests with one request in each of the nine lists.
+    fn full_requests() -> ExecutionRequestsPq<Spec> {
+        fn one<T: for<'a> arbitrary::Arbitrary<'a>, N: typenum::Unsigned>()
+        -> ProgressiveVariableList<T, N> {
+            ProgressiveVariableList::new(vec![test_arbitrary_instance()]).unwrap()
+        }
+        ExecutionRequestsPq {
+            deposits: one(),
+            withdrawals: one(),
+            consolidations: one(),
+            builder_deposits: one(),
+            builder_exits: one(),
+            validator_pq_registrations: one(),
+            builder_pq_registrations: one(),
+            voluntary_exits: one(),
+            validator_preregistrations: one(),
+        }
+    }
+
+    #[test]
+    fn request_types_round_trip() {
+        for prefix in [0, 1, 2, 3, 4, 5, 6, 7, 9] {
+            assert_eq!(RequestType::from_u8(prefix).unwrap().to_u8(), prefix);
+        }
+        for prefix in [8, 10, u8::MAX] {
+            assert_eq!(RequestType::from_u8(prefix), None);
+        }
+    }
+
+    #[test]
+    fn requests_list_is_in_ascending_type_order() {
+        let requests = full_requests();
+        let requests_list = requests.get_execution_requests_list();
+
+        let prefixes: Vec<u8> = requests_list.iter().map(|request| request[0]).collect();
+        assert_eq!(prefixes, [0, 1, 2, 3, 4, 5, 6, 7, 9]);
+
+        // The validator preregistrations (0x07) come before the voluntary exits (0x09), which
+        // is the reverse of the order of the fields.
+        assert_eq!(
+            requests_list[7][1..],
+            requests.validator_preregistrations.as_ssz_bytes()
+        );
+        assert_eq!(
+            requests_list[8][1..],
+            requests.voluntary_exits.as_ssz_bytes()
+        );
+        assert_eq!(
+            ExecutionRequests::Pq(requests.clone()).get_execution_requests_list(),
+            requests_list
+        );
+        assert_eq!(
+            ExecutionRequestsRef::Pq(&requests).requests_hash(),
+            execution_requests_hash(&requests_list)
+        );
+    }
+
+    #[test]
+    fn requests_list_skips_empty_lists() {
+        assert!(
+            ExecutionRequestsPq::<Spec>::default()
+                .get_execution_requests_list()
+                .is_empty()
+        );
+
+        let requests = ExecutionRequestsPq::<Spec> {
+            withdrawals: full_requests().withdrawals,
+            voluntary_exits: full_requests().voluntary_exits,
+            ..Default::default()
+        };
+        let prefixes: Vec<u8> = requests
+            .get_execution_requests_list()
+            .iter()
+            .map(|request| request[0])
+            .collect();
+        assert_eq!(prefixes, [1, 9]);
+    }
+
+    #[test]
+    fn gloas_requests_convert_to_pq_and_back() {
+        let gloas: ExecutionRequestsGloas<Spec> = test_arbitrary_instance();
+
+        let pq = ExecutionRequestsPq::from(gloas.clone());
+        assert_eq!(pq.deposits, gloas.deposits);
+        assert_eq!(pq.withdrawals, gloas.withdrawals);
+        assert_eq!(pq.consolidations, gloas.consolidations);
+        assert_eq!(pq.builder_deposits, gloas.builder_deposits);
+        assert_eq!(pq.builder_exits, gloas.builder_exits);
+        assert!(pq.validator_pq_registrations.is_empty());
+        assert!(pq.builder_pq_registrations.is_empty());
+        assert!(pq.voluntary_exits.is_empty());
+        assert!(pq.validator_preregistrations.is_empty());
+        // The same requests are sent to the execution layer, but the containers differ.
+        assert_eq!(
+            pq.get_execution_requests_list(),
+            gloas.get_execution_requests_list()
+        );
+        assert_ne!(pq.tree_hash_root(), gloas.tree_hash_root());
+
+        assert_eq!(ExecutionRequestsGloas::try_from(pq), Ok(gloas));
+    }
+
+    #[test]
+    fn pq_only_requests_do_not_convert_to_gloas() {
+        let full = full_requests();
+        let gloas_requests = ExecutionRequestsPq::<Spec> {
+            validator_pq_registrations: ProgressiveVariableList::default(),
+            builder_pq_registrations: ProgressiveVariableList::default(),
+            voluntary_exits: ProgressiveVariableList::default(),
+            validator_preregistrations: ProgressiveVariableList::default(),
+            ..full.clone()
+        };
+        assert!(ExecutionRequestsGloas::try_from(gloas_requests.clone()).is_ok());
+
+        let cases = [
+            (
+                RequestType::ValidatorPqRegistration,
+                ExecutionRequestsPq {
+                    validator_pq_registrations: full.validator_pq_registrations.clone(),
+                    ..gloas_requests.clone()
+                },
+            ),
+            (
+                RequestType::BuilderPqRegistration,
+                ExecutionRequestsPq {
+                    builder_pq_registrations: full.builder_pq_registrations.clone(),
+                    ..gloas_requests.clone()
+                },
+            ),
+            (
+                RequestType::ValidatorPreregistration,
+                ExecutionRequestsPq {
+                    validator_preregistrations: full.validator_preregistrations.clone(),
+                    ..gloas_requests.clone()
+                },
+            ),
+            (
+                RequestType::VoluntaryExit,
+                ExecutionRequestsPq {
+                    voluntary_exits: full.voluntary_exits.clone(),
+                    ..gloas_requests.clone()
+                },
+            ),
+        ];
+        for (request_type, requests) in cases {
+            assert_eq!(
+                ExecutionRequestsGloas::try_from(requests),
+                Err(NonEmptyPqRequests(request_type))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_by_fork() {
+        let pq: ExecutionRequestsPq<Spec> = full_requests();
+        let gloas = ExecutionRequestsGloas::<Spec> {
+            deposits: pq.deposits.clone(),
+            ..Default::default()
+        };
+
+        for fork_name in [ForkName::Gloas, ForkName::Heze] {
+            assert_eq!(
+                ExecutionRequests::from_ssz_bytes_by_fork(&gloas.as_ssz_bytes(), fork_name),
+                Ok(ExecutionRequests::Gloas(gloas.clone()))
+            );
+            assert!(
+                ExecutionRequests::<Spec>::from_ssz_bytes_by_fork(&pq.as_ssz_bytes(), fork_name)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            ExecutionRequests::from_ssz_bytes_by_fork(&pq.as_ssz_bytes(), ForkName::Pq),
+            Ok(ExecutionRequests::Pq(pq.clone()))
+        );
+        assert!(
+            ExecutionRequests::<Spec>::from_ssz_bytes_by_fork(&gloas.as_ssz_bytes(), ForkName::Pq)
+                .is_err()
+        );
+
+        let json = serde_json::to_value(&pq).unwrap();
+        assert_eq!(
+            ExecutionRequests::<Spec>::context_deserialize(json, ForkName::Pq).unwrap(),
+            ExecutionRequests::Pq(pq)
+        );
+    }
 }

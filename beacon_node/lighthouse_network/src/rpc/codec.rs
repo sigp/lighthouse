@@ -674,7 +674,10 @@ fn handle_rpc_response<E: EthSpec>(
             Some(fork_name) => {
                 if fork_name.gloas_enabled() {
                     Ok(Some(RpcSuccessResponse::PayloadEnvelopesByRange(Arc::new(
-                        SignedExecutionPayloadEnvelope::from_ssz_bytes(decoded_buffer)?,
+                        SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                            decoded_buffer,
+                            fork_name,
+                        )?,
                     ))))
                 } else {
                     Err(RPCError::ErrorResponse(
@@ -695,7 +698,10 @@ fn handle_rpc_response<E: EthSpec>(
             Some(fork_name) => {
                 if fork_name.gloas_enabled() {
                     Ok(Some(RpcSuccessResponse::PayloadEnvelopesByRoot(Arc::new(
-                        SignedExecutionPayloadEnvelope::from_ssz_bytes(decoded_buffer)?,
+                        SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                            decoded_buffer,
+                            fork_name,
+                        )?,
                     ))))
                 } else {
                     Err(RPCError::ErrorResponse(
@@ -934,8 +940,10 @@ mod tests {
     use fixed_bytes::FixedBytesExtended;
     use types::{
         BeaconBlock, BeaconBlockAltair, BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader,
-        DataColumnsByRootIdentifier, EmptyBlock, Epoch, FullPayload, KzgCommitment, KzgProof,
-        SignedBeaconBlockHeader, Slot, Spec,
+        DataColumnsByRootIdentifier, EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas,
+        ExecutionPayloadEnvelopePq, FullPayload, KzgCommitment, KzgProof, MainnetEthSpec,
+        SignedBeaconBlockHeader, SignedExecutionPayloadEnvelopeGloas,
+        SignedExecutionPayloadEnvelopePq, Slot, Spec, XmssSignature,
         data::{BlobIdentifier, Cell},
     };
     use types::{BlobSidecar, DataColumnSidecarFulu};
@@ -1856,6 +1864,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Each payload envelope response must be the envelope variant that the context bytes select.
+    #[test]
+    fn test_payload_envelope_responses_decode_by_fork() {
+        let gloas_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Gloas(
+            SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas::empty(),
+                signature: Signature::empty(),
+            },
+        ));
+        let pq_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Pq(
+            SignedExecutionPayloadEnvelopePq {
+                message: ExecutionPayloadEnvelopePq::empty(),
+                signature: XmssSignature::empty(),
+            },
+        ));
+
+        for (fork, envelope, other_envelope) in [
+            (ForkName::Gloas, &gloas_envelope, &pq_envelope),
+            (ForkName::Heze, &gloas_envelope, &pq_envelope),
+            (ForkName::Pq, &pq_envelope, &gloas_envelope),
+        ] {
+            let chain_spec = fork.make_genesis_spec(Spec::default_spec());
+            for (protocol, response, other_response) in [
+                (
+                    SupportedProtocol::PayloadEnvelopesByRangeV1,
+                    RpcSuccessResponse::PayloadEnvelopesByRange(envelope.clone()),
+                    RpcSuccessResponse::PayloadEnvelopesByRange(other_envelope.clone()),
+                ),
+                (
+                    SupportedProtocol::PayloadEnvelopesByRootV1,
+                    RpcSuccessResponse::PayloadEnvelopesByRoot(envelope.clone()),
+                    RpcSuccessResponse::PayloadEnvelopesByRoot(other_envelope.clone()),
+                ),
+            ] {
+                assert_eq!(
+                    encode_then_decode_response(
+                        protocol,
+                        RpcResponse::Success(response.clone()),
+                        fork,
+                        &chain_spec,
+                    ),
+                    Ok(Some(response)),
+                    "{protocol:?} must round-trip a {fork} envelope"
+                );
+                assert!(
+                    encode_then_decode_response(
+                        protocol,
+                        RpcResponse::Success(other_response),
+                        fork,
+                        &chain_spec,
+                    )
+                    .is_err(),
+                    "{protocol:?} must not decode the envelope variant of another fork at {fork}"
+                );
+            }
+        }
+    }
+
+    // The limits of a payload envelope response cover the envelopes of all forks so far.
+    #[test]
+    fn test_payload_envelope_limits_by_fork() {
+        // The limits are those of the mainnet preset, whatever the preset of the tests.
+        let gloas_min = SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::min_size();
+        let gloas_max = SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::max_size();
+        let pq_min = SignedExecutionPayloadEnvelopePq::<MainnetEthSpec>::min_size();
+        let pq_max = SignedExecutionPayloadEnvelopePq::<MainnetEthSpec>::max_size();
+        assert!(gloas_min < pq_min);
+        assert!(gloas_max < pq_max);
+
+        for fork in [ForkName::Gloas, ForkName::Heze] {
+            let limits = rpc_payload_limits(fork);
+            assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+            assert!(!limits.is_out_of_bounds(gloas_max, usize::MAX));
+            assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+            assert!(limits.is_out_of_bounds(gloas_max + 1, usize::MAX));
+        }
+
+        let limits = rpc_payload_limits(ForkName::Pq);
+        assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+        assert!(!limits.is_out_of_bounds(pq_max, usize::MAX));
+        assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+        assert!(limits.is_out_of_bounds(pq_max + 1, usize::MAX));
     }
 
     // Test RPCResponse encoding/decoding for V2 messages

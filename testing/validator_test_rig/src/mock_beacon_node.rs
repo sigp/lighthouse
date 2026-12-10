@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::info;
 use types::{
-    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName, Hash256,
-    PayloadAttestationData, PayloadAttestationMessage, SignedBlindedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncDuty,
+    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName,
+    ForkVersionDecode, Hash256, PayloadAttestationData, PayloadAttestationMessage,
+    SignedBlindedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot,
+    SyncCommitteeContribution, SyncCommitteeMessage, SyncDuty,
 };
 
 pub struct MockBeaconNode<E: EthSpec> {
@@ -392,12 +392,18 @@ impl<E: EthSpec> MockBeaconNode<E> {
         .unwrap();
 
         let ssz_bytes = envelope.as_ssz_bytes();
+        // The client decodes the variant that the consensus version names.
+        let consensus_version = match envelope {
+            ExecutionPayloadEnvelope::Gloas(_) => ForkName::Gloas,
+            ExecutionPayloadEnvelope::Pq(_) => ForkName::Pq,
+        };
 
         self.server
             .mock("GET", Matcher::Regex(path_pattern.to_string()))
             .match_header("accept", "application/octet-stream")
             .with_status(200)
             .with_header("content-type", "application/octet-stream")
+            .with_header(CONSENSUS_VERSION_HEADER, &consensus_version.to_string())
             .with_body(ssz_bytes)
             .create()
     }
@@ -601,8 +607,12 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(body)
-                    .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
+                // The mock only matches requests whose consensus version is Gloas.
+                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    body,
+                    ForkName::Gloas,
+                )
+                .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
                 execution_payload_envelope.lock().unwrap().push(envelope);
                 vec![]
             })
@@ -617,7 +627,12 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let contents = SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes(body)
+                // The mock only matches requests whose consensus version is Gloas.
+                let contents =
+                    SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes_for_fork(
+                        body,
+                        ForkName::Gloas,
+                    )
                     .expect(
                         "Failed to deserialize SignedExecutionPayloadEnvelopeContents from SSZ",
                     );

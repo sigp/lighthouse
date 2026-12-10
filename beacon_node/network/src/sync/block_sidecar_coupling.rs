@@ -553,8 +553,9 @@ mod tests {
     use tracing::Span;
     use tree_hash::TreeHash;
     use types::{
-        ChainSpec, DataColumnSidecarList, Epoch, ExecutionPayloadEnvelope, ExecutionRequestsGloas,
-        ForkName, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Spec as E,
+        ChainSpec, DataColumnSidecarList, Epoch, ExecutionPayloadEnvelopeGloas,
+        ExecutionRequestsGloas, ForkName, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+        SignedExecutionPayloadEnvelopeGloas, Spec as E,
     };
 
     fn components_id() -> ComponentsByRangeRequestId {
@@ -620,8 +621,8 @@ mod tests {
             .signed_execution_payload_bid()
             .expect("Gloas block should have payload bid")
             .message;
-        let mut envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope::empty(),
+        let mut envelope = SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas::empty(),
             signature: Signature::empty(),
         };
         envelope.message.beacon_block_root = block.canonical_root();
@@ -632,7 +633,7 @@ mod tests {
         envelope.message.payload.block_hash = bid.block_hash;
         envelope.message.payload.prev_randao = bid.prev_randao;
         envelope.message.payload.gas_limit = bid.gas_limit;
-        Arc::new(envelope)
+        Arc::new(envelope.into())
     }
 
     #[allow(clippy::type_complexity)]
@@ -995,7 +996,7 @@ mod tests {
         } = setup_gloas_coupling(1);
 
         let mut bad_envelope = (*blocks[0].2).clone();
-        bad_envelope.message.payload.slot_number += 1;
+        bad_envelope.message_mut().payload_mut().slot_number += 1;
         info.add_payload_envelopes(payloads_req_id, vec![Arc::new(bad_envelope)])
             .unwrap();
 

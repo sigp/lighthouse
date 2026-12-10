@@ -688,9 +688,10 @@ mod data_availability_checker_tests {
     use ssz_types::ProgressiveVariableList;
     use std::time::Duration;
     use types::{
-        Cell, CellBitmap, ExecutionPayloadEnvelope, ExecutionPayloadGloas, ExecutionRequestsGloas,
-        ForkName, PartialDataColumnGloas, PartialDataColumnSidecarGloas,
-        SignedExecutionPayloadEnvelope, Slot, Spec, test_utils::test_unstructured,
+        Cell, CellBitmap, ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas,
+        ExecutionRequestsGloas, ForkName, PartialDataColumnGloas, PartialDataColumnSidecarGloas,
+        SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas, Slot, Spec,
+        test_utils::test_unstructured,
     };
 
     type E = Spec;
@@ -794,16 +795,18 @@ mod data_availability_checker_tests {
     /// `beacon_block_root` and the verification outcome, never the signature or payload.
     fn executed_envelope(block_root: Hash256) -> AvailabilityPendingExecutedEnvelope<E> {
         AvailabilityPendingExecutedEnvelope {
-            envelope: Arc::new(SignedExecutionPayloadEnvelope {
-                message: ExecutionPayloadEnvelope {
-                    payload: ExecutionPayloadGloas::default(),
-                    execution_requests: ExecutionRequestsGloas::default(),
-                    builder_index: 0,
-                    beacon_block_root: block_root,
-                    parent_beacon_block_root: Hash256::random(),
+            envelope: Arc::new(SignedExecutionPayloadEnvelope::Gloas(
+                SignedExecutionPayloadEnvelopeGloas {
+                    message: ExecutionPayloadEnvelopeGloas {
+                        payload: ExecutionPayloadGloas::default(),
+                        execution_requests: ExecutionRequestsGloas::default(),
+                        builder_index: 0,
+                        beacon_block_root: block_root,
+                        parent_beacon_block_root: Hash256::random(),
+                    },
+                    signature: bls::Signature::infinity().expect("infinity sig"),
                 },
-                signature: bls::Signature::infinity().expect("infinity sig"),
-            }),
+            )),
             block_root,
             payload_verification_outcome: PayloadVerificationOutcome {
                 payload_verification_status: PayloadVerificationStatus::Verified,

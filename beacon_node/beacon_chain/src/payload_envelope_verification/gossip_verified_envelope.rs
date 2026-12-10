@@ -9,7 +9,7 @@ use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
     ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelope, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
+    ExecutionPayloadEnvelopeRef, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
@@ -47,11 +47,13 @@ pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
 /// Verify that an execution payload envelope is consistent with its beacon block
 /// and execution bid.
 pub(crate) fn verify_envelope_consistency<E: EthSpec>(
-    envelope: &ExecutionPayloadEnvelope<E>,
+    envelope: ExecutionPayloadEnvelopeRef<'_, E>,
     block: &SignedBeaconBlock<E>,
     execution_bid: &ExecutionPayloadBid<E>,
     latest_finalized_slot: Slot,
 ) -> Result<(), EnvelopeError> {
+    let payload = envelope.payload();
+
     // Check that the envelope's slot isn't from a slot prior
     // to the latest finalized slot.
     if envelope.slot() < latest_finalized_slot {
@@ -69,90 +71,65 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
         });
     }
 
-    if envelope.parent_beacon_block_root != block.parent_root() {
+    if envelope.parent_beacon_block_root() != block.parent_root() {
         return Err(EnvelopeError::ParentBeaconBlockRootMismatch {
             block: block.parent_root(),
-            envelope: envelope.parent_beacon_block_root,
+            envelope: envelope.parent_beacon_block_root(),
         });
     }
 
     // Builder index matches committed bid.
-    if envelope.builder_index != execution_bid.builder_index {
+    if envelope.builder_index() != execution_bid.builder_index {
         return Err(EnvelopeError::BuilderIndexMismatch {
             committed_bid: execution_bid.builder_index,
-            envelope: envelope.builder_index,
+            envelope: envelope.builder_index(),
         });
     }
 
-    if envelope.payload.prev_randao != execution_bid.prev_randao {
+    if payload.prev_randao != execution_bid.prev_randao {
         return Err(EnvelopeError::PrevRandaoMismatch {
             committed_bid: execution_bid.prev_randao,
-            envelope: envelope.payload.prev_randao,
+            envelope: payload.prev_randao,
         });
     }
 
-    if envelope.payload.gas_limit != execution_bid.gas_limit {
+    if payload.gas_limit != execution_bid.gas_limit {
         return Err(EnvelopeError::GasLimitMismatch {
             committed_bid: execution_bid.gas_limit,
-            envelope: envelope.payload.gas_limit,
+            envelope: payload.gas_limit,
         });
     }
 
     // The block hash should match the block hash of the execution bid.
-    if envelope.payload.block_hash != execution_bid.block_hash {
+    if payload.block_hash != execution_bid.block_hash {
         return Err(EnvelopeError::BlockHashMismatch {
             committed_bid: execution_bid.block_hash,
-            envelope: envelope.payload.block_hash,
+            envelope: payload.block_hash,
         });
     }
 
-    let requests = &envelope.execution_requests;
-    if requests.withdrawals.len() > E::max_withdrawal_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "withdrawal_requests",
-            length: requests.withdrawals.len(),
-            max: E::max_withdrawal_requests_per_payload(),
-        });
+    for (kind, length, max) in execution_request_list_bounds(envelope) {
+        if length > max {
+            return Err(EnvelopeError::OperationListTooLong { kind, length, max });
+        }
     }
-    if requests.consolidations.len() > E::max_consolidation_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "consolidation_requests",
-            length: requests.consolidations.len(),
-            max: E::max_consolidation_requests_per_payload(),
-        });
-    }
-    if requests.builder_deposits.len() > E::max_builder_deposit_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "builder_deposit_requests",
-            length: requests.builder_deposits.len(),
-            max: E::max_builder_deposit_requests_per_payload(),
-        });
-    }
-    if requests.builder_exits.len() > E::max_builder_exit_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "builder_exit_requests",
-            length: requests.builder_exits.len(),
-            max: E::max_builder_exit_requests_per_payload(),
-        });
-    }
-    if envelope.payload.withdrawals.len() > E::max_withdrawals_per_payload() {
+    if payload.withdrawals.len() > E::max_withdrawals_per_payload() {
         return Err(EnvelopeError::OperationListTooLong {
             kind: "withdrawals",
-            length: envelope.payload.withdrawals.len(),
+            length: payload.withdrawals.len(),
             max: E::max_withdrawals_per_payload(),
         });
     }
 
     // For a valid block, `bid.parent_block_hash` equals the state's `latest_block_hash`.
-    if envelope.payload.parent_hash != execution_bid.parent_block_hash {
+    if payload.parent_hash != execution_bid.parent_block_hash {
         return Err(EnvelopeError::ParentHashMismatch {
             committed_bid: execution_bid.parent_block_hash,
-            envelope: envelope.payload.parent_hash,
+            envelope: payload.parent_hash,
         });
     }
 
-    if let Some(index) = envelope
-        .payload
+    if let Some(index) = payload
         .transactions
         .iter()
         .position(|transaction| transaction.is_empty())
@@ -162,7 +139,7 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
 
     // The SSZ root of the envelope's execution requests must match the committed bid, per
     // `verify_execution_payload_envelope` in the spec.
-    let execution_requests_root = requests.tree_hash_root();
+    let execution_requests_root = envelope.execution_requests_root();
     if execution_requests_root != execution_bid.execution_requests_root {
         return Err(EnvelopeError::ExecutionRequestsRootMismatch {
             committed_bid: execution_bid.execution_requests_root,
@@ -173,9 +150,87 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     Ok(())
 }
 
+/// The kind, length and maximum length of each bounded list of the envelope's execution requests.
+fn execution_request_list_bounds<E: EthSpec>(
+    envelope: ExecutionPayloadEnvelopeRef<'_, E>,
+) -> Vec<(&'static str, usize, usize)> {
+    match envelope {
+        ExecutionPayloadEnvelopeRef::Gloas(envelope) => {
+            let requests = &envelope.execution_requests;
+            vec![
+                (
+                    "withdrawal_requests",
+                    requests.withdrawals.len(),
+                    E::max_withdrawal_requests_per_payload(),
+                ),
+                (
+                    "consolidation_requests",
+                    requests.consolidations.len(),
+                    E::max_consolidation_requests_per_payload(),
+                ),
+                (
+                    "builder_deposit_requests",
+                    requests.builder_deposits.len(),
+                    E::max_builder_deposit_requests_per_payload(),
+                ),
+                (
+                    "builder_exit_requests",
+                    requests.builder_exits.len(),
+                    E::max_builder_exit_requests_per_payload(),
+                ),
+            ]
+        }
+        ExecutionPayloadEnvelopeRef::Pq(envelope) => {
+            let requests = &envelope.execution_requests;
+            vec![
+                (
+                    "withdrawal_requests",
+                    requests.withdrawals.len(),
+                    E::max_withdrawal_requests_per_payload(),
+                ),
+                (
+                    "consolidation_requests",
+                    requests.consolidations.len(),
+                    E::max_consolidation_requests_per_payload(),
+                ),
+                (
+                    "builder_deposit_requests",
+                    requests.builder_deposits.len(),
+                    E::max_builder_deposit_requests_per_payload(),
+                ),
+                (
+                    "builder_exit_requests",
+                    requests.builder_exits.len(),
+                    E::max_builder_exit_requests_per_payload(),
+                ),
+                (
+                    "validator_pq_registration_requests",
+                    requests.validator_pq_registrations.len(),
+                    E::max_validator_pq_registration_requests_per_payload(),
+                ),
+                (
+                    "builder_pq_registration_requests",
+                    requests.builder_pq_registrations.len(),
+                    E::max_builder_pq_registration_requests_per_payload(),
+                ),
+                (
+                    "voluntary_exit_requests",
+                    requests.voluntary_exits.len(),
+                    E::max_voluntary_exit_requests_per_payload(),
+                ),
+                (
+                    "validator_preregistration_requests",
+                    requests.validator_preregistrations.len(),
+                    E::max_validator_preregistration_requests_per_payload(),
+                ),
+            ]
+        }
+    }
+}
+
 /// Spec: the transaction count bound of `validate_execution_payload_envelope_gossip`.
 fn verify_payload_transaction_count<T: BeaconChainTypes>(
-    envelope: &ExecutionPayloadEnvelope<T::EthSpec>,
+    envelope: ExecutionPayloadEnvelopeRef<'_, T::EthSpec>,
     block: &SignedBeaconBlock<T::EthSpec>,
     execution_bid: &ExecutionPayloadBid<T::EthSpec>,
     ctx: &GossipVerificationContext<'_, T>,
@@ -184,7 +239,7 @@ fn verify_payload_transaction_count<T: BeaconChainTypes>(
     let max = max_gas_limit
         .checked_div(ctx.spec.min_transaction_gas)
         .ok_or_else(|| EnvelopeError::InternalError("min_transaction_gas is zero".into()))?;
-    let count = envelope.payload.transactions.len();
+    let count = envelope.payload().transactions.len();
     if count as u64 > max {
         return Err(EnvelopeError::TooManyTransactions { count, max });
     }
@@ -251,7 +306,7 @@ fn load_parent_payload_gas_limit<T: BeaconChainTypes>(
         Some((block_root, true)) => Ok(ctx
             .store
             .get_payload_envelope_summary(&block_root)?
-            .map(|summary| summary.payload_header.gas_limit)),
+            .map(|summary| summary.payload_header().gas_limit)),
         Some((block_root, false)) => {
             Ok(ctx.store.get_blinded_block(&block_root)?.and_then(|block| {
                 block
@@ -269,7 +324,7 @@ fn load_parent_payload_gas_limit<T: BeaconChainTypes>(
 
 /// Spec: `payload.timestamp == compute_time_at_slot(state.genesis_time, block.slot)`.
 fn verify_payload_timestamp<T: BeaconChainTypes>(
-    envelope: &ExecutionPayloadEnvelope<T::EthSpec>,
+    envelope: ExecutionPayloadEnvelopeRef<'_, T::EthSpec>,
     block_slot: Slot,
     ctx: &GossipVerificationContext<'_, T>,
 ) -> Result<(), EnvelopeError> {
@@ -281,10 +336,10 @@ fn verify_payload_timestamp<T: BeaconChainTypes>(
         .and_then(|ms| ms.safe_div(1000))
         .and_then(|secs| ctx.genesis_time.safe_add(secs))
         .map_err(|e| EnvelopeError::InternalError(format!("timestamp overflow: {e:?}")))?;
-    if envelope.payload.timestamp != expected {
+    if envelope.payload().timestamp != expected {
         return Err(EnvelopeError::IncorrectTimestamp {
             expected,
-            envelope: envelope.payload.timestamp,
+            envelope: envelope.payload().timestamp,
         });
     }
     Ok(())
@@ -292,11 +347,11 @@ fn verify_payload_timestamp<T: BeaconChainTypes>(
 
 /// Spec: the payload's withdrawals match `payload_expected_withdrawals` of the block's post-state.
 fn verify_payload_withdrawals<E: EthSpec>(
-    envelope: &ExecutionPayloadEnvelope<E>,
+    envelope: ExecutionPayloadEnvelopeRef<'_, E>,
     snapshot: &EnvelopeProcessingSnapshot<E>,
 ) -> Result<(), EnvelopeError> {
     let expected_withdrawals = snapshot.pre_state.payload_expected_withdrawals()?;
-    let withdrawals = &envelope.payload.withdrawals;
+    let withdrawals = &envelope.payload().withdrawals;
     if withdrawals.len() != expected_withdrawals.len()
         || !withdrawals.iter().eq(expected_withdrawals.iter())
     {
@@ -323,9 +378,9 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         signed_envelope: Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>,
         ctx: &GossipVerificationContext<'_, T>,
     ) -> Result<Self, EnvelopeError> {
-        let envelope = &signed_envelope.message;
-        let beacon_block_root = envelope.beacon_block_root;
-        let builder_index = envelope.builder_index;
+        let envelope = signed_envelope.message();
+        let beacon_block_root = envelope.beacon_block_root();
+        let builder_index = envelope.builder_index();
 
         // Check that we've seen the beacon block for this envelope and that it passes validation.
         // TODO(EIP-7732): We might need some type of status table in order to differentiate between:
@@ -404,6 +459,14 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             .current_epoch_shuffling_id
             .shuffling_decision_block;
 
+        // A Pq envelope carries an XMSS signature, which this function does not verify.
+        let SignedExecutionPayloadEnvelope::Gloas(signed_envelope_gloas) = signed_envelope.as_ref()
+        else {
+            return Err(EnvelopeError::PqNotImplemented(
+                "Pq envelope signature verification".to_owned(),
+            ));
+        };
+
         let (signature_is_valid, opt_snapshot) = if builder_index == BUILDER_INDEX_SELF_BUILD {
             // Fast path: self-built envelopes can be verified without loading the state.
             let mut opt_snapshot = None;
@@ -444,7 +507,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 .ok_or_else(|| EnvelopeError::UnknownValidator {
                     proposer_index: block.message().proposer_index(),
                 })?;
-            let is_valid = signed_envelope.verify_signature(
+            let is_valid = signed_envelope_gloas.verify_signature(
                 &pubkey,
                 &fork,
                 ctx.genesis_validators_root,
@@ -460,7 +523,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 ctx.store,
             )?;
             let is_valid =
-                signed_envelope.verify_signature_with_state(&snapshot.pre_state, ctx.spec)?;
+                signed_envelope_gloas.verify_signature_with_state(&snapshot.pre_state, ctx.spec)?;
             (is_valid, Some(Box::new(snapshot)))
         };
 
@@ -502,7 +565,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         }
 
         if !envelope_already_seen {
-            let payload = &gossip_verified_envelope.signed_envelope.message.payload;
+            let payload = gossip_verified_envelope.signed_envelope.payload();
             ctx.observed_execution_payloads
                 .insert(payload.block_hash, payload.gas_limit);
 
@@ -576,7 +639,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .spawn_blocking_handle(
                 move || {
                     let slot = envelope.slot();
-                    let beacon_block_root = envelope.message.beacon_block_root;
+                    let beacon_block_root = envelope.beacon_block_root();
 
                     let ctx = chain.payload_envelope_gossip_verification_context(source);
                     match GossipVerifiedEnvelope::new(envelope, &ctx) {
@@ -618,7 +681,7 @@ mod tests {
     use types::{
         Address, BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, BuilderDepositRequest,
         BuilderExitRequest, ConsolidationRequest, Eth1Data, EthSpec, ExecutionBlockHash,
-        ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionPayloadGloas,
+        ExecutionPayloadBid, ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas,
         ExecutionRequestsGloas, Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
         Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
     };
@@ -633,8 +696,8 @@ mod tests {
         slot: Slot,
         builder_index: u64,
         block_hash: ExecutionBlockHash,
-    ) -> ExecutionPayloadEnvelope<E> {
-        ExecutionPayloadEnvelope {
+    ) -> ExecutionPayloadEnvelopeGloas<E> {
+        ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash,
                 slot_number: slot,
@@ -697,7 +760,10 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
-        assert!(verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok());
+        assert!(
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -711,8 +777,12 @@ mod tests {
         let bid = make_bid(builder_index, block_hash);
         let latest_finalized_slot = Slot::new(10);
 
-        let result =
-            verify_envelope_consistency::<E>(&envelope, &block, &bid, latest_finalized_slot);
+        let result = verify_envelope_consistency::<E>(
+            (&envelope).into(),
+            &block,
+            &bid,
+            latest_finalized_slot,
+        );
         assert!(matches!(
             result,
             Err(EnvelopeError::PriorToFinalization { .. })
@@ -728,7 +798,8 @@ mod tests {
         let block = make_block(Slot::new(20));
         let bid = make_bid(builder_index, block_hash);
 
-        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
+        let result =
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0));
         assert!(matches!(result, Err(EnvelopeError::SlotMismatch { .. })));
     }
 
@@ -741,7 +812,8 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(2, block_hash);
 
-        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
+        let result =
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::BuilderIndexMismatch { .. })
@@ -761,7 +833,8 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
-        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
+        let result =
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::ParentBeaconBlockRootMismatch { .. })
@@ -777,7 +850,8 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, ExecutionBlockHash::repeat_byte(0xff));
 
-        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
+        let result =
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::BlockHashMismatch { .. })
@@ -803,7 +877,10 @@ mod tests {
         let max = E::max_withdrawals_per_payload();
         envelope.payload.withdrawals =
             ProgressiveVariableList::new(vec![withdrawal.clone(); max]).unwrap();
-        assert!(verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok());
+        assert!(
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0))
+                .is_ok()
+        );
 
         assert!(
             ProgressiveVariableList::<Withdrawal, <E as EthSpec>::MaxWithdrawalsPerPayload>::new(
@@ -833,7 +910,8 @@ mod tests {
             ..ExecutionPayloadBid::default()
         };
         assert!(
-            verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok(),
+            verify_envelope_consistency::<E>((&envelope).into(), &block, &bid, Slot::new(0))
+                .is_ok(),
             "{kind} at max should be accepted"
         );
 

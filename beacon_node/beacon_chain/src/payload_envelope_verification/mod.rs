@@ -30,7 +30,7 @@ use strum::AsRefStr;
 use tracing::{instrument, warn};
 use types::{
     BeaconState, BeaconStateError, BuilderIndex, DataColumnSidecarList, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelope, Hash256, SignedExecutionPayloadBid,
+    ExecutionBlockHash, ExecutionPayloadEnvelopeRef, Hash256, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, Slot,
 };
 
@@ -105,7 +105,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
             if num_provided_columns != filtered_columns.len() {
                 warn!(
                     message = "More columns provided than expected",
-                    envelope = %envelope.message.payload.block_hash,
+                    envelope = %envelope.block_hash(),
                     num_provided_columns = %num_provided_columns,
                     columns_expected = %columns_expected,
                 );
@@ -120,7 +120,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
         } else {
             warn!(
                 message = "Custody columns provided for envelope that does not require them",
-                envelope = %envelope.message.payload.block_hash,
+                envelope = %envelope.block_hash(),
             );
             Ok(Self {
                 envelope,
@@ -133,8 +133,8 @@ impl<E: EthSpec> AvailableEnvelope<E> {
         &self.envelope
     }
 
-    pub fn message(&self) -> &ExecutionPayloadEnvelope<E> {
-        &self.envelope.message
+    pub fn message(&self) -> ExecutionPayloadEnvelopeRef<'_, E> {
+        self.envelope.message()
     }
 
     #[allow(clippy::type_complexity)]
@@ -297,6 +297,8 @@ pub enum EnvelopeError {
     BlockRootNotInForkChoice(Hash256),
     /// An internal error occurred while importing the envelope (e.g. updating fork choice).
     InternalError(String),
+    /// The envelope is a Pq envelope, and the named part of its verification is not implemented.
+    PqNotImplemented(String),
 }
 
 impl std::fmt::Display for EnvelopeError {
@@ -333,7 +335,8 @@ impl EnvelopeError {
             | EnvelopeError::BeaconChainError(_)
             | EnvelopeError::BeaconStateError(_)
             | EnvelopeError::BlockRootNotInForkChoice(_)
-            | EnvelopeError::InternalError(_) => false,
+            | EnvelopeError::InternalError(_)
+            | EnvelopeError::PqNotImplemented(_) => false,
         }
     }
 }
@@ -391,6 +394,9 @@ impl From<EnvelopeProcessingError> for EnvelopeError {
                 committed_bid,
                 envelope,
             },
+            EnvelopeProcessingError::PqNotImplemented => EnvelopeError::PqNotImplemented(
+                "Pq envelope signature verification in envelope processing".to_owned(),
+            ),
             e => EnvelopeError::EnvelopeProcessingError(e),
         }
     }
@@ -430,10 +436,22 @@ pub(crate) fn load_snapshot_from_state_root<T: BeaconChainTypes>(
 /// The versioned hashes are derived from the bid's `blob_kzg_commitments` (inside the
 /// proposer-signed block), so a subsequent `perform_optimistic_sync_verifications` binds the
 /// payload's blob transactions to the committed commitments.
+///
+/// Returns `EnvelopeError::PqNotImplemented` for a Pq envelope: no `NewPayloadRequest` carries
+/// the Pq execution requests.
 pub fn build_new_payload_request<'a, E: EthSpec>(
     envelope: &'a SignedExecutionPayloadEnvelope<E>,
     block: &'a types::SignedBeaconBlock<E>,
 ) -> Result<execution_layer::NewPayloadRequest<'a, E>, EnvelopeError> {
+    let envelope = match envelope {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => &envelope.message,
+        SignedExecutionPayloadEnvelope::Pq(_) => {
+            return Err(EnvelopeError::PqNotImplemented(
+                "new payload request for a Pq envelope".to_owned(),
+            ));
+        }
+    };
+
     let bid = &block
         .message()
         .body()
@@ -449,10 +467,10 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
 
     Ok(execution_layer::NewPayloadRequest::Gloas(
         execution_layer::NewPayloadRequestGloas {
-            execution_payload: &envelope.message.payload,
+            execution_payload: &envelope.payload,
             versioned_hashes,
-            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
-            execution_requests: &envelope.message.execution_requests,
+            parent_beacon_block_root: envelope.parent_beacon_block_root,
+            execution_requests: &envelope.execution_requests,
         },
     ))
 }
@@ -480,10 +498,11 @@ mod payload_hash_tests {
     use ssz_types::ProgressiveVariableList;
     use std::marker::PhantomData;
     use types::{
-        BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, Eth1Data, ExecutionPayloadEnvelope,
-        ExecutionPayloadGloas, ExecutionPayloadRef, ExecutionRequestsGloas, ExecutionRequestsRef,
-        Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
-        SignedExecutionPayloadEnvelope, Slot, Spec, SyncAggregate,
+        BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, Eth1Data,
+        ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas, ExecutionPayloadRef,
+        ExecutionRequestsGloas, ExecutionRequestsRef, Graffiti, Hash256, SignedBeaconBlock,
+        SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+        SignedExecutionPayloadEnvelopeGloas, Slot, Spec, SyncAggregate,
     };
 
     type E = Spec;
@@ -519,7 +538,7 @@ mod payload_hash_tests {
     }
 
     /// Envelope whose payload's `block_hash` is the genuinely recomputed execution block hash.
-    fn make_consistent_envelope(slot: Slot) -> SignedExecutionPayloadEnvelope<E> {
+    fn make_consistent_envelope(slot: Slot) -> SignedExecutionPayloadEnvelopeGloas<E> {
         let mut payload = ExecutionPayloadGloas::<E> {
             slot_number: slot,
             ..ExecutionPayloadGloas::default()
@@ -533,8 +552,8 @@ mod payload_hash_tests {
         );
         payload.block_hash = block_hash;
 
-        SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: requests,
                 builder_index: 0,
@@ -549,7 +568,7 @@ mod payload_hash_tests {
     fn accepts_payload_with_correct_block_hash() {
         let slot = Slot::new(10);
         let block = make_block(slot);
-        let envelope = make_consistent_envelope(slot);
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(make_consistent_envelope(slot));
         assert!(verify_envelope_payload_hash::<E>(&envelope, &block).is_ok());
     }
 
@@ -560,6 +579,7 @@ mod payload_hash_tests {
         let mut envelope = make_consistent_envelope(slot);
         // Tamper a field that only the hash recompute can catch.
         envelope.message.payload.timestamp += 1;
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(envelope);
         assert!(verify_envelope_payload_hash::<E>(&envelope, &block).is_err());
     }
 }

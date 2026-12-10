@@ -18,7 +18,9 @@ use types::execution::{
     ExecutionProof, ExecutionProofEnvelope, NewPayloadRequest, PublicInput,
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
-use types::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+};
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub chain: &'a Arc<BeaconChain<T>>,
@@ -242,8 +244,17 @@ fn get_execution_proof<T: BeaconChainTypes>(
         .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,
-        })?
-        .message;
+        })?;
+    // The `NewPayloadRequest` container holds Gloas execution requests, which are not those of
+    // a Pq envelope.
+    let SignedExecutionPayloadEnvelope::Gloas(payload_envelope) = payload_envelope else {
+        return Err(Error::BeaconChainError(Box::new(
+            BeaconChainError::PqNotImplemented(
+                "execution proof of the payload of a Pq envelope".to_owned(),
+            ),
+        )));
+    };
+    let payload_envelope = payload_envelope.message;
 
     // Commitments live on the bid, not the envelope.
     let bid = load_gloas_payload_bid(block_root, chain)

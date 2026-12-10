@@ -61,7 +61,7 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
-    let envelope = ExecutionPayloadEnvelope::<E>::empty();
+    let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
         envelope,
@@ -85,6 +85,57 @@ fn check_limits<E: EthSpec>() {
     );
 
     // Gloas deliberately removed the Electra deposit-request limit.
+    let mut envelope = envelope;
+    envelope.execution_requests.deposits = ProgressiveVariableList::new(vec![
+        test_arbitrary_instance(); E::max_deposit_requests_per_payload() + 1
+    ])
+    .unwrap();
+    assert!(round_trip(&envelope).is_ok());
+
+    let envelope = ExecutionPayloadEnvelopePq::<E>::empty();
+    check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
+    check!(
+        envelope,
+        execution_requests.withdrawals,
+        E::MaxWithdrawalRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.consolidations,
+        E::MaxConsolidationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_deposits,
+        E::MaxBuilderDepositRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_exits,
+        E::MaxBuilderExitRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.validator_pq_registrations,
+        E::MaxValidatorPqRegistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_pq_registrations,
+        E::MaxBuilderPqRegistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.voluntary_exits,
+        E::MaxVoluntaryExitRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.validator_preregistrations,
+        E::MaxValidatorPreregistrationRequestsPerPayload
+    );
+
+    // As in Gloas, deposit requests have no limit.
     let mut envelope = envelope;
     envelope.execution_requests.deposits = ProgressiveVariableList::new(vec![
         test_arbitrary_instance(); E::max_deposit_requests_per_payload() + 1

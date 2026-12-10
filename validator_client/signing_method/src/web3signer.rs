@@ -99,7 +99,7 @@ pub enum Web3SignerObject<'a, E: EthSpec, Payload: AbstractExecPayload<E>> {
     SyncAggregatorSelectionData(&'a SyncAggregatorSelectionData),
     ContributionAndProof(&'a ContributionAndProof<E>),
     ValidatorRegistration(&'a ValidatorRegistrationData),
-    ExecutionPayloadEnvelope(VersionedForkData<'a, ExecutionPayloadEnvelope<E>>),
+    ExecutionPayloadEnvelope(VersionedForkData<'a, ExecutionPayloadEnvelopeGloas<E>>),
     PayloadAttestationMessage(VersionedForkData<'a, PayloadAttestationData>),
     ProposerPreferences(VersionedForkData<'a, ProposerPreferences>),
     BuilderRequestAuth(VersionedForkData<'a, RequestAuth>),
@@ -161,7 +161,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> Web3SignerObject<'a, E, Pa
         }
     }
 
-    pub fn execution_payload_envelope(envelope: &'a ExecutionPayloadEnvelope<E>) -> Self {
+    pub fn execution_payload_envelope(envelope: &'a ExecutionPayloadEnvelopeGloas<E>) -> Self {
         Web3SignerObject::ExecutionPayloadEnvelope(VersionedForkData::gloas(envelope))
     }
 
@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn execution_payload_envelope_request_shape() {
-        let envelope = ExecutionPayloadEnvelope::<E>::empty();
+        let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
         let value = serialize(
             MessageType::ExecutionPayloadEnvelope,
             Some(dummy_fork_info()),

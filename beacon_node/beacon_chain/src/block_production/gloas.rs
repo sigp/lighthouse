@@ -31,9 +31,10 @@ use types::{
     BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyPq, BeaconBlockGloas,
     BeaconBlockHeze, BeaconBlockPq, BeaconState, BeaconStateError, BlobsList, BuilderIndex,
     Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
-    ExecutionRequestsGloas, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
-    PayloadAttestation, ProposerSlashing, RelativeEpoch, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    ExecutionPayloadEnvelopeGloas, ExecutionRequestsGloas, FullPayload, Graffiti, Hash256,
+    IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
+    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas,
     SignedExecutionPayloadEnvelopeSummary, SignedProposerPreferences, SignedVoluntaryExit, Slot,
     SyncAggregate, Uint256, Withdrawal, Withdrawals,
 };
@@ -196,10 +197,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // Extract the parent's execution requests from the envelope (if building on full).
         let parent_execution_requests = if should_build_on_full {
-            parent_envelope
-                .as_ref()
-                .map(|summary| summary.execution_requests.clone())
-                .ok_or(BlockProductionError::MissingParentExecutionPayload)?
+            match parent_envelope.as_deref() {
+                Some(SignedExecutionPayloadEnvelopeSummary::Gloas(summary)) => {
+                    summary.execution_requests.clone()
+                }
+                // The block body holds Gloas execution requests, which are not those of a Pq
+                // envelope.
+                Some(SignedExecutionPayloadEnvelopeSummary::Pq(_)) => {
+                    return Err(BlockProductionError::PqNotImplemented(
+                        "Pq parent envelope in block production".to_owned(),
+                    ));
+                }
+                None => return Err(BlockProductionError::MissingParentExecutionPayload),
+            }
         } else {
             ExecutionRequestsGloas::default()
         };
@@ -935,7 +945,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let payload_contents = if let Some(payload_data) = payload_data {
             let beacon_block_root = block.tree_hash_root();
             let parent_beacon_block_root = block.parent_root();
-            let execution_payload_envelope = ExecutionPayloadEnvelope {
+            let execution_payload_envelope = ExecutionPayloadEnvelopeGloas {
                 payload: payload_data.payload,
                 execution_requests: payload_data.execution_requests,
                 builder_index: payload_data.builder_index,
@@ -943,10 +953,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 parent_beacon_block_root,
             };
 
-            let signed_envelope = SignedExecutionPayloadEnvelope {
-                message: execution_payload_envelope,
-                signature: Signature::empty(),
-            };
+            let signed_envelope =
+                SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message: execution_payload_envelope,
+                    signature: Signature::empty(),
+                });
 
             // Verify the envelope against the state. This performs no state mutation.
             verify_execution_payload_envelope(
@@ -961,7 +972,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // Cache the envelope for later retrieval by the validator for signing and publishing.
             let envelope_slot = payload_data.slot;
             let (blobs, kzg_proofs) = payload_data.blobs_and_proofs;
-            let envelope = Arc::new(signed_envelope.message);
+            let envelope = Arc::new(signed_envelope.into_message());
             let blobs = Arc::new(blobs);
             self.pending_payload_envelopes
                 .write()
@@ -1238,7 +1249,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             // The parent's exit requests apply to the state before this block's bid is processed,
             // so a bid from a builder the parent payload exits fails `process_execution_payload_bid`.
-            let exit_requested = builder_exit_requested(builder, parent_execution_requests);
+            let exit_requested =
+                builder_exit_requested(builder, &parent_execution_requests.builder_exits);
             if exit_requested {
                 warn!(
                     builder_index,
@@ -1424,6 +1436,13 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
 
     let withdrawals = if is_parent_block_full {
         if let Some(envelope) = parent_envelope {
+            // Applying the registration, preregistration and voluntary exit requests of a Pq
+            // envelope is not implemented.
+            let SignedExecutionPayloadEnvelopeSummary::Gloas(envelope) = envelope.as_ref() else {
+                return Err(BlockProductionError::PqNotImplemented(
+                    "applying the execution requests of a Pq parent envelope".to_owned(),
+                ));
+            };
             let mut withdrawals_state = state.clone();
             apply_parent_execution_payload(
                 &mut withdrawals_state,

@@ -572,65 +572,76 @@ mod tests {
         let block_root = Hash256::repeat_byte(0x11);
         let payload_hash = ExecutionBlockHash::repeat_byte(0x22);
         let slot = Slot::new(42);
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
-                payload: ExecutionPayloadGloas {
-                    block_hash: payload_hash,
-                    slot_number: slot,
-                    ..Default::default()
+        let payload = ExecutionPayloadGloas {
+            block_hash: payload_hash,
+            slot_number: slot,
+            ..Default::default()
+        };
+        let gloas_envelope =
+            SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas {
+                    payload: payload.clone(),
+                    execution_requests: Default::default(),
+                    builder_index: 42,
+                    beacon_block_root: block_root,
+                    parent_beacon_block_root: Hash256::repeat_byte(0x33),
                 },
+                signature: Signature::empty(),
+            });
+        let pq_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+            message: ExecutionPayloadEnvelopePq {
+                payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
-            signature: Signature::empty(),
-        };
+            signature: XmssSignature::empty(),
+        });
 
-        store.put_payload_envelope(&block_root, &envelope).unwrap();
-        let summary = store
-            .get_payload_envelope_summary(&block_root)
-            .unwrap()
-            .expect("summary should exist");
-        assert_eq!(summary.block_hash(), payload_hash);
-        assert_eq!(summary.slot(), slot);
-        assert!(store.get_payload_body(&block_root).unwrap().is_some());
-        assert!(
-            store
-                .get_signed_payload_envelope(&block_root)
-                .unwrap()
-                .is_some()
-        );
-
-        store
-            .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayload(block_root)])
-            .unwrap();
-        assert!(
-            store
+        // The store reads back the variant it was given, whatever the fork of the slot.
+        for envelope in [gloas_envelope, pq_envelope] {
+            store.put_payload_envelope(&block_root, &envelope).unwrap();
+            let summary = store
                 .get_payload_envelope_summary(&block_root)
                 .unwrap()
-                .is_some()
-        );
-        assert!(store.get_payload_body(&block_root).unwrap().is_none());
-        assert!(
-            store
-                .get_signed_payload_envelope(&block_root)
-                .unwrap()
-                .is_none()
-        );
-        assert!(store.payload_envelope_summary_exists(&block_root).unwrap());
+                .expect("summary should exist");
+            assert_eq!(summary.block_hash(), payload_hash);
+            assert_eq!(summary.slot(), slot);
+            assert!(store.get_payload_body(&block_root).unwrap().is_some());
+            assert_eq!(
+                store.get_signed_payload_envelope(&block_root).unwrap(),
+                Some(envelope)
+            );
 
-        store
-            .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayloadWithSummary(
-                block_root,
-            )])
-            .unwrap();
-        assert!(
             store
-                .get_payload_envelope_summary(&block_root)
-                .unwrap()
-                .is_none()
-        );
-        assert!(!store.payload_envelope_summary_exists(&block_root).unwrap());
+                .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayload(block_root)])
+                .unwrap();
+            assert_eq!(
+                store.get_payload_envelope_summary(&block_root).unwrap(),
+                Some(summary)
+            );
+            assert!(store.get_payload_body(&block_root).unwrap().is_none());
+            assert!(
+                store
+                    .get_signed_payload_envelope(&block_root)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.payload_envelope_summary_exists(&block_root).unwrap());
+
+            store
+                .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayloadWithSummary(
+                    block_root,
+                )])
+                .unwrap();
+            assert!(
+                store
+                    .get_payload_envelope_summary(&block_root)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!store.payload_envelope_summary_exists(&block_root).unwrap());
+        }
     }
 }

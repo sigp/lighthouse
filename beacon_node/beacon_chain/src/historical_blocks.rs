@@ -1,6 +1,6 @@
 use crate::block_verification_types::RangeSyncBlock;
 use crate::data_availability_checker::AvailableBlockData;
-use crate::payload_envelope_verification::verify_envelope_payload_hash;
+use crate::payload_envelope_verification::{EnvelopeError, verify_envelope_payload_hash};
 use crate::{BeaconChain, BeaconChainTypes, WhenSlotSkipped, metrics};
 use fixed_bytes::FixedBytesExtended;
 use itertools::Itertools;
@@ -14,7 +14,9 @@ use std::time::Duration;
 use store::{AnchorInfo, DBColumn, DataInfo, Error as StoreError, KeyValueStore, KeyValueStoreOp};
 use strum::IntoStaticStr;
 use tracing::{debug, debug_span, instrument};
-use types::{EthSpec, Hash256, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD};
+use types::{
+    EthSpec, Hash256, SignedExecutionPayloadEnvelope, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
+};
 
 /// Use a longer timeout on the pubkey cache.
 ///
@@ -52,6 +54,9 @@ pub enum HistoricalBlockError {
     },
     /// Internal store error
     StoreError(StoreError),
+    /// The named verification of a Pq payload envelope is not implemented. Do not penalize
+    /// peers.
+    PqNotImplemented(String),
 }
 
 impl From<StoreError> for HistoricalBlockError {
@@ -258,13 +263,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     // sending peer.
                     if self.config.verify_envelope_payload_hash_on_cl {
                         verify_envelope_payload_hash(envelope.envelope(), &block).map_err(|e| {
-                            HistoricalBlockError::InvalidEnvelope {
-                                block_root,
-                                reason: format!("{e:?}"),
+                            match e {
+                                EnvelopeError::PqNotImplemented(what) => {
+                                    HistoricalBlockError::PqNotImplemented(what)
+                                }
+                                e => HistoricalBlockError::InvalidEnvelope {
+                                    block_root,
+                                    reason: format!("{e:?}"),
+                                },
                             }
                         })?;
                     }
-                    if envelope.envelope().message.builder_index == BUILDER_INDEX_SELF_BUILD {
+                    if envelope.envelope().builder_index() == BUILDER_INDEX_SELF_BUILD {
                         envelopes_to_verify.push((
                             block_root,
                             envelope.envelope().clone(),
@@ -372,6 +382,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 },
             )?;
             let fork = self.spec.fork_at_epoch(*epoch);
+            // A Pq envelope carries an XMSS signature, which this function does not verify.
+            let SignedExecutionPayloadEnvelope::Gloas(signed_envelope) = signed_envelope.as_ref()
+            else {
+                return Err(HistoricalBlockError::PqNotImplemented(
+                    "Pq envelope signature verification".to_owned(),
+                ));
+            };
             if !signed_envelope.verify_signature(
                 pubkey,
                 &fork,

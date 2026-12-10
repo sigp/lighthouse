@@ -403,8 +403,16 @@ impl<E: EthSpec> PubsubMessage<E> {
                         )))
                     }
                     GossipKind::ExecutionPayload => {
+                        let fork_name = *fork_context
+                            .get_fork_from_context_bytes(gossip_topic.fork_digest)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Unknown gossipsub fork digest: {:?}",
+                                    gossip_topic.fork_digest
+                                )
+                            })?;
                         let execution_payload_envelope =
-                            SignedExecutionPayloadEnvelope::from_ssz_bytes(data)
+                            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(data, fork_name)
                                 .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::ExecutionPayload(Box::new(
                             execution_payload_envelope,
@@ -699,8 +707,10 @@ mod tests {
     use libp2p::gossipsub::partial_messages::Partial;
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
-        BeaconBlock, ChainSpec, Epoch, EthSpec, ForkName, LightClientFinalityUpdateFulu,
-        LightClientHeaderFulu, LightClientOptimisticUpdateFulu, Slot, Spec, SyncAggregate,
+        BeaconBlock, ChainSpec, Epoch, EthSpec, ExecutionPayloadEnvelopeGloas,
+        ExecutionPayloadEnvelopePq, ForkName, LightClientFinalityUpdateFulu, LightClientHeaderFulu,
+        LightClientOptimisticUpdateFulu, SignedExecutionPayloadEnvelopeGloas,
+        SignedExecutionPayloadEnvelopePq, Slot, Spec, SyncAggregate, XmssSignature,
         data::DataColumnSubnetId,
     };
 
@@ -724,6 +734,50 @@ mod tests {
                 PubsubMessage::decode(&topic_hash, &block.as_ssz_bytes(), &fork_context),
                 Ok(PubsubMessage::BeaconBlock(Arc::new(block))),
                 "gossip must preserve the {fork} block variant"
+            );
+        }
+    }
+
+    #[test]
+    fn execution_payload_envelopes_decode_by_fork() {
+        let gloas_envelope =
+            SignedExecutionPayloadEnvelope::<E>::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas::empty(),
+                signature: Signature::empty(),
+            });
+        let pq_envelope =
+            SignedExecutionPayloadEnvelope::<E>::Pq(SignedExecutionPayloadEnvelopePq {
+                message: ExecutionPayloadEnvelopePq::empty(),
+                signature: XmssSignature::empty(),
+            });
+
+        for (fork, envelope, other_envelope) in [
+            (ForkName::Gloas, &gloas_envelope, &pq_envelope),
+            (ForkName::Heze, &gloas_envelope, &pq_envelope),
+            (ForkName::Pq, &pq_envelope, &gloas_envelope),
+        ] {
+            let spec = fork.make_genesis_spec(E::default_spec());
+            let fork_context = ForkContext::new::<E>(Slot::new(0), Hash256::ZERO, &spec);
+            let topic = GossipTopic::new(
+                GossipKind::ExecutionPayload,
+                GossipEncoding::default(),
+                fork_context.current_fork_digest(),
+            );
+            let topic_hash = TopicHash::from_raw(String::from(topic));
+
+            assert_eq!(
+                PubsubMessage::decode(&topic_hash, &envelope.as_ssz_bytes(), &fork_context),
+                Ok(PubsubMessage::ExecutionPayload(Box::new(envelope.clone()))),
+                "gossip must decode the {fork} envelope variant"
+            );
+            assert!(
+                PubsubMessage::<E>::decode(
+                    &topic_hash,
+                    &other_envelope.as_ssz_bytes(),
+                    &fork_context
+                )
+                .is_err(),
+                "gossip must not decode the envelope variant of another fork at {fork}"
             );
         }
     }

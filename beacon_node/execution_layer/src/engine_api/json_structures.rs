@@ -7,8 +7,8 @@ use strum::EnumString;
 use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
-    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ProgressiveTransactions,
-    RequestType,
+    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsPq,
+    ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -646,7 +646,8 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
 /// Parse an EIP-7685 `JsonExecutionRequests` list using the request types for the fork.
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
-/// Builder requests are only valid from Gloas onwards.
+/// Builder requests are only valid from Gloas onwards. The registration, preregistration and
+/// voluntary exit requests are only valid in Pq.
 fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
@@ -657,7 +658,9 @@ fn parse_execution_requests<E: EthSpec>(
         })
     }
 
-    let mut requests = if fork_name.gloas_enabled() {
+    let mut requests = if fork_name.pq_enabled() {
+        ExecutionRequests::Pq(ExecutionRequestsPq::<E>::default())
+    } else if fork_name.gloas_enabled() {
         ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
     } else {
         ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default())
@@ -700,6 +703,13 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::BuilderDeposit | RequestType::BuilderExit => {
                     return Err(RequestsError::VariantMismatch);
                 }
+                // The prefixes of the requests that are new in Pq are not valid before it.
+                RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration
+                | RequestType::ValidatorPreregistration
+                | RequestType::VoluntaryExit => {
+                    return Err(RequestsError::InvalidPrefix(*prefix_byte));
+                }
             },
             ExecutionRequests::Gloas(requests) => match current_prefix {
                 RequestType::Deposit => {
@@ -717,6 +727,42 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::BuilderExit => {
                     requests.builder_exits = decode(request_bytes, current_prefix)?;
                 }
+                // The prefixes of the requests that are new in Pq are not valid before it.
+                RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration
+                | RequestType::ValidatorPreregistration
+                | RequestType::VoluntaryExit => {
+                    return Err(RequestsError::InvalidPrefix(*prefix_byte));
+                }
+            },
+            ExecutionRequests::Pq(requests) => match current_prefix {
+                RequestType::Deposit => {
+                    requests.deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::Withdrawal => {
+                    requests.withdrawals = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::Consolidation => {
+                    requests.consolidations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderExit => {
+                    requests.builder_exits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::ValidatorPqRegistration => {
+                    requests.validator_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderPqRegistration => {
+                    requests.builder_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::ValidatorPreregistration => {
+                    requests.validator_preregistrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::VoluntaryExit => {
+                    requests.voluntary_exits = decode(request_bytes, current_prefix)?;
+                }
             },
         }
     }
@@ -730,7 +776,9 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsElectra<E> 
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Electra)? {
             ExecutionRequests::Electra(requests) => Ok(requests),
-            ExecutionRequests::Gloas(_) => Err(RequestsError::VariantMismatch),
+            ExecutionRequests::Gloas(_) | ExecutionRequests::Pq(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
         }
     }
 }
@@ -741,7 +789,22 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsGloas<E> {
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Gloas)? {
             ExecutionRequests::Gloas(requests) => Ok(requests),
-            ExecutionRequests::Electra(_) => Err(RequestsError::VariantMismatch),
+            ExecutionRequests::Electra(_) | ExecutionRequests::Pq(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsPq<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::Pq)? {
+            ExecutionRequests::Pq(requests) => Ok(requests),
+            ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
         }
     }
 }
@@ -1487,8 +1550,9 @@ mod tests {
     use bls::{PublicKeyBytes, SignatureBytes};
     use ssz::Encode;
     use types::{
-        BuilderDepositRequest, BuilderExitRequest, ConsolidationRequest, DepositRequest,
-        RequestType, Spec, WithdrawalRequest,
+        BuilderDepositRequest, BuilderExitRequest, BuilderPqRegistrationRequest,
+        ConsolidationRequest, DepositRequest, RequestType, Spec, ValidatorPqRegistrationRequest,
+        ValidatorPreregistrationRequest, VoluntaryExitRequest, WithdrawalRequest, XmssPublicKey,
     };
 
     use super::*;
@@ -1544,6 +1608,10 @@ mod tests {
                     ForkName::Fulu => assert!(matches!(
                         parsed.unwrap(),
                         ExecutionRequests::Electra(requests) if requests.deposits.to_vec() == deposits
+                    )),
+                    ForkName::Pq => assert!(matches!(
+                        parsed.unwrap(),
+                        ExecutionRequests::Pq(requests) if requests.deposits.to_vec() == deposits
                     )),
                     _ => assert!(matches!(
                         parsed.unwrap(),
@@ -1890,6 +1958,232 @@ mod tests {
             .unwrap_err(),
             RequestsError::EmptyRequest(0)
         ));
+    }
+
+    #[test]
+    fn test_pq_execution_requests() {
+        let validator_pq_registration_request = ValidatorPqRegistrationRequest {
+            source_address: Address::random(),
+            validator_pubkey: PublicKeyBytes::empty(),
+            pq_data: FixedVector::new(vec![5; 64]).unwrap(),
+        };
+        let builder_pq_registration_request = BuilderPqRegistrationRequest {
+            source_address: Address::random(),
+            builder_pubkey: PublicKeyBytes::empty(),
+            pq_data: Hash256::random(),
+        };
+        let validator_preregistration_request = ValidatorPreregistrationRequest {
+            pubkey: XmssPublicKey::from([7; 32]),
+            withdrawal_credentials: Hash256::random(),
+            vrf_root: Hash256::random(),
+        };
+        let voluntary_exit_request = VoluntaryExitRequest {
+            pubkey: XmssPublicKey::from([9; 32]),
+        };
+        let requests = ExecutionRequestsPq::<Spec> {
+            deposits: singleton_progressive_list(&DepositRequest {
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::random(),
+                amount: 32,
+                signature: SignatureBytes::empty(),
+                index: 0,
+            }),
+            withdrawals: singleton_progressive_list(&WithdrawalRequest {
+                amount: 32,
+                source_address: Address::random(),
+                validator_pubkey: PublicKeyBytes::empty(),
+            }),
+            consolidations: singleton_progressive_list(&ConsolidationRequest {
+                source_address: Address::random(),
+                source_pubkey: PublicKeyBytes::empty(),
+                target_pubkey: PublicKeyBytes::empty(),
+            }),
+            builder_deposits: singleton_progressive_list(&BuilderDepositRequest {
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::random(),
+                amount: 32,
+                signature: SignatureBytes::empty(),
+            }),
+            builder_exits: singleton_progressive_list(&BuilderExitRequest {
+                source_address: Address::random(),
+                pubkey: PublicKeyBytes::empty(),
+            }),
+            validator_pq_registrations: singleton_progressive_list(
+                &validator_pq_registration_request,
+            ),
+            builder_pq_registrations: singleton_progressive_list(&builder_pq_registration_request),
+            voluntary_exits: singleton_progressive_list(&voluntary_exit_request),
+            validator_preregistrations: singleton_progressive_list(
+                &validator_preregistration_request,
+            ),
+        };
+
+        // All nine request types round trip, in ascending prefix order. There is no type 0x08,
+        // and the preregistrations (0x07) come before the voluntary exits (0x09).
+        let json = JsonExecutionRequests::from(ExecutionRequests::Pq(requests.clone()));
+        let prefixes: Vec<&str> = json.0.iter().map(|request| &request[..4]).collect();
+        assert_eq!(
+            prefixes,
+            [
+                "0x00", "0x01", "0x02", "0x03", "0x04", "0x05", "0x06", "0x07", "0x09"
+            ]
+        );
+        assert_eq!(
+            json.0[7],
+            create_request_string(
+                RequestType::ValidatorPreregistration.to_u8(),
+                &requests.validator_preregistrations
+            )
+        );
+        assert_eq!(
+            json.0[8],
+            create_request_string(
+                RequestType::VoluntaryExit.to_u8(),
+                &requests.voluntary_exits
+            )
+        );
+        assert_eq!(
+            ExecutionRequestsPq::<Spec>::try_from(json.clone()).unwrap(),
+            requests
+        );
+
+        // The requests that are new in Pq alone.
+        assert_eq!(
+            ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(json.0[5..].to_vec()))
+                .unwrap(),
+            ExecutionRequestsPq {
+                validator_pq_registrations: requests.validator_pq_registrations.clone(),
+                builder_pq_registrations: requests.builder_pq_registrations.clone(),
+                voluntary_exits: requests.voluntary_exits.clone(),
+                validator_preregistrations: requests.validator_preregistrations.clone(),
+                ..Default::default()
+            }
+        );
+
+        // A list without them is the Gloas requests, with the Pq lists empty.
+        let gloas_json = JsonExecutionRequests(json.0[..5].to_vec());
+        assert_eq!(
+            ExecutionRequestsPq::<Spec>::try_from(gloas_json.clone()).unwrap(),
+            ExecutionRequestsPq::from(
+                ExecutionRequestsGloas::<Spec>::try_from(gloas_json).unwrap()
+            )
+        );
+
+        // The Pq request lists are bounded.
+        fn check_limit<T: Encode + Clone>(kind: RequestType, request: T, max: usize) {
+            for count in [max, max + 1] {
+                let json = JsonExecutionRequests(vec![create_request_string(
+                    kind.to_u8(),
+                    &vec![request.clone(); count],
+                )]);
+                let result = ExecutionRequestsPq::<Spec>::try_from(json);
+                if count == max {
+                    assert!(result.is_ok(), "{kind:?}: {result:?}");
+                } else {
+                    assert!(matches!(result, Err(RequestsError::DecodeError(_))));
+                }
+            }
+        }
+        check_limit(
+            RequestType::ValidatorPqRegistration,
+            validator_pq_registration_request.clone(),
+            Spec::max_validator_pq_registration_requests_per_payload(),
+        );
+        check_limit(
+            RequestType::BuilderPqRegistration,
+            builder_pq_registration_request.clone(),
+            Spec::max_builder_pq_registration_requests_per_payload(),
+        );
+        check_limit(
+            RequestType::ValidatorPreregistration,
+            validator_preregistration_request.clone(),
+            Spec::max_validator_preregistration_requests_per_payload(),
+        );
+        check_limit(
+            RequestType::VoluntaryExit,
+            voluntary_exit_request.clone(),
+            Spec::max_voluntary_exit_requests_per_payload(),
+        );
+
+        // Out of order: the voluntary exits (0x09) must come after the preregistrations (0x07).
+        assert!(matches!(
+            ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(vec![
+                json.0[8].clone(),
+                json.0[7].clone(),
+            ]))
+            .unwrap_err(),
+            RequestsError::InvalidOrdering
+        ));
+        assert!(matches!(
+            ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(vec![
+                json.0[6].clone(),
+                json.0[5].clone(),
+            ]))
+            .unwrap_err(),
+            RequestsError::InvalidOrdering
+        ));
+
+        // Duplicate request type.
+        assert!(matches!(
+            ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(vec![
+                json.0[8].clone(),
+                json.0[8].clone(),
+            ]))
+            .unwrap_err(),
+            RequestsError::InvalidOrdering
+        ));
+
+        // Empty request data.
+        assert!(matches!(
+            ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(vec![
+                create_request_string(
+                    RequestType::VoluntaryExit.to_u8(),
+                    &Vec::<VoluntaryExitRequest>::new()
+                ),
+            ]))
+            .unwrap_err(),
+            RequestsError::EmptyRequest(0)
+        ));
+
+        // No request has type 0x08, nor a type after 0x09.
+        for prefix in [0x08, 0x0a] {
+            assert!(matches!(
+                ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(vec![
+                    create_request_string(prefix, &requests.voluntary_exits),
+                ]))
+                .unwrap_err(),
+                RequestsError::InvalidPrefix(invalid_prefix) if invalid_prefix == prefix
+            ));
+        }
+
+        // The types of the Pq requests are not valid before Pq.
+        for (prefix, request) in [0x05, 0x06, 0x07, 0x09].into_iter().zip(&json.0[5..]) {
+            assert!(matches!(
+                ExecutionRequestsElectra::<Spec>::try_from(JsonExecutionRequests(vec![
+                    request.clone()
+                ]))
+                .unwrap_err(),
+                RequestsError::InvalidPrefix(invalid_prefix) if invalid_prefix == prefix
+            ));
+            assert!(matches!(
+                ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
+                    json.0[4].clone(),
+                    request.clone(),
+                ]))
+                .unwrap_err(),
+                RequestsError::InvalidPrefix(invalid_prefix) if invalid_prefix == prefix
+            ));
+            for fork in [ForkName::Fulu, ForkName::Gloas, ForkName::Heze] {
+                assert!(matches!(
+                    parse_execution_requests::<Spec>(
+                        JsonExecutionRequests(vec![request.clone()]),
+                        fork
+                    )
+                    .unwrap_err(),
+                    RequestsError::InvalidPrefix(invalid_prefix) if invalid_prefix == prefix
+                ));
+            }
+        }
     }
 
     #[test]
