@@ -1,3 +1,4 @@
+use super::common::{load_config, testing_spec_with_config};
 use super::*;
 use crate::bls_setting::BlsSetting;
 use crate::case_result::compare_beacon_state_results_without_caches;
@@ -16,6 +17,8 @@ pub struct Metadata {
 #[serde(bound = "E: EthSpec")]
 pub struct SanitySlots<E: EthSpec> {
     pub metadata: Metadata,
+    #[serde(skip)]
+    pub config: Option<types::Config>,
     pub pre: BeaconState<E>,
     pub slots: u64,
     pub post: Option<BeaconState<E>>,
@@ -23,7 +26,8 @@ pub struct SanitySlots<E: EthSpec> {
 
 impl<E: EthSpec> LoadCase for SanitySlots<E> {
     fn load_from_dir(path: &Path, fork_name: ForkName) -> Result<Self, Error> {
-        let spec = &testing_spec::<E>(fork_name);
+        let config = load_config::<E>(path, fork_name)?;
+        let spec = &testing_spec_with_config::<E>(fork_name, config.as_ref())?;
         let metadata_path = path.join("meta.yaml");
         let metadata: Metadata = if metadata_path.is_file() {
             yaml_decode_file(&metadata_path)?
@@ -41,6 +45,7 @@ impl<E: EthSpec> LoadCase for SanitySlots<E> {
 
         Ok(Self {
             metadata,
+            config,
             pre,
             slots,
             post,
@@ -58,7 +63,7 @@ impl<E: EthSpec> Case for SanitySlots<E> {
 
         let mut state = self.pre.clone();
         let mut expected = self.post.clone();
-        let spec = &testing_spec::<E>(fork_name);
+        let spec = &testing_spec_with_config::<E>(fork_name, self.config.as_ref())?;
 
         // Processing requires the epoch cache.
         state.build_caches(spec).unwrap();

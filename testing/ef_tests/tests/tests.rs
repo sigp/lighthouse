@@ -44,6 +44,7 @@ fn operations_exit() {
 #[test]
 fn operations_proposer_slashing() {
     OperationsHandler::<Spec, ProposerSlashing>::default().run();
+    OperationsHandler::<Spec, ProposerSlashingPq>::default().run();
 }
 
 #[test]
@@ -84,6 +85,12 @@ fn operations_execution_payload_envelope() {
 #[test]
 fn operations_execution_payload_bid() {
     OperationsHandler::<Spec, ExecutionPayloadBidBlock<_>>::default().run();
+    OperationsHandler::<Spec, ExecutionPayloadBidBlockPq<_>>::default().run();
+}
+
+#[test]
+fn operations_randao() {
+    OperationsHandler::<Spec, RandaoBodyPq<_>>::default().run();
 }
 
 #[test]
@@ -110,6 +117,26 @@ fn operations_withdrawal_requests() {
 #[cfg(not(feature = "fake_crypto"))]
 fn operations_deposit_requests() {
     OperationsHandler::<Spec, DepositRequest>::default().run();
+}
+
+#[test]
+fn operations_deposit_requests_pq() {
+    OperationsHandler::<Spec, DepositRequestPq>::default().run();
+}
+
+#[test]
+fn operations_validator_pq_registration_requests() {
+    OperationsHandler::<Spec, ValidatorPqRegistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_validator_preregistration_requests() {
+    OperationsHandler::<Spec, ValidatorPreregistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_voluntary_exit_requests() {
+    OperationsHandler::<Spec, VoluntaryExitRequest>::default().run();
 }
 
 #[test]
@@ -796,6 +823,26 @@ fn epoch_processing_ptc_window() {
 #[test]
 fn epoch_processing_builder_pending_payments() {
     EpochProcessingHandler::<Spec, BuilderPendingPayments>::default().run();
+}
+
+#[test]
+fn epoch_processing_reserve_rewards() {
+    EpochProcessingHandler::<Spec, ReserveRewards>::default().run();
+}
+
+#[test]
+fn epoch_processing_seat_updates() {
+    EpochProcessingHandler::<Spec, SeatUpdates>::default().run();
+}
+
+#[test]
+fn epoch_processing_exit_unseated_entrants() {
+    EpochProcessingHandler::<Spec, ExitUnseatedEntrants>::default().run();
+}
+
+#[test]
+fn epoch_processing_preregistration_expiry() {
+    EpochProcessingHandler::<Spec, PreregistrationExpiry>::default().run();
 }
 
 #[test]

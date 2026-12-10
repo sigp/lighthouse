@@ -12,6 +12,9 @@ use state_processing::per_epoch_processing::capella::process_historical_summarie
 use state_processing::per_epoch_processing::effective_balance_updates::{
     process_effective_balance_updates, process_effective_balance_updates_slow,
 };
+use state_processing::per_epoch_processing::pq::{
+    exit_unseated_entrants, process_preregistration_expiry, process_seat_updates,
+};
 use state_processing::per_epoch_processing::process_epoch;
 use state_processing::per_epoch_processing::single_pass::{
     SinglePassConfig, process_epoch_single_pass, process_proposer_lookahead, process_ptc_window,
@@ -90,6 +93,14 @@ pub struct ProposerLookahead;
 pub struct PtcWindow;
 #[derive(Debug)]
 pub struct BuilderPendingPayments;
+#[derive(Debug)]
+pub struct ReserveRewards;
+#[derive(Debug)]
+pub struct SeatUpdates;
+#[derive(Debug)]
+pub struct ExitUnseatedEntrants;
+#[derive(Debug)]
+pub struct PreregistrationExpiry;
 
 type_name!(
     JustificationAndFinalization,
@@ -114,6 +125,10 @@ type_name!(ParticipationFlagUpdates, "participation_flag_updates");
 type_name!(ProposerLookahead, "proposer_lookahead");
 type_name!(PtcWindow, "ptc_window");
 type_name!(BuilderPendingPayments, "builder_pending_payments");
+type_name!(ReserveRewards, "reserve_rewards");
+type_name!(SeatUpdates, "seat_updates");
+type_name!(ExitUnseatedEntrants, "exit_unseated_entrants");
+type_name!(PreregistrationExpiry, "preregistration_expiry");
 
 impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
@@ -345,6 +360,41 @@ impl<E: EthSpec> EpochTransition<E> for BuilderPendingPayments {
     }
 }
 
+impl<E: EthSpec> EpochTransition<E> for ReserveRewards {
+    fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        process_epoch_single_pass(
+            state,
+            spec,
+            SinglePassConfig {
+                reserve_rewards: true,
+                ..SinglePassConfig::disable_all()
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+impl<E: EthSpec> EpochTransition<E> for SeatUpdates {
+    fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        state.build_total_active_balance_cache(spec)?;
+        state.update_pq_registration_cache()?;
+        process_seat_updates(state, spec)
+    }
+}
+
+impl<E: EthSpec> EpochTransition<E> for ExitUnseatedEntrants {
+    fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        state.update_pq_registration_cache()?;
+        exit_unseated_entrants(state, spec)
+    }
+}
+
+impl<E: EthSpec> EpochTransition<E> for PreregistrationExpiry {
+    fn run(state: &mut BeaconState<E>, _spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        process_preregistration_expiry(state)
+    }
+}
+
 impl<E: EthSpec, T: EpochTransition<E>> LoadCase for EpochProcessing<E, T> {
     fn load_from_dir(path: &Path, fork_name: ForkName) -> Result<Self, Error> {
         let config = load_config::<E>(path, fork_name)?;
@@ -433,6 +483,22 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
             return false;
         }
 
+        // The `eth1_data` votes (EIP-8015) and the sync committees are removed in Pq.
+        if fork_name.pq_enabled()
+            && (T::name() == "eth1_data_reset" || T::name() == "sync_committee_updates")
+        {
+            return false;
+        }
+
+        if !fork_name.pq_enabled()
+            && (T::name() == "reserve_rewards"
+                || T::name() == "seat_updates"
+                || T::name() == "exit_unseated_entrants"
+                || T::name() == "preregistration_expiry")
+        {
+            return false;
+        }
+
         true
     }
 
@@ -447,6 +513,8 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
 
         // Proposer index computation (e.g. proposer lookahead) requires the slashings cache post-Gloas
         pre_state.build_slashings_cache().unwrap();
+        // ... and the registrations from Pq on.
+        pre_state.update_pq_registration_cache().unwrap();
 
         let mut state = pre_state.clone();
         let mut expected = self.post.clone();
