@@ -12,7 +12,9 @@ use beacon_chain::{
     BeaconBlockResponseWrapper, BeaconChain, BeaconChainTypes, PayloadEnvelopeContents,
     ProduceBlockVerification,
 };
-use eth2::types::{self as api_types, ProduceBlockV3Metadata, SkipRandaoVerification};
+use eth2::types::{
+    self as api_types, ProduceBlockV3Metadata, RandaoRevealQuery, SkipRandaoVerification,
+};
 use eth2::{
     beacon_response::ForkVersionedResponse,
     types::{BlockAndEnvelope, ProduceBlockV4Metadata},
@@ -31,14 +33,18 @@ use warp::{
 /// to keep the precision.
 const DEFAULT_BOOST_FACTOR: u64 = 100;
 
+/// `randao_reveal_placeholder` is whether the reveal of the request is the placeholder that
+/// stands for "no reveal": the point at infinity before Pq, the VRF proof of zeroes from Pq on.
 pub fn get_randao_verification(
     query: &api_types::ValidatorBlocksQuery,
-    randao_reveal_infinity: bool,
+    randao_reveal_placeholder: bool,
 ) -> Result<ProduceBlockVerification, warp::Rejection> {
     let randao_verification = if query.skip_randao_verification == SkipRandaoVerification::Yes {
-        if !randao_reveal_infinity {
+        if !randao_reveal_placeholder {
             return Err(warp_utils::reject::custom_bad_request(
-                "randao_reveal must be point-at-infinity if verification is skipped".into(),
+                "randao_reveal must be point-at-infinity, or the VRF proof of zeroes from the Pq \
+                 fork on, if verification is skipped"
+                    .into(),
             ));
         }
         ProduceBlockVerification::NoVerification
@@ -47,6 +53,49 @@ pub fn get_randao_verification(
     };
 
     Ok(randao_verification)
+}
+
+/// The BLS signature that the `randao_reveal` of `query` carries, for the endpoints and the
+/// forks before Pq.
+fn bls_randao_reveal(
+    query: &api_types::ValidatorBlocksQuery,
+) -> Result<bls::Signature, warp::Rejection> {
+    match &query.randao_reveal {
+        RandaoRevealQuery::Signature(signature) => signature.decompress().map_err(|e| {
+            warp_utils::reject::custom_bad_request(format!(
+                "randao reveal is not a valid BLS signature: {:?}",
+                e
+            ))
+        }),
+        RandaoRevealQuery::VrfProof(_) => Err(warp_utils::reject::custom_bad_request(
+            "randao_reveal must be a BLS signature before the Pq fork".to_string(),
+        )),
+    }
+}
+
+/// The RANDAO reveal that the `randao_reveal` of `query` carries for a block of `fork_name`,
+/// and whether it is the placeholder for "no reveal".
+///
+/// From Pq on the reveal is the VRF proof of the proposer for the slot, SSZ-encoded.
+fn randao_reveal_for_fork(
+    query: &api_types::ValidatorBlocksQuery,
+    fork_name: ForkName,
+) -> Result<(RandaoReveal, bool), warp::Rejection> {
+    if !fork_name.pq_enabled() {
+        let signature = bls_randao_reveal(query)?;
+        let is_infinity = signature.is_infinity();
+        return Ok((signature.into(), is_infinity));
+    }
+    match &query.randao_reveal {
+        RandaoRevealQuery::VrfProof(proof) => {
+            let is_zero = proof.iter().all(|node| node.is_zero());
+            Ok((proof.clone().into(), is_zero))
+        }
+        RandaoRevealQuery::Signature(_) => Err(warp_utils::reject::custom_bad_request(
+            "randao_reveal must be the SSZ-encoded VRF proof of the proposer from the Pq fork on"
+                .to_string(),
+        )),
+    }
 }
 
 #[instrument(
@@ -83,14 +132,9 @@ pub async fn produce_block_v4<T: BeaconChainTypes>(
         "Received produceBlockV4 request"
     );
 
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let (randao_reveal, randao_reveal_placeholder) = randao_reveal_for_fork(&query, fork_name)?;
 
-    let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
+    let randao_verification = get_randao_verification(&query, randao_reveal_placeholder)?;
 
     // Gloas takes its bid boost policy from `builder_config` (global for gossip, per-builder for
     // direct), so the V3-style `builder_boost_factor` query param is not used on this path.
@@ -105,7 +149,7 @@ pub async fn produce_block_v4<T: BeaconChainTypes>(
         builder_url,
     ) = chain
         .produce_block_with_verification_gloas(
-            randao_reveal.into(),
+            randao_reveal,
             slot,
             graffiti_settings,
             randao_verification,
@@ -140,12 +184,7 @@ pub async fn produce_block_v3<T: BeaconChainTypes>(
     slot: Slot,
     query: api_types::ValidatorBlocksQuery,
 ) -> Result<Response, warp::Rejection> {
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let randao_reveal = bls_randao_reveal(&query)?;
 
     let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
     let builder_boost_factor = if query.builder_boost_factor == Some(DEFAULT_BOOST_FACTOR) {
@@ -311,12 +350,7 @@ pub async fn produce_blinded_block_v2<T: BeaconChainTypes>(
     slot: Slot,
     query: api_types::ValidatorBlocksQuery,
 ) -> Result<Response, warp::Rejection> {
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let randao_reveal = bls_randao_reveal(&query)?;
 
     let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
     let graffiti_settings = GraffitiSettings::new(query.graffiti, query.graffiti_policy);
@@ -347,12 +381,7 @@ pub async fn produce_block_v2<T: BeaconChainTypes>(
     slot: Slot,
     query: api_types::ValidatorBlocksQuery,
 ) -> Result<Response, warp::Rejection> {
-    let randao_reveal = query.randao_reveal.decompress().map_err(|e| {
-        warp_utils::reject::custom_bad_request(format!(
-            "randao reveal is not a valid BLS signature: {:?}",
-            e
-        ))
-    })?;
+    let randao_reveal = bls_randao_reveal(&query)?;
 
     let randao_verification = get_randao_verification(&query, randao_reveal.is_infinity())?;
     let graffiti_settings = GraffitiSettings::new(query.graffiti, query.graffiti_policy);

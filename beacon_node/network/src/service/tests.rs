@@ -9,8 +9,10 @@ use beacon_processor::{BeaconProcessorChannels, BeaconProcessorConfig};
 use futures::StreamExt;
 use libp2p::gossipsub;
 use lighthouse_network::identity::secp256k1;
-use lighthouse_network::types::{GossipEncoding, GossipKind, core_topics_to_subscribe};
-use lighthouse_network::{Enr, GossipTopic, NetworkGlobals};
+use lighthouse_network::types::{
+    GossipEncoding, GossipKind, core_topics_to_subscribe, is_removed_in_pq,
+};
+use lighthouse_network::{Enr, Eth2Enr, GossipTopic, NetworkGlobals};
 use slot_clock::SlotClock;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -314,6 +316,79 @@ fn run_fork_schedule(spec: ChainSpec, start_slot: Slot, sync_slot: Slot, port: u
             settle().await;
             tokio::time::advance(lag).await;
         }
+    });
+}
+
+/// From Pq on a node that subscribes to all subnets is on every attestation subnet, with every
+/// bit of `attnets` set, and on no topic that Pq removes, with no bit of `syncnets` set.
+#[test]
+fn test_pq_topics_and_subnet_bitfields_with_all_subnets() {
+    let spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+    let attestation_subnet_count = spec.attestation_subnet_count;
+    let beacon_chain = build_beacon_chain(spec, Slot::new(0));
+    let mut config = NetworkConfig::default();
+    config.set_ipv4_listening_address(std::net::Ipv4Addr::UNSPECIFIED, 21300, 21300, 21301);
+    config.discv5_config.table_filter = |_| true; // Do not ignore local IPs
+    config.upnp_enabled = false;
+    config.subscribe_all_subnets = true;
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap(),
+    );
+
+    runtime.block_on(async {
+        let (_exit_signal, exit) = async_channel::bounded(1);
+        let (shutdown_tx, _) = futures::channel::mpsc::channel(1);
+        let executor =
+            task_executor::TaskExecutor::new(Arc::downgrade(&runtime), exit, shutdown_tx);
+        let BeaconProcessorChannels {
+            beacon_processor_tx,
+            beacon_processor_rx: _beacon_processor_rx,
+        } = <_>::default();
+        let (network_globals, network_senders) = NetworkService::start(
+            beacon_chain.clone(),
+            Arc::new(config),
+            executor,
+            None,
+            beacon_processor_tx,
+            secp256k1::Keypair::generate().into(),
+        )
+        .await
+        .unwrap();
+        network_senders
+            .network_send()
+            .send(NetworkMessage::SubscribeCoreTopics)
+            .unwrap();
+        settle().await;
+
+        let subscriptions = network_globals.gossipsub_subscriptions.read().clone();
+        let digest = beacon_chain.compute_fork_digest(Epoch::new(0));
+        for kind in (0..attestation_subnet_count)
+            .map(|subnet_id| GossipKind::Attestation(SubnetId::new(subnet_id)))
+            .chain([GossipKind::BeaconBlock, GossipKind::PayloadAttestation])
+        {
+            let topic = GossipTopic::new(kind, GossipEncoding::default(), digest);
+            assert!(subscriptions.contains(&topic), "missing {topic}");
+        }
+        for topic in &subscriptions {
+            assert!(!is_removed_in_pq(topic.kind()), "removed in Pq: {topic}");
+        }
+
+        let enr = network_globals.local_enr();
+        let metadata = network_globals.local_metadata.read();
+        assert_eq!(
+            metadata.attnets().num_set_bits() as u64,
+            attestation_subnet_count
+        );
+        assert_eq!(
+            enr.attestation_bitfield::<Spec>().unwrap().num_set_bits() as u64,
+            attestation_subnet_count
+        );
+        assert!(metadata.syncnets().unwrap().is_zero());
+        assert!(enr.sync_committee_bitfield::<Spec>().unwrap().is_zero());
     });
 }
 

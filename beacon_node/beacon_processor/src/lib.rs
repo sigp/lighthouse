@@ -391,6 +391,9 @@ pub enum Work<E: EthSpec> {
         attestations: GossipAttestationBatch,
         process_batch: Box<dyn FnOnce(GossipAttestationBatch) + Send + Sync>,
     },
+    /// An attestation of the Pq fork, which carries the XMSS signature of its one attester.
+    /// There is no batch verification of XMSS signatures, so each is processed on its own.
+    GossipAttestationPq(BlockingFn),
     GossipAggregate {
         aggregate: Box<GossipAggregatePackage<E>>,
         process_individual: Box<dyn FnOnce(GossipAggregatePackage<E>) + Send + Sync>,
@@ -495,6 +498,7 @@ pub enum WorkType {
     UnknownBlockAttestation,
     UnknownBlockDataColumn,
     GossipAttestationBatch,
+    GossipAttestationPq,
     GossipAggregate,
     UnknownBlockAggregate,
     UnknownBlockPayloadAttestation,
@@ -555,6 +559,7 @@ impl<E: EthSpec> Work<E> {
         match self {
             Work::GossipAttestation { .. } => WorkType::GossipAttestation,
             Work::GossipAttestationBatch { .. } => WorkType::GossipAttestationBatch,
+            Work::GossipAttestationPq(_) => WorkType::GossipAttestationPq,
             Work::GossipAggregate { .. } => WorkType::GossipAggregate,
             Work::GossipAggregateBatch { .. } => WorkType::GossipAggregateBatch,
             Work::GossipBlock { .. } => WorkType::GossipBlock,
@@ -1082,6 +1087,10 @@ impl<E: EthSpec> BeaconProcessor<E> {
                                     None
                                 }
                             }
+                        // Check the attestations of the Pq fork, which take the place of the
+                        // unaggregated attestations above.
+                        } else if let Some(item) = work_queues.attestation_pq_queue.pop() {
+                            Some(item)
                         // Check payload attestation messages after attestations. They dont give rewards
                         // but they influence fork choice.
                         } else if let Some(item) =
@@ -1305,6 +1314,9 @@ impl<E: EthSpec> BeaconProcessor<E> {
                             Work::GossipAttestation { .. } => {
                                 work_queues.attestation_queue.push(work)
                             }
+                            Work::GossipAttestationPq(_) => {
+                                work_queues.attestation_pq_queue.push(work)
+                            }
                             // Attestation batches are formed internally within the
                             // `BeaconProcessor`, they are not sent from external services.
                             Work::GossipAttestationBatch { .. } => {
@@ -1465,6 +1477,7 @@ impl<E: EthSpec> BeaconProcessor<E> {
                             work_queues.unknown_block_data_column_queue.len()
                         }
                         WorkType::GossipAttestationBatch => 0, // No queue
+                        WorkType::GossipAttestationPq => work_queues.attestation_pq_queue.len(),
                         WorkType::GossipAggregate => work_queues.aggregate_queue.len(),
                         WorkType::UnknownBlockAggregate => {
                             work_queues.unknown_block_aggregate_queue.len()
@@ -1743,7 +1756,8 @@ impl<E: EthSpec> BeaconProcessor<E> {
                 BlockingOrAsync::Blocking(process_fn) => task_spawner.spawn_blocking(process_fn),
                 BlockingOrAsync::Async(process_fn) => task_spawner.spawn_async(process_fn),
             },
-            Work::GossipVoluntaryExit(process_fn)
+            Work::GossipAttestationPq(process_fn)
+            | Work::GossipVoluntaryExit(process_fn)
             | Work::GossipProposerSlashing(process_fn)
             | Work::GossipAttesterSlashing(process_fn)
             | Work::GossipSyncSignature(process_fn)

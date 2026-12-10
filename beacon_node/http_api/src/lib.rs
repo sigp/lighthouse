@@ -189,21 +189,23 @@ impl From<String> for Error {
     }
 }
 
-/// The header of `block` with its BLS signature, as the `beacon/headers` endpoints serve it.
-///
-/// Returns a `PqNotImplemented` rejection for a Pq block: its header carries an XMSS signature,
-/// which `BlockHeaderAndSignature` cannot hold.
+/// The header of `block` with the signature of the block, as the `beacon/headers` endpoints
+/// serve it: a BLS signature before Pq, an XMSS signature from Pq on.
 fn block_header_and_signature<E: EthSpec>(
     block: &SignedBlindedBeaconBlock<E>,
 ) -> Result<api_types::BlockHeaderAndSignature, Rejection> {
-    let signature = block.signature().map_err(|_| {
-        warp_utils::reject::pq_not_implemented(
-            "the header of a Pq block, which carries an XMSS signature".to_owned(),
-        )
-    })?;
+    let signature = match (block.signature_pq(), block.signature()) {
+        (Ok(signature), _) => api_types::BlockSignatureBytes::Xmss(signature.clone()),
+        (_, Ok(signature)) => api_types::BlockSignatureBytes::from(signature.clone()),
+        (Err(_), Err(e)) => {
+            return Err(warp_utils::reject::custom_server_error(format!(
+                "block has no signature: {e:?}"
+            )));
+        }
+    };
     Ok(api_types::BlockHeaderAndSignature {
         message: block.message().block_header(),
-        signature: signature.clone().into(),
+        signature,
     })
 }
 
@@ -1804,6 +1806,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     get_light_client_bootstrap::<T>(chain, &block_root, accept_header)
                 })
             },
@@ -1823,6 +1826,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_optimistic_update()
@@ -1871,6 +1875,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_finality_update()
@@ -1921,6 +1926,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     get_light_client_updates::<T>(chain, query, accept_header)
                 })
             },
@@ -2009,6 +2015,7 @@ pub async fn serve<T: BeaconChainTypes>(
              block_id: BlockId,
              validators: Vec<ValidatorId>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
+                    utils::reject_if_removed_in_pq_now(&chain, "sync committee rewards")?;
                     let (rewards, execution_optimistic, finalized) =
                         sync_committee_rewards::compute_sync_committee_rewards(
                             chain, block_id, validators,

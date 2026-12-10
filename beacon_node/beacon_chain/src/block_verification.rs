@@ -356,12 +356,6 @@ pub enum BlockError {
         data_column_slot: Slot,
     },
     EnvelopeError(Box<EnvelopeError>),
-    /// The block is a Pq block, and the named part of its verification is not implemented.
-    ///
-    /// ## Peer scoring
-    ///
-    /// We were unable to verify this block. It's unclear if the block is valid.
-    PqNotImplemented(String),
 }
 
 /// The XMSS public key that the validator at `validator_index` registered, as the head state

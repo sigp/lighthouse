@@ -1,7 +1,7 @@
 use crate::BlockId;
 use crate::ExecutionOptimistic;
 use crate::sync_committee_rewards::get_state_before_applying_block;
-use beacon_chain::{BeaconChain, BeaconChainTypes};
+use beacon_chain::{BeaconChain, BeaconChainError, BeaconChainTypes};
 use eth2::types::StandardBlockReward;
 use std::sync::Arc;
 use warp_utils::reject::unhandled_error;
@@ -19,7 +19,13 @@ pub fn compute_beacon_block_rewards<T: BeaconChainTypes>(
 
     let rewards = chain
         .compute_beacon_block_reward(block_ref, &mut state)
-        .map_err(unhandled_error)?;
+        .map_err(|e| match e {
+            // The rewards of a Pq block are not computed yet: say so rather than fail.
+            BeaconChainError::PqNotImplemented(what) => {
+                warp_utils::reject::pq_not_implemented(what)
+            }
+            e => unhandled_error(e),
+        })?;
 
     Ok((rewards, execution_optimistic, finalized))
 }

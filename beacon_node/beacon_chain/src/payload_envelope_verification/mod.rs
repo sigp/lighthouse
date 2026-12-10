@@ -297,8 +297,6 @@ pub enum EnvelopeError {
     BlockRootNotInForkChoice(Hash256),
     /// An internal error occurred while importing the envelope (e.g. updating fork choice).
     InternalError(String),
-    /// The envelope is a Pq envelope, and the named part of its verification is not implemented.
-    PqNotImplemented(String),
 }
 
 impl std::fmt::Display for EnvelopeError {
@@ -335,8 +333,7 @@ impl EnvelopeError {
             | EnvelopeError::BeaconChainError(_)
             | EnvelopeError::BeaconStateError(_)
             | EnvelopeError::BlockRootNotInForkChoice(_)
-            | EnvelopeError::InternalError(_)
-            | EnvelopeError::PqNotImplemented(_) => false,
+            | EnvelopeError::InternalError(_) => false,
         }
     }
 }
@@ -394,9 +391,6 @@ impl From<EnvelopeProcessingError> for EnvelopeError {
                 committed_bid,
                 envelope,
             },
-            EnvelopeProcessingError::PqNotImplemented => EnvelopeError::PqNotImplemented(
-                "Pq envelope signature verification in envelope processing".to_owned(),
-            ),
             e => EnvelopeError::EnvelopeProcessingError(e),
         }
     }

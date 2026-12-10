@@ -283,6 +283,7 @@ impl<T> LifoQueue<T> {
 pub struct BeaconProcessorQueueLengths {
     aggregate_queue: usize,
     attestation_queue: usize,
+    attestation_pq_queue: usize,
     unknown_block_aggregate_queue: usize,
     unknown_block_attestation_queue: usize,
     unknown_block_payload_attestation_queue: usize,
@@ -358,6 +359,11 @@ impl BeaconProcessorQueueLengths {
                 active_validator_count / slots_per_epoch,
                 MIN_QUEUE_LEN,
             ),
+            // Capacity for a full slot's worth of attestations of the attesting set
+            attestation_pq_queue: std::cmp::max(
+                active_validator_count / slots_per_epoch,
+                MIN_QUEUE_LEN,
+            ),
             // Capacity for a full slot's worth of attestations if subscribed to all subnets
             unknown_block_attestation_queue: std::cmp::max(
                 active_validator_count / slots_per_epoch,
@@ -424,6 +430,7 @@ pub struct WorkQueues<E: EthSpec> {
     pub aggregate_debounce: TimeLatch,
     pub attestation_queue: LifoQueue<Work<E>>,
     pub attestation_debounce: TimeLatch,
+    pub attestation_pq_queue: LifoQueue<Work<E>>,
     pub unknown_block_aggregate_queue: LifoQueue<Work<E>>,
     pub unknown_block_attestation_queue: LifoQueue<Work<E>>,
     pub unknown_block_payload_attestation_queue: LifoQueue<Work<E>>,
@@ -481,6 +488,7 @@ impl<E: EthSpec> WorkQueues<E> {
         let aggregate_debounce = TimeLatch::default();
         let attestation_queue = LifoQueue::new(queue_lengths.attestation_queue);
         let attestation_debounce = TimeLatch::default();
+        let attestation_pq_queue = LifoQueue::new(queue_lengths.attestation_pq_queue);
         let unknown_block_aggregate_queue =
             LifoQueue::new(queue_lengths.unknown_block_aggregate_queue);
         let unknown_block_attestation_queue =
@@ -577,6 +585,7 @@ impl<E: EthSpec> WorkQueues<E> {
             aggregate_debounce,
             attestation_queue,
             attestation_debounce,
+            attestation_pq_queue,
             unknown_block_aggregate_queue,
             unknown_block_attestation_queue,
             unknown_block_payload_attestation_queue,

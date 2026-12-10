@@ -447,6 +447,12 @@ pub fn get_beacon_state_sync_committees<T: BeaconChainTypes>(
                         .map_state_and_execution_optimistic_and_finalized(
                             &chain,
                             |state, execution_optimistic, finalized| {
+                                // A Pq state has no sync committees.
+                                crate::utils::reject_if_removed_in_pq(
+                                    &chain,
+                                    state.slot(),
+                                    "sync committees",
+                                )?;
                                 let current_epoch = state.current_epoch();
                                 let epoch = query.epoch.unwrap_or(current_epoch);
                                 Ok((

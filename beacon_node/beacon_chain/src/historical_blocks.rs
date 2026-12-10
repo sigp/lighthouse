@@ -1,6 +1,6 @@
 use crate::block_verification_types::RangeSyncBlock;
 use crate::data_availability_checker::AvailableBlockData;
-use crate::payload_envelope_verification::{EnvelopeError, verify_envelope_payload_hash};
+use crate::payload_envelope_verification::verify_envelope_payload_hash;
 use crate::{BeaconChain, BeaconChainTypes, WhenSlotSkipped, metrics};
 use fixed_bytes::FixedBytesExtended;
 use itertools::Itertools;
@@ -263,14 +263,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     // sending peer.
                     if self.config.verify_envelope_payload_hash_on_cl {
                         verify_envelope_payload_hash(envelope.envelope(), &block).map_err(|e| {
-                            match e {
-                                EnvelopeError::PqNotImplemented(what) => {
-                                    HistoricalBlockError::PqNotImplemented(what)
-                                }
-                                e => HistoricalBlockError::InvalidEnvelope {
-                                    block_root,
-                                    reason: format!("{e:?}"),
-                                },
+                            HistoricalBlockError::InvalidEnvelope {
+                                block_root,
+                                reason: format!("{e:?}"),
                             }
                         })?;
                     }

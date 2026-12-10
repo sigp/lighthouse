@@ -784,7 +784,7 @@ pub async fn proposer_boost_re_org_test(
     let proposer_index = state_b
         .get_beacon_proposer_index(slot_c, &harness.chain.spec)
         .unwrap();
-    let randao_reveal = harness
+    let randao_reveal: bls::SignatureBytes = harness
         .sign_randao_reveal(&state_b, proposer_index, slot_c)
         .into();
 

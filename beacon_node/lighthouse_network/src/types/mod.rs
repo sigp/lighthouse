@@ -20,5 +20,5 @@ pub use pubsub::{PubsubMessage, PubsubPartialMessage, SnappyTransform, decode_pa
 pub use subnet::{Subnet, SubnetDiscovery};
 pub use topics::{
     GossipEncoding, GossipKind, GossipTopic, TopicConfig, all_topics_at_fork,
-    core_topics_to_subscribe, is_fork_non_core_topic, subnet_from_topic_hash,
+    core_topics_to_subscribe, is_fork_non_core_topic, is_removed_in_pq, subnet_from_topic_hash,
 };

@@ -641,10 +641,55 @@ pub struct HeadersQuery {
     pub parent_root: Option<Hash256>,
 }
 
+/// The signature of a block as the API serves it with the block's header: a BLS signature
+/// before Pq, an XMSS signature from Pq on. Both are 0x-prefixed hex, of different lengths.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BlockSignatureBytes {
+    Bls(SignatureBytes),
+    Xmss(XmssSignature),
+}
+
+impl From<SignatureBytes> for BlockSignatureBytes {
+    fn from(signature: SignatureBytes) -> Self {
+        Self::Bls(signature)
+    }
+}
+
+impl From<Signature> for BlockSignatureBytes {
+    fn from(signature: Signature) -> Self {
+        Self::Bls(signature.into())
+    }
+}
+
+impl From<XmssSignature> for BlockSignatureBytes {
+    fn from(signature: XmssSignature) -> Self {
+        Self::Xmss(signature)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockHeaderAndSignature {
     pub message: BeaconBlockHeader,
-    pub signature: SignatureBytes,
+    pub signature: BlockSignatureBytes,
+}
+
+/// The body of `POST beacon/pool/attestations`: single attestations with BLS signatures before
+/// Pq, with XMSS signatures from Pq on. The two are told apart by the length of the signatures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SingleAttestations {
+    Bls(Vec<SingleAttestation>),
+    Pq(Vec<SingleAttestationPq>),
+}
+
+/// The body of `POST beacon/pool/payload_attestations`: payload attestation messages with BLS
+/// signatures before Pq, with XMSS signatures from Pq on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PayloadAttestationMessages {
+    Bls(Vec<PayloadAttestationMessage>),
+    Pq(Vec<PayloadAttestationMessagePq>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -915,9 +960,82 @@ pub struct PtcDuty {
     pub slot: Slot,
 }
 
+/// The `randao_reveal` query parameter of a block production request, as 0x-prefixed hex: the
+/// BLS signature of the proposer before Pq, the SSZ encoding of the proposer's `VrfProof` for
+/// the slot from Pq on.
+///
+/// The two have different lengths, 96 and 1,024 bytes, which is how the parameter is told
+/// apart when it is parsed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RandaoRevealQuery {
+    Signature(SignatureBytes),
+    VrfProof(VrfProof),
+}
+
+impl fmt::Display for RandaoRevealQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signature(signature) => write!(f, "{signature}"),
+            Self::VrfProof(proof) => {
+                write!(f, "{}", serde_utils::hex::encode(proof.as_ssz_bytes()))
+            }
+        }
+    }
+}
+
+impl FromStr for RandaoRevealQuery {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bytes = serde_utils::hex::decode(s)
+            .map_err(|e| format!("randao_reveal is not 0x-prefixed hex: {e:?}"))?;
+        if bytes.len() == <VrfProof as Decode>::ssz_fixed_len() {
+            VrfProof::from_ssz_bytes(&bytes)
+                .map(Self::VrfProof)
+                .map_err(|e| format!("randao_reveal is not a VRF proof: {e:?}"))
+        } else {
+            SignatureBytes::deserialize(&bytes)
+                .map(Self::Signature)
+                .map_err(|e| format!("randao_reveal is not a BLS signature: {e:?}"))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RandaoRevealQuery {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<SignatureBytes> for RandaoRevealQuery {
+    fn from(signature: SignatureBytes) -> Self {
+        Self::Signature(signature)
+    }
+}
+
+impl From<&SignatureBytes> for RandaoRevealQuery {
+    fn from(signature: &SignatureBytes) -> Self {
+        Self::Signature(signature.clone())
+    }
+}
+
+impl From<VrfProof> for RandaoRevealQuery {
+    fn from(proof: VrfProof) -> Self {
+        Self::VrfProof(proof)
+    }
+}
+
+impl From<&VrfProof> for RandaoRevealQuery {
+    fn from(proof: &VrfProof) -> Self {
+        Self::VrfProof(proof.clone())
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct ValidatorBlocksQuery {
-    pub randao_reveal: SignatureBytes,
+    pub randao_reveal: RandaoRevealQuery,
     pub graffiti: Option<Graffiti>,
     pub skip_randao_verification: SkipRandaoVerification,
     pub include_payload: Option<bool>,

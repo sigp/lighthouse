@@ -53,12 +53,12 @@ use tracing::{Span, debug, error, info, instrument, trace, warn};
 use types::{
     Attestation, AttestationData, AttestationRef, AttesterSlashing, ColumnIndex, DataColumnSidecar,
     DataColumnSubnetId, EthSpec, Hash256, IndexedAttestation, LightClientFinalityUpdate,
-    LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessage, ProposerSlashing,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
-    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot, SubnetId,
-    SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
-    execution::SignedExecutionProofEnvelope,
+    LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessage,
+    PayloadAttestationMessagePq, ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedVoluntaryExit,
+    SingleAttestation, SingleAttestationPq, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    block::BlockImportSource, data::CellBitmap, execution::SignedExecutionProofEnvelope,
 };
 
 use beacon_processor::work_reprocessing_queue::QueuedColumnReconstruction;
@@ -217,6 +217,12 @@ enum FailedAtt<E: EthSpec> {
         attestation: Box<SignedAggregateAndProof<E>>,
         seen_timestamp: Duration,
     },
+    /// An attestation of the Pq fork, with the XMSS signature of its one attester.
+    UnaggregatePq {
+        attestation: Box<SingleAttestationPq>,
+        subnet_id: SubnetId,
+        seen_timestamp: Duration,
+    },
 }
 
 impl<E: EthSpec> FailedAtt<E> {
@@ -226,7 +232,7 @@ impl<E: EthSpec> FailedAtt<E> {
 
     pub fn kind(&self) -> &'static str {
         match self {
-            FailedAtt::Unaggregate { .. } => "unaggregated",
+            FailedAtt::Unaggregate { .. } | FailedAtt::UnaggregatePq { .. } => "unaggregated",
             FailedAtt::Aggregate { .. } => "aggregated",
         }
     }
@@ -234,6 +240,7 @@ impl<E: EthSpec> FailedAtt<E> {
     pub fn attestation_data(&self) -> &AttestationData {
         match self {
             FailedAtt::Unaggregate { attestation, .. } => &attestation.data,
+            FailedAtt::UnaggregatePq { attestation, .. } => &attestation.data,
             FailedAtt::Aggregate { attestation, .. } => attestation.message().aggregate().data(),
         }
     }
@@ -328,6 +335,104 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             should_import,
             seen_timestamp,
         );
+    }
+
+    /// Process an attestation of the Pq fork received from the gossip network, which carries
+    /// the XMSS signature of its one attester:
+    ///
+    /// - If it passes gossip propagation criteria, tell the network thread to forward it.
+    /// - Apply it to fork choice.
+    /// - Add it to the pool that a proposer builds the attestations of its block from.
+    ///
+    /// There are no aggregators from Pq on, so every attestation is imported.
+    pub fn process_gossip_attestation_pq(
+        self: Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: Box<SingleAttestationPq>,
+        subnet_id: SubnetId,
+        reprocess_allowance: ReprocessAllowance,
+        seen_timestamp: Duration,
+    ) {
+        let verified_attestation = match self
+            .chain
+            .verify_single_attestation_pq_for_gossip(&attestation, Some(subnet_id))
+        {
+            Ok(verified_attestation) => verified_attestation,
+            Err(error) => {
+                self.handle_attestation_verification_failure(
+                    peer_id,
+                    message_id,
+                    FailedAtt::UnaggregatePq {
+                        attestation,
+                        subnet_id,
+                        seen_timestamp,
+                    },
+                    reprocess_allowance,
+                    error,
+                    seen_timestamp,
+                );
+                return;
+            }
+        };
+
+        let indexed_attestation = verified_attestation.indexed_attestation();
+        let beacon_block_root = indexed_attestation.data().beacon_block_root;
+
+        // Register the attestation with any monitored validators.
+        self.chain
+            .validator_monitor
+            .read()
+            .register_gossip_unaggregated_attestation(
+                seen_timestamp,
+                indexed_attestation,
+                &self.chain.slot_clock,
+            );
+
+        // If the attestation is still timely, propagate it.
+        self.propagate_attestation_if_timely(
+            verified_attestation.attestation(),
+            message_id,
+            peer_id,
+        );
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_VERIFIED_TOTAL);
+
+        self.apply_attestation_to_fork_choice(&verified_attestation, peer_id, beacon_block_root);
+        self.chain
+            .add_to_single_attestation_pool(&verified_attestation);
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_IMPORTED_TOTAL);
+    }
+
+    /// Applies a verified attestation to fork choice, and logs if fork choice refuses it.
+    fn apply_attestation_to_fork_choice(
+        &self,
+        verified_attestation: &impl VerifiedAttestation<T>,
+        peer_id: PeerId,
+        beacon_block_root: Hash256,
+    ) {
+        if let Err(e) = self
+            .chain
+            .apply_attestation_to_fork_choice(verified_attestation)
+        {
+            match e {
+                BeaconChainError::ForkChoiceError(ForkChoiceError::InvalidAttestation(e)) => {
+                    debug!(
+                        reason = ?e,
+                        %peer_id,
+                        ?beacon_block_root,
+                        "Attestation invalid for fork choice"
+                    )
+                }
+                e => error!(
+                    reason = ?e,
+                    %peer_id,
+                    ?beacon_block_root,
+                    "Error applying attestation to fork choice"
+                ),
+            }
+        }
     }
 
     pub fn process_gossip_attestation_batch(
@@ -444,29 +549,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     &metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_VERIFIED_TOTAL,
                 );
 
-                if let Err(e) = self
-                    .chain
-                    .apply_attestation_to_fork_choice(&verified_attestation)
-                {
-                    match e {
-                        BeaconChainError::ForkChoiceError(ForkChoiceError::InvalidAttestation(
-                            e,
-                        )) => {
-                            debug!(
-                                reason = ?e,
-                                %peer_id,
-                                ?beacon_block_root,
-                                "Attestation invalid for fork choice"
-                            )
-                        }
-                        e => error!(
-                            reason = ?e,
-                            %peer_id,
-                            ?beacon_block_root,
-                            "Error applying attestation to fork choice"
-                        ),
-                    }
-                }
+                self.apply_attestation_to_fork_choice(
+                    &verified_attestation,
+                    peer_id,
+                    beacon_block_root,
+                );
 
                 if let Err(e) = self
                     .chain
@@ -1777,16 +1864,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
                 return None;
             }
-            // A Pq block that this node cannot verify is neither valid nor invalid.
-            Err(e @ BlockError::PqNotImplemented(_)) => {
-                warn!(
-                    error = ?e,
-                    %block_root,
-                    "Gossip block verification not implemented"
-                );
-                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
-                return None;
-            }
             Err(
                 BlockError::DuplicateFullyImported(_)
                 | BlockError::DuplicateImportStatusUnknown(..),
@@ -3029,6 +3106,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 }),
                             })
                         }
+                        FailedAtt::UnaggregatePq {
+                            attestation,
+                            subnet_id,
+                            seen_timestamp,
+                        } => {
+                            metrics::inc_counter(
+                                &metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_REQUEUED_TOTAL,
+                            );
+                            let processor = self.clone();
+                            ReprocessQueueMessage::UnknownBlockUnaggregate(QueuedUnaggregate {
+                                beacon_block_root: *beacon_block_root,
+                                process_fn: Box::new(move || {
+                                    processor.process_gossip_attestation_pq(
+                                        message_id,
+                                        peer_id,
+                                        attestation,
+                                        subnet_id,
+                                        reprocess_allowance.next_requeue(),
+                                        seen_timestamp,
+                                    )
+                                }),
+                            })
+                        }
                     };
 
                     if self
@@ -3109,6 +3209,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                         attestation,
                                         subnet_id,
                                         should_import,
+                                        reprocess_allowance.next_requeue(),
+                                        seen_timestamp,
+                                    )
+                                }),
+                            })
+                        }
+                        FailedAtt::UnaggregatePq {
+                            attestation,
+                            subnet_id,
+                            seen_timestamp,
+                        } => {
+                            metrics::inc_counter(
+                                &metrics::BEACON_PROCESSOR_UNAGGREGATED_ATTESTATION_REQUEUED_TOTAL,
+                            );
+                            let processor = self.clone();
+                            ReprocessQueueMessage::UnknownPayloadUnaggregate(QueuedUnaggregate {
+                                beacon_block_root: *beacon_block_root,
+                                process_fn: Box::new(move || {
+                                    processor.process_gossip_attestation_pq(
+                                        message_id,
+                                        peer_id,
+                                        attestation,
+                                        subnet_id,
                                         reprocess_allowance.next_requeue(),
                                         seen_timestamp,
                                     )
@@ -4088,8 +4211,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | EnvelopeError::EnvelopeAlreadySeen { .. }
                     | EnvelopeError::BeaconChainError(_)
                     | EnvelopeError::BeaconStateError(_)
-                    // A Pq envelope that this node cannot verify is neither valid nor invalid.
-                    | EnvelopeError::PqNotImplemented(_)
                     // The following variants are produced during envelope import, not gossip
                     // verification, so they cannot be reached here. Ignore them to be safe.
                     | EnvelopeError::BlockRootNotInForkChoice(_)
@@ -4534,35 +4655,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     );
                 }
 
-                if let Err(e) = self.chain.apply_payload_attestation_to_fork_choice(
+                let result = self.chain.apply_payload_attestation_to_fork_choice(
                     verified.indexed_payload_attestation(),
                     verified.ptc(),
-                ) {
-                    match e {
-                        BeaconChainError::ForkChoiceError(
-                            ForkChoiceError::InvalidPayloadAttestation(e),
-                        ) => {
-                            if matches!(
-                                e,
-                                InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot { .. }
-                            ) {
-                                metrics::inc_counter(
-                                    &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_NOT_CURRENT_SLOT_TOTAL,
-                                );
-                            }
-                            debug!(
-                                reason = ?e,
-                                %peer_id,
-                                "Payload attestation invalid for fork choice"
-                            )
-                        }
-                        e => error!(
-                            reason = ?e,
-                            %peer_id,
-                            "Error applying payload attestation to fork choice"
-                        ),
-                    }
-                }
+                );
+                self.log_payload_attestation_fork_choice_result(result, peer_id);
 
                 if let Err(e) = self.chain.add_payload_attestation_to_pool(&verified) {
                     warn!(
@@ -4573,26 +4670,133 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 }
             }
             Err(error) => {
+                let message_slot = payload_attestation_message.data.slot;
                 self.handle_payload_attestation_verification_failure(
                     peer_id,
-                    message_id,
+                    message_id.clone(),
                     error,
-                    payload_attestation_message,
+                    message_slot,
                     reprocess_allowance,
+                    move |processor, reprocess_allowance| {
+                        processor.process_gossip_payload_attestation(
+                            message_id,
+                            peer_id,
+                            payload_attestation_message,
+                            reprocess_allowance,
+                        )
+                    },
                 );
             }
         }
     }
 
+    /// Process a payload attestation message of the Pq fork received from the gossip network,
+    /// which carries the XMSS signature of a member of the payload timeliness committee.
+    ///
+    /// From Pq on blocks carry no payload attestations, so a verified vote goes to fork choice
+    /// only, not to a pool.
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            peer_id = %peer_id,
+            slot = %payload_attestation_message.data.slot,
+            validator_index = payload_attestation_message.validator_index,
+        )
+    )]
+    pub fn process_gossip_payload_attestation_pq(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        payload_attestation_message: Box<PayloadAttestationMessagePq>,
+        reprocess_allowance: ReprocessAllowance,
+    ) {
+        let message_slot = payload_attestation_message.data.slot;
+        // Clone the message for verification, retaining the original so that it can be
+        // re-queued if it references a block we haven't seen yet.
+        let verified = match self.chain.verify_payload_attestation_message_pq_for_gossip(
+            payload_attestation_message.as_ref().clone(),
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                self.handle_payload_attestation_verification_failure(
+                    peer_id,
+                    message_id.clone(),
+                    error,
+                    message_slot,
+                    reprocess_allowance,
+                    move |processor, reprocess_allowance| {
+                        processor.process_gossip_payload_attestation_pq(
+                            message_id,
+                            peer_id,
+                            payload_attestation_message,
+                            reprocess_allowance,
+                        )
+                    },
+                );
+                return;
+            }
+        };
+
+        self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
+
+        if let Some(now) = self.chain.slot_clock.now_duration() {
+            metrics::observe_duration(
+                &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_FORK_CHOICE_SLOT_START_DELAY_TIME,
+                get_slot_delay_ms(now, message_slot, &self.chain.slot_clock),
+            );
+        }
+
+        let result = self
+            .chain
+            .apply_payload_attestation_message_pq_to_fork_choice(&verified);
+        self.log_payload_attestation_fork_choice_result(result, peer_id);
+    }
+
+    /// Logs if fork choice refused a verified payload attestation.
+    fn log_payload_attestation_fork_choice_result(
+        &self,
+        result: Result<(), BeaconChainError>,
+        peer_id: PeerId,
+    ) {
+        match result {
+            Ok(()) => {}
+            Err(BeaconChainError::ForkChoiceError(ForkChoiceError::InvalidPayloadAttestation(
+                e,
+            ))) => {
+                if matches!(
+                    e,
+                    InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot { .. }
+                ) {
+                    metrics::inc_counter(
+                        &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_NOT_CURRENT_SLOT_TOTAL,
+                    );
+                }
+                debug!(
+                    reason = ?e,
+                    %peer_id,
+                    "Payload attestation invalid for fork choice"
+                )
+            }
+            Err(e) => error!(
+                reason = ?e,
+                %peer_id,
+                "Error applying payload attestation to fork choice"
+            ),
+        }
+    }
+
+    /// Handles a payload attestation message that failed gossip verification. `reprocess`
+    /// processes the message again, once the block it votes for is known.
     fn handle_payload_attestation_verification_failure(
         self: &Arc<Self>,
         peer_id: PeerId,
         message_id: MessageId,
         error: PayloadAttestationError,
-        payload_attestation_message: Box<PayloadAttestationMessage>,
+        message_slot: Slot,
         reprocess_allowance: ReprocessAllowance,
+        reprocess: impl FnOnce(Arc<Self>, ReprocessAllowance) + Send + Sync + 'static,
     ) {
-        let message_slot = payload_attestation_message.data.slot;
         match &error {
             PayloadAttestationError::FutureSlot { .. } => {
                 self.gossip_penalize_peer(
@@ -4628,12 +4832,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         QueuedPayloadAttestation {
                             beacon_block_root: *beacon_block_root,
                             process_fn: Box::new(move || {
-                                processor.process_gossip_payload_attestation(
-                                    message_id,
-                                    peer_id,
-                                    payload_attestation_message,
-                                    reprocess_allowance.next_requeue(),
-                                )
+                                reprocess(processor, reprocess_allowance.next_requeue())
                             }),
                         },
                     );
