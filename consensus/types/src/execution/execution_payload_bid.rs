@@ -78,6 +78,15 @@ impl<E: EthSpec> ExecutionPayloadBid<E> {
     pub fn active_fields(&self) -> &'static [bool] {
         &EXECUTION_PAYLOAD_BID_ACTIVE_FIELDS
     }
+
+    pub fn epoch(&self) -> crate::Epoch {
+        self.slot.epoch(E::slots_per_epoch())
+    }
+
+    /// The number of blobs that the payload of the bid commits to.
+    pub fn num_blobs_expected(&self) -> usize {
+        self.blob_kzg_commitments.len()
+    }
 }
 
 #[cfg(test)]

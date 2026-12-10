@@ -30,7 +30,7 @@ use strum::AsRefStr;
 use tracing::{instrument, warn};
 use types::{
     BeaconState, BeaconStateError, BuilderIndex, DataColumnSidecarList, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelopeRef, Hash256, SignedExecutionPayloadBid,
+    ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelopeRef, Hash256,
     SignedExecutionPayloadEnvelope, Slot,
 };
 
@@ -70,7 +70,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
     pub fn new<T>(
         envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
         columns: DataColumnSidecarList<E>,
-        bid: &SignedExecutionPayloadBid<E>,
+        bid: &ExecutionPayloadBid<E>,
         custody_context: &CustodyContext<T>,
     ) -> Result<Self, AvailabilityCheckError>
     where
@@ -437,21 +437,10 @@ pub(crate) fn load_snapshot_from_state_root<T: BeaconChainTypes>(
 /// proposer-signed block), so a subsequent `perform_optimistic_sync_verifications` binds the
 /// payload's blob transactions to the committed commitments.
 ///
-/// Returns `EnvelopeError::PqNotImplemented` for a Pq envelope: no `NewPayloadRequest` carries
-/// the Pq execution requests.
 pub fn build_new_payload_request<'a, E: EthSpec>(
     envelope: &'a SignedExecutionPayloadEnvelope<E>,
     block: &'a types::SignedBeaconBlock<E>,
 ) -> Result<execution_layer::NewPayloadRequest<'a, E>, EnvelopeError> {
-    let envelope = match envelope {
-        SignedExecutionPayloadEnvelope::Gloas(envelope) => &envelope.message,
-        SignedExecutionPayloadEnvelope::Pq(_) => {
-            return Err(EnvelopeError::PqNotImplemented(
-                "new payload request for a Pq envelope".to_owned(),
-            ));
-        }
-    };
-
     let bid = block
         .message()
         .body()
@@ -464,14 +453,24 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
         .map(state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash)
         .collect();
 
-    Ok(execution_layer::NewPayloadRequest::Gloas(
-        execution_layer::NewPayloadRequestGloas {
-            execution_payload: &envelope.payload,
-            versioned_hashes,
-            parent_beacon_block_root: envelope.parent_beacon_block_root,
-            execution_requests: &envelope.execution_requests,
-        },
-    ))
+    Ok(match envelope {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+            execution_layer::NewPayloadRequest::Gloas(execution_layer::NewPayloadRequestGloas {
+                execution_payload: &envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: &envelope.message.execution_requests,
+            })
+        }
+        SignedExecutionPayloadEnvelope::Pq(envelope) => {
+            execution_layer::NewPayloadRequest::Pq(execution_layer::NewPayloadRequestPq {
+                execution_payload: &envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: &envelope.message.execution_requests,
+            })
+        }
+    })
 }
 
 /// Recompute the execution block hash of an envelope's payload and verify it, along with the

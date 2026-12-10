@@ -30,8 +30,9 @@ use types::data::{
     PartialDataColumnSidecarFulu, PartialDataColumnSidecarRef,
 };
 use types::{
-    BeaconStateError, ChainSpec, DataColumnSidecar, DataColumnSubnetId, Epoch, EthSpec, Hash256,
-    KzgCommitment, PartialDataColumnView, SignedBeaconBlockHeader, SignedExecutionPayloadBid, Slot,
+    BeaconStateError, ChainSpec, DataColumnSidecar, DataColumnSubnetId, Epoch, EthSpec,
+    ExecutionPayloadBid, Hash256, KzgCommitment, PartialDataColumnView, SignedBeaconBlockHeader,
+    Slot,
 };
 
 /// An error occurred while validating a gossip data column.
@@ -355,7 +356,7 @@ impl From<BeaconStateError> for GossipPartialDataColumnError {
 #[derive(Debug, Clone)]
 pub enum ColumnBid<E: EthSpec> {
     PreGloas,
-    Bid(Arc<SignedExecutionPayloadBid<E>>),
+    Bid(Arc<ExecutionPayloadBid<E>>),
 }
 
 /// A wrapper around a `DataColumnSidecar` that indicates it has been approved for re-gossiping on
@@ -435,7 +436,7 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
                 )?;
                 verify_data_column_sidecar_with_commitments_len(
                     &column_sidecar,
-                    bid.message.blob_kzg_commitments.len(),
+                    bid.blob_kzg_commitments.len(),
                     &chain.spec,
                 )?;
                 ColumnBid::Bid(bid)
@@ -1257,7 +1258,7 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
 }
 
 /// A KZG-verified Gloas data column paired with the slot-checked bid it was validated against.
-type ValidatedGloasColumn<E> = (KzgVerifiedDataColumn<E>, Arc<SignedExecutionPayloadBid<E>>);
+type ValidatedGloasColumn<E> = (KzgVerifiedDataColumn<E>, Arc<ExecutionPayloadBid<E>>);
 
 #[instrument(
     skip_all,
@@ -1294,13 +1295,13 @@ pub fn validate_data_column_sidecar_for_gossip_gloas<
             slot: column_slot,
         },
     )?;
-    if bid.message.slot != column_slot {
+    if bid.slot != column_slot {
         return Err(GossipDataColumnError::BlockSlotMismatch {
-            block_slot: bid.message.slot,
+            block_slot: bid.slot,
             data_column_slot: column_slot,
         });
     }
-    let kzg_commitments = &bid.message.blob_kzg_commitments;
+    let kzg_commitments = &bid.blob_kzg_commitments;
     verify_data_column_sidecar_with_commitments_len(
         &data_column,
         kzg_commitments.len(),
@@ -1451,10 +1452,10 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
         }
     };
 
-    if slot != bid.message.slot {
+    if slot != bid.slot {
         return PartialColumnVerificationResult::Err(GossipPartialDataColumnError::IncorrectSlot {
             group_id_slot: slot,
-            block_slot: bid.message.slot,
+            block_slot: bid.slot,
         });
     }
 
@@ -1465,7 +1466,7 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
 
     match validate_partial_data_column_common(
         PartialDataColumnRef::Gloas(&column),
-        bid.message.blob_kzg_commitments.as_ref(),
+        bid.blob_kzg_commitments.as_ref(),
         chain,
     ) {
         Ok(()) => PartialColumnVerificationResult::Ok(GossipVerifiedPartialDataColumn::PostGloas {
@@ -1524,7 +1525,7 @@ pub enum GossipVerifiedPartialDataColumn<E: EthSpec> {
     /// Gloas and later partials use the Gloas column format and their beacon block's bid.
     PostGloas {
         column: KzgVerifiedPartialDataColumnGloas<E>,
-        bid: Arc<SignedExecutionPayloadBid<E>>,
+        bid: Arc<ExecutionPayloadBid<E>>,
     },
 }
 
@@ -1541,7 +1542,7 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumn<E> {
     pub fn slot(&self) -> Slot {
         match self {
             Self::PreGloas { header, .. } => header.as_header().slot(),
-            Self::PostGloas { bid, .. } => bid.message.slot,
+            Self::PostGloas { bid, .. } => bid.slot,
         }
     }
 
@@ -1633,7 +1634,7 @@ fn verify_data_column_sidecar_with_commitments_len<E: EthSpec>(
 pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
     block_root: Hash256,
     chain: &BeaconChain<T>,
-) -> Result<Option<Arc<SignedExecutionPayloadBid<T::EthSpec>>>, BeaconChainError> {
+) -> Result<Option<Arc<ExecutionPayloadBid<T::EthSpec>>>, BeaconChainError> {
     if let Some(bid) = chain.pending_payload_cache.get_bid(&block_root) {
         return Ok(Some(bid));
     }
@@ -1643,7 +1644,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
             block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .map_err(BeaconChainError::BeaconStateError)?
                 .clone(),
         )
@@ -1657,7 +1658,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                 block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
                     .clone(),
             ),
@@ -1665,7 +1666,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                 block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
                     .clone(),
             ),
@@ -2072,7 +2073,7 @@ mod test {
         let expected_bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
             .clone();
 
@@ -2714,9 +2715,9 @@ mod test {
             .beacon_block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
-            .slot();
+            .slot;
         // A column slot that differs from the bid's but still passes the finalized/future gates.
         let column_slot = if bid_slot == Slot::new(1) {
             Slot::new(2)

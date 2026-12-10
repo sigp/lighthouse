@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
-use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas};
+use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestPq};
 use fork_choice::PayloadVerificationStatus;
 use state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash;
 use tracing::warn;
 use types::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 
 use crate::{
-    BeaconChain, BeaconChainError, BeaconChainTypes, NotifyExecutionLayer,
-    PayloadVerificationError, execution_payload::notify_new_payload,
-    payload_envelope_verification::EnvelopeError,
+    BeaconChain, BeaconChainTypes, NotifyExecutionLayer, PayloadVerificationError,
+    execution_payload::notify_new_payload, payload_envelope_verification::EnvelopeError,
 };
 
 /// Used to await the result of executing payload with a remote EE.
@@ -67,23 +66,10 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
         }
     }
 
-    /// Returns `BeaconChainError::PqNotImplemented` for a Pq envelope: no `NewPayloadRequest`
-    /// carries the Pq execution requests.
     fn build_new_payload_request<'a>(
         envelope: &'a SignedExecutionPayloadEnvelope<T::EthSpec>,
         block: &'a SignedBeaconBlock<T::EthSpec>,
     ) -> Result<NewPayloadRequest<'a, T::EthSpec>, PayloadVerificationError> {
-        let envelope = match envelope {
-            SignedExecutionPayloadEnvelope::Gloas(envelope) => &envelope.message,
-            SignedExecutionPayloadEnvelope::Pq(_) => {
-                return Err(PayloadVerificationError::BeaconChainError(Box::new(
-                    BeaconChainError::PqNotImplemented(
-                        "new payload request for a Pq envelope".to_owned(),
-                    ),
-                )));
-            }
-        };
-
         let bid = block
             .message()
             .body()
@@ -96,11 +82,23 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             .map(kzg_commitment_to_versioned_hash)
             .collect();
 
-        Ok(NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &envelope.payload,
-            versioned_hashes,
-            parent_beacon_block_root: envelope.parent_beacon_block_root,
-            execution_requests: &envelope.execution_requests,
-        }))
+        Ok(match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                NewPayloadRequest::Gloas(NewPayloadRequestGloas {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+            SignedExecutionPayloadEnvelope::Pq(envelope) => {
+                NewPayloadRequest::Pq(NewPayloadRequestPq {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+        })
     }
 }

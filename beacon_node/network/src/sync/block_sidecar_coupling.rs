@@ -465,7 +465,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
                 let bid = block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     // this really should never fail
                     .map_err(|_| AvailabilityCheckError::MissingBid(block_root))?;
                 let available_envelope = envelope

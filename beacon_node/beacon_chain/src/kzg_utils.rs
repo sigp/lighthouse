@@ -461,13 +461,10 @@ pub fn blobs_to_partial_data_columns<E: EthSpec>(
             build_partial_data_columns_fulu(header, blob_cells_and_proofs_vec, spec)
                 .map_err(DataColumnSidecarError::BuildSidecarFailed)
         }
-        PartialHeaderOrBid::Bid(bid) => build_partial_data_columns_gloas(
-            block_root,
-            bid.message.slot,
-            blob_cells_and_proofs_vec,
-            spec,
-        )
-        .map_err(DataColumnSidecarError::BuildSidecarFailed),
+        PartialHeaderOrBid::Bid(bid) => {
+            build_partial_data_columns_gloas(block_root, bid.slot, blob_cells_and_proofs_vec, spec)
+                .map_err(DataColumnSidecarError::BuildSidecarFailed)
+        }
     }
 }
 

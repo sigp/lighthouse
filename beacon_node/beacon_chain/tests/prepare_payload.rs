@@ -211,7 +211,7 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
         let (block, _, _, _, payload_contents, _) = harness
             .chain
             .produce_block_with_verification_gloas(
-                randao_reveal,
+                randao_reveal.into(),
                 slot,
                 GraffitiSettings::Unspecified,
                 ProduceBlockVerification::VerifyRandao,
@@ -637,7 +637,7 @@ async fn prepare_payload_generic(
     ) = harness
         .chain
         .produce_block_with_verification_gloas(
-            randao_reveal,
+            randao_reveal.into(),
             prepare_slot,
             graffiti_settings,
             ProduceBlockVerification::VerifyRandao,
@@ -977,7 +977,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
             parent_payload_status,
             parent_envelope,
             slot,
-            randao_reveal,
+            randao_reveal.into(),
             graffiti_settings,
             ProduceBlockVerification::VerifyRandao,
             eth2::types::BuilderConfig::empty(),
@@ -1494,7 +1494,7 @@ async fn bid_stream_generic(negative_ptc: bool, direct_bids: bool) {
     harness
         .chain
         .produce_block_with_verification_gloas(
-            randao_reveal,
+            randao_reveal.into(),
             prepare_slot,
             GraffitiSettings::Unspecified,
             ProduceBlockVerification::VerifyRandao,
@@ -1613,7 +1613,7 @@ async fn direct_bid_deadline_generic(past_deadline: bool) {
     harness
         .chain
         .produce_block_with_verification_gloas(
-            randao_reveal,
+            randao_reveal.into(),
             prepare_slot,
             GraffitiSettings::Unspecified,
             ProduceBlockVerification::VerifyRandao,

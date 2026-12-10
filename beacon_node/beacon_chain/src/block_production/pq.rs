@@ -1,0 +1,413 @@
+//! Block production at the Pq fork (consensus-specs `specs/_features/pq/validator.md`).
+//!
+//! A Pq block differs from a Gloas one in the types of its body: the RANDAO reveal is the VRF
+//! proof of the proposer for the slot, the bid carries an XMSS signature, the operations carry
+//! XMSS signatures, and the parent execution requests are those of Pq. The block has no
+//! deposits, voluntary exits, sync aggregate, BLS to execution changes or payload attestations.
+//!
+//! Only the locally built payload is offered: bids of builders, which are signed with XMSS keys
+//! at Pq, are not requested or read from the bid caches.
+
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use proto_array::PayloadStatus;
+use ssz::{Encode, TryFromIter};
+use ssz_types::ProgressiveVariableList;
+use state_processing::envelope_processing::verify_execution_payload_envelope;
+use state_processing::state_advance::complete_state_advance;
+use state_processing::{
+    BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot, VerifySignatures,
+};
+use tracing::{debug, instrument, trace};
+use tree_hash::TreeHash;
+use types::consts::gloas::BUILDER_INDEX_SELF_BUILD;
+use types::{
+    AttestationPq, AttesterSlashingPq, BeaconBlock, BeaconBlockBodyPq, BeaconBlockPq, BeaconState,
+    EthSpec, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopePq, ExecutionRequestsPq,
+    FullPayload, Graffiti, Hash256, ProposerSlashingPq, RelativeEpoch, SignedBeaconBlock,
+    SignedExecutionPayloadBidPq, SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopePq,
+    SignedExecutionPayloadEnvelopeSummary, Slot, VrfProof, XmssSignature,
+};
+
+use super::gloas::{BID_VALUE_SELF_BUILD, BlockProductionResult, LocalBuildResult};
+use crate::pending_payload_envelopes::PendingEnvelopeData;
+use crate::{
+    BeaconChain, BeaconChainError, BeaconChainTypes, BlockProductionError,
+    ProduceBlockVerification, graffiti_calculator::GraffitiSettings, metrics,
+};
+
+/// The operations of a Pq block: those that carry XMSS signatures.
+#[derive(Default)]
+pub struct PqBlockOperations<E: EthSpec> {
+    pub proposer_slashings: Vec<ProposerSlashingPq>,
+    pub attester_slashings: Vec<AttesterSlashingPq<E>>,
+    pub attestations: Vec<AttestationPq<E>>,
+}
+
+/// A Pq block without its payload bid and state root.
+struct PartialBeaconBlockPq<E: EthSpec> {
+    slot: Slot,
+    proposer_index: u64,
+    parent_root: Hash256,
+    randao_reveal: VrfProof,
+    graffiti: Graffiti,
+    operations: PqBlockOperations<E>,
+}
+
+impl<T: BeaconChainTypes> BeaconChain<T> {
+    /// Produces a Pq block at `produce_at_slot` on `state`, with a locally built payload.
+    ///
+    /// `randao_reveal` is the VRF proof of the proposer for the slot.
+    #[instrument(level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn produce_block_on_state_pq(
+        self: &Arc<Self>,
+        state: BeaconState<T::EthSpec>,
+        state_root_opt: Option<Hash256>,
+        parent_root: Hash256,
+        parent_payload_status: PayloadStatus,
+        parent_envelope: Option<Arc<SignedExecutionPayloadEnvelopeSummary<T::EthSpec>>>,
+        produce_at_slot: Slot,
+        randao_reveal: VrfProof,
+        graffiti_settings: GraffitiSettings,
+        verification: ProduceBlockVerification,
+    ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
+        debug!(slot = %produce_at_slot, "Producing Pq block");
+
+        let should_build_on_full = self
+            .canonical_head
+            .fork_choice_read_lock()
+            .should_build_on_full(
+                &parent_root,
+                parent_payload_status,
+                produce_at_slot,
+                &self.spec,
+            )
+            .map_err(|e| {
+                BlockProductionError::BeaconChain(Box::new(BeaconChainError::ForkChoiceError(e)))
+            })?;
+
+        // The execution requests of the parent's payload, if the block builds on it.
+        let parent_execution_requests = if should_build_on_full {
+            match parent_envelope.as_deref() {
+                Some(SignedExecutionPayloadEnvelopeSummary::Pq(summary)) => {
+                    summary.execution_requests.clone()
+                }
+                // The bid of a parent from before the upgrade commits to another type of
+                // execution requests. Pq is supported from genesis only.
+                Some(SignedExecutionPayloadEnvelopeSummary::Gloas(_)) => {
+                    return Err(BlockProductionError::InvalidBlockVariant(
+                        "Pq block on a parent payload from before the Pq fork".to_owned(),
+                    ));
+                }
+                None => return Err(BlockProductionError::MissingParentExecutionPayload),
+            }
+        } else {
+            ExecutionRequestsPq::default()
+        };
+
+        // Part 1/3 (blocking)
+        //
+        // Perform the state advance and gather the operations of the block.
+        let chain = self.clone();
+        let graffiti = self
+            .graffiti_calculator
+            .get_graffiti(graffiti_settings)
+            .await;
+        let (partial_beacon_block, state) = self
+            .task_executor
+            .spawn_blocking_handle(
+                move || {
+                    chain.produce_partial_beacon_block_pq(
+                        state,
+                        state_root_opt,
+                        parent_root,
+                        produce_at_slot,
+                        randao_reveal,
+                        graffiti,
+                    )
+                },
+                "produce_partial_beacon_block_pq",
+            )
+            .ok_or(BlockProductionError::ShuttingDown)?
+            .await
+            .map_err(BlockProductionError::TokioJoin)??;
+
+        // Part 2/3 (async)
+        //
+        // Build the execution payload locally, on the payload that the parent executed or on
+        // the one it built on.
+        let parent_bid = state.latest_execution_payload_bid()?;
+        let executed_ancestor_hash = if should_build_on_full {
+            parent_bid.block_hash
+        } else {
+            parent_bid.parent_block_hash
+        };
+        let (local_signed_bid, local_build) = self
+            .clone()
+            .produce_execution_payload_bid(
+                &state,
+                parent_envelope,
+                produce_at_slot,
+                BID_VALUE_SELF_BUILD,
+                BUILDER_INDEX_SELF_BUILD,
+                executed_ancestor_hash,
+                None,
+            )
+            .await?;
+
+        // Part 3/3 (blocking)
+        //
+        // Complete the block with the execution payload bid.
+        let chain = self.clone();
+        self.task_executor
+            .spawn_blocking_handle(
+                move || {
+                    chain.complete_partial_beacon_block_pq(
+                        partial_beacon_block,
+                        local_signed_bid.message,
+                        local_build,
+                        parent_execution_requests,
+                        state,
+                        verification,
+                    )
+                },
+                "complete_partial_beacon_block_pq",
+            )
+            .ok_or(BlockProductionError::ShuttingDown)?
+            .await
+            .map_err(BlockProductionError::TokioJoin)?
+    }
+
+    /// Advances `state` to `produce_at_slot` and gathers what the block holds besides its
+    /// payload bid.
+    #[instrument(skip_all, level = "debug")]
+    fn produce_partial_beacon_block_pq(
+        self: &Arc<Self>,
+        mut state: BeaconState<T::EthSpec>,
+        state_root_opt: Option<Hash256>,
+        parent_root: Hash256,
+        produce_at_slot: Slot,
+        randao_reveal: VrfProof,
+        graffiti: Graffiti,
+    ) -> Result<(PartialBeaconBlockPq<T::EthSpec>, BeaconState<T::EthSpec>), BlockProductionError>
+    {
+        // It is invalid to try to produce a block using a state from a future slot.
+        if state.slot() > produce_at_slot {
+            return Err(BlockProductionError::StateSlotTooHigh {
+                produce_at_slot,
+                state_slot: state.slot(),
+            });
+        }
+
+        let slot_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_SLOT_PROCESS_TIMES);
+
+        // Ensure the state has performed a complete transition into the required slot.
+        complete_state_advance(
+            &mut state,
+            state_root_opt,
+            produce_at_slot,
+            self.builder_onboarding_cache.as_deref(),
+            &self.spec,
+        )?;
+
+        drop(slot_timer);
+
+        state.build_committee_cache(RelativeEpoch::Current, &self.spec)?;
+        state.update_pq_registration_cache()?;
+        state.apply_pending_mutations()?;
+
+        let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
+        let operations = self.get_pq_block_operations(&state);
+
+        Ok((
+            PartialBeaconBlockPq {
+                slot: state.slot(),
+                proposer_index,
+                parent_root,
+                randao_reveal,
+                graffiti,
+                operations,
+            },
+            state,
+        ))
+    }
+
+    /// The slashings and the attestations to include in a Pq block on `state`.
+    ///
+    /// None are included: the pools of this node hold no Pq operations.
+    fn get_pq_block_operations(
+        &self,
+        _state: &BeaconState<T::EthSpec>,
+    ) -> PqBlockOperations<T::EthSpec> {
+        PqBlockOperations::default()
+    }
+
+    /// Completes a Pq block with the self-build `bid` and computes its state root, then builds
+    /// and caches the payload envelope of the block.
+    #[instrument(skip_all, level = "debug")]
+    fn complete_partial_beacon_block_pq(
+        &self,
+        partial_beacon_block: PartialBeaconBlockPq<T::EthSpec>,
+        mut bid: types::ExecutionPayloadBid<T::EthSpec>,
+        local_build: LocalBuildResult<T::EthSpec>,
+        parent_execution_requests: ExecutionRequestsPq<T::EthSpec>,
+        mut state: BeaconState<T::EthSpec>,
+        verification: ProduceBlockVerification,
+    ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
+        let LocalBuildResult {
+            payload_data,
+            payload_value,
+            ..
+        } = local_build;
+
+        // The envelope carries the execution requests of Pq, and the bid commits to their root.
+        // The execution engine returns the requests that Gloas knows.
+        let execution_requests = ExecutionRequestsPq::from(payload_data.execution_requests);
+        bid.execution_requests_root = execution_requests.tree_hash_root();
+
+        let PartialBeaconBlockPq {
+            slot,
+            proposer_index,
+            parent_root,
+            randao_reveal,
+            graffiti,
+            operations,
+        } = partial_beacon_block;
+
+        let beacon_block = BeaconBlock::Pq(BeaconBlockPq {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root: Hash256::ZERO,
+            body: BeaconBlockBodyPq {
+                randao_reveal,
+                graffiti,
+                proposer_slashings: ProgressiveVariableList::try_from_iter(
+                    operations.proposer_slashings,
+                )
+                .map_err(BlockProductionError::SszTypesError)?,
+                attester_slashings: ProgressiveVariableList::try_from_iter(
+                    operations.attester_slashings,
+                )
+                .map_err(BlockProductionError::SszTypesError)?,
+                attestations: ProgressiveVariableList::try_from_iter(operations.attestations)
+                    .map_err(BlockProductionError::SszTypesError)?,
+                // A self-build carries the empty signature.
+                signed_execution_payload_bid: SignedExecutionPayloadBidPq {
+                    message: bid,
+                    signature: XmssSignature::empty(),
+                },
+                parent_execution_requests,
+                _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+            },
+        });
+
+        let signed_beacon_block = SignedBeaconBlock::from_block_pq(
+            beacon_block,
+            // The block is not signed here, that is the task of a validator client.
+            XmssSignature::empty(),
+        )?;
+
+        let block_size = signed_beacon_block.ssz_bytes_len();
+        debug!(%block_size, "Produced block on state");
+
+        metrics::observe(&metrics::BLOCK_SIZE, block_size as f64);
+
+        if block_size > self.config.max_network_size {
+            return Err(BlockProductionError::BlockTooLarge(block_size));
+        }
+
+        let process_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_PROCESS_TIMES);
+        let signature_strategy = match verification {
+            ProduceBlockVerification::VerifyRandao => BlockSignatureStrategy::VerifyRandao,
+            ProduceBlockVerification::NoVerification => BlockSignatureStrategy::NoVerification,
+        };
+
+        // Use a context without block root or proposer index so that both are checked.
+        let mut ctxt = ConsensusContext::new(signed_beacon_block.slot());
+
+        state_processing::per_block_processing(
+            &mut state,
+            &signed_beacon_block,
+            signature_strategy,
+            VerifyBlockRoot::True,
+            &mut ctxt,
+            &self.spec,
+        )?;
+        drop(process_timer);
+
+        let state_root_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_STATE_ROOT_TIMES);
+
+        let state_root = state.update_tree_hash_cache()?;
+
+        drop(state_root_timer);
+
+        let mut block = signed_beacon_block.into_message();
+        *block.state_root_mut() = state_root;
+
+        // Construct and cache the envelope of the locally built payload.
+        let beacon_block_root = block.tree_hash_root();
+        let signed_envelope =
+            SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+                message: ExecutionPayloadEnvelopePq {
+                    payload: payload_data.payload,
+                    execution_requests,
+                    builder_index: payload_data.builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root: block.parent_root(),
+                },
+                signature: XmssSignature::empty(),
+            });
+
+        // Verify the envelope against the state. This performs no state mutation.
+        verify_execution_payload_envelope(
+            &state,
+            &signed_envelope,
+            VerifySignatures::False,
+            state_root,
+            &self.spec,
+        )
+        .map_err(BlockProductionError::EnvelopeProcessingError)?;
+
+        // Cache the envelope for later retrieval by the validator for signing and publishing.
+        let (blobs, kzg_proofs) = payload_data.blobs_and_proofs;
+        let envelope: Arc<ExecutionPayloadEnvelope<T::EthSpec>> =
+            Arc::new(signed_envelope.into_message());
+        let blobs = Arc::new(blobs);
+        self.pending_payload_envelopes
+            .write()
+            .insert(PendingEnvelopeData {
+                envelope: envelope.clone(),
+                blobs: Some(blobs.clone()),
+            });
+
+        debug!(
+            %beacon_block_root,
+            slot = %payload_data.slot,
+            "Cached pending execution payload envelope"
+        );
+
+        metrics::inc_counter(&metrics::BLOCK_PRODUCTION_SUCCESSES);
+
+        trace!(
+            parent = ?block.parent_root(),
+            attestations = block.body().attestations_len(),
+            slot = %block.slot(),
+            "Produced beacon block"
+        );
+
+        // The consensus-layer rewards of a Pq block are not computed.
+        let consensus_block_value = 0;
+
+        Ok((
+            block,
+            state,
+            consensus_block_value,
+            payload_value,
+            Some((envelope, kzg_proofs, blobs)),
+            None,
+        ))
+    }
+}
