@@ -15,6 +15,7 @@ pub mod gossip_verified_payload_attestation;
 
 pub use gossip_verified_payload_attestation::{
     GossipVerificationContext, VerifiedPayloadAttestationMessage,
+    VerifiedPayloadAttestationMessagePq,
 };
 
 /// Returned when a payload attestation message was not successfully verified. It might not have

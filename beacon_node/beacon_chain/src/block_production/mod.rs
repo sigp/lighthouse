@@ -14,6 +14,7 @@ use crate::{
 mod bid_selection;
 mod gloas;
 mod pq;
+mod pq_attestations;
 
 pub use gloas::PayloadEnvelopeContents;
 

@@ -20,7 +20,7 @@ use tracing::{debug, instrument, warn};
 use types::{
     AbstractExecPayload, AttestationData, AttestationShufflingId, AttesterSlashingRef,
     BeaconBlockRef, BeaconState, BeaconStateError, ChainSpec, Checkpoint, Epoch, EthSpec,
-    ExecPayload, ExecutionBlockHash, Hash256, IndexedAttestationRef, IndexedPayloadAttestation,
+    ExecPayload, ExecutionBlockHash, Hash256, IndexedAttestationRef, PayloadAttestationData,
     RelativeEpoch, SignedBeaconBlock, Slot,
 };
 
@@ -1273,29 +1273,29 @@ where
     /// Validates a payload attestation for application to fork choice.
     fn validate_on_payload_attestation(
         &self,
-        indexed_payload_attestation: &IndexedPayloadAttestation<E>,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
     ) -> Result<(), InvalidPayloadAttestation> {
         // This check is from `is_valid_indexed_payload_attestation`, but we do it immediately to
         // avoid wasting time on junk attestations.
-        if indexed_payload_attestation.attesting_indices.is_empty() {
+        if attesting_indices.is_empty() {
             return Err(InvalidPayloadAttestation::EmptyAggregationBitfield);
         }
 
         // PTC attestation must be for a known block. If block is unknown, delay consideration until
         // the block is found (responsibility of caller).
-        let block = self
-            .proto_array
-            .get_block(&indexed_payload_attestation.data.beacon_block_root)
-            .ok_or(InvalidPayloadAttestation::UnknownHeadBlock {
-                beacon_block_root: indexed_payload_attestation.data.beacon_block_root,
-            })?;
+        let block = self.proto_array.get_block(&data.beacon_block_root).ok_or(
+            InvalidPayloadAttestation::UnknownHeadBlock {
+                beacon_block_root: data.beacon_block_root,
+            },
+        )?;
 
         // Not strictly part of the spec, but payload attestations to future slots are MORE INVALID
         // than payload attestations to blocks at previous slots.
-        if block.slot > indexed_payload_attestation.data.slot {
+        if block.slot > data.slot {
             return Err(InvalidPayloadAttestation::AttestsToFutureBlock {
                 block: block.slot,
-                attestation: indexed_payload_attestation.data.slot,
+                attestation: data.slot,
             });
         }
 
@@ -1389,7 +1389,12 @@ where
         Ok(())
     }
 
-    /// Register a payload attestation with the fork choice DAG.
+    /// Register the payload timeliness vote `data` of the validators at `attesting_indices` with
+    /// the fork choice DAG.
+    ///
+    /// The votes come from a payload attestation of a block, or from payload attestation
+    /// messages received on the wire. Their signatures were verified by the caller. From Pq on
+    /// blocks carry no payload attestations, so every vote comes from the wire.
     ///
     /// `ptc` is the PTC committee for the attestation's slot: a list of validator indices
     /// ordered by committee position. Each attesting validator index is resolved to its
@@ -1397,13 +1402,14 @@ where
     pub fn on_payload_attestation(
         &mut self,
         system_time_current_slot: Slot,
-        payload_attestation: &IndexedPayloadAttestation<E>,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
         is_from_block: AttestationFromBlock,
         ptc: &[usize],
     ) -> Result<(), Error<T::Error>> {
         self.update_time(system_time_current_slot)?;
 
-        if payload_attestation.data.beacon_block_root.is_zero() {
+        if data.beacon_block_root.is_zero() {
             return Ok(());
         }
 
@@ -1411,26 +1417,25 @@ where
         // have been processed at the correct slot when received on gossip, but then have the
         // wrong-slot by the time they make it to here (TOCTOU).
         // TODO(gloas): Consider inlining validate_on_payload_attestation here to look more like the spec.
-        self.validate_on_payload_attestation(payload_attestation)?;
+        self.validate_on_payload_attestation(data, attesting_indices)?;
 
         // PTC votes can only change the vote for their assigned beacon block, return early otherwise.
-        let block = self
-            .proto_array
-            .get_block(&payload_attestation.data.beacon_block_root)
-            .ok_or(InvalidPayloadAttestation::UnknownHeadBlock {
-                beacon_block_root: payload_attestation.data.beacon_block_root,
-            })?;
-        if block.slot != payload_attestation.data.slot {
+        let block = self.proto_array.get_block(&data.beacon_block_root).ok_or(
+            InvalidPayloadAttestation::UnknownHeadBlock {
+                beacon_block_root: data.beacon_block_root,
+            },
+        )?;
+        if block.slot != data.slot {
             return Ok(());
         }
 
         // Gossip payload attestations must be for the current slot.
         if matches!(is_from_block, AttestationFromBlock::False)
-            && payload_attestation.data.slot != self.fc_store.get_current_slot()
+            && data.slot != self.fc_store.get_current_slot()
         {
             return Err(
                 InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot {
-                    attestation_slot: payload_attestation.data.slot,
+                    attestation_slot: data.slot,
                     current_slot: self.fc_store.get_current_slot(),
                 }
                 .into(),
@@ -1441,7 +1446,7 @@ where
         // appear multiple times in the PTC committee.
         let mut ptc_indices = vec![];
         let mut validators_found = 0;
-        for validator_index in payload_attestation.attesting_indices.iter() {
+        for validator_index in attesting_indices.iter() {
             let mut found = false;
             for (ptc_index, &ptc_validator_index) in ptc.iter().enumerate() {
                 if ptc_validator_index == *validator_index as usize {
@@ -1455,10 +1460,10 @@ where
         }
 
         // Check that all the attesters are in the PTC
-        if validators_found != payload_attestation.attesting_indices.len() {
+        if validators_found != attesting_indices.len() {
             return Err(
                 InvalidPayloadAttestation::PayloadAttestationAttestersNotInPtc {
-                    attesting_indices_len: payload_attestation.attesting_indices.len(),
+                    attesting_indices_len: attesting_indices.len(),
                     attesting_indices_in_ptc: validators_found,
                 }
                 .into(),
@@ -1467,10 +1472,10 @@ where
 
         for &ptc_index in &ptc_indices {
             self.proto_array.process_payload_attestation(
-                payload_attestation.data.beacon_block_root,
+                data.beacon_block_root,
                 ptc_index,
-                payload_attestation.data.payload_present,
-                payload_attestation.data.blob_data_available,
+                data.payload_present,
+                data.blob_data_available,
             )?;
         }
 

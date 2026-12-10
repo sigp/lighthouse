@@ -2637,6 +2637,316 @@ async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
     assert_ne!(harness.head_block_root(), block_root);
 }
 
+/// A Pq chain whose attesting set attests in every slot, and whose payload timeliness
+/// committees vote, justifies and finalizes: the single attestations are verified as on
+/// gossip, packed into the blocks, and rewarded.
+#[tokio::test]
+async fn pq_chain_with_attestations_justifies_and_finalizes() {
+    use state_processing::per_block_processing::pq::get_attestation_signature_count;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_epoch = E::slots_per_epoch();
+
+    let last_slot = Slot::new(6 * slots_per_epoch);
+    let mut state = harness.get_current_state();
+    let mut attesters_of_previous_slot = 0;
+    let mut reward_epochs = 0;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        // At an epoch transition for which a whole epoch of attestations is in the chain, every
+        // validator is rewarded: all of them are in the attesting set and attested.
+        if slot % slots_per_epoch == 0 && slot.epoch(slots_per_epoch) >= 3 {
+            let mut advanced_state = state.clone();
+            complete_state_advance(&mut advanced_state, None, slot, None, &spec).unwrap();
+            for validator_index in 0..LOW_VALIDATOR_COUNT {
+                assert!(
+                    advanced_state.get_balance(validator_index).unwrap()
+                        > state.get_balance(validator_index).unwrap(),
+                    "validator {validator_index} should be rewarded at slot {slot}"
+                );
+            }
+            reward_epochs += 1;
+        }
+
+        let (block_root, block_contents, mut post_state) =
+            harness.add_block_at_slot(slot, state).await.unwrap();
+        let block = block_contents.0;
+        let body = block.message().body();
+
+        // The block holds the attestations of the previous slot, one signature for each
+        // attester, within the limits.
+        let signature_count = get_attestation_signature_count(body).unwrap();
+        assert_eq!(
+            signature_count, attesters_of_previous_slot,
+            "the block at slot {slot} should carry the attestations of the previous slot"
+        );
+        assert!(signature_count as u64 <= spec.max_attestation_signatures_per_block);
+        assert!(body.attestations_len() <= E::max_attestations_electra());
+        for attestation in body.attestations() {
+            let AttestationRef::Pq(attestation) = attestation else {
+                panic!("a Pq block should carry Pq attestations");
+            };
+            assert_eq!(attestation.data.slot + 1, slot);
+            assert_eq!(
+                attestation.signature.len(),
+                attestation.aggregation_bits.num_set_bits() * consts::pq::XMSS_SIGNATURE_SIZE
+            );
+        }
+
+        let head = harness.chain.canonical_head.cached_head();
+        assert_eq!(head.head_block_root(), Hash256::from(block_root));
+        assert_eq!(head.head_payload_status(), PayloadStatus::Full);
+
+        // The payload timeliness committee of the slot votes for the payload of the block.
+        let payload_votes = harness.make_payload_attestation_messages_pq(
+            &post_state,
+            block_root.into(),
+            slot,
+            true,
+            true,
+        );
+        assert!(!payload_votes.is_empty());
+        for payload_vote in payload_votes {
+            harness
+                .import_payload_attestation_message_pq(payload_vote)
+                .unwrap();
+        }
+        {
+            let fork_choice = harness.chain.canonical_head.fork_choice_read_lock();
+            assert!(fork_choice.ptc_votes_payload_timely(&block_root.into(), &spec));
+            assert!(fork_choice.ptc_votes_data_available(&block_root.into(), &spec));
+        }
+
+        // The committees of the slot attest to the block.
+        attesters_of_previous_slot = post_state
+            .get_beacon_committees_at_slot(slot)
+            .unwrap()
+            .iter()
+            .map(|beacon_committee| beacon_committee.committee.len())
+            .sum();
+        assert!(attesters_of_previous_slot > 0);
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+
+        state = post_state;
+    }
+    assert_eq!(reward_epochs, 4);
+
+    let head_state = harness.get_current_state();
+    assert_eq!(head_state.slot(), last_slot);
+    let justified_checkpoint = head_state.current_justified_checkpoint();
+    let finalized_checkpoint = head_state.finalized_checkpoint();
+    assert!(
+        finalized_checkpoint.epoch >= 3,
+        "the chain should finalize, finalized epoch is {}",
+        finalized_checkpoint.epoch
+    );
+    assert!(justified_checkpoint.epoch > finalized_checkpoint.epoch);
+    assert_eq!(harness.finalized_checkpoint(), finalized_checkpoint);
+    // The attesting set is unchanged, and the pool only holds what a block can still include.
+    assert_eq!(
+        head_state.attester_records().unwrap().len(),
+        LOW_VALIDATOR_COUNT
+    );
+    assert!(
+        harness
+            .chain
+            .single_attestation_pool
+            .read()
+            .num_signatures()
+            <= 2 * LOW_VALIDATOR_COUNT
+    );
+}
+
+/// Single attestations and payload timeliness votes of the Pq fork are rejected at gossip
+/// verification if their XMSS signature is not valid or their validator is not in the
+/// committee.
+#[tokio::test]
+async fn pq_attestations_and_payload_votes_with_invalid_signatures_are_rejected() {
+    use beacon_chain::payload_attestation_verification::Error as PayloadAttnError;
+    use beacon_chain::test_utils::PayloadAttestationImportError;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    let slot = Slot::new(1);
+    let (block_root, _, mut state) = harness
+        .add_block_at_slot(slot, harness.get_current_state())
+        .await
+        .unwrap();
+    let state_root = state.canonical_root().unwrap();
+
+    /*
+     * Single attestations.
+     */
+    let attestations =
+        harness.make_single_attestations_pq(&all_validators, &state, state_root, block_root, slot);
+    let (attestation, subnet_id) = attestations.first().cloned().unwrap();
+    let attester = attestation.attester_index as usize;
+    let committee = attestations
+        .iter()
+        .map(|(attestation, _)| attestation.attester_index as usize)
+        .collect::<Vec<_>>();
+    let outsider = (0..LOW_VALIDATOR_COUNT)
+        .find(|validator_index| !committee.contains(validator_index))
+        .unwrap();
+    let target_epoch = attestation.data.target.epoch;
+    let signing_root = attestation.data.signing_root(spec.get_domain(
+        target_epoch,
+        Domain::BeaconAttester,
+        &spec.fork_at_epoch(target_epoch),
+        harness.chain.genesis_validators_root,
+    ));
+    let verify = |attestation: &SingleAttestationPq, subnet_id: SubnetId| {
+        harness
+            .chain
+            .verify_single_attestation_pq_for_gossip(attestation, Some(subnet_id))
+            .map(|_| ())
+    };
+
+    // Signed by another validator.
+    let mut signed_by_another = attestation.clone();
+    signed_by_another.signature =
+        harness.sign_xmss_attestation(outsider, signing_root, target_epoch);
+    assert!(matches!(
+        verify(&signed_by_another, subnet_id),
+        Err(AttnError::InvalidSignature)
+    ));
+
+    // Signed by the attester at a reserved leaf, where the beacon chain accepts no signature.
+    let mut signed_at_reserved_leaf = attestation.clone();
+    signed_at_reserved_leaf.signature = harness
+        .pq_keys(attester)
+        .xmss
+        .sign(&signing_root.0, 0)
+        .unwrap();
+    assert!(matches!(
+        verify(&signed_at_reserved_leaf, subnet_id),
+        Err(AttnError::InvalidSignature)
+    ));
+
+    // Signed for other data.
+    let mut other_data = attestation.clone();
+    other_data.data.source.root = Hash256::repeat_byte(0x42);
+    assert!(matches!(
+        verify(&other_data, subnet_id),
+        Err(AttnError::InvalidSignature)
+    ));
+
+    // From a validator that is not in the committee, with its own valid signature.
+    let mut from_outsider = attestation.clone();
+    from_outsider.attester_index = outsider as u64;
+    from_outsider.signature = harness.sign_xmss_attestation(outsider, signing_root, target_epoch);
+    assert!(matches!(
+        verify(&from_outsider, subnet_id),
+        Err(AttnError::AttesterNotInCommittee { .. })
+    ));
+
+    // From a validator that does not exist.
+    let mut from_unknown = attestation.clone();
+    from_unknown.attester_index = LOW_VALIDATOR_COUNT as u64;
+    assert!(matches!(
+        verify(&from_unknown, subnet_id),
+        Err(AttnError::ValidatorIndexTooHigh(_))
+    ));
+
+    // On another subnet.
+    let other_subnet = SubnetId::new((*subnet_id + 1) % spec.attestation_subnet_count);
+    assert!(matches!(
+        verify(&attestation, other_subnet),
+        Err(AttnError::InvalidSubnetId { .. })
+    ));
+
+    // None of these marked the attester as seen: its attestation is accepted, once.
+    harness.process_single_attestations_pq(&[(attestation.clone(), subnet_id)]);
+    assert!(matches!(
+        verify(&attestation, subnet_id),
+        Err(AttnError::PriorAttestationKnown { .. })
+    ));
+    let pool = harness.chain.single_attestation_pool.read();
+    let pooled = pool.get(&attestation.data).unwrap();
+    assert_eq!(
+        pooled.signatures.keys().copied().collect::<Vec<_>>(),
+        vec![attester as u64]
+    );
+    drop(pool);
+
+    /*
+     * Payload timeliness votes.
+     */
+    let payload_votes =
+        harness.make_payload_attestation_messages_pq(&state, block_root.into(), slot, true, true);
+    let payload_vote = payload_votes.first().cloned().unwrap();
+    let ptc = state.get_ptc(slot, &spec).unwrap();
+    let non_member = (0..LOW_VALIDATOR_COUNT)
+        .find(|validator_index| !ptc.0.contains(validator_index))
+        .unwrap();
+    let vote_of_non_member =
+        harness.make_payload_attestation_message_pq(non_member, payload_vote.data.clone());
+
+    // Signed by another validator.
+    let mut signed_by_another = payload_vote.clone();
+    signed_by_another.signature = vote_of_non_member.signature.clone();
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(signed_by_another),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::InvalidSignature
+        ))
+    ));
+
+    // Signed for the other vote.
+    let mut other_vote = payload_vote.clone();
+    other_vote.data.payload_present = false;
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(other_vote),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::InvalidSignature
+        ))
+    ));
+
+    // From a validator that is not in the committee, with its own valid signature.
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(vote_of_non_member),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::NotInPTC { .. }
+        ))
+    ));
+
+    // No vote was counted so far.
+    let votes_are_timely = || {
+        harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .ptc_votes_payload_timely(&block_root.into(), &spec)
+    };
+    assert!(!votes_are_timely());
+
+    // The votes of the members are accepted, once each.
+    for payload_vote in payload_votes {
+        harness
+            .import_payload_attestation_message_pq(payload_vote)
+            .unwrap();
+    }
+    assert!(votes_are_timely());
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(payload_vote),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::PriorPayloadAttestationMessageKnown { .. }
+        ))
+    ));
+}
+
 // Ensure blocks from abandoned forks are pruned from the Hot DB
 #[tokio::test]
 async fn prunes_abandoned_fork_between_two_finalized_checkpoints() {

@@ -13,7 +13,8 @@ use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::per_block_processing::signature_sets::indexed_payload_attestation_signature_set_from_pubkeys;
 use types::{
-    ChainSpec, EthSpec, Hash256, IndexedPayloadAttestation, PTC, PayloadAttestationMessage, Slot,
+    ChainSpec, Domain, EthSpec, Hash256, IndexedPayloadAttestation, PTC, PayloadAttestationData,
+    PayloadAttestationMessage, PayloadAttestationMessagePq, SignedRoot, Slot, xmss_verify,
 };
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
@@ -45,77 +46,14 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
         let slot = payload_attestation_message.data.slot;
         let validator_index = payload_attestation_message.validator_index;
 
-        // [REJECT] The payload attestation's slot is at or after the Gloas fork.
-        if !ctx
-            .spec
-            .fork_name_at_slot::<T::EthSpec>(slot)
-            .gloas_enabled()
-        {
-            return Err(Error::PreGloasSlot { slot });
+        // From Pq on a payload timeliness vote carries an XMSS signature, see
+        // `VerifiedPayloadAttestationMessagePq`. One with a BLS signature is signed by nothing
+        // the chain accepts.
+        if ctx.spec.fork_name_at_slot::<T::EthSpec>(slot).pq_enabled() {
+            return Err(Error::InvalidSignature);
         }
 
-        // [IGNORE] `data.slot` is within the `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowance.
-        verify_propagation_slot_range(ctx.slot_clock, slot, ctx.spec)?;
-
-        // [IGNORE] There has been no other valid payload attestation message for this
-        // validator index.
-        if ctx
-            .observed_payload_attesters
-            .read()
-            .validator_has_been_observed(slot, validator_index as usize)
-            .map_err(BeaconChainError::from)?
-        {
-            return Err(Error::PriorPayloadAttestationMessageKnown {
-                validator_index,
-                slot,
-            });
-        }
-
-        // [IGNORE] `data.beacon_block_root` has been seen
-        // [REJECT] `data.beacon_block_root` passes validation.
-        //
-        // TODO(gloas): These two conditions are conflated. We need a status table to
-        // differentiate between:
-        // 1. Blocks we haven't seen (IGNORE), and
-        // 2. Blocks we've seen that are invalid (REJECT).
-        // Presently both cases return IGNORE.
-        let beacon_block_root = payload_attestation_message.data.beacon_block_root;
-        let block = ctx
-            .canonical_head
-            .fork_choice_read_lock()
-            .get_block(&beacon_block_root)
-            .ok_or(Error::UnknownHeadBlock { beacon_block_root })?;
-
-        // [IGNORE] The block referenced by `data.beacon_block_root` is at slot `data.slot`, i.e.
-        // the block has `block.slot == data.slot`. A PTC member assigned to an empty slot must not
-        // attest, so ignore messages that reference an earlier block.
-        if block.slot != slot {
-            return Err(Error::BlockNotAtSlot {
-                beacon_block_root,
-                block_slot: block.slot,
-                data_slot: slot,
-            });
-        }
-
-        let message_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
-        let ptc = with_cached_shuffling(
-            ctx.canonical_head,
-            ctx.shuffling_cache,
-            ctx.store,
-            ctx.builder_onboarding_cache,
-            ctx.spec,
-            beacon_block_root,
-            message_epoch,
-            |cached_shuffling, _| cached_shuffling.ptc_for_slot(slot),
-        )?;
-
-        // [REJECT] `validator_index` is within `get_ptc(state, data.slot)`.
-        if !ptc.0.contains(&(validator_index as usize)) {
-            return Err(Error::NotInPTC {
-                validator_index,
-                slot,
-            });
-        }
+        let ptc = verify_vote_and_get_ptc(&payload_attestation_message.data, validator_index, ctx)?;
 
         // Build the indexed form for signature verification and downstream fork choice.
         let indexed_payload_attestation = IndexedPayloadAttestation {
@@ -143,19 +81,7 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
             }
         }
 
-        // Record that we have received a valid payload attestation message from this
-        // validator. Double check with the write lock to handle race conditions.
-        if ctx
-            .observed_payload_attesters
-            .write()
-            .observe_validator(slot, validator_index as usize, ())
-            .map_err(BeaconChainError::from)?
-        {
-            return Err(Error::PriorPayloadAttestationMessageKnown {
-                validator_index,
-                slot,
-            });
-        }
+        observe_payload_attester(slot, validator_index, ctx)?;
 
         Ok(Self {
             payload_attestation_message,
@@ -179,6 +105,184 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
     pub fn into_payload_attestation_message(self) -> PayloadAttestationMessage {
         self.payload_attestation_message
     }
+}
+
+/// A `PayloadAttestationMessagePq` that has been verified for propagation on the gossip
+/// network: the vote of a member of the payload timeliness committee from Pq on, with its
+/// XMSS signature.
+#[derive(Educe)]
+#[educe(Clone, Debug)]
+pub struct VerifiedPayloadAttestationMessagePq<T: BeaconChainTypes> {
+    payload_attestation_message: PayloadAttestationMessagePq,
+    ptc: PTC<T::EthSpec>,
+}
+
+impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessagePq<T> {
+    pub fn new(
+        payload_attestation_message: PayloadAttestationMessagePq,
+        ctx: &GossipVerificationContext<'_, T>,
+    ) -> Result<Self, Error> {
+        let data = &payload_attestation_message.data;
+        let slot = data.slot;
+        let validator_index = payload_attestation_message.validator_index;
+
+        // Before Pq a payload timeliness vote carries a BLS signature.
+        if !ctx.spec.fork_name_at_slot::<T::EthSpec>(slot).pq_enabled() {
+            return Err(Error::InvalidSignature);
+        }
+
+        let ptc = verify_vote_and_get_ptc(data, validator_index, ctx)?;
+
+        // [REJECT] The signature is valid for the key that the validator registered, as the
+        // head state has it.
+        let xmss_pubkey = {
+            let head = ctx.canonical_head.cached_head();
+            let head_state = &head.snapshot.beacon_state;
+            if validator_index as usize >= head_state.validators().len() {
+                return Err(Error::UnknownValidatorIndex(validator_index));
+            }
+            head_state
+                .get_validator_xmss_pubkey(validator_index as usize)
+                .map_err(BeaconChainError::from)?
+        };
+        let epoch = slot.epoch(T::EthSpec::slots_per_epoch());
+        let domain = ctx.spec.get_domain(
+            epoch,
+            Domain::PTCAttester,
+            &ctx.spec.fork_at_epoch(epoch),
+            ctx.genesis_validators_root,
+        );
+        if !xmss_verify(
+            &xmss_pubkey,
+            data.signing_root(domain),
+            &payload_attestation_message.signature,
+        ) {
+            return Err(Error::InvalidSignature);
+        }
+
+        observe_payload_attester(slot, validator_index, ctx)?;
+
+        Ok(Self {
+            payload_attestation_message,
+            ptc,
+        })
+    }
+
+    pub fn payload_attestation_message(&self) -> &PayloadAttestationMessagePq {
+        &self.payload_attestation_message
+    }
+
+    /// The payload timeliness committee of the slot of the vote.
+    pub fn ptc(&self) -> &PTC<T::EthSpec> {
+        &self.ptc
+    }
+}
+
+/// The checks on a payload timeliness vote that do not involve its signature. Returns the
+/// payload timeliness committee of the slot of the vote, which the validator at
+/// `validator_index` is a member of.
+fn verify_vote_and_get_ptc<T: BeaconChainTypes>(
+    data: &PayloadAttestationData,
+    validator_index: u64,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<PTC<T::EthSpec>, Error> {
+    let slot = data.slot;
+
+    // [REJECT] The payload attestation's slot is at or after the Gloas fork.
+    if !ctx
+        .spec
+        .fork_name_at_slot::<T::EthSpec>(slot)
+        .gloas_enabled()
+    {
+        return Err(Error::PreGloasSlot { slot });
+    }
+
+    // [IGNORE] `data.slot` is within the `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowance.
+    verify_propagation_slot_range(ctx.slot_clock, slot, ctx.spec)?;
+
+    // [IGNORE] There has been no other valid payload attestation message for this
+    // validator index.
+    if ctx
+        .observed_payload_attesters
+        .read()
+        .validator_has_been_observed(slot, validator_index as usize)
+        .map_err(BeaconChainError::from)?
+    {
+        return Err(Error::PriorPayloadAttestationMessageKnown {
+            validator_index,
+            slot,
+        });
+    }
+
+    // [IGNORE] `data.beacon_block_root` has been seen
+    // [REJECT] `data.beacon_block_root` passes validation.
+    //
+    // TODO(gloas): These two conditions are conflated. We need a status table to
+    // differentiate between:
+    // 1. Blocks we haven't seen (IGNORE), and
+    // 2. Blocks we've seen that are invalid (REJECT).
+    // Presently both cases return IGNORE.
+    let beacon_block_root = data.beacon_block_root;
+    let block = ctx
+        .canonical_head
+        .fork_choice_read_lock()
+        .get_block(&beacon_block_root)
+        .ok_or(Error::UnknownHeadBlock { beacon_block_root })?;
+
+    // [IGNORE] The block referenced by `data.beacon_block_root` is at slot `data.slot`, i.e.
+    // the block has `block.slot == data.slot`. A PTC member assigned to an empty slot must not
+    // attest, so ignore messages that reference an earlier block.
+    if block.slot != slot {
+        return Err(Error::BlockNotAtSlot {
+            beacon_block_root,
+            block_slot: block.slot,
+            data_slot: slot,
+        });
+    }
+
+    let message_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
+    let ptc = with_cached_shuffling(
+        ctx.canonical_head,
+        ctx.shuffling_cache,
+        ctx.store,
+        ctx.builder_onboarding_cache,
+        ctx.spec,
+        beacon_block_root,
+        message_epoch,
+        |cached_shuffling, _| cached_shuffling.ptc_for_slot(slot),
+    )?;
+
+    // [REJECT] `validator_index` is within `get_ptc(state, data.slot)`.
+    if !ptc.0.contains(&(validator_index as usize)) {
+        return Err(Error::NotInPTC {
+            validator_index,
+            slot,
+        });
+    }
+
+    Ok(ptc)
+}
+
+/// Records that a valid payload timeliness vote of the validator at `validator_index` was
+/// received for `slot`. Checks again, under the write lock, that it is the first one: two
+/// votes of a validator can be verified at the same time.
+fn observe_payload_attester<T: BeaconChainTypes>(
+    slot: Slot,
+    validator_index: u64,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), Error> {
+    if ctx
+        .observed_payload_attesters
+        .write()
+        .observe_validator(slot, validator_index as usize, ())
+        .map_err(BeaconChainError::from)?
+    {
+        return Err(Error::PriorPayloadAttestationMessageKnown {
+            validator_index,
+            slot,
+        });
+    }
+    Ok(())
 }
 
 impl<T: BeaconChainTypes> BeaconChain<T> {

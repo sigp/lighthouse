@@ -1923,7 +1923,8 @@ impl<T: BeaconChainTypes> ExecutionPendingBlock<T> {
                 // regular attestations — the block may be old).
                 if let Err(e) = fork_choice.on_payload_attestation(
                     current_slot,
-                    indexed_payload_attestation,
+                    &indexed_payload_attestation.data,
+                    &indexed_payload_attestation.attesting_indices,
                     AttestationFromBlock::True,
                     &ptc.0,
                 ) && !matches!(e, ForkChoiceError::InvalidPayloadAttestation(_))
