@@ -54,11 +54,12 @@ use types::{
     Attestation, AttestationData, AttestationRef, AttesterSlashing, ColumnIndex, DataColumnSidecar,
     DataColumnSubnetId, EthSpec, Hash256, IndexedAttestation, LightClientFinalityUpdate,
     LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessage,
-    PayloadAttestationMessagePq, ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedVoluntaryExit,
-    SingleAttestation, SingleAttestationPq, Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId,
-    block::BlockImportSource, data::CellBitmap, execution::SignedExecutionProofEnvelope,
+    PayloadAttestationMessagePq, ProposerSlashing, ProposerSlashingPq, SignedAggregateAndProof,
+    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot, SubnetId,
+    SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
+    execution::SignedExecutionProofEnvelope,
 };
 
 use beacon_processor::work_reprocessing_queue::QueuedColumnReconstruction;
@@ -2345,6 +2346,74 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         validation_result
     }
 
+    /// Verifies a proposer slashing of the Pq fork from gossip and imports it, as
+    /// `process_gossip_proposer_slashing` does for a slashing with BLS signatures.
+    pub fn process_gossip_proposer_slashing_pq(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        proposer_slashing: ProposerSlashingPq,
+    ) -> MessageAcceptance {
+        let validator_index = proposer_slashing.signed_header_1.message.proposer_index;
+
+        let (validation_result, verified_slashing_opt) = match self
+            .chain
+            .verify_proposer_slashing_pq_for_gossip(proposer_slashing)
+        {
+            Ok(ObservationOutcome::New(slashing)) => (MessageAcceptance::Accept, Some(slashing)),
+            Ok(ObservationOutcome::AlreadyKnown) => {
+                debug!(
+                    reason = "Already seen a proposer slashing for that validator",
+                    validator_index,
+                    peer = %peer_id,
+                    "Dropping proposer slashing"
+                );
+                (MessageAcceptance::Ignore, None)
+            }
+            Err(e) => {
+                debug!(
+                    validator_index,
+                    %peer_id,
+                    error = ?e,
+                    "Dropping proposer slashing due to an error"
+                );
+
+                if matches!(e, BeaconChainError::ProposerSlashingValidationError(_)) {
+                    // Penalize peer slightly for invalids.
+                    self.gossip_penalize_peer(
+                        peer_id,
+                        PeerAction::HighToleranceError,
+                        "invalid_gossip_proposer_slashing",
+                    );
+                    (MessageAcceptance::Reject, None)
+                } else {
+                    // This is likely a fault with the beacon chain and not necessarily a
+                    // malicious message from the peer.
+                    (MessageAcceptance::Ignore, None)
+                }
+            }
+        };
+
+        self.propagate_validation_result(message_id, peer_id, validation_result);
+
+        if let Some(slashing) = verified_slashing_opt {
+            metrics::inc_counter(&metrics::BEACON_PROCESSOR_PROPOSER_SLASHING_VERIFIED_TOTAL);
+
+            // Register the slashing with any monitored validators.
+            self.chain
+                .validator_monitor
+                .read()
+                .register_gossip_proposer_slashing_pq(slashing.as_inner());
+
+            self.chain.import_proposer_slashing_pq(slashing);
+            debug!("Successfully imported proposer slashing");
+
+            metrics::inc_counter(&metrics::BEACON_PROCESSOR_PROPOSER_SLASHING_IMPORTED_TOTAL);
+        }
+
+        validation_result
+    }
+
     pub fn process_gossip_attester_slashing(
         self: &Arc<Self>,
         message_id: MessageId,
@@ -2371,7 +2440,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     "Dropping attester slashing due to an error"
                 );
 
-                if matches!(e, BeaconChainError::AttesterSlashingValidationError(_)) {
+                // [New in Pq] A slashing with more signatures than a block can carry is invalid
+                // on its topic.
+                if matches!(
+                    e,
+                    BeaconChainError::AttesterSlashingValidationError(_)
+                        | BeaconChainError::AttesterSlashingSignaturesLimitExceeded { .. }
+                ) {
                     // Penalize peer slightly for invalids.
                     self.gossip_penalize_peer(
                         peer_id,

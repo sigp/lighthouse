@@ -3309,6 +3309,149 @@ where
         }
     }
 
+    /// The XMSS signature of `signing_root` by the validator at `validator_index`, at a leaf of
+    /// `slot` that the leaf schedule (`types::pq::leaf_schedule`) gives to no message:
+    /// `unscheduled_offset` must be 5, 6 or 7.
+    ///
+    /// A slashing needs two different messages for one duty from a validator, and a key must
+    /// not sign two different messages at one leaf. The second message is signed here, so that
+    /// it shares its leaf with nothing that the harness signs at the leaves of the schedule.
+    pub fn sign_xmss_at_unscheduled_leaf(
+        &self,
+        validator_index: usize,
+        signing_root: Hash256,
+        slot: Slot,
+        unscheduled_offset: u32,
+    ) -> XmssSignature {
+        assert!(
+            (5..8).contains(&unscheduled_offset),
+            "the schedule uses the offsets 0, 2, 3 and 4 of a slot, and 1 is left alone"
+        );
+        let first_leaf_of_slot = xmss_slot_leaf_index(slot, XmssSlotLeaf::BlockProposal)
+            .expect("leaf index of the slot");
+        self.pq_keys(validator_index)
+            .xmss
+            .sign(&signing_root.0, first_leaf_of_slot + unscheduled_offset)
+            .expect("XMSS signing succeeds")
+    }
+
+    /// A proposer slashing of the Pq fork: `signed_header_1`, and a second header of the same
+    /// proposer for the same slot with another state root.
+    ///
+    /// `signed_header_1` is taken as it is, as the header of a block that the proposer signed
+    /// at the leaf of its proposal. The second header is signed at a leaf of the slot that the
+    /// leaf schedule does not use (offset 5), so this must be called once for a proposer and
+    /// slot.
+    pub fn make_proposer_slashing_pq(
+        &self,
+        signed_header_1: SignedBeaconBlockHeaderPq,
+    ) -> ProposerSlashingPq {
+        let mut header_2 = signed_header_1.message.clone();
+        header_2.state_root = Hash256::repeat_byte(0x42);
+
+        let domain = self.spec.get_domain(
+            header_2.slot.epoch(E::slots_per_epoch()),
+            Domain::BeaconProposer,
+            &self.chain.canonical_head.cached_head().head_fork(),
+            self.chain.genesis_validators_root,
+        );
+        let signature = self.sign_xmss_at_unscheduled_leaf(
+            header_2.proposer_index as usize,
+            header_2.signing_root(domain),
+            header_2.slot,
+            5,
+        );
+
+        ProposerSlashingPq {
+            signed_header_1,
+            signed_header_2: SignedBeaconBlockHeaderPq {
+                message: header_2,
+                signature,
+            },
+        }
+    }
+
+    /// An attester slashing of the Pq fork for a double vote with target `target_epoch`: two
+    /// attestations with different data, the first by `validator_indices_1` and the second by
+    /// `validator_indices_2`, each with one XMSS signature for each of its validators. The
+    /// validators in both sets are the ones that the slashing slashes.
+    ///
+    /// The first attestation is signed at the leaf of the attestation with target
+    /// `target_epoch`, so its validators must not attest with that target otherwise. The
+    /// second is signed at a leaf of the first slot of the epoch that the leaf schedule does
+    /// not use (offset 6), so this must be called once for a validator and target epoch.
+    pub fn make_attester_slashing_pq(
+        &self,
+        validator_indices_1: &[u64],
+        validator_indices_2: &[u64],
+        target_epoch: Epoch,
+    ) -> AttesterSlashingPq<E> {
+        let first_slot = target_epoch.start_slot(E::slots_per_epoch());
+        let data_1 = AttestationData {
+            slot: first_slot,
+            index: 0,
+            beacon_block_root: Hash256::repeat_byte(1),
+            source: Checkpoint {
+                epoch: Epoch::new(0),
+                root: Hash256::zero(),
+            },
+            target: Checkpoint {
+                epoch: target_epoch,
+                root: Hash256::repeat_byte(1),
+            },
+        };
+        let mut data_2 = data_1.clone();
+        data_2.beacon_block_root = Hash256::repeat_byte(2);
+        data_2.target.root = Hash256::repeat_byte(2);
+
+        let domain = self.spec.get_domain(
+            target_epoch,
+            Domain::BeaconAttester,
+            &self.chain.canonical_head.cached_head().head_fork(),
+            self.chain.genesis_validators_root,
+        );
+        let indexed_attestation =
+            |validator_indices: &[u64],
+             data: AttestationData,
+             sign: &(dyn Fn(usize, Hash256) -> XmssSignature + Sync)| {
+                let signing_root = data.signing_root(domain);
+                let mut validator_indices = validator_indices.to_vec();
+                validator_indices.sort_unstable();
+                let signatures = validator_indices
+                    .par_iter()
+                    .map(|&validator_index| sign(validator_index as usize, signing_root))
+                    .collect::<Vec<_>>();
+                IndexedAttestationPq {
+                    attesting_indices: ProgressiveVariableList::new(validator_indices).unwrap(),
+                    data,
+                    signature: VariableList::new(
+                        signatures
+                            .iter()
+                            .flat_map(|signature| signature.as_bytes().iter().copied())
+                            .collect(),
+                    )
+                    .unwrap(),
+                }
+            };
+
+        AttesterSlashingPq {
+            attestation_1: indexed_attestation(
+                validator_indices_1,
+                data_1,
+                &|validator_index, signing_root| {
+                    self.sign_xmss_attestation(validator_index, signing_root, target_epoch)
+                },
+            ),
+            attestation_2: indexed_attestation(
+                validator_indices_2,
+                data_2,
+                &|validator_index, signing_root| {
+                    self.sign_xmss_at_unscheduled_leaf(validator_index, signing_root, first_slot, 6)
+                },
+            ),
+        }
+    }
+
     pub fn add_bls_to_execution_change(
         &self,
         validator_index: u64,

@@ -1800,6 +1800,24 @@ impl<E: EthSpec> ValidatorMonitor<E> {
         )
     }
 
+    /// Register a proposer slashing of XMSS-signed headers from the gossip network.
+    pub fn register_gossip_proposer_slashing_pq(&self, slashing: &ProposerSlashingPq) {
+        self.register_proposer_slashing(
+            "gossip",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
+    /// Register a proposer slashing of XMSS-signed headers from the HTTP API.
+    pub fn register_api_proposer_slashing_pq(&self, slashing: &ProposerSlashingPq) {
+        self.register_proposer_slashing(
+            "api",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
     /// Register a proposer slashing of XMSS-signed headers included in a *valid* Pq
     /// `BeaconBlock`.
     pub fn register_block_proposer_slashing_pq(&self, slashing: &ProposerSlashingPq) {

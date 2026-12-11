@@ -21,6 +21,7 @@ use eth2::types::{
 use lighthouse_network::PubsubMessage;
 use network::NetworkMessage;
 use operation_pool::ReceivedPreCapella;
+use serde::{Deserialize, Serialize};
 use slot_clock::SlotClock;
 use ssz::{Decode, Encode};
 use std::collections::HashSet;
@@ -29,8 +30,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use types::{
     Attestation, AttestationData, AttesterSlashing, ForkName, PayloadAttestationMessage,
-    PayloadAttestationMessagePq, ProposerSlashing, SignedBlsToExecutionChange, SignedVoluntaryExit,
-    SyncCommitteeMessage,
+    PayloadAttestationMessagePq, ProposerSlashing, ProposerSlashingPq, SignedBlsToExecutionChange,
+    SignedVoluntaryExit, SyncCommitteeMessage,
 };
 use warp::filters::BoxedFilter;
 use warp::http::response::Builder;
@@ -259,6 +260,23 @@ pub fn post_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
         .boxed()
 }
 
+/// A proposer slashing as the pool endpoints take it: with the BLS signatures of its headers,
+/// or with their XMSS signatures from Pq on. The two differ in the length of the signatures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AnyProposerSlashing {
+    Bls(ProposerSlashing),
+    Pq(Box<ProposerSlashingPq>),
+}
+
+/// The proposer slashings of the pool, as the fork at the current slot signs them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AnyProposerSlashings {
+    Bls(Vec<ProposerSlashing>),
+    Pq(Vec<ProposerSlashingPq>),
+}
+
 /// GET beacon/pool/proposer_slashings
 pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
     beacon_pool_path: &BeaconPoolPathFilter<T>,
@@ -270,8 +288,12 @@ pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    let attestations = chain.op_pool.get_all_proposer_slashings();
-                    Ok(GenericResponse::from(attestations))
+                    let slashings = if utils::pq_enabled_now(&chain) {
+                        AnyProposerSlashings::Pq(chain.op_pool.get_all_proposer_slashings_pq())
+                    } else {
+                        AnyProposerSlashings::Bls(chain.op_pool.get_all_proposer_slashings())
+                    };
+                    Ok(GenericResponse::from(slashings))
                 })
             },
         )
@@ -292,10 +314,17 @@ pub fn post_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             slashing: ProposerSlashing,
+             slashing: AnyProposerSlashing,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    utils::reject_if_not_implemented_in_pq_now(&chain, "proposer slashings")?;
+                    // The chain refuses a slashing whose signatures are not those of the fork
+                    // at the current slot.
+                    let slashing = match slashing {
+                        AnyProposerSlashing::Bls(slashing) => slashing,
+                        AnyProposerSlashing::Pq(slashing) => {
+                            return post_proposer_slashing_pq(&chain, *slashing, &network_tx);
+                        }
+                    };
                     let outcome = chain
                         .verify_proposer_slashing_for_gossip(slashing.clone())
                         .map_err(|e| {
@@ -329,6 +358,37 @@ pub fn post_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .boxed()
 }
 
+/// Verifies a proposer slashing of the Pq fork as gossip does, publishes it and adds it to the
+/// operation pool.
+fn post_proposer_slashing_pq<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    slashing: ProposerSlashingPq,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+) -> Result<(), warp::Rejection> {
+    let outcome = chain
+        .verify_proposer_slashing_pq_for_gossip(slashing.clone())
+        .map_err(|e| {
+            warp_utils::reject::object_invalid(format!("gossip verification failed: {:?}", e))
+        })?;
+
+    // Notify the validator monitor.
+    chain
+        .validator_monitor
+        .read()
+        .register_api_proposer_slashing_pq(&slashing);
+
+    if let ObservationOutcome::New(slashing) = outcome {
+        utils::publish_pubsub_message(
+            network_tx,
+            PubsubMessage::ProposerSlashingPq(Box::new(slashing.clone().into_inner())),
+        )?;
+
+        chain.import_proposer_slashing_pq(slashing);
+    }
+
+    Ok(())
+}
+
 /// GET beacon/pool/attester_slashings
 pub fn get_beacon_pool_attester_slashings<T: BeaconChainTypes>(
     beacon_pool_path_any: &BeaconPoolPathAnyFilter<T>,
@@ -358,7 +418,9 @@ pub fn get_beacon_pool_attester_slashings<T: BeaconChainTypes>(
                     let slashings = slashings
                         .into_iter()
                         .filter(|slashing| {
-                            if fork_name.gloas_enabled() {
+                            if fork_name.pq_enabled() {
+                                matches!(slashing, AttesterSlashing::Pq(_))
+                            } else if fork_name.gloas_enabled() {
                                 matches!(slashing, AttesterSlashing::Gloas(_))
                             } else if fork_name.electra_enabled() {
                                 matches!(slashing, AttesterSlashing::Electra(_))
@@ -402,7 +464,8 @@ pub fn post_beacon_pool_attester_slashings<T: BeaconChainTypes>(
             // The header (or, failing that, the fork at the current wall-clock slot) decides which
             // slashing variant to deserialize: from Gloas onwards (EIP-7688) the variants are
             // structurally identical in JSON but merkleize differently, so untagged deserialization
-            // cannot distinguish them.
+            // cannot distinguish them. The chain refuses a variant whose signatures are not those
+            // of the fork at the current slot: XMSS signatures from Pq on, BLS signatures before.
             |_endpoint_version: EndpointVersion,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
@@ -410,7 +473,6 @@ pub fn post_beacon_pool_attester_slashings<T: BeaconChainTypes>(
              consensus_version: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    utils::reject_if_not_implemented_in_pq_now(&chain, "attester slashings")?;
                     let fork_name = match consensus_version {
                         Some(fork_name) => fork_name,
                         None => chain

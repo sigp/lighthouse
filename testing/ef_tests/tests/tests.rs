@@ -1070,15 +1070,14 @@ fn gossip_beacon_block() {
     GossipValidationHandler::<Spec>::new("gossip_beacon_block").run();
 }
 
-// Slashings are decoded and ignored on gossip at Pq: their verification does not exist yet.
 #[test]
 fn gossip_proposer_slashing() {
-    GossipValidationHandler::<Spec>::pre_pq("gossip_proposer_slashing").run();
+    GossipValidationHandler::<Spec>::new("gossip_proposer_slashing").run();
 }
 
 #[test]
 fn gossip_attester_slashing() {
-    GossipValidationHandler::<Spec>::pre_pq("gossip_attester_slashing").run();
+    GossipValidationHandler::<Spec>::new("gossip_attester_slashing").run();
 }
 
 #[test]

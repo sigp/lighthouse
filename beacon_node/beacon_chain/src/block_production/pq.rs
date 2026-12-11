@@ -15,11 +15,13 @@ use proto_array::PayloadStatus;
 use ssz::{Encode, TryFromIter};
 use ssz_types::ProgressiveVariableList;
 use state_processing::envelope_processing::verify_execution_payload_envelope;
+use state_processing::per_block_processing::pq::verify_proposer_slashing_pq;
+use state_processing::per_block_processing::verify_attester_slashing_pq_serially;
 use state_processing::state_advance::complete_state_advance;
 use state_processing::{
     BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot, VerifySignatures,
 };
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument, trace, warn};
 use tree_hash::TreeHash;
 use types::consts::gloas::BUILDER_INDEX_SELF_BUILD;
 use types::{
@@ -37,6 +39,19 @@ use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, BlockProductionError,
     ProduceBlockVerification, graffiti_calculator::GraffitiSettings, metrics,
 };
+
+/// The part of the `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation signatures of a block
+/// that its attester slashings may use, as a divisor: one half.
+///
+/// The attester slashings and the attestations of a block share that limit. Slashings are
+/// packed first, as in the blocks of the earlier forks, and one slashing of
+/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK // 2` validators would leave no room for any
+/// attestation, block after block while a large slashing is included part by part. With one
+/// half, a block slashes up to `MAX_ATTESTATION_SIGNATURES_PER_BLOCK // 4` attesters and still
+/// has room for the attestations of one slot of a full attesting set (on mainnet), so that the
+/// attesters of the previous slot keep the rewards that depend on timely inclusion. What the
+/// slashings do not use goes to the attestations.
+const ATTESTER_SLASHING_SIGNATURES_DIVISOR: usize = 2;
 
 /// The operations of a Pq block: those that carry XMSS signatures.
 #[derive(Default)]
@@ -240,21 +255,74 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// The slashings and the attestations to include in a Pq block on `state`, the state at the
     /// slot of the block.
     ///
-    /// The attestations are built from the single attestations that this node verified. No
-    /// slashings are included: the operation pool holds none of the Pq types.
+    /// The slashings come from the operation pool, which trims each attester slashing to the
+    /// validators that it still slashes in `state`. The attestations are built from the single
+    /// attestations that this node verified. The attester slashings take up to one part in
+    /// `ATTESTER_SLASHING_SIGNATURES_DIVISOR` of the attestation signatures that the block may
+    /// carry, and the attestations what is left.
     fn get_pq_block_operations(
         &self,
         state: &BeaconState<T::EthSpec>,
     ) -> Result<PqBlockOperations<T::EthSpec>, BlockProductionError> {
+        let max_signatures = self.spec.max_attestation_signatures_per_block as usize;
+
+        let (mut proposer_slashings, mut attester_slashings) = self.op_pool.get_slashings_pq(
+            state,
+            max_signatures / ATTESTER_SLASHING_SIGNATURES_DIVISOR,
+            &self.spec,
+        );
+
+        // The block must not be lost to a slashing that the state transition refuses. Gossip
+        // checked the signatures against another state, which another branch can give other
+        // public keys, and a trimmed attester slashing is not the object that gossip checked.
+        proposer_slashings.retain(|slashing| {
+            verify_proposer_slashing_pq(slashing, state, VerifySignatures::True, &self.spec)
+                .map_err(|e| {
+                    warn!(
+                        err = ?e,
+                        block_slot = %state.slot(),
+                        proposer_index = slashing.proposer_index(),
+                        "Attempted to include an invalid proposer slashing"
+                    );
+                })
+                .is_ok()
+        });
+        attester_slashings.retain(|slashing| {
+            verify_attester_slashing_pq_serially(state, slashing, &self.spec)
+                .map_err(|e| {
+                    warn!(
+                        err = ?e,
+                        block_slot = %state.slot(),
+                        "Attempted to include an invalid attester slashing"
+                    );
+                })
+                .is_ok()
+        });
+
+        let attester_slashing_signatures = attester_slashings
+            .iter()
+            .map(|slashing| {
+                slashing
+                    .attestation_1
+                    .attesting_indices
+                    .len()
+                    .saturating_add(slashing.attestation_2.attesting_indices.len())
+            })
+            .fold(0usize, usize::saturating_add);
+
         let attestation_packing_timer =
             metrics::start_timer(&metrics::BLOCK_PRODUCTION_ATTESTATION_TIMES);
-        let attestations =
-            compute_block_attestations(state, &self.single_attestation_pool.read(), &self.spec)?;
+        let attestations = compute_block_attestations(
+            state,
+            &self.single_attestation_pool.read(),
+            max_signatures.saturating_sub(attester_slashing_signatures),
+            &self.spec,
+        )?;
         drop(attestation_packing_timer);
 
         Ok(PqBlockOperations {
-            proposer_slashings: Vec::new(),
-            attester_slashings: Vec::new(),
+            proposer_slashings,
+            attester_slashings,
             attestations,
         })
     }

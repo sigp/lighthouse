@@ -265,6 +265,16 @@ pub enum BeaconChainError {
     FailedColumnCustodyInfoUpdate,
     /// The named handling of a Pq container is not implemented.
     PqNotImplemented(String),
+    /// An attester slashing of the Pq fork carries more signatures than a block may, which
+    /// its topic rejects.
+    AttesterSlashingSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
+    /// A slashing carries the signatures of the other scheme than that of the named fork,
+    /// which is the fork at the current slot: BLS signatures from Pq on, or XMSS signatures
+    /// before Pq.
+    SlashingInconsistentWithFork(ForkName),
 }
 
 easy_from_to!(SlotProcessingError, BeaconChainError);

@@ -31,7 +31,7 @@ use types::{
     ForkVersionDecode, Hash256, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
     PartialDataColumnGroupId, PartialDataColumnHeader, PartialDataColumnSidecarFulu,
     PartialDataColumnSidecarGloas, PayloadAttestationMessage, PayloadAttestationMessagePq,
-    ProposerSlashing, SignedAggregateAndProof, SignedAggregateAndProofElectra,
+    ProposerSlashing, ProposerSlashingPq, SignedAggregateAndProof, SignedAggregateAndProofElectra,
     SignedAggregateAndProofGloas, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
     SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot,
@@ -466,9 +466,13 @@ impl<E: EthSpec> GossipTester<E> {
         let peer_id = PeerId::random();
 
         match topic {
-            Topic::ProposerSlashing => {
-                self.process_proposer_slashing(path, message_meta, message_id.clone(), peer_id)?
-            }
+            Topic::ProposerSlashing => self.process_proposer_slashing(
+                path,
+                message_meta,
+                fork_name,
+                message_id.clone(),
+                peer_id,
+            )?,
             Topic::AttesterSlashing => self.process_attester_slashing(
                 path,
                 message_meta,
@@ -577,11 +581,21 @@ impl<E: EthSpec> GossipTester<E> {
         &self,
         path: &Path,
         message_meta: &MessageMeta,
+        fork_name: ForkName,
         message_id: MessageId,
         peer_id: PeerId,
     ) -> Result<(), Error> {
-        let slashing: ProposerSlashing =
-            ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
+        let ssz_path = path.join(format!("{}.ssz_snappy", message_meta.message));
+
+        // [Modified in Pq] The headers of the slashing carry XMSS signatures.
+        if fork_name.pq_enabled() {
+            let slashing: ProposerSlashingPq = ssz_decode_file(&ssz_path)?;
+            self.network_beacon_processor
+                .process_gossip_proposer_slashing_pq(message_id, peer_id, slashing);
+            return Ok(());
+        }
+
+        let slashing: ProposerSlashing = ssz_decode_file(&ssz_path)?;
 
         self.network_beacon_processor
             .process_gossip_proposer_slashing(message_id, peer_id, slashing);
@@ -597,7 +611,9 @@ impl<E: EthSpec> GossipTester<E> {
         peer_id: PeerId,
     ) -> Result<(), Error> {
         let ssz_path = path.join(format!("{}.ssz_snappy", message_meta.message));
-        let slashing: AttesterSlashing<E> = if fork_name.gloas_enabled() {
+        let slashing: AttesterSlashing<E> = if fork_name.pq_enabled() {
+            ssz_decode_file(&ssz_path).map(AttesterSlashing::Pq)?
+        } else if fork_name.gloas_enabled() {
             ssz_decode_file(&ssz_path).map(AttesterSlashing::Gloas)?
         } else if fork_name.electra_enabled() {
             ssz_decode_file(&ssz_path).map(AttesterSlashing::Electra)?

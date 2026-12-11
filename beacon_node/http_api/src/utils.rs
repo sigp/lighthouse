@@ -58,22 +58,27 @@ pub fn reject_if_removed_in_pq_now<T: BeaconChainTypes>(
     }
 }
 
-/// Rejects a request for `what` as not implemented if the Pq fork is active at the current slot.
-///
-/// The beacon chain does not verify the proposer and attester slashings, the builder bids and
-/// the proposer preferences of the Pq fork, which carry XMSS signatures. The node takes none of
-/// them, so that no message with a BLS signature goes out on a topic of the Pq fork.
-pub fn reject_if_not_implemented_in_pq_now<T: BeaconChainTypes>(
-    chain: &BeaconChain<T>,
-    what: &str,
-) -> Result<(), Rejection> {
-    let pq_enabled = chain.slot().is_ok_and(|slot| {
+/// Whether the Pq fork is active at the current slot. It is not before genesis, when the slot
+/// clock does not read.
+pub fn pq_enabled_now<T: BeaconChainTypes>(chain: &BeaconChain<T>) -> bool {
+    chain.slot().is_ok_and(|slot| {
         chain
             .spec
             .fork_name_at_slot::<T::EthSpec>(slot)
             .pq_enabled()
-    });
-    if pq_enabled {
+    })
+}
+
+/// Rejects a request for `what` as not implemented if the Pq fork is active at the current slot.
+///
+/// The beacon chain does not verify the builder bids and the proposer preferences of the Pq
+/// fork, which carry XMSS signatures. The node takes none of them, so that no message with a
+/// BLS signature goes out on a topic of the Pq fork.
+pub fn reject_if_not_implemented_in_pq_now<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    what: &str,
+) -> Result<(), Rejection> {
+    if pq_enabled_now(chain) {
         return Err(warp_utils::reject::pq_not_implemented(format!(
             "{what} in the {} fork",
             ForkName::Pq

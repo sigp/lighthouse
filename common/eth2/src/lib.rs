@@ -2180,6 +2180,41 @@ impl BeaconNodeHttpClient {
         self.get(path).await
     }
 
+    /// `POST beacon/pool/proposer_slashings` with a proposer slashing of the Pq fork, whose
+    /// headers carry XMSS signatures.
+    pub async fn post_beacon_pool_proposer_slashings_pq(
+        &self,
+        slashing: &ProposerSlashingPq,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("proposer_slashings");
+
+        self.post(path, slashing).await?;
+
+        Ok(())
+    }
+
+    /// `GET beacon/pool/proposer_slashings` of a node at the Pq fork, whose pool holds the
+    /// proposer slashings with XMSS signatures.
+    pub async fn get_beacon_pool_proposer_slashings_pq(
+        &self,
+    ) -> Result<GenericResponse<Vec<ProposerSlashingPq>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("proposer_slashings");
+
+        self.get(path).await
+    }
+
     /// `POST beacon/pool/voluntary_exits`
     pub async fn post_beacon_pool_voluntary_exits(
         &self,

@@ -4,8 +4,9 @@ use crate::per_block_processing::{
         AttesterSlashingValidationError, BlsExecutionChangeValidationError, ExitValidationError,
         ProposerSlashingValidationError,
     },
-    verify_attester_slashing, verify_bls_to_execution_change, verify_exit,
-    verify_proposer_slashing,
+    pq::verify_proposer_slashing_pq,
+    verify_attester_slashing, verify_attester_slashing_pq_serially, verify_bls_to_execution_change,
+    verify_exit, verify_proposer_slashing,
 };
 #[cfg(feature = "arbitrary")]
 use arbitrary::Arbitrary;
@@ -17,7 +18,7 @@ use std::marker::PhantomData;
 use types::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingOnDisk, AttesterSlashingRefOnDisk,
     BeaconState, ChainSpec, Epoch, EthSpec, Fork, ForkVersion, ProposerSlashing,
-    SignedBlsToExecutionChange, SignedVoluntaryExit,
+    ProposerSlashingPq, SignedBlsToExecutionChange, SignedVoluntaryExit,
 };
 
 const MAX_FORKS_VERIFIED_AGAINST: usize = 2;
@@ -232,12 +233,19 @@ impl<E: EthSpec> VerifyOperation<E> for SignedVoluntaryExit {
 impl<E: EthSpec> VerifyOperation<E> for AttesterSlashing<E> {
     type Error = AttesterSlashingValidationError;
 
+    /// The XMSS signatures of a Pq slashing are checked against the keys that the attesters
+    /// registered in `state`, one after the other on the calling thread, see
+    /// `verify_attester_slashing_pq_serially`.
     fn validate(
         self,
         state: &BeaconState<E>,
         spec: &ChainSpec,
     ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
-        verify_attester_slashing(state, self.to_ref(), VerifySignatures::True, spec)?;
+        if let AttesterSlashing::Pq(attester_slashing) = &self {
+            verify_attester_slashing_pq_serially(state, attester_slashing, spec)?;
+        } else {
+            verify_attester_slashing(state, self.to_ref(), VerifySignatures::True, spec)?;
+        }
         Ok(SigVerifiedOp::new(self, state))
     }
 
@@ -259,6 +267,32 @@ impl<E: EthSpec> VerifyOperation<E> for ProposerSlashing {
         spec: &ChainSpec,
     ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
         verify_proposer_slashing(&self, state, VerifySignatures::True, spec)?;
+        Ok(SigVerifiedOp::new(self, state))
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    fn verification_epochs(&self) -> SmallVec<[Epoch; MAX_FORKS_VERIFIED_AGAINST]> {
+        // Only need a single epoch because the slots of the two headers must be equal.
+        smallvec![
+            self.signed_header_1
+                .message
+                .slot
+                .epoch(E::slots_per_epoch())
+        ]
+    }
+}
+
+impl<E: EthSpec> VerifyOperation<E> for ProposerSlashingPq {
+    type Error = ProposerSlashingValidationError;
+
+    /// The XMSS signatures of the two headers are checked against the key that the proposer
+    /// registered in `state`.
+    fn validate(
+        self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+    ) -> Result<SigVerifiedOp<Self, E>, Self::Error> {
+        verify_proposer_slashing_pq(&self, state, VerifySignatures::True, spec)?;
         Ok(SigVerifiedOp::new(self, state))
     }
 
@@ -408,6 +442,19 @@ impl TransformPersist for ProposerSlashing {
     }
 }
 
+impl TransformPersist for ProposerSlashingPq {
+    type Persistable = Self;
+    type PersistableRef<'a> = &'a Self;
+
+    fn as_persistable_ref(&self) -> Self::PersistableRef<'_> {
+        self
+    }
+
+    fn from_persistable(persistable: Self::Persistable) -> Self {
+        persistable
+    }
+}
+
 impl TransformPersist for SignedBlsToExecutionChange {
     type Persistable = Self;
     type PersistableRef<'a> = &'a Self;
@@ -462,6 +509,11 @@ mod test {
     #[test]
     fn proposer_slashing_roundtrip() {
         roundtrip_test::<ProposerSlashing>();
+    }
+
+    #[test]
+    fn proposer_slashing_pq_roundtrip() {
+        roundtrip_test::<ProposerSlashingPq>();
     }
 
     #[test]

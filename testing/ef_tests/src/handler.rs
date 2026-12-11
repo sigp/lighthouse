@@ -1183,17 +1183,6 @@ impl<E> GossipValidationHandler<E> {
     pub fn gloas_and_pq(handler_name: &'static str) -> Self {
         Self::for_forks(handler_name, vec![ForkName::Gloas, ForkName::Pq])
     }
-
-    /// The forks before Pq, for the topics whose messages Lighthouse does not verify at Pq.
-    pub fn pre_pq(handler_name: &'static str) -> Self {
-        Self::for_forks(
-            handler_name,
-            ForkName::list_all()
-                .into_iter()
-                .filter(|fork_name| !fork_name.pq_enabled())
-                .collect(),
-        )
-    }
 }
 
 impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
