@@ -205,7 +205,7 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
         self.signed_envelope_block_roots
             .lock()
             .unwrap()
-            .push(envelope.beacon_block_root);
+            .push(envelope.beacon_block_root());
         self.inner
             .sign_execution_payload_envelope(validator_pubkey, envelope)
             .await

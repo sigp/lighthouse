@@ -572,8 +572,8 @@ mod tests {
         let block_root = Hash256::repeat_byte(0x11);
         let payload_hash = ExecutionBlockHash::repeat_byte(0x22);
         let slot = Slot::new(42);
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload: ExecutionPayloadGloas {
                     block_hash: payload_hash,
                     slot_number: slot,
@@ -585,11 +585,11 @@ mod tests {
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
             signature: Signature::empty(),
-        };
+        });
 
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         let summary = store
-            .get_payload_envelope_summary(&block_root)
+            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
             .unwrap()
             .expect("summary should exist");
         assert_eq!(summary.block_hash(), payload_hash);
@@ -597,7 +597,7 @@ mod tests {
         assert!(store.get_payload_body(&block_root).unwrap().is_some());
         assert!(
             store
-                .get_signed_payload_envelope(&block_root)
+                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
                 .unwrap()
                 .is_some()
         );
@@ -607,14 +607,14 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .get_payload_envelope_summary(&block_root)
+                .get_payload_envelope_summary(&block_root, ForkName::Gloas)
                 .unwrap()
                 .is_some()
         );
         assert!(store.get_payload_body(&block_root).unwrap().is_none());
         assert!(
             store
-                .get_signed_payload_envelope(&block_root)
+                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
                 .unwrap()
                 .is_none()
         );
@@ -627,7 +627,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .get_payload_envelope_summary(&block_root)
+                .get_payload_envelope_summary(&block_root, ForkName::Gloas)
                 .unwrap()
                 .is_none()
         );

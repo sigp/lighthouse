@@ -45,6 +45,7 @@ use crate::{
         FINALIZED_ROOT_INDEX, FINALIZED_ROOT_INDEX_ELECTRA, NEXT_SYNC_COMMITTEE_FIELD_INDEX,
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
+    pq_registration::{BuilderPqRegistration, ValidatorPqRegistration},
     state::{
         BlockRootsIter, CommitteeCache, EpochCache, EpochCacheError, ExitCache, HistoricalBatch,
         HistoricalSummary, ProgressiveBalancesCache, PubkeyCache, SlashingsCache,
@@ -118,6 +119,7 @@ pub enum BeaconStateError {
     RandaoMixesOutOfBounds(usize),
     CommitteeCachesOutOfBounds(usize),
     ParticipationOutOfBounds(usize),
+    PqRegistrationOutOfBounds(usize),
     InactivityScoresOutOfBounds(usize),
     TooManyValidators,
     InsufficientValidators,
@@ -461,7 +463,7 @@ impl From<BeaconStateHash> for Hash256 {
                 struct_behaviour = "progressive_container",
                 active_fields(
                     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
                 )
             )
         )
@@ -795,6 +797,16 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(only(Gloas, Heze))]
     pub ptc_window: Vector<FixedVector<u64, E::PTCSize>, E::PtcWindowLength>,
+
+    // Heze
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Heze))]
+    pub validator_pq_registrations: ProgressiveList<ValidatorPqRegistration>,
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Heze))]
+    pub builder_pq_registrations: ProgressiveList<BuilderPqRegistration>,
 
     // Caching (not in the spec)
     #[serde(skip_serializing, skip_deserializing)]
@@ -3745,10 +3757,15 @@ impl<E: EthSpec> ForkVersionDecode for BeaconState<E> {
     }
 }
 
-/// The `active_fields` of the progressive-container `BeaconState` variants (EIP-7688).
+/// The `active_fields` of the progressive-container Gloas `BeaconState` (EIP-7688).
 ///
-/// Must match the `active_fields` attribute on the Gloas and Heze variants.
-pub const BEACON_STATE_ACTIVE_FIELDS: [bool; 46] = [true; 46];
+/// Must match the `active_fields` attribute on the Gloas variant.
+pub const BEACON_STATE_ACTIVE_FIELDS_GLOAS: [bool; 46] = [true; 46];
+
+/// The `active_fields` of the progressive-container Heze `BeaconState`.
+///
+/// Must match the `active_fields` attribute on the Heze variant.
+pub const BEACON_STATE_ACTIVE_FIELDS_HEZE: [bool; 48] = [true; 48];
 
 impl<E: EthSpec> BeaconState<E> {
     /// The number of fields of the `BeaconState` rounded up to the nearest power of two.
@@ -3892,9 +3909,14 @@ impl<E: EthSpec> BeaconState<E> {
 
         // [Modified in Gloas:EIP7688] the state is a progressive container.
         if self.fork_name_unchecked().gloas_enabled() {
+            let active_fields: &[bool] = if self.fork_name_unchecked().heze_enabled() {
+                &BEACON_STATE_ACTIVE_FIELDS_HEZE
+            } else {
+                &BEACON_STATE_ACTIVE_FIELDS_GLOAS
+            };
             return Ok(merkle_proof::progressive_container_proof(
                 leaves,
-                &BEACON_STATE_ACTIVE_FIELDS,
+                active_fields,
                 field_index,
             )?);
         }
@@ -4080,11 +4102,11 @@ mod progressive_container_tests {
     #[test]
     fn active_fields_match_num_fields() {
         assert_eq!(
-            BEACON_STATE_ACTIVE_FIELDS.len(),
+            BEACON_STATE_ACTIVE_FIELDS_GLOAS.len(),
             BeaconStateGloas::<MainnetEthSpec>::NUM_FIELDS
         );
         assert_eq!(
-            BEACON_STATE_ACTIVE_FIELDS.len(),
+            BEACON_STATE_ACTIVE_FIELDS_HEZE.len(),
             BeaconStateHeze::<MainnetEthSpec>::NUM_FIELDS
         );
     }

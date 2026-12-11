@@ -135,7 +135,7 @@ async fn build_chain_segment_from_harness(
 
         let execution_envelope = harness
             .chain
-            .get_payload_envelope(&block_root)
+            .get_payload_envelope(&block_root, fork_name)
             .unwrap()
             .map(Arc::new);
 
@@ -329,8 +329,9 @@ fn update_proposal_signatures(
 fn update_envelope_block_root(snapshot: &mut SegmentSnapshot) {
     if let Some(envelope) = snapshot.execution_envelope.as_ref() {
         let mut envelope = envelope.as_ref().clone();
-        envelope.message.beacon_block_root = snapshot.beacon_block.canonical_root();
-        envelope.message.parent_beacon_block_root = snapshot.beacon_block.parent_root();
+        *envelope.message_mut().beacon_block_root_mut() = snapshot.beacon_block.canonical_root();
+        *envelope.message_mut().parent_beacon_block_root_mut() =
+            snapshot.beacon_block.parent_root();
         snapshot.execution_envelope = Some(Arc::new(envelope));
     }
 }
@@ -2507,7 +2508,7 @@ async fn range_sync_block_new_gloas_rejects_slot_mismatch() {
         return;
     };
 
-    envelope.message.payload.slot_number += 1;
+    envelope.message_mut().payload_mut().slot_number += 1;
     let bid = block
         .message()
         .body()
@@ -2532,7 +2533,7 @@ async fn range_sync_block_new_gloas_rejects_builder_index_mismatch() {
         return;
     };
 
-    envelope.message.builder_index += 1;
+    *envelope.message_mut().builder_index_mut() += 1;
     let bid = block
         .message()
         .body()
@@ -2557,7 +2558,7 @@ async fn range_sync_block_new_gloas_rejects_block_hash_mismatch() {
         return;
     };
 
-    envelope.message.payload.block_hash = ExecutionBlockHash::repeat_byte(0x22);
+    envelope.message_mut().payload_mut().block_hash = ExecutionBlockHash::repeat_byte(0x22);
     let bid = block
         .message()
         .body()
@@ -2619,6 +2620,7 @@ async fn process_chain_segment_imports_missing_envelope_for_duplicate_gloas_bloc
 
     let (block, envelope, block_root) = import_gloas_block_without_envelope(&harness).await;
     let block_slot = block.slot();
+    let fork_name = block.fork_name_unchecked();
 
     assert!(
         !harness
@@ -2632,7 +2634,7 @@ async fn process_chain_segment_imports_missing_envelope_for_duplicate_gloas_bloc
         harness
             .chain
             .store
-            .get_signed_payload_envelope(&block_root)
+            .get_signed_payload_envelope(&block_root, fork_name)
             .expect("should read envelope from store")
             .is_none(),
         "envelope should start missing from the store"
@@ -2677,7 +2679,7 @@ async fn process_chain_segment_imports_missing_envelope_for_duplicate_gloas_bloc
         harness
             .chain
             .store
-            .get_signed_payload_envelope(&block_root)
+            .get_signed_payload_envelope(&block_root, fork_name)
             .expect("should read envelope from store")
             .is_some(),
         "range sync should persist the envelope"
@@ -2774,7 +2776,7 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
     let envelope = harness
         .chain
         .store
-        .get_signed_payload_envelope(&block_root)
+        .get_signed_payload_envelope(&block_root, block.fork_name_unchecked())
         .unwrap()
         .unwrap();
 
@@ -3115,7 +3117,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     let mut envelope = envelope.unwrap();
 
     // Manually modify the envelope signature
-    envelope.signature = junk_signature();
+    *envelope.signature_mut() = junk_signature();
 
     let columns = generate_data_column_sidecars_from_block(&block, &harness.chain.spec);
     let bid = block
@@ -3215,7 +3217,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let mut envelope2 =
         SignedExecutionPayloadEnvelope::clone(chain_dump[1].execution_envelope.as_ref().unwrap());
     // modify the envelope signature to make the envelope invalid
-    envelope2.signature = junk_signature();
+    *envelope2.signature_mut() = junk_signature();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
     let bid2 = block2
         .message()

@@ -61,7 +61,7 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
-    let envelope = ExecutionPayloadEnvelope::<E>::empty();
+    let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
         envelope,
@@ -91,6 +91,18 @@ fn check_limits<E: EthSpec>() {
     ])
     .unwrap();
     assert!(round_trip(&envelope).is_ok());
+
+    let envelope = ExecutionPayloadEnvelopeHeze::<E>::empty();
+    check!(
+        envelope,
+        execution_requests.validator_pq_registrations,
+        E::MaxValidatorPqRegistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_pq_registrations,
+        E::MaxBuilderPqRegistrationRequestsPerPayload
+    );
 
     let attestation: IndexedAttestationGloas<E> = test_arbitrary_instance();
     check!(attestation, attesting_indices, E::MaxValidatorsPerSlot);
