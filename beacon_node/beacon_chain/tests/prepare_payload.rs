@@ -1,8 +1,6 @@
 #![cfg(not(debug_assertions))]
 #![allow(clippy::result_large_err)]
 
-use beacon_chain::inclusion_list_store::InsertOutcome;
-use beacon_chain::inclusion_list_verification::gossip_verified_inclusion_list::GossipVerifiedInclusionList;
 use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::test_utils::{
     AttestationStrategy, BeaconChainHarness, BlockStrategy, DiskHarnessType,
@@ -19,15 +17,13 @@ use eth2::types::{
     RequestAuthData, SignedRequestAuth,
 };
 use eth2::types::{EventKind, GraffitiPolicy, ProposerPreparationData};
-use execution_layer::http::{ENGINE_FORKCHOICE_UPDATED_V4, ENGINE_FORKCHOICE_UPDATED_V5};
-use execution_layer::json_structures::{
-    JsonForkchoiceStateV1, JsonPayloadAttributesV4, JsonPayloadAttributesV5,
-};
-use execution_layer::{DEFAULT_GAS_LIMIT, PayloadAttributes};
+use execution_layer::json_structures::JsonForkchoiceStateV1;
+use execution_layer::{DEFAULT_GAS_LIMIT, PayloadAttributes, PayloadAttributesV4};
 use fork_choice::PayloadStatus;
 use futures::{SinkExt, StreamExt};
 use logging::create_test_tracing_subscriber;
 use parking_lot::Mutex;
+use slot_clock::SlotClock;
 use ssz_types::ProgressiveVariableList;
 use state_processing::{
     per_block_processing::{
@@ -161,7 +157,7 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
         let parent_slot = parent_state.slot();
         let slot = parent_slot + 1;
         let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
-        assert_ne!(parent_bid.block_hash(), parent_bid.parent_block_hash());
+        assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
 
         // The head's full branch has attestation weight, but negative PTC votes should make the
         // next proposer build on empty. Looking up the grandparent (as the buggy code did) instead
@@ -234,13 +230,13 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
                 .body()
                 .signed_execution_payload_bid()
                 .unwrap()
-                .message()
-                .parent_block_hash(),
-            parent_bid.parent_block_hash(),
+                .message
+                .parent_block_hash,
+            parent_bid.parent_block_hash,
         );
         let (envelope, _, _) = payload_contents.unwrap();
         assert_eq!(envelope.parent_beacon_block_root, parent_root);
-        assert_eq!(envelope.payload.parent_hash, parent_bid.parent_block_hash());
+        assert_eq!(envelope.payload.parent_hash, parent_bid.parent_block_hash);
     }
 }
 
@@ -272,7 +268,7 @@ async fn prepare_payload_on_full_parent_with_negative_ptc() {
     let parent_slot = parent_state.slot();
     let prepare_slot = parent_slot + 1;
     let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
-    assert_ne!(parent_bid.block_hash(), parent_bid.parent_block_hash());
+    assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
 
     let (messages, _) = harness.make_payload_attestation_messages(
         &parent_state,
@@ -335,8 +331,7 @@ async fn prepare_payload_on_full_parent_with_negative_ptc() {
     let forkchoice_state: JsonForkchoiceStateV1 =
         serde_json::from_value(params.get(0).expect("no forkchoice state param").clone()).unwrap();
     assert_eq!(
-        forkchoice_state.head_block_hash,
-        parent_bid.parent_block_hash(),
+        forkchoice_state.head_block_hash, parent_bid.parent_block_hash,
         "prep FCU must advertise the Empty parent when PTC votes against a Full payload"
     );
 
@@ -437,7 +432,7 @@ async fn ptc_votes_against_full_parent_prepare_proposer(
     let parent_slot = parent_state.slot();
     let prepare_slot = parent_slot + 1;
     let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
-    assert_ne!(parent_bid.block_hash(), parent_bid.parent_block_hash());
+    assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
     register_proposer(&harness, &parent_state, prepare_slot).await;
 
     // Inside the lookahead, so the prep run the votes start also sends an fcU.
@@ -498,8 +493,7 @@ async fn ptc_votes_against_full_parent_prepare_proposer(
         assert_eq!(attributes.data.proposal_slot, prepare_slot);
         assert_eq!(attributes.data.parent_block_root, parent_root);
         assert_eq!(
-            attributes.data.parent_block_hash,
-            parent_bid.parent_block_hash(),
+            attributes.data.parent_block_hash, parent_bid.parent_block_hash,
             "payload attributes must build on the empty parent"
         );
 
@@ -520,8 +514,7 @@ async fn ptc_votes_against_full_parent_prepare_proposer(
         let forkchoice_state: JsonForkchoiceStateV1 =
             serde_json::from_value(forkchoice_updated["params"][0].clone()).unwrap();
         assert_eq!(
-            forkchoice_state.head_block_hash,
-            parent_bid.parent_block_hash(),
+            forkchoice_state.head_block_hash, parent_bid.parent_block_hash,
             "prep fcU must build on the empty parent"
         );
         prepared = true;
@@ -730,7 +723,7 @@ async fn assert_stale_proposer_prep_run_sends_nothing(resume_late: bool) {
     };
     assert_eq!(
         attributes.data.parent_block_hash,
-        parent_bid.parent_block_hash()
+        parent_bid.parent_block_hash
     );
     timeout(Duration::from_secs(5), async {
         while forkchoice_updated_head_hashes.lock().is_empty() {
@@ -752,7 +745,7 @@ async fn assert_stale_proposer_prep_run_sends_nothing(resume_late: bool) {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         *forkchoice_updated_head_hashes.lock(),
-        vec![parent_bid.parent_block_hash()],
+        vec![parent_bid.parent_block_hash],
         "only the run the votes started should send an fcU, on the empty parent"
     );
 }
@@ -1025,24 +1018,21 @@ async fn prepare_payload_generic(
         carried_withdrawals
     };
 
-    let expected_attributes = PayloadAttributes::new(
-        compute_timestamp_at_slot(&advanced_empty_state, prepare_slot, &spec).unwrap(),
-        *advanced_empty_state
-            .get_randao_mix(advanced_empty_state.current_epoch())
-            .unwrap(),
-        suggested_fee_recipient,
-        Some(expected_withdrawals),
-        Some(advanced_empty_state.latest_block_header().canonical_root()),
-        Some(prepare_slot.as_u64()),
-        Some(target_gas_limit),
-        spec.fork_name_at_slot::<E>(prepare_slot)
-            .heze_enabled()
-            .then(ProgressiveTransactions::default),
-    );
-
     assert_eq!(
-        attributes, expected_attributes,
-        "prepare_beacon_proposer should cache the expected payload attributes for the \
+        attributes,
+        PayloadAttributes::V4(PayloadAttributesV4 {
+            timestamp: compute_timestamp_at_slot(&advanced_empty_state, prepare_slot, &spec)
+                .unwrap(),
+            prev_randao: *advanced_empty_state
+                .get_randao_mix(advanced_empty_state.current_epoch())
+                .unwrap(),
+            suggested_fee_recipient,
+            withdrawals: expected_withdrawals,
+            parent_beacon_block_root: advanced_empty_state.latest_block_header().canonical_root(),
+            slot_number: prepare_slot.as_u64(),
+            target_gas_limit,
+        }),
+        "prepare_beacon_proposer should cache the expected V4 payload attributes for the \
          {parent_payload_status:?} parent"
     );
 
@@ -1084,8 +1074,8 @@ async fn prepare_payload_generic(
         .body()
         .signed_execution_payload_bid()
         .unwrap()
-        .message()
-        .parent_block_hash();
+        .message
+        .parent_block_hash;
     assert_eq!(
         produced_execution_parent_hash, expected_execution_parent_hash,
         "block production should independently select the {parent_payload_status:?} parent"
@@ -1342,737 +1332,6 @@ async fn prepare_payload_on_fork_boundary(
         panic!("expected V4 payload attributes, got {attributes:?}");
     };
     assert_eq!(attributes.target_gas_limit, DEFAULT_GAS_LIMIT);
-}
-
-#[tokio::test]
-async fn prepare_payload_on_heze_boundary() {
-    let heze_fork_epoch = Epoch::new(1);
-    prepare_payload_around_heze_boundary(
-        heze_fork_epoch.start_slot(E::slots_per_epoch()),
-        heze_fork_epoch,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn prepare_payload_before_heze_boundary() {
-    let heze_fork_epoch = Epoch::new(1);
-    prepare_payload_around_heze_boundary(
-        heze_fork_epoch.start_slot(E::slots_per_epoch()) - 1,
-        heze_fork_epoch,
-    )
-    .await;
-}
-
-/// Prepare a payload for `prepare_slot` on a chain with a Heze fork at `heze_fork_epoch` and
-/// verify that the fcU sent to the execution layer uses the engine API version required for the
-/// fork of `prepare_slot`: `engine_forkchoiceUpdatedV5` with `PayloadAttributesV5` from Heze
-/// onwards, `V4` before
-async fn prepare_payload_around_heze_boundary(prepare_slot: Slot, heze_fork_epoch: Epoch) {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    spec.gloas_fork_epoch = Some(Epoch::new(0));
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-
-    let prepare_slot_is_heze = spec.fork_name_at_slot::<E>(prepare_slot).heze_enabled();
-
-    // Only produce blocks up to the parent slot
-    let num_blocks_produced = (prepare_slot - 1).as_u64();
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
-
-    harness
-        .extend_chain(
-            num_blocks_produced as usize,
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-
-    let cached_head = harness.chain.canonical_head.cached_head();
-    let parent_payload_status = cached_head.head_payload_status();
-
-    let mut advanced_state = cached_head.snapshot.beacon_state.clone();
-    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
-
-    // Call `prepare_beacon_proposer` for the next slot.
-    // This sends a fcU with the payload attributes to the execution layer
-    // which validates the method version against the fork at the attributes' timestamp
-    let current_slot = prepare_slot - 1;
-    let proposer_index = advanced_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-
-    let el = harness.chain.execution_layer.as_ref().unwrap();
-    el.update_proposer_preparation(
-        prepare_slot.epoch(E::slots_per_epoch()),
-        [(
-            &ProposerPreparationData {
-                validator_index: proposer_index as u64,
-                fee_recipient: Address::repeat_byte(42),
-            },
-            &None,
-        )],
-    )
-    .await;
-
-    // Advance the slot clock to just before the prepare slot so the lookahead check passes
-    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
-
-    harness
-        .chain
-        .prepare_beacon_proposer(current_slot)
-        .await
-        .unwrap();
-
-    // Inspect the fcU request received by the mock execution layer
-    let request = harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .take_previous_request()
-        .expect("no previous request");
-    let method = request.get("method").expect("no method");
-    let params = request.get("params").expect("no params");
-    let payload_attributes_json = params.get(1).expect("no payload attributes param");
-
-    if prepare_slot_is_heze {
-        assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V5);
-        let attributes: JsonPayloadAttributesV5 =
-            serde_json::from_value(payload_attributes_json.clone()).unwrap();
-        // We are currently sending the V5 shape with an empty inclusion list
-        assert!(attributes.inclusion_list_transactions.is_empty());
-    } else {
-        assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V4);
-        let _attributes: JsonPayloadAttributesV4 =
-            serde_json::from_value(payload_attributes_json.clone()).unwrap();
-        assert!(
-            payload_attributes_json
-                .get("inclusionListTransactions")
-                .is_none()
-        );
-    }
-
-    // The cached payload attributes must use the matching variant
-    let head_root = harness.head_block_root();
-    let attributes = el
-        .payload_attributes(prepare_slot, head_root, parent_payload_status)
-        .await
-        .unwrap();
-    if prepare_slot_is_heze {
-        assert!(matches!(attributes, PayloadAttributes::V5(_)));
-    } else {
-        assert!(matches!(attributes, PayloadAttributes::V4(_)));
-    }
-}
-
-/// Store one inclusion list for `slot`, holding `transactions`, from the first member of the
-/// inclusion list committee that the chain resolves for `head_root`
-fn seed_inclusion_list(
-    harness: &TestHarness,
-    head_root: Hash256,
-    slot: Slot,
-    transactions: ProgressiveTransactions,
-) -> InsertOutcome {
-    let (committee, dependent_root) = harness
-        .chain
-        .inclusion_list_committee(head_root, slot)
-        .unwrap();
-    harness
-        .chain
-        .inclusion_list_store
-        .write()
-        .process_inclusion_list(GossipVerifiedInclusionList {
-            signed_inclusion_list: SignedInclusionList {
-                message: InclusionList {
-                    slot,
-                    validator_index: committee[0],
-                    dependent_root,
-                    transactions,
-                },
-                signature: Signature::empty(),
-            },
-            is_timely: true,
-        })
-}
-
-#[tokio::test]
-async fn prepare_payload_inclusion_lists_on_heze_boundary() {
-    let heze_fork_epoch = Epoch::new(1);
-    prepare_payload_inclusion_lists_around_heze_boundary(
-        heze_fork_epoch.start_slot(E::slots_per_epoch()),
-        heze_fork_epoch,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn prepare_payload_inclusion_lists_after_heze_boundary() {
-    let heze_fork_epoch = Epoch::new(1);
-    prepare_payload_inclusion_lists_around_heze_boundary(
-        heze_fork_epoch.start_slot(E::slots_per_epoch()) + 1,
-        heze_fork_epoch,
-    )
-    .await;
-}
-
-/// Prepare a payload for a Heze `prepare_slot` on a chain with a Heze fork at `heze_fork_epoch`,
-/// seed the inclusion list store for `prepare_slot - 1`, and verify which inclusion list
-/// transactions reach the execution layer in `PayloadAttributesV5`.
-///
-/// Inclusion lists only exist for Heze slots: the store refuses a list for a pre-Heze slot, so
-/// the first Heze proposer sends an empty list, and the transactions only flow once
-/// `prepare_slot - 1` is itself a Heze slot.
-async fn prepare_payload_inclusion_lists_around_heze_boundary(
-    prepare_slot: Slot,
-    heze_fork_epoch: Epoch,
-) {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-    assert!(spec.fork_name_at_slot::<E>(prepare_slot).heze_enabled());
-
-    // Derive the expectations from where the inclusion list slot sits relative to the fork
-    let il_slot = prepare_slot - 1;
-    let il_transactions = ProgressiveTransactions::new(vec![
-        ProgressiveVariableList::<u8>::new(vec![0xaa]).unwrap(),
-    ])
-    .unwrap();
-    let (expected_insert_outcome, expected_transactions) =
-        if spec.fork_name_at_slot::<E>(il_slot).heze_enabled() {
-            (InsertOutcome::New, il_transactions.clone())
-        } else {
-            (InsertOutcome::Old, ProgressiveTransactions::empty())
-        };
-
-    // Produce blocks up to the parent slot, which is a Heze block when preparing for a slot
-    // after the first fork slot
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
-    harness
-        .extend_chain(
-            il_slot.as_usize(),
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-    let cached_head = harness.chain.canonical_head.cached_head();
-    let parent_payload_status = cached_head.head_payload_status();
-    let head_root = cached_head.head_block_root();
-    let mut advanced_state = cached_head.snapshot.beacon_state.clone();
-    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
-
-    // Seed the store with one inclusion list
-    let insert_outcome = seed_inclusion_list(&harness, head_root, il_slot, il_transactions.clone());
-    assert_eq!(insert_outcome, expected_insert_outcome);
-
-    // Register the proposer, otherwise `prepare_beacon_proposer` skips the slot
-    let proposer_index = advanced_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-    let el = harness.chain.execution_layer.as_ref().unwrap();
-    el.update_proposer_preparation(
-        prepare_slot.epoch(E::slots_per_epoch()),
-        [(
-            &ProposerPreparationData {
-                validator_index: proposer_index as u64,
-                fee_recipient: Address::repeat_byte(42),
-            },
-            &None,
-        )],
-    )
-    .await;
-
-    // Move the clock into the lookahead window, then prepare for `prepare_slot`
-    // This sends a fcU carrying the payload attributes to the execution layer
-    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
-    harness
-        .chain
-        .prepare_beacon_proposer(il_slot)
-        .await
-        .unwrap();
-
-    // The fcU received by the mock execution layer must carry the expected inclusion list
-    let request = harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .take_previous_request()
-        .expect("no previous request");
-    let method = request.get("method").expect("no method");
-    let params = request.get("params").expect("no params");
-    let payload_attributes_json = params.get(1).expect("no payload attributes param");
-
-    assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V5);
-    let attributes: JsonPayloadAttributesV5 =
-        serde_json::from_value(payload_attributes_json.clone()).unwrap();
-    assert_eq!(
-        attributes.inclusion_list_transactions,
-        expected_transactions
-    );
-
-    // The cached payload attributes must carry the same inclusion list as the fcU
-    let attributes = el
-        .payload_attributes(prepare_slot, head_root, parent_payload_status)
-        .await
-        .unwrap();
-    let PayloadAttributes::V5(cached) = attributes else {
-        panic!("expected V5 payload attributes, got {attributes:?}");
-    };
-    assert_eq!(cached.inclusion_list_transactions, expected_transactions);
-}
-
-#[tokio::test]
-async fn prepare_payload_inclusion_lists_used_in_block_production() {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    let heze_fork_epoch = Epoch::new(1);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-
-    // Prepare for the slot after the first Heze slot, so the inclusion list slot is a Heze slot
-    // and a stored list is expected to reach the EL
-    let prepare_slot = heze_fork_epoch.start_slot(E::slots_per_epoch()) + 1;
-    let il_slot = prepare_slot - 1;
-    let il_transactions = ProgressiveTransactions::new(vec![
-        ProgressiveVariableList::<u8>::new(vec![0xaa]).unwrap(),
-    ])
-    .unwrap();
-
-    // Produce blocks up to the parent slot, including one Heze block
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
-    harness
-        .extend_chain(
-            il_slot.as_usize(),
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-    let cached_head = harness.chain.canonical_head.cached_head();
-    let head_root = cached_head.head_block_root();
-    let head_state = &cached_head.snapshot.beacon_state;
-
-    // Seed the store with one inclusion list
-    let insert_outcome = seed_inclusion_list(&harness, head_root, il_slot, il_transactions.clone());
-    assert_eq!(insert_outcome, InsertOutcome::New);
-
-    // Capture the payload attributes of every fcU the mock EL receives from now on
-    let captured = Arc::new(Mutex::new(Vec::<PayloadAttributes>::new()));
-    let captured_inner = captured.clone();
-    harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .ctx
-        .hook
-        .lock()
-        .set_forkchoice_updated_hook(Box::new(move |_state, payload_attributes| {
-            if let Some(attributes) = payload_attributes {
-                captured_inner.lock().push(attributes.into());
-            }
-            None
-        }));
-
-    // Produce the block for `prepare_slot`
-    let proposer_index = head_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-    let randao_reveal = harness.sign_randao_reveal(head_state, proposer_index, prepare_slot);
-    harness
-        .chain
-        .produce_block_with_verification_gloas(
-            randao_reveal,
-            prepare_slot,
-            GraffitiSettings::new(None, None),
-            ProduceBlockVerification::VerifyRandao,
-            eth2::types::BuilderConfig::empty(),
-        )
-        .await
-        .unwrap();
-
-    // Block production sent one fcU with payload attributes, carrying the stored list
-    let captured = captured.lock();
-    let [PayloadAttributes::V5(attributes)] = captured.as_slice() else {
-        panic!("expected one V5 fcU with payload attributes, got {captured:?}");
-    };
-    assert_eq!(attributes.inclusion_list_transactions, il_transactions);
-}
-
-#[tokio::test]
-async fn prepare_payload_inclusion_lists_late_list_reaches_block_production() {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    let heze_fork_epoch = Epoch::new(1);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-
-    // Prepare for the slot after the first Heze slot, so the inclusion list slot is a Heze slot
-    // and a list stored after the warm-up is expected to reach the EL at block production
-    let prepare_slot = heze_fork_epoch.start_slot(E::slots_per_epoch()) + 1;
-    let il_slot = prepare_slot - 1;
-    let il_transactions = ProgressiveTransactions::new(vec![
-        ProgressiveVariableList::<u8>::new(vec![0xaa]).unwrap(),
-    ])
-    .unwrap();
-
-    // Produce blocks up to the parent slot, including one Heze block
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
-    harness
-        .extend_chain(
-            il_slot.as_usize(),
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-    let cached_head = harness.chain.canonical_head.cached_head();
-    let head_root = cached_head.head_block_root();
-    let head_state = &cached_head.snapshot.beacon_state;
-    let proposer_index = head_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-
-    // Capture the payload attributes of every fcU the mock EL receives from now on
-    let captured = Arc::new(Mutex::new(Vec::<PayloadAttributes>::new()));
-    let captured_inner = captured.clone();
-    harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .ctx
-        .hook
-        .lock()
-        .set_forkchoice_updated_hook(Box::new(move |_state, payload_attributes| {
-            if let Some(attributes) = payload_attributes {
-                captured_inner.lock().push(attributes.into());
-            }
-            None
-        }));
-
-    // Register the proposer, otherwise `prepare_beacon_proposer` skips the slot
-    harness
-        .chain
-        .execution_layer
-        .as_ref()
-        .unwrap()
-        .update_proposer_preparation(
-            prepare_slot.epoch(E::slots_per_epoch()),
-            [(
-                &ProposerPreparationData {
-                    validator_index: proposer_index as u64,
-                    fee_recipient: Address::repeat_byte(42),
-                },
-                &None,
-            )],
-        )
-        .await;
-
-    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
-    harness
-        .chain
-        .prepare_beacon_proposer(il_slot)
-        .await
-        .unwrap();
-
-    // The inclusion list arrives after the beacon proposer preparation
-    let insert_outcome = seed_inclusion_list(&harness, head_root, il_slot, il_transactions.clone());
-    assert_eq!(insert_outcome, InsertOutcome::New);
-
-    // Produce the block for `prepare_slot`
-    let randao_reveal = harness.sign_randao_reveal(head_state, proposer_index, prepare_slot);
-    harness
-        .chain
-        .produce_block_with_verification_gloas(
-            randao_reveal,
-            prepare_slot,
-            GraffitiSettings::new(None, None),
-            ProduceBlockVerification::VerifyRandao,
-            eth2::types::BuilderConfig::empty(),
-        )
-        .await
-        .unwrap();
-
-    // The warm-up fcU carried an empty list
-    // Block production sent a fresh fcU with the stored list instead of reusing the warm-up's payload
-    let captured = captured.lock();
-    let [
-        PayloadAttributes::V5(warm_up),
-        PayloadAttributes::V5(production),
-    ] = captured.as_slice()
-    else {
-        panic!("expected two V5 fcUs with payload attributes, got {captured:?}");
-    };
-    assert!(warm_up.inclusion_list_transactions.is_empty());
-    assert_eq!(production.inclusion_list_transactions, il_transactions);
-}
-
-#[tokio::test]
-async fn prepare_payload_inclusion_lists_late_list_reaches_proposer_preparation() {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    let heze_fork_epoch = Epoch::new(1);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-
-    // Prepare for the slot after the first Heze slot, so the inclusion list slot is a Heze slot
-    // and a list stored after the warm-up is expected to reach the EL on the next preparation
-    let prepare_slot = heze_fork_epoch.start_slot(E::slots_per_epoch()) + 1;
-    let il_slot = prepare_slot - 1;
-    let il_transactions = ProgressiveTransactions::new(vec![
-        ProgressiveVariableList::<u8>::new(vec![0xaa]).unwrap(),
-    ])
-    .unwrap();
-
-    // Produce blocks up to the parent slot, including one Heze block
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
-    harness
-        .extend_chain(
-            il_slot.as_usize(),
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-    let cached_head = harness.chain.canonical_head.cached_head();
-    let head_root = cached_head.head_block_root();
-    let proposer_index = cached_head
-        .snapshot
-        .beacon_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-
-    // Capture the payload attributes of every fcU the mock EL receives from now on
-    let captured = Arc::new(Mutex::new(Vec::<PayloadAttributes>::new()));
-    let captured_inner = captured.clone();
-    harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .ctx
-        .hook
-        .lock()
-        .set_forkchoice_updated_hook(Box::new(move |_state, payload_attributes| {
-            if let Some(attributes) = payload_attributes {
-                captured_inner.lock().push(attributes.into());
-            }
-            None
-        }));
-
-    // Register the proposer so prepare_beacon_proposer doesn't skip it.
-    let el = harness.chain.execution_layer.as_ref().unwrap();
-    el.update_proposer_preparation(
-        prepare_slot.epoch(E::slots_per_epoch()),
-        [(
-            &ProposerPreparationData {
-                validator_index: proposer_index as u64,
-                fee_recipient: Address::repeat_byte(42),
-            },
-            &None,
-        )],
-    )
-    .await;
-
-    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
-    // First beacon proposer preparation call, with the inclusion list not in the store
-    harness
-        .chain
-        .prepare_beacon_proposer(il_slot)
-        .await
-        .unwrap();
-
-    // The inclusion list arrives after the initial beacon proposer preparation
-    let insert_outcome = seed_inclusion_list(&harness, head_root, il_slot, il_transactions.clone());
-    assert_eq!(insert_outcome, InsertOutcome::New);
-
-    // Prepare the same slot again, as fork choice does later in the slot
-    harness
-        .chain
-        .prepare_beacon_proposer(il_slot)
-        .await
-        .unwrap();
-
-    // The warm-up fcU carried an empty list
-    // The second preparation sent the stored list instead of reusing the cached attributes
-    let captured = captured.lock();
-    let [
-        PayloadAttributes::V5(warm_up),
-        PayloadAttributes::V5(refreshed),
-    ] = captured.as_slice()
-    else {
-        panic!("expected two V5 fcUs with payload attributes, got {captured:?}");
-    };
-    assert!(warm_up.inclusion_list_transactions.is_empty());
-    assert_eq!(refreshed.inclusion_list_transactions, il_transactions);
-}
-
-#[tokio::test]
-async fn prepare_payload_inclusion_lists_late_list_reaches_empty_build_parent() {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    let heze_fork_epoch = Epoch::new(1);
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-
-    // Prepare for the slot after the first Heze slot, so the inclusion list slot is a Heze slot
-    let prepare_slot = heze_fork_epoch.start_slot(E::slots_per_epoch()) + 1;
-    let il_slot = prepare_slot - 1;
-    let il_transactions = ProgressiveTransactions::new(vec![
-        ProgressiveVariableList::<u8>::new(vec![0xaa]).unwrap(),
-    ])
-    .unwrap();
-
-    // Produce blocks up to the parent slot, including one Heze block
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
-    harness
-        .extend_chain(
-            il_slot.as_usize(),
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-
-    // Register the proposer so prepare_beacon_proposer doesn't skip it
-    let parent_root = harness.head_block_root();
-    let parent_state = harness.get_current_state();
-    let proposer_index = parent_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-    let el = harness.chain.execution_layer.as_ref().unwrap();
-    el.update_proposer_preparation(
-        prepare_slot.epoch(E::slots_per_epoch()),
-        [(
-            &ProposerPreparationData {
-                validator_index: proposer_index as u64,
-                fee_recipient: Address::repeat_byte(42),
-            },
-            &None,
-        )],
-    )
-    .await;
-
-    // The PTC votes against the parent's payload, so the head stays Full while the proposer
-    // builds on the Empty parent. The votes start a prep run, which caches the attributes under
-    // the Empty build payload status; wait for it so it can't send a later fcU.
-    let mut payload_attributes_events = harness
-        .chain
-        .event_handler
-        .as_ref()
-        .unwrap()
-        .subscribe_payload_attributes();
-    let (messages, _) = harness.make_payload_attestation_messages(
-        &parent_state,
-        parent_root,
-        parent_state.slot(),
-        vec![PayloadAttestationVote {
-            validator_count: E::ptc_size(),
-            payload_present: false,
-            blob_data_available: false,
-        }],
-    );
-    harness
-        .import_payload_attestation_messages(messages)
-        .unwrap();
-    timeout(Duration::from_secs(5), payload_attributes_events.recv())
-        .await
-        .expect("PTC votes against the payload should prepare the proposer")
-        .unwrap();
-    harness.chain.recompute_head_at_current_slot().await;
-
-    // The canonical head is still the Full parent
-    let cached_head = harness.chain.canonical_head.cached_head();
-    assert_eq!(cached_head.head_block_root(), parent_root);
-    assert_eq!(cached_head.head_payload_status(), PayloadStatus::Full);
-    drop(cached_head);
-
-    // Capture the payload attributes of every fcU the mock EL receives from now on
-    let captured = Arc::new(Mutex::new(Vec::<PayloadAttributes>::new()));
-    let captured_inner = captured.clone();
-    harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .ctx
-        .hook
-        .lock()
-        .set_forkchoice_updated_hook(Box::new(move |_state, payload_attributes| {
-            if let Some(attributes) = payload_attributes {
-                captured_inner.lock().push(attributes.into());
-            }
-            None
-        }));
-
-    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
-    // First beacon proposer preparation call, with the inclusion list not in the store
-    harness
-        .chain
-        .prepare_beacon_proposer(il_slot)
-        .await
-        .unwrap();
-
-    // The inclusion list arrives after the initial beacon proposer preparation
-    let insert_outcome =
-        seed_inclusion_list(&harness, parent_root, il_slot, il_transactions.clone());
-    assert_eq!(insert_outcome, InsertOutcome::New);
-
-    // Prepare the same slot again, as fork choice does later in the slot
-    harness
-        .chain
-        .prepare_beacon_proposer(il_slot)
-        .await
-        .unwrap();
-
-    // The warm-up fcU carried an empty list
-    // The second preparation sent the stored list instead of reusing the cached attributes
-    {
-        let captured = captured.lock();
-        let [
-            PayloadAttributes::V5(warm_up),
-            PayloadAttributes::V5(refreshed),
-        ] = captured.as_slice()
-        else {
-            panic!("expected two V5 fcUs with payload attributes, got {captured:?}");
-        };
-        assert!(warm_up.inclusion_list_transactions.is_empty());
-        assert_eq!(refreshed.inclusion_list_transactions, il_transactions);
-    }
-
-    // The refreshed attributes replaced the ones cached under the Empty build payload status,
-    // rather than being written under the head's Full status
-    let Some(PayloadAttributes::V5(cached)) = el
-        .payload_attributes(prepare_slot, parent_root, PayloadStatus::Empty)
-        .await
-    else {
-        panic!("attributes should be cached under the Empty build payload status");
-    };
-    assert_eq!(cached.inclusion_list_transactions, il_transactions);
 }
 
 #[tokio::test]
@@ -2529,7 +1788,7 @@ async fn bid_stream_generic(negative_ptc: bool, direct_bids: bool) {
     let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
     // The Full and Empty parents must build on different hashes for the comparison to mean
     // anything.
-    assert_ne!(parent_bid.block_hash(), parent_bid.parent_block_hash());
+    assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
     if negative_ptc {
         let (messages, _) = harness.make_payload_attestation_messages(
             &parent_state,
@@ -2557,9 +1816,9 @@ async fn bid_stream_generic(negative_ptc: bool, direct_bids: bool) {
         PayloadStatus::Full
     );
     let executed_ancestor_hash = if negative_ptc {
-        parent_bid.parent_block_hash()
+        parent_bid.parent_block_hash
     } else {
-        parent_bid.block_hash()
+        parent_bid.block_hash
     };
 
     let mut advanced_state = harness.get_current_state();
@@ -2672,4 +1931,111 @@ async fn bid_stream_generic(negative_ptc: bool, direct_bids: bool) {
         .unwrap();
     tokio::time::sleep(lookahead).await;
     assert_eq!(builder.stream_paths.lock().len(), usize::from(direct_bids));
+}
+
+/// Block production at the start of the slot requests a bid from a direct builder.
+#[tokio::test]
+async fn direct_bid_requested_before_bid_deadline() {
+    direct_bid_deadline_generic(false).await;
+}
+
+/// Block production past the bid deadline sends no bid request and still produces a block.
+#[tokio::test]
+async fn direct_bid_not_requested_past_bid_deadline() {
+    direct_bid_deadline_generic(true).await;
+}
+
+async fn direct_bid_deadline_generic(past_deadline: bool) {
+    let spec = Arc::new(test_spec::<E>());
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let builders = Arc::new(Builders::new(Arc::new(
+        BuilderHttpClient::new(None, false).unwrap(),
+    )));
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = TestHarness::builder(Spec::default())
+        .spec(store.get_chain_spec().clone())
+        .keypairs(KEYPAIRS[0..LOW_VALIDATOR_COUNT].to_vec())
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .chain_config(ChainConfig {
+            archive: true,
+            ..ChainConfig::default()
+        })
+        .node_custody_type(NodeCustodyType::Fullnode)
+        .builders(builders)
+        .build();
+    harness.advance_slot();
+    harness
+        .execution_block_generator()
+        .set_generate_blobs(false);
+    harness
+        .extend_chain(
+            2,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let prepare_slot = harness.get_current_state().slot() + 1;
+    let mut advanced_state = harness.get_current_state();
+    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap();
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index as u64,
+        Address::repeat_byte(42),
+        DEFAULT_GAS_LIMIT,
+    );
+
+    let builder = mock_builder().await;
+    let mut builder_config = BuilderConfig::empty();
+    builder_config.builders = vec![BuilderEntry {
+        url: builder.url.parse().unwrap(),
+        auth: SignedRequestAuth {
+            message: RequestAuth {
+                data: RequestAuthData::new(b"request auth data".to_vec()).unwrap(),
+                slot: prepare_slot,
+            },
+            signature: Signature::empty(),
+        },
+        builder_pubkeys: BuilderPubkeys::default(),
+        max_execution_payment: 0,
+        min_bid: 0,
+        builder_boost_factor: 100,
+    }]
+    .try_into()
+    .unwrap();
+
+    let slot_start = harness.chain.slot_clock.start_of(prepare_slot).unwrap();
+    let time_into_slot = if past_deadline {
+        spec.get_builder_bid_deadline() + Duration::from_millis(1)
+    } else {
+        Duration::ZERO
+    };
+    harness
+        .chain
+        .slot_clock
+        .set_current_time(slot_start + time_into_slot);
+
+    let randao_reveal = harness.sign_randao_reveal(&advanced_state, proposer_index, prepare_slot);
+    harness
+        .chain
+        .produce_block_with_verification_gloas(
+            randao_reveal,
+            prepare_slot,
+            GraffitiSettings::Unspecified,
+            ProduceBlockVerification::VerifyRandao,
+            builder_config,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(builder.bid_paths.lock().len(), usize::from(!past_deadline));
 }

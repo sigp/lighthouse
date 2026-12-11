@@ -8,7 +8,7 @@ use store::DatabaseBlock;
 use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
-    ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBidRef,
+    ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
@@ -49,7 +49,7 @@ pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
 pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     envelope: &ExecutionPayloadEnvelope<E>,
     block: &SignedBeaconBlock<E>,
-    execution_bid: ExecutionPayloadBidRef<E>,
+    execution_bid: &ExecutionPayloadBid<E>,
     latest_finalized_slot: Slot,
 ) -> Result<(), EnvelopeError> {
     // Check that the envelope's slot isn't from a slot prior
@@ -77,31 +77,31 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     }
 
     // Builder index matches committed bid.
-    if envelope.builder_index != execution_bid.builder_index() {
+    if envelope.builder_index != execution_bid.builder_index {
         return Err(EnvelopeError::BuilderIndexMismatch {
-            committed_bid: execution_bid.builder_index(),
+            committed_bid: execution_bid.builder_index,
             envelope: envelope.builder_index,
         });
     }
 
-    if envelope.payload.prev_randao != execution_bid.prev_randao() {
+    if envelope.payload.prev_randao != execution_bid.prev_randao {
         return Err(EnvelopeError::PrevRandaoMismatch {
-            committed_bid: execution_bid.prev_randao(),
+            committed_bid: execution_bid.prev_randao,
             envelope: envelope.payload.prev_randao,
         });
     }
 
-    if envelope.payload.gas_limit != execution_bid.gas_limit() {
+    if envelope.payload.gas_limit != execution_bid.gas_limit {
         return Err(EnvelopeError::GasLimitMismatch {
-            committed_bid: execution_bid.gas_limit(),
+            committed_bid: execution_bid.gas_limit,
             envelope: envelope.payload.gas_limit,
         });
     }
 
     // The block hash should match the block hash of the execution bid.
-    if envelope.payload.block_hash != execution_bid.block_hash() {
+    if envelope.payload.block_hash != execution_bid.block_hash {
         return Err(EnvelopeError::BlockHashMismatch {
-            committed_bid: execution_bid.block_hash(),
+            committed_bid: execution_bid.block_hash,
             envelope: envelope.payload.block_hash,
         });
     }
@@ -144,9 +144,9 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     }
 
     // For a valid block, `bid.parent_block_hash` equals the state's `latest_block_hash`.
-    if envelope.payload.parent_hash != execution_bid.parent_block_hash() {
+    if envelope.payload.parent_hash != execution_bid.parent_block_hash {
         return Err(EnvelopeError::ParentHashMismatch {
-            committed_bid: execution_bid.parent_block_hash(),
+            committed_bid: execution_bid.parent_block_hash,
             envelope: envelope.payload.parent_hash,
         });
     }
@@ -163,9 +163,9 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     // The SSZ root of the envelope's execution requests must match the committed bid, per
     // `verify_execution_payload_envelope` in the spec.
     let execution_requests_root = requests.tree_hash_root();
-    if execution_requests_root != execution_bid.execution_requests_root() {
+    if execution_requests_root != execution_bid.execution_requests_root {
         return Err(EnvelopeError::ExecutionRequestsRootMismatch {
-            committed_bid: execution_bid.execution_requests_root(),
+            committed_bid: execution_bid.execution_requests_root,
             envelope: execution_requests_root,
         });
     }
@@ -177,7 +177,7 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
 fn verify_payload_transaction_count<T: BeaconChainTypes>(
     envelope: &ExecutionPayloadEnvelope<T::EthSpec>,
     block: &SignedBeaconBlock<T::EthSpec>,
-    execution_bid: ExecutionPayloadBidRef<T::EthSpec>,
+    execution_bid: &ExecutionPayloadBid<T::EthSpec>,
     ctx: &GossipVerificationContext<'_, T>,
 ) -> Result<(), EnvelopeError> {
     let max_gas_limit = get_max_payload_gas_limit(block, execution_bid, ctx)?;
@@ -197,15 +197,15 @@ fn verify_payload_transaction_count<T: BeaconChainTypes>(
 /// parent payload is unknown, or is the Gloas genesis parent, uses the bid's gas limit.
 fn get_max_payload_gas_limit<T: BeaconChainTypes>(
     block: &SignedBeaconBlock<T::EthSpec>,
-    execution_bid: ExecutionPayloadBidRef<T::EthSpec>,
+    execution_bid: &ExecutionPayloadBid<T::EthSpec>,
     ctx: &GossipVerificationContext<'_, T>,
 ) -> Result<u64, EnvelopeError> {
-    let parent_block_hash = execution_bid.parent_block_hash();
+    let parent_block_hash = execution_bid.parent_block_hash;
     if ctx
         .observed_execution_payloads
         .is_gloas_genesis_parent(parent_block_hash)
     {
-        return Ok(execution_bid.gas_limit());
+        return Ok(execution_bid.gas_limit);
     }
     let parent_gas_limit = match ctx
         .observed_execution_payloads
@@ -216,7 +216,7 @@ fn get_max_payload_gas_limit<T: BeaconChainTypes>(
     };
     Ok(match parent_gas_limit {
         Some(gas_limit) => gas_limit.saturating_add((gas_limit / 1024).saturating_sub(1)),
-        None => execution_bid.gas_limit(),
+        None => execution_bid.gas_limit,
     })
 }
 
@@ -377,11 +377,11 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 )));
             }
         };
-        let execution_bid = block
+        let execution_bid = &block
             .message()
             .body()
             .signed_execution_payload_bid()?
-            .message();
+            .message;
 
         verify_envelope_consistency(envelope, &block, execution_bid, latest_finalized_slot)?;
         verify_payload_timestamp(envelope, block_slot, ctx)?;
@@ -618,10 +618,9 @@ mod tests {
     use types::{
         Address, BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, BuilderDepositRequest,
         BuilderExitRequest, ConsolidationRequest, Eth1Data, EthSpec, ExecutionBlockHash,
-        ExecutionPayloadBid, ExecutionPayloadBidGloas, ExecutionPayloadBidRef,
-        ExecutionPayloadEnvelope, ExecutionPayloadGloas, ExecutionRequestsGloas, Graffiti, Hash256,
-        SignedBeaconBlock, SignedExecutionPayloadBidGloas, Slot, Spec, SyncAggregate, Withdrawal,
-        WithdrawalRequest,
+        ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionPayloadGloas,
+        ExecutionRequestsGloas, Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
+        Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
     };
 
     use super::verify_envelope_consistency;
@@ -670,7 +669,7 @@ mod tests {
                 sync_aggregate: SyncAggregate::empty(),
                 bls_to_execution_changes: ProgressiveVariableList::empty(),
                 parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBidGloas::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBid::empty(),
                 payload_attestations: ProgressiveVariableList::empty(),
                 _phantom: PhantomData,
             },
@@ -679,13 +678,13 @@ mod tests {
     }
 
     fn make_bid(builder_index: u64, block_hash: ExecutionBlockHash) -> ExecutionPayloadBid<E> {
-        ExecutionPayloadBid::Gloas(ExecutionPayloadBidGloas {
+        ExecutionPayloadBid {
             builder_index,
             block_hash,
             // Commit to the (default) execution requests carried by `make_envelope`.
             execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
-            ..ExecutionPayloadBidGloas::default()
-        })
+            ..ExecutionPayloadBid::default()
+        }
     }
 
     #[test]
@@ -698,9 +697,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
-        assert!(
-            verify_envelope_consistency::<E>(&envelope, &block, bid.to_ref(), Slot::new(0)).is_ok()
-        );
+        assert!(verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok());
     }
 
     #[test]
@@ -714,12 +711,8 @@ mod tests {
         let bid = make_bid(builder_index, block_hash);
         let latest_finalized_slot = Slot::new(10);
 
-        let result = verify_envelope_consistency::<E>(
-            &envelope,
-            &block,
-            bid.to_ref(),
-            latest_finalized_slot,
-        );
+        let result =
+            verify_envelope_consistency::<E>(&envelope, &block, &bid, latest_finalized_slot);
         assert!(matches!(
             result,
             Err(EnvelopeError::PriorToFinalization { .. })
@@ -735,8 +728,7 @@ mod tests {
         let block = make_block(Slot::new(20));
         let bid = make_bid(builder_index, block_hash);
 
-        let result =
-            verify_envelope_consistency::<E>(&envelope, &block, bid.to_ref(), Slot::new(0));
+        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(result, Err(EnvelopeError::SlotMismatch { .. })));
     }
 
@@ -749,8 +741,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(2, block_hash);
 
-        let result =
-            verify_envelope_consistency::<E>(&envelope, &block, bid.to_ref(), Slot::new(0));
+        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::BuilderIndexMismatch { .. })
@@ -770,8 +761,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
-        let result =
-            verify_envelope_consistency::<E>(&envelope, &block, bid.to_ref(), Slot::new(0));
+        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::ParentBeaconBlockRootMismatch { .. })
@@ -787,8 +777,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, ExecutionBlockHash::repeat_byte(0xff));
 
-        let result =
-            verify_envelope_consistency::<E>(&envelope, &block, bid.to_ref(), Slot::new(0));
+        let result = verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::BlockHashMismatch { .. })
@@ -814,9 +803,7 @@ mod tests {
         let max = E::max_withdrawals_per_payload();
         envelope.payload.withdrawals =
             ProgressiveVariableList::new(vec![withdrawal.clone(); max]).unwrap();
-        assert!(
-            verify_envelope_consistency::<E>(&envelope, &block, bid.to_ref(), Slot::new(0)).is_ok()
-        );
+        assert!(verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok());
 
         assert!(
             ProgressiveVariableList::<Withdrawal, <E as EthSpec>::MaxWithdrawalsPerPayload>::new(
@@ -839,20 +826,14 @@ mod tests {
         let block = make_block(slot);
 
         set_len(&mut envelope.execution_requests, max).unwrap();
-        let bid = ExecutionPayloadBidGloas {
+        let bid = ExecutionPayloadBid {
             builder_index,
             block_hash,
             execution_requests_root: envelope.execution_requests.tree_hash_root(),
-            ..ExecutionPayloadBidGloas::default()
+            ..ExecutionPayloadBid::default()
         };
         assert!(
-            verify_envelope_consistency::<E>(
-                &envelope,
-                &block,
-                ExecutionPayloadBidRef::Gloas(&bid),
-                Slot::new(0)
-            )
-            .is_ok(),
+            verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok(),
             "{kind} at max should be accepted"
         );
 

@@ -69,8 +69,7 @@ pub async fn handle_rpc<E: EthSpec>(
         | ENGINE_NEW_PAYLOAD_V2
         | ENGINE_NEW_PAYLOAD_V3
         | ENGINE_NEW_PAYLOAD_V4
-        | ENGINE_NEW_PAYLOAD_V5
-        | ENGINE_NEW_PAYLOAD_V6 => {
+        | ENGINE_NEW_PAYLOAD_V5 => {
             let request = match method {
                 ENGINE_NEW_PAYLOAD_V1 => JsonExecutionPayload::Bellatrix(
                     get_param::<JsonExecutionPayloadBellatrix<E>>(params, 0)
@@ -95,9 +94,6 @@ pub async fn handle_rpc<E: EthSpec>(
                     .map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?,
                 ENGINE_NEW_PAYLOAD_V5 => get_param::<JsonExecutionPayloadGloas<E>>(params, 0)
                     .map(|jep| JsonExecutionPayload::Gloas(jep))
-                    .map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?,
-                ENGINE_NEW_PAYLOAD_V6 => get_param::<JsonExecutionPayloadHeze<E>>(params, 0)
-                    .map(|jep| JsonExecutionPayload::Heze(jep))
                     .map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?,
                 _ => unreachable!(),
             };
@@ -209,9 +205,9 @@ pub async fn handle_rpc<E: EthSpec>(
                     }
                 }
                 ForkName::Heze => {
-                    // TODO(heze): drop V5 here once `NewPayloadRequest::Heze` is constructed. The
-                    // payload notifier still builds the Gloas request, so Heze blocks send V5.
-                    if method != ENGINE_NEW_PAYLOAD_V5 && method != ENGINE_NEW_PAYLOAD_V6 {
+                    // TODO(heze): no `NewPayloadRequest::Heze` is built yet. The payload notifier
+                    // sends Heze payloads as a Gloas request, so Heze blocks use V5.
+                    if method != ENGINE_NEW_PAYLOAD_V5 {
                         return Err((
                             format!("{} called after Heze fork!", method),
                             GENERIC_ERROR_CODE,
@@ -249,18 +245,9 @@ pub async fn handle_rpc<E: EthSpec>(
                 None
             };
 
-            let mut response = static_response.or(dynamic_response).unwrap();
+            let response = static_response.or(dynamic_response).unwrap();
 
-            if method == ENGINE_NEW_PAYLOAD_V6 {
-                // TODO(heze): make this configurable so enforcement tests can exercise an
-                // unsatisfied payload.
-                if response.status == PayloadStatusV1Status::Valid {
-                    response.inclusion_list_satisfied = Some(true);
-                }
-                Ok(serde_json::to_value(JsonPayloadStatusV2::from(response)).unwrap())
-            } else {
-                Ok(serde_json::to_value(JsonPayloadStatusV1::from(response)).unwrap())
-            }
+            Ok(serde_json::to_value(JsonPayloadStatusV1::from(response)).unwrap())
         }
         ENGINE_GET_PAYLOAD_V1
         | ENGINE_GET_PAYLOAD_V2
@@ -576,16 +563,10 @@ pub async fn handle_rpc<E: EthSpec>(
                 .collect::<Result<Vec<_>, (String, i64)>>()?;
             Ok(serde_json::to_value(response).unwrap())
         }
-        ENGINE_GET_INCLUSION_LIST_V1 => {
-            let transactions = ctx.execution_block_generator.read().get_inclusion_list();
-
-            Ok(serde_json::to_value(JsonInclusionListV1(transactions)).unwrap())
-        }
         ENGINE_FORKCHOICE_UPDATED_V1
         | ENGINE_FORKCHOICE_UPDATED_V2
         | ENGINE_FORKCHOICE_UPDATED_V3
-        | ENGINE_FORKCHOICE_UPDATED_V4
-        | ENGINE_FORKCHOICE_UPDATED_V5 => {
+        | ENGINE_FORKCHOICE_UPDATED_V4 => {
             let forkchoice_state: JsonForkchoiceStateV1 =
                 get_param(params, 0).map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?;
             let payload_attributes = match method {
@@ -635,11 +616,6 @@ pub async fn handle_rpc<E: EthSpec>(
                 ENGINE_FORKCHOICE_UPDATED_V4 => {
                     get_param::<Option<JsonPayloadAttributesV4>>(params, 1)
                         .map(|opt| opt.map(JsonPayloadAttributes::V4))
-                        .map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?
-                }
-                ENGINE_FORKCHOICE_UPDATED_V5 => {
-                    get_param::<Option<JsonPayloadAttributesV5>>(params, 1)
-                        .map(|opt| opt.map(JsonPayloadAttributes::V5))
                         .map_err(|s| (s, BAD_PARAMS_ERROR_CODE))?
                 }
                 _ => unreachable!(),
@@ -718,9 +694,9 @@ pub async fn handle_rpc<E: EthSpec>(
                         }
                     }
                     ForkName::Heze => {
-                        if method != ENGINE_FORKCHOICE_UPDATED_V5 {
+                        if method != ENGINE_FORKCHOICE_UPDATED_V4 {
                             return Err((
-                                format!("{} called after Heze fork! Use V5.", method),
+                                format!("{} called after Heze fork! Use V4.", method),
                                 FORK_REQUEST_MISMATCH_ERROR_CODE,
                             ));
                         }

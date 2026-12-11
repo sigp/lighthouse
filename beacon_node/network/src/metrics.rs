@@ -1,6 +1,5 @@
 use beacon_chain::{
     AvailabilityProcessingStatus, attestation_verification::Error as AttnError,
-    inclusion_list_verification::InclusionListVerificationError,
     light_client_finality_update_verification::Error as LightClientFinalityUpdateError,
     light_client_optimistic_update_verification::Error as LightClientOptimisticUpdateError,
     sync_committee_verification::Error as SyncCommitteeError,
@@ -332,6 +331,26 @@ pub static BEACON_PROCESSOR_PAYLOAD_ATTESTATION_REQUEUED_TOTAL: LazyLock<Result<
             "Total number of payload attestations that referenced an unknown block and were re-queued.",
         )
     });
+pub static BEACON_PROCESSOR_PAYLOAD_ATTESTATION_FORK_CHOICE_SLOT_START_DELAY_TIME: LazyLock<
+    Result<Histogram>,
+> = LazyLock::new(|| {
+    try_create_histogram_with_buckets(
+        "beacon_processor_payload_attestation_fork_choice_slot_start_delay_time",
+        "Duration between the start of the payload attestation's slot and when the gossip-verified payload attestation is applied to fork choice.",
+        Ok(vec![
+            0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5,
+            9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 15.0, 20.0,
+        ]),
+    )
+});
+pub static BEACON_PROCESSOR_PAYLOAD_ATTESTATION_NOT_CURRENT_SLOT_TOTAL: LazyLock<
+    Result<IntCounter>,
+> = LazyLock::new(|| {
+    try_create_int_counter(
+        "beacon_processor_payload_attestation_not_current_slot_total",
+        "Total number of gossip-verified payload attestations that fork choice ignored because their slot is not the fork choice current slot.",
+    )
+});
 // Sync committee messages.
 pub static BEACON_PROCESSOR_SYNC_MESSAGE_VERIFIED_TOTAL: LazyLock<Result<IntCounter>> =
     LazyLock::new(|| {
@@ -386,14 +405,6 @@ pub static GOSSIP_FINALITY_UPDATE_ERRORS_PER_TYPE: LazyLock<Result<IntCounterVec
         try_create_int_counter_vec(
             "gossipsub_light_client_finality_update_errors_per_type",
             "Gossipsub light_client_finality_update errors per error type",
-            &["type"],
-        )
-    });
-pub static GOSSIP_INCLUSION_LIST_ERRORS_PER_TYPE: LazyLock<Result<IntCounterVec>> =
-    LazyLock::new(|| {
-        try_create_int_counter_vec(
-            "gossipsub_inclusion_list_errors_per_type",
-            "Gossipsub inclusion_list errors per error type",
             &["type"],
         )
     });
@@ -746,10 +757,6 @@ pub fn register_attestation_error(error: &AttnError) {
 
 pub fn register_sync_committee_error(error: &SyncCommitteeError) {
     inc_counter_vec(&GOSSIP_SYNC_COMMITTEE_ERRORS_PER_TYPE, &[error.as_ref()]);
-}
-
-pub fn register_inclusion_list_error(error: &InclusionListVerificationError) {
-    inc_counter_vec(&GOSSIP_INCLUSION_LIST_ERRORS_PER_TYPE, &[error.as_ref()]);
 }
 
 pub(crate) fn register_process_result_metrics(

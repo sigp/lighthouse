@@ -3,8 +3,8 @@ use crate::{BuilderHttpClient, Builders};
 use bls::Signature;
 use eth2::types::beacon_response::EmptyMetadata;
 use eth2::types::{
-    BuilderPubkeys, ExecutionBlockHash, ExecutionPayloadBidGloas, ForkVersionedResponse, Hash256,
-    RequestAuth, RequestAuthData, SignedExecutionPayloadBidGloas,
+    BuilderPubkeys, ExecutionBlockHash, ExecutionPayloadBid, ForkVersionedResponse, Hash256,
+    RequestAuth, RequestAuthData, SignedExecutionPayloadBid,
 };
 use eth2::{CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
 use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -244,14 +244,14 @@ fn builder_entry(preference: &BuilderPreferenceEntry) -> BuilderEntry {
     }
 }
 
-fn signed_bid(ctx: &BidRequestContext, value: u64) -> SignedExecutionPayloadBidGloas<E> {
-    SignedExecutionPayloadBidGloas {
-        message: ExecutionPayloadBidGloas {
+fn signed_bid(ctx: &BidRequestContext, value: u64) -> SignedExecutionPayloadBid<E> {
+    SignedExecutionPayloadBid {
+        message: ExecutionPayloadBid {
             slot: ctx.slot,
             parent_block_hash: ctx.executed_ancestor_hash,
             parent_block_root: ctx.parent_root,
             value,
-            ..ExecutionPayloadBidGloas::default()
+            ..ExecutionPayloadBid::default()
         },
         signature: Signature::empty(),
     }
@@ -291,7 +291,7 @@ fn clock_starting(slot: Slot, slot_start: Instant) -> SystemTimeSlotClock {
 fn bid_value(bid_ssz: &[u8]) -> u64 {
     decode_bid_message::<E>(bid_ssz, ForkName::Gloas)
         .unwrap()
-        .value()
+        .value
 }
 
 async fn wait_for(mut condition: impl FnMut() -> bool) {
@@ -383,7 +383,7 @@ fn http_bid_body(ctx: &BidRequestContext, value: u64) -> String {
     serde_json::to_string(&ForkVersionedResponse {
         version: ForkName::Gloas,
         metadata: EmptyMetadata {},
-        data: SignedExecutionPayloadBid::<E>::Gloas(signed_bid(ctx, value)),
+        data: signed_bid(ctx, value),
     })
     .unwrap()
 }
@@ -452,14 +452,25 @@ impl Case {
     }
 
     async fn produce_for(&self, ctx: &BidRequestContext, valid: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        self.produce_by(ctx, valid, None).await
+    }
+
+    /// As [`Self::produce_for`], with every bid request ending by `bid_deadline`.
+    async fn produce_by(
+        &self,
+        ctx: &BidRequestContext,
+        valid: &[u64],
+        bid_deadline: Option<Instant>,
+    ) -> (Vec<u64>, Vec<u64>) {
         let validated = Mutex::new(Vec::new());
         let bids = self
             .builders
             .request_and_validate_bids(
                 ctx,
                 std::slice::from_ref(&self.entry),
+                bid_deadline,
                 |bid: Arc<SignedExecutionPayloadBid<E>>, _pubkeys| {
-                    let value = bid.message().value();
+                    let value = bid.message.value;
                     validated.lock().push(value);
                     let result = if valid.contains(&value) {
                         Ok(())
@@ -472,7 +483,7 @@ impl Case {
             .await;
         let values = bids
             .iter()
-            .map(|bid| bid.signed_bid.message().value())
+            .map(|bid| bid.signed_bid.message.value)
             .collect();
         (values, validated.into_inner())
     }
@@ -640,6 +651,21 @@ async fn connected_without_bid_requests_nothing() {
     case.open(slot_start_soon());
     case.wait_for_state(StreamStatus::Connected, None).await;
     assert_eq!(case.produce(&[HTTP_VALUE]).await.0, Vec::<u64>::new());
+    case.assert_http_requests();
+}
+
+/// The request that stands in for a missing stream bid is not sent past the bid deadline.
+#[tokio::test]
+async fn fallback_request_past_the_bid_deadline_is_not_sent() {
+    let case = case(vec![Reply::Refuse(503)], Http::Bid(HTTP_VALUE), 0).await;
+    case.open(slot_start_soon());
+    wait_for(|| case.connections() >= 1).await;
+    case.wait_for_state(StreamStatus::Pending, None).await;
+    assert_eq!(case.peek(&case.ctx), Err(StreamFallback::NotConnected));
+    let (returned, _) = case
+        .produce_by(&case.ctx, &[HTTP_VALUE], Some(Instant::now()))
+        .await;
+    assert!(returned.is_empty());
     case.assert_http_requests();
 }
 
@@ -916,7 +942,7 @@ async fn take_bids_returns_the_stored_bid() {
         .decode_bid(bid.bid_ssz, ForkName::Gloas)
         .await
         .unwrap();
-    assert_eq!(signed_bid.message().value(), STREAM_VALUE);
+    assert_eq!(signed_bid.message.value, STREAM_VALUE);
 }
 
 /// At most `MAX_BUILDER_ENTRIES` entries are stored and streamed per proposal.

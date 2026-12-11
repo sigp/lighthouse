@@ -294,7 +294,16 @@ pub async fn publish_block<T: BeaconChainTypes, B: IntoGossipVerifiedBlock<T>>(
     // Wait for columns to get gossip verified before proceeding further as we need them for import.
     let gossip_verified_columns = build_sidecar_task_handle.await?;
 
-    if !gossip_verified_columns.is_empty() {
+    // The columns are built without checking the block header they carry, so only publish them
+    // for a block that passed gossip verification or that is already known.
+    let block_is_gossip_valid_or_known = matches!(
+        gossip_verified_block_result,
+        Ok(_)
+            | Err(BlockError::DuplicateFullyImported(_))
+            | Err(BlockError::DuplicateImportStatusUnknown(_))
+    );
+
+    if block_is_gossip_valid_or_known && !gossip_verified_columns.is_empty() {
         if let Some(data_column_publishing_delay) = data_column_publishing_delay_for_testing {
             // Subtract block publishing delay if it is also used.
             // Note: if `data_column_publishing_delay` is less than `block_publishing_delay`, it
