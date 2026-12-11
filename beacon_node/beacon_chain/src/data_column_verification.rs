@@ -1203,13 +1203,17 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
     verify_sidecar_not_from_future_slot(chain, column_slot)?;
     verify_slot_greater_than_latest_finalized_slot(chain, column_slot)?;
     verify_is_unknown_sidecar(chain, &data_column)?;
+    verify_column_inclusion_proof(&data_column)?;
+    let parent_block = verify_parent_block_and_finalized_descendant(
+        data_column_fulu.block_parent_root(),
+        column_slot,
+        chain,
+    )?;
+    verify_slot_higher_than_parent(&parent_block, column_slot)?;
+    verify_proposer_and_signature(&data_column_fulu.signed_block_header, &parent_block, chain)?;
 
     // Check if the data column is already in the DA checker cache. This happens when data columns
     // are made available through the `engine_getBlobs` method and/or partial messages have arrived.
-    // If it exists in the cache, we know it has already passed the gossip checks, even though this
-    // particular instance hasn't been seen / published on the gossip network yet (passed the
-    // `verify_is_unknown_sidecar` check above). In this case, we should accept it for gossip
-    // propagation.
     let Some(cells_to_kzg_verify) = chain
         .data_availability_checker
         .missing_cells_for_column_sidecar(&data_column)
@@ -1221,15 +1225,6 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
         }
         return Err(GossipDataColumnError::PriorKnownUnpublished);
     };
-
-    verify_column_inclusion_proof(&data_column)?;
-    let parent_block = verify_parent_block_and_finalized_descendant(
-        data_column_fulu.block_parent_root(),
-        column_slot,
-        chain,
-    )?;
-    verify_slot_higher_than_parent(&parent_block, column_slot)?;
-    verify_proposer_and_signature(&data_column_fulu.signed_block_header, &parent_block, chain)?;
 
     let kzg_verified = verify_kzg_for_data_column(
         data_column.clone(),
