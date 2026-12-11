@@ -212,11 +212,10 @@ impl BuilderHttpClient {
             ContentType::Json => {
                 let versioned: ForkVersionedResponse<SignedExecutionPayloadBid<E>> =
                     serde_json::from_slice(&response_bytes).map_err(Error::InvalidJson)?;
-                let received = versioned.data.message().fork_name_unchecked();
-                if received != fork_name {
+                if versioned.version != fork_name {
                     return Err(Error::InvalidFork {
                         expected: fork_name,
-                        received,
+                        received: versioned.version,
                     });
                 }
                 Ok(Some(versioned.data))
@@ -341,7 +340,7 @@ mod tests {
     use super::*;
     use arbitrary::Arbitrary;
     use eth2::types::beacon_response::EmptyMetadata;
-    use eth2::types::{ForkName, SignedExecutionPayloadBidGloas, Spec};
+    use eth2::types::{ForkName, SignedExecutionPayloadBid, Spec};
     use mockito::{Matcher, Server, ServerGuard};
     use std::str::FromStr;
 
@@ -363,15 +362,11 @@ mod tests {
         SignedRequestAuth::arbitrary(&mut u).unwrap()
     }
 
-    fn empty_bid() -> SignedExecutionPayloadBid<E> {
-        SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas::empty())
-    }
-
     fn empty_bid_response() -> ForkVersionedResponse<SignedExecutionPayloadBid<E>> {
         ForkVersionedResponse {
             version: ForkName::Gloas,
             metadata: EmptyMetadata {},
-            data: empty_bid(),
+            data: SignedExecutionPayloadBid::empty(),
         }
     }
 
@@ -423,7 +418,7 @@ mod tests {
         let mut server = Server::new_async().await;
         mock_bid(&mut server, ContentType::Json);
         let bid = request_bid(&server).await.expect("should have a bid");
-        assert_eq!(bid, empty_bid());
+        assert_eq!(bid, SignedExecutionPayloadBid::empty());
     }
 
     #[tokio::test]
@@ -431,7 +426,7 @@ mod tests {
         let mut server = Server::new_async().await;
         mock_bid(&mut server, ContentType::Ssz);
         let bid = request_bid(&server).await.expect("should have a bid");
-        assert_eq!(bid, empty_bid());
+        assert_eq!(bid, SignedExecutionPayloadBid::empty());
     }
 
     #[tokio::test]

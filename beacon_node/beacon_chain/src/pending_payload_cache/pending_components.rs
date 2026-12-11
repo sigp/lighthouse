@@ -44,7 +44,7 @@ impl<E: EthSpec> PendingComponents<E> {
     where
         T: BeaconChainTypes<EthSpec = E>,
     {
-        if custody_context.data_columns_required_for_bid(self.bid.to_ref()) {
+        if custody_context.data_columns_required_for_bid(&self.bid) {
             custody_context.num_of_data_columns_to_sample(self.bid.epoch())
         } else {
             0
@@ -53,7 +53,7 @@ impl<E: EthSpec> PendingComponents<E> {
 
     /// Returns columns that have all cells present.
     pub fn get_cached_data_columns(&self) -> Vec<Arc<DataColumnSidecar<E>>> {
-        let slot = self.bid.message().slot();
+        let slot = self.bid.message.slot;
         let block_root = self.block_root;
         self.verified_data_columns
             .iter()
@@ -78,7 +78,7 @@ impl<E: EthSpec> PendingComponents<E> {
         &self,
     ) -> Vec<KzgVerifiedCustodyPartialDataColumnGloas<E>> {
         let block_root = self.block_root;
-        let slot = self.bid.slot();
+        let slot = self.bid.message.slot;
         self.verified_data_columns
             .iter()
             .filter_map(|(idx, col)| {
@@ -164,7 +164,7 @@ impl<E: EthSpec> PendingComponents<E> {
         outcome: PartialColumnsMergeOutcome,
         disable_get_blobs: bool,
     ) -> PartialMergeResult<E> {
-        let slot = self.bid.slot();
+        let slot = self.bid.message.slot;
 
         let full_columns = outcome
             .newly_complete
@@ -278,12 +278,8 @@ impl<E: EthSpec> PendingComponents<E> {
             }
         };
 
-        let available_envelope = AvailableEnvelope::new(
-            envelope.clone(),
-            columns,
-            self.bid.to_ref(),
-            custody_context,
-        )?;
+        let available_envelope =
+            AvailableEnvelope::new(envelope.clone(), columns, &self.bid, custody_context)?;
 
         Ok(Some(AvailableExecutedEnvelope {
             envelope: available_envelope,

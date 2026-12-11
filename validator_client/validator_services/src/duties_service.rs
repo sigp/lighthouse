@@ -13,7 +13,7 @@ use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
 use bls::PublicKeyBytes;
 use eth2::types::{
     AttesterData, BeaconCommitteeSelection, BeaconCommitteeSubscription, DutiesResponse,
-    InclusionListDuty, ProposerData, PtcDuty, StateId, ValidatorId,
+    ProposerData, PtcDuty, StateId, ValidatorId,
 };
 use futures::{
     StreamExt,
@@ -85,7 +85,6 @@ pub enum Error<T> {
     UnableToReadSlotClock,
     FailedToDownloadAttesters(#[allow(dead_code)] String),
     FailedToDownloadPtc(#[allow(dead_code)] String),
-    FailedToDownloadInclusionListDuties(#[allow(dead_code)] String),
     FailedToProduceSelectionProof(#[allow(dead_code)] ValidatorStoreError<T>),
     InvalidModulo(#[allow(dead_code)] ArithError),
     Arith(#[allow(dead_code)] ArithError),
@@ -307,25 +306,12 @@ impl LookaheadDuty for PtcDuty {
     }
 }
 
-impl LookaheadDuty for InclusionListDuty {
-    const NAME: &'static str = "Inclusion List";
-    const FETCH_METRIC: &'static str = validator_metrics::UPDATE_IL_DUTIES_FETCH;
-    const STORE_METRIC: &'static str = validator_metrics::UPDATE_IL_DUTIES_STORE;
-    const CURRENT_EPOCH_METRIC: &'static str = validator_metrics::UPDATE_IL_DUTIES_CURRENT_EPOCH;
-    const NEXT_EPOCH_METRIC: &'static str = validator_metrics::UPDATE_IL_DUTIES_NEXT_EPOCH;
-
-    fn pubkey(&self) -> PublicKeyBytes {
-        self.pubkey
-    }
-}
-
 /// To assist with readability, the dependent root for attester/proposer duties.
 type DependentRoot = Hash256;
 
 type AttesterMap = HashMap<PublicKeyBytes, HashMap<Epoch, (DependentRoot, DutyAndProof)>>;
 type ProposerMap = HashMap<Epoch, (DependentRoot, Vec<ProposerData>)>;
 type PtcMap = HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>;
-type IlMap = HashMap<Epoch, (DependentRoot, Vec<InclusionListDuty>)>;
 
 pub struct DutiesServiceBuilder<S, T> {
     /// Provides the canonical list of locally-managed validators.
@@ -435,7 +421,6 @@ impl<S, T> DutiesServiceBuilder<S, T> {
             proposers: Default::default(),
             sync_duties: SyncDutiesMap::new(self.sync_selection_proof_config),
             ptc_duties: Default::default(),
-            il_duties: Default::default(),
             validator_store: self
                 .validator_store
                 .ok_or("Cannot build DutiesService without validator_store")?,
@@ -469,8 +454,6 @@ pub struct DutiesService<S, T> {
     pub sync_duties: SyncDutiesMap,
     /// Maps an epoch to PTC duties for locally-managed validators.
     pub ptc_duties: RwLock<PtcMap>,
-    /// Maps an epoch to the IL committee duties for locally-managed validators.
-    pub il_duties: RwLock<IlMap>,
     /// Provides the canonical list of locally-managed validators.
     pub validator_store: Arc<S>,
     /// Maps unknown validator pubkeys to the next slot time when a poll should be conducted again.
@@ -537,15 +520,6 @@ impl<S: ValidatorStore, T: SlotClock + 'static> DutiesService<S, T> {
     /// Returns the total number of validators that have PTC duties in the given epoch.
     pub fn ptc_count(&self, epoch: Epoch) -> usize {
         self.ptc_duties
-            .read()
-            .get(&epoch)
-            .map(|(_, duties)| duties.len())
-            .unwrap_or(0)
-    }
-
-    /// Returns the total number of validators that have IL duties in the given epoch.
-    pub fn il_duties_count(&self, epoch: Epoch) -> usize {
-        self.il_duties
             .read()
             .get(&epoch)
             .map(|(_, duties)| duties.len())
@@ -632,32 +606,6 @@ impl<S: ValidatorStore, T: SlotClock + 'static> DutiesService<S, T> {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    /// Get IL committee duties for a specific slot.
-    ///
-    /// Returns the epoch's dependent root alongside the duties for local validators who have
-    /// IL committee assignments at the given slot, or `None` if the duties for the slot's epoch
-    /// have not been downloaded yet.
-    pub fn get_il_duties_for_slot(
-        &self,
-        slot: Slot,
-    ) -> Option<(DependentRoot, Vec<InclusionListDuty>)> {
-        let epoch = slot.epoch(S::E::slots_per_epoch());
-
-        self.il_duties
-            .read()
-            .get(&epoch)
-            .map(|(dependent_root, il_duties)| {
-                (
-                    *dependent_root,
-                    il_duties
-                        .iter()
-                        .filter(|il_duty| il_duty.slot == slot)
-                        .cloned()
-                        .collect(),
-                )
-            })
     }
 }
 
@@ -848,61 +796,6 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
             },
             "duties_service_ptc",
         );
-    }
-
-    // Spawn the task which keeps track of the inclusion list committee duties.
-    // Only track IL committee duties if the heze fork is scheduled
-    if core_duties_service.spec.is_heze_scheduled() {
-        let duties_service = core_duties_service.clone();
-        core_duties_service.executor.spawn(
-            async move {
-                loop {
-                    let Some(current_slot) = duties_service.slot_clock.now() else {
-                        // Sleep for one slot if we are unable to read from the system clock
-                        sleep(duties_service.slot_clock.slot_duration()).await;
-                        continue;
-                    };
-
-                    let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
-                    let Some(heze_fork_epoch) = duties_service.spec.heze_fork_epoch else {
-                        // Heze fork epoch not configured, should not reach here
-                        break;
-                    };
-
-                    if current_epoch + 1 < heze_fork_epoch {
-                        // Wait until the next slot and check again if the Heze fork epoch is close
-                        if let Some(duration) = duties_service.slot_clock.duration_to_next_slot() {
-                            sleep(duration).await;
-                        } else {
-                            sleep(duties_service.slot_clock.slot_duration()).await;
-                        }
-                        continue;
-                    }
-
-                    let service = &duties_service;
-                    let fetch_il_duties = |epoch: Epoch, indices: Vec<u64>| async move {
-                        post_validator_il_duties(service, epoch, &indices).await
-                    };
-                    if let Err(e) =
-                        poll_beacon_lookahead_duties(service, &service.il_duties, fetch_il_duties)
-                            .await
-                    {
-                        error!(
-                            error = ?e,
-                            "Failed to poll IL committee duties"
-                        )
-                    }
-
-                    if let Some(duration) = duties_service.slot_clock.duration_to_next_slot() {
-                        sleep(duration).await;
-                    } else {
-                        // Sleep for one slot if we are unable to read from the system clock
-                        sleep(duties_service.slot_clock.slot_duration()).await;
-                    }
-                }
-            },
-            "duties_service_il_committee",
-        )
     }
 }
 
@@ -1554,26 +1447,6 @@ async fn post_validator_duties_ptc<S: ValidatorStore, T: SlotClock + 'static>(
         .map_err(|e| Error::FailedToDownloadPtc(e.to_string()))
 }
 
-async fn post_validator_il_duties<S: ValidatorStore, T: SlotClock + 'static>(
-    duties_service: &Arc<DutiesService<S, T>>,
-    epoch: Epoch,
-    validator_indices: &[u64],
-) -> Result<DutiesResponse<Vec<InclusionListDuty>>, Error<S::Error>> {
-    duties_service
-        .beacon_nodes
-        .first_success(|beacon_node| async move {
-            let _timer = validator_metrics::start_timer_vec(
-                &validator_metrics::DUTIES_SERVICE_TIMES,
-                &[validator_metrics::IL_DUTIES_HTTP_POST],
-            );
-            beacon_node
-                .post_validator_duties_inclusion_list(epoch, validator_indices)
-                .await
-        })
-        .await
-        .map_err(|e| Error::FailedToDownloadInclusionListDuties(e.to_string()))
-}
-
 /// Compute the attestation selection proofs for the `duties` and add them to the `attesters` map.
 ///
 /// Duties are computed in batches each slot. If a re-org is detected then the process will
@@ -2212,8 +2085,8 @@ mod test {
     use std::future::{Ready, ready};
     use types::test_utils::generate_deterministic_keypair;
 
-    type InclusionListDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<InclusionListDuty>)>>;
-    type FetchDutiesResult = Result<DutiesResponse<Vec<InclusionListDuty>>, ()>;
+    type PtcDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>>;
+    type FetchDutiesResult = Result<DutiesResponse<Vec<PtcDuty>>, ()>;
 
     #[test]
     fn subscription_slots_exact() {
@@ -2304,12 +2177,12 @@ mod test {
         (indices, pubkeys)
     }
 
-    /// One inclusion list duty per pubkey, with `validator_index` equal to its position.
-    fn inclusion_list_duties(pubkeys: &[PublicKeyBytes]) -> Vec<InclusionListDuty> {
+    /// One PTC duty per pubkey, with `validator_index` equal to its position.
+    fn ptc_duties(pubkeys: &[PublicKeyBytes]) -> Vec<PtcDuty> {
         pubkeys
             .iter()
             .enumerate()
-            .map(|(i, pubkey)| InclusionListDuty {
+            .map(|(i, pubkey)| PtcDuty {
                 pubkey: *pubkey,
                 validator_index: i as u64,
                 slot: Slot::new(0),
@@ -2321,7 +2194,7 @@ mod test {
     /// retrieve only the duties of the requested validator indices, under `dependent_root`.
     fn mock_fetch_duties(
         dependent_root: DependentRoot,
-        duties: Vec<InclusionListDuty>,
+        duties: Vec<PtcDuty>,
     ) -> impl Fn(Epoch, Vec<u64>) -> Ready<FetchDutiesResult> {
         move |_epoch, validator_indices| {
             let data = duties
@@ -2337,7 +2210,7 @@ mod test {
         }
     }
 
-    fn sorted(duties: &[InclusionListDuty]) -> Vec<InclusionListDuty> {
+    fn sorted(duties: &[PtcDuty]) -> Vec<PtcDuty> {
         let mut duties = duties.to_vec();
         duties.sort_by_key(|duty| duty.validator_index);
         duties
@@ -2348,10 +2221,10 @@ mod test {
         let epoch = Epoch::new(1);
         let (_, pubkeys) = local_validators(10);
         let local_pubkeys: HashSet<PublicKeyBytes> = pubkeys.iter().copied().collect();
-        let duties_map = InclusionListDutiesMap::default();
+        let duties_map = PtcDutiesMap::default();
 
         let dependent_root = Hash256::repeat_byte(1);
-        let duties = inclusion_list_duties(&pubkeys);
+        let duties = ptc_duties(&pubkeys);
         let fetch_duties = async |_epoch: Epoch, _validator_indices: Vec<u64>| {
             // the function should not be executed if local_indices is an empty array
             Ok::<_, ()>(DutiesResponse {
@@ -2375,10 +2248,10 @@ mod test {
         let epoch = Epoch::new(1);
         let (local_indices, pubkeys) = local_validators(10);
         let local_pubkeys: HashSet<PublicKeyBytes> = pubkeys.iter().copied().collect();
-        let duties_map = InclusionListDutiesMap::default();
+        let duties_map = PtcDutiesMap::default();
 
         let expected_dependent_root = Hash256::repeat_byte(1);
-        let expected_duties = inclusion_list_duties(&pubkeys);
+        let expected_duties = ptc_duties(&pubkeys);
         let fetch_duties = mock_fetch_duties(expected_dependent_root, expected_duties.clone());
 
         poll_lookahead_duties_for_epoch(
@@ -2408,15 +2281,15 @@ mod test {
         let dependent_root = Hash256::repeat_byte(1);
 
         // The map already holds duties for the epoch and `dependent_root`
-        let stored_duties = inclusion_list_duties(&pubkeys);
-        let duties_map = InclusionListDutiesMap::default();
+        let stored_duties = ptc_duties(&pubkeys);
+        let duties_map = PtcDutiesMap::default();
         duties_map
             .write()
             .insert(epoch, (dependent_root, stored_duties.clone()));
 
-        let newer_duties: Vec<InclusionListDuty> = stored_duties
+        let newer_duties: Vec<PtcDuty> = stored_duties
             .iter()
-            .map(|duty| InclusionListDuty {
+            .map(|duty| PtcDuty {
                 slot: Slot::new(1),
                 validator_index: duty.validator_index,
                 pubkey: duty.pubkey,
@@ -2451,15 +2324,15 @@ mod test {
         let second_dependent_root = Hash256::repeat_byte(2);
 
         // The map already holds duties for the epoch and `first_dependent_root`
-        let stored_duties = inclusion_list_duties(&pubkeys);
-        let duties_map = InclusionListDutiesMap::default();
+        let stored_duties = ptc_duties(&pubkeys);
+        let duties_map = PtcDutiesMap::default();
         duties_map
             .write()
             .insert(epoch, (first_dependent_root, stored_duties.clone()));
 
-        let new_duties: Vec<InclusionListDuty> = stored_duties
+        let new_duties: Vec<PtcDuty> = stored_duties
             .iter()
-            .map(|duty| InclusionListDuty {
+            .map(|duty| PtcDuty {
                 slot: Slot::new(1),
                 validator_index: duty.validator_index,
                 pubkey: duty.pubkey,
@@ -2496,10 +2369,10 @@ mod test {
             .collect();
         let all_pubkeys: HashSet<PublicKeyBytes> =
             local_pubkeys.union(&external_pubkeys).copied().collect();
-        let duties_map = InclusionListDutiesMap::default();
+        let duties_map = PtcDutiesMap::default();
 
         let expected_dependent_root = Hash256::repeat_byte(1);
-        let expected_duties = inclusion_list_duties(&pubkeys);
+        let expected_duties = ptc_duties(&pubkeys);
         let fetch_duties = mock_fetch_duties(expected_dependent_root, expected_duties.clone());
 
         poll_lookahead_duties_for_epoch(
@@ -2524,14 +2397,14 @@ mod test {
         let local_pubkeys: HashSet<PublicKeyBytes> = pubkeys.iter().copied().collect();
         let dependent_root = Hash256::repeat_byte(1);
 
-        let stored_duties = inclusion_list_duties(&pubkeys);
-        let duties_map = InclusionListDutiesMap::default();
+        let stored_duties = ptc_duties(&pubkeys);
+        let duties_map = PtcDutiesMap::default();
         duties_map
             .write()
             .insert(epoch, (dependent_root, stored_duties.clone()));
 
         let fetch_duties = async |_epoch: Epoch, _validator_indices: Vec<u64>| {
-            Err::<DutiesResponse<Vec<InclusionListDuty>>, ()>(())
+            Err::<DutiesResponse<Vec<PtcDuty>>, ()>(())
         };
 
         let result = poll_lookahead_duties_for_epoch(
