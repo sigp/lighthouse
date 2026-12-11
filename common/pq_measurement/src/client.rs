@@ -255,7 +255,7 @@ pub(crate) fn aggregate_context(bn: bool, transports: AggregateTransports) -> Va
             "publish":{
                 "code_location":"AggregateDisseminationSenders::publish before topic routing/try_send, then AggregateDisseminationService::publish native origin result; queue acceptance timestamp is unavailable",
                 "acceptance":"origin_admission",
-                "origin_dispatch":"first successful Aggregate::send peer queue admission during the initial local push/announcement; closes at native return, later dispatch outside coverage"
+                "origin_dispatch":"first successful Aggregate::observe_sent peer handoff, of queued pieces or of metadata, during the initial local push/announcement; closes at native return, later dispatch outside coverage"
             },
             "reconstruction":{
                 "coverage":"observed", "code_location":"Aggregate::on_chunk_valid before push and proof assembly",

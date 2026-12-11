@@ -11905,7 +11905,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "waggle"
 version = "0.1.0"
-source = "git+https://github.com/ethDreamer/waggle?rev=d8e4f40de379c0ce2557b00aefe38633cfb7d45f#d8e4f40de379c0ce2557b00aefe38633cfb7d45f"
+source = "git+https://github.com/dknopik/waggle?rev=ebff8e8fbd5be980d02ed6be82ecf95cc6ebb0d8#ebff8e8fbd5be980d02ed6be82ecf95cc6ebb0d8"
 dependencies = [
  "async-channel",
  "asynchronous-codec",

@@ -10,7 +10,7 @@ static WAGGLE: OnceLock<WaggleIo> = OnceLock::new();
 const COMPONENTS: [&str; 3] = ["pieces", "pieces_metadata", "object_id"];
 const DIRECTIONS: [(Direction, &str); 2] =
     [(Direction::Rx, "receive"), (Direction::Tx, "transmit")];
-pub const REVISION: &str = "d8e4f40de379c0ce2557b00aefe38633cfb7d45f";
+pub const REVISION: &str = "ebff8e8fbd5be980d02ed6be82ecf95cc6ebb0d8";
 
 #[derive(Default)]
 pub struct WaggleIo {
@@ -47,7 +47,7 @@ impl WaggleIo {
             "protocol": "/waggle/1.0",
             "network_library_revision": REVISION,
             "rx": capability("Waggle Outbound::poll after ObjectPieces decode before TopicEvent::Pieces delivery", "substream read and outer protobuf decoding"),
-            "tx": capability("WOOF Aggregate::send after successful PieceSender::try_send", "object encoding and peer selection before successful queue admission"),
+            "tx": capability("WOOF Aggregate::observe_sent after successful PieceSender::try_send of pieces and after PieceSender::update_metadata of metadata that replaces none unsent", "object encoding and peer selection before successful queue admission; Waggle writes metadata with the next pieces of its object or as an entry of its own, so entries and object_id bytes are an upper bound"),
         });
         if !active {
             return Vec::new();
