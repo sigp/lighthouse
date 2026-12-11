@@ -92,4 +92,35 @@ impl<E: EthSpec> SyncAggregate<E> {
     pub fn num_set_bits(&self) -> usize {
         self.sync_committee_bits.num_set_bits()
     }
+
+    /// Returns `true` if strictly more than 2/3 of the sync committee participated.
+    pub fn has_supermajority(&self) -> bool {
+        let participants = self.num_set_bits();
+        let max_participants = self.sync_committee_bits.len();
+        matches!(
+            (participants.checked_mul(3), max_participants.checked_mul(2)),
+            (Some(lhs), Some(rhs)) if lhs > rhs
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MinimalEthSpec;
+
+    #[test]
+    fn has_supermajority_threshold() {
+        let mut agg = SyncAggregate::<MinimalEthSpec>::empty();
+        // MinimalEthSpec SyncCommitteeSize is 32; 2/3 of 32 is 21.33..., so 21 is not > 2/3 and 22 is.
+        assert!(!agg.has_supermajority());
+
+        for i in 0..21 {
+            agg.sync_committee_bits.set(i, true).unwrap();
+        }
+        assert!(!agg.has_supermajority());
+
+        agg.sync_committee_bits.set(21, true).unwrap();
+        assert!(agg.has_supermajority());
+    }
 }
