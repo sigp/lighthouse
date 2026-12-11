@@ -12,7 +12,7 @@ mod utils;
 
 pub use sse_logging_components::SSELoggingComponents;
 pub use tracing_libp2p_discv5_logging_layer::{
-    Libp2pDiscv5TracingLayer, create_libp2p_discv5_tracing_layer,
+    Libp2pDiscv5TracingLayer, build_libp2p_discv5_filter, create_libp2p_discv5_tracing_layer,
 };
 pub use tracing_logging_layer::LoggingLayer;
 pub use tracing_metrics_layer::MetricsLayer;
