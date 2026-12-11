@@ -9,8 +9,8 @@ use beacon_chain::test_utils::{
     PayloadAttestationVote, test_spec,
 };
 use beacon_chain::{
-    ChainConfig, ProduceBlockVerification, chain_config::builder_bid_deadline,
-    custody_context::NodeCustodyType, graffiti_calculator::GraffitiSettings,
+    ChainConfig, ProduceBlockVerification, custody_context::NodeCustodyType,
+    graffiti_calculator::GraffitiSettings,
 };
 use bls::{Keypair, Signature};
 use builder_client::{BidStreams, BuilderHttpClient, Builders};
@@ -2340,7 +2340,7 @@ async fn direct_bid_deadline_generic(past_deadline: bool) {
 
     let slot_start = harness.chain.slot_clock.start_of(prepare_slot).unwrap();
     let time_into_slot = if past_deadline {
-        builder_bid_deadline(&spec) + Duration::from_millis(1)
+        spec.get_builder_bid_deadline() + Duration::from_millis(1)
     } else {
         Duration::ZERO
     };

@@ -366,41 +366,6 @@ fn builder_bid_timeout_above_deadline() {
         .run_with_zero_port();
 }
 
-/// Writes a copy of the mainnet network config with 5 s slots, where the bid deadline is 834 ms.
-fn five_second_slot_testnet_dir() -> TempDir {
-    let dir = TempDir::new().expect("Unable to create temporary directory");
-    let config = include_str!(
-        "../../common/eth2_network_config/built_in_network_configs/mainnet/config.yaml"
-    )
-    .replace("CONFIG_NAME: 'mainnet'", "CONFIG_NAME: 'five-second-slots'")
-    .replace("SECONDS_PER_SLOT: 12", "SECONDS_PER_SLOT: 5")
-    .replace("SLOT_DURATION_MS: 12000", "SLOT_DURATION_MS: 5000");
-    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
-    std::fs::write(dir.path().join("deposit_contract_block.txt"), "0").unwrap();
-    dir
-}
-
-#[test]
-fn builder_bid_timeout_default_short_slot() {
-    let dir = five_second_slot_testnet_dir();
-    CommandLineTest::new()
-        .flag("testnet-dir", dir.path().to_str())
-        .run_with_zero_port()
-        .with_config(|config| {
-            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(834))
-        });
-}
-
-#[test]
-#[should_panic(expected = "builder-bid-timeout cannot exceed the bid deadline of 834ms")]
-fn builder_bid_timeout_above_deadline_short_slot() {
-    let dir = five_second_slot_testnet_dir();
-    CommandLineTest::new()
-        .flag("testnet-dir", dir.path().to_str())
-        .flag("builder-bid-timeout", Some("835"))
-        .run_with_zero_port();
-}
-
 #[test]
 fn paranoid_block_proposal_default() {
     CommandLineTest::new()

@@ -46,7 +46,6 @@ use sensitive_url::SensitiveUrl;
 use slot_clock::SlotClock;
 
 use crate::block_production::bid_selection::{self, BidCandidate, BidSource, ExecutionPayloadData};
-use crate::chain_config::builder_bid_deadline;
 use crate::payload_bid_verification::PayloadBidError;
 use crate::payload_bid_verification::direct_verified_bid::verify_direct_bid;
 use crate::payload_bid_verification::gossip_verified_bid::{
@@ -1321,11 +1320,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     }
 
     /// The instant by which every builder bid request for `slot` must have ended: the bid deadline
-    /// into `slot`. `None` when the slot clock cannot read the time.
+    /// into `slot`. `None`, meaning no deadline, when the slot clock cannot read the time or the
+    /// deadline overflows; the bid timeout still bounds each request.
     fn builder_bid_deadline_instant(&self, slot: Slot) -> Option<Instant> {
-        let deadline = self.slot_clock.start_of(slot)? + builder_bid_deadline(&self.spec);
+        let deadline = self
+            .slot_clock
+            .start_of(slot)?
+            .checked_add(self.spec.get_builder_bid_deadline())?;
         let now = self.slot_clock.now_duration()?;
-        Some(Instant::now() + deadline.saturating_sub(now))
+        Instant::now().checked_add(deadline.saturating_sub(now))
     }
 
     /// Get direct bids from the configured builders, from a bid stream or a request, and return
