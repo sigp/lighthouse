@@ -23,6 +23,7 @@ use eth2::{
     types::ErrorMessage as ApiErrorMessage,
 };
 use eth2_keystore::KeystoreBuilder;
+use graffiti_file::GraffitiFile;
 use lighthouse_validator_store::{Config as ValidatorStoreConfig, LighthouseValidatorStore};
 use parking_lot::RwLock;
 use sensitive_url::SensitiveUrl;
@@ -67,6 +68,21 @@ impl ApiTester {
     }
 
     pub async fn new_with_config(config: ValidatorStoreConfig) -> Self {
+        Self::new_with_config_and_graffiti_file(config, None).await
+    }
+
+    pub async fn new_with_graffiti_file(graffiti_file: GraffitiFile) -> Self {
+        let config = ValidatorStoreConfig {
+            fee_recipient: Some(TEST_DEFAULT_FEE_RECIPIENT),
+            ..Default::default()
+        };
+        Self::new_with_config_and_graffiti_file(config, Some(graffiti_file)).await
+    }
+
+    async fn new_with_config_and_graffiti_file(
+        config: ValidatorStoreConfig,
+        graffiti_file: Option<GraffitiFile>,
+    ) -> Self {
         let validator_dir = tempdir().unwrap();
         let secrets_dir = tempdir().unwrap();
         let token_path = tempdir().unwrap().path().join("api-token.txt");
@@ -124,7 +140,7 @@ impl ApiTester {
             configured_builders: configured_builders.clone(),
             secrets_dir: Some(secrets_dir.path().into()),
             validator_store: Some(validator_store.clone()),
-            graffiti_file: None,
+            graffiti_file,
             graffiti_flag: Some(Graffiti::default()),
             spec: spec.clone(),
             config: HttpConfig {
@@ -1580,6 +1596,25 @@ async fn validator_graffiti_api() {
         .test_get_graffiti(0, "Uncle Bill was here")
         .await
         .test_delete_graffiti(0)
+        .await;
+}
+
+#[tokio::test]
+async fn validator_graffiti_api_with_graffiti_file() {
+    let graffiti_dir = tempdir().unwrap();
+    let graffiti_path = graffiti_dir.path().join("graffiti.txt");
+    std::fs::write(&graffiti_path, "default: from the graffiti file").unwrap();
+
+    ApiTester::new_with_graffiti_file(GraffitiFile::new(graffiti_path))
+        .await
+        .create_hd_validators(HdValidatorScenario {
+            count: 1,
+            specify_mnemonic: false,
+            key_derivation_path_offset: 0,
+            disabled: vec![],
+        })
+        .await
+        .test_get_graffiti(0, "from the graffiti file")
         .await;
 }
 
