@@ -116,16 +116,28 @@ fn progressive_block_body_errors_propagate() {
         let spec = fork.make_genesis_spec(E::default_spec());
         let mut block = BeaconBlock::<E>::empty(&spec);
         let mut body = block.body_mut();
-        // The deposits list has a limit of zero from Gloas onwards.
-        body.set_deposits_from_iter(vec![]).unwrap();
-        assert!(matches!(
-            body.deposits_push(test_arbitrary_instance()),
-            Err(BeaconStateError::SszTypesError(_))
-        ));
-        assert!(matches!(
-            body.set_deposits_from_iter(vec![test_arbitrary_instance()]),
-            Err(BeaconStateError::SszTypesError(_))
-        ));
+        if fork == ForkName::Gloas {
+            // The deposits list has a limit of zero in Gloas.
+            body.set_deposits_from_iter(vec![]).unwrap();
+            assert!(matches!(
+                body.deposits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::SszTypesError(_))
+            ));
+            assert!(matches!(
+                body.set_deposits_from_iter(vec![test_arbitrary_instance()]),
+                Err(BeaconStateError::SszTypesError(_))
+            ));
+        } else {
+            // [Modified in Heze:EIP8015] the deposits field is removed.
+            assert!(matches!(
+                body.deposits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+            assert!(matches!(
+                body.set_deposits_from_iter(vec![]),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+        }
 
         for _ in 0..<E as EthSpec>::MaxProposerSlashings::to_usize() {
             body.proposer_slashings_push(test_arbitrary_instance())
