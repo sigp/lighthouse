@@ -2,11 +2,14 @@ use arbitrary::Arbitrary;
 use beacon_chain::data_column_verification::{ColumnBid, GossipVerifiedDataColumn};
 use beacon_chain::payload_envelope_verification::EnvelopeSource;
 use beacon_chain::test_utils::{
-    BeaconChainHarness, fork_name_from_env, generate_data_column_sidecars_from_block, test_spec,
+    AttestationStrategy, BeaconChainHarness, BlockStrategy, fork_name_from_env,
+    generate_data_column_sidecars_from_block, test_spec,
 };
+use eth2::beacon_response::{BeaconResponse, ForkVersionedResponse};
 use eth2::types::{EventKind, SseBlobSidecar, SseDataColumnSidecar};
 use slot_clock::SlotClock;
 use std::sync::Arc;
+use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 use types::data::FixedBlobSidecarList;
 use types::{
     Address, BlobSidecar, DataColumnSidecar, DataColumnSidecarFulu, DataColumnSidecarGloas, Domain,
@@ -568,4 +571,84 @@ async fn inclusion_list_event_on_import() {
         panic!("Expected InclusionList event, got {:?}", event);
     }
     assert!(receiver.try_recv().is_err());
+}
+
+/// Returns the last event a receiver holds, skipping the events it lagged behind on.
+fn last_event(receiver: &mut Receiver<EventKind<E>>) -> Option<EventKind<E>> {
+    let mut last = None;
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => last = Some(event),
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(_) => return last,
+        }
+    }
+}
+
+/// Verifies that the light client events are emitted when the latest finality and optimistic
+/// updates served by the light client server change.
+#[tokio::test]
+async fn light_client_update_events_on_new_latest_updates() {
+    if fork_name_from_env().is_some_and(|f| !f.altair_enabled()) {
+        return;
+    }
+
+    let spec = Arc::new(test_spec::<E>());
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(spec)
+        .deterministic_keypairs(64)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+
+    // Subscribe before the updates are computed.
+    let event_handler = harness.chain.event_handler.as_ref().unwrap();
+    let mut finality_receiver = event_handler.subscribe_light_client_finality_update();
+    let mut optimistic_receiver = event_handler.subscribe_light_client_optimistic_update();
+
+    // Build enough blocks with sync aggregates to finalize a checkpoint.
+    harness.advance_slot();
+    harness
+        .extend_chain_with_light_client_data(
+            4 * E::slots_per_epoch() as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let cache = &harness.chain.light_client_server_cache;
+
+    let finality_update = cache
+        .get_latest_finality_update()
+        .expect("finality update exists");
+    let version = harness
+        .spec
+        .fork_name_at_slot::<E>(finality_update.get_attested_header_slot());
+    assert_eq!(
+        last_event(&mut finality_receiver),
+        Some(EventKind::LightClientFinalityUpdate(Box::new(
+            BeaconResponse::ForkVersioned(ForkVersionedResponse {
+                version,
+                metadata: Default::default(),
+                data: finality_update,
+            })
+        )))
+    );
+
+    let optimistic_update = cache
+        .get_latest_optimistic_update()
+        .expect("optimistic update exists");
+    let version = harness
+        .spec
+        .fork_name_at_slot::<E>(optimistic_update.get_slot());
+    assert_eq!(
+        last_event(&mut optimistic_receiver),
+        Some(EventKind::LightClientOptimisticUpdate(Box::new(
+            BeaconResponse::ForkVersioned(ForkVersionedResponse {
+                version,
+                metadata: Default::default(),
+                data: optimistic_update,
+            })
+        )))
+    );
 }

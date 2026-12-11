@@ -1,5 +1,8 @@
 use crate::errors::BeaconChainError;
+use crate::events::ServerSentEventHandler;
 use crate::{BeaconChainTypes, BeaconStore, metrics};
+use eth2::beacon_response::{BeaconResponse, ForkVersionedResponse};
+use eth2::types::EventKind;
 use hashlink::lru_cache::LruCache;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
@@ -76,7 +79,9 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
     }
 
     /// Given a block with a SyncAggregate computes better or more recent light client updates. The
-    /// results are cached either on disk or memory to be served via p2p and rest API
+    /// results are cached either on disk or memory to be served via p2p and rest API.
+    ///
+    /// A new latest finality or optimistic update is also sent as a server-sent event.
     pub fn recompute_and_cache_updates(
         &self,
         store: BeaconStore<T>,
@@ -84,6 +89,7 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         block_parent_root: &Hash256,
         sync_aggregate: &SyncAggregate<T::EthSpec>,
         chain_spec: &ChainSpec,
+        event_handler: Option<&ServerSentEventHandler<T::EthSpec>>,
     ) -> Result<(), BeaconChainError> {
         metrics::inc_counter(&metrics::LIGHT_CLIENT_SERVER_CACHE_PROCESSING_REQUESTS);
         let _timer =
@@ -140,12 +146,26 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         };
         if is_latest_optimistic {
             // can create an optimistic update, that is more recent
-            *self.latest_optimistic_update.write() = Some(LightClientOptimisticUpdate::new(
+            let optimistic_update = LightClientOptimisticUpdate::new(
                 &attested_block,
                 sync_aggregate.clone(),
                 signature_slot,
                 chain_spec,
-            )?);
+            )?;
+
+            *self.latest_optimistic_update.write() = Some(optimistic_update.clone());
+
+            if let Some(event_handler) = event_handler
+                .filter(|handler| handler.has_light_client_optimistic_update_subscribers())
+            {
+                event_handler.register(EventKind::LightClientOptimisticUpdate(Box::new(
+                    BeaconResponse::ForkVersioned(ForkVersionedResponse {
+                        version: chain_spec.fork_name_at_slot::<T::EthSpec>(attested_slot),
+                        metadata: Default::default(),
+                        data: optimistic_update,
+                    }),
+                )));
+            }
         };
 
         // Spec: Full nodes SHOULD provide the LightClientFinalityUpdate with the highest
@@ -160,14 +180,28 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
         if is_latest_finality & !cached_parts.finalized_block_root.is_zero() {
             // Immediately after checkpoint sync the finalized block may not be available yet.
             if let Some(finalized_block) = maybe_finalized_block.as_ref() {
-                *self.latest_finality_update.write() = Some(LightClientFinalityUpdate::new(
+                let finality_update = LightClientFinalityUpdate::new(
                     &attested_block,
                     finalized_block,
                     cached_parts.finality_branch.clone(),
                     sync_aggregate.clone(),
                     signature_slot,
                     chain_spec,
-                )?);
+                )?;
+
+                *self.latest_finality_update.write() = Some(finality_update.clone());
+
+                if let Some(event_handler) = event_handler
+                    .filter(|handler| handler.has_light_client_finality_update_subscribers())
+                {
+                    event_handler.register(EventKind::LightClientFinalityUpdate(Box::new(
+                        BeaconResponse::ForkVersioned(ForkVersionedResponse {
+                            version: chain_spec.fork_name_at_slot::<T::EthSpec>(attested_slot),
+                            metadata: Default::default(),
+                            data: finality_update,
+                        }),
+                    )));
+                }
             } else {
                 debug!(
                     finalized_block_root = %cached_parts.finalized_block_root,

@@ -370,6 +370,14 @@ impl<E: EthSpec> ServerSentEventHandler<E> {
         self.payload_attributes_tx.receiver_count() > 0
     }
 
+    pub fn has_light_client_finality_update_subscribers(&self) -> bool {
+        self.light_client_finality_update_tx.receiver_count() > 0
+    }
+
+    pub fn has_light_client_optimistic_update_subscribers(&self) -> bool {
+        self.light_client_optimistic_update_tx.receiver_count() > 0
+    }
+
     pub fn has_proposer_slashing_subscribers(&self) -> bool {
         self.proposer_slashing_tx.receiver_count() > 0
     }

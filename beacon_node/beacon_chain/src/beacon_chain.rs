@@ -1495,6 +1495,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             &parent_root,
             &sync_aggregate,
             &self.spec,
+            self.event_handler.as_ref(),
         )
     }
 
