@@ -2409,6 +2409,15 @@ async fn gloas_block_production_waits_for_block_delay() {
     );
     assert_eq!(wait_at(block_delay), None);
     assert_eq!(wait_at(block_delay * 2), None);
+    // A request before the slot starts waits no longer than the delay.
+    harness
+        .chain
+        .slot_clock
+        .set_current_time(slot_start - Duration::from_millis(500));
+    assert_eq!(
+        harness.chain.block_delay_wait(slot).unwrap(),
+        Some(block_delay)
+    );
 
     // A request at the start of the slot waits for the delay.
     harness.chain.slot_clock.set_current_time(slot_start);

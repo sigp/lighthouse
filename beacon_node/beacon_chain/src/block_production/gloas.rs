@@ -1323,7 +1323,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     }
 
     /// How long block production for `slot` waits to reach `block_delay` into the slot. `None`
-    /// when there is no delay or that point has passed.
+    /// when there is no delay or that point has passed. The wait is capped at `block_delay`, so a
+    /// request for a future slot doesn't hold a worker until that slot, and a request that arrives
+    /// before the slot starts begins before that point.
     pub fn block_delay_wait(&self, slot: Slot) -> Result<Option<Duration>, BlockProductionError> {
         let block_delay = self.config.block_delay;
         if block_delay.is_zero() {
@@ -1338,7 +1340,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .slot_clock
             .now_duration()
             .ok_or(BlockProductionError::UnableToReadSlot)?;
-        Ok(start.checked_sub(now).filter(|wait| !wait.is_zero()))
+        Ok(start
+            .checked_sub(now)
+            .map(|wait| wait.min(block_delay))
+            .filter(|wait| !wait.is_zero()))
     }
 
     /// The instant by which every builder bid request for `slot` must have ended: the bid deadline
