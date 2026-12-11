@@ -2345,6 +2345,42 @@ impl<E: EthSpec> Aggregate<E> {
         Some(pieces_bytes)
     }
 
+    /// Returns our metadata for `peer_id` that is to replace `unsent`, the one that waggle did
+    /// not send to the peer yet, if any: it tells that we have `have`, and requests the chunks
+    /// of `request`, if any, as well as the ones that `unsent` requested, and that we still
+    /// lack and last requested from the peer, see `requested_from`.
+    ///
+    /// `announcement` is the metadata that tells that we have `have` and requests nothing, see
+    /// `announcement`.
+    fn replacing_metadata(
+        chunks: &[Chunk<E>],
+        peer_id: PeerId,
+        unsent: Option<&[u8]>,
+        have: &ProofChunkBitmap<E>,
+        request: Option<&ProofChunkBitmap<E>>,
+        announcement: Bytes,
+    ) -> Bytes {
+        let mut request = request.cloned().unwrap_or_else(ProofChunkBitmap::<E>::new);
+        if let Some(unsent_request) = unsent
+            .and_then(|metadata| ProofChunkMetadata::<E>::from_ssz_bytes(metadata).ok())
+            .map(|metadata| metadata.request)
+            .filter(|unsent_request| !unsent_request.is_zero())
+        {
+            let still_requested =
+                unsent_request.intersection(&Self::requested_from(chunks, peer_id));
+            request = request.union(&still_requested);
+        }
+        if request.is_zero() {
+            announcement
+        } else {
+            let metadata = ProofChunkMetadata::<E> {
+                have: have.clone(),
+                request,
+            };
+            Bytes::from(metadata.as_ssz_bytes())
+        }
+    }
+
     /// Tells `peer_id` our metadata about the aggregate: that we have `have`, which is what we
     /// have now, and that we request the chunks of `request`, if any. Returns the number of
     /// bytes this adds to what is sent to the peer, or `None` if the peer could not be told, as
@@ -2381,26 +2417,14 @@ impl<E: EthSpec> Aggregate<E> {
         let announcement = self.announcement(have);
         let chunks = &self.chunks;
         let update = sender.update_metadata(self.object_id.clone(), |unsent| {
-            let mut request = request.cloned().unwrap_or_else(ProofChunkBitmap::<E>::new);
-            if let Some(unsent_request) = unsent
-                .as_deref()
-                .and_then(|metadata| ProofChunkMetadata::<E>::from_ssz_bytes(metadata).ok())
-                .map(|metadata| metadata.request)
-                .filter(|unsent_request| !unsent_request.is_zero())
-            {
-                let still_requested =
-                    unsent_request.intersection(&Self::requested_from(chunks, peer_id));
-                request = request.union(&still_requested);
-            }
-            let metadata = if request.is_zero() {
-                announcement
-            } else {
-                let metadata = ProofChunkMetadata::<E> {
-                    have: have.clone(),
-                    request,
-                };
-                Bytes::from(metadata.as_ssz_bytes())
-            };
+            let metadata = Self::replacing_metadata(
+                chunks,
+                peer_id,
+                unsent.as_deref(),
+                have,
+                request,
+                announcement,
+            );
             // Our metadata is as long whatever it tells, so replacing it adds nothing.
             let added_bytes = if unsent.is_some() { 0 } else { metadata.len() };
             *unsent = Some(metadata);
@@ -2416,6 +2440,58 @@ impl<E: EthSpec> Aggregate<E> {
                 debug!(%err, %peer_id, kind, "Unable to send metadata");
                 metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_SEND_ERRORS, &[kind]);
                 None
+            }
+        }
+    }
+
+    /// Brings up to date what waggle is yet to send to the peers that a round of announcements
+    /// tells nothing, though they were not told that we have `have`, which is what we have now:
+    /// the ones whose announcement is omitted, see `AggregatePeer::omits_announcement`.
+    ///
+    /// The metadata that waggle did not send to such a peer yet would else stay as it is. It may
+    /// request a chunk that we got from another peer in the meantime, which the peer would then
+    /// send us as well. So it is replaced as by `update_metadata`: by one that tells that we
+    /// have `have`, and that requests no chunks but the ones still requested from the peer.
+    /// That adds nothing to what is sent, and the peer then counts as told what we have.
+    ///
+    /// A peer that waggle has nothing to send to about the aggregate is left alone: it is told
+    /// nothing.
+    fn refresh_unsent_metadata(&mut self, peers: &TopicPeers, have: &ProofChunkBitmap<E>) {
+        let omitted = peers
+            .iter()
+            .filter_map(|(peer_id, peer)| {
+                let sender = peer.sender()?;
+                let aggregate_peer = self.peers.get(peer_id)?;
+                (!aggregate_peer.banned
+                    && aggregate_peer.announced.as_ref() != Some(have)
+                    && aggregate_peer.omits_announcement(have, self.timing))
+                .then_some((*peer_id, sender))
+            })
+            .collect::<Vec<_>>();
+        if omitted.is_empty() {
+            return;
+        }
+
+        let announcement = self.announcement(have);
+        for (peer_id, sender) in omitted {
+            let chunks = &self.chunks;
+            let refreshed = sender.update_metadata(self.object_id.clone(), |unsent| {
+                if unsent.is_none() {
+                    return false;
+                }
+                *unsent = Some(Self::replacing_metadata(
+                    chunks,
+                    peer_id,
+                    unsent.as_deref(),
+                    have,
+                    None,
+                    announcement.clone(),
+                ));
+                true
+            });
+            // If the subscription of the peer ended, there is nothing left to send to it.
+            if matches!(refreshed, Ok(true)) {
+                self.peers.entry(peer_id).or_default().announced = Some(have.clone());
             }
         }
     }
@@ -2652,6 +2728,10 @@ impl<E: EthSpec> Aggregate<E> {
     ///
     /// There are no more rounds once no peer is left to be told, until what we have changes or
     /// a peer subscribes, see `announcement_pending`.
+    ///
+    /// The peers whose announcement is omitted are told nothing. But what waggle is yet to send
+    /// to them is brought up to date, see `refresh_unsent_metadata`, which is no further
+    /// message, and makes no round.
     fn announce(&mut self, peers: &TopicPeers, now: Instant) {
         self.announcement_pending = false;
         let have = self.have();
@@ -2660,6 +2740,7 @@ impl<E: EthSpec> Aggregate<E> {
         if have.is_zero() || self.invalid {
             return;
         }
+        self.refresh_unsent_metadata(peers, &have);
 
         let mut untold = peers
             .iter()
@@ -4034,21 +4115,116 @@ mod tests {
         assert_eq!(told(&receiver_a), (vec![0, 1, 2, 6], vec![]));
 
         // It is asked again once the other peer left the request unanswered too. Before waggle
-        // sent the request, we get the chunk, so it is not requested anymore by the metadata
-        // that tells the peer what we have by then.
-        //
-        // We get a chunk the peer lacks along with it, so that the peer is told with either
-        // timing: without a push phase, a chunk it has is no news to it, and it is told nothing
-        // for that chunk alone.
+        // sent the request, we get the chunk, so it is not requested anymore.
         now += timeout;
         aggregate.request_missing_chunks(&mut peers, now);
         assert_eq!(
             indices(&Aggregate::requested_from(&aggregate.chunks, peer_a)),
             vec![3]
         );
-        aggregate.chunks[3] = aggregate.chunks[0].clone();
-        get_chunk(&mut aggregate, &peers, 7);
-        assert_eq!(told(&receiver_a), (vec![0, 1, 2, 3, 6, 7], vec![]));
+        get_chunk(&mut aggregate, &peers, 3);
+        assert_eq!(told(&receiver_a), (vec![0, 1, 2, 3, 6], vec![]));
+    }
+
+    #[test]
+    fn what_waggle_is_yet_to_send_to_the_peers_that_are_told_nothing_is_brought_up_to_date() {
+        let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+        // Returns what the one message that waggle sends to a peer tells it: what we have, and
+        // what we request.
+        let told = |receiver: &SentMessages| {
+            let messages = sent(receiver);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].piece.is_none());
+            let metadata = messages[0].metadata.as_ref().unwrap();
+            (indices(&metadata.have), indices(&metadata.request))
+        };
+        // Makes the chunk at `index` valid, as another peer sent it to us, and makes a round of
+        // announcements.
+        let get_chunk = |aggregate: &mut Aggregate<E>, peers: &TopicPeers, index: usize| {
+            assert!(matches!(aggregate.chunks[index], Chunk::Unknown { .. }));
+            aggregate.chunks[index] = aggregate.chunks[0].clone();
+            aggregate.announcement_pending = true;
+            aggregate.announce(peers, Instant::now());
+        };
+
+        for timing in TIMINGS {
+            // A peer that has every chunk is told nothing, with either timing.
+            let mut aggregate = TestAggregate::default().held(&[0]);
+            aggregate.timing = timing;
+            let mut peers = TopicPeers::new();
+            let (complete, receiver) = add_peer(&mut peers);
+            announced(&mut aggregate, complete, &all_chunks);
+            let now = aggregate.tracked_since + timing.request_delay;
+            let requested = |aggregate: &Aggregate<E>| {
+                let requested = indices(&Aggregate::requested_from(&aggregate.chunks, complete));
+                assert_eq!(requested.len(), MAX_REQUESTS_PER_PEER);
+                requested[0]
+            };
+
+            // We request a chunk from it, and get the chunk from another peer before waggle
+            // sent the request. The peer is not announced to, but the request is taken back:
+            // what waggle is yet to send tells what we have by then, and requests nothing.
+            aggregate.request_missing_chunks(&mut peers, now);
+            let first = requested(&aggregate);
+            get_chunk(&mut aggregate, &peers, first);
+            let mut have = vec![0, first];
+            have.sort();
+            assert_eq!(told(&receiver), (have.clone(), vec![]));
+            assert_eq!(aggregate.peers[&complete].announced, Some(aggregate.have()));
+            // That is no round of announcements, so the next one need not wait for it.
+            assert!(!aggregate.announcement_pending);
+            assert_eq!(aggregate.last_announced, None);
+
+            // We request another chunk from it, and get one that we did not request before
+            // waggle sent the request. The request is kept, and goes with what we have by then.
+            aggregate.request_missing_chunks(&mut peers, now);
+            let second = requested(&aggregate);
+            let other = (0..E::total_proof_chunks())
+                .find(|index| !have.contains(index) && *index != second)
+                .unwrap();
+            get_chunk(&mut aggregate, &peers, other);
+            have.push(other);
+            have.sort();
+            assert_eq!(told(&receiver), (have.clone(), vec![second]));
+
+            // Once waggle sent it, there is nothing to bring up to date, and the peer is sent
+            // nothing about the chunks we get.
+            let another = (0..E::total_proof_chunks())
+                .find(|index| !have.contains(index) && *index != second)
+                .unwrap();
+            get_chunk(&mut aggregate, &peers, another);
+            assert!(receiver.try_recv().is_none());
+            assert_eq!(aggregate.last_announced, None);
+        }
+
+        // Without a push phase, a peer that has every chunk we have is told nothing either.
+        let mut aggregate = TestAggregate::default().held(&[0]);
+        aggregate.timing = WAP;
+        let mut peers = TopicPeers::new();
+        let (level, receiver) = add_peer(&mut peers);
+        announced(&mut aggregate, level, &[3]);
+        let now = aggregate.tracked_since + WAP.request_delay;
+
+        // The chunk we requested from it, and got from another peer before waggle sent the
+        // request, is no news to it. The request is taken back all the same.
+        aggregate.request_missing_chunks(&mut peers, now);
+        assert_eq!(
+            indices(&Aggregate::requested_from(&aggregate.chunks, level)),
+            vec![3]
+        );
+        get_chunk(&mut aggregate, &peers, 3);
+        assert_eq!(told(&receiver), (vec![0, 3], vec![]));
+        assert_eq!(aggregate.last_announced, None);
+
+        // With a push phase, such a peer is told by the round instead.
+        let mut aggregate = TestAggregate::default().held(&[0]);
+        aggregate.timing = WAGGLE;
+        announced(&mut aggregate, level, &[3]);
+        let now = aggregate.tracked_since + WAGGLE.request_delay;
+        aggregate.request_missing_chunks(&mut peers, now);
+        get_chunk(&mut aggregate, &peers, 3);
+        assert_eq!(told(&receiver), (vec![0, 3], vec![]));
+        assert!(aggregate.last_announced.is_some());
     }
 
     #[test]
