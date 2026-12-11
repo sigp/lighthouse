@@ -7,12 +7,14 @@ use account_utils::validator_definitions::ValidatorDefinitions;
 use signing_method::{PqIdentityError, PqSeeds, PqSigner, PqValidatorIdentity};
 use slashing_protection::{InvalidAttestation, InvalidBlock};
 use slot_clock::TestingSlotClock;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 use task_executor::test_utils::TestRuntime;
 use tempfile::{TempDir, tempdir};
 use types::{
     BlindedBeaconBlock, Checkpoint, ExecutionPayloadEnvelopePq, ForkName, Spec, XmssPublicKey,
-    XmssSignature, is_valid_vrf_proof, xmss_attestation_leaf_index, xmss_verify,
+    XmssSignature, is_valid_vrf_proof, xmss_attestation_leaf_index, xmss_schedule_leaves,
+    xmss_verify,
 };
 use xmss::{LeafIndex, XmssSecretKey};
 use zeroize::Zeroizing;
@@ -39,9 +41,22 @@ fn seeds(byte: u8) -> PqSeeds {
     )
 }
 
+/// The leaves of the XMSS keys of these tests: those of the schedule for the first 1,024
+/// slots and epochs.
+fn xmss_leaves() -> RangeInclusive<LeafIndex> {
+    xmss_schedule_leaves(1 << 10).unwrap()
+}
+
+/// The public key of the XMSS key of `seeds(byte)`.
+fn xmss_public_key(byte: u8) -> XmssPublicKey {
+    XmssSecretKey::from_seed_pruned(&[byte; 32], xmss_leaves())
+        .unwrap()
+        .public_key()
+}
+
 /// A signer whose XMSS key is expanded.
 fn new_signer(byte: u8) -> Arc<PqSigner> {
-    Arc::new(PqSigner::from_seeds(seeds(byte), VRF_TREE_DEPTH))
+    Arc::new(PqSigner::from_seeds(seeds(byte), xmss_leaves(), VRF_TREE_DEPTH).unwrap())
 }
 
 /// The name in the validator registry of a validator that registered its XMSS key before the
@@ -70,7 +85,6 @@ async fn harness_with(
     spec: ChainSpec,
     validators: Vec<(PublicKeyBytes, Arc<PqSigner>)>,
     doppelganger_service: Option<Arc<DoppelgangerService>>,
-    xmss_cache_dir: Option<PathBuf>,
 ) -> Harness {
     let validator_dir = tempdir().unwrap();
     let mut initialized_validators = InitializedValidators::from_definitions(
@@ -91,10 +105,7 @@ async fn harness_with(
             .unwrap();
     }
 
-    let config = Config {
-        xmss_cache_dir,
-        ..Config::default()
-    };
+    let config = Config::default();
     let runtime = TestRuntime::default();
     let spec = Arc::new(spec);
     let store = Arc::new(LighthouseValidatorStore::new(
@@ -119,7 +130,7 @@ async fn harness_with(
 }
 
 async fn pq_harness(validators: Vec<(PublicKeyBytes, Arc<PqSigner>)>) -> Harness {
-    harness_with(pq_spec(), validators, None, None).await
+    harness_with(pq_spec(), validators, None).await
 }
 
 impl Harness {
@@ -578,7 +589,7 @@ async fn xmss_keys_do_not_sign_before_the_pq_fork() {
     let pq_fork_epoch = current_epoch() + 1;
     spec.pq_fork_epoch = Some(pq_fork_epoch);
     let (validator, signer) = (registered_validator(1), new_signer(1));
-    let harness = harness_with(spec, vec![(validator, signer)], None, None).await;
+    let harness = harness_with(spec, vec![(validator, signer)], None).await;
     let slot = Slot::new(CURRENT_SLOT);
 
     assert!(
@@ -638,11 +649,12 @@ async fn xmss_keys_do_not_sign_before_the_pq_fork() {
 async fn only_a_validator_with_a_checked_key_that_may_sign_signs() {
     let (validator, signer) = (registered_validator(1), new_signer(1));
     // The identity names the key of other seeds.
-    let claimed = XmssSecretKey::from_seed(&[9; 32]).public_key();
+    let claimed = xmss_public_key(9);
     let mismatched = registered_validator(2);
     let mismatched_signer = Arc::new(PqSigner::new(
         PqValidatorIdentity::new(claimed, None),
         seeds(3),
+        xmss_leaves(),
         VRF_TREE_DEPTH,
     ));
     // The keystore is for another network.
@@ -651,10 +663,11 @@ async fn only_a_validator_with_a_checked_key_that_may_sign_signs() {
     let other_network = registered_validator(3);
     let other_network_signer = Arc::new(PqSigner::new(
         PqValidatorIdentity::new(
-            XmssPublicKey::from([4; 32]),
+            XmssPublicKey::from([4; 36]),
             Some(PqAccountPath::new(other_chain_id, PqRole::Validator, 0).unwrap()),
         ),
         seeds(4),
+        xmss_leaves(),
         VRF_TREE_DEPTH,
     ));
     let harness = pq_harness(vec![
@@ -724,7 +737,6 @@ async fn doppelganger_protection_holds_back_every_xmss_signature() {
         pq_spec(),
         vec![(validator, signer)],
         Some(doppelganger_service.clone()),
-        None,
     )
     .await;
     // Registered after the genesis epoch, the validator waits for doppelganger detection.
@@ -765,76 +777,32 @@ async fn doppelganger_protection_holds_back_every_xmss_signature() {
 }
 
 #[tokio::test]
-async fn keys_are_prepared_ahead_and_their_trees_are_cached_on_disk() {
-    if xmss::FAKE_CRYPTO {
-        return;
-    }
+async fn keys_are_prepared_ahead() {
     let validator = registered_validator(1);
-    let claimed = XmssSecretKey::from_seed(&[1; 32]).public_key();
+    let claimed = xmss_public_key(1);
     // A signer as a keystore gives it: nothing is expanded.
-    let loaded_signer = || {
-        Arc::new(PqSigner::new(
-            PqValidatorIdentity::new(claimed, None),
-            seeds(1),
-            VRF_TREE_DEPTH,
-        ))
-    };
-    let cache_dir = tempdir().unwrap();
-    let cache_path = cache_dir.path().join(format!("{claimed}.cache"));
-    // The magic, the public key, the top tree, the bottom trees and the tag.
-    let cache_len = |bottom_trees: usize| 8 + 32 + 4_096 + bottom_trees * 5_300 + 32;
-    let trees_of = |signer: &PqSigner| {
-        let trees = signer
-            .expanded_xmss_key()
-            .unwrap()
-            .cache_to_bytes()
-            .unwrap();
-        xmss::cache_tree_indices(&trees).unwrap()
-    };
-
-    let signer = loaded_signer();
-    let harness = harness_with(
-        pq_spec(),
-        vec![(validator, signer.clone())],
-        None,
-        Some(cache_dir.path().into()),
-    )
-    .await;
+    let signer = Arc::new(PqSigner::new(
+        PqValidatorIdentity::new(claimed, None),
+        seeds(1),
+        xmss_leaves(),
+        VRF_TREE_DEPTH,
+    ));
+    let harness = harness_with(pq_spec(), vec![(validator, signer.clone())], None).await;
     assert_eq!(harness.store.pq_xmss_public_key(&validator), None);
 
-    // When validators are loaded: the key, and the trees of the leaves of the current slot.
+    // When validators are loaded: the XMSS key.
     harness.store.prepare_pq_keys().await;
     assert_eq!(harness.store.pq_xmss_public_key(&validator), Some(claimed));
-    let slot_tree = xmss_slot_leaf_index(Slot::new(CURRENT_SLOT), XmssSlotLeaf::BlockProposal)
-        .unwrap()
-        / xmss::SUBTREE_LEAVES;
-    assert_eq!(trees_of(&signer), [0, slot_tree]);
-    assert_eq!(std::fs::read(&cache_path).unwrap().len(), cache_len(2));
+    assert_eq!(
+        signer.expanded_xmss_key().unwrap().leaf_indices(),
+        xmss_leaves()
+    );
 
-    // In the background: the trees of the ranges that follow, and the VRF tree.
+    // In the background: the VRF tree.
     assert_eq!(harness.store.pq_vrf_root(&validator), None);
     harness.store.maintain_pq_keys().await;
-    assert_eq!(trees_of(&signer), [0, 1, slot_tree, slot_tree + 1]);
-    assert_eq!(std::fs::read(&cache_path).unwrap().len(), cache_len(4));
     assert_eq!(
         harness.store.pq_vrf_root(&validator),
         Some(signer.vrf_root())
-    );
-    drop(harness);
-
-    // A store that starts with the cache restores the key with all its trees, where a key
-    // that is expanded from its seed would hold the two trees of the current slot.
-    let restarted_signer = loaded_signer();
-    let restarted = harness_with(
-        pq_spec(),
-        vec![(validator, restarted_signer.clone())],
-        None,
-        Some(cache_dir.path().into()),
-    )
-    .await;
-    restarted.store.prepare_pq_keys().await;
-    assert_eq!(
-        trees_of(&restarted_signer),
-        [0, 1, slot_tree, slot_tree + 1]
     );
 }

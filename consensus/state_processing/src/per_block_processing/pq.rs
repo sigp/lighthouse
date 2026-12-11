@@ -1,10 +1,10 @@
 //! Block processing of the Pq fork (consensus-specs `specs/_features/pq`): the parts of
 //! `process_block` that differ from Gloas because signatures are XMSS signatures, the RANDAO
-//! reveal is a VRF proof, and the execution requests carry registrations, preregistrations and
-//! voluntary exits.
+//! reveal is a VRF proof, and the execution requests carry preregistrations and voluntary
+//! exits.
 //!
-//! Everything here reads the XMSS keys through the Pq registration cache of the state, which
-//! `per_block_processing` brings up to date first.
+//! The XMSS keys and the VRF roots are those of the validator and builder records of the
+//! state.
 
 use super::errors::{
     BlockOperationError, BlockProcessingError, ExecutionPayloadBidInvalid, IntoWithIndex,
@@ -33,10 +33,10 @@ use typenum::Unsigned;
 use types::{
     AbstractExecPayload, BeaconBlockBodyRef, BeaconBlockRef, BeaconState, BeaconStateError,
     ChainSpec, DepositRequest, Domain, EthSpec, ExecutionRequestsPq, Hash256, PendingDeposit,
-    ProposerSlashingPq, SignedExecutionPayloadBidPq, Slot, ValidatorPqRegistrationRequest,
-    ValidatorPreregistration, ValidatorPreregistrationRequest, VoluntaryExitRequest, VrfProof,
-    XmssPublicKey, XmssSignature, consts::gloas::BUILDER_INDEX_SELF_BUILD, deposit_xmss_pubkey,
-    is_pq_consolidation_entry, is_valid_vrf_proof, pq_data_xmss_pubkey, xmss_deposit_pubkey,
+    ProposerSlashingPq, SignedExecutionPayloadBidPq, Slot, ValidatorPreregistration,
+    ValidatorPreregistrationRequest, VoluntaryExitRequest, VrfProof, XmssPublicKey, XmssSignature,
+    consts::gloas::BUILDER_INDEX_SELF_BUILD, deposit_xmss_pubkey, is_valid_vrf_proof,
+    xmss_deposit_pubkey,
 };
 
 /// The number of attestation signatures that `body` carries, in its attestations and its
@@ -177,8 +177,7 @@ pub fn process_proposer_slashings_pq<E: EthSpec>(
 /// The spec's `process_randao` of Pq: the reveal is the proposer's VRF proof for the slot, and
 /// the secret it reveals is mixed in.
 ///
-/// The proof is checked against the VRF root that the proposer registered if `verify_randao`
-/// is set.
+/// The proof is checked against the VRF root of the proposer if `verify_randao` is set.
 pub fn process_randao_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     randao_reveal: &VrfProof,
@@ -306,7 +305,7 @@ pub fn process_parent_execution_payload_pq<E: EthSpec, Payload: AbstractExecPayl
 /// The spec's `apply_parent_execution_payload` of Pq: settles the builder payment of the
 /// parent, processes the execution requests of its payload, and marks the payload available.
 ///
-/// Builder PQ registration requests are no longer processed.
+/// The PQ registration requests of validators and builders are not processed.
 pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     requests: &ExecutionRequestsPq<E>,
@@ -321,7 +320,6 @@ pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     settle_parent_builder_payment(state, &parent_bid)?;
 
     state.update_pubkey_cache()?;
-    state.update_pq_registration_cache()?;
 
     for deposit_request in requests.deposits.iter() {
         process_deposit_request_pq(state, deposit_request)?;
@@ -330,9 +328,6 @@ pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     process_consolidation_requests(state, &requests.consolidations, spec)?;
     process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
     process_builder_exit_requests(state, &requests.builder_exits, spec)?;
-    for request in requests.validator_pq_registrations.iter() {
-        process_validator_pq_registration_request(state, request, spec)?;
-    }
     for request in requests.validator_preregistrations.iter() {
         process_validator_preregistration_request(state, request, spec)?;
     }
@@ -387,6 +382,11 @@ pub fn verify_execution_request_list_lengths_pq<E: EthSpec>(
             "validator_preregistration_requests",
             requests.validator_preregistrations.len(),
             E::max_validator_preregistration_requests_per_payload(),
+        ),
+        (
+            "builder_preregistration_requests",
+            requests.builder_preregistrations.len(),
+            E::max_builder_preregistration_requests_per_payload(),
         ),
     ];
     for (kind, length, max) in checks {
@@ -456,7 +456,9 @@ pub fn process_deposit_request_pq<E: EthSpec>(
             return Ok(());
         }
         let signature = deposit_request.signature.serialize();
-        if signature.get(..32) != Some(preregistration.vrf_root.as_slice()) {
+        if signature.get(..preregistration.vrf_root.len())
+            != Some(preregistration.vrf_root.as_slice())
+        {
             return Ok(());
         }
         retain_validator_preregistrations(state, |preregistration| {
@@ -476,82 +478,18 @@ pub fn process_deposit_request_pq<E: EthSpec>(
     Ok(())
 }
 
-/// The spec's `process_validator_pq_registration_request` of Pq: a late registration.
-///
-/// An active validator that did not register and is not exiting can register, from its
-/// withdrawal address, a key that no validator, preregistration or pending deposit holds. It
-/// can take a seat or propose once the registration is finalized. Invalid requests are
-/// ignored.
-///
-/// Requires the pubkey cache and the Pq registration cache.
-pub fn process_validator_pq_registration_request<E: EthSpec>(
-    state: &mut BeaconState<E>,
-    request: &ValidatorPqRegistrationRequest,
-    spec: &ChainSpec,
-) -> Result<(), BlockProcessingError> {
-    let current_epoch = state.current_epoch();
-    let Some(validator_index) = state.pubkey_cache().get(&request.validator_pubkey) else {
-        return Ok(());
-    };
-    let validator = state.get_validator(validator_index)?;
-
-    // Verify the validator is active, not exiting and not registered
-    if !validator.is_active_at(current_epoch)
-        || validator.exit_epoch != spec.far_future_epoch
-        || state.is_registered_validator(validator_index)?
-    {
-        return Ok(());
-    }
-
-    // Verify the request comes from the withdrawal address of the validator
-    if validator.get_execution_withdrawal_address(spec) != Some(request.source_address) {
-        return Ok(());
-    }
-
-    // Consolidation entries are processed only at the upgrade
-    if is_pq_consolidation_entry(&request.pq_data) {
-        return Ok(());
-    }
-
-    // Verify no validator, preregistration or pending deposit holds the key
-    let Some(xmss_pubkey) = pq_data_xmss_pubkey(&request.pq_data) else {
-        return Ok(());
-    };
-    if state
-        .pq_registration_cache_checked()?
-        .validator_index(&xmss_pubkey)
-        .is_some()
-        || get_validator_preregistration(state, &xmss_pubkey)?.is_some()
-        || is_xmss_deposit_pubkey_known(state, &xmss_pubkey)?
-    {
-        return Ok(());
-    }
-
-    state.add_validator_pq_registration(validator_index, request.pq_data.clone())?;
-    // It can take a seat or propose once the registration is finalized
-    state
-        .get_validator_mut(validator_index)?
-        .activation_eligibility_epoch = current_epoch.safe_add(1)?;
-
-    Ok(())
-}
-
 /// The spec's `process_validator_preregistration_request` (EIP-8205): binds an XMSS key to
 /// withdrawal credentials and a VRF root, unless the preregistrations are full or the key is
-/// already preregistered, registered, the name of a validator, or in a pending deposit.
+/// already preregistered, that of a validator, or in a pending deposit.
 ///
-/// Requires the pubkey cache and the Pq registration cache.
+/// Requires the pubkey cache.
 pub fn process_validator_preregistration_request<E: EthSpec>(
     state: &mut BeaconState<E>,
     request: &ValidatorPreregistrationRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    if state.validator_preregistrations()?.len() as u64 >= spec.validator_preregistrations_limit
+    if state.validator_preregistrations()?.len() as u64 >= spec.preregistrations_limit
         || get_validator_preregistration(state, &request.pubkey)?.is_some()
-        || state
-            .pq_registration_cache_checked()?
-            .validator_index(&request.pubkey)
-            .is_some()
         || is_xmss_deposit_pubkey_known(state, &request.pubkey)?
     {
         return Ok(());
@@ -572,23 +510,18 @@ pub fn process_validator_preregistration_request<E: EthSpec>(
     Ok(())
 }
 
-/// The spec's `process_voluntary_exit_request`: initiates the exit of the validator that
-/// registered the XMSS key of the request, if it can exit. The system contract verified the
-/// signature of the exit.
-///
-/// Requires the Pq registration cache.
+/// The spec's `process_voluntary_exit_request`: initiates the exit of the validator with the
+/// XMSS key of the request, if it can exit. The system contract verified the signature of the
+/// exit.
 pub fn process_voluntary_exit_request<E: EthSpec>(
     state: &mut BeaconState<E>,
     request: &VoluntaryExitRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let Some(validator_index) = state
-        .pq_registration_cache_checked()?
-        .validator_index(&request.pubkey)
+    let Some(validator_index) = state.get_validator_index(&xmss_deposit_pubkey(&request.pubkey))?
     else {
         return Ok(());
     };
-    let validator_index = validator_index as usize;
     let current_epoch = state.current_epoch();
     let validator = state.get_validator(validator_index)?;
 

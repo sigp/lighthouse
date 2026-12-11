@@ -9,7 +9,7 @@ use types::XmssPublicKey;
 const LEAF: u32 = 1 << 15;
 
 fn xmss_key(byte: u8) -> XmssPublicKey {
-    XmssPublicKey::from([byte; 32])
+    XmssPublicKey::from([byte; 36])
 }
 
 fn root(byte: u8) -> Hash256 {

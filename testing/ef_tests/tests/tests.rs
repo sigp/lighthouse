@@ -125,11 +125,6 @@ fn operations_deposit_requests_pq() {
 }
 
 #[test]
-fn operations_validator_pq_registration_requests() {
-    OperationsHandler::<Spec, ValidatorPqRegistrationRequest>::default().run();
-}
-
-#[test]
 fn operations_validator_preregistration_requests() {
     OperationsHandler::<Spec, ValidatorPreregistrationRequest>::default().run();
 }
@@ -331,7 +326,12 @@ mod ssz_static {
     }
     ssz_static_test!(signed_voluntary_exit, SignedVoluntaryExit);
     ssz_static_test!(signing_data, SigningData);
-    ssz_static_test!(validator, Validator);
+    // The validator container of Pq has an XMSS public key and a VRF root.
+    #[test]
+    fn validator() {
+        SszStaticHandler::<Validator, Spec>::pre_pq().run();
+        SszStaticHandler::<ValidatorPq, Spec>::pq_only().run();
+    }
     ssz_static_test!(voluntary_exit, VoluntaryExit);
 
     // From Pq on, attestations carry the XMSS signatures of their attesters.
@@ -610,7 +610,8 @@ mod ssz_static {
     // Gloas and later
     #[test]
     fn builder() {
-        SszStaticHandler::<Builder, Spec>::gloas_and_later().run();
+        SszStaticHandler::<Builder, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<BuilderPq, Spec>::pq_only().run();
     }
 
     #[test]
@@ -680,25 +681,15 @@ mod ssz_static {
         SszStaticHandler::<SignedProposerPreferencesPq, Spec>::pq_only().run();
     }
 
-    // New in Pq, with the EIP-8483 registrations of Heze.
+    // New in Pq, with the EIP-8483 registration requests of Heze.
     #[test]
-    fn attester_record() {
-        SszStaticHandler::<AttesterRecord, Spec>::pq_only().run();
-    }
-
-    #[test]
-    fn validator_pq_registration() {
-        SszStaticHandler::<ValidatorPqRegistration, Spec>::pq_only().run();
+    fn attesting_set() {
+        SszStaticHandler::<AttestingSet<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
     fn validator_pq_registration_request() {
         SszStaticHandler::<ValidatorPqRegistrationRequest, Spec>::pq_only().run();
-    }
-
-    #[test]
-    fn builder_pq_registration() {
-        SszStaticHandler::<BuilderPqRegistration, Spec>::pq_only().run();
     }
 
     #[test]
@@ -714,6 +705,16 @@ mod ssz_static {
     #[test]
     fn validator_preregistration_request() {
         SszStaticHandler::<ValidatorPreregistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_preregistration() {
+        SszStaticHandler::<BuilderPreregistration, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_preregistration_request() {
+        SszStaticHandler::<BuilderPreregistrationRequest, Spec>::pq_only().run();
     }
 
     #[test]
@@ -823,21 +824,6 @@ fn epoch_processing_ptc_window() {
 #[test]
 fn epoch_processing_builder_pending_payments() {
     EpochProcessingHandler::<Spec, BuilderPendingPayments>::default().run();
-}
-
-#[test]
-fn epoch_processing_reserve_rewards() {
-    EpochProcessingHandler::<Spec, ReserveRewards>::default().run();
-}
-
-#[test]
-fn epoch_processing_seat_updates() {
-    EpochProcessingHandler::<Spec, SeatUpdates>::default().run();
-}
-
-#[test]
-fn epoch_processing_exit_unseated_entrants() {
-    EpochProcessingHandler::<Spec, ExitUnseatedEntrants>::default().run();
 }
 
 #[test]

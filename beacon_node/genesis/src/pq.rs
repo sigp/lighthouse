@@ -9,14 +9,27 @@ use bls::{Keypair, PublicKeyBytes, SecretKey};
 use ethereum_hashing::hash32_concat;
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, LazyLock, Mutex};
-use types::{Hash256, ValidatorPqData, VrfTree, XmssPublicKey};
-use xmss::XmssSecretKey;
+use types::{ValidatorPqData, VrfRoot, VrfTree, XmssPublicKey, xmss_schedule_leaves};
+use xmss::{LeafIndex, XmssSecretKey};
 use zeroize::Zeroizing;
 
 /// The depth of the populated part of the VRF tree of an interop validator: it can propose in
 /// the first `2^14` slots.
 pub const INTEROP_VRF_TREE_DEPTH: usize = 14;
+
+/// The number of slots, from genesis, whose messages the XMSS key of an interop validator
+/// signs: its leaves are those of the leaf schedule of `types::pq` for these slots.
+///
+/// Generating a key takes time in proportion to its leaves: about half a second for the 8
+/// leaves of each of these slots.
+pub const INTEROP_XMSS_SLOTS: u64 = 1 << 12;
+
+/// The leaves of the XMSS key of an interop validator.
+pub fn interop_xmss_leaves() -> Result<RangeInclusive<LeafIndex>, xmss::Error> {
+    xmss_schedule_leaves(INTEROP_XMSS_SLOTS).ok_or(xmss::Error::EmptyLeafRange)
+}
 
 /// The XMSS seed of an interop validator, `sha256("leanxmss-seed" || bls_secret_key)`.
 pub fn interop_xmss_seed(key: &SecretKey) -> Zeroizing<[u8; 32]> {
@@ -36,19 +49,27 @@ pub struct PqKeys {
 }
 
 impl PqKeys {
-    /// Expands the seeds. This is expensive: see `XmssSecretKey::from_seed` and `VrfTree::new`.
-    pub fn from_seeds(xmss_seed: &[u8; 32], vrf_seed: &[u8; 32], vrf_tree_depth: usize) -> Self {
-        Self {
-            xmss: XmssSecretKey::from_seed(xmss_seed),
+    /// Expands the seeds: the XMSS key over `xmss_leaves`, and the VRF tree. This is
+    /// expensive: see `XmssSecretKey::from_seed_pruned` and `VrfTree::new`.
+    pub fn from_seeds(
+        xmss_seed: &[u8; 32],
+        vrf_seed: &[u8; 32],
+        xmss_leaves: RangeInclusive<LeafIndex>,
+        vrf_tree_depth: usize,
+    ) -> Result<Self, xmss::Error> {
+        Ok(Self {
+            xmss: XmssSecretKey::from_seed_pruned(xmss_seed, xmss_leaves)?,
             vrf: VrfTree::new(vrf_seed, vrf_tree_depth),
-        }
+        })
     }
 
-    /// The keys of the interop validator with the BLS secret key `key`.
-    pub fn interop(key: &SecretKey, vrf_tree_depth: usize) -> Self {
+    /// The keys of the interop validator with the BLS secret key `key`: its XMSS key over
+    /// [`interop_xmss_leaves`], and its VRF tree.
+    pub fn interop(key: &SecretKey, vrf_tree_depth: usize) -> Result<Self, xmss::Error> {
         Self::from_seeds(
             &interop_xmss_seed(key),
             &interop_vrf_seed(key),
+            interop_xmss_leaves()?,
             vrf_tree_depth,
         )
     }
@@ -57,12 +78,11 @@ impl PqKeys {
         self.xmss.public_key()
     }
 
-    pub fn vrf_root(&self) -> Hash256 {
+    pub fn vrf_root(&self) -> VrfRoot {
         self.vrf.root()
     }
 
-    /// The material that the validator registers: its XMSS public key followed by its VRF
-    /// root.
+    /// The XMSS public key of the validator followed by its VRF root.
     pub fn pq_data(&self) -> Result<ValidatorPqData, String> {
         let mut bytes = self.xmss_pubkey().as_bytes().to_vec();
         bytes.extend_from_slice(self.vrf_root().as_slice());
@@ -73,14 +93,17 @@ impl PqKeys {
 type InteropKeyCache = Mutex<HashMap<(PublicKeyBytes, usize), Arc<PqKeys>>>;
 
 /// The interop keys expanded so far in this process, by BLS public key and VRF tree depth.
-/// Expanding an XMSS key takes around a second, and a genesis state and the signers of its
-/// validators need the same keys.
+/// Expanding an XMSS key takes around half a second, and a genesis state and the signers of
+/// its validators need the same keys.
 static INTEROP_KEYS: LazyLock<InteropKeyCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The post-quantum keys of the interop validators with `keypairs`, in the same order.
 ///
 /// Keys that this process has not expanded yet are expanded in parallel.
-pub fn interop_pq_keys(keypairs: &[Keypair], vrf_tree_depth: usize) -> Vec<Arc<PqKeys>> {
+pub fn interop_pq_keys(
+    keypairs: &[Keypair],
+    vrf_tree_depth: usize,
+) -> Result<Vec<Arc<PqKeys>>, xmss::Error> {
     let cache_key = |keypair: &Keypair| (PublicKeyBytes::from(&keypair.pk), vrf_tree_depth);
     let cached = |keypair: &Keypair| {
         INTEROP_KEYS
@@ -93,16 +116,16 @@ pub fn interop_pq_keys(keypairs: &[Keypair], vrf_tree_depth: usize) -> Vec<Arc<P
         .par_iter()
         .map(|keypair| {
             if let Some(keys) = cached(keypair) {
-                return keys;
+                return Ok(keys);
             }
-            let keys = Arc::new(PqKeys::interop(&keypair.sk, vrf_tree_depth));
+            let keys = Arc::new(PqKeys::interop(&keypair.sk, vrf_tree_depth)?);
             if let Ok(mut cache) = INTEROP_KEYS.lock() {
-                cache
+                Ok(cache
                     .entry(cache_key(keypair))
                     .or_insert_with(|| keys.clone())
-                    .clone()
+                    .clone())
             } else {
-                keys
+                Ok(keys)
             }
         })
         .collect()
@@ -117,23 +140,26 @@ mod tests {
     fn interop_keys_are_deterministic_and_cached() {
         let keypairs = generate_deterministic_keypairs(2);
         let depth = 4;
-        let keys = interop_pq_keys(&keypairs, depth);
+        let keys = interop_pq_keys(&keypairs, depth).unwrap();
         assert_eq!(keys.len(), 2);
         assert_ne!(keys[0].xmss_pubkey(), keys[1].xmss_pubkey());
         assert_ne!(keys[0].vrf_root(), keys[1].vrf_root());
 
         // The same keys again, without expanding them.
-        let again = interop_pq_keys(&keypairs, depth);
+        let again = interop_pq_keys(&keypairs, depth).unwrap();
         assert!(Arc::ptr_eq(&keys[0], &again[0]));
         assert!(Arc::ptr_eq(&keys[1], &again[1]));
 
-        let expanded = PqKeys::interop(&keypairs[0].sk, depth);
+        let expanded = PqKeys::interop(&keypairs[0].sk, depth).unwrap();
+        let leaves = interop_xmss_leaves().unwrap();
+        assert_eq!(leaves.clone().count() as u64, 8 * INTEROP_XMSS_SLOTS);
+        assert_eq!(expanded.xmss.leaf_indices(), leaves);
         assert_eq!(expanded.xmss_pubkey(), keys[0].xmss_pubkey());
         assert_eq!(expanded.vrf_root(), keys[0].vrf_root());
 
         let pq_data = keys[0].pq_data().unwrap();
-        assert_eq!(&pq_data[..32], keys[0].xmss_pubkey().as_bytes());
-        assert_eq!(&pq_data[32..], keys[0].vrf_root().as_slice());
+        assert_eq!(&pq_data[..36], keys[0].xmss_pubkey().as_bytes());
+        assert_eq!(&pq_data[36..], keys[0].vrf_root().as_slice());
 
         let slot = Slot::new(5);
         let proof = keys[0].vrf.proof(slot).unwrap();

@@ -627,7 +627,7 @@ fn initiate_builder_exit<E: EthSpec>(
     let current_epoch = state.current_epoch();
     let builder = state
         .builders_mut()?
-        .get_mut(builder_index as usize)
+        .into_get_mut(builder_index as usize)
         .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
 
     // Return if builder already initiated exit
@@ -977,7 +977,7 @@ fn process_builder_deposit_request<E: EthSpec>(
             let current_epoch = state.current_epoch();
             let builder = state
                 .builders_mut()?
-                .get_mut(builder_index)
+                .into_get_mut(builder_index)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index as u64))?;
 
             if builder.withdrawable_epoch != spec.far_future_epoch && builder.balance == 0 {

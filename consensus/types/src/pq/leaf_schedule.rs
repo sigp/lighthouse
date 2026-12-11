@@ -1,35 +1,51 @@
 //! The leaves at which a validator's XMSS key signs the messages that the beacon chain verifies.
 //!
 //! An XMSS key must never sign two different messages at one leaf. The beacon chain accepts a
-//! signature at any leaf from `XMSS_RESERVED_LEAVES` on, so which leaf a message is signed at is
-//! the signer's choice. This schedule derives the leaf from the epoch or the slot of the message,
-//! so that every message a validator signs has a leaf of its own and the signer keeps no counter:
+//! signature at any leaf, so which leaf a message is signed at is the signer's choice. This
+//! schedule derives the leaf from the epoch or the slot of the message, so that every message a
+//! validator signs has a leaf of its own and the signer keeps no counter. From
+//! `XMSS_SCHEDULE_LEAVES_START` on, each number `n` has `XMSS_LEAVES_PER_SLOT` leaves:
 //!
-//! | Leaves                                              | Message                              |
-//! | --------------------------------------------------- | ------------------------------------ |
-//! | `[0, XMSS_RESERVED_LEAVES)`                         | reserved, see `XMSS_RESERVED_LEAVES` |
-//! | `XMSS_RESERVED_LEAVES + epoch`                      | the attestation with target `epoch`  |
-//! | `XMSS_SLOT_LEAVES_START + 8 * slot + offset`        | an `XmssSlotLeaf` message of `slot`  |
+//! | Leaf                                               | Message                              |
+//! | -------------------------------------------------- | ------------------------------------ |
+//! | `[0, XMSS_SCHEDULE_LEAVES_START)`                  | not scheduled                        |
+//! | `XMSS_SCHEDULE_LEAVES_START + 8 * n + 1`           | the attestation with target epoch `n`|
+//! | `XMSS_SCHEDULE_LEAVES_START + 8 * n + offset`      | an `XmssSlotLeaf` message of slot `n`|
+//!
+//! The attestation of an epoch takes a leaf among those of the slot with the number of the
+//! epoch, at an offset that no message of a slot uses.
+//!
+//! A key is generated over a range of leaves and signs only inside it. The schedule has no
+//! gap, so the key over [`xmss_schedule_leaves`] of `slots` signs every message of the slots,
+//! and of the epochs, below `slots`.
+//!
+//! The leaves that are not scheduled are for the messages that system contracts verify: the
+//! proof of possession of a registration at leaf 0, and the voluntary exits and
+//! preregistrations after it.
 //!
 //! The schedule is not a consensus rule. The signer still records every leaf before it releases
 //! a signature: a second, different message for the same duty takes the same leaf.
 
+use std::ops::RangeInclusive;
+
 use xmss::LeafIndex;
 
-use crate::core::{Epoch, Slot, consts::pq::XMSS_RESERVED_LEAVES};
+use crate::core::{Epoch, Slot};
 
-/// The number of leaves for attestations, one for each target epoch.
-pub const XMSS_ATTESTATION_LEAVES: u64 = 1 << 29;
+/// The first scheduled leaf. The leaves before it are not scheduled.
+pub const XMSS_SCHEDULE_LEAVES_START: u64 = 1 << 15;
 
-/// The number of leaves for the messages of one slot.
+/// The number of leaves for the messages of one slot, and for the attestation of the epoch
+/// with the number of that slot.
 pub const XMSS_LEAVES_PER_SLOT: u64 = 8;
 
-/// The first leaf of slot 0. The leaves of the slots follow those of the attestations.
-pub const XMSS_SLOT_LEAVES_START: u64 = XMSS_RESERVED_LEAVES + XMSS_ATTESTATION_LEAVES;
+/// The position of the leaf of an attestation among the `XMSS_LEAVES_PER_SLOT` leaves that the
+/// number of its target epoch has. No `XmssSlotLeaf` has this offset.
+const XMSS_ATTESTATION_LEAF_OFFSET: u64 = 1;
 
 /// A message that a validator signs at most once in a slot, at a leaf of that slot. The
 /// discriminant is the position of the leaf among the `XMSS_LEAVES_PER_SLOT` leaves of the
-/// slot. Offset 1 and the offsets from 5 on are not used.
+/// slot. Offset 1 is that of attestations, and the offsets from 5 on are not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum XmssSlotLeaf {
     /// The beacon block that the validator proposes in the slot.
@@ -49,25 +65,28 @@ impl XmssSlotLeaf {
     }
 }
 
-/// A message whose epoch or slot is beyond the leaves of an XMSS key.
+/// A message whose epoch or slot is beyond the leaves of an XMSS key that signs at every leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XmssLeafIndexError {
-    /// The epoch is not below `XMSS_ATTESTATION_LEAVES`, so it has no attestation leaf.
+    /// The leaf of the attestation of the epoch is beyond the last leaf of a key.
     EpochOutOfRange(Epoch),
     /// The leaves of the slot are beyond the last leaf of a key.
     SlotOutOfRange(Slot),
 }
 
+/// The leaf at `offset` among the leaves of `number`, a slot or an epoch.
+fn scheduled_leaf_index(number: u64, offset: u64) -> Option<LeafIndex> {
+    let leaf_index = number
+        .checked_mul(XMSS_LEAVES_PER_SLOT)?
+        .checked_add(XMSS_SCHEDULE_LEAVES_START)?
+        .checked_add(offset)?;
+    LeafIndex::try_from(leaf_index).ok()
+}
+
 /// The leaf at which a validator signs its attestation with target `epoch`.
 pub fn xmss_attestation_leaf_index(epoch: Epoch) -> Result<LeafIndex, XmssLeafIndexError> {
-    let error = XmssLeafIndexError::EpochOutOfRange(epoch);
-    if epoch.as_u64() >= XMSS_ATTESTATION_LEAVES {
-        return Err(error);
-    }
-    let leaf_index = XMSS_RESERVED_LEAVES
-        .checked_add(epoch.as_u64())
-        .ok_or(error)?;
-    LeafIndex::try_from(leaf_index).map_err(|_| error)
+    scheduled_leaf_index(epoch.as_u64(), XMSS_ATTESTATION_LEAF_OFFSET)
+        .ok_or(XmssLeafIndexError::EpochOutOfRange(epoch))
 }
 
 /// The leaf at which a validator signs its `leaf` message of `slot`.
@@ -75,14 +94,19 @@ pub fn xmss_slot_leaf_index(
     slot: Slot,
     leaf: XmssSlotLeaf,
 ) -> Result<LeafIndex, XmssLeafIndexError> {
-    let error = XmssLeafIndexError::SlotOutOfRange(slot);
-    let leaf_index = slot
-        .as_u64()
-        .checked_mul(XMSS_LEAVES_PER_SLOT)
-        .and_then(|slot_leaves| slot_leaves.checked_add(XMSS_SLOT_LEAVES_START))
-        .and_then(|first_leaf| first_leaf.checked_add(leaf.offset()))
-        .ok_or(error)?;
-    LeafIndex::try_from(leaf_index).map_err(|_| error)
+    scheduled_leaf_index(slot.as_u64(), leaf.offset())
+        .ok_or(XmssLeafIndexError::SlotOutOfRange(slot))
+}
+
+/// The leaves of the schedule for the slots, and the epochs, below `slots`: the range of
+/// leaves of a key that signs along the schedule that far.
+///
+/// Returns `None` if `slots` is zero or the leaves are beyond the last leaf of a key.
+pub fn xmss_schedule_leaves(slots: u64) -> Option<RangeInclusive<LeafIndex>> {
+    let first_leaf = scheduled_leaf_index(0, 0)?;
+    let last_leaf =
+        scheduled_leaf_index(slots.checked_sub(1)?, XMSS_LEAVES_PER_SLOT.checked_sub(1)?)?;
+    Some(first_leaf..=last_leaf)
 }
 
 #[cfg(test)]
@@ -97,34 +121,33 @@ mod tests {
         XmssSlotLeaf::PayloadEnvelope,
     ];
 
-    /// The last slot whose leaves a key has.
+    /// The last slot, and the last epoch, whose leaves a key that signs at every leaf has.
     const LAST_SLOT: u64 =
-        (LeafIndex::MAX as u64 + 1 - XMSS_SLOT_LEAVES_START) / XMSS_LEAVES_PER_SLOT - 1;
+        (LeafIndex::MAX as u64 + 1 - XMSS_SCHEDULE_LEAVES_START) / XMSS_LEAVES_PER_SLOT - 1;
 
     #[test]
     fn schedule_values() {
-        assert_eq!(xmss_attestation_leaf_index(Epoch::new(0)), Ok(32_768));
-        assert_eq!(xmss_attestation_leaf_index(Epoch::new(7)), Ok(32_775));
-        assert_eq!(XMSS_SLOT_LEAVES_START, 536_903_680);
+        assert_eq!(xmss_attestation_leaf_index(Epoch::new(0)), Ok(32_769));
+        assert_eq!(xmss_attestation_leaf_index(Epoch::new(7)), Ok(32_825));
         assert_eq!(
             xmss_slot_leaf_index(Slot::new(0), XmssSlotLeaf::BlockProposal),
-            Ok(536_903_680)
+            Ok(32_768)
         );
         assert_eq!(
             xmss_slot_leaf_index(Slot::new(0), XmssSlotLeaf::PayloadAttestation),
-            Ok(536_903_682)
+            Ok(32_770)
         );
         assert_eq!(
             xmss_slot_leaf_index(Slot::new(0), XmssSlotLeaf::ProposerPreferences),
-            Ok(536_903_683)
+            Ok(32_771)
         );
         assert_eq!(
             xmss_slot_leaf_index(Slot::new(0), XmssSlotLeaf::PayloadEnvelope),
-            Ok(536_903_684)
+            Ok(32_772)
         );
         assert_eq!(
             xmss_slot_leaf_index(Slot::new(5), XmssSlotLeaf::BlockProposal),
-            Ok(536_903_720)
+            Ok(32_808)
         );
     }
 
@@ -133,23 +156,22 @@ mod tests {
         let offsets: HashSet<u64> = SLOT_LEAVES.iter().map(|leaf| leaf.offset()).collect();
         assert_eq!(offsets.len(), SLOT_LEAVES.len());
         assert!(offsets.iter().all(|offset| *offset < XMSS_LEAVES_PER_SLOT));
-        assert!(!offsets.contains(&1));
+        assert!(!offsets.contains(&XMSS_ATTESTATION_LEAF_OFFSET));
+        assert!(XMSS_ATTESTATION_LEAF_OFFSET < XMSS_LEAVES_PER_SLOT);
     }
 
     #[test]
-    fn no_leaf_is_reserved_or_shared() {
+    fn no_leaf_is_shared() {
         let mut leaves = HashSet::new();
-        for epoch in [0, 1, 2, XMSS_ATTESTATION_LEAVES - 1] {
-            let leaf = xmss_attestation_leaf_index(Epoch::new(epoch)).unwrap();
-            assert!(u64::from(leaf) >= XMSS_RESERVED_LEAVES);
-            assert!(u64::from(leaf) < XMSS_SLOT_LEAVES_START);
-            assert!(leaves.insert(leaf));
-        }
-        for slot in [0, 1, 2, LAST_SLOT - 1, LAST_SLOT] {
+        // The epochs and the slots with the same numbers take leaves next to each other.
+        for number in [0, 1, 2, 31, 32, LAST_SLOT - 1, LAST_SLOT] {
+            let leaf = xmss_attestation_leaf_index(Epoch::new(number)).unwrap();
+            assert!(u64::from(leaf) >= XMSS_SCHEDULE_LEAVES_START);
+            assert!(leaves.insert(leaf), "epoch {number}");
             for slot_leaf in SLOT_LEAVES {
-                let leaf = xmss_slot_leaf_index(Slot::new(slot), slot_leaf).unwrap();
-                assert!(u64::from(leaf) >= XMSS_SLOT_LEAVES_START);
-                assert!(leaves.insert(leaf), "slot {slot} {slot_leaf:?}");
+                let leaf = xmss_slot_leaf_index(Slot::new(number), slot_leaf).unwrap();
+                assert!(u64::from(leaf) >= XMSS_SCHEDULE_LEAVES_START);
+                assert!(leaves.insert(leaf), "slot {number} {slot_leaf:?}");
             }
         }
         // The last leaf of a slot is below the first leaf of the next one.
@@ -161,12 +183,9 @@ mod tests {
 
     #[test]
     fn epochs_and_slots_beyond_the_leaves_are_errors() {
-        let last_epoch = Epoch::new(XMSS_ATTESTATION_LEAVES - 1);
-        assert_eq!(
-            xmss_attestation_leaf_index(last_epoch),
-            Ok((XMSS_SLOT_LEAVES_START - 1) as LeafIndex)
-        );
-        for epoch in [XMSS_ATTESTATION_LEAVES, u64::MAX] {
+        assert_eq!(LAST_SLOT, 536_866_815);
+        assert!(xmss_attestation_leaf_index(Epoch::new(LAST_SLOT)).is_ok());
+        for epoch in [LAST_SLOT + 1, u64::MAX / XMSS_LEAVES_PER_SLOT, u64::MAX] {
             let epoch = Epoch::new(epoch);
             assert_eq!(
                 xmss_attestation_leaf_index(epoch),
@@ -174,7 +193,6 @@ mod tests {
             );
         }
 
-        assert_eq!(LAST_SLOT, 469_757_951);
         for slot_leaf in SLOT_LEAVES {
             assert!(xmss_slot_leaf_index(Slot::new(LAST_SLOT), slot_leaf).is_ok());
             for slot in [LAST_SLOT + 1, u64::MAX / XMSS_LEAVES_PER_SLOT, u64::MAX] {
@@ -190,5 +208,28 @@ mod tests {
             xmss_slot_leaf_index(Slot::new(LAST_SLOT), XmssSlotLeaf::PayloadEnvelope),
             Ok(LeafIndex::MAX - 3)
         );
+    }
+
+    #[test]
+    fn schedule_leaves_cover_the_slots_and_epochs_below_the_bound() {
+        assert_eq!(xmss_schedule_leaves(0), None);
+        assert_eq!(xmss_schedule_leaves(1), Some(32_768..=32_775));
+        assert_eq!(
+            xmss_schedule_leaves(LAST_SLOT + 1),
+            Some(32_768..=LeafIndex::MAX)
+        );
+        assert_eq!(xmss_schedule_leaves(LAST_SLOT + 2), None);
+
+        let slots = 64;
+        let leaves = xmss_schedule_leaves(slots).unwrap();
+        assert_eq!(leaves.clone().count() as u64, slots * XMSS_LEAVES_PER_SLOT);
+        for number in 0..slots {
+            assert!(leaves.contains(&xmss_attestation_leaf_index(Epoch::new(number)).unwrap()));
+            for slot_leaf in SLOT_LEAVES {
+                let leaf = xmss_slot_leaf_index(Slot::new(number), slot_leaf).unwrap();
+                assert!(leaves.contains(&leaf));
+            }
+        }
+        assert!(!leaves.contains(&xmss_slot_leaf_index(Slot::new(slots), SLOT_LEAVES[0]).unwrap()));
     }
 }

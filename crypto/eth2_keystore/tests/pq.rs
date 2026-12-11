@@ -9,7 +9,10 @@ use eth2_keystore::{
 const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
 const MNEMONIC_SEED: &str = "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04";
 const ACCOUNT_SEED_0: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
-const PUBKEY_0: &str = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+// The public key of the vectors of ERC-8519 is 32 octets long. The vectors here have it
+// followed by 4 more octets, as long as a leanXMSS public key is. The checksum of a keystore
+// does not cover its public key.
+const PUBKEY_0: &str = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b040a0b0c0d";
 
 const SCRYPT_VECTOR: &str = r#"{
     "crypto": {
@@ -39,7 +42,7 @@ const SCRYPT_VECTOR: &str = r#"{
     },
     "description": "This is a test keystore that uses scrypt to secure the secret.",
     "scheme": "leanxmss",
-    "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+    "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b040a0b0c0d",
     "path": "m/5326/3600/1/0/0",
     "uuid": "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
     "version": 5
@@ -72,7 +75,7 @@ const PBKDF2_VECTOR: &str = r#"{
     },
     "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
     "scheme": "leanxmss",
-    "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+    "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b040a0b0c0d",
     "path": "m/5326/3600/1/0/0",
     "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
     "version": 5
@@ -291,10 +294,10 @@ fn erc8519_tampering() {
         unhex(ACCOUNT_SEED_0)[..]
     );
 
-    let other_pubkey = "aa".repeat(32);
+    let other_pubkey = "aa".repeat(36);
     let keystore =
         PqKeystore::from_json_str(&mutate(PBKDF2_VECTOR, PUBKEY_0, &other_pubkey)).unwrap();
-    assert_eq!(keystore.pubkey(), &[0xaa; 32]);
+    assert_eq!(keystore.pubkey(), &[0xaa; 36]);
     assert_eq!(
         keystore.decrypt(password).unwrap().as_bytes()[..],
         unhex(ACCOUNT_SEED_0)[..]
@@ -431,7 +434,7 @@ fn erc8519_encrypt_round_trips_with_both_kdfs() {
         let keystore = PqKeystore::encrypt(
             &seed,
             b"correct horse",
-            [0x11; 32],
+            [0x11; 36],
             path,
             kdf,
             [0x22; 32],
@@ -442,7 +445,7 @@ fn erc8519_encrypt_round_trips_with_both_kdfs() {
         let decoded = PqKeystore::from_json_str(&keystore.to_json_string().unwrap()).unwrap();
         assert_eq!(decoded.kdf(), kdf);
         assert_eq!(decoded.path(), path);
-        assert_eq!(decoded.pubkey(), &[0x11; 32]);
+        assert_eq!(decoded.pubkey(), &[0x11; 36]);
         assert_eq!(
             decoded.decrypt(b"correct horse").unwrap().as_bytes(),
             seed.as_bytes()

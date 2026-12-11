@@ -136,12 +136,6 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         .fork_name(spec)
         .map_err(BlockProcessingError::InconsistentStateFork)?;
 
-    // Every XMSS signature and VRF proof of a Pq block is checked against the registrations of
-    // the state.
-    if fork_name.pq_enabled() {
-        state.update_pq_registration_cache()?;
-    }
-
     // Process deferred execution requests from the parent's envelope.
     if fork_name.gloas_enabled() {
         process_parent_execution_payload(state, block, spec)?;

@@ -25,7 +25,7 @@ impl JustifiedBalances {
         state: &BeaconState<E>,
     ) -> Result<Self, BeaconStateError> {
         let current_epoch = state.current_epoch();
-        let attesting_set = state.attesting_set()?;
+        let attesting_validators = state.attesting_validators(current_epoch)?;
         let mut total_effective_balance = 0u64;
         let mut num_active_validators = 0u64;
         let mut slashed_balances = BTreeMap::new();
@@ -35,7 +35,7 @@ impl JustifiedBalances {
             .iter()
             .enumerate()
             .map(|(i, validator)| {
-                let is_active = attesting_set.contains(i, validator, current_epoch);
+                let is_active = attesting_validators.contains(i, validator);
                 if !validator.slashed && is_active {
                     total_effective_balance.safe_add_assign(validator.effective_balance)?;
                     num_active_validators.safe_add_assign(1)?;

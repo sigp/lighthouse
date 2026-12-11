@@ -88,9 +88,9 @@ impl From<BlockOperationError<PayloadAttestationInvalid>> for Error {
 /// `Self::verify_entire_block(..)` function).
 ///
 /// The signatures of a Pq block are XMSS signatures, which are stored as `XmssSignatureSet`s
-/// and verified in parallel. Their public keys are read from the Pq registration cache of the
-/// state, not through `get_pubkey`. The RANDAO reveal of a Pq block is a VRF proof, which is
-/// checked when it is included.
+/// and verified in parallel. Their public keys are read from the validator and builder records
+/// of the state, not through `get_pubkey`. The RANDAO reveal of a Pq block is a VRF proof, which
+/// is checked when it is included.
 pub struct BlockSignatureVerifier<'a, E, F, D>
 where
     E: EthSpec,

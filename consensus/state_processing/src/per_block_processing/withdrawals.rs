@@ -270,14 +270,6 @@ pub fn get_validators_sweep_withdrawals<E: EthSpec>(
         }
     );
 
-    // [New in Pq] The sweep withdraws a balance above the validator's effective balance cap,
-    // which is its maximum effective balance unless it is active without a seat.
-    let attester_records = if fork_name.pq_enabled() {
-        Some(state.attester_record_map()?)
-    } else {
-        None
-    };
-
     let mut processed_count: u64 = 0;
 
     for _ in 0..validators_limit {
@@ -290,17 +282,6 @@ pub fn get_validators_sweep_withdrawals<E: EthSpec>(
 
         let amount = if validator.is_fully_withdrawable_validator(balance, epoch, spec, fork_name) {
             Some(balance)
-        } else if let Some(attester_records) = &attester_records {
-            let effective_balance_cap = state.get_effective_balance_cap(
-                validator_index as usize,
-                attester_records,
-                spec,
-            )?;
-            (validator.has_execution_withdrawal_credential(spec)
-                && validator.effective_balance == effective_balance_cap
-                && balance > effective_balance_cap)
-                .then(|| balance.safe_sub(effective_balance_cap))
-                .transpose()?
         } else if validator.is_partially_withdrawable_validator(balance, spec, fork_name) {
             Some(balance.safe_sub(validator.get_max_effective_balance(spec, fork_name))?)
         } else {
@@ -468,7 +449,7 @@ pub fn apply_withdrawals<E: EthSpec>(
                 convert_validator_index_to_builder_index(withdrawal.validator_index);
             let builder = state
                 .builders_mut()?
-                .get_mut(builder_index as usize)
+                .into_get_mut(builder_index as usize)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
             builder.balance = builder.balance.saturating_sub(withdrawal.amount);
         } else {

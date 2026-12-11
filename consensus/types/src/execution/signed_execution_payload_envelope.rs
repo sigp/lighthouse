@@ -309,8 +309,8 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopePq<E> {
         self.message.signing_root(domain)
     }
 
-    /// Verify `self.signature` against the XMSS public key that the builder, or the proposer
-    /// of a self-built envelope, registered, at a leaf that is not reserved.
+    /// Verify `self.signature` against the XMSS public key of the builder, or of the proposer
+    /// of a self-built envelope.
     pub fn verify_signature(
         &self,
         pubkey: &XmssPublicKey,

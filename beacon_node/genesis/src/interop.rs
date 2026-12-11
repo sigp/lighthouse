@@ -115,13 +115,14 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
             }
         });
 
-        // If Pq is active from genesis, each validator registers the XMSS public key and the
-        // VRF root derived from its BLS secret key.
+        // If Pq is active from genesis, each validator has the XMSS public key and the VRF root
+        // derived from its BLS secret key.
         let pq_data = if pq_at_genesis {
             interop_pq_keys(
                 keypairs,
                 self.vrf_tree_depth.unwrap_or(INTEROP_VRF_TREE_DEPTH),
             )
+            .map_err(|e| format!("Unable to expand interop PQ keys: {e}"))?
             .iter()
             .map(|keys| keys.pq_data())
             .collect::<Result<Vec<_>, _>>()?
@@ -395,7 +396,8 @@ mod test {
         use state_processing::{GloasVerificationContext, per_slot_processing};
         use types::{Epoch, Slot};
 
-        let validator_count = 16;
+        // Enough validators for a committee at every slot, of which the PTC is drawn.
+        let validator_count = 2 * TestEthSpec::slots_per_epoch() as usize;
         let spec = &types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
         let keypairs = generate_deterministic_keypairs(validator_count);
 
@@ -410,15 +412,13 @@ mod test {
             .expect("should build state");
         assert!(state.as_pq().is_ok());
 
-        // Every validator registered its keys and is in the attesting set, with an execution
-        // withdrawal address.
-        let keys = interop_pq_keys(&keypairs, 6);
+        // Every validator has its keys and is in the core of the attesting set, with an
+        // execution withdrawal address.
+        let keys = interop_pq_keys(&keypairs, 6).unwrap();
         state.build_caches(spec).unwrap();
-        assert_eq!(
-            state.validator_pq_registrations().unwrap().len(),
-            validator_count
-        );
-        assert_eq!(state.attester_records().unwrap().len(), validator_count);
+        let attesting_set = state.get_attesting_set(Epoch::new(0)).unwrap();
+        assert_eq!(attesting_set.core.len(), validator_count);
+        assert!(attesting_set.orbit.is_empty());
         for (index, keys) in keys.iter().enumerate() {
             assert_eq!(
                 state.get_validator_xmss_pubkey(index).unwrap(),
@@ -466,7 +466,10 @@ mod test {
             .unwrap();
         }
         assert_eq!(state.current_epoch(), Epoch::new(3));
-        assert_eq!(state.attester_records().unwrap().len(), validator_count);
+        assert_eq!(
+            state.get_attesting_set(Epoch::new(3)).unwrap().core.len(),
+            validator_count
+        );
         assert_eq!(
             state
                 .get_active_validator_indices(Epoch::new(3), spec)

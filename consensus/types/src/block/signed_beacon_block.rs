@@ -400,8 +400,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
         signature.verify(pubkey, message)
     }
 
-    /// Verify the XMSS signature of a Pq block against the XMSS public key that its proposer
-    /// registered, at a leaf that is not reserved.
+    /// Verify the XMSS signature of a Pq block against the XMSS public key of its proposer.
     ///
     /// If the root of `block.message` is already known it can be passed in via `object_root_opt`.
     /// Otherwise, it will be computed locally.

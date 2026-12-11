@@ -15,7 +15,7 @@ use slashing_protection::{
 };
 use slot_clock::SlotClock;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use task_executor::TaskExecutor;
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
@@ -40,7 +40,6 @@ use validator_store::{
 
 mod pq;
 mod pq_work;
-mod xmss_cache;
 
 #[cfg(test)]
 mod pq_tests;
@@ -61,9 +60,6 @@ pub struct Config {
     pub prefer_builder_proposals: bool,
     /// Specifies the boost factor, a percentage multiplier to apply to the builder's payload value.
     pub builder_boost_factor: Option<u64>,
-    /// Directory for the cache of the trees of local leanXMSS keys. No cache is kept on disk
-    /// if this is `None`.
-    pub xmss_cache_dir: Option<PathBuf>,
 }
 
 /// Number of epochs of slashing protection history to keep.
@@ -121,7 +117,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             prefer_builder_proposals: config.prefer_builder_proposals,
             builder_boost_factor: config.builder_boost_factor,
             task_executor,
-            pq_keys: pq::Keys::new(config),
+            pq_keys: pq::Keys::new(),
             _phantom: PhantomData,
         }
     }

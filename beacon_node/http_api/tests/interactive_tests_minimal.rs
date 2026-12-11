@@ -29,11 +29,12 @@ type E = Spec;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_validator_endpoints() {
     let validator_count = 16;
-    // The attesting set has fewer seats than there are validators: the others are in the
-    // reserve, where they propose and do not attest.
+    // The attesting set is a core that is smaller than the validator set, and no orbit: the
+    // other validators propose and do not attest.
     let attesting_validator_count = 12;
     let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
-    spec.max_active_validators = attesting_validator_count as u64;
+    spec.core_size = attesting_validator_count as u64;
+    spec.orbit_size = 0;
     let tester = InteractiveTester::<E>::new(Some(spec.clone()), validator_count).await;
     let client = &tester.client;
     let harness = &tester.harness;
@@ -172,7 +173,7 @@ async fn pq_validator_endpoints() {
             .unwrap()
             .data;
         let attesting_validators = head_state
-            .get_attesting_validator_indices(epoch)
+            .get_active_validator_indices_unchecked(epoch)
             .unwrap()
             .into_iter()
             .map(|validator_index| validator_index as u64)

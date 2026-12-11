@@ -1,9 +1,12 @@
 use bls::Signature;
 use ssz_types::VariableList;
-use xmss::{XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, XmssSignature};
+use xmss::{
+    LeafIndex, XMSS_MESSAGE_BYTES_LEN, XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, XmssSecretKey,
+    XmssSignature,
+};
 
 use crate::{
-    core::{EthSpec, Hash256, consts::pq::XMSS_RESERVED_LEAVES},
+    core::{EthSpec, Hash256},
     pq::VrfProof,
 };
 
@@ -52,22 +55,42 @@ impl RandaoReveal {
 /// that the JSON encoding is a hex string.
 pub type XmssSignatures<E> = VariableList<u8, <E as EthSpec>::MaxXmssSignaturesBytes>;
 
-/// Whether `signature` is a signature of `message` by `pubkey` at the leaf that `signature`
-/// carries, which is not reserved (the spec's `xmss_verify`).
+/// The message that leanXMSS signs for `signing_root`: the root followed by zero bytes, to the
+/// length of an XMSS message (the padding of the spec's `compute_signing_root`).
 ///
-/// The reserved leaves sign the messages that system contracts verify, so no signature at one
-/// of them is accepted by the beacon chain.
+/// `xmss_sign` and `xmss_verify` are the only callers: everything else handles the 32-byte
+/// signing root.
+fn xmss_message(signing_root: Hash256) -> [u8; XMSS_MESSAGE_BYTES_LEN] {
+    let mut message = [0; XMSS_MESSAGE_BYTES_LEN];
+    for (byte, root_byte) in message.iter_mut().zip(signing_root.as_slice()) {
+        *byte = *root_byte;
+    }
+    message
+}
+
+/// The signature of `signing_root` by `secret_key` at `leaf_index` (the spec's `xmss_sign`,
+/// given the signing root before its padding).
 ///
-/// With `xmss/no_verify` every signature is accepted at every leaf, as in the pyspec with XMSS
-/// inactive.
-pub fn xmss_verify(pubkey: &XmssPublicKey, message: Hash256, signature: &XmssSignature) -> bool {
-    if xmss::NO_VERIFY {
-        return true;
-    }
-    if u64::from(signature.leaf_index()) < XMSS_RESERVED_LEAVES {
-        return false;
-    }
-    xmss::verify(pubkey, &message.0, signature)
+/// Fails if `leaf_index` is not one of the leaves of `secret_key`. The caller must never sign
+/// two messages at the same leaf.
+pub fn xmss_sign(
+    secret_key: &XmssSecretKey,
+    signing_root: Hash256,
+    leaf_index: LeafIndex,
+) -> Result<XmssSignature, xmss::Error> {
+    secret_key.sign(&xmss_message(signing_root), leaf_index)
+}
+
+/// Whether `signature` is a signature of `signing_root` by `pubkey` at the leaf that
+/// `signature` carries (the spec's `xmss_verify`, given the signing root before its padding).
+///
+/// With `xmss/no_verify` every signature is accepted, as in the pyspec with XMSS inactive.
+pub fn xmss_verify(
+    pubkey: &XmssPublicKey,
+    signing_root: Hash256,
+    signature: &XmssSignature,
+) -> bool {
+    xmss::verify(pubkey, &xmss_message(signing_root), signature)
 }
 
 /// The signatures that `bytes` concatenates, in order.
@@ -85,7 +108,6 @@ pub fn split_xmss_signatures(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xmss::XmssSecretKey;
 
     #[test]
     fn splits_whole_signatures_only() {
@@ -107,26 +129,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_signatures_at_reserved_leaves() {
-        if xmss::NO_VERIFY {
-            return;
-        }
-        let secret_key = XmssSecretKey::from_seed(&[1; 32]);
+    fn signs_and_verifies_the_padded_signing_root() {
+        let secret_key = XmssSecretKey::from_seed_pruned(&[1; 32], 0..=3).unwrap();
         let pubkey = secret_key.public_key();
-        let message = Hash256::repeat_byte(2);
+        let signing_root = Hash256::repeat_byte(2);
 
-        // Leaves 0, 1 and 2 are those of the proof of possession, the voluntary exit and the
-        // preregistration; the last reserved leaf is in the same bottom tree.
-        for leaf in [0, 1, 2, XMSS_RESERVED_LEAVES - 1] {
-            let signature = secret_key.sign(&message.0, leaf as u32).unwrap();
-            assert!(xmss::verify(&pubkey, &message.0, &signature));
-            assert!(!xmss_verify(&pubkey, message, &signature));
+        let mut message = [0; XMSS_MESSAGE_BYTES_LEN];
+        message[..32].copy_from_slice(signing_root.as_slice());
+        assert_eq!(xmss_message(signing_root), message);
+        assert_eq!(message[32..], [0; 4]);
+
+        // Any leaf of the key is accepted, the first one included.
+        for leaf_index in 0..=3 {
+            let signature = xmss_sign(&secret_key, signing_root, leaf_index).unwrap();
+            assert_eq!(signature.leaf_index(), leaf_index);
+            assert_eq!(signature, secret_key.sign(&message, leaf_index).unwrap());
+            assert!(xmss_verify(&pubkey, signing_root, &signature));
+            if !xmss::NO_VERIFY {
+                assert!(!xmss_verify(&pubkey, Hash256::repeat_byte(3), &signature));
+            }
         }
-
-        let signature = secret_key
-            .sign(&message.0, XMSS_RESERVED_LEAVES as u32)
-            .unwrap();
-        assert!(xmss_verify(&pubkey, message, &signature));
-        assert!(!xmss_verify(&pubkey, Hash256::repeat_byte(3), &signature));
+        assert!(xmss_sign(&secret_key, signing_root, 4).is_err());
     }
 }

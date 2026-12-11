@@ -568,7 +568,7 @@ mod tests {
         let mut block = BeaconBlockPq::<E>::empty(&spec);
         block.slot = Slot::new(3);
         block.parent_root = Hash256::repeat_byte(0x11);
-        block.body.randao_reveal = VrfProof::from_elem(Hash256::repeat_byte(0x22));
+        block.body.randao_reveal = VrfProof::from_elem(Bytes36::repeat_byte(0x22));
         let signature =
             XmssSignature::from_bytes(&[0x33; consts::pq::XMSS_SIGNATURE_SIZE]).unwrap();
         let signed_block =

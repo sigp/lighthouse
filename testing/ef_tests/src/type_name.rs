@@ -80,6 +80,7 @@ type_name!(DepositMessage);
 type_name!(DepositRequest);
 type_name!(Eth1Data);
 type_name!(Builder);
+type_name!(BuilderPq, "Builder");
 type_name!(BuilderDepositRequest);
 type_name!(BuilderExitRequest);
 type_name!(BuilderPendingPayment);
@@ -201,16 +202,16 @@ type_name!(ProposerSlashingPq, "ProposerSlashing");
 type_name!(ProposerPreferences);
 type_name!(SignedProposerPreferences);
 type_name!(SignedProposerPreferencesPq, "SignedProposerPreferences");
-type_name!(AttesterRecord);
-type_name!(ValidatorPqRegistration, "ValidatorPQRegistration");
+type_name_generic!(AttestingSet);
 type_name!(
     ValidatorPqRegistrationRequest,
     "ValidatorPQRegistrationRequest"
 );
-type_name!(BuilderPqRegistration, "BuilderPQRegistration");
 type_name!(BuilderPqRegistrationRequest, "BuilderPQRegistrationRequest");
 type_name!(ValidatorPreregistration);
 type_name!(ValidatorPreregistrationRequest);
+type_name!(BuilderPreregistration);
+type_name!(BuilderPreregistrationRequest);
 type_name!(VoluntaryExitRequest);
 type_name_generic!(SignedAggregateAndProof);
 type_name_generic!(SignedAggregateAndProofBase, "SignedAggregateAndProof");
@@ -230,6 +231,7 @@ type_name!(SyncAggregatorSelectionData);
 type_name_generic!(SyncAggregate);
 type_name_generic!(SyncCommittee);
 type_name!(Validator);
+type_name!(ValidatorPq, "Validator");
 type_name!(VoluntaryExit);
 type_name!(Withdrawal);
 type_name!(BlsToExecutionChange, "BLSToExecutionChange");

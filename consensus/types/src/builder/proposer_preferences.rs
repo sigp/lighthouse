@@ -80,7 +80,7 @@ impl SignedProposerPreferencesPq {
         }
     }
 
-    /// Verify `self.signature` against the given `pubkey`, at a leaf that is not reserved.
+    /// Verify `self.signature` against the given `pubkey`.
     pub fn verify_signature<E: EthSpec>(
         &self,
         pubkey: &XmssPublicKey,

@@ -172,7 +172,6 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         progressive_balances_cache: mem::take(&mut pre.progressive_balances_cache),
         committee_caches: mem::take(&mut pre.committee_caches),
         pubkey_cache: mem::take(&mut pre.pubkey_cache),
-        pq_registration_cache: <_>::default(),
         exit_cache: mem::take(&mut pre.exit_cache),
         slashings_cache: mem::take(&mut pre.slashings_cache),
         epoch_cache: mem::take(&mut pre.epoch_cache),
@@ -314,7 +313,7 @@ fn onboard_builders_from_pending_deposits<E: EthSpec>(
         "Onboarded builders at the gloas fork transition"
     );
 
-    *state.builders_mut()? = ProgressiveList::try_from_iter(builders)?;
+    state.set_builders_from_iter(builders)?;
     state.set_pending_deposits_from_iter(pending_deposits)?;
 
     Ok(())

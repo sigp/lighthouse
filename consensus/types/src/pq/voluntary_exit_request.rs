@@ -9,7 +9,7 @@ use crate::fork::ForkName;
 /// A voluntary exit, emitted as an execution layer request by the system contract.
 ///
 /// The system contract verifies the exit's signature, so the request carries none. It names
-/// the validator by the XMSS public key it registered.
+/// the validator by its XMSS public key.
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
 #[context_deserialize(ForkName)]

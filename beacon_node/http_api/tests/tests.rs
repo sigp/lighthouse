@@ -1443,7 +1443,7 @@ impl ApiTester {
         let pending = builder(1, finalized_epoch, self.chain.spec.far_future_epoch);
         let pending_id = BuilderId::PublicKey(pending.pubkey);
         let exited = builder(2, Epoch::new(0), state.current_epoch());
-        let builders = state.builders_mut().unwrap();
+        let mut builders = state.builders_mut().unwrap();
         assert!(builders.is_empty());
         builders.push(active).unwrap();
         builders.push(pending).unwrap();

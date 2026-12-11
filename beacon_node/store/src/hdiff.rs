@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use superstruct::superstruct;
 use types::state::HistoricalSummary;
-use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator};
+use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator, VrfRoot};
 
 static EMPTY_PUBKEY: LazyLock<PublicKeyBytes> = LazyLock::new(PublicKeyBytes::empty);
 
@@ -463,6 +463,9 @@ impl ValidatorsDiff {
                             } else {
                                 PublicKeyBytes::empty()
                             },
+                            // An entry has the encoding of the validator of the forks before
+                            // Pq, which has no VRF root.
+                            vrf_root: VrfRoot::ZERO,
                             // withdrawal_credentials can be set to zero initially but can never be
                             // changed INTO zero. On index re-use it can be set to zero, but in that
                             // case the pubkey will also change.
@@ -937,6 +940,7 @@ mod tests {
 
         Validator {
             pubkey: PublicKeyBytes::from_ssz_bytes(&pubkey).unwrap(),
+            vrf_root: VrfRoot::ZERO,
             withdrawal_credentials: withdrawal_credentials.into(),
             slashed: false,
             effective_balance: 32_000_000_000,

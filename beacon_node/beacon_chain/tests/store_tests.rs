@@ -2322,7 +2322,10 @@ async fn pq_chain_from_genesis_produces_and_imports_blocks() {
     );
     assert_eq!(harness.head_block_root(), genesis_block_root);
     assert_eq!(
-        genesis_state.attester_records().unwrap().len(),
+        genesis_state
+            .get_attesting_set(genesis_state.current_epoch())
+            .unwrap()
+            .len(),
         LOW_VALIDATOR_COUNT,
         "every genesis validator should be in the attesting set"
     );
@@ -2376,9 +2379,12 @@ async fn pq_chain_from_genesis_produces_and_imports_blocks() {
             .block_hash,
         payload_hashes[payload_hashes.len() - 1]
     );
-    // The seats are unchanged: no validator entered or left.
+    // The attesting set is unchanged: no validator entered or left.
     assert_eq!(
-        head_state.attester_records().unwrap().len(),
+        head_state
+            .get_attesting_set(head_state.current_epoch())
+            .unwrap()
+            .len(),
         LOW_VALIDATOR_COUNT
     );
 
@@ -2451,19 +2457,14 @@ async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
     );
     let signing_root = message.signing_root(domain);
 
-    // The same block, signed by another validator, and by the proposer at a reserved leaf.
+    // The same block, signed by another validator.
     let signed_by_another = harness.sign_xmss_at_slot(
         other_validator,
         signing_root,
         slot,
         XmssSlotLeaf::BlockProposal,
     );
-    let signed_at_reserved_leaf = harness
-        .pq_keys(proposer_index)
-        .xmss
-        .sign(&signing_root.0, 0)
-        .unwrap();
-    for signature in [signed_by_another, signed_at_reserved_leaf] {
+    for signature in [signed_by_another] {
         let forged_block =
             Arc::new(SignedBeaconBlock::from_block_pq(message.clone(), signature).unwrap());
         assert_eq!(forged_block.canonical_root(), block_root);
@@ -2756,7 +2757,10 @@ async fn pq_chain_with_attestations_justifies_and_finalizes() {
     assert_eq!(harness.finalized_checkpoint(), finalized_checkpoint);
     // The attesting set is unchanged, and the pool only holds what a block can still include.
     assert_eq!(
-        head_state.attester_records().unwrap().len(),
+        head_state
+            .get_attesting_set(head_state.current_epoch())
+            .unwrap()
+            .len(),
         LOW_VALIDATOR_COUNT
     );
     assert!(
@@ -2823,18 +2827,6 @@ async fn pq_attestations_and_payload_votes_with_invalid_signatures_are_rejected(
         harness.sign_xmss_attestation(outsider, signing_root, target_epoch);
     assert!(matches!(
         verify(&signed_by_another, subnet_id),
-        Err(AttnError::InvalidSignature)
-    ));
-
-    // Signed by the attester at a reserved leaf, where the beacon chain accepts no signature.
-    let mut signed_at_reserved_leaf = attestation.clone();
-    signed_at_reserved_leaf.signature = harness
-        .pq_keys(attester)
-        .xmss
-        .sign(&signing_root.0, 0)
-        .unwrap();
-    assert!(matches!(
-        verify(&signed_at_reserved_leaf, subnet_id),
         Err(AttnError::InvalidSignature)
     ));
 
@@ -3580,11 +3572,12 @@ async fn pq_block_and_attestation_rewards_match_balance_changes() {
     use eth2::types::ValidatorId;
 
     let db_path = tempdir().unwrap();
-    // The attesting set has fewer seats than there are validators: the others are in the
-    // reserve.
+    // The attesting set is a core that is smaller than the validator set, and no orbit: the
+    // other validators do not attest.
     let attesting_validator_count = LOW_VALIDATOR_COUNT - 8;
     let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
-    spec.max_active_validators = attesting_validator_count as u64;
+    spec.core_size = attesting_validator_count as u64;
+    spec.orbit_size = 0;
     let harness = get_pq_harness_with_spec(&db_path, spec.clone());
     let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
     let slots_per_epoch = E::slots_per_epoch();
@@ -3635,7 +3628,7 @@ async fn pq_block_and_attestation_rewards_match_balance_changes() {
                 .unwrap() as i64
     };
     let attesting_validators = state_before_transition
-        .get_attesting_validator_indices(rewards_epoch)
+        .get_active_validator_indices_unchecked(rewards_epoch)
         .unwrap();
     assert_eq!(attesting_validators.len(), attesting_validator_count);
     let reserve_validators = all_validators

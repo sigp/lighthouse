@@ -1,50 +1,99 @@
-use alloy_primitives::keccak256;
 use rayon::prelude::*;
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update, XofReader},
+};
 use ssz_types::FixedVector;
 use zeroize::Zeroizing;
 
 use crate::core::{
-    Hash256, Slot,
-    consts::pq::{VRF_LEAF_DOMAIN, VRF_SECRET_DOMAIN, VRF_TREE_DEPTH},
+    Bytes36, Slot,
+    consts::pq::{VRF_LEAF_DOMAIN, VRF_SECRET_BATCH_SIZE, VRF_SECRET_DOMAIN, VRF_TREE_DEPTH},
 };
+
+/// The root of a validator's VRF tree (the spec's `VRFRoot`).
+pub type VrfRoot = Bytes36;
 
 /// `VRF_TREE_DEPTH + 1`: a secret followed by the Merkle branch of the leaf that commits to it.
 ///
 /// `VRF_TREE_DEPTH` is a constant (not a preset value) in the spec, so this is not part of
 /// `EthSpec`.
-pub type VrfProofLength = typenum::U32;
+pub type VrfProofLength = typenum::U33;
 
 /// A secret committed to by a leaf of the tree under a validator's VRF root, followed by the
 /// leaf's Merkle branch (the spec's `VRFProof`). It is the RANDAO reveal of a PQ block.
-pub type VrfProof = FixedVector<Hash256, VrfProofLength>;
+pub type VrfProof = FixedVector<Bytes36, VrfProofLength>;
+
+/// The first 36 bytes of the SHAKE256 output of the concatenation of `parts` (the spec's
+/// `shake256`).
+pub fn shake256(parts: &[&[u8]]) -> Bytes36 {
+    let mut hasher = Shake256::default();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut output = Bytes36::ZERO;
+    hasher.finalize_xof().read(output.as_mut_slice());
+    output
+}
+
+/// The SHAKE256 output stream that holds the secrets of `batch`, one after the other: those of
+/// the indices `batch * VRF_SECRET_BATCH_SIZE..(batch + 1) * VRF_SECRET_BATCH_SIZE`.
+fn vrf_secret_batch_stream(vrf_seed: &[u8; 32], batch: u64) -> impl XofReader {
+    let mut hasher = Shake256::default();
+    hasher.update(VRF_SECRET_DOMAIN);
+    hasher.update(vrf_seed);
+    hasher.update(&batch.to_le_bytes());
+    hasher.finalize_xof()
+}
+
+/// The first `count` secrets of `batch`, read from its output stream in one piece.
+fn read_vrf_secrets(vrf_seed: &[u8; 32], batch: u64, count: usize) -> Vec<Bytes36> {
+    let mut output = vec![0; count.saturating_mul(Bytes36::len_bytes())];
+    vrf_secret_batch_stream(vrf_seed, batch).read(&mut output);
+    output
+        .as_chunks::<{ Bytes36::len_bytes() }>()
+        .0
+        .iter()
+        .copied()
+        .map(Bytes36::from)
+        .collect()
+}
 
 /// The secret for `index` of the VRF tree derived from `vrf_seed` (the spec's
 /// `compute_vrf_secret`).
-pub fn compute_vrf_secret(vrf_seed: &[u8; 32], index: u64) -> Hash256 {
-    keccak256([VRF_SECRET_DOMAIN, vrf_seed, &index.to_le_bytes()].concat())
+pub fn compute_vrf_secret(vrf_seed: &[u8; 32], index: u64) -> Bytes36 {
+    let batch = index.checked_div(VRF_SECRET_BATCH_SIZE).unwrap_or_default();
+    let index_in_batch = index.checked_rem(VRF_SECRET_BATCH_SIZE).unwrap_or_default() as usize;
+    // The secret is the one after those of the lower indices of the batch.
+    read_vrf_secrets(vrf_seed, batch, index_in_batch.saturating_add(1))
+        .last()
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The secrets of the `VRF_SECRET_BATCH_SIZE` indices of `batch`, in order: as
+/// `compute_vrf_secret` for each of them, from a single SHAKE256 output stream.
+pub fn compute_vrf_secret_batch(vrf_seed: &[u8; 32], batch: u64) -> Vec<Bytes36> {
+    read_vrf_secrets(vrf_seed, batch, VRF_SECRET_BATCH_SIZE as usize)
 }
 
 /// The leaf at `index` of a VRF tree, which commits to `secret` (the spec's
 /// `compute_vrf_leaf`).
 ///
 /// A leaf commits to its index as well as its secret, so no two leaves of a tree are the same.
-pub fn compute_vrf_leaf(secret: &Hash256, index: u64) -> Hash256 {
-    keccak256([VRF_LEAF_DOMAIN, secret.as_slice(), &index.to_le_bytes()].concat())
+pub fn compute_vrf_leaf(secret: &Bytes36, index: u64) -> Bytes36 {
+    shake256(&[VRF_LEAF_DOMAIN, secret.as_slice(), &index.to_le_bytes()])
 }
 
 /// The parent of two nodes of a VRF tree.
-pub fn hash_vrf_nodes(left: &Hash256, right: &Hash256) -> Hash256 {
-    let mut preimage = [0; 64];
-    let (left_bytes, right_bytes) = preimage.split_at_mut(32);
-    left_bytes.copy_from_slice(left.as_slice());
-    right_bytes.copy_from_slice(right.as_slice());
-    keccak256(preimage)
+pub fn hash_vrf_nodes(left: &Bytes36, right: &Bytes36) -> Bytes36 {
+    shake256(&[left.as_slice(), right.as_slice()])
 }
 
 /// The root that `proof` gives for the leaf at index `slot`.
 ///
 /// Returns `None` if `proof` holds no secret, which its fixed length rules out.
-pub fn compute_vrf_proof_root(proof: &VrfProof, slot: Slot) -> Option<Hash256> {
+pub fn compute_vrf_proof_root(proof: &VrfProof, slot: Slot) -> Option<VrfRoot> {
     let (secret, branch) = proof.split_first()?;
     let slot = slot.as_u64();
     Some(branch.iter().enumerate().fold(
@@ -62,15 +111,16 @@ pub fn compute_vrf_proof_root(proof: &VrfProof, slot: Slot) -> Option<Hash256> {
 
 /// Whether `proof` reveals the secret that the leaf at index `slot` of the tree under
 /// `vrf_root` commits to (the spec's `is_valid_vrf_proof`, given the validator's VRF root).
-pub fn is_valid_vrf_proof(proof: &VrfProof, slot: Slot, vrf_root: Hash256) -> bool {
+pub fn is_valid_vrf_proof(proof: &VrfProof, slot: Slot, vrf_root: VrfRoot) -> bool {
     compute_vrf_proof_root(proof, slot) == Some(vrf_root)
 }
 
-/// The depth of the subtrees whose roots a `VrfTree` keeps: `2^10` leaves each.
+/// The depth of the subtrees whose roots a `VrfTree` keeps: `VRF_SECRET_BATCH_SIZE` leaves
+/// each, so that the secrets of a subtree are those of one batch.
 ///
 /// Keeping the roots of small subtrees, and deriving one subtree again for each proof, takes
 /// a thousandth of the memory of the whole tree.
-const VRF_SUBTREE_DEPTH: usize = 10;
+const VRF_SUBTREE_DEPTH: usize = VRF_SECRET_BATCH_SIZE.ilog2() as usize;
 
 /// The VRF tree of a validator, derived from its VRF seed (the spec's `compute_vrf_node`,
 /// `compute_vrf_root` and `compute_vrf_proof`), with only the leaves of the first
@@ -86,13 +136,13 @@ pub struct VrfTree {
     seed: Zeroizing<[u8; 32]>,
     populated_depth: usize,
     /// The roots of the subtrees of `subtree_depth()` that hold the populated leaves.
-    subtree_roots: Vec<Hash256>,
+    subtree_roots: Vec<Bytes36>,
 }
 
 impl VrfTree {
     /// Derives the tree of `vrf_seed` with its first `2^populated_depth` leaves populated.
     ///
-    /// This takes about `3 * 2^populated_depth` hashes, spread over the rayon pool that the
+    /// This takes about `2 * 2^populated_depth` hashes, spread over the rayon pool that the
     /// caller runs in. `populated_depth` is capped at `VRF_TREE_DEPTH`.
     pub fn new(vrf_seed: &[u8; 32], populated_depth: usize) -> Self {
         let populated_depth = populated_depth.min(VRF_TREE_DEPTH);
@@ -116,14 +166,16 @@ impl VrfTree {
     }
 
     /// The leaves of the subtree at `subtree_index`.
-    fn subtree_leaves(&self, subtree_index: u64) -> Vec<Hash256> {
+    ///
+    /// A subtree is at most as large as a batch of secrets, and starts where a batch does.
+    fn subtree_leaves(&self, subtree_index: u64) -> Vec<Bytes36> {
         let subtree_leaves = 1u64 << self.subtree_depth();
         let start = subtree_index.saturating_mul(subtree_leaves);
-        (0..subtree_leaves)
-            .map(|offset| {
-                let index = start.saturating_add(offset);
-                compute_vrf_leaf(&compute_vrf_secret(&self.seed, index), index)
-            })
+        let batch = start.checked_div(VRF_SECRET_BATCH_SIZE).unwrap_or_default();
+        compute_vrf_secret_batch(&self.seed, batch)
+            .iter()
+            .zip(start..start.saturating_add(subtree_leaves))
+            .map(|(secret, index)| compute_vrf_leaf(secret, index))
             .collect()
     }
 
@@ -133,7 +185,7 @@ impl VrfTree {
     }
 
     /// The root of the tree, which the validator registers as its VRF root.
-    pub fn root(&self) -> Hash256 {
+    pub fn root(&self) -> VrfRoot {
         let populated_root = merkle_root(self.subtree_roots.clone(), 0, &mut Vec::new());
         zero_subtree_roots()
             .iter()
@@ -172,7 +224,7 @@ impl VrfTree {
 /// The root of the Merkle tree with the leaves `nodes`, whose number is a power of two. The
 /// siblings on the path from the leaf at `index` to the root are appended to `branch`, bottom
 /// up.
-fn merkle_root(mut nodes: Vec<Hash256>, mut index: usize, branch: &mut Vec<Hash256>) -> Hash256 {
+fn merkle_root(mut nodes: Vec<Bytes36>, mut index: usize, branch: &mut Vec<Bytes36>) -> Bytes36 {
     while nodes.len() > 1 {
         if let Some(sibling) = nodes.get(index ^ 1) {
             branch.push(*sibling);
@@ -190,8 +242,8 @@ fn merkle_root(mut nodes: Vec<Hash256>, mut index: usize, branch: &mut Vec<Hash2
 
 /// The roots of the subtrees whose leaves are all zero, by height, up to the height below
 /// that of the whole tree.
-fn zero_subtree_roots() -> [Hash256; VRF_TREE_DEPTH] {
-    let mut node = Hash256::ZERO;
+fn zero_subtree_roots() -> [Bytes36; VRF_TREE_DEPTH] {
+    let mut node = Bytes36::ZERO;
     std::array::from_fn(|_| {
         let zero = node;
         node = hash_vrf_nodes(&zero, &zero);
@@ -203,33 +255,46 @@ fn zero_subtree_roots() -> [Hash256; VRF_TREE_DEPTH] {
 mod tests {
     use super::*;
 
+    /// The secrets for the indices below `populated` of the tree derived from `seed`: for each
+    /// batch, consecutive 36-byte pieces of the SHAKE256 output of
+    /// `"VRF_SECRET" || seed || uint64(batch)`.
+    fn reference_secrets(seed: &[u8; 32], populated: u64) -> Vec<Bytes36> {
+        let batch_size = VRF_SECRET_BATCH_SIZE as usize;
+        (0..populated.div_ceil(VRF_SECRET_BATCH_SIZE))
+            .flat_map(|batch| {
+                let mut preimage = b"VRF_SECRET".to_vec();
+                preimage.extend_from_slice(seed);
+                preimage.extend_from_slice(&batch.to_le_bytes());
+                shake256_output(&preimage, 36 * batch_size)
+                    .chunks(36)
+                    .map(Bytes36::from_slice)
+                    .collect::<Vec<_>>()
+            })
+            .take(populated as usize)
+            .collect()
+    }
+
     /// The node at `index` among the nodes `height` levels above the leaves of the tree whose
-    /// leaves below `populated` are derived from `seed` and whose other leaves are zero.
+    /// leaves commit to `secrets` and whose other leaves are zero.
     ///
     /// Only the nodes that a proof for a low slot needs are ever computed: a subtree without
     /// populated leaves is a chain of hashes of the zero leaf.
-    fn node(
-        seed: &[u8; 32],
-        height: usize,
-        index: u64,
-        populated: u64,
-        zeros: &[Hash256],
-    ) -> Hash256 {
-        if index << height >= populated {
+    fn node(secrets: &[Bytes36], height: usize, index: u64, zeros: &[Bytes36]) -> Bytes36 {
+        if index << height >= secrets.len() as u64 {
             return zeros[height];
         }
         if height == 0 {
-            return compute_vrf_leaf(&compute_vrf_secret(seed, index), index);
+            return compute_vrf_leaf(&secrets[index as usize], index);
         }
         hash_vrf_nodes(
-            &node(seed, height - 1, 2 * index, populated, zeros),
-            &node(seed, height - 1, 2 * index + 1, populated, zeros),
+            &node(secrets, height - 1, 2 * index, zeros),
+            &node(secrets, height - 1, 2 * index + 1, zeros),
         )
     }
 
     /// As `super::zero_subtree_roots`, with the root of the whole tree of zero leaves too.
-    fn zero_subtree_roots() -> Vec<Hash256> {
-        let mut zeros = vec![Hash256::ZERO];
+    fn zero_subtree_roots() -> Vec<Bytes36> {
+        let mut zeros = vec![Bytes36::ZERO];
         for height in 0..VRF_TREE_DEPTH {
             zeros.push(hash_vrf_nodes(&zeros[height], &zeros[height]));
         }
@@ -237,10 +302,10 @@ mod tests {
         zeros
     }
 
-    fn proof(seed: &[u8; 32], slot: u64, populated: u64, zeros: &[Hash256]) -> VrfProof {
-        let mut items = vec![compute_vrf_secret(seed, slot)];
+    fn proof(secrets: &[Bytes36], slot: u64, zeros: &[Bytes36]) -> VrfProof {
+        let mut items = vec![secrets[slot as usize]];
         for height in 0..VRF_TREE_DEPTH {
-            items.push(node(seed, height, (slot >> height) ^ 1, populated, zeros));
+            items.push(node(secrets, height, (slot >> height) ^ 1, zeros));
         }
         VrfProof::new(items).unwrap()
     }
@@ -251,21 +316,62 @@ mod tests {
         assert_eq!(VrfProofLength::to_usize(), VRF_TREE_DEPTH + 1);
     }
 
+    /// SHAKE256 of `data`, with `length` bytes of output.
+    fn shake256_output(data: &[u8], length: usize) -> Vec<u8> {
+        let mut hasher = Shake256::default();
+        hasher.update(data);
+        let mut output = vec![0; length];
+        hasher.finalize_xof().read(&mut output);
+        output
+    }
+
+    #[test]
+    fn shake256_is_the_fips_202_function_truncated() {
+        // SHAKE256 of the empty message (FIPS 202), first 36 bytes.
+        assert_eq!(
+            hex::encode(shake256(&[])),
+            "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4dd"
+        );
+        // The parts are concatenated.
+        assert_eq!(shake256(&[b"ab", b"c"]), shake256(&[b"abc"]));
+        assert_eq!(
+            shake256(&[b"abc"]).as_slice(),
+            shake256_output(b"abc", 36).as_slice()
+        );
+    }
+
     #[test]
     fn leaf_and_secret_preimages() {
-        // keccak256("VRF_SECRET" || seed || uint64(5)) and keccak256("VRF_LEAF" || secret ||
-        // uint64(5)), with the index little-endian.
+        // The secrets of a batch are consecutive 36-byte pieces of the SHAKE256 output of
+        // "VRF_SECRET" || seed || uint64(batch), and a leaf is shake256("VRF_LEAF" || secret ||
+        // uint64(index)), with the integers little-endian.
         let seed = [7; 32];
-        let mut preimage = b"VRF_SECRET".to_vec();
-        preimage.extend_from_slice(&seed);
-        preimage.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
-        let secret = compute_vrf_secret(&seed, 5);
-        assert_eq!(secret, keccak256(&preimage));
+        for (index, batch, index_in_batch) in [
+            (5_u64, 0_u64, 5_usize),
+            (1023, 0, 1023),
+            (1024, 1, 0),
+            (3000, 2, 952),
+        ] {
+            let mut preimage = b"VRF_SECRET".to_vec();
+            preimage.extend_from_slice(&seed);
+            preimage.extend_from_slice(&batch.to_le_bytes());
+            let stream = shake256_output(&preimage, 36 * (index_in_batch + 1));
+            let secret = compute_vrf_secret(&seed, index);
+            assert_eq!(secret.as_slice(), &stream[36 * index_in_batch..]);
+            assert_eq!(
+                compute_vrf_secret_batch(&seed, batch)[index_in_batch],
+                secret
+            );
 
-        let mut preimage = b"VRF_LEAF".to_vec();
-        preimage.extend_from_slice(secret.as_slice());
-        preimage.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(compute_vrf_leaf(&secret, 5), keccak256(&preimage));
+            let mut preimage = b"VRF_LEAF".to_vec();
+            preimage.extend_from_slice(secret.as_slice());
+            preimage.extend_from_slice(&index.to_le_bytes());
+            assert_eq!(
+                compute_vrf_leaf(&secret, index).as_slice(),
+                shake256_output(&preimage, 36).as_slice()
+            );
+        }
+        assert_eq!(compute_vrf_secret_batch(&seed, 3).len(), 1024);
     }
 
     #[test]
@@ -277,7 +383,8 @@ mod tests {
             let populated = 1u64 << populated_depth;
             let tree = VrfTree::new(&seed, populated_depth);
             assert_eq!(tree.populated_slots(), populated);
-            let root = node(&seed, VRF_TREE_DEPTH, 0, populated, &zeros);
+            let secrets = reference_secrets(&seed, populated);
+            let root = node(&secrets, VRF_TREE_DEPTH, 0, &zeros);
             assert_eq!(tree.root(), root);
 
             for slot in [0, 1, populated / 2, populated - 1]
@@ -285,7 +392,7 @@ mod tests {
                 .filter(|slot| *slot < populated)
             {
                 let tree_proof = tree.proof(Slot::new(slot)).unwrap();
-                assert_eq!(tree_proof, proof(&seed, slot, populated, &zeros));
+                assert_eq!(tree_proof, proof(&secrets, slot, &zeros));
                 assert!(is_valid_vrf_proof(&tree_proof, Slot::new(slot), root));
             }
             assert!(tree.proof(Slot::new(populated)).is_none());
@@ -297,14 +404,16 @@ mod tests {
         let seed = [3; 32];
         let populated = 8;
         let zeros = zero_subtree_roots();
-        let root = node(&seed, VRF_TREE_DEPTH, 0, populated, &zeros);
+        let secrets = reference_secrets(&seed, populated);
+        let root = node(&secrets, VRF_TREE_DEPTH, 0, &zeros);
 
         for slot in 0..populated {
-            let proof = proof(&seed, slot, populated, &zeros);
+            assert_eq!(secrets[slot as usize], compute_vrf_secret(&seed, slot));
+            let proof = proof(&secrets, slot, &zeros);
             assert!(is_valid_vrf_proof(&proof, Slot::new(slot), root));
             // The leaf commits to its index, and the path follows the slot's bits.
             assert!(!is_valid_vrf_proof(&proof, Slot::new(slot ^ 1), root));
-            assert!(!is_valid_vrf_proof(&proof, Slot::new(slot), Hash256::ZERO));
+            assert!(!is_valid_vrf_proof(&proof, Slot::new(slot), Bytes36::ZERO));
 
             // Another secret.
             let mut items = proof.to_vec();
@@ -314,7 +423,7 @@ mod tests {
 
             // A changed sibling.
             let mut items = proof.to_vec();
-            items[VRF_TREE_DEPTH] = Hash256::repeat_byte(1);
+            items[VRF_TREE_DEPTH] = Bytes36::repeat_byte(1);
             let forged = VrfProof::new(items).unwrap();
             assert!(!is_valid_vrf_proof(&forged, Slot::new(slot), root));
         }
