@@ -23,6 +23,7 @@ use fork_choice::PayloadStatus;
 use futures::{SinkExt, StreamExt};
 use logging::create_test_tracing_subscriber;
 use parking_lot::Mutex;
+use slot_clock::SlotClock;
 use ssz_types::ProgressiveVariableList;
 use state_processing::{
     per_block_processing::{
@@ -1523,4 +1524,111 @@ async fn bid_stream_generic(negative_ptc: bool, direct_bids: bool) {
         .unwrap();
     tokio::time::sleep(lookahead).await;
     assert_eq!(builder.stream_paths.lock().len(), usize::from(direct_bids));
+}
+
+/// Block production at the start of the slot requests a bid from a direct builder.
+#[tokio::test]
+async fn direct_bid_requested_before_bid_deadline() {
+    direct_bid_deadline_generic(false).await;
+}
+
+/// Block production past the bid deadline sends no bid request and still produces a block.
+#[tokio::test]
+async fn direct_bid_not_requested_past_bid_deadline() {
+    direct_bid_deadline_generic(true).await;
+}
+
+async fn direct_bid_deadline_generic(past_deadline: bool) {
+    let spec = Arc::new(test_spec::<E>());
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let builders = Arc::new(Builders::new(Arc::new(
+        BuilderHttpClient::new(None, false).unwrap(),
+    )));
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = TestHarness::builder(Spec::default())
+        .spec(store.get_chain_spec().clone())
+        .keypairs(KEYPAIRS[0..LOW_VALIDATOR_COUNT].to_vec())
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .chain_config(ChainConfig {
+            archive: true,
+            ..ChainConfig::default()
+        })
+        .node_custody_type(NodeCustodyType::Fullnode)
+        .builders(builders)
+        .build();
+    harness.advance_slot();
+    harness
+        .execution_block_generator()
+        .set_generate_blobs(false);
+    harness
+        .extend_chain(
+            2,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let prepare_slot = harness.get_current_state().slot() + 1;
+    let mut advanced_state = harness.get_current_state();
+    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap();
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index as u64,
+        Address::repeat_byte(42),
+        DEFAULT_GAS_LIMIT,
+    );
+
+    let builder = mock_builder().await;
+    let mut builder_config = BuilderConfig::empty();
+    builder_config.builders = vec![BuilderEntry {
+        url: builder.url.parse().unwrap(),
+        auth: SignedRequestAuth {
+            message: RequestAuth {
+                data: RequestAuthData::new(b"request auth data".to_vec()).unwrap(),
+                slot: prepare_slot,
+            },
+            signature: Signature::empty(),
+        },
+        builder_pubkeys: BuilderPubkeys::default(),
+        max_execution_payment: 0,
+        min_bid: 0,
+        builder_boost_factor: 100,
+    }]
+    .try_into()
+    .unwrap();
+
+    let slot_start = harness.chain.slot_clock.start_of(prepare_slot).unwrap();
+    let time_into_slot = if past_deadline {
+        spec.get_builder_bid_deadline() + Duration::from_millis(1)
+    } else {
+        Duration::ZERO
+    };
+    harness
+        .chain
+        .slot_clock
+        .set_current_time(slot_start + time_into_slot);
+
+    let randao_reveal = harness.sign_randao_reveal(&advanced_state, proposer_index, prepare_slot);
+    harness
+        .chain
+        .produce_block_with_verification_gloas(
+            randao_reveal,
+            prepare_slot,
+            GraffitiSettings::Unspecified,
+            ProduceBlockVerification::VerifyRandao,
+            builder_config,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(builder.bid_paths.lock().len(), usize::from(!past_deadline));
 }
