@@ -133,6 +133,7 @@ pub struct ChainSpec {
     sync_message_due_gloas: Duration,
     contribution_and_proof_due: Duration,
     contribution_and_proof_due_gloas: Duration,
+    builder_bid_deadline: Duration,
 
     /*
      * Reward and penalty quotients
@@ -1038,6 +1039,12 @@ impl ChainSpec {
         }
     }
 
+    /// Post-Gloas: the time into a slot by which every builder bid request must have ended. See
+    /// [`BUILDER_BID_DEADLINE_BPS`].
+    pub fn get_builder_bid_deadline(&self) -> Duration {
+        self.builder_bid_deadline
+    }
+
     /// Calculate the duration into a slot for a given slot component, rounded to the nearest
     /// millisecond.
     pub fn compute_slot_component_duration(
@@ -1151,6 +1158,9 @@ impl ChainSpec {
         self.contribution_and_proof_due_gloas = self
             .compute_slot_component_duration(self.contribution_due_bps_gloas)
             .expect("invalid chain spec: cannot compute contribution_and_proof_due_gloas");
+        self.builder_bid_deadline = self
+            .compute_slot_component_duration(BUILDER_BID_DEADLINE_BPS)
+            .expect("invalid chain spec: cannot compute builder_bid_deadline");
 
         self.attestation_subnet_prefix_bits = compute_attestation_subnet_prefix_bits(
             self.attestation_subnet_count,
@@ -1295,6 +1305,7 @@ impl ChainSpec {
             sync_message_due_gloas: Duration::from_millis(3000),
             contribution_and_proof_due: Duration::from_millis(8000),
             contribution_and_proof_due_gloas: Duration::from_millis(6000),
+            builder_bid_deadline: Duration::from_millis(2000),
 
             /*
              * Reward and penalty quotients
@@ -1640,6 +1651,7 @@ impl ChainSpec {
             sync_message_due_gloas: Duration::from_millis(1500),
             contribution_and_proof_due: Duration::from_millis(4000),
             contribution_and_proof_due_gloas: Duration::from_millis(3000),
+            builder_bid_deadline: Duration::from_millis(1000),
 
             // Networking Fulu
             blob_schedule: BlobSchedule::default(),
@@ -1746,6 +1758,7 @@ impl ChainSpec {
             sync_message_due_gloas: Duration::from_millis(1250),
             contribution_and_proof_due: Duration::from_millis(3334),
             contribution_and_proof_due_gloas: Duration::from_millis(2500),
+            builder_bid_deadline: Duration::from_millis(834),
 
             /*
              * Reward and penalty quotients
@@ -2012,6 +2025,17 @@ pub struct BlobParameters {
 ///
 /// https://ethpandaops.io/posts/gaslimit-scaling/.
 pub const DEFAULT_GAS_LIMIT: u64 = 60_000_000;
+
+/// Post-Gloas: the point in the slot, in basis points of the slot duration, by which every builder
+/// bid request must have ended (1667 bps is 2000 ms of a 12 s slot).
+///
+/// Attestations are due at `ATTESTATION_DUE_BPS_GLOAS` (3000 ms of a 12 s slot). After the bid
+/// wait the proposer still has to finish the block, sign and publish it, and the block has to
+/// reach attesters before then, or it gets no proposer boost and can be re-orged.
+///
+/// Not a spec value, so not part of `Config`. It equals `PROPOSER_REORG_CUTOFF_BPS` today but is a
+/// separate rule: that one decides whether a proposer is early enough to re-org a late head.
+pub const BUILDER_BID_DEADLINE_BPS: u64 = 1667;
 
 pub trait ScheduleEntry {
     fn epoch(&self) -> Epoch;
@@ -4520,6 +4544,25 @@ mod yaml_tests {
             spec.get_contribution_message_due::<E>(first_gloas_slot + 1),
             Duration::from_millis(6000)
         );
+    }
+
+    #[test]
+    fn test_builder_bid_deadline() {
+        // 1667 bps of the slot: precomputed defaults and recomputed values agree.
+        for (spec, millis) in [(ChainSpec::mainnet(), 2000), (ChainSpec::minimal(), 1000)] {
+            assert_eq!(
+                spec.get_builder_bid_deadline(),
+                Duration::from_millis(millis)
+            );
+            assert_eq!(
+                spec.compute_derived_values::<MainnetEthSpec>()
+                    .get_builder_bid_deadline(),
+                Duration::from_millis(millis)
+            );
+        }
+        // Follows a changed slot duration.
+        let spec = ChainSpec::mainnet().set_slot_duration_ms::<MainnetEthSpec>(4000);
+        assert_eq!(spec.get_builder_bid_deadline(), Duration::from_millis(667));
     }
 
     #[test]

@@ -51,3 +51,11 @@ pub static BUILDER_BID_STREAM_BID_AGE: LazyLock<Result<Histogram>> = LazyLock::n
         ]),
     )
 });
+
+pub static BUILDER_BID_REQUESTS_PAST_DEADLINE: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
+    try_create_int_counter(
+        "beacon_builder_bid_requests_past_deadline_total",
+        "Count of builder bid requests not sent because block production reached them after the \
+         bid deadline",
+    )
+});
