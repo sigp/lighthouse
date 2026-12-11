@@ -646,6 +646,19 @@ impl<E: EthSpec> AggregatePeer<E> {
         self.known_chunks().num_set_bits() == E::total_proof_chunks()
     }
 
+    /// Whether what we have, which is `have`, is news to a peer that only requests chunks: we
+    /// have a chunk that it may request from us, as it is not known to have the chunk, see
+    /// `known_chunks`, and that we did not tell it we have.
+    ///
+    /// A chunk the peer has is of no use to it, so that we have it too is no news.
+    fn is_news(&self, have: &ProofChunkBitmap<E>) -> bool {
+        let requestable = have.difference(&self.known_chunks());
+        match &self.announced {
+            Some(announced) => !requestable.difference(announced).is_zero(),
+            None => !requestable.is_zero(),
+        }
+    }
+
     /// Whether the peer is known to hold the header, so that it need not be sent along with a
     /// chunk: it announced a chunk, which it verified against the header, it sent us a valid
     /// chunk, or we sent it the header before.
@@ -2034,6 +2047,13 @@ impl<E: EthSpec> Aggregate<E> {
             .min()
     }
 
+    /// Whether we are past the time we push the chunks we receive of the aggregate, see
+    /// `PUSH_PHASE`. Never of an aggregate we publish, none of whose chunks a peer sent us.
+    fn push_phase_over(&self) -> bool {
+        self.first_chunk_at
+            .is_some_and(|first_chunk_at| first_chunk_at.elapsed() >= PUSH_PHASE)
+    }
+
     /// Whether the chunks we lack are to be requested: not if we hold every chunk, if the
     /// aggregate is of no use, or while its header is being verified.
     fn requestable(&self) -> bool {
@@ -2292,10 +2312,8 @@ impl<E: EthSpec> Aggregate<E> {
         if self.invalid {
             return;
         }
-        // Past the time we push the chunks we received for, see `PUSH_PHASE`.
-        if let Some(first_chunk_at) = self.first_chunk_at
-            && first_chunk_at.elapsed() >= PUSH_PHASE
-        {
+        // Past the time we push the chunks we received for.
+        if self.push_phase_over() {
             return;
         }
         indices.retain(|index| {
@@ -2441,6 +2459,13 @@ impl<E: EthSpec> Aggregate<E> {
     /// A peer that has every chunk is told nothing, see `AggregatePeer::has_every_chunk`: we
     /// announce what we have for our peers to request it, and it has nothing to request. It
     /// counts as knowing what it is to know.
+    ///
+    /// So does, once the push phase of the aggregate is over, see `push_phase_over`, a peer that
+    /// what we have is no news to, see `AggregatePeer::is_news`: it is told nothing until we
+    /// have another chunk it lacks, and then all we have. Until then, a peer also learns from
+    /// what we announce which chunks not to push to us, so it is told of the ones it has too.
+    /// The push phase of a peer may end later than ours: it may push us a chunk it was not told
+    /// we have.
     fn announce_to(
         &mut self,
         peer_id: PeerId,
@@ -2455,7 +2480,8 @@ impl<E: EthSpec> Aggregate<E> {
         if let Some(aggregate_peer) = self.peers.get(&peer_id)
             && (aggregate_peer.banned
                 || aggregate_peer.announced.as_ref() == Some(have)
-                || aggregate_peer.has_every_chunk())
+                || aggregate_peer.has_every_chunk()
+                || (self.push_phase_over() && !aggregate_peer.is_news(have)))
         {
             return true;
         }
@@ -3518,6 +3544,97 @@ mod tests {
         assert!(aggregate.announce(&peers, now));
         assert!(complete_receiver.try_recv().is_err());
         assert!(lacking_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn during_the_push_phase_peers_are_told_of_the_chunks_they_have_too() {
+        // Without a push phase, no peer pushes the chunks it receives.
+        if PUSH_PHASE.is_zero() {
+            return;
+        }
+        let mut aggregate = TestAggregate::default().held(&[0, 1]);
+        let mut peers = TopicPeers::new();
+        let (ahead, receiver) = add_peer(&mut peers);
+        announced(&mut aggregate, ahead, &[0, 1, 2, 3]);
+        let now = Instant::now();
+        aggregate.first_chunk_at = Some(now);
+        let told = || {
+            sent(&receiver)
+                .into_iter()
+                .map(|message| indices(&message.metadata.unwrap().have))
+                .collect::<Vec<_>>()
+        };
+
+        // The peer has every chunk we have, so it has nothing to request from us. It is told
+        // what we have nonetheless, so that it pushes us none of it.
+        assert!(aggregate.announce(&peers, now));
+        assert_eq!(told(), [vec![0, 1]]);
+        aggregate.chunks[2] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert_eq!(told(), [vec![0, 1, 2]]);
+
+        // Once the push phase is over, it is only told once we have a chunk it lacks.
+        aggregate.first_chunk_at = now.checked_sub(PUSH_PHASE);
+        assert!(aggregate.first_chunk_at.is_some());
+        aggregate.chunks[3] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert!(told().is_empty());
+        aggregate.chunks[4] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert_eq!(told(), [vec![0, 1, 2, 3, 4]]);
+    }
+
+    #[test]
+    fn after_the_push_phase_chunks_are_announced_to_the_peers_that_lack_them_only() {
+        let mut aggregate = TestAggregate::default().held(&[0, 1]);
+        let mut peers = TopicPeers::new();
+        let (ahead, ahead_receiver) = add_peer(&mut peers);
+        let (behind, behind_receiver) = add_peer(&mut peers);
+        announced(&mut aggregate, ahead, &[0, 1, 2, 3]);
+        announced(&mut aggregate, behind, &[1, 2]);
+        let now = Instant::now();
+        aggregate.first_chunk_at = now.checked_sub(PUSH_PHASE);
+        assert!(aggregate.first_chunk_at.is_some());
+        let told = |receiver: &async_channel::Receiver<ObjectPieces>| {
+            sent(receiver)
+                .into_iter()
+                .map(|message| {
+                    assert!(message.piece.is_none());
+                    indices(&message.metadata.unwrap().have)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // A peer that has every chunk we have has nothing to request from us, so it is told
+        // nothing, and knows what it is to know. A peer that lacks one of them is told.
+        assert!(aggregate.announce(&peers, now));
+        assert!(told(&ahead_receiver).is_empty());
+        assert_eq!(told(&behind_receiver), [vec![0, 1]]);
+
+        // A chunk that both have is news to neither.
+        aggregate.chunks[2] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert!(told(&ahead_receiver).is_empty());
+        assert!(told(&behind_receiver).is_empty());
+
+        // A chunk that one of them lacks is news to it, and it is told all we have.
+        aggregate.chunks[3] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert!(told(&ahead_receiver).is_empty());
+        assert_eq!(told(&behind_receiver), [vec![0, 1, 2, 3]]);
+
+        // So is a chunk that both lack, to both.
+        aggregate.chunks[4] = aggregate.chunks[1].clone();
+        assert!(aggregate.announce(&peers, now));
+        assert_eq!(told(&ahead_receiver), [vec![0, 1, 2, 3, 4]]);
+        assert_eq!(told(&behind_receiver), [vec![0, 1, 2, 3, 4]]);
+
+        // A peer that tells us it got a chunk elsewhere is no longer told about it.
+        aggregate.chunks[5] = aggregate.chunks[1].clone();
+        announced(&mut aggregate, behind, &[5]);
+        assert!(aggregate.announce(&peers, now));
+        assert_eq!(told(&ahead_receiver), [vec![0, 1, 2, 3, 4, 5]]);
+        assert!(told(&behind_receiver).is_empty());
     }
 
     #[test]
@@ -4748,6 +4865,7 @@ mod tests {
         let id = aggregate.id;
         rig.hold(&aggregate, &[1]);
         let (peer_id, receiver) = rig.add_peer();
+        let (sender_id, sender_receiver) = rig.add_peer();
 
         // The first metadata of a peer is answered with what we have.
         rig.receive(peer_id, id, Some(metadata(&[], &[])), None);
@@ -4759,19 +4877,19 @@ mod tests {
             vec![1]
         );
 
-        // The peer sends a chunk, with its metadata. We don't answer every such message, but
+        // A peer sends a chunk, with its metadata. We don't answer every such message, but
         // announce what we have once the burst is over.
         rig.receive(
-            peer_id,
+            sender_id,
             id,
             Some(metadata(&[2], &[])),
             Some(aggregate.piece(2, false)),
         );
         assert!(rig.holds_chunk(id, 2));
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&sender_receiver).is_empty());
         assert!(rig.aggregate(id).announcement_pending);
         rig.service.flush_announcements();
-        let messages = sent(&receiver);
+        let messages = sent(&sender_receiver);
         assert_eq!(messages.len(), 1);
         assert_eq!(
             indices(&messages[0].metadata.as_ref().unwrap().have),
@@ -4941,7 +5059,7 @@ mod tests {
         let mut rig = Rig::new();
         let real = TestAggregate::new(SLOT, AGGREGATOR, &[0, 1]);
         let (liar, liar_receiver) = rig.add_peer();
-        let (honest, honest_receiver) = rig.add_peer();
+        let (honest, _honest_receiver) = rig.add_peer();
         let made_up = |byte| AggregateId {
             header_root: Hash256::repeat_byte(byte),
             ..real.id
@@ -4982,11 +5100,12 @@ mod tests {
         assert!(rig.reports().is_empty());
 
         // Once we hold a header, the made up one is dropped. The peer that made it up is told
-        // nothing about the one we hold.
+        // nothing about the one we hold, unlike a peer that named none.
+        let (_, bystander_receiver) = rig.add_peer();
         rig.receive_first_chunk(honest, &real, 3).await;
         assert_eq!(rig.service.aggregates.len(), 1);
         rig.service.flush_announcements();
-        assert!(!sent(&honest_receiver).is_empty());
+        assert!(!sent(&bystander_receiver).is_empty());
         assert!(sent(&liar_receiver).is_empty());
 
         // The aggregates of the other aggregators and slots are not affected.
