@@ -4631,19 +4631,88 @@ impl ApiTester {
     }
 
     pub async fn test_get_debug_beacon_heads(self) -> Self {
-        let result = self
+        // v1 returns each block with no children once, without `payload_status`.
+        let heads_v1 = self.client.get_debug_beacon_heads_v1().await.unwrap().data;
+        assert!(heads_v1.iter().all(|head| head.payload_status.is_none()));
+        assert_eq!(
+            heads_v1
+                .iter()
+                .map(|head| (head.root, head.slot))
+                .collect::<Vec<_>>(),
+            self.chain.heads()
+        );
+
+        let head = self.chain.head_snapshot();
+        let head_root = head.beacon_block_root;
+
+        if !self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(head.beacon_block.slot())
+            .gloas_enabled()
+        {
+            // Pre-Gloas, every block with no children is a `full` leaf.
+            let heads = self.client.get_debug_beacon_heads().await.unwrap().data;
+            let expected = self
+                .chain
+                .heads()
+                .into_iter()
+                .map(|(root, slot)| (root, slot, Some(PayloadStatus::Full)))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                heads
+                    .iter()
+                    .map(|head| (head.root, head.slot, head.payload_status))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            return self;
+        }
+
+        // The head's payload was imported and no block is built on it, so it is a leaf as both
+        // its `empty` and its `full` node.
+        let head_payload_statuses = self
             .client
             .get_debug_beacon_heads()
             .await
             .unwrap()
             .data
             .into_iter()
-            .map(|head| (head.root, head.slot))
+            .filter(|head| head.root == head_root)
+            .map(|head| head.payload_status)
             .collect::<Vec<_>>();
+        assert_eq!(
+            head_payload_statuses,
+            vec![Some(PayloadStatus::Empty), Some(PayloadStatus::Full)]
+        );
 
-        let expected = self.chain.heads();
+        // Build a child on the head's `empty` node and import it without its payload.
+        let slot = self.chain.slot().unwrap();
+        let (child_contents, _, _) = self
+            .harness
+            .make_block_with_envelope_on(head.beacon_state.clone(), slot, PayloadStatus::Empty)
+            .await;
+        let child_root = child_contents.0.canonical_root();
+        self.harness
+            .process_block(slot, child_root, child_contents)
+            .await
+            .unwrap();
 
-        assert_eq!(result, expected);
+        let heads = self
+            .client
+            .get_debug_beacon_heads()
+            .await
+            .unwrap()
+            .data
+            .into_iter()
+            .map(|head| (head.root, head.payload_status))
+            .collect::<Vec<_>>();
+        // The child is built on the parent's `empty` node, which leaves its `full` node a leaf.
+        assert!(!heads.contains(&(head_root, Some(PayloadStatus::Empty))));
+        assert!(heads.contains(&(head_root, Some(PayloadStatus::Full))));
+        // The child's payload was never imported, so it is a leaf only as its `empty` node.
+        assert!(heads.contains(&(child_root, Some(PayloadStatus::Empty))));
+        assert!(!heads.contains(&(child_root, Some(PayloadStatus::Full))));
 
         self
     }
@@ -11010,6 +11079,17 @@ async fn debug_get() {
         .test_get_debug_beacon_heads()
         .await
         .test_get_debug_fork_choice()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debug_get_beacon_heads_gloas() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_get_debug_beacon_heads()
         .await;
 }
 

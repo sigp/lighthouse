@@ -82,7 +82,7 @@ use logging::{SSELoggingComponents, crit};
 use network::{NetworkMessage, NetworkSenders};
 use network_utils::enr_ext::EnrExt;
 use parking_lot::RwLock;
-use proto_array::PayloadBlockHash;
+use proto_array::{ParentPayloadStatus, PayloadBlockHash, PayloadStatus};
 pub use publish_blocks::{
     ProvenancedBlock, publish_blinded_block, publish_block, reconstruct_block,
 };
@@ -2212,29 +2212,81 @@ pub async fn serve<T: BeaconChainTypes>(
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    let heads = chain
-                        .heads()
-                        .into_iter()
-                        .map(|(root, slot)| {
-                            let execution_optimistic = if endpoint_version == V1 {
-                                None
-                            } else if endpoint_version == V2 {
-                                chain
-                                    .canonical_head
-                                    .fork_choice_read_lock()
-                                    .is_optimistic_or_invalid_block_assuming_full(&root)
-                                    .ok()
-                            } else {
-                                return Err(unsupported_version_rejection(endpoint_version));
-                            };
-                            Ok(api_types::ChainHeadData {
-                                slot,
-                                root,
-                                execution_optimistic,
+                    let fork_choice = chain.canonical_head.fork_choice_read_lock();
+                    let heads = if endpoint_version == V1 {
+                        fork_choice
+                            .proto_array()
+                            .heads_descended_from_finalization::<T::EthSpec>(
+                                fork_choice.finalized_checkpoint(),
+                            )
+                            .into_iter()
+                            .map(|proto_node| api_types::ChainHeadData {
+                                slot: proto_node.slot(),
+                                root: proto_node.root(),
+                                execution_optimistic: None,
+                                payload_status: None,
                             })
-                        })
-                        .collect::<Result<Vec<_>, warp::Rejection>>();
-                    Ok(api_types::GenericResponse::from(heads?))
+                            .collect::<Vec<_>>()
+                    } else if endpoint_version == V2 {
+                        // From Gloas, a leaf is an `empty` or `full` node with no block built on
+                        // it, so a block can be a leaf as either or both nodes even when it has
+                        // children. A pre-Gloas block is a `full` leaf when it has no children.
+                        let proto_array = fork_choice.proto_array().core_proto_array();
+                        let mut heads = vec![];
+                        for (index, proto_node) in proto_array.nodes.iter().enumerate() {
+                            let children = proto_array
+                                .children
+                                .get(index)
+                                .map(Vec::as_slice)
+                                .unwrap_or_default();
+                            let has_child_on = |parent_payload_status| {
+                                children.iter().any(|&child_index| {
+                                    proto_array.nodes.get(child_index).is_some_and(|child| {
+                                        child.get_parent_payload_status() == parent_payload_status
+                                    })
+                                })
+                            };
+
+                            let mut payload_statuses = vec![];
+                            if !proto_node.is_gloas() {
+                                if children.is_empty() {
+                                    payload_statuses.push(PayloadStatus::Full);
+                                }
+                            } else {
+                                if !has_child_on(ParentPayloadStatus::Empty) {
+                                    payload_statuses.push(PayloadStatus::Empty);
+                                }
+                                if proto_node.has_full_node()
+                                    && !has_child_on(ParentPayloadStatus::Full)
+                                {
+                                    payload_statuses.push(PayloadStatus::Full);
+                                }
+                            }
+
+                            let root = proto_node.root();
+                            if payload_statuses.is_empty()
+                                || !fork_choice.is_finalized_checkpoint_or_descendant(root)
+                            {
+                                continue;
+                            }
+
+                            let execution_optimistic = fork_choice
+                                .is_optimistic_or_invalid_block_assuming_full(&root)
+                                .ok();
+                            heads.extend(payload_statuses.into_iter().map(|payload_status| {
+                                api_types::ChainHeadData {
+                                    slot: proto_node.slot(),
+                                    root,
+                                    execution_optimistic,
+                                    payload_status: Some(payload_status),
+                                }
+                            }));
+                        }
+                        heads
+                    } else {
+                        return Err(unsupported_version_rejection(endpoint_version));
+                    };
+                    Ok(api_types::GenericResponse::from(heads))
                 })
             },
         );

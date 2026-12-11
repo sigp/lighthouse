@@ -668,6 +668,8 @@ pub struct ChainHeadData {
     pub root: Hash256,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_optimistic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_status: Option<PayloadStatus>,
 }
 
 #[cfg(feature = "network")]
