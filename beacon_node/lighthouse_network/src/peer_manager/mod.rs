@@ -712,9 +712,11 @@ impl<E: EthSpec> PeerManager<E> {
                 }
             }
 
-            // if the sequence number is unknown send an update the meta data of the peer.
+            // If the sequence number differs from the one we know, request the meta data of the
+            // peer. It can also be lower than the known one, e.g. if the peer restarted with fresh
+            // meta data, in which case the meta data we know is from a previous connection.
             if let Some(meta_data) = &peer_info.meta_data() {
-                if *meta_data.seq_number() < seq {
+                if *meta_data.seq_number() != seq {
                     trace!(%peer_id, known_seq_no = meta_data.seq_number(), ping_seq_no = seq, "Requesting new metadata from peer");
                     self.events.push(PeerManagerEvent::MetaData(*peer_id));
                 }
@@ -733,9 +735,10 @@ impl<E: EthSpec> PeerManager<E> {
         if let Some(peer_info) = self.network_globals.peers.read().peer_info(peer_id) {
             // received a pong
 
-            // if the sequence number is unknown send update the meta data of the peer.
+            // If the sequence number differs from the one we know, request the meta data of the
+            // peer. See `Self::ping_request` for why it can also be lower.
             if let Some(meta_data) = &peer_info.meta_data() {
-                if *meta_data.seq_number() < seq {
+                if *meta_data.seq_number() != seq {
                     trace!(%peer_id, known_seq_no = meta_data.seq_number(), pong_seq_no = seq, "Requesting new metadata from peer");
                     self.events.push(PeerManagerEvent::MetaData(*peer_id));
                 }
@@ -756,10 +759,12 @@ impl<E: EthSpec> PeerManager<E> {
 
         if let Some(peer_info) = self.network_globals.peers.write().peer_info_mut(peer_id) {
             if let Some(known_meta_data) = &peer_info.meta_data() {
-                if *known_meta_data.seq_number() < *meta_data.seq_number() {
+                if *known_meta_data.seq_number() != *meta_data.seq_number() {
+                    // The sequence number can also be lower than the known one, see
+                    // `Self::ping_request`.
                     trace!(%peer_id, known_seq_no = known_meta_data.seq_number(), new_seq_no = meta_data.seq_number(), "Updating peer's metadata");
                 } else {
-                    trace!(%peer_id, known_seq_no = known_meta_data.seq_number(), new_seq_no = meta_data.seq_number(), "Received old metadata");
+                    trace!(%peer_id, seq_no = meta_data.seq_number(), "Received metadata with known sequence number");
                     // Updating metadata even in this case to prevent storing
                     // incorrect  `attnets/syncnets` for a peer
                 }
@@ -2233,6 +2238,70 @@ mod tests {
         assert!(!cgc_updated);
         let custody_subnet_count = peer_manager.custody_subnet_count_for_peer(&peer_id);
         assert_eq!(custody_subnet_count, Some(peer_cgc as usize));
+    }
+
+    #[tokio::test]
+    /// Test that a ping or pong only triggers a metadata request if its sequence number differs
+    /// from the one of the metadata we know, including if it is lower.
+    async fn test_peer_manager_requests_metadata_on_seq_number_mismatch() {
+        /// Removes all pending metadata requests and returns the peers they are for.
+        fn take_metadata_requests(peer_manager: &mut PeerManager<E>) -> Vec<PeerId> {
+            let mut requests = vec![];
+            peer_manager.events.retain(|event| match event {
+                PeerManagerEvent::MetaData(peer_id) => {
+                    requests.push(*peer_id);
+                    false
+                }
+                _ => true,
+            });
+            requests
+        }
+
+        let mut peer_manager = build_peer_manager(1).await;
+        let pubkey = Keypair::generate_secp256k1().public();
+        let peer_id = PeerId::from_public_key(&pubkey);
+        let multiaddr = Multiaddr::empty().with_p2p(peer_id).unwrap();
+        peer_manager.inject_connect_incoming(&peer_id, multiaddr.clone(), None);
+
+        let known_seq_number = 7;
+        let custody_group_count = 4;
+        let meta_data = |seq_number| {
+            MetaData::V3(MetaDataV3 {
+                seq_number,
+                attnets: Default::default(),
+                syncnets: Default::default(),
+                custody_group_count,
+            })
+        };
+        peer_manager.meta_data_response(&peer_id, meta_data(known_seq_number));
+        assert!(take_metadata_requests(&mut peer_manager).is_empty());
+
+        // The known metadata is up to date.
+        peer_manager.ping_request(&peer_id, known_seq_number);
+        peer_manager.pong_response(&peer_id, known_seq_number);
+        assert!(take_metadata_requests(&mut peer_manager).is_empty());
+
+        // The peer updated its metadata.
+        peer_manager.ping_request(&peer_id, known_seq_number + 1);
+        assert_eq!(take_metadata_requests(&mut peer_manager), vec![peer_id]);
+        peer_manager.pong_response(&peer_id, known_seq_number + 1);
+        assert_eq!(take_metadata_requests(&mut peer_manager), vec![peer_id]);
+
+        // The peer restarts with fresh metadata and reconnects, while we still know the metadata
+        // from the previous connection.
+        peer_manager.inject_disconnect(&peer_id);
+        peer_manager.inject_connect_incoming(&peer_id, multiaddr, None);
+        peer_manager.ping_request(&peer_id, 0);
+        assert_eq!(take_metadata_requests(&mut peer_manager), vec![peer_id]);
+        peer_manager.pong_response(&peer_id, 0);
+        assert_eq!(take_metadata_requests(&mut peer_manager), vec![peer_id]);
+
+        // The response replaces the known metadata although its sequence number is lower, so the
+        // following pings and pongs do not trigger further requests.
+        peer_manager.meta_data_response(&peer_id, meta_data(0));
+        peer_manager.ping_request(&peer_id, 0);
+        peer_manager.pong_response(&peer_id, 0);
+        assert!(take_metadata_requests(&mut peer_manager).is_empty());
     }
 
     #[tokio::test]
