@@ -200,7 +200,7 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     pub attestations: ProgressiveVariableList<AttestationGloas<E>, E::MaxAttestationsElectra>,
     /// [Modified in Pq] The attestations carry XMSS signatures.
     #[superstruct(only(Pq), partial_getter(rename = "attestations_pq"))]
-    pub attestations: ProgressiveVariableList<AttestationPq<E>, E::MaxAttestationsElectra>,
+    pub attestations: ProgressiveVariableList<AttestationPq<E>, E::MaxAttestationsPq>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
         partial_getter(rename = "deposits_basic")

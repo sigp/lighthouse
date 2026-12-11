@@ -1813,6 +1813,7 @@ where
             std::slice::from_ref(&self.validator_keypairs[validator_index]),
             INTEROP_VRF_TREE_DEPTH,
         )
+        .expect("the interop keys have leaves")
         .pop()
         .expect("one keypair gives one set of keys")
     }
@@ -1846,10 +1847,12 @@ where
         leaf: XmssSlotLeaf,
     ) -> XmssSignature {
         let leaf_index = xmss_slot_leaf_index(slot, leaf).expect("leaf index of the slot");
-        self.pq_keys(validator_index)
-            .xmss
-            .sign(&signing_root.0, leaf_index)
-            .expect("XMSS signing succeeds")
+        xmss_sign(
+            &self.pq_keys(validator_index).xmss,
+            signing_root,
+            leaf_index,
+        )
+        .expect("XMSS signing succeeds")
     }
 
     /// Sign a beacon block using the proposer's key: its BLS key before Pq, its XMSS key from
@@ -3325,14 +3328,16 @@ where
     ) -> XmssSignature {
         assert!(
             (5..8).contains(&unscheduled_offset),
-            "the schedule uses the offsets 0, 2, 3 and 4 of a slot, and 1 is left alone"
+            "the schedule uses the offsets 0 to 4 of a slot"
         );
         let first_leaf_of_slot = xmss_slot_leaf_index(slot, XmssSlotLeaf::BlockProposal)
             .expect("leaf index of the slot");
-        self.pq_keys(validator_index)
-            .xmss
-            .sign(&signing_root.0, first_leaf_of_slot + unscheduled_offset)
-            .expect("XMSS signing succeeds")
+        xmss_sign(
+            &self.pq_keys(validator_index).xmss,
+            signing_root,
+            first_leaf_of_slot + unscheduled_offset,
+        )
+        .expect("XMSS signing succeeds")
     }
 
     /// A proposer slashing of the Pq fork: `signed_header_1`, and a second header of the same
@@ -4247,10 +4252,12 @@ where
         epoch: Epoch,
     ) -> XmssSignature {
         let leaf_index = xmss_attestation_leaf_index(epoch).expect("leaf index of the epoch");
-        self.pq_keys(validator_index)
-            .xmss
-            .sign(&signing_root.0, leaf_index)
-            .expect("XMSS signing succeeds")
+        xmss_sign(
+            &self.pq_keys(validator_index).xmss,
+            signing_root,
+            leaf_index,
+        )
+        .expect("XMSS signing succeeds")
     }
 
     /// Verifies each attestation of the Pq fork as if it was received on its subnet, and

@@ -46,27 +46,44 @@ pub mod gloas {
 pub mod pq {
     /// The size of a leanXMSS signature, which carries the index of the leaf it was made at.
     pub const XMSS_SIGNATURE_SIZE: usize = xmss::XMSS_SIGNATURE_BYTES_LEN;
-    /// The leaves below this one are reserved for the messages that system contracts verify:
-    /// the proof of possession of a registration at leaf 0, the voluntary exit at leaf 1 and
-    /// the preregistration at leaf 2. No signature at a reserved leaf is accepted by the
-    /// beacon chain.
-    pub const XMSS_RESERVED_LEAVES: u64 = 1 << 15;
+    /// The number of leaves of a leanXMSS key that signs at every leaf.
+    pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
+
+    // Incentivization weights. Sync committees are removed, so their weight is that of the
+    // source and target flags; the weights sum to `WEIGHT_DENOMINATOR`.
+    pub const TIMELY_SOURCE_WEIGHT: u64 = 15;
+    pub const TIMELY_TARGET_WEIGHT: u64 = 27;
+    pub const TIMELY_HEAD_WEIGHT: u64 = 14;
+    pub const SYNC_REWARD_WEIGHT: u64 = 0;
+    pub const PARTICIPATION_FLAG_WEIGHTS: [u64; super::altair::NUM_FLAG_INDICES] = [
+        TIMELY_SOURCE_WEIGHT,
+        TIMELY_TARGET_WEIGHT,
+        TIMELY_HEAD_WEIGHT,
+    ];
 
     /// The depth of the Merkle tree under a validator's VRF root, with one leaf for each slot.
-    pub const VRF_TREE_DEPTH: usize = 31;
+    pub const VRF_TREE_DEPTH: usize = 32;
     pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
     pub const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
+    /// The number of VRF secrets derived from one SHAKE256 output stream.
+    pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
 
-    /// A deposit for a new validator names this prefix followed by its XMSS public key. No
+    /// A deposit or request names an XMSS public key by this prefix followed by the key. No
     /// compressed BLS public key starts with it.
-    pub const XMSS_DEPOSIT_PREFIX: [u8; 16] = [0; 16];
+    pub const XMSS_DEPOSIT_PREFIX: [u8; 12] = [0; 12];
+    /// Appended to a BLS public key to derive the XMSS public key of a validator or builder
+    /// that has none.
+    pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
+    /// Appended to a BLS public key to derive the VRF root of a validator that has none.
+    pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
     /// Validator PQ data that starts with this prefix names, in its remaining 48 bytes, the BLS
     /// public key of a validator to consolidate into at the upgrade.
-    pub const PQ_CONSOLIDATION_PREFIX: [u8; 16] = [0; 16];
+    pub const PQ_CONSOLIDATION_PREFIX: [u8; 24] = [0; 24];
 
     // Execution layer triggered requests
     pub const VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x05;
     pub const BUILDER_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x06;
     pub const VALIDATOR_PREREGISTRATION_REQUEST_TYPE: u8 = 0x07;
+    pub const BUILDER_PREREGISTRATION_REQUEST_TYPE: u8 = 0x08;
     pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x09;
 }

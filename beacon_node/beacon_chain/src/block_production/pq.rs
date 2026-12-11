@@ -233,7 +233,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         state.build_committee_cache(RelativeEpoch::Previous, &self.spec)?;
         state.build_committee_cache(RelativeEpoch::Current, &self.spec)?;
-        state.update_pq_registration_cache()?;
         state.apply_pending_mutations()?;
 
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;

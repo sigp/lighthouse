@@ -6,7 +6,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 
-use crate::core::{ChainSpec, Epoch};
+use crate::core::{
+    ChainSpec, Epoch,
+    consts::{altair, pq},
+};
 
 #[derive(
     Debug, Clone, Copy, Decode, Encode, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -260,6 +263,27 @@ impl ForkName {
 
     pub fn pq_enabled(self) -> bool {
         self >= ForkName::Pq
+    }
+
+    /// The weights of the timely source, target and head flags, in the order of the flag
+    /// indices (the spec's `PARTICIPATION_FLAG_WEIGHTS`). Pq gives the weight of the removed
+    /// sync committees to the source and target flags.
+    pub fn participation_flag_weights(self) -> [u64; altair::NUM_FLAG_INDICES] {
+        if self.pq_enabled() {
+            pq::PARTICIPATION_FLAG_WEIGHTS
+        } else {
+            altair::PARTICIPATION_FLAG_WEIGHTS
+        }
+    }
+
+    /// The weight of the sync committee reward (the spec's `SYNC_REWARD_WEIGHT`), which is zero
+    /// from Pq on.
+    pub fn sync_reward_weight(self) -> u64 {
+        if self.pq_enabled() {
+            pq::SYNC_REWARD_WEIGHT
+        } else {
+            altair::SYNC_REWARD_WEIGHT
+        }
     }
 
     pub fn fork_ascii(self) {

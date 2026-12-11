@@ -54,7 +54,7 @@ pub struct SignedBeaconBlockHeaderPq {
 }
 
 impl SignedBeaconBlockHeaderPq {
-    /// Verify that this block header was signed by `pubkey`, at a leaf that is not reserved.
+    /// Verify that this block header was signed by `pubkey`.
     pub fn verify_signature<E: EthSpec>(
         &self,
         pubkey: &XmssPublicKey,

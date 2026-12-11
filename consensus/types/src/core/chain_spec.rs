@@ -40,6 +40,8 @@ pub enum Domain {
     ProposerPreferences,
     BuilderDeposit,
     ExecutionProof,
+    /// The domain of the seed that the orbit of an epoch is drawn with.
+    Orbit,
     ApplicationMask(ApplicationDomain),
 }
 
@@ -158,6 +160,7 @@ pub struct ChainSpec {
     pub(crate) domain_proposer_preferences: u32,
     pub(crate) domain_builder_deposit: u32,
     pub(crate) domain_execution_proof: u32,
+    pub(crate) domain_orbit: u32,
 
     /*
      * Fork choice
@@ -294,14 +297,20 @@ pub struct ChainSpec {
     /// The attestation signatures that a block can carry, those of its attester slashings
     /// included.
     pub max_attestation_signatures_per_block: u64,
-    pub validator_preregistrations_limit: u64,
+    /// The most preregistrations that the state stores, of validators and of builders each.
+    pub preregistrations_limit: u64,
     pub preregistration_expiry_epochs: Epoch,
     pub unregistered_validator_withdrawability_delay: Epoch,
-    /// The number of seats in the attesting set.
-    pub max_active_validators: u64,
-    /// A validator in the reserve earns the attestation reward of a validator that attested,
-    /// less `1 / RESERVE_REWARD_QUOTIENT` of it.
-    pub reserve_reward_quotient: u64,
+    /// The size of the core of an attesting set: the validators with the largest effective
+    /// balances, whose target votes justify and whose votes fork choice counts.
+    pub core_size: u64,
+    /// The size of the orbit of an attesting set: validators outside the core, drawn anew for
+    /// each epoch. `core_size + orbit_size` must not exceed `ATTESTING_SET_LIMIT`.
+    pub orbit_size: u64,
+    /// The number of attestation subnets from Pq on.
+    pub attestation_subnet_count_pq: u64,
+    /// The number of attestation subnets that a node subscribes to from Pq on.
+    pub subnets_per_node_pq: u8,
 
     /*
      * Networking
@@ -598,6 +607,7 @@ impl ChainSpec {
             Domain::ProposerPreferences => self.domain_proposer_preferences,
             Domain::BuilderDeposit => self.domain_builder_deposit,
             Domain::ExecutionProof => self.domain_execution_proof,
+            Domain::Orbit => self.domain_orbit,
             Domain::SyncCommittee => self.domain_sync_committee,
             Domain::ContributionAndProof => self.domain_contribution_and_proof,
             Domain::SyncCommitteeSelectionProof => self.domain_sync_committee_selection_proof,
@@ -1353,6 +1363,7 @@ impl ChainSpec {
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
             domain_execution_proof: 0x0F,
+            domain_orbit: 0x12,
 
             /*
              * Fork choice
@@ -1511,11 +1522,13 @@ impl ChainSpec {
             })
             .expect("calculation does not overflow"),
             max_attestation_signatures_per_block: 1024,
-            validator_preregistrations_limit: 524_288,
+            preregistrations_limit: 524_288,
             preregistration_expiry_epochs: Epoch::new(8192),
             unregistered_validator_withdrawability_delay: Epoch::new(16_384),
-            max_active_validators: 16_384,
-            reserve_reward_quotient: 10,
+            core_size: 6144,
+            orbit_size: 2048,
+            attestation_subnet_count_pq: 1,
+            subnets_per_node_pq: 1,
 
             /*
              * Network specific
@@ -1677,7 +1690,7 @@ impl ChainSpec {
             pq_fork_version: [0xef, 0x00, 0x00, 0x01],
             pq_fork_epoch: None,
             max_attestation_signatures_per_block: 128,
-            validator_preregistrations_limit: 64,
+            preregistrations_limit: 64,
             preregistration_expiry_epochs: Epoch::new(8),
 
             /*
@@ -1826,6 +1839,7 @@ impl ChainSpec {
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
             domain_execution_proof: 0x0F,
+            domain_orbit: 0x12,
 
             /*
              * Fork choice
@@ -1987,11 +2001,13 @@ impl ChainSpec {
             })
             .expect("calculation does not overflow"),
             max_attestation_signatures_per_block: 1024,
-            validator_preregistrations_limit: 524_288,
+            preregistrations_limit: 524_288,
             preregistration_expiry_epochs: Epoch::new(8192),
             unregistered_validator_withdrawability_delay: Epoch::new(16_384),
-            max_active_validators: 16_384,
-            reserve_reward_quotient: 10,
+            core_size: 6144,
+            orbit_size: 2048,
+            attestation_subnet_count_pq: 1,
+            subnets_per_node_pq: 1,
 
             /*
              * Network specific
@@ -2323,12 +2339,18 @@ pub struct Config {
     #[serde(default = "default_unregistered_validator_withdrawability_delay")]
     #[serde(with = "serde_utils::quoted_u64")]
     unregistered_validator_withdrawability_delay: u64,
-    #[serde(default = "default_max_active_validators")]
+    #[serde(default = "default_core_size")]
     #[serde(with = "serde_utils::quoted_u64")]
-    max_active_validators: u64,
-    #[serde(default = "default_reserve_reward_quotient")]
+    core_size: u64,
+    #[serde(default = "default_orbit_size")]
     #[serde(with = "serde_utils::quoted_u64")]
-    reserve_reward_quotient: u64,
+    orbit_size: u64,
+    #[serde(default = "default_attestation_subnet_count_pq")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    attestation_subnet_count_pq: u64,
+    #[serde(default = "default_subnets_per_node_pq")]
+    #[serde(with = "serde_utils::quoted_u8")]
+    subnets_per_node_pq: u8,
 
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2587,12 +2609,20 @@ const fn default_unregistered_validator_withdrawability_delay() -> u64 {
     16_384
 }
 
-const fn default_max_active_validators() -> u64 {
-    16_384
+const fn default_core_size() -> u64 {
+    6144
 }
 
-const fn default_reserve_reward_quotient() -> u64 {
-    10
+const fn default_orbit_size() -> u64 {
+    2048
+}
+
+const fn default_attestation_subnet_count_pq() -> u64 {
+    1
+}
+
+const fn default_subnets_per_node_pq() -> u8 {
+    1
 }
 
 /// Placeholder value: 2^256-2^10 (115792089237316195423570985008687907853269984665640564039457584007913129638912).
@@ -3029,8 +3059,10 @@ impl Config {
             unregistered_validator_withdrawability_delay: spec
                 .unregistered_validator_withdrawability_delay
                 .as_u64(),
-            max_active_validators: spec.max_active_validators,
-            reserve_reward_quotient: spec.reserve_reward_quotient,
+            core_size: spec.core_size,
+            orbit_size: spec.orbit_size,
+            attestation_subnet_count_pq: spec.attestation_subnet_count_pq,
+            subnets_per_node_pq: spec.subnets_per_node_pq,
 
             seconds_per_slot: Some(MaybeQuoted {
                 value: spec.seconds_per_slot,
@@ -3164,8 +3196,10 @@ impl Config {
             pq_fork_version,
             pq_fork_epoch,
             unregistered_validator_withdrawability_delay,
-            max_active_validators,
-            reserve_reward_quotient,
+            core_size,
+            orbit_size,
+            attestation_subnet_count_pq,
+            subnets_per_node_pq,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3307,8 +3341,10 @@ impl Config {
             unregistered_validator_withdrawability_delay: Epoch::new(
                 unregistered_validator_withdrawability_delay,
             ),
-            max_active_validators,
-            reserve_reward_quotient,
+            core_size,
+            orbit_size,
+            attestation_subnet_count_pq,
+            subnets_per_node_pq,
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,

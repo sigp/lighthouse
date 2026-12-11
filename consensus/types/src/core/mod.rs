@@ -51,6 +51,8 @@ pub(crate) use chain_spec::{
 };
 
 pub type Hash256 = alloy_primitives::B256;
+/// A vector of 36 bytes (the spec's `Bytes36`), the size of the nodes of a VRF tree.
+pub type Bytes36 = alloy_primitives::FixedBytes<36>;
 pub type Uint256 = alloy_primitives::U256;
 pub type Hash64 = alloy_primitives::B64;
 pub type Address = alloy_primitives::Address;

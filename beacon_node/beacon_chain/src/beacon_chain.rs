@@ -3101,15 +3101,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             }
         }
 
-        let mut wall_clock_state = self.wall_clock_state()?;
+        let wall_clock_state = self.wall_clock_state()?;
         verify_slashing_signature_scheme(
             &wall_clock_state,
             matches!(attester_slashing, AttesterSlashing::Pq(_)),
         )?;
-        // A key is looked up for each attesting index: bring the cache of the registrations
-        // up to date once, so that no lookup scans their list. This does nothing before Pq.
-        wall_clock_state.update_pq_registration_cache()?;
-
         Ok(self.observed_attester_slashings.lock().verify_and_observe(
             attester_slashing,
             &wall_clock_state,

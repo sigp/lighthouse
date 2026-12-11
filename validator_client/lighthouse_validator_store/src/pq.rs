@@ -15,16 +15,13 @@
 //!
 //! - The validators lock of the store is read to clone a signer, and released.
 //! - `Keys::states` is held to look up or insert the state of a signer.
-//! - `KeyState::prepared_window` is held to read or write the window.
-//! - The lock of a `TreeCache` is held while its file is written. Signing never takes it.
 //!
 //! A job takes the permits of the work pool before it runs, and the connection of the slashing
 //! protection database while it runs, with none of the locks above held.
 
 use super::{
-    Config, Error, LighthouseValidatorStore,
+    Error, LighthouseValidatorStore,
     pq_work::{Running, Work, WorkClass},
-    xmss_cache::TreeCache,
 };
 use bls::PublicKeyBytes;
 use futures::{Stream, StreamExt, stream};
@@ -35,7 +32,6 @@ use slashing_protection::NotSafe;
 use slot_clock::SlotClock;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -43,48 +39,11 @@ use task_executor::RayonPoolType;
 use tracing::{debug, info, warn};
 use types::{
     AttestationData, Domain, Epoch, EthSpec, Hash256, SignedRoot, SingleAttestationPq, Slot,
-    VrfProof, XmssLeafIndexError, XmssPublicKey, XmssSignature, XmssSlotLeaf,
-    xmss_attestation_leaf_index, xmss_slot_leaf_index,
+    VrfProof, VrfRoot, XmssLeafIndexError, XmssPublicKey, XmssSignature,
+    xmss_attestation_leaf_index,
 };
 use validator_store::{AttestationToSign, ValidatorStore};
-use xmss::{LeafIndex, SUBTREE_LEAVES, XmssSecretKey};
-
-/// The ranges of leaves that a validator signs in at a slot, each named by its first leaf. A
-/// leanXMSS key builds one tree for each range of `SUBTREE_LEAVES` leaves that it signs in,
-/// which takes as long as expanding the key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreparationWindow {
-    /// The range of the leaves of the slot.
-    slot_tree: LeafIndex,
-    /// The range of the attestation leaf of the epoch of the slot.
-    attestation_tree: LeafIndex,
-}
-
-impl PreparationWindow {
-    fn new<E: EthSpec>(slot: Slot) -> Result<Self, XmssLeafIndexError> {
-        let tree = |leaf_index: LeafIndex| leaf_index.saturating_sub(leaf_index % SUBTREE_LEAVES);
-        Ok(Self {
-            slot_tree: tree(xmss_slot_leaf_index(slot, XmssSlotLeaf::BlockProposal)?),
-            attestation_tree: tree(xmss_attestation_leaf_index(
-                slot.epoch(E::slots_per_epoch()),
-            )?),
-        })
-    }
-
-    /// A leaf in each range of the window.
-    fn current(self) -> [LeafIndex; 2] {
-        [self.slot_tree, self.attestation_tree]
-    }
-
-    /// A leaf in each range of the window and in each range that follows one, so that the
-    /// tree of a range is built before the first signature in it.
-    fn leaves(self) -> impl Iterator<Item = LeafIndex> {
-        self.current()
-            .into_iter()
-            .chain(self.slot_tree.checked_add(SUBTREE_LEAVES))
-            .chain(self.attestation_tree.checked_add(SUBTREE_LEAVES))
-    }
-}
+use xmss::{LeafIndex, XmssSecretKey};
 
 /// What a message that a validator signs with its XMSS key adds to the slashing protection
 /// database, next to its leaf.
@@ -100,43 +59,27 @@ pub(super) enum PqSlashable {
 
 /// What the store keeps for a signer next to its keys.
 struct KeyState {
-    /// The cache on disk of the trees of the XMSS key.
-    tree_cache: Option<TreeCache>,
-    /// The window that the trees of the XMSS key were last prepared for.
-    prepared_window: Mutex<Option<PreparationWindow>>,
     /// Whether a failure to prepare the keys was logged, so that it is logged once.
     failure_logged: AtomicBool,
 }
 
 impl KeyState {
-    /// The XMSS key of `signer`, on first use restored from the tree cache or else expanded
-    /// from its seed.
+    /// The XMSS key of `signer`, on first use expanded from its seed over its leaves.
     ///
     /// Blocking.
     fn xmss_key<'a>(&self, signer: &'a PqSigner) -> Result<&'a XmssSecretKey, Error> {
-        signer
-            .xmss_key_with(|seed| {
-                if let Some(xmss_key) = self.tree_cache.as_ref().and_then(|cache| cache.load(seed))
-                {
-                    return xmss_key;
-                }
-                let started = Instant::now();
-                let xmss_key = XmssSecretKey::from_seed(seed);
-                debug!(
-                    xmss_public_key = %xmss_key.public_key(),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Derived PQ XMSS validator key"
-                );
-                xmss_key
-            })
-            .map_err(Error::SpecificError)
-    }
-
-    /// Write the trees that the XMSS key of `signer` holds to the tree cache.
-    fn store_trees(&self, signer: &PqSigner, xmss_key: &XmssSecretKey) {
-        if let Some(tree_cache) = &self.tree_cache {
-            tree_cache.store(signer.xmss_seed(), xmss_key);
+        if let Some(xmss_key) = signer.expanded_xmss_key() {
+            return Ok(xmss_key);
         }
+        let started = Instant::now();
+        let xmss_key = signer.xmss_key().map_err(Error::SpecificError)?;
+        debug!(
+            xmss_public_key = %xmss_key.public_key(),
+            leaves = ?xmss_key.leaf_indices(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "Derived PQ XMSS validator key"
+        );
+        Ok(xmss_key)
     }
 }
 
@@ -144,19 +87,16 @@ pub(super) struct Keys {
     work: Work,
     /// The number of CPUs that work on the keys may use at once.
     workers: usize,
-    xmss_cache_dir: Option<PathBuf>,
     /// The state of each signer, by the XMSS public key that the signer claims.
     states: Mutex<HashMap<XmssPublicKey, Arc<KeyState>>>,
 }
 
 impl Keys {
-    pub(super) fn new(config: &Config) -> Self {
+    pub(super) fn new() -> Self {
         let workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
             work: Work::new(workers),
             workers,
-            // The stand-in for leanXMSS of `xmss/fake_crypto` has no trees to cache.
-            xmss_cache_dir: config.xmss_cache_dir.clone().filter(|_| !xmss::FAKE_CRYPTO),
             states: Mutex::default(),
         }
     }
@@ -168,11 +108,6 @@ impl Keys {
             .entry(xmss_public_key)
             .or_insert_with(|| {
                 Arc::new(KeyState {
-                    tree_cache: self
-                        .xmss_cache_dir
-                        .as_deref()
-                        .map(|dir| TreeCache::new(dir, xmss_public_key)),
-                    prepared_window: Mutex::default(),
                     failure_logged: AtomicBool::new(false),
                 })
             })
@@ -452,23 +387,16 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     }
 
     /// The root of the VRF tree of `validator_pubkey`, once the tree is derived. It must be the
-    /// VRF root that the validator registered, or the validator's blocks are invalid.
-    pub fn pq_vrf_root(&self, validator_pubkey: &PublicKeyBytes) -> Option<Hash256> {
+    /// VRF root of the validator in the registry, or the validator's blocks are invalid.
+    pub fn pq_vrf_root(&self, validator_pubkey: &PublicKeyBytes) -> Option<VrfRoot> {
         let signer = self.validators.read().pq_signer(validator_pubkey)?;
         signer.is_vrf_tree_expanded().then(|| signer.vrf_root())
     }
 
-    fn pq_preparation_window(&self) -> Option<PreparationWindow> {
-        PreparationWindow::new::<E>(self.slot_clock.now_or_genesis()?).ok()
-    }
-
-    /// Expand the XMSS key of `signer` and build the trees of `window`, with those of the
-    /// ranges that follow it if `ahead`.
+    /// Expand the XMSS key of `signer`.
     async fn prepare_pq_xmss_key(
         &self,
         signer: Arc<PqSigner>,
-        window: PreparationWindow,
-        ahead: bool,
         class: WorkClass,
     ) -> Result<(), Error> {
         signer
@@ -476,25 +404,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .check_network(self.spec.deposit_chain_id)
             .map_err(|error| Error::SpecificError(SigningError::PqIdentity(error)))?;
         let state = self.pq_keys.state(&signer);
-        self.run_pq_work(class, move || {
-            let xmss_key = state.xmss_key(&signer)?;
-            let leaves: Vec<LeafIndex> = if ahead {
-                window.leaves().collect()
-            } else {
-                window.current().to_vec()
-            };
-            for leaf_index in leaves {
-                xmss_key
-                    .prepare(leaf_index)
-                    .map_err(|error| Error::SpecificError(SigningError::Xmss(error)))?;
-            }
-            state.store_trees(&signer, xmss_key);
-            if ahead {
-                *state.prepared_window.lock() = Some(window);
-            }
-            Ok(())
-        })
-        .await
+        self.run_pq_work(class, move || state.xmss_key(&signer).map(|_| ()))
+            .await
     }
 
     /// Log a failure to prepare the keys of a validator, the first time as a warning.
@@ -520,19 +431,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         }
     }
 
-    /// Expand the XMSS keys of the validators that are not expanded yet, and build the trees
-    /// that the validators sign with at the current slot. Returns once that is done.
-    ///
-    /// A key that is already expanded, as that of a signer made from its seeds, still needs
-    /// those trees. Building a tree that the key holds costs nothing.
+    /// Expand the XMSS keys of the validators that are not expanded yet. Returns once that is
+    /// done.
     ///
     /// Call this when validators are loaded, so that their first duty does not wait for it. It
     /// uses every CPU of the work pool that no duty is using.
     pub async fn prepare_pq_keys(&self) {
         let signers = self.validators.read().pq_signers();
-        let Some(window) = self.pq_preparation_window() else {
-            return;
-        };
         if signers.is_empty() {
             return;
         }
@@ -547,7 +452,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let failed = stream::iter(signers)
             .map(|(validator_pubkey, signer)| async move {
                 let result = self
-                    .prepare_pq_xmss_key(signer.clone(), window, false, WorkClass::Preparation)
+                    .prepare_pq_xmss_key(signer.clone(), WorkClass::Preparation)
                     .await;
                 if let Err(error) = &result {
                     self.log_pq_preparation_failure(validator_pubkey, &signer, error);
@@ -567,8 +472,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     }
 
     /// Start the task that keeps the keys of the validators ready: every slot it expands the
-    /// keys that are not, derives the VRF trees that are not, and builds the XMSS trees of the
-    /// current ranges of leaves and of the ranges that follow them.
+    /// XMSS keys that are not, and derives the VRF trees that are not.
     ///
     /// The task runs one job at a time, behind the maintenance gate of the work pool. It does
     /// nothing on a network that does not schedule the Pq fork.
@@ -594,18 +498,14 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let started = Instant::now();
         let mut prepared_keys = 0_usize;
         for (validator_pubkey, signer) in signers {
-            let Some(window) = self.pq_preparation_window() else {
-                return;
-            };
-            let state = self.pq_keys.state(&signer);
-            let xmss_trees_are_prepared = *state.prepared_window.lock() == Some(window);
-            if xmss_trees_are_prepared && signer.is_vrf_tree_expanded() {
+            let xmss_key_is_expanded = signer.expanded_xmss_key().is_some();
+            if xmss_key_is_expanded && signer.is_vrf_tree_expanded() {
                 continue;
             }
             let mut result = Ok(());
-            if !xmss_trees_are_prepared {
+            if !xmss_key_is_expanded {
                 result = self
-                    .prepare_pq_xmss_key(signer.clone(), window, true, WorkClass::Maintenance)
+                    .prepare_pq_xmss_key(signer.clone(), WorkClass::Maintenance)
                     .await;
             }
             if result.is_ok() {
@@ -683,83 +583,4 @@ pub(super) fn record_pq_signing_result<R>(
         }
     };
     validator_metrics::inc_counter_vec(counter, &[status]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use types::MainnetEthSpec;
-
-    #[test]
-    fn rolling_xmss_window_prepares_each_duty_range_ahead_of_its_boundary() {
-        let at = |slot| PreparationWindow::new::<MainnetEthSpec>(Slot::new(slot)).unwrap();
-        let initial = at(0);
-        assert_eq!(initial, at(4_095));
-        assert_eq!(
-            initial.leaves().collect::<Vec<_>>(),
-            [
-                initial.slot_tree,
-                initial.attestation_tree,
-                initial.slot_tree + SUBTREE_LEAVES,
-                initial.attestation_tree + SUBTREE_LEAVES,
-            ]
-        );
-        let next_slot_window = at(4_096);
-        assert_eq!(
-            next_slot_window.slot_tree,
-            initial.slot_tree + SUBTREE_LEAVES
-        );
-        assert_eq!(next_slot_window.attestation_tree, initial.attestation_tree);
-        assert!(
-            initial
-                .leaves()
-                .any(|leaf| leaf == next_slot_window.slot_tree)
-        );
-        assert_eq!(next_slot_window, at(12_287));
-        assert_eq!(
-            at(12_288).slot_tree,
-            next_slot_window.slot_tree + SUBTREE_LEAVES
-        );
-
-        let epoch_boundary = (1 << 15) * MainnetEthSpec::slots_per_epoch();
-        let previous = at(epoch_boundary - 1);
-        let current = at(epoch_boundary);
-        assert_eq!(
-            current.attestation_tree,
-            previous.attestation_tree + SUBTREE_LEAVES
-        );
-        assert!(
-            previous
-                .leaves()
-                .any(|leaf| leaf == current.attestation_tree)
-        );
-    }
-
-    #[test]
-    fn every_leaf_of_a_slot_is_in_the_range_of_the_window() {
-        let slot_leaves = [
-            XmssSlotLeaf::BlockProposal,
-            XmssSlotLeaf::PayloadAttestation,
-            XmssSlotLeaf::ProposerPreferences,
-            XmssSlotLeaf::PayloadEnvelope,
-        ];
-        for slot in [0, 4_095, 4_096, 12_287, 12_288] {
-            let slot = Slot::new(slot);
-            let window = PreparationWindow::new::<MainnetEthSpec>(slot).unwrap();
-            for slot_leaf in slot_leaves {
-                let leaf_index = xmss_slot_leaf_index(slot, slot_leaf).unwrap();
-                assert_eq!(
-                    leaf_index - leaf_index % SUBTREE_LEAVES,
-                    window.slot_tree,
-                    "{slot} {slot_leaf:?}"
-                );
-            }
-            let attestation_leaf =
-                xmss_attestation_leaf_index(slot.epoch(MainnetEthSpec::slots_per_epoch())).unwrap();
-            assert_eq!(
-                attestation_leaf - attestation_leaf % SUBTREE_LEAVES,
-                window.attestation_tree
-            );
-        }
-    }
 }

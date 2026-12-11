@@ -28,6 +28,7 @@ use signing_method::{PqSeeds, PqSigner, PqValidatorIdentity, SigningMethod};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -158,6 +159,9 @@ pub enum Error {
     /// The definition of an ERC-8519 keystore does not give the depth of the validator's VRF
     /// tree.
     MissingPqVrfTreeDepth(XmssPublicKey),
+    /// The definition of an ERC-8519 keystore does not give the leaves of the validator's XMSS
+    /// key.
+    MissingPqXmssLeaves(XmssPublicKey),
     /// The definition of an ERC-8519 keystore gives a depth beyond `VRF_TREE_DEPTH` for the
     /// validator's VRF tree.
     InvalidPqVrfTreeDepth {
@@ -205,16 +209,27 @@ fn pq_vrf_tree_depth(def: &PqValidatorDefinition) -> Result<usize, Error> {
     Ok(vrf_tree_depth)
 }
 
+/// The leaves of the XMSS key of the validator that `def` defines.
+///
+/// Returns an error if the definition gives none. The keystore does not record the leaves, and
+/// no default is right: the key of the same seed over other leaves has another public key.
+fn pq_xmss_leaves(def: &PqValidatorDefinition) -> Result<RangeInclusive<u32>, Error> {
+    def.xmss_leaves
+        .map(|xmss_leaves| xmss_leaves.range())
+        .ok_or(Error::MissingPqXmssLeaves(def.xmss_public_key))
+}
+
 impl InitializedPqSigner {
-    /// Lock and decrypt the keystore that `def` names, and return the signer for its seeds and
-    /// a VRF tree of `vrf_tree_depth`.
+    /// Lock and decrypt the keystore that `def` names, and return the signer for its seeds,
+    /// an XMSS key over `xmss_leaves` and a VRF tree of `vrf_tree_depth`.
     ///
     /// The public key of the keystore remains a claim: the signer checks the key generated
-    /// from the seed before it signs, because generating it takes about a second.
+    /// from the seed before it signs, because generating it takes time.
     ///
     /// The decrypted seeds are held in memory only. They are never written to the key cache.
     async fn from_definition(
         def: PqValidatorDefinition,
+        xmss_leaves: RangeInclusive<u32>,
         vrf_tree_depth: usize,
     ) -> Result<Self, Error> {
         if !def.enabled {
@@ -267,7 +282,7 @@ impl InitializedPqSigner {
         .map_err(Error::TokioJoin)??;
 
         Ok(Self {
-            signer: Arc::new(PqSigner::new(identity, seeds, vrf_tree_depth)),
+            signer: Arc::new(PqSigner::new(identity, seeds, xmss_leaves, vrf_tree_depth)),
             keystore: Some(LockedPqKeystore { path, lockfile }),
         })
     }
@@ -704,7 +719,7 @@ impl InitializedValidators {
     ///
     /// Keystores are decrypted concurrently. Any keystore that cannot be locked, parsed or
     /// decrypted fails the whole call, as for BLS keystores. So does an enabled definition
-    /// without a `vrf_tree_depth`, before any keystore is opened.
+    /// without `xmss_leaves` or a `vrf_tree_depth`, before any keystore is opened.
     ///
     /// Returns the count of signers added.
     pub async fn add_pq_validators(
@@ -745,16 +760,21 @@ impl InitializedValidators {
                     "Disabled PQ validator keys"
                 );
             } else if loaded_public_key != Some(def.xmss_public_key) {
-                definitions_to_load.push((def.clone(), pq_vrf_tree_depth(def)?));
+                let vrf_tree_depth = pq_vrf_tree_depth(def)?;
+                definitions_to_load.push((def.clone(), pq_xmss_leaves(def)?, vrf_tree_depth));
             }
         }
 
         let concurrency = std::thread::available_parallelism().map_or(1, usize::from);
         let loaded: Vec<(PqValidatorDefinition, InitializedPqSigner)> =
             futures::stream::iter(definitions_to_load)
-                .map(|(def, vrf_tree_depth)| async move {
-                    let pq =
-                        InitializedPqSigner::from_definition(def.clone(), vrf_tree_depth).await?;
+                .map(|(def, xmss_leaves, vrf_tree_depth)| async move {
+                    let pq = InitializedPqSigner::from_definition(
+                        def.clone(),
+                        xmss_leaves,
+                        vrf_tree_depth,
+                    )
+                    .await?;
                     Ok::<_, Error>((def, pq))
                 })
                 .buffer_unordered(concurrency)

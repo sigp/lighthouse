@@ -61,7 +61,8 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
-    // The lists of a Pq body hold the Pq operations, with the limits of the Gloas lists.
+    // The lists of a Pq body hold the Pq operations, with the limits of the Gloas lists but
+    // for the attestations.
     let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
     let block = BeaconBlockPq::<E>::empty(&spec);
     check!(block, body.proposer_slashings, E::MaxProposerSlashings);
@@ -70,7 +71,7 @@ fn check_limits<E: EthSpec>() {
         body.attester_slashings,
         E::MaxAttesterSlashingsElectra
     );
-    check!(block, body.attestations, E::MaxAttestationsElectra);
+    check!(block, body.attestations, E::MaxAttestationsPq);
     check!(
         block,
         body.signed_execution_payload_bid
@@ -149,13 +150,18 @@ fn check_limits<E: EthSpec>() {
     );
     check!(
         envelope,
-        execution_requests.voluntary_exits,
-        E::MaxVoluntaryExitRequestsPerPayload
+        execution_requests.validator_preregistrations,
+        E::MaxValidatorPreregistrationRequestsPerPayload
     );
     check!(
         envelope,
-        execution_requests.validator_preregistrations,
-        E::MaxValidatorPreregistrationRequestsPerPayload
+        execution_requests.builder_preregistrations,
+        E::MaxBuilderPreregistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.voluntary_exits,
+        E::MaxVoluntaryExitRequestsPerPayload
     );
 
     // As in Gloas, deposit requests have no limit.

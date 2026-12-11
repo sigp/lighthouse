@@ -13,6 +13,7 @@ use eth2_keystore::{PqKeystore, keystore_version, pq::PQ_KEYSTORE_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, create_dir_all};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use tracing::error;
 use types::{Address, XmssPublicKey, graffiti::GraffitiString, xmss_deposit_pubkey};
@@ -23,6 +24,19 @@ pub const PQ_CONFIG_FILENAME: &str = "pq_validator_definitions.yml";
 
 /// The temporary file used to update `PQ_CONFIG_FILENAME` atomically.
 pub const PQ_CONFIG_TEMP_FILENAME: &str = ".pq_validator_definitions.yml.tmp";
+
+/// The leaves that a leanXMSS key signs at: those from `first` to `last`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmssLeaves {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl XmssLeaves {
+    pub fn range(self) -> RangeInclusive<u32> {
+        self.first..=self.last
+    }
+}
 
 /// The post-quantum keys of a validator, defined by an ERC-8519 keystore on the local filesystem.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +61,14 @@ pub struct PqValidatorDefinition {
     /// adds has none. The validator client does not load an enabled definition without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrf_tree_depth: Option<usize>,
+    /// The leaves that the validator's leanXMSS key is generated over. They must be those of
+    /// the key whose public key the validator is known by: the key of the same seed over other
+    /// leaves has another public key.
+    ///
+    /// A keystore does not record the leaves, so a definition that `discover_local_keystores`
+    /// adds has none. The validator client does not load an enabled definition without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmss_leaves: Option<XmssLeaves>,
     #[serde(default)]
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +196,7 @@ impl PqValidatorDefinitions {
                 xmss_public_key,
                 validator_pubkey: None,
                 vrf_tree_depth: None,
+                xmss_leaves: None,
                 description: keystore.description().unwrap_or("").to_string(),
                 graffiti: None,
                 suggested_fee_recipient: None,
@@ -252,27 +275,33 @@ mod tests {
 
     #[test]
     fn registry_pubkey_is_the_named_validator_or_the_deposit_encoding() {
-        let xmss_public_key = format!("0x{}", "ab".repeat(32));
+        let xmss_public_key = format!("0x{}", "ab".repeat(36));
         let deposited = definition(&format!(
             "enabled: true\nxmss_public_key: '{xmss_public_key}'\nvoting_keystore_path: keystore.json\n"
         ));
         assert_eq!(deposited.validator_pubkey, None);
         assert_eq!(deposited.vrf_tree_depth, None);
+        assert_eq!(deposited.xmss_leaves, None);
         let deposit_pubkey = deposited.registry_pubkey();
-        assert_eq!(deposit_pubkey.as_serialized()[..16], [0; 16]);
-        assert_eq!(deposit_pubkey.as_serialized()[16..], [0xab; 32]);
+        assert_eq!(deposit_pubkey.as_serialized()[..12], [0; 12]);
+        assert_eq!(deposit_pubkey.as_serialized()[12..], [0xab; 36]);
 
         let validator_pubkey = format!("0x{}", "8f".repeat(48));
         let registered = definition(&format!(
-            "enabled: true\nxmss_public_key: '{xmss_public_key}'\nvalidator_pubkey: '{validator_pubkey}'\nvrf_tree_depth: 20\nvoting_keystore_path: keystore.json\n"
+            "enabled: true\nxmss_public_key: '{xmss_public_key}'\nvalidator_pubkey: '{validator_pubkey}'\nvrf_tree_depth: 20\nxmss_leaves:\n  first: 32768\n  last: 65535\nvoting_keystore_path: keystore.json\n"
         ));
         assert_eq!(registered.vrf_tree_depth, Some(20));
+        assert_eq!(
+            registered.xmss_leaves.map(XmssLeaves::range),
+            Some(32_768..=65_535)
+        );
         assert_eq!(registered.registry_pubkey().as_serialized(), [0x8f; 48]);
 
         // The fields that are not set are not written.
         let yaml = yaml_serde::to_string(&deposited).unwrap();
         assert!(!yaml.contains("validator_pubkey"));
         assert!(!yaml.contains("vrf_tree_depth"));
+        assert!(!yaml.contains("xmss_leaves"));
         assert!(definition(&yaml) == deposited);
         let yaml = yaml_serde::to_string(&registered).unwrap();
         assert!(definition(&yaml) == registered);

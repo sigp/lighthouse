@@ -68,7 +68,7 @@ impl SlashingsCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Epoch, Hash256};
+    use crate::{Epoch, Hash256, VrfRoot};
     use bls::PublicKeyBytes;
 
     /// Build a minimal validator with the given `slashed` flag. The other fields are irrelevant to
@@ -76,6 +76,7 @@ mod tests {
     fn validator(slashed: bool) -> Validator {
         Validator {
             pubkey: PublicKeyBytes::empty(),
+            vrf_root: VrfRoot::ZERO,
             withdrawal_credentials: Hash256::ZERO,
             effective_balance: 0,
             slashed,

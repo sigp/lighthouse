@@ -8,9 +8,9 @@ mod exit_cache;
 mod historical_batch;
 mod historical_summary;
 mod iter;
-mod pq_registration_cache;
 mod progressive_balances_cache;
 mod pubkey_cache;
+mod registry;
 mod slashings_cache;
 
 pub use activation_queue::ActivationQueue;
@@ -20,7 +20,6 @@ pub use beacon_state::{
     BeaconStateAltair, BeaconStateBase, BeaconStateBellatrix, BeaconStateCapella, BeaconStateDeneb,
     BeaconStateElectra, BeaconStateError, BeaconStateFulu, BeaconStateGloas, BeaconStateHash,
     BeaconStateHeze, BeaconStatePq, BeaconStateRef, CACHED_EPOCHS, DEFAULT_PRE_ELECTRA_WS_PERIOD,
-    Validators, ValidatorsGloas, ValidatorsMut, ValidatorsOwned, ValidatorsRef,
 };
 pub use committee_cache::{
     CommitteeCache, compute_committee_index_in_epoch, compute_committee_range_in_epoch,
@@ -31,9 +30,13 @@ pub use exit_cache::ExitCache;
 pub use historical_batch::HistoricalBatch;
 pub use historical_summary::HistoricalSummary;
 pub use iter::BlockRootsIter;
-pub use pq_registration_cache::PqRegistrationCache;
 pub use progressive_balances_cache::{
     EpochTotalBalances, ProgressiveBalancesCache, is_progressive_balances_enabled,
 };
 pub use pubkey_cache::PubkeyCache;
+pub use registry::{
+    BuildersGloas, BuildersIter, BuildersMut, BuildersPq, BuildersRef, ValidatorCow, Validators,
+    ValidatorsGloas, ValidatorsIter, ValidatorsIterCow, ValidatorsMut, ValidatorsOwned,
+    ValidatorsPq, ValidatorsRef,
+};
 pub use slashings_cache::SlashingsCache;

@@ -1,7 +1,9 @@
 //! Loading of the post-quantum signers of validators from ERC-8519 keystores, with the keystore
-//! vectors of the ERC.
+//! vectors of the ERC. The fixtures name the leanXMSS key of the seed over `XMSS_LEAVES` in
+//! place of the 32-byte public key of the vectors.
 
 use super::*;
+use account_utils::pq_validator_definitions::XmssLeaves;
 use eth2_keystore::{PqAccountSeed, PqError};
 use tempfile::TempDir;
 use types::xmss_deposit_pubkey;
@@ -9,13 +11,14 @@ use types::xmss_deposit_pubkey;
 const SCRYPT: &str = include_str!("pq_fixtures/erc8519-scrypt.json");
 const PBKDF2: &str = include_str!("pq_fixtures/erc8519-pbkdf2.json");
 const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
-const PUBKEY: &str = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+const PUBKEY: &str = "eda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569";
 /// The account seed both vectors encrypt, ERC-8517 path `m/5326/3600/1/0/0`.
 const ACCOUNT_SEED: [u8; 32] = [
     0x78, 0x89, 0x72, 0x86, 0xa4, 0x17, 0x21, 0x6b, 0x2c, 0x8f, 0xed, 0x70, 0x23, 0x49, 0x67, 0x67,
     0xbf, 0xf0, 0x3e, 0x25, 0xce, 0x19, 0x4c, 0x3c, 0x81, 0x23, 0xab, 0x1a, 0x93, 0xfe, 0xae, 0xd1,
 ];
 const VRF_TREE_DEPTH: usize = 4;
+const XMSS_LEAVES: XmssLeaves = XmssLeaves { first: 0, last: 15 };
 
 struct Dirs {
     _root: TempDir,
@@ -47,8 +50,9 @@ fn dirs(keystore: &str, password: Option<&str>) -> Dirs {
     }
 }
 
-/// The definitions that discovery adds, which have no `vrf_tree_depth`.
-fn discover_without_vrf_tree_depth(dirs: &Dirs) -> PqValidatorDefinitions {
+/// The definitions that discovery adds, which have neither `xmss_leaves` nor a
+/// `vrf_tree_depth`.
+fn discover_incomplete(dirs: &Dirs) -> PqValidatorDefinitions {
     let mut definitions = PqValidatorDefinitions::open_or_default(&dirs.validators).unwrap();
     definitions
         .discover_local_keystores(&dirs.validators, &dirs.secrets)
@@ -56,7 +60,17 @@ fn discover_without_vrf_tree_depth(dirs: &Dirs) -> PqValidatorDefinitions {
     definitions
 }
 
-/// The definitions that discovery adds, completed with the depth of the VRF tree.
+/// The definitions that discovery adds, completed with the leaves of the XMSS key.
+fn discover_without_vrf_tree_depth(dirs: &Dirs) -> PqValidatorDefinitions {
+    let mut definitions = discover_incomplete(dirs);
+    for definition in definitions.as_mut_slice() {
+        definition.xmss_leaves = Some(XMSS_LEAVES);
+    }
+    definitions
+}
+
+/// The definitions that discovery adds, completed with the leaves of the XMSS key and the depth
+/// of the VRF tree.
 fn discover(dirs: &Dirs) -> PqValidatorDefinitions {
     let mut definitions = discover_without_vrf_tree_depth(dirs);
     for definition in definitions.as_mut_slice() {
@@ -114,8 +128,9 @@ fn refused_as_modified(result: Result<InitializedValidators, Error>) -> bool {
 /// A signer that is not loaded from a keystore. Its keys are never expanded here.
 fn signer(byte: u8) -> Arc<PqSigner> {
     Arc::new(PqSigner::new(
-        PqValidatorIdentity::new(XmssPublicKey::from([byte; 32]), None),
+        PqValidatorIdentity::new(XmssPublicKey::from([byte; 36]), None),
         PqSeeds::new(Zeroizing::new([byte; 32]), Zeroizing::new([byte; 32])),
+        0..=15,
         VRF_TREE_DEPTH,
     ))
 }
@@ -237,6 +252,19 @@ async fn pq_keystores_with_a_wrong_password_or_modified_secret_are_refused() {
     assert!(matches!(
         load(&dirs(PBKDF2, None)).await,
         Err(Error::MissingPqKeystorePassword(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_definition_without_the_leaves_of_its_xmss_key_is_not_loaded() {
+    let dirs = dirs(PBKDF2, Some(PASSWORD));
+    // Discovery cannot know the leaves: the keystore does not record them.
+    let mut definitions = discover_incomplete(&dirs);
+    assert_eq!(definitions.as_slice()[0].xmss_leaves, None);
+    definitions.as_mut_slice()[0].vrf_tree_depth = Some(VRF_TREE_DEPTH);
+    assert!(matches!(
+        load_definitions(&dirs, &definitions).await,
+        Err(Error::MissingPqXmssLeaves(key)) if key == xmss_public_key()
     ));
 }
 
@@ -399,7 +427,7 @@ async fn an_xmss_key_signs_for_one_validator_and_a_validator_has_one_signer() {
         Err(Error::DuplicatePqPublicKey(key)) if key == xmss_public_key()
     ));
     let mut same_validator = definition.clone();
-    same_validator.xmss_public_key = XmssPublicKey::from([3; 32]);
+    same_validator.xmss_public_key = XmssPublicKey::from([3; 36]);
     same_validator.validator_pubkey = Some(definition.registry_pubkey());
     assert!(matches!(
         load_definitions(&dirs, &vec![definition.clone(), same_validator].into()).await,
@@ -415,7 +443,7 @@ async fn an_xmss_key_signs_for_one_validator_and_a_validator_has_one_signer() {
         validators
             .pq_signer(&first)
             .map(|signer| signer.xmss_public_key()),
-        Some(XmssPublicKey::from([1; 32]))
+        Some(XmssPublicKey::from([1; 36]))
     );
     assert!(validators.pq_signer(&second).is_none());
     validators.check_pq_network(1).unwrap();
@@ -426,7 +454,7 @@ async fn an_xmss_key_signs_for_one_validator_and_a_validator_has_one_signer() {
     ));
     assert!(matches!(
         validators.set_pq_signer(second, signer(1)),
-        Err(Error::DuplicatePqPublicKey(key)) if key == XmssPublicKey::from([1; 32])
+        Err(Error::DuplicatePqPublicKey(key)) if key == XmssPublicKey::from([1; 36])
     ));
     assert_eq!(validators.num_enabled(), 1);
     validators.set_pq_signer(second, signer(2)).unwrap();

@@ -105,9 +105,8 @@ impl From<ArithError> for EnvelopeProcessingError {
 /// for beacon_block_root verification). If `None`, the latest_block_header must already have
 /// its state_root filled in.
 ///
-/// The signature of a Pq envelope is an XMSS signature, verified against the key that its
-/// builder, or the proposer for a self-build, registered. This requires the Pq registration
-/// cache of `state`.
+/// The signature of a Pq envelope is an XMSS signature, verified against the key of its
+/// builder, or of the proposer for a self-build.
 pub fn verify_execution_payload_envelope<E: EthSpec>(
     state: &BeaconState<E>,
     signed_envelope: &SignedExecutionPayloadEnvelope<E>,

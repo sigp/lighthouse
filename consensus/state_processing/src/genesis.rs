@@ -40,7 +40,7 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
 
 /// Initialize a `BeaconState` from genesis data, as `initialize_beacon_state_from_eth1`.
 ///
-/// If Pq is active from genesis, `pq_data[i]` is registered for the validator at index `i`: its
+/// If Pq is active from genesis, the validator at index `i` gets the keys of `pq_data[i]`: its
 /// XMSS public key followed by its VRF root. `pq_data` is ignored otherwise.
 pub fn initialize_beacon_state_from_eth1_with_pq_data<E: EthSpec>(
     eth1_block_hash: Hash256,
@@ -247,17 +247,16 @@ pub fn initialize_beacon_state_from_eth1_with_pq_data<E: EthSpec>(
     Ok(state)
 }
 
-/// Completes a genesis state at the Pq fork, as the upgrade to Pq does for a Heze state whose
-/// validators all registered.
+/// Completes a genesis state at the Pq fork.
 ///
-/// - `pq_data[i]`, an XMSS public key followed by a VRF root, is registered for the validator
-///   at index `i`.
-/// - The registered validators that are active, up to `MAX_ACTIVE_VALIDATORS`, largest
-///   effective balance first and ties by lowest index, form the attesting set (the spec's
-///   `compute_attester_records`).
+/// - The validator at index `i` gets the XMSS public key and the VRF root of `pq_data[i]`, an
+///   XMSS public key followed by a VRF root.
+/// - The attesting sets of the genesis epoch and of the one after it have the same core and no
+///   orbit: the validators that are active and not slashed, up to `CORE_SIZE`, largest
+///   effective balance first and ties by lowest index.
 /// - The PTC window and the proposer lookahead are computed again: committees are drawn from
 ///   the attesting set, the payload timeliness committees have `PTC_SIZE_PQ` members, and
-///   proposers are drawn from the registered validators.
+///   proposers are drawn from every validator that is active and not slashed.
 pub fn initialize_pq_genesis<E: EthSpec>(
     state: &mut BeaconState<E>,
     pq_data: &[ValidatorPqData],
@@ -267,38 +266,44 @@ pub fn initialize_pq_genesis<E: EthSpec>(
     let validator_count = state.validators().len();
 
     for (validator_index, pq_data) in pq_data.iter().take(validator_count).enumerate() {
-        state.add_validator_pq_registration(validator_index, pq_data.clone())?;
+        let xmss_pubkey = pq_data_xmss_pubkey(pq_data).ok_or(
+            BeaconStateError::InvalidValidatorPubkey(ssz::DecodeError::InvalidByteLength {
+                len: pq_data.len(),
+                expected: xmss::XMSS_PUBLIC_KEY_BYTES_LEN,
+            }),
+        )?;
+        let vrf_root = pq_data_vrf_root(pq_data).unwrap_or_default();
+        let validator = state.get_validator_mut(validator_index)?;
+        validator.pubkey = xmss_deposit_pubkey(&xmss_pubkey);
+        validator.vrf_root = vrf_root;
     }
-    state.update_pq_registration_cache()?;
 
-    let registrations = state.pq_registration_cache_checked()?;
     let mut ranked = state
-        .validators()
-        .iter()
-        .enumerate()
-        .filter(|(validator_index, validator)| {
-            registrations.is_registered_validator(*validator_index as u64)
-                && validator.is_active_at(current_epoch)
+        .get_attesting_candidates(current_epoch)
+        .into_iter()
+        .map(|validator_index| {
+            Ok((
+                Reverse(state.get_effective_balance(validator_index)?),
+                validator_index as u64,
+            ))
         })
-        .map(|(validator_index, validator)| {
-            (Reverse(validator.effective_balance), validator_index as u64)
-        })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, BeaconStateError>>()?;
     ranked.sort_unstable();
-    ranked.truncate(spec.max_active_validators as usize);
-    let mut seated = ranked
+    ranked.truncate(spec.core_size as usize);
+    let mut core = ranked
         .into_iter()
         .map(|(_, validator_index)| validator_index)
         .collect::<Vec<_>>();
-    seated.sort_unstable();
-    *state.attester_records_mut()? =
-        milhouse::ProgressiveList::try_from_iter(seated.into_iter().map(|validator_index| {
-            AttesterRecord {
-                validator_index,
-                attester_activation_epoch: current_epoch,
-                attester_exit_epoch: spec.far_future_epoch,
-            }
-        }))?;
+    core.sort_unstable();
+    let core = AttestingSetIndices::<E>::new(core).map_err(BeaconStateError::SszTypesError)?;
+    for epoch in [current_epoch, current_epoch.safe_add(1)?] {
+        state.set_attesting_set(AttestingSet {
+            epoch,
+            core: core.clone(),
+            orbit: AttestingSetIndices::<E>::default(),
+            orbit_candidate_count: 0,
+        })?;
+    }
 
     // The caches built so far count every active validator.
     state.drop_all_caches()?;

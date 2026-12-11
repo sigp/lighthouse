@@ -14,7 +14,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ssz::{Decode, DecodeError, Encode, ssz_encode};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{BitVector, FixedVector};
-use std::collections::BTreeMap;
 use superstruct::superstruct;
 use swap_or_not_shuffle::compute_shuffled_index;
 use tracing::instrument;
@@ -29,7 +28,7 @@ use crate::{
         ParticipationFlags, PendingAttestation,
     },
     block::{BeaconBlock, BeaconBlockHeader, SignedBeaconBlockHash},
-    builder::{Builder, BuilderIndex, BuilderPendingPayment, BuilderPendingWithdrawal},
+    builder::{Builder, BuilderIndex, BuilderPendingPayment, BuilderPendingWithdrawal, BuilderPq},
     consolidation::PendingConsolidation,
     core::{ChainSpec, Domain, Epoch, EthSpec, Hash256, RelativeEpoch, RelativeEpochError, Slot},
     deposit::PendingDeposit,
@@ -46,16 +45,18 @@ use crate::{
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
     pq::{
-        AttesterRecord, AttesterRecordMap, AttestingSet, BuilderPqRegistration, ValidatorPqData,
-        ValidatorPqRegistration, ValidatorPreregistration, XmssPublicKey,
+        AttestingSet, AttestingValidators, BuilderPreregistration, ValidatorPreregistration,
+        VrfRoot, XmssPublicKey,
     },
     state::{
-        BlockRootsIter, CommitteeCache, EpochCache, EpochCacheError, ExitCache, HistoricalBatch,
-        HistoricalSummary, PqRegistrationCache, ProgressiveBalancesCache, PubkeyCache,
-        SlashingsCache, get_active_validator_indices,
+        BlockRootsIter, BuildersGloas, BuildersMut, BuildersPq, BuildersRef, CommitteeCache,
+        EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
+        ProgressiveBalancesCache, PubkeyCache, SlashingsCache, ValidatorCow, Validators,
+        ValidatorsGloas, ValidatorsMut, ValidatorsOwned, ValidatorsPq, ValidatorsRef,
+        get_active_validator_indices,
     },
     sync_committee::{SyncCommittee, SyncDuty},
-    validator::Validator,
+    validator::{Validator, ValidatorPq},
     withdrawal::PendingPartialWithdrawal,
 };
 
@@ -76,24 +77,15 @@ const MAX_RANDOM_VALUE: u64 = (1 << 16) - 1;
 // Spec: https://github.com/ethereum/consensus-specs/blob/1937aff86b41b5171a9bc3972515986f1bbbf303/specs/phase0/weak-subjectivity.md?plain=1#L50-L71
 const SAFETY_DECAY: u64 = 10;
 
-pub type Validators<E> =
-    List<Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
 pub type Balances<E> = List<u64, <E as EthSpec>::ValidatorRegistryLimit>;
 
-// Progressive (EIP-7688) variants of the above, used from Gloas onwards.
-pub type ValidatorsGloas = ProgressiveList<Validator, BTreeMap<usize, Validator>>;
+// Progressive (EIP-7688) variant of the above, used from Gloas onwards.
 pub type BalancesGloas = ProgressiveList<u64>;
 
 // Views over list fields that are (fixed-capacity) `List`s pre-Gloas and `ProgressiveList`s
-// from Gloas onwards (EIP-7688).
-pub type ValidatorsRef<'a, E> =
-    AnyListRef<'a, Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
-pub type ValidatorsMut<'a, E> =
-    AnyListMut<'a, Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
+// from Gloas onwards (EIP-7688). The views over the validators are in `state::registry`.
 pub type BalancesRef<'a, E> = AnyListRef<'a, u64, <E as EthSpec>::ValidatorRegistryLimit>;
 pub type BalancesMut<'a, E> = AnyListMut<'a, u64, <E as EthSpec>::ValidatorRegistryLimit>;
-pub type ValidatorsOwned<E> =
-    AnyList<Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
 pub type BalancesOwned<E> = AnyList<u64, <E as EthSpec>::ValidatorRegistryLimit>;
 
 #[derive(Debug, PartialEq, Clone)]
@@ -141,8 +133,11 @@ pub enum BeaconStateError {
         cache_len: usize,
         registry_len: usize,
     },
-    PqRegistrationCacheInconsistent,
-    PqRegistrationCacheIncomplete,
+    /// The state does not hold the attesting set of `epoch`: it holds those of its previous,
+    /// current and next epochs.
+    AttestingSetUnknown {
+        epoch: Epoch,
+    },
     PreviousCommitteeCacheUninitialized,
     CurrentCommitteeCacheUninitialized,
     TotalActiveBalanceCacheUninitialized,
@@ -488,13 +483,16 @@ impl From<BeaconStateHash> for Hash256 {
                 )),
                 num_fields(all()),
             ),
-            // `active_fields(width=50, gaps=(8, 9, 10, 22, 23, 28))`: without the eth1 fields
-            // (8, 9, 10), the sync committees (22, 23) and `deposit_requests_start_index` (28).
+            // `active_fields(width=53, gaps=(8, 9, 10, 22, 23, 28, 46, 47, 50))`: without the
+            // eth1 fields (8, 9, 10), the sync committees (22, 23),
+            // `deposit_requests_start_index` (28) and the EIP-8483 registrations (46, 47).
+            // Position 50 has no field.
             tree_hash(
                 struct_behaviour = "progressive_container",
                 active_fields(
                     1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
-                    1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+                    1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1,
+                    1
                 )
             )
         )
@@ -576,11 +574,13 @@ where
     pub validators: Validators<E>,
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(
-        only(Gloas, Heze, Pq),
-        partial_getter(rename = "validators_progressive")
-    )]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "validators_progressive"))]
     pub validators: ValidatorsGloas,
+    /// The validators of Pq have an XMSS public key and a VRF root.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq), partial_getter(rename = "validators_progressive_pq"))]
+    pub validators: ValidatorsPq,
     #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -806,8 +806,13 @@ where
     // Gloas
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Gloas, Heze, Pq))]
-    pub builders: ProgressiveList<Builder>,
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "builders_progressive"))]
+    pub builders: BuildersGloas,
+    /// The builders of Pq have an XMSS public key.
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq), partial_getter(rename = "builders_progressive_pq"))]
+    pub builders: BuildersPq,
 
     #[metastruct(exclude_from(tree_lists))]
     #[serde(with = "serde_utils::quoted_u64")]
@@ -850,29 +855,29 @@ where
     pub ptc_window: Vector<FixedVector<u64, E::PtcSizePq>, E::PtcWindowLength>,
 
     // Pq
-    /// The XMSS public keys and VRF roots that validators registered (EIP-8483), which every
-    /// validator signature is verified against.
-    #[compare_fields(as_iter)]
-    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Pq))]
-    pub validator_pq_registrations: ProgressiveList<ValidatorPqRegistration>,
-    /// The XMSS public keys that builders registered (EIP-8483).
-    #[compare_fields(as_iter)]
-    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(only(Pq))]
-    pub builder_pq_registrations: ProgressiveList<BuilderPqRegistration>,
     /// The bindings of XMSS public keys to withdrawal credentials and VRF roots that await
     /// their deposits (EIP-8205).
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(only(Pq))]
     pub validator_preregistrations: ProgressiveList<ValidatorPreregistration>,
-    /// One record for each validator that holds a seat in the attesting set, is handing one
-    /// over, or handed one over in the previous epoch.
+    /// The bindings of XMSS public keys to builder withdrawal credentials that await their
+    /// deposits (EIP-8205).
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(only(Pq))]
-    pub attester_records: ProgressiveList<AttesterRecord>,
+    pub builder_preregistrations: ProgressiveList<BuilderPreregistration>,
+    /// The attesting sets of the previous, current and next epochs, each at the position of
+    /// its epoch modulo `ATTESTING_SET_EPOCHS`. See [`BeaconState::get_attesting_set`].
+    #[compare_fields(as_iter)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    #[superstruct(only(Pq))]
+    pub attesting_sets: Vector<AttestingSet<E>, E::AttestingSetEpochs>,
+    /// The entry budget kept for the validators that wait to enter the core.
+    #[superstruct(only(Pq), partial_getter(copy))]
+    #[metastruct(exclude_from(tree_lists))]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub core_entry_balance: u64,
 
     // Caching (not in the spec)
     #[serde(skip_serializing, skip_deserializing)]
@@ -899,13 +904,6 @@ where
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[metastruct(exclude)]
     pub pubkey_cache: PubkeyCache,
-    /// Lookups over the Pq registrations. Empty before Pq.
-    #[serde(skip_serializing, skip_deserializing)]
-    #[ssz(skip_serializing, skip_deserializing)]
-    #[tree_hash(skip_hashing)]
-    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[metastruct(exclude)]
-    pub pq_registration_cache: PqRegistrationCache,
     #[serde(skip_serializing, skip_deserializing)]
     #[ssz(skip_serializing, skip_deserializing)]
     #[tree_hash(skip_hashing)]
@@ -979,14 +977,92 @@ impl<E: EthSpec> BeaconState<E> {
     // Accessors for the dual-representation (EIP-7688) list fields. These intentionally use the
     // same names as the getters superstruct used to generate, so that call sites which only use
     // the API common to `List` and `ProgressiveList` keep working unchanged.
-    impl_any_list_accessors!(
-        validators,
-        validators_mut,
-        ValidatorsRef<'_, E>,
-        ValidatorsMut<'_, E>,
-        basic(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
-        progressive(Gloas, Heze, Pq)
-    );
+    /// The validator registry. Its elements are `Validator`s in every fork, see
+    /// `state::registry`.
+    pub fn validators(&self) -> ValidatorsRef<'_, E> {
+        match self {
+            Self::Base(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Altair(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Bellatrix(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Capella(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Deneb(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Electra(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Fulu(state) => ValidatorsRef::Basic(&state.validators),
+            Self::Gloas(state) => ValidatorsRef::Progressive(&state.validators),
+            Self::Heze(state) => ValidatorsRef::Progressive(&state.validators),
+            Self::Pq(state) => ValidatorsRef::ProgressivePq(&state.validators),
+        }
+    }
+
+    pub fn validators_mut(&mut self) -> ValidatorsMut<'_, E> {
+        match self {
+            Self::Base(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Altair(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Bellatrix(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Capella(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Deneb(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Electra(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Fulu(state) => ValidatorsMut::Basic(&mut state.validators),
+            Self::Gloas(state) => ValidatorsMut::Progressive(&mut state.validators),
+            Self::Heze(state) => ValidatorsMut::Progressive(&mut state.validators),
+            Self::Pq(state) => ValidatorsMut::ProgressivePq(&mut state.validators),
+        }
+    }
+
+    /// The builder registry. Its elements are `Builder`s in every fork that has it, see
+    /// `state::registry`.
+    pub fn builders(&self) -> Result<BuildersRef<'_>, BeaconStateError> {
+        match self {
+            Self::Gloas(state) => Ok(BuildersRef::Progressive(&state.builders)),
+            Self::Heze(state) => Ok(BuildersRef::Progressive(&state.builders)),
+            Self::Pq(state) => Ok(BuildersRef::ProgressivePq(&state.builders)),
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    pub fn builders_mut(&mut self) -> Result<BuildersMut<'_>, BeaconStateError> {
+        match self {
+            Self::Gloas(state) => Ok(BuildersMut::Progressive(&mut state.builders)),
+            Self::Heze(state) => Ok(BuildersMut::Progressive(&mut state.builders)),
+            Self::Pq(state) => Ok(BuildersMut::ProgressivePq(&mut state.builders)),
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    /// Replace the builder registry, preserving the fork-appropriate representation.
+    pub fn set_builders_from_iter(
+        &mut self,
+        iter: impl IntoIterator<Item = Builder>,
+    ) -> Result<(), BeaconStateError> {
+        match self {
+            Self::Gloas(state) => state.builders = ProgressiveList::try_from_iter(iter)?,
+            Self::Heze(state) => state.builders = ProgressiveList::try_from_iter(iter)?,
+            Self::Pq(state) => {
+                state.builders =
+                    ProgressiveList::try_from_iter(iter.into_iter().map(BuilderPq::from))?
+            }
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => return Err(BeaconStateError::IncorrectStateVariant),
+        }
+        Ok(())
+    }
 
     impl_any_list_accessors!(
         balances,
@@ -1113,7 +1189,6 @@ impl<E: EthSpec> BeaconState<E> {
                 default_committee_cache,
             ],
             pubkey_cache: PubkeyCache::default(),
-            pq_registration_cache: PqRegistrationCache::default(),
             exit_cache: ExitCache::default(),
             slashings_cache: SlashingsCache::default(),
             epoch_cache: EpochCache::default(),
@@ -1244,8 +1319,8 @@ impl<E: EthSpec> BeaconState<E> {
 
     /// Returns the active validator indices for the given epoch.
     ///
-    /// From Pq on these are the validators of the attesting set, see
-    /// [`Self::get_attesting_validator_indices`].
+    /// From Pq on these are the validators of the attesting set of `epoch`, see
+    /// [`Self::get_active_validator_indices_unchecked`].
     ///
     /// Does not utilize the cache, performs a full iteration over the validator registry.
     pub fn get_active_validator_indices(
@@ -1261,54 +1336,114 @@ impl<E: EthSpec> BeaconState<E> {
     }
 
     /// The spec's `get_active_validator_indices`, without a bound on `epoch`: the validators
-    /// that committees and every total of active stake count, in the order of their indices.
+    /// that attest at `epoch`, which committees and every total of attesting stake count, in
+    /// the order of their indices.
     ///
-    /// Before Pq these are the validators that are active at `epoch`. From Pq on they are those
-    /// of the attesting set, and a validator that is active outside of it is in the reserve.
+    /// Before Pq these are the validators that are active at `epoch`. From Pq on they are the
+    /// core and the orbit of the attesting set of `epoch`, which the state holds for its
+    /// previous, current and next epochs only; a validator can be active without attesting.
     pub fn get_active_validator_indices_unchecked(
         &self,
         epoch: Epoch,
     ) -> Result<Vec<usize>, BeaconStateError> {
         if self.fork_name_unchecked().pq_enabled() {
-            self.get_attesting_validator_indices(epoch)
+            Ok(self.get_attesting_set(epoch)?.validator_indices())
         } else {
             Ok(get_active_validator_indices(self.validators(), epoch))
         }
     }
 
-    /// The attester records of a Pq state by validator index.
-    pub fn attester_record_map(&self) -> Result<AttesterRecordMap, BeaconStateError> {
-        Ok(AttesterRecordMap::new(self.attester_records()?.iter()))
+    /// The attesting set of `epoch` (the spec's `get_attesting_set`).
+    ///
+    /// A Pq state holds the sets of its previous, current and next epochs, each at the
+    /// position of its epoch modulo `ATTESTING_SET_EPOCHS`. Fails with `AttestingSetUnknown`
+    /// for any other epoch, and with `IncorrectStateVariant` before Pq.
+    pub fn get_attesting_set(&self, epoch: Epoch) -> Result<&AttestingSet<E>, BeaconStateError> {
+        let attesting_sets = self.attesting_sets()?;
+        let position = epoch.as_usize().safe_rem(attesting_sets.len())?;
+        attesting_sets
+            .get(position)
+            .filter(|attesting_set| attesting_set.epoch == epoch)
+            .ok_or(BeaconStateError::AttestingSetUnknown { epoch })
     }
 
-    /// The test for the validators that votes and totals of active stake count: the active
-    /// validators before Pq, those of the attesting set from Pq on.
-    pub fn attesting_set(&self) -> Result<AttestingSet, BeaconStateError> {
-        if self.fork_name_unchecked().pq_enabled() {
-            Ok(AttestingSet::Records(self.attester_record_map()?))
-        } else {
-            Ok(AttestingSet::Active)
-        }
+    /// Stores `attesting_set` as the set of its epoch: at the position of that epoch modulo
+    /// `ATTESTING_SET_EPOCHS`, in place of the set of an earlier epoch.
+    pub fn set_attesting_set(
+        &mut self,
+        attesting_set: AttestingSet<E>,
+    ) -> Result<(), BeaconStateError> {
+        let epoch = attesting_set.epoch;
+        let attesting_sets = self.attesting_sets_mut()?;
+        let position = epoch.as_usize().safe_rem(attesting_sets.len())?;
+        *attesting_sets
+            .get_mut(position)
+            .ok_or(BeaconStateError::AttestingSetUnknown { epoch })? = attesting_set;
+        Ok(())
     }
 
-    /// The validators of the attesting set at `epoch`, in the order of their indices: those
-    /// with an attester record that covers `epoch` that are active then.
-    pub fn get_attesting_validator_indices(
+    /// The test for the validators that attest at `epoch`: the validators that are active then
+    /// before Pq, those of the attesting set of `epoch` from Pq on (the membership test of the
+    /// spec's `get_active_validator_indices`).
+    ///
+    /// From Pq on this fails for an epoch whose attesting set the state does not hold, see
+    /// [`Self::get_attesting_set`].
+    pub fn attesting_validators(
         &self,
         epoch: Epoch,
-    ) -> Result<Vec<usize>, BeaconStateError> {
-        let attester_records = self.attester_record_map()?;
-        let mut indices = Vec::new();
-        for record in self.attester_records()?.iter() {
-            let validator_index = record.validator_index as usize;
-            let validator = self.get_validator(validator_index)?;
-            if attester_records.is_attesting_validator(record.validator_index, validator, epoch) {
-                indices.push(validator_index);
+    ) -> Result<AttestingValidators<'_, E>, BeaconStateError> {
+        if self.fork_name_unchecked().pq_enabled() {
+            Ok(AttestingValidators::Set(self.get_attesting_set(epoch)?))
+        } else {
+            Ok(AttestingValidators::Active(epoch))
+        }
+    }
+
+    /// The validators that can be in the attesting set at `epoch`, and that the proposers of
+    /// `epoch` are drawn from in Pq (the spec's `get_attesting_candidates`): those that are
+    /// active at `epoch` and not slashed, in the order of their indices.
+    pub fn get_attesting_candidates(&self, epoch: Epoch) -> Vec<usize> {
+        self.validators()
+            .iter()
+            .enumerate()
+            .filter(|(_, validator)| validator.is_active_at(epoch) && !validator.slashed)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The combined effective balance of every validator that is active at the current epoch,
+    /// those outside the attesting set included (the spec's `get_total_active_stake`).
+    ///
+    /// Returns minimum `EFFECTIVE_BALANCE_INCREMENT`, to avoid div by 0. Iterates over the
+    /// validator registry.
+    pub fn get_total_active_stake(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
+        let current_epoch = self.current_epoch();
+        let mut total_active_stake = 0u64;
+        for validator in self.validators() {
+            if validator.is_active_at(current_epoch) {
+                total_active_stake.safe_add_assign(validator.effective_balance)?;
             }
         }
-        indices.sort_unstable();
-        indices.dedup();
-        Ok(indices)
+        Ok(std::cmp::max(
+            total_active_stake,
+            spec.effective_balance_increment,
+        ))
+    }
+
+    /// The combined effective balance of the core of the current epoch (the spec's
+    /// `get_total_core_balance`).
+    ///
+    /// Returns minimum `EFFECTIVE_BALANCE_INCREMENT`, to avoid div by 0.
+    pub fn get_total_core_balance(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
+        let mut total_core_balance = 0u64;
+        for validator_index in self.get_attesting_set(self.current_epoch())?.core.iter() {
+            total_core_balance
+                .safe_add_assign(self.get_effective_balance(*validator_index as usize)?)?;
+        }
+        Ok(std::cmp::max(
+            total_core_balance,
+            spec.effective_balance_increment,
+        ))
     }
 
     /// Return the cached active validator indices at some epoch.
@@ -1801,11 +1936,8 @@ impl<E: EthSpec> BeaconState<E> {
         self.compute_proposer_indices(epoch, preimage.as_slice(), &indices, spec)
     }
 
-    /// The validators that proposers of `epoch` are drawn from in Pq: the active validators
-    /// that registered an XMSS key, in the attesting set or in the reserve, that are not
-    /// slashed and whose eligibility epoch is finalized.
-    ///
-    /// Requires the Pq registration cache.
+    /// The validators that proposers of `epoch` are drawn from in Pq: the attesting candidates
+    /// of `epoch`, in or out of its attesting set.
     fn get_proposer_candidate_indices_pq(
         &self,
         epoch: Epoch,
@@ -1814,20 +1946,7 @@ impl<E: EthSpec> BeaconState<E> {
         if epoch >= self.compute_activation_exit_epoch(self.current_epoch(), spec)? {
             return Err(BeaconStateError::EpochOutOfBounds);
         }
-        let registrations = self.pq_registration_cache_checked()?;
-        let finalized_epoch = self.finalized_checkpoint().epoch;
-        Ok(self
-            .validators()
-            .iter()
-            .enumerate()
-            .filter(|(index, validator)| {
-                validator.is_active_at(epoch)
-                    && registrations.is_registered_validator(*index as u64)
-                    && !validator.slashed
-                    && validator.activation_eligibility_epoch <= finalized_epoch
-            })
-            .map(|(index, _)| index)
-            .collect())
+        Ok(self.get_attesting_candidates(epoch))
     }
 
     /// Compute the seed to use for the beacon proposer selection at the given `slot`.
@@ -2239,8 +2358,11 @@ impl<E: EthSpec> BeaconState<E> {
     ) {
         macro_rules! validators_and_balances {
             ($state:expr, $list_variant:ident) => {
+                validators_and_balances!($state, $list_variant, $list_variant)
+            };
+            ($state:expr, $validators_variant:ident, $list_variant:ident) => {
                 (
-                    AnyListMut::$list_variant(&mut $state.validators),
+                    ValidatorsMut::$validators_variant(&mut $state.validators),
                     AnyListMut::$list_variant(&mut $state.balances),
                     &mut $state.progressive_balances_cache,
                 )
@@ -2257,7 +2379,7 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Fulu(state) => validators_and_balances!(state, Basic),
             Self::Gloas(state) => validators_and_balances!(state, Progressive),
             Self::Heze(state) => validators_and_balances!(state, Progressive),
-            Self::Pq(state) => validators_and_balances!(state, Progressive),
+            Self::Pq(state) => validators_and_balances!(state, ProgressivePq, Progressive),
         }
     }
 
@@ -2279,8 +2401,11 @@ impl<E: EthSpec> BeaconState<E> {
     > {
         macro_rules! mutable_validator_fields {
             ($state:expr, $list_variant:ident) => {
+                mutable_validator_fields!($state, $list_variant, $list_variant)
+            };
+            ($state:expr, $validators_variant:ident, $list_variant:ident) => {
                 Ok((
-                    AnyListMut::$list_variant(&mut $state.validators),
+                    ValidatorsMut::$validators_variant(&mut $state.validators),
                     AnyListMut::$list_variant(&mut $state.balances),
                     AnyListRef::$list_variant(&$state.previous_epoch_participation),
                     AnyListRef::$list_variant(&$state.current_epoch_participation),
@@ -2302,7 +2427,9 @@ impl<E: EthSpec> BeaconState<E> {
             BeaconState::Fulu(state) => mutable_validator_fields!(state, Basic),
             BeaconState::Gloas(state) => mutable_validator_fields!(state, Progressive),
             BeaconState::Heze(state) => mutable_validator_fields!(state, Progressive),
-            BeaconState::Pq(state) => mutable_validator_fields!(state, Progressive),
+            BeaconState::Pq(state) => {
+                mutable_validator_fields!(state, ProgressivePq, Progressive)
+            }
         }
     }
 
@@ -2331,7 +2458,10 @@ impl<E: EthSpec> BeaconState<E> {
             Self::Fulu(state) => state.validators = List::try_from_iter(iter)?,
             Self::Gloas(state) => state.validators = ProgressiveList::try_from_iter(iter)?,
             Self::Heze(state) => state.validators = ProgressiveList::try_from_iter(iter)?,
-            Self::Pq(state) => state.validators = ProgressiveList::try_from_iter(iter)?,
+            Self::Pq(state) => {
+                state.validators =
+                    ProgressiveList::try_from_iter(iter.into_iter().map(ValidatorPq::from))?
+            }
         }
         Ok(())
     }
@@ -2634,7 +2764,7 @@ impl<E: EthSpec> BeaconState<E> {
             slot.epoch(E::slots_per_epoch()),
             spec,
         )?;
-        let builders = self.builders_mut()?;
+        let mut builders = self.builders_mut()?;
 
         if builder_index == builders.len() as u64 {
             builders.push(builder)?;
@@ -2664,7 +2794,7 @@ impl<E: EthSpec> BeaconState<E> {
     pub fn get_validator_cow(
         &mut self,
         validator_index: usize,
-    ) -> Result<milhouse::Cow<'_, Validator>, BeaconStateError> {
+    ) -> Result<ValidatorCow<'_>, BeaconStateError> {
         self.validators_mut()
             .into_get_cow(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))
@@ -2795,8 +2925,9 @@ impl<E: EthSpec> BeaconState<E> {
         let mut total_active_balance = 0;
 
         if self.fork_name_unchecked().pq_enabled() {
-            // From Pq on the total active balance is that of the attesting set.
-            for validator_index in self.get_attesting_validator_indices(current_epoch)? {
+            // From Pq on the total active balance is that of the attesting set of the epoch,
+            // its core and its orbit.
+            for validator_index in self.get_active_validator_indices_unchecked(current_epoch)? {
                 total_active_balance
                     .safe_add_assign(self.get_validator(validator_index)?.effective_balance)?;
             }
@@ -2902,7 +3033,6 @@ impl<E: EthSpec> BeaconState<E> {
     pub fn build_caches(&mut self, spec: &ChainSpec) -> Result<(), BeaconStateError> {
         self.build_all_committee_caches(spec)?;
         self.update_pubkey_cache()?;
-        self.update_pq_registration_cache()?;
         self.build_exit_cache(spec)?;
         self.build_slashings_cache()?;
 
@@ -2949,7 +3079,6 @@ impl<E: EthSpec> BeaconState<E> {
         self.drop_committee_cache(RelativeEpoch::Current)?;
         self.drop_committee_cache(RelativeEpoch::Next)?;
         self.drop_pubkey_cache();
-        *self.pq_registration_cache_mut() = PqRegistrationCache::default();
         self.drop_progressive_balances_cache();
         *self.exit_cache_mut() = ExitCache::default();
         *self.slashings_cache_mut() = SlashingsCache::default();
@@ -3144,211 +3273,42 @@ impl<E: EthSpec> BeaconState<E> {
         *self.pubkey_cache_mut() = PubkeyCache::default()
     }
 
-    /// Updates the Pq registration cache, if required: adds the registrations of the state that
-    /// are not in the cache yet. Does nothing before Pq.
-    ///
-    /// Registrations are only appended in Pq. A cache that holds more registrations than the
-    /// state is rebuilt.
-    #[instrument(skip_all, level = "debug")]
-    pub fn update_pq_registration_cache(&mut self) -> Result<(), BeaconStateError> {
-        let BeaconState::Pq(state) = self else {
-            return Ok(());
-        };
-        let mut cache = mem::take(&mut state.pq_registration_cache);
-        if cache.validator_len() > state.validator_pq_registrations.len()
-            || cache.builder_len() > state.builder_pq_registrations.len()
-        {
-            cache = PqRegistrationCache::default();
-        }
-
-        let start = cache.validator_len();
-        for (i, registration) in state
-            .validator_pq_registrations
-            .iter_from(start)?
-            .enumerate()
-        {
-            if !cache.insert_validator(start.safe_add(i)?, registration) {
-                return Err(BeaconStateError::PqRegistrationCacheInconsistent);
-            }
-        }
-        let start = cache.builder_len();
-        for (i, registration) in state.builder_pq_registrations.iter_from(start)?.enumerate() {
-            if !cache.insert_builder(start.safe_add(i)?, registration) {
-                return Err(BeaconStateError::PqRegistrationCacheInconsistent);
-            }
-        }
-        state.pq_registration_cache = cache;
-
-        Ok(())
-    }
-
-    /// The Pq registration cache, if it holds every registration of the state.
-    ///
-    /// Call [`Self::update_pq_registration_cache`] first.
-    pub fn pq_registration_cache_checked(&self) -> Result<&PqRegistrationCache, BeaconStateError> {
-        let cache = self.pq_registration_cache();
-        if cache.validator_len() == self.validator_pq_registrations()?.len()
-            && cache.builder_len() == self.builder_pq_registrations()?.len()
-        {
-            Ok(cache)
-        } else {
-            Err(BeaconStateError::PqRegistrationCacheIncomplete)
-        }
-    }
-
-    /// The XMSS public key that the validator at `validator_index` registered (the spec's
-    /// `get_validator_xmss_pubkey`).
-    ///
-    /// A validator that did not register gets the zero key, which no signature verifies
-    /// against.
-    ///
-    /// Reads the Pq registration cache if it is up to date, and scans the registrations of the
-    /// state otherwise, so that a state behind a shared reference can still be read.
+    /// The XMSS public key of the validator at `validator_index`, which its signatures are
+    /// verified against: the key of its record in the registry of a Pq state.
     pub fn get_validator_xmss_pubkey(
         &self,
         validator_index: usize,
     ) -> Result<XmssPublicKey, BeaconStateError> {
-        let xmss_pubkey = match self.pq_registration_cache_checked() {
-            Ok(cache) => cache.validator_xmss_pubkey(validator_index as u64),
-            Err(_) => self
-                .scan_validator_pq_registration(validator_index)?
-                .and_then(ValidatorPqRegistration::xmss_pubkey),
-        };
-        Ok(xmss_pubkey.unwrap_or_else(XmssPublicKey::empty))
+        Ok(self.get_pq_validator(validator_index)?.xmss_pubkey())
     }
 
-    /// The first registration of the validator at `validator_index` in the list of the state,
-    /// as the spec finds it. The slow path of the accessors that read the Pq registration cache.
-    fn scan_validator_pq_registration(
-        &self,
-        validator_index: usize,
-    ) -> Result<Option<&ValidatorPqRegistration>, BeaconStateError> {
-        Ok(self
-            .validator_pq_registrations()?
-            .iter()
-            .find(|registration| registration.validator_index == validator_index as u64))
-    }
-
-    /// The VRF root that the validator at `validator_index` registered (the spec's
-    /// `get_validator_vrf_root`).
-    ///
-    /// A validator that did not register gets the zero root, which no proof verifies against.
-    /// Scans the registrations of the state if the Pq registration cache is not up to date.
+    /// The VRF root of the validator at `validator_index`, which its RANDAO reveals are proofs
+    /// against: that of its record in the registry of a Pq state.
     pub fn get_validator_vrf_root(
         &self,
         validator_index: usize,
-    ) -> Result<Hash256, BeaconStateError> {
-        let vrf_root = match self.pq_registration_cache_checked() {
-            Ok(cache) => cache.validator_vrf_root(validator_index as u64),
-            Err(_) => self
-                .scan_validator_pq_registration(validator_index)?
-                .and_then(ValidatorPqRegistration::vrf_root),
-        };
-        Ok(vrf_root.unwrap_or_default())
+    ) -> Result<VrfRoot, BeaconStateError> {
+        Ok(self.get_pq_validator(validator_index)?.vrf_root)
     }
 
-    /// Whether the validator at `validator_index` has an XMSS key (the spec's
-    /// `is_registered_validator`). Scans the registrations of the state if the Pq registration
-    /// cache is not up to date.
-    pub fn is_registered_validator(
-        &self,
-        validator_index: usize,
-    ) -> Result<bool, BeaconStateError> {
-        match self.pq_registration_cache_checked() {
-            Ok(cache) => Ok(cache.is_registered_validator(validator_index as u64)),
-            Err(_) => Ok(self
-                .scan_validator_pq_registration(validator_index)?
-                .is_some()),
-        }
+    /// The validator at `validator_index` of a Pq state.
+    fn get_pq_validator(&self, validator_index: usize) -> Result<&Validator, BeaconStateError> {
+        self.validators_progressive_pq()?
+            .get(validator_index)
+            .map(|validator| &**validator)
+            .ok_or(BeaconStateError::UnknownValidator(validator_index))
     }
 
-    /// The XMSS public key that the builder at `builder_index` registered (the spec's
-    /// `get_builder_xmss_pubkey`).
-    ///
-    /// A builder that did not register gets the zero key, which no signature verifies against.
-    /// Scans the registrations of the state if the Pq registration cache is not up to date.
+    /// The XMSS public key of the builder at `builder_index`, which its signatures are
+    /// verified against: the key of its record in the registry of a Pq state.
     pub fn get_builder_xmss_pubkey(
         &self,
         builder_index: BuilderIndex,
     ) -> Result<XmssPublicKey, BeaconStateError> {
-        let builder_pubkey = self.get_builder(builder_index)?.pubkey;
-        let xmss_pubkey = match self.pq_registration_cache_checked() {
-            Ok(cache) => cache.builder_xmss_pubkey(&builder_pubkey),
-            Err(_) => self
-                .builder_pq_registrations()?
-                .iter()
-                .find(|registration| registration.builder_pubkey == builder_pubkey)
-                .map(BuilderPqRegistration::xmss_pubkey),
-        };
-        Ok(xmss_pubkey.unwrap_or_else(XmssPublicKey::empty))
-    }
-
-    /// Appends a registration of `pq_data` for the validator at `validator_index`, keeping the
-    /// Pq registration cache up to date if it was.
-    pub fn add_validator_pq_registration(
-        &mut self,
-        validator_index: usize,
-        pq_data: ValidatorPqData,
-    ) -> Result<(), BeaconStateError> {
-        let BeaconState::Pq(state) = self else {
-            return Err(BeaconStateError::IncorrectStateVariant);
-        };
-        let position = state.validator_pq_registrations.len();
-        let registration = ValidatorPqRegistration {
-            validator_index: validator_index as u64,
-            pq_data,
-        };
-        if state.pq_registration_cache.validator_len() == position
-            && !state
-                .pq_registration_cache
-                .insert_validator(position, &registration)
-        {
-            return Err(BeaconStateError::PqRegistrationCacheInconsistent);
-        }
-        state.validator_pq_registrations.push(registration)?;
-        Ok(())
-    }
-
-    /// The effective balance that the validator at `validator_index` has once it takes a seat
-    /// in the attesting set (the spec's `get_seat_effective_balance`): the larger of its
-    /// effective balance and the one its balance gives, without hysteresis.
-    pub fn get_seat_effective_balance(
-        &self,
-        validator_index: usize,
-        spec: &ChainSpec,
-    ) -> Result<u64, BeaconStateError> {
-        let validator = self.get_validator(validator_index)?;
-        let balance = self.get_balance(validator_index)?;
-        let balance_increments =
-            balance.safe_sub(balance.safe_rem(spec.effective_balance_increment)?)?;
-        Ok(std::cmp::max(
-            validator.effective_balance,
-            std::cmp::min(
-                balance_increments,
-                validator.get_max_effective_balance(spec, self.fork_name_unchecked()),
-            ),
-        ))
-    }
-
-    /// The largest effective balance that the validator at `validator_index` can have, above
-    /// which the sweep withdraws its balance (the spec's `get_effective_balance_cap`).
-    ///
-    /// The effective balance of an active validator without a seat can fall but not rise.
-    pub fn get_effective_balance_cap(
-        &self,
-        validator_index: usize,
-        attester_records: &AttesterRecordMap,
-        spec: &ChainSpec,
-    ) -> Result<u64, BeaconStateError> {
-        let validator = self.get_validator(validator_index)?;
-        let current_epoch = self.current_epoch();
-        if validator.is_active_at(current_epoch)
-            && !attester_records.has_seat(validator_index as u64, validator, current_epoch)
-        {
-            Ok(validator.effective_balance)
-        } else {
-            Ok(validator.get_max_effective_balance(spec, self.fork_name_unchecked()))
-        }
+        self.builders_progressive_pq()?
+            .get(builder_index as usize)
+            .map(|builder| builder.xmss_pubkey())
+            .ok_or(BeaconStateError::UnknownBuilder(builder_index))
     }
 
     pub fn has_pending_mutations(&self) -> bool {
@@ -4215,15 +4175,15 @@ impl<E: EthSpec> ForkVersionDecode for BeaconState<E> {
 /// Must match the `active_fields` attribute on the Gloas and Heze variants.
 pub const BEACON_STATE_ACTIVE_FIELDS: [bool; 46] = [true; 46];
 
-/// The `active_fields` of the Pq `BeaconState`: `active_fields(width=50, gaps=(8, 9, 10, 22, 23,
-/// 28))`.
+/// The `active_fields` of the Pq `BeaconState`: `active_fields(width=53, gaps=(8, 9, 10, 22, 23,
+/// 28, 46, 47, 50))`.
 ///
 /// Must match the `active_fields` attribute on the Pq variant.
-pub const BEACON_STATE_ACTIVE_FIELDS_PQ: [bool; 50] = [
+pub const BEACON_STATE_ACTIVE_FIELDS_PQ: [bool; 53] = [
     true, true, true, true, true, true, true, true, false, false, false, true, true, true, true,
     true, true, true, true, true, true, true, false, false, true, true, true, true, false, true,
     true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-    true, true, true, true,
+    false, false, true, true, false, true, true,
 ];
 
 impl<E: EthSpec> BeaconState<E> {
@@ -4595,7 +4555,8 @@ mod progressive_container_tests {
             .filter(|(_, active)| !**active)
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(gaps, [8, 9, 10, 22, 23, 28]);
+        assert_eq!(gaps, [8, 9, 10, 22, 23, 28, 46, 47, 50]);
+        assert_eq!(BEACON_STATE_ACTIVE_FIELDS_PQ.len(), 53);
     }
 }
 

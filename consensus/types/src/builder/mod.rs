@@ -6,7 +6,7 @@ mod builder_pending_payment;
 mod builder_pending_withdrawal;
 mod proposer_preferences;
 
-pub use builder::{Builder, BuilderIndex};
+pub use builder::{Builder, BuilderIndex, BuilderPq};
 pub use builder_bid::{
     BuilderBid, BuilderBidBellatrix, BuilderBidCapella, BuilderBidDeneb, BuilderBidElectra,
     BuilderBidFulu, SignedBuilderBid,

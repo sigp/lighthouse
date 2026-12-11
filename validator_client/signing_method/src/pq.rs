@@ -9,9 +9,12 @@ use crate::Error;
 use bls::PublicKeyBytes;
 use eth2_keystore::{PqAccountPath, PqAccountSeed, PqError, PqKeystore, PqRole};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::sync::OnceLock;
-use types::consts::pq::XMSS_RESERVED_LEAVES;
-use types::{Hash256, Slot, VrfProof, VrfTree, XmssPublicKey, XmssSignature, xmss_deposit_pubkey};
+use types::{
+    Hash256, Slot, VrfProof, VrfRoot, VrfTree, XmssPublicKey, XmssSignature, xmss_deposit_pubkey,
+    xmss_sign,
+};
 use xmss::{LeafIndex, XmssSecretKey};
 use zeroize::Zeroizing;
 
@@ -120,11 +123,8 @@ impl PqValidatorIdentity {
         self.path.map(|path| path.account())
     }
 
-    /// The public key that names, in the validator registry, a validator that deposited with
-    /// this XMSS key: `XMSS_DEPOSIT_PREFIX` followed by the key.
-    ///
-    /// A validator that registered the key before the Pq fork (EIP-8483) keeps its BLS public
-    /// key as its name instead, which no keystore records.
+    /// The public key that names the validator with this XMSS key in the validator registry,
+    /// its deposits and its requests: `XMSS_DEPOSIT_PREFIX` followed by the key.
     pub fn deposit_pubkey(&self) -> PublicKeyBytes {
         xmss_deposit_pubkey(&self.xmss_public_key)
     }
@@ -164,20 +164,22 @@ impl PqValidatorIdentity {
 /// The VRF tree of a validator with its root, which is computed once.
 struct ExpandedVrf {
     tree: VrfTree,
-    root: Hash256,
+    root: VrfRoot,
 }
 
 /// The post-quantum signer of a validator: its leanXMSS key and its VRF tree.
 ///
-/// Both are expanded from their seeds on first use and kept. Expanding the XMSS key takes about
-/// a second, a signature in a range of `2^16` leaves that the key has not prepared takes as
-/// long, and deriving the VRF tree takes about `3 * 2^vrf_tree_depth` hashes. Every method
-/// documented as blocking must therefore run off the async executor.
+/// Both are expanded from their seeds on first use and kept. Expanding the XMSS key hashes every
+/// one-time key of its leaves, about a second for `2^16` of them, a signature takes tens of
+/// milliseconds, and deriving the VRF tree takes about `2 * 2^vrf_tree_depth` hashes. Every
+/// method documented as blocking must therefore run off the async executor.
 ///
 /// The signer does not track the leaves it signed at: see [`Self::sign`].
 pub struct PqSigner {
     identity: PqValidatorIdentity,
     seeds: PqSeeds,
+    /// The leaves that the XMSS key is generated over. Its public key depends on them.
+    xmss_leaves: RangeInclusive<LeafIndex>,
     vrf_tree_depth: usize,
     xmss: OnceLock<XmssSecretKey>,
     vrf: OnceLock<ExpandedVrf>,
@@ -186,13 +188,21 @@ pub struct PqSigner {
 impl PqSigner {
     /// The signer for the seeds of a keystore that claims `identity`. Nothing is expanded.
     ///
-    /// `vrf_tree_depth` is the depth of the populated part of the VRF tree whose root the
-    /// validator registered, see `VrfTree`. A tree of another depth has another root, so its
-    /// proofs do not verify.
-    pub fn new(identity: PqValidatorIdentity, seeds: PqSeeds, vrf_tree_depth: usize) -> Self {
+    /// `xmss_leaves` are the leaves of the XMSS key whose public key the validator is known
+    /// by: the key of the same seed over other leaves has another public key, which is not the
+    /// one that `identity` claims. `vrf_tree_depth` is the depth of the populated part of the
+    /// VRF tree whose root the validator is known by, see `VrfTree`. A tree of another depth
+    /// has another root, so its proofs do not verify.
+    pub fn new(
+        identity: PqValidatorIdentity,
+        seeds: PqSeeds,
+        xmss_leaves: RangeInclusive<LeafIndex>,
+        vrf_tree_depth: usize,
+    ) -> Self {
         Self {
             identity,
             seeds,
+            xmss_leaves,
             vrf_tree_depth,
             xmss: OnceLock::new(),
             vrf: OnceLock::new(),
@@ -200,18 +210,25 @@ impl PqSigner {
     }
 
     /// The signer for seeds that come without a claimed identity, such as those of an interop
-    /// validator. Its identity is the public key of the XMSS key, which is expanded here.
+    /// validator. Its identity is the public key of the XMSS key over `xmss_leaves`, which is
+    /// expanded here.
     ///
     /// Blocking.
-    pub fn from_seeds(seeds: PqSeeds, vrf_tree_depth: usize) -> Self {
-        let xmss_key = XmssSecretKey::from_seed(seeds.xmss_seed());
-        Self {
+    pub fn from_seeds(
+        seeds: PqSeeds,
+        xmss_leaves: RangeInclusive<LeafIndex>,
+        vrf_tree_depth: usize,
+    ) -> Result<Self, Error> {
+        let xmss_key = XmssSecretKey::from_seed_pruned(seeds.xmss_seed(), xmss_leaves.clone())
+            .map_err(Error::Xmss)?;
+        Ok(Self {
             identity: PqValidatorIdentity::new(xmss_key.public_key(), None),
             seeds,
+            xmss_leaves,
             vrf_tree_depth,
             xmss: OnceLock::from(xmss_key),
             vrf: OnceLock::new(),
-        }
+        })
     }
 
     pub fn identity(&self) -> &PqValidatorIdentity {
@@ -224,9 +241,14 @@ impl PqSigner {
         self.identity.xmss_public_key()
     }
 
-    /// The seed of the XMSS key, for a caller that keeps a cache of the key's trees.
+    /// The seed of the XMSS key.
     pub fn xmss_seed(&self) -> &[u8; 32] {
         self.seeds.xmss_seed()
+    }
+
+    /// The leaves that the XMSS key signs at.
+    pub fn xmss_leaves(&self) -> RangeInclusive<LeafIndex> {
+        self.xmss_leaves.clone()
     }
 
     /// The XMSS key, if it is expanded and its public key is the one the signer claims.
@@ -238,28 +260,29 @@ impl PqSigner {
             .filter(|xmss_key| xmss_key.public_key() == self.identity.xmss_public_key())
     }
 
-    /// The XMSS key, which `load` expands from the XMSS seed if it is not expanded yet.
+    /// The XMSS key, which is expanded from its seed over its leaves if it is not expanded
+    /// yet.
     ///
     /// Returns an error if the public key of the key is not the one the signer claims. That
     /// error is permanent: the key stays in place, so such a signer never signs.
     ///
     /// Blocking.
-    pub fn xmss_key_with(
-        &self,
-        load: impl FnOnce(&[u8; 32]) -> XmssSecretKey,
-    ) -> Result<&XmssSecretKey, Error> {
-        let xmss_key = self.xmss.get_or_init(|| load(self.seeds.xmss_seed()));
+    pub fn xmss_key(&self) -> Result<&XmssSecretKey, Error> {
+        let xmss_key = match self.xmss.get() {
+            Some(xmss_key) => xmss_key,
+            None => {
+                let xmss_key = XmssSecretKey::from_seed_pruned(
+                    self.seeds.xmss_seed(),
+                    self.xmss_leaves.clone(),
+                )
+                .map_err(Error::Xmss)?;
+                self.xmss.get_or_init(|| xmss_key)
+            }
+        };
         self.identity
             .check_derived_public_key(xmss_key.public_key())
             .map_err(Error::PqIdentity)?;
         Ok(xmss_key)
-    }
-
-    /// As [`Self::xmss_key_with`], expanding the key from its seed alone.
-    ///
-    /// Blocking.
-    pub fn xmss_key(&self) -> Result<&XmssSecretKey, Error> {
-        self.xmss_key_with(XmssSecretKey::from_seed)
     }
 
     /// Sign `signing_root`, a message that the beacon chain verifies, at `leaf_index`.
@@ -270,8 +293,7 @@ impl PqSigner {
     /// for another message. Signing is deterministic, so signing the same message at its leaf
     /// again gives the same signature.
     ///
-    /// Returns an error for a leaf below `XMSS_RESERVED_LEAVES`. Those leaves sign the messages
-    /// that system contracts verify, and the beacon chain accepts no signature at them.
+    /// Returns an error for a leaf that is not one of the leaves of the key.
     ///
     /// Blocking.
     pub fn sign(
@@ -279,12 +301,7 @@ impl PqSigner {
         signing_root: Hash256,
         leaf_index: LeafIndex,
     ) -> Result<XmssSignature, Error> {
-        if u64::from(leaf_index) < XMSS_RESERVED_LEAVES {
-            return Err(Error::ReservedXmssLeaf(leaf_index));
-        }
-        self.xmss_key()?
-            .sign(&signing_root.0, leaf_index)
-            .map_err(Error::Xmss)
+        xmss_sign(self.xmss_key()?, signing_root, leaf_index).map_err(Error::Xmss)
     }
 
     /// Whether the VRF tree is derived, so that [`Self::vrf_root`] and [`Self::vrf_proof`] do
@@ -301,11 +318,11 @@ impl PqSigner {
         })
     }
 
-    /// The root of the VRF tree, which must be the VRF root that the validator registered.
+    /// The root of the VRF tree, which must be the VRF root of the validator in the registry.
     ///
     /// Blocking if the tree is not derived yet. The derivation is spread over the rayon pool
     /// that the caller runs in.
-    pub fn vrf_root(&self) -> Hash256 {
+    pub fn vrf_root(&self) -> VrfRoot {
         self.vrf().root
     }
 
@@ -328,6 +345,7 @@ impl fmt::Debug for PqSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PqSigner")
             .field("identity", &self.identity)
+            .field("xmss_leaves", &self.xmss_leaves)
             .field("vrf_tree_depth", &self.vrf_tree_depth)
             .finish_non_exhaustive()
     }
@@ -340,10 +358,17 @@ mod tests {
 
     const VRF_TREE_DEPTH: usize = 4;
     const LEAF: LeafIndex = 1 << 15;
+    const LEAVES: RangeInclusive<LeafIndex> = LEAF..=LEAF + 15;
+
+    fn xmss_public_key(seed_byte: u8) -> XmssPublicKey {
+        XmssSecretKey::from_seed_pruned(&[seed_byte; 32], LEAVES)
+            .unwrap()
+            .public_key()
+    }
 
     fn identity(path: Option<&str>) -> PqValidatorIdentity {
         PqValidatorIdentity::new(
-            XmssPublicKey::from([0xab; 32]),
+            XmssPublicKey::from([0xab; 36]),
             path.map(|path| path.parse().unwrap()),
         )
     }
@@ -358,8 +383,8 @@ mod tests {
     #[test]
     fn deposit_pubkey_is_the_deposit_encoding_of_the_key() {
         let deposit_pubkey = identity(None).deposit_pubkey();
-        assert_eq!(deposit_pubkey.as_serialized()[..16], [0; 16]);
-        assert_eq!(deposit_pubkey.as_serialized()[16..], [0xab; 32]);
+        assert_eq!(deposit_pubkey.as_serialized()[..12], [0; 12]);
+        assert_eq!(deposit_pubkey.as_serialized()[12..], [0xab; 36]);
         assert_eq!(
             types::deposit_xmss_pubkey(&deposit_pubkey),
             Some(identity(None).xmss_public_key())
@@ -391,11 +416,11 @@ mod tests {
     fn derived_public_key_must_match() {
         let identity = identity(None);
         assert_eq!(
-            identity.check_derived_public_key(XmssPublicKey::from([0xab; 32])),
+            identity.check_derived_public_key(XmssPublicKey::from([0xab; 36])),
             Ok(())
         );
         assert!(matches!(
-            identity.check_derived_public_key(XmssPublicKey::from([0xac; 32])),
+            identity.check_derived_public_key(XmssPublicKey::from([0xac; 36])),
             Err(PqIdentityError::PublicKeyMismatch { .. })
         ));
     }
@@ -407,7 +432,7 @@ mod tests {
         assert_eq!(format!("{seeds:?}"), "PqSeeds(<redacted>)");
         assert_ne!(seeds.vrf_seed(), seeds.xmss_seed());
 
-        let signer = PqSigner::new(identity(None), seeds, VRF_TREE_DEPTH);
+        let signer = PqSigner::new(identity(None), seeds, LEAVES, VRF_TREE_DEPTH);
         let debug = format!("{signer:?}");
         assert!(debug.contains(&identity(None).xmss_public_key().to_string()));
         assert!(!debug.contains(&hex_of(signer.xmss_seed())));
@@ -419,9 +444,10 @@ mod tests {
 
     #[test]
     fn signs_and_reveals_with_the_keys_of_its_seeds() {
-        let signer = PqSigner::from_seeds(seeds(1), VRF_TREE_DEPTH);
-        let public_key = XmssSecretKey::from_seed(&[1; 32]).public_key();
+        let signer = PqSigner::from_seeds(seeds(1), LEAVES, VRF_TREE_DEPTH).unwrap();
+        let public_key = xmss_public_key(1);
         assert_eq!(signer.xmss_public_key(), public_key);
+        assert_eq!(signer.xmss_leaves(), LEAVES);
         assert_eq!(signer.identity().path(), None);
         assert!(signer.expanded_xmss_key().is_some());
 
@@ -449,29 +475,42 @@ mod tests {
     }
 
     #[test]
-    fn reserved_leaves_are_not_signed_at() {
-        let signer = PqSigner::from_seeds(seeds(2), VRF_TREE_DEPTH);
-        for leaf in [0, 1, 2, LEAF - 1] {
+    fn signs_at_the_leaves_of_the_key_only() {
+        let signer = PqSigner::from_seeds(seeds(2), LEAVES, VRF_TREE_DEPTH).unwrap();
+        for leaf_index in [0, LEAF - 1, LEAF + 16] {
             assert_eq!(
-                signer.sign(Hash256::ZERO, leaf),
-                Err(Error::ReservedXmssLeaf(leaf))
+                signer.sign(Hash256::ZERO, leaf_index),
+                Err(Error::Xmss(xmss::Error::LeafOutOfRange {
+                    leaf_index,
+                    first: LEAF,
+                    last: LEAF + 15,
+                }))
             );
         }
         assert!(signer.sign(Hash256::ZERO, LEAF).is_ok());
+        assert!(signer.sign(Hash256::ZERO, LEAF + 15).is_ok());
+
+        #[allow(clippy::reversed_empty_ranges)]
+        let no_leaves = 1..=0;
+        assert_eq!(
+            PqSigner::from_seeds(seeds(2), no_leaves, VRF_TREE_DEPTH).map(|_| ()),
+            Err(Error::Xmss(xmss::Error::EmptyLeafRange))
+        );
     }
 
     #[test]
     fn a_key_that_is_not_the_claimed_one_never_signs() {
         // The identity names the key of other seeds.
-        let claimed = XmssSecretKey::from_seed(&[9; 32]).public_key();
+        let claimed = xmss_public_key(9);
         let signer = PqSigner::new(
             PqValidatorIdentity::new(claimed, None),
             seeds(3),
+            LEAVES,
             VRF_TREE_DEPTH,
         );
         assert!(signer.expanded_xmss_key().is_none());
 
-        let derived = XmssSecretKey::from_seed(&[3; 32]).public_key();
+        let derived = xmss_public_key(3);
         let mismatch = || {
             Error::PqIdentity(PqIdentityError::PublicKeyMismatch {
                 keystore: claimed,
@@ -479,39 +518,26 @@ mod tests {
             })
         };
         assert_eq!(signer.sign(Hash256::ZERO, LEAF), Err(mismatch()));
-        // The refusal is permanent: the key is not expanded again, and is never handed out.
-        assert_eq!(
-            signer
-                .xmss_key_with(|_| unreachable!("the key is expanded once"))
-                .map(|_| ()),
-            Err(mismatch())
-        );
+        // The refusal is permanent, and the key is never handed out.
+        assert_eq!(signer.xmss_key().map(|_| ()), Err(mismatch()));
         assert!(signer.expanded_xmss_key().is_none());
     }
 
     #[test]
-    fn the_key_is_expanded_once_by_the_given_loader() {
-        let claimed = XmssSecretKey::from_seed(&[4; 32]).public_key();
-        let signer = PqSigner::new(
-            PqValidatorIdentity::new(claimed, None),
-            seeds(4),
-            VRF_TREE_DEPTH,
-        );
-        let mut loads = 0;
-        signer
-            .xmss_key_with(|seed| {
-                loads += 1;
-                assert_eq!(seed, &[4; 32]);
-                XmssSecretKey::from_seed(seed)
-            })
-            .unwrap();
-        signer
-            .xmss_key_with(|_| unreachable!("the key is expanded once"))
-            .unwrap();
-        assert_eq!(loads, 1);
+    fn the_key_of_the_same_seed_over_other_leaves_is_not_the_claimed_one() {
+        let claimed = xmss_public_key(4);
+        let identity = PqValidatorIdentity::new(claimed, None);
+        let signer = PqSigner::new(identity, seeds(4), LEAVES, VRF_TREE_DEPTH);
+        assert_eq!(signer.xmss_key().unwrap().public_key(), claimed);
         assert_eq!(
             signer.expanded_xmss_key().map(|key| key.public_key()),
             Some(claimed)
         );
+
+        let other_leaves = PqSigner::new(identity, seeds(4), LEAF..=LEAF + 16, VRF_TREE_DEPTH);
+        assert!(matches!(
+            other_leaves.sign(Hash256::ZERO, LEAF),
+            Err(Error::PqIdentity(PqIdentityError::PublicKeyMismatch { .. }))
+        ));
     }
 }

@@ -1,0 +1,230 @@
+use context_deserialize::context_deserialize;
+use educe::Educe;
+use serde::{Deserialize, Serialize};
+use ssz_derive::{Decode, Encode};
+use ssz_types::ProgressiveVariableList;
+use tree_hash_derive::TreeHash;
+
+use crate::{
+    core::{Epoch, EthSpec},
+    fork::ForkName,
+    validator::Validator,
+};
+
+/// The validator indices of a core or an orbit, sorted (the spec's `AttestingSetIndices`).
+pub type AttestingSetIndices<E> = ProgressiveVariableList<u64, <E as EthSpec>::AttestingSetLimit>;
+
+/// The validators that attest at one epoch (the spec's `AttestingSet`): those of the core and
+/// those of the orbit.
+///
+/// The core holds the validators with the largest effective balances and changes little from
+/// one epoch to the next. Only its target votes justify, and only its votes count in fork
+/// choice. The orbit is drawn anew for each epoch from the other candidates, of which there
+/// were `orbit_candidate_count`. Both attest and sit in committees.
+///
+/// `core` and `orbit` are sorted by validator index and have no validator in common.
+#[cfg_attr(
+    feature = "arbitrary",
+    derive(arbitrary::Arbitrary),
+    arbitrary(bound = "E: EthSpec")
+)]
+#[derive(Debug, Educe, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
+#[educe(PartialEq, Eq, Hash, Default)]
+#[serde(bound = "E: EthSpec")]
+#[context_deserialize(ForkName)]
+pub struct AttestingSet<E: EthSpec> {
+    pub epoch: Epoch,
+    #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
+    pub core: AttestingSetIndices<E>,
+    #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
+    pub orbit: AttestingSetIndices<E>,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub orbit_candidate_count: u64,
+}
+
+impl<E: EthSpec> AttestingSet<E> {
+    /// Whether the validator at `validator_index` is in the core.
+    pub fn is_core(&self, validator_index: u64) -> bool {
+        self.core.binary_search(&validator_index).is_ok()
+    }
+
+    /// Whether the validator at `validator_index` is in the orbit.
+    pub fn is_orbit(&self, validator_index: u64) -> bool {
+        self.orbit.binary_search(&validator_index).is_ok()
+    }
+
+    /// Whether the validator at `validator_index` attests at the epoch of this set: it is in
+    /// the core or in the orbit.
+    pub fn contains(&self, validator_index: u64) -> bool {
+        self.is_core(validator_index) || self.is_orbit(validator_index)
+    }
+
+    /// The number of validators in the core and the orbit.
+    pub fn len(&self) -> usize {
+        self.core.len().saturating_add(self.orbit.len())
+    }
+
+    /// Whether neither the core nor the orbit has a validator.
+    pub fn is_empty(&self) -> bool {
+        self.core.is_empty() && self.orbit.is_empty()
+    }
+
+    /// The validators of the core and the orbit, in the order of their indices (the spec's
+    /// `get_active_validator_indices` for the epoch of this set).
+    pub fn validator_indices(&self) -> Vec<usize> {
+        let mut indices = Vec::with_capacity(self.len());
+        let mut orbit = self.orbit.iter().peekable();
+        for core_index in self.core.iter() {
+            while let Some(orbit_index) = orbit.next_if(|orbit_index| *orbit_index < core_index) {
+                indices.push(*orbit_index as usize);
+            }
+            indices.push(*core_index as usize);
+        }
+        indices.extend(orbit.map(|orbit_index| *orbit_index as usize));
+        indices
+    }
+}
+
+/// The validators that attest at one epoch, as a test on a validator: the spec's
+/// `get_active_validator_indices`, which committees and totals of attesting stake are built on.
+///
+/// Before Pq these are the validators that are active at the epoch. From Pq on they are those
+/// of the epoch's `AttestingSet`; a validator can be active without attesting. See
+/// `BeaconState::attesting_validators`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AttestingValidators<'a, E: EthSpec> {
+    /// Before Pq: every validator that is active at the epoch.
+    Active(Epoch),
+    /// From Pq on: the validators of the core and the orbit of the attesting set of the epoch.
+    Set(&'a AttestingSet<E>),
+}
+
+impl<E: EthSpec> AttestingValidators<'_, E> {
+    /// The epoch that this is the test for.
+    pub fn epoch(&self) -> Epoch {
+        match self {
+            Self::Active(epoch) => *epoch,
+            Self::Set(attesting_set) => attesting_set.epoch,
+        }
+    }
+
+    /// Whether `validator`, the validator at `validator_index`, attests at the epoch.
+    pub fn contains(&self, validator_index: usize, validator: &Validator) -> bool {
+        match self {
+            Self::Active(epoch) => validator.is_active_at(*epoch),
+            Self::Set(attesting_set) => attesting_set.contains(validator_index as u64),
+        }
+    }
+
+    /// Whether `validator`, the validator at `validator_index`, is one of those whose target
+    /// votes justify and whose votes fork choice counts at the epoch: every attesting
+    /// validator before Pq, the core from Pq on.
+    pub fn is_core(&self, validator_index: usize, validator: &Validator) -> bool {
+        match self {
+            Self::Active(epoch) => validator.is_active_at(*epoch),
+            Self::Set(attesting_set) => attesting_set.is_core(validator_index as u64),
+        }
+    }
+
+    /// Whether the validator at `validator_index` is in the orbit at the epoch. Always `false`
+    /// before Pq.
+    pub fn is_orbit(&self, validator_index: usize) -> bool {
+        match self {
+            Self::Active(_) => false,
+            Self::Set(attesting_set) => attesting_set.is_orbit(validator_index as u64),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MainnetEthSpec;
+
+    type E = MainnetEthSpec;
+
+    ssz_and_tree_hash_tests!(AttestingSet<E>);
+
+    fn attesting_set(core: Vec<u64>, orbit: Vec<u64>) -> AttestingSet<E> {
+        AttestingSet {
+            epoch: Epoch::new(5),
+            core: AttestingSetIndices::<E>::new(core).unwrap(),
+            orbit: AttestingSetIndices::<E>::new(orbit).unwrap(),
+            orbit_candidate_count: 9,
+        }
+    }
+
+    #[test]
+    fn membership_and_merged_indices() {
+        let set = attesting_set(vec![1, 4, 5, 9], vec![0, 3, 7, 12, 13]);
+        assert_eq!(set.len(), 9);
+        assert_eq!(set.validator_indices(), [0, 1, 3, 4, 5, 7, 9, 12, 13]);
+        for index in [1, 4, 5, 9] {
+            assert!(set.is_core(index) && !set.is_orbit(index) && set.contains(index));
+        }
+        for index in [0, 3, 7, 12, 13] {
+            assert!(!set.is_core(index) && set.is_orbit(index) && set.contains(index));
+        }
+        for index in [2, 6, 8, 10, 11, 14] {
+            assert!(!set.contains(index));
+        }
+
+        let core_only = attesting_set(vec![2, 3], vec![]);
+        assert_eq!(core_only.validator_indices(), [2, 3]);
+        let orbit_only = attesting_set(vec![], vec![2, 3]);
+        assert_eq!(orbit_only.validator_indices(), [2, 3]);
+        let empty = attesting_set(vec![], vec![]);
+        assert!(empty.is_empty());
+        assert!(empty.validator_indices().is_empty());
+        assert_eq!(AttestingSet::<E>::default(), {
+            let mut default = empty.clone();
+            default.epoch = Epoch::new(0);
+            default.orbit_candidate_count = 0;
+            default
+        });
+    }
+
+    #[test]
+    fn attesting_validators_before_and_from_pq() {
+        let epoch = Epoch::new(5);
+        let active = Validator {
+            activation_epoch: Epoch::new(0),
+            ..Validator::default()
+        };
+        let inactive = Validator::default();
+
+        let before_pq = AttestingValidators::<E>::Active(epoch);
+        assert_eq!(before_pq.epoch(), epoch);
+        assert!(before_pq.contains(7, &active) && before_pq.is_core(7, &active));
+        assert!(!before_pq.contains(7, &inactive) && !before_pq.is_core(7, &inactive));
+        assert!(!before_pq.is_orbit(7));
+
+        // From Pq on, membership is that of the set, whatever the validator record says.
+        let set = attesting_set(vec![1], vec![7]);
+        let from_pq = AttestingValidators::Set(&set);
+        assert_eq!(from_pq.epoch(), epoch);
+        assert!(from_pq.contains(1, &active) && from_pq.is_core(1, &active));
+        assert!(from_pq.contains(7, &active) && !from_pq.is_core(7, &active));
+        assert!(from_pq.is_orbit(7) && !from_pq.is_orbit(1));
+        assert!(!from_pq.contains(2, &active));
+    }
+
+    #[test]
+    fn json_is_that_of_the_spec_container() {
+        let set = attesting_set(vec![1, 4], vec![3]);
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "epoch": "5",
+                "core": ["1", "4"],
+                "orbit": ["3"],
+                "orbit_candidate_count": "9",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AttestingSet<E>>(json).unwrap(),
+            set
+        );
+    }
+}

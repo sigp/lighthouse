@@ -1,6 +1,7 @@
 //! Loading the post-quantum keys of validators when the validator client starts.
 
 use super::*;
+use account_utils::pq_validator_definitions::XmssLeaves;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -11,7 +12,7 @@ use types::{Address, Epoch, xmss_deposit_pubkey};
 const KEYSTORE: &str =
     include_str!("../initialized_validators/src/pq_fixtures/erc8519-pbkdf2.json");
 const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
-const PUBKEY: &str = "0x9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+const PUBKEY: &str = "0xeda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569";
 const VRF_TREE_DEPTH: usize = 4;
 
 struct Dirs {
@@ -98,7 +99,8 @@ async fn a_pq_keystore_is_discovered_and_loaded_once_its_definition_is_complete(
     let mut dirs = dirs(true);
     let spec = pq_spec();
 
-    // Discovery defines the keystore, but cannot know the depth of the validator's VRF tree.
+    // Discovery defines the keystore, but cannot know the depth of the validator's VRF tree,
+    // nor the leaves of its XMSS key.
     let mut validators = bls_validators(&dirs.config).await;
     let error = load_pq_validator_keys(&mut validators, &dirs.config, &spec)
         .await
@@ -110,9 +112,19 @@ async fn a_pq_keystore_is_discovered_and_loaded_once_its_definition_is_complete(
         PqValidatorDefinitions::open_or_default(&dirs.config.validator_dir).unwrap();
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions.as_slice()[0].vrf_tree_depth, None);
+    assert_eq!(definitions.as_slice()[0].xmss_leaves, None);
 
-    // The operator completes the definition.
+    // The operator completes the definition, first with the depth.
     definitions.as_mut_slice()[0].vrf_tree_depth = Some(VRF_TREE_DEPTH);
+    definitions.save(&dirs.config.validator_dir).unwrap();
+    let mut validators = bls_validators(&dirs.config).await;
+    let error = load_pq_validator_keys(&mut validators, &dirs.config, &spec)
+        .await
+        .unwrap_err();
+    assert!(error.contains("`xmss_leaves`"), "{error}");
+    assert!(error.contains(PUBKEY), "{error}");
+    drop(validators);
+    definitions.as_mut_slice()[0].xmss_leaves = Some(XmssLeaves { first: 0, last: 15 });
     definitions.save(&dirs.config.validator_dir).unwrap();
 
     // A validator without a fee recipient of its own needs the fallback one.

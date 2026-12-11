@@ -158,7 +158,7 @@ impl SlashingDatabase {
         // `validator_id` is the validator that the key signed for.
         txn.execute(
             "CREATE TABLE IF NOT EXISTS signed_leaves (
-                xmss_public_key BLOB NOT NULL CHECK(length(xmss_public_key) = 32),
+                xmss_public_key BLOB NOT NULL CHECK(length(xmss_public_key) = 36),
                 leaf_index INTEGER NOT NULL,
                 signing_root BLOB NOT NULL CHECK(length(signing_root) = 32),
                 validator_id INTEGER NOT NULL REFERENCES validators(id),
@@ -1483,7 +1483,7 @@ mod tests {
         assert!(table_exists(&db));
 
         let validator = PublicKeyBytes::empty();
-        let xmss_key = XmssPublicKey::from([1; 32]);
+        let xmss_key = XmssPublicKey::from([1; 36]);
         db.register_validator(validator).unwrap();
         assert_eq!(
             db.with_transaction(|txn| {

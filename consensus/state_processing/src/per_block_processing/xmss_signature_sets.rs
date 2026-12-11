@@ -1,9 +1,7 @@
 //! The XMSS signatures of the Pq fork, as `XmssSignatureSet`s that can be verified in
 //! parallel. The counterpart of `signature_sets` for the objects that carry XMSS signatures.
 //!
-//! Public keys come from the registrations of the state, through its Pq registration cache
-//! (see `BeaconState::update_pq_registration_cache`). A validator or builder that did not
-//! register has the zero key, which no signature verifies against.
+//! Public keys are those of the validator and builder records of the state.
 
 use super::signature_sets::{Error, Result};
 use rayon::prelude::*;
@@ -41,8 +39,7 @@ impl<'a> XmssSignatureSet<'a> {
         }
     }
 
-    /// Whether the signature is valid, at a leaf that is not reserved (the spec's
-    /// `xmss_verify`).
+    /// Whether the signature is valid (the spec's `xmss_verify`).
     #[must_use]
     pub fn verify(&self) -> bool {
         xmss_verify(&self.pubkey, self.message, &self.signature)

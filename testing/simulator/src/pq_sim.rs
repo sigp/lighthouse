@@ -41,8 +41,8 @@ const MAX_MISSING_PAYLOADS: usize = 2;
 /// be lost: a node joins the attestation subnets with the first subscription of its validator
 /// client.
 const MIN_ATTESTER_INCLUSION_PERCENT: usize = 90;
-/// The share of the validators that have a seat in the attesting set. The others are in the
-/// reserve: they propose and do not attest.
+/// The share of the validators that are in the core of the attesting set. There is no orbit,
+/// so the others propose and do not attest.
 const ATTESTING_SET_PERCENT: usize = 80;
 
 const SUGGESTED_FEE_RECIPIENT: [u8; 20] =
@@ -187,7 +187,8 @@ pub fn run_pq_sim(matches: &ArgMatches) -> Result<(), String> {
     spec.min_genesis_time = 0;
     spec.min_genesis_active_validator_count = total_validator_count as u64;
     let attesting_validator_count = total_validator_count * ATTESTING_SET_PERCENT / 100;
-    spec.max_active_validators = attesting_validator_count as u64;
+    spec.core_size = attesting_validator_count as u64;
+    spec.orbit_size = 0;
     let spec = Arc::new(spec);
     env.eth2_config.spec = spec.clone();
 

@@ -707,6 +707,7 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::ValidatorPqRegistration
                 | RequestType::BuilderPqRegistration
                 | RequestType::ValidatorPreregistration
+                | RequestType::BuilderPreregistration
                 | RequestType::VoluntaryExit => {
                     return Err(RequestsError::InvalidPrefix(*prefix_byte));
                 }
@@ -731,6 +732,7 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::ValidatorPqRegistration
                 | RequestType::BuilderPqRegistration
                 | RequestType::ValidatorPreregistration
+                | RequestType::BuilderPreregistration
                 | RequestType::VoluntaryExit => {
                     return Err(RequestsError::InvalidPrefix(*prefix_byte));
                 }
@@ -759,6 +761,9 @@ fn parse_execution_requests<E: EthSpec>(
                 }
                 RequestType::ValidatorPreregistration => {
                     requests.validator_preregistrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderPreregistration => {
+                    requests.builder_preregistrations = decode(request_bytes, current_prefix)?;
                 }
                 RequestType::VoluntaryExit => {
                     requests.voluntary_exits = decode(request_bytes, current_prefix)?;
@@ -1551,8 +1556,9 @@ mod tests {
     use ssz::Encode;
     use types::{
         BuilderDepositRequest, BuilderExitRequest, BuilderPqRegistrationRequest,
-        ConsolidationRequest, DepositRequest, RequestType, Spec, ValidatorPqRegistrationRequest,
-        ValidatorPreregistrationRequest, VoluntaryExitRequest, WithdrawalRequest, XmssPublicKey,
+        BuilderPreregistrationRequest, Bytes36, ConsolidationRequest, DepositRequest, RequestType,
+        Spec, ValidatorPqRegistrationRequest, ValidatorPreregistrationRequest,
+        VoluntaryExitRequest, VrfRoot, WithdrawalRequest, XmssPublicKey,
     };
 
     use super::*;
@@ -1965,20 +1971,24 @@ mod tests {
         let validator_pq_registration_request = ValidatorPqRegistrationRequest {
             source_address: Address::random(),
             validator_pubkey: PublicKeyBytes::empty(),
-            pq_data: FixedVector::new(vec![5; 64]).unwrap(),
+            pq_data: FixedVector::new(vec![5; 72]).unwrap(),
         };
         let builder_pq_registration_request = BuilderPqRegistrationRequest {
             source_address: Address::random(),
             builder_pubkey: PublicKeyBytes::empty(),
-            pq_data: Hash256::random(),
+            pq_data: Bytes36::random(),
         };
         let validator_preregistration_request = ValidatorPreregistrationRequest {
-            pubkey: XmssPublicKey::from([7; 32]),
+            pubkey: XmssPublicKey::from([7; 36]),
             withdrawal_credentials: Hash256::random(),
-            vrf_root: Hash256::random(),
+            vrf_root: VrfRoot::random(),
+        };
+        let builder_preregistration_request = BuilderPreregistrationRequest {
+            pubkey: XmssPublicKey::from([8; 36]),
+            withdrawal_credentials: Hash256::random(),
         };
         let voluntary_exit_request = VoluntaryExitRequest {
-            pubkey: XmssPublicKey::from([9; 32]),
+            pubkey: XmssPublicKey::from([9; 36]),
         };
         let requests = ExecutionRequestsPq::<Spec> {
             deposits: singleton_progressive_list(&DepositRequest {
@@ -2012,20 +2022,20 @@ mod tests {
                 &validator_pq_registration_request,
             ),
             builder_pq_registrations: singleton_progressive_list(&builder_pq_registration_request),
-            voluntary_exits: singleton_progressive_list(&voluntary_exit_request),
             validator_preregistrations: singleton_progressive_list(
                 &validator_preregistration_request,
             ),
+            builder_preregistrations: singleton_progressive_list(&builder_preregistration_request),
+            voluntary_exits: singleton_progressive_list(&voluntary_exit_request),
         };
 
-        // All nine request types round trip, in ascending prefix order. There is no type 0x08,
-        // and the preregistrations (0x07) come before the voluntary exits (0x09).
+        // All ten request types round trip, in ascending prefix order.
         let json = JsonExecutionRequests::from(ExecutionRequests::Pq(requests.clone()));
         let prefixes: Vec<&str> = json.0.iter().map(|request| &request[..4]).collect();
         assert_eq!(
             prefixes,
             [
-                "0x00", "0x01", "0x02", "0x03", "0x04", "0x05", "0x06", "0x07", "0x09"
+                "0x00", "0x01", "0x02", "0x03", "0x04", "0x05", "0x06", "0x07", "0x08", "0x09"
             ]
         );
         assert_eq!(
@@ -2037,6 +2047,13 @@ mod tests {
         );
         assert_eq!(
             json.0[8],
+            create_request_string(
+                RequestType::BuilderPreregistration.to_u8(),
+                &requests.builder_preregistrations
+            )
+        );
+        assert_eq!(
+            json.0[9],
             create_request_string(
                 RequestType::VoluntaryExit.to_u8(),
                 &requests.voluntary_exits
@@ -2054,8 +2071,9 @@ mod tests {
             ExecutionRequestsPq {
                 validator_pq_registrations: requests.validator_pq_registrations.clone(),
                 builder_pq_registrations: requests.builder_pq_registrations.clone(),
-                voluntary_exits: requests.voluntary_exits.clone(),
                 validator_preregistrations: requests.validator_preregistrations.clone(),
+                builder_preregistrations: requests.builder_preregistrations.clone(),
+                voluntary_exits: requests.voluntary_exits.clone(),
                 ..Default::default()
             }
         );
@@ -2145,8 +2163,8 @@ mod tests {
             RequestsError::EmptyRequest(0)
         ));
 
-        // No request has type 0x08, nor a type after 0x09.
-        for prefix in [0x08, 0x0a] {
+        // No request has a type after 0x09.
+        for prefix in [0x0a, 0xff] {
             assert!(matches!(
                 ExecutionRequestsPq::<Spec>::try_from(JsonExecutionRequests(vec![
                     create_request_string(prefix, &requests.voluntary_exits),
@@ -2157,7 +2175,7 @@ mod tests {
         }
 
         // The types of the Pq requests are not valid before Pq.
-        for (prefix, request) in [0x05, 0x06, 0x07, 0x09].into_iter().zip(&json.0[5..]) {
+        for (prefix, request) in [0x05, 0x06, 0x07, 0x08, 0x09].into_iter().zip(&json.0[5..]) {
             assert!(matches!(
                 ExecutionRequestsElectra::<Spec>::try_from(JsonExecutionRequests(vec![
                     request.clone()

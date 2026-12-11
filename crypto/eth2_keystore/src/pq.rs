@@ -36,7 +36,7 @@ pub const PQ_KEYSTORE_SCHEME: &str = "leanxmss";
 /// The length of the account seed and of each seed expanded from it.
 pub const PQ_SEED_LEN: usize = 32;
 /// The length of a leanXMSS public key.
-pub const PQ_PUBKEY_LEN: usize = 32;
+pub const PQ_PUBKEY_LEN: usize = 36;
 /// The length of the ERC-8519 decryption key.
 pub const PQ_DKLEN: u32 = 64;
 const PQ_IV_LEN: usize = 16;
@@ -67,7 +67,7 @@ pub enum PqError {
     InvalidIvLength(usize),
     InvalidCipherMessageLength(usize),
     InvalidChecksumLength(usize),
-    /// `pubkey` is not 64 lowercase hexadecimal characters.
+    /// `pubkey` is not the lowercase hexadecimal characters of a leanXMSS public key.
     InvalidPubkey,
     InvalidPath(String),
     InvalidPasswordBytes,
@@ -459,7 +459,8 @@ impl PqKeystore {
         if checksum_len != PQ_CHECKSUM_LEN {
             return Err(PqError::InvalidChecksumLength(checksum_len));
         }
-        // The schema's pattern is `^[0-9a-f]{64}$`: no prefix and no upper case.
+        // As in the schema's pattern, no prefix and no upper case, for a key of
+        // `PQ_PUBKEY_LEN` octets.
         if json.pubkey.len() != PQ_PUBKEY_LEN * 2
             || !json
                 .pubkey

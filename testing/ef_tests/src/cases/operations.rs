@@ -10,8 +10,7 @@ use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::epoch_cache::initialize_epoch_cache;
 use state_processing::per_block_processing::pq::{
     process_deposit_request_pq, process_execution_payload_bid_pq, process_proposer_slashings_pq,
-    process_randao_pq, process_validator_pq_registration_request,
-    process_validator_preregistration_request, process_voluntary_exit_request,
+    process_randao_pq, process_validator_preregistration_request, process_voluntary_exit_request,
 };
 use state_processing::per_block_processing::process_operations::{
     process_builder_deposit_requests, process_builder_exit_requests,
@@ -41,8 +40,7 @@ use types::{
     ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashing, ProposerSlashingPq,
     SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidPq,
     SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
-    ValidatorPqRegistrationRequest, ValidatorPreregistrationRequest, VoluntaryExitRequest,
-    WithdrawalRequest,
+    ValidatorPreregistrationRequest, VoluntaryExitRequest, WithdrawalRequest,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -162,7 +160,6 @@ impl<E: EthSpec> Operation<E> for Attestation<E> {
     ) -> Result<(), BlockProcessingError> {
         initialize_epoch_cache(state, spec)?;
         initialize_progressive_balances_cache(state, spec)?;
-        state.update_pq_registration_cache()?;
         let mut ctxt = ConsensusContext::new(state.slot());
         if state.fork_name_unchecked().gloas_enabled() {
             let parent_slot = Some(state.latest_execution_payload_bid()?.slot);
@@ -223,7 +220,6 @@ impl<E: EthSpec> Operation<E> for AttesterSlashing<E> {
     ) -> Result<(), BlockProcessingError> {
         let mut ctxt = ConsensusContext::new(state.slot());
         initialize_progressive_balances_cache(state, spec)?;
-        state.update_pq_registration_cache()?;
         process_attester_slashings(
             state,
             [self.clone().to_ref()].into_iter(),
@@ -322,7 +318,6 @@ impl<E: EthSpec> Operation<E> for ProposerSlashingPq {
     ) -> Result<(), BlockProcessingError> {
         let mut ctxt = ConsensusContext::new(state.slot());
         initialize_progressive_balances_cache(state, spec)?;
-        state.update_pq_registration_cache()?;
         process_proposer_slashings_pq(
             state,
             std::slice::from_ref(self),
@@ -672,7 +667,6 @@ impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlockPq<E> {
         spec: &ChainSpec,
         _: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
-        state.update_pq_registration_cache()?;
         process_execution_payload_bid_pq(state, &self.signed_bid, VerifySignatures::True, spec)
     }
 }
@@ -703,7 +697,6 @@ impl<E: EthSpec> Operation<E> for RandaoBodyPq<E> {
         _: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         let mut ctxt = ConsensusContext::new(state.slot());
-        state.update_pq_registration_cache()?;
         process_randao_pq(
             state,
             &self.body.randao_reveal,
@@ -912,33 +905,6 @@ impl<E: EthSpec> Operation<E> for DepositRequestPq {
     }
 }
 
-impl<E: EthSpec> Operation<E> for ValidatorPqRegistrationRequest {
-    type Error = BlockProcessingError;
-
-    fn handler_name() -> String {
-        "validator_pq_registration_request".into()
-    }
-
-    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.pq_enabled()
-    }
-
-    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        ssz_decode_file(path)
-    }
-
-    fn apply_to(
-        &self,
-        state: &mut BeaconState<E>,
-        spec: &ChainSpec,
-        _extra: &Operations<E, Self>,
-    ) -> Result<(), BlockProcessingError> {
-        state.update_pubkey_cache()?;
-        state.update_pq_registration_cache()?;
-        process_validator_pq_registration_request(state, self, spec)
-    }
-}
-
 impl<E: EthSpec> Operation<E> for ValidatorPreregistrationRequest {
     type Error = BlockProcessingError;
 
@@ -961,7 +927,6 @@ impl<E: EthSpec> Operation<E> for ValidatorPreregistrationRequest {
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         state.update_pubkey_cache()?;
-        state.update_pq_registration_cache()?;
         process_validator_preregistration_request(state, self, spec)
     }
 }
@@ -987,7 +952,6 @@ impl<E: EthSpec> Operation<E> for VoluntaryExitRequest {
         spec: &ChainSpec,
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
-        state.update_pq_registration_cache()?;
         process_voluntary_exit_request(state, self, spec)
     }
 }

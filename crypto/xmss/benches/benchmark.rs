@@ -2,23 +2,29 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use xmss::{LeafIndex, XmssSecretKey, verify};
 
-/// A leaf above the reserved ones, as consensus messages use.
-const LEAF: LeafIndex = 1 << 15;
+/// The first leaf of the benchmarked keys.
+const FIRST_LEAF: LeafIndex = 1 << 15;
 
 fn benchmark(c: &mut Criterion) {
     let seed = [1; 32];
-    let message = [2; 32];
-    let secret_key = XmssSecretKey::from_seed(&seed);
+    let message = [2; 36];
+    let leaves = |log2_leaves: u32| FIRST_LEAF..=FIRST_LEAF + ((1 << log2_leaves) - 1);
+    let secret_key = XmssSecretKey::from_seed_pruned(&seed, leaves(10)).unwrap();
     let public_key = secret_key.public_key();
-    let signature = secret_key.sign(&message, LEAF).unwrap();
+    let signature = secret_key.sign(&message, FIRST_LEAF).unwrap();
 
-    c.bench_function("key_gen", |b| {
-        b.iter(|| XmssSecretKey::from_seed(black_box(&seed)))
-    });
+    // Key generation hashes every one-time key of the range: the time is linear in its size.
+    let mut key_gen = c.benchmark_group("key_gen");
+    key_gen.sample_size(10);
+    for log2_leaves in [10, 16, 20] {
+        key_gen.bench_function(format!("2^{log2_leaves} leaves"), |b| {
+            b.iter(|| XmssSecretKey::from_seed_pruned(black_box(&seed), leaves(log2_leaves)))
+        });
+    }
+    key_gen.finish();
 
-    // The tree of the leaf's range is built by the signature above.
     c.bench_function("sign", |b| {
-        b.iter(|| secret_key.sign(black_box(&message), LEAF).unwrap())
+        b.iter(|| secret_key.sign(black_box(&message), FIRST_LEAF).unwrap())
     });
 
     c.bench_function("verify", |b| {

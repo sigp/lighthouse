@@ -2,22 +2,35 @@ use crate::common::altair::BaseRewardPerIncrement;
 use crate::common::base::SqrtTotalActiveBalance;
 use crate::common::{altair, base};
 use crate::metrics;
-use crate::per_epoch_processing::pq::get_total_reserve_balance;
+use crate::per_epoch_processing::pq::get_total_non_attesting_balance;
 use fixed_bytes::FixedBytesExtended;
 use safe_arith::SafeArith;
 use tracing::instrument;
 use types::state::{EpochCache, EpochCacheError, EpochCacheKey};
 use types::{ActivationQueue, BeaconState, ChainSpec, EthSpec, ForkName, Hash256};
 
+/// How the effective balance of a validator counts in the totals of an epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochStake {
+    /// The validator attests at the epoch: its balance is part of the total active balance.
+    /// Before Pq this is every validator that is active at the epoch.
+    Attesting,
+    /// [New in Pq] The validator is active at the epoch outside of its attesting set: its
+    /// balance counts for the base reward only.
+    ActiveNotAttesting,
+    /// The validator is not active at the epoch.
+    Inactive,
+}
+
 /// Precursor to an `EpochCache`.
 pub struct PreEpochCache {
     epoch_key: EpochCacheKey,
     effective_balances: Vec<u64>,
     total_active_balance: u64,
-    /// [New in Pq] The combined effective balance of the validators in the reserve: those that
-    /// are active outside of the attesting set. The base reward counts it together with the
-    /// total active balance, which is that of the attesting set. Zero before Pq.
-    total_reserve_balance: u64,
+    /// [New in Pq] The combined effective balance of the validators that are active outside of
+    /// the attesting set. The base reward counts it together with the total active balance,
+    /// which is that of the attesting set. Zero before Pq.
+    total_non_attesting_balance: u64,
 }
 
 impl PreEpochCache {
@@ -46,40 +59,39 @@ impl PreEpochCache {
             epoch_key,
             effective_balances: Vec::with_capacity(state.validators().len()),
             total_active_balance: 0,
-            total_reserve_balance: 0,
+            total_non_attesting_balance: 0,
         })
     }
 
-    /// Adds the effective balance of a validator that is in the reserve at the epoch of the
-    /// cache.
-    pub fn add_reserve_balance(&mut self, effective_balance: u64) -> Result<(), EpochCacheError> {
-        self.total_reserve_balance
-            .safe_add_assign(effective_balance)?;
-        Ok(())
-    }
-
+    /// Records the effective balance of the validator at `validator_index`, which counts in the
+    /// totals of the epoch of the cache as `stake` says.
+    ///
+    /// The validators are recorded in the order of their indices. A validator can be recorded
+    /// again with another effective balance and the same `stake`.
     pub fn update_effective_balance(
         &mut self,
         validator_index: usize,
         effective_balance: u64,
-        is_active_next_epoch: bool,
+        stake: EpochStake,
     ) -> Result<(), EpochCacheError> {
+        let total = match stake {
+            EpochStake::Attesting => Some(&mut self.total_active_balance),
+            EpochStake::ActiveNotAttesting => Some(&mut self.total_non_attesting_balance),
+            EpochStake::Inactive => None,
+        };
         if validator_index == self.effective_balances.len() {
             self.effective_balances.push(effective_balance);
-            if is_active_next_epoch {
-                self.total_active_balance
-                    .safe_add_assign(effective_balance)?;
+            if let Some(total) = total {
+                total.safe_add_assign(effective_balance)?;
             }
 
             Ok(())
         } else if let Some(existing_balance) = self.effective_balances.get_mut(validator_index) {
-            // Update total active balance for a late change in effective balance. This happens when
+            // Update the total for a late change in effective balance. This happens when
             // processing consolidations.
-            if is_active_next_epoch {
-                self.total_active_balance
-                    .safe_add_assign(effective_balance)?;
-                self.total_active_balance
-                    .safe_sub_assign(*existing_balance)?;
+            if let Some(total) = total {
+                total.safe_add_assign(effective_balance)?;
+                total.safe_sub_assign(*existing_balance)?;
             }
             *existing_balance = effective_balance;
             Ok(())
@@ -109,7 +121,7 @@ impl PreEpochCache {
         let sqrt_total_active_balance = SqrtTotalActiveBalance::new(total_active_balance);
         // [Modified in Pq] The base reward is the one total over all active stake.
         let base_reward_per_increment = BaseRewardPerIncrement::new(
-            total_active_balance.safe_add(self.total_reserve_balance)?,
+            total_active_balance.safe_add(self.total_non_attesting_balance)?,
             spec,
         )?;
 
@@ -176,8 +188,8 @@ pub fn initialize_epoch_cache<E: EthSpec>(
     state.build_total_active_balance_cache(spec)?;
     let total_active_balance = state.get_total_active_balance_at_epoch(current_epoch)?;
 
-    let total_reserve_balance = if state.fork_name_unchecked().pq_enabled() {
-        get_total_reserve_balance(state)?
+    let total_non_attesting_balance = if state.fork_name_unchecked().pq_enabled() {
+        get_total_non_attesting_balance(state)?
     } else {
         0
     };
@@ -202,7 +214,7 @@ pub fn initialize_epoch_cache<E: EthSpec>(
         },
         effective_balances,
         total_active_balance,
-        total_reserve_balance,
+        total_non_attesting_balance,
     };
     *state.epoch_cache_mut() = pre_epoch_cache.into_epoch_cache(activation_queue, spec)?;
 
@@ -231,7 +243,7 @@ mod tests {
             },
             effective_balances: vec![0, 0, 0, 0],
             total_active_balance: 0,
-            total_reserve_balance: 0,
+            total_non_attesting_balance: 0,
         };
 
         // Verify the raw total is zero.

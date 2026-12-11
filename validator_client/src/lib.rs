@@ -877,6 +877,11 @@ async fn load_pq_validator_keys(
                  `vrf_tree_depth`. Set it in `{PQ_CONFIG_FILENAME}` to the depth of the VRF tree \
                  whose root the validator registered."
             ),
+            initialized_validators::Error::MissingPqXmssLeaves(xmss_public_key) => format!(
+                "The definition of the PQ keys with XMSS public key {xmss_public_key} has no \
+                 `xmss_leaves`. Set them in `{PQ_CONFIG_FILENAME}` to the leaves of the key \
+                 with that public key."
+            ),
             err => format!("Unable to initialize PQ validator keys: {:?}", err),
         })?;
 
@@ -918,7 +923,8 @@ async fn load_pq_validator_keys(
 /// of its BLS secret key. See `Config::insecure_interop_pq_signers`.
 ///
 /// `vrf_tree_depth` is the depth of the populated part of the VRF trees, which must be the one
-/// that the genesis state was built with.
+/// that the genesis state was built with. The XMSS keys are those over
+/// `genesis::interop_xmss_leaves`.
 ///
 /// The XMSS keys are expanded here, in parallel on the high priority rayon pool of `executor`:
 /// the public key of a key, which names its signer, is only known once the key is expanded.
@@ -951,6 +957,8 @@ async fn install_interop_pq_signers(
          knows a BLS key can sign for its validator: use this for interop testing only"
     );
     let started = Instant::now();
+    let xmss_leaves = genesis::interop_xmss_leaves()
+        .map_err(|e| format!("Unable to derive interop PQ keys: {e}"))?;
     let signers = executor
         .spawn_blocking_with_rayon_async(RayonPoolType::HighPriority, move || {
             keypairs
@@ -960,15 +968,14 @@ async fn install_interop_pq_signers(
                         genesis::interop_xmss_seed(&keypair.sk),
                         genesis::interop_vrf_seed(&keypair.sk),
                     );
-                    (
-                        *validator_pubkey,
-                        Arc::new(PqSigner::from_seeds(seeds, vrf_tree_depth)),
-                    )
+                    let signer = PqSigner::from_seeds(seeds, xmss_leaves.clone(), vrf_tree_depth)?;
+                    Ok((*validator_pubkey, Arc::new(signer)))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>, signing_method::Error>>()
         })
         .await
-        .map_err(|_| "Unable to derive interop PQ keys: the executor shut down".to_string())?;
+        .map_err(|_| "Unable to derive interop PQ keys: the executor shut down".to_string())?
+        .map_err(|e| format!("Unable to derive interop PQ keys: {e:?}"))?;
 
     for (validator_pubkey, signer) in signers {
         validators

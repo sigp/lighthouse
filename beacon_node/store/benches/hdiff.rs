@@ -6,7 +6,7 @@ use store::{
     StoreConfig,
     hdiff::{HDiff, HDiffBuffer},
 };
-use types::{BeaconState, Epoch, Eth1Data, EthSpec, Spec as E, Validator};
+use types::{BeaconState, Epoch, Eth1Data, EthSpec, Spec as E, Validator, VrfRoot};
 
 pub fn all_benches(c: &mut Criterion) {
     let spec = E::default_spec();
@@ -84,6 +84,7 @@ fn rand_validator(mut rng: impl Rng) -> Validator {
 
     Validator {
         pubkey: PublicKeyBytes::from_ssz_bytes(&pubkey).unwrap(),
+        vrf_root: VrfRoot::ZERO,
         withdrawal_credentials: withdrawal_credentials.into(),
         slashed: false,
         effective_balance: 32_000_000_000,

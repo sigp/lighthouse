@@ -39,10 +39,9 @@ pub enum Error {
     /// The post-quantum keys of a validator are not those that its keystore names, or are for
     /// another network or role.
     PqIdentity(PqIdentityError),
-    /// leanXMSS could not sign or prepare a tree.
+    /// leanXMSS could not generate a key or sign: the key has no leaves, or not the leaf to
+    /// sign at.
     Xmss(xmss::Error),
-    /// The leaf is reserved for the messages that system contracts verify.
-    ReservedXmssLeaf(xmss::LeafIndex),
     /// The validator's VRF tree has a proof for the first `populated_slots` slots only.
     VrfSlotNotPopulated {
         slot: Slot,

@@ -15,7 +15,7 @@ fn xmss_leaf_reservations_survive_races_and_restarts() {
     let path = dir.path().join("slashing_protection.sqlite");
     let db = SlashingDatabase::create(&path).unwrap();
     let pubkey = pubkey(0);
-    let xmss_key = XmssPublicKey::from([7; 32]);
+    let xmss_key = XmssPublicKey::from([7; 36]);
     let leaf = 1 << 15;
     db.register_validator(pubkey).unwrap();
 
