@@ -33,10 +33,10 @@ pub type BuilderExitRequests<E> =
 
 /// EIP-7685 execution requests.
 ///
-/// The `Electra` variant is used from Electra through Fulu. The `Gloas` variant uses progressive
-/// lists (EIP-7688) with decoder limits, except for deposit requests which are unbounded. The
-/// builder request lists are new in Gloas (EIP-8282). The PQ registration request lists are new in
-/// Heze (EIP-8483).
+/// The `Electra` variant is used from Electra through Fulu. The `Gloas` and `Heze` variants use
+/// progressive lists (EIP-7688) with decoder limits, except for deposit requests which are
+/// unbounded. The builder request lists are new in Gloas (EIP-8282). The PQ registration request
+/// lists are new in Heze (EIP-8483).
 #[superstruct(
     variants(Electra, Gloas, Heze),
     variant_attributes(
