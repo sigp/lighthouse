@@ -205,8 +205,8 @@ fn default_true() -> bool {
 /// signature before Pq, with an XMSS signature from Pq on.
 #[derive(Debug, Clone)]
 pub enum PayloadAttestationMessageStep {
-    Bls(PayloadAttestationMessage),
-    Xmss(PayloadAttestationMessagePq),
+    Bls(Box<PayloadAttestationMessage>),
+    Xmss(Box<PayloadAttestationMessagePq>),
 }
 
 impl PayloadAttestationMessageStep {
@@ -437,9 +437,13 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     let message_path =
                         path.join(format!("{payload_attestation_message}.ssz_snappy"));
                     let payload_attestation_message = if fork_name.pq_enabled() {
-                        PayloadAttestationMessageStep::Xmss(ssz_decode_file(&message_path)?)
+                        PayloadAttestationMessageStep::Xmss(Box::new(ssz_decode_file(
+                            &message_path,
+                        )?))
                     } else {
-                        PayloadAttestationMessageStep::Bls(ssz_decode_file(&message_path)?)
+                        PayloadAttestationMessageStep::Bls(Box::new(ssz_decode_file(
+                            &message_path,
+                        )?))
                     };
                     Ok(Step::PayloadAttestationMessage {
                         payload_attestation_message,

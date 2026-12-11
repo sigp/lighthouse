@@ -265,7 +265,7 @@ pub fn post_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum AnyProposerSlashing {
-    Bls(ProposerSlashing),
+    Bls(Box<ProposerSlashing>),
     Pq(Box<ProposerSlashingPq>),
 }
 
@@ -320,7 +320,7 @@ pub fn post_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
                     // The chain refuses a slashing whose signatures are not those of the fork
                     // at the current slot.
                     let slashing = match slashing {
-                        AnyProposerSlashing::Bls(slashing) => slashing,
+                        AnyProposerSlashing::Bls(slashing) => *slashing,
                         AnyProposerSlashing::Pq(slashing) => {
                             return post_proposer_slashing_pq(&chain, *slashing, &network_tx);
                         }

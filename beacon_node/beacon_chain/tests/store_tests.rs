@@ -3260,6 +3260,7 @@ async fn pq_slashings_are_verified_pooled_and_included() {
     /*
      * The next block includes both.
      */
+    let parent_state = state.clone();
     let (_, block_contents, state) = harness
         .add_block_at_slot(Slot::new(2), state)
         .await
@@ -3269,6 +3270,26 @@ async fn pq_slashings_are_verified_pooled_and_included() {
     assert_eq!(
         body.proposer_slashings_pq().unwrap().to_vec(),
         vec![proposer_slashing.clone()]
+    );
+
+    // The proposer of the block is rewarded for each validator that the block slashes.
+    let whistleblower_reward = |validator_index: u64| {
+        parent_state
+            .get_validator(validator_index as usize)
+            .unwrap()
+            .effective_balance
+            / spec.whistleblower_reward_quotient_electra
+    };
+    let reward = assert_pq_block_reward(&harness, &block, &parent_state, &state);
+    assert_eq!(reward.attestations, 0);
+    assert_eq!(reward.proposer_slashings, whistleblower_reward(proposer));
+    assert_eq!(
+        reward.attester_slashings,
+        double_voters
+            .iter()
+            .filter(|validator_index| **validator_index != proposer)
+            .map(|validator_index| whistleblower_reward(*validator_index))
+            .sum::<u64>()
     );
     // The attester slashing is trimmed to the validators that both attestations share, less
     // the proposer, whom the proposer slashing of the block slashes first.
@@ -3503,6 +3524,475 @@ async fn pq_attester_slashings_share_the_signature_limit_with_attestations() {
             "validator {validator_index}"
         );
     }
+}
+
+/// Asserts that the reward of the Pq `block`, as the beacon chain computes it, is what its
+/// proposer earned for what the block includes, and returns it.
+///
+/// `parent_state` is the post-state of the parent of the block, and `post_state` that of the
+/// block. The parent must have a payload: the withdrawals of the block, which it applies
+/// before it rewards its proposer, are then the expected withdrawals of `post_state`.
+fn assert_pq_block_reward(
+    harness: &TestHarness,
+    block: &SignedBeaconBlock<E>,
+    parent_state: &BeaconState<E>,
+    post_state: &BeaconState<E>,
+) -> eth2::types::StandardBlockReward {
+    let proposer_index = block.message().proposer_index();
+    let mut pre_state = parent_state.clone();
+    complete_state_advance(&mut pre_state, None, block.slot(), None, &harness.spec).unwrap();
+
+    let reward = harness
+        .chain
+        .compute_beacon_block_reward(block.message(), &mut pre_state.clone())
+        .expect("should compute the reward of a Pq block");
+    assert_eq!(reward.proposer_index, proposer_index);
+    assert_eq!(reward.sync_aggregate, 0, "a Pq block has no sync aggregate");
+    assert_eq!(
+        reward.total,
+        reward.attestations + reward.proposer_slashings + reward.attester_slashings
+    );
+
+    let withdrawn_from_proposer = post_state
+        .payload_expected_withdrawals()
+        .unwrap()
+        .iter()
+        .filter(|withdrawal| withdrawal.validator_index == proposer_index)
+        .map(|withdrawal| withdrawal.amount)
+        .sum::<u64>();
+    let balance_before = pre_state.get_balance(proposer_index as usize).unwrap();
+    let balance_after = post_state.get_balance(proposer_index as usize).unwrap();
+    assert_eq!(
+        reward.total,
+        balance_after + withdrawn_from_proposer - balance_before,
+        "the reward of the block at slot {} should be what its proposer earned",
+        block.slot()
+    );
+    reward
+}
+
+/// The reward of a Pq block is what its proposer earns for the attestations that the block
+/// includes. The attestation rewards of an epoch are those of the attesting set, with a base
+/// reward that counts the stake of the reserve too. A validator of the reserve is paid at the
+/// epoch transition without attesting, which is no attestation reward.
+#[tokio::test]
+async fn pq_block_and_attestation_rewards_match_balance_changes() {
+    use eth2::types::ValidatorId;
+
+    let db_path = tempdir().unwrap();
+    // The attesting set has fewer seats than there are validators: the others are in the
+    // reserve.
+    let attesting_validator_count = LOW_VALIDATOR_COUNT - 8;
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.max_active_validators = attesting_validator_count as u64;
+    let harness = get_pq_harness_with_spec(&db_path, spec.clone());
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_epoch = E::slots_per_epoch();
+
+    // The attestations of `rewards_epoch` are rewarded at the end of the epoch after it.
+    let rewards_epoch = Epoch::new(1);
+    let last_slot = (rewards_epoch + 2).start_slot(slots_per_epoch);
+    let mut state = harness.get_current_state();
+    let mut state_before_transition = None;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        if slot == last_slot {
+            state_before_transition = Some(state.clone());
+        }
+        let (block_root, block_contents, mut post_state) = harness
+            .add_block_at_slot(slot, state.clone())
+            .await
+            .unwrap();
+        let block = block_contents.0;
+
+        // From the second block on, a block carries the attestations of the slot before it.
+        let reward = assert_pq_block_reward(&harness, &block, &state, &post_state);
+        assert_eq!(reward.total, reward.attestations);
+        assert_eq!(
+            reward.attestations > 0,
+            slot > 1,
+            "attestation reward of the block at slot {slot}"
+        );
+
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+        state = post_state;
+    }
+
+    // The epoch transition that rewards the attestations of `rewards_epoch`.
+    let state_before_transition = state_before_transition.unwrap();
+    let mut state_after_transition = state_before_transition.clone();
+    complete_state_advance(&mut state_after_transition, None, last_slot, None, &spec).unwrap();
+    let balance_change = |validator_index: usize| {
+        state_after_transition.get_balance(validator_index).unwrap() as i64
+            - state_before_transition
+                .get_balance(validator_index)
+                .unwrap() as i64
+    };
+    let attesting_validators = state_before_transition
+        .get_attesting_validator_indices(rewards_epoch)
+        .unwrap();
+    assert_eq!(attesting_validators.len(), attesting_validator_count);
+    let reserve_validators = all_validators
+        .iter()
+        .copied()
+        .filter(|validator_index| !attesting_validators.contains(validator_index))
+        .collect::<Vec<_>>();
+
+    // The attestation rewards are those of the attesting set, and they are what the epoch
+    // transition pays. Every attester voted in time for the source, the target and the head,
+    // so each of them earns the ideal reward of its effective balance.
+    let rewards = harness
+        .chain
+        .compute_attestation_rewards(rewards_epoch, vec![])
+        .expect("should compute the attestation rewards of a Pq epoch");
+    assert_eq!(
+        rewards
+            .total_rewards
+            .iter()
+            .map(|reward| reward.validator_index as usize)
+            .collect::<Vec<_>>(),
+        attesting_validators
+    );
+    for reward in &rewards.total_rewards {
+        let validator_index = reward.validator_index as usize;
+        let total = reward.head + reward.target + reward.source + reward.inactivity;
+        assert!(total > 0, "validator {validator_index} should be rewarded");
+        assert_eq!(
+            total,
+            balance_change(validator_index),
+            "attestation reward of validator {validator_index}"
+        );
+
+        let effective_balance = state_before_transition
+            .get_validator(validator_index)
+            .unwrap()
+            .effective_balance;
+        let ideal_reward = rewards
+            .ideal_rewards
+            .iter()
+            .find(|ideal_reward| ideal_reward.effective_balance == effective_balance)
+            .expect("ideal reward of the effective balance");
+        assert_eq!(
+            total,
+            (ideal_reward.head + ideal_reward.target + ideal_reward.source) as i64,
+            "validator {validator_index} should earn the ideal reward"
+        );
+    }
+
+    // A validator of the reserve is paid, and has no attestation reward.
+    for &validator_index in &reserve_validators {
+        assert!(
+            balance_change(validator_index) > 0,
+            "validator {validator_index} of the reserve should be paid"
+        );
+    }
+    let rewards_of_reserve = harness
+        .chain
+        .compute_attestation_rewards(
+            rewards_epoch,
+            reserve_validators
+                .iter()
+                .map(|validator_index| ValidatorId::Index(*validator_index as u64))
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        rewards_of_reserve.total_rewards.len(),
+        reserve_validators.len()
+    );
+    for reward in &rewards_of_reserve.total_rewards {
+        assert_eq!(
+            (reward.head, reward.target, reward.source, reward.inactivity),
+            (0, 0, 0, 0),
+            "validator {} of the reserve has no attestation reward",
+            reward.validator_index
+        );
+    }
+}
+
+/// A node that starts from a checkpoint of a Pq chain backfills the blocks and the payload
+/// envelopes before its anchor. Their XMSS signatures are verified against the keys that the
+/// head state holds: a batch with a block or an envelope that another validator signed is
+/// refused, and so is a batch with an envelope that carries a BLS signature.
+#[tokio::test]
+async fn pq_checkpoint_sync_backfills_blocks_and_envelopes() {
+    use beacon_chain::payload_envelope_verification::AvailableEnvelope;
+
+    // A node that stores every data column, as the one of `weak_subjectivity_sync_test`, so
+    // that it has the columns that go with the envelopes of the backfilled blocks.
+    let db_path = tempdir().unwrap();
+    let full_store = get_store_generic(
+        &db_path,
+        StoreConfig::default(),
+        ForkName::Pq.make_genesis_spec(E::default_spec()),
+    );
+    let harness = get_harness_import_all_data_columns(full_store, LOW_VALIDATOR_COUNT);
+    let spec = harness.spec.clone();
+    let genesis_validators_root = harness.chain.genesis_validators_root;
+
+    // A chain with its full history, and a checkpoint in it: the block and the state at the
+    // start of the second epoch.
+    let genesis_state = harness.get_current_state();
+    let checkpoint_slot = Slot::new(E::slots_per_epoch());
+    let head_slot = checkpoint_slot + 2;
+    let slots = (1..=head_slot.as_u64()).map(Slot::new).collect::<Vec<_>>();
+    harness
+        .add_attested_blocks_at_slots(genesis_state.clone(), &slots, &[])
+        .await;
+    let block_root_at = |slot: Slot| {
+        harness
+            .chain
+            .block_root_at_slot(slot, WhenSlotSkipped::None)
+            .unwrap()
+            .expect("the chain has a block at every slot")
+    };
+
+    let wss_block_root = block_root_at(checkpoint_slot);
+    let wss_block = harness
+        .chain
+        .store
+        .get_full_block(&wss_block_root)
+        .unwrap()
+        .unwrap();
+    let wss_state_root = harness
+        .chain
+        .state_root_at_slot(checkpoint_slot)
+        .unwrap()
+        .unwrap();
+    let wss_state = harness
+        .chain
+        .store
+        .get_state(&wss_state_root, Some(checkpoint_slot), CACHE_STATE_IN_TESTS)
+        .unwrap()
+        .unwrap();
+
+    // A second chain that starts from the checkpoint, as `weak_subjectivity_sync_test` builds
+    // it.
+    let temp2 = tempdir().unwrap();
+    let store = get_store_generic(&temp2, StoreConfig::default(), (*spec).clone());
+    let mock = mock_execution_layer_from_parts(spec.clone(), harness.runtime.task_executor.clone());
+    let slot_clock = TestingSlotClock::new(
+        Slot::new(0),
+        Duration::from_secs(harness.chain.genesis_time),
+        spec.get_slot_duration(),
+    );
+    slot_clock.set_slot(harness.get_current_slot().as_u64());
+    let (shutdown_tx, _shutdown_rx) = futures::channel::mpsc::channel(1);
+    let beacon_chain =
+        BeaconChainBuilder::<DiskHarnessType<E>>::new(Spec::default(), get_kzg(&spec))
+            .chain_config(ChainConfig {
+                // The mock EL produces synthetic execution block hashes which cannot survive a real
+                // RLP block hash recompute.
+                verify_envelope_payload_hash_on_cl: false,
+                ..ChainConfig::default()
+            })
+            .store(store)
+            .custom_spec(spec.clone())
+            .task_executor(harness.chain.task_executor.clone())
+            .weak_subjectivity_state(wss_state, wss_block, None, genesis_state)
+            .unwrap()
+            .store_migrator_config(MigratorConfig::default().blocking())
+            .slot_clock(slot_clock)
+            .shutdown_sender(shutdown_tx)
+            .event_handler(Some(ServerSentEventHandler::new_with_capacity(1)))
+            .execution_layer(Some(mock.el))
+            .ordered_custody_column_indices(generate_data_column_indices_rand_order::<E>())
+            .rng(Box::new(StdRng::seed_from_u64(42)))
+            .build()
+            .expect("should build a Pq chain from a checkpoint");
+    assert_eq!(beacon_chain.store.get_oldest_block_slot(), checkpoint_slot);
+    assert!(
+        beacon_chain
+            .store
+            .get_blinded_block(&block_root_at(Slot::new(1)))
+            .unwrap()
+            .is_none(),
+        "the chain should start without the blocks before its checkpoint"
+    );
+
+    // The blocks before the checkpoint with their envelopes, without the genesis block, and
+    // the checkpoint block, which backfill imports again.
+    let backfill_slots = (1..=checkpoint_slot.as_u64()).map(Slot::new);
+    let blocks_to_backfill = backfill_slots
+        .clone()
+        .map(|slot| {
+            let block_root = block_root_at(slot);
+            let block = harness
+                .chain
+                .store
+                .get_full_block(&block_root)
+                .unwrap()
+                .unwrap();
+            harness.build_range_sync_block_from_store_blobs(Some(block_root), Arc::new(block))
+        })
+        .collect::<Vec<_>>();
+    harness
+        .chain
+        .data_availability_checker
+        .batch_verify_kzg_for_range_sync_blocks(&blocks_to_backfill)
+        .expect("should verify kzg");
+
+    let RangeSyncBlock::Gloas {
+        block_root,
+        block,
+        envelope,
+    } = blocks_to_backfill[0].clone()
+    else {
+        panic!("a Pq block is backfilled with its envelope");
+    };
+    let (envelope, columns) = envelope
+        .expect("the payload of the block was revealed")
+        .deconstruct();
+    let SignedExecutionPayloadEnvelope::Pq(envelope) = Arc::unwrap_or_clone(envelope) else {
+        panic!("the envelope of a Pq block is a Pq envelope");
+    };
+    let slot = block.slot();
+    let fork = spec.fork_at_epoch(block.epoch());
+    let other_validator = (block.message().proposer_index() as usize + 1) % LOW_VALIDATOR_COUNT;
+    let available_envelope = |envelope: SignedExecutionPayloadEnvelope<E>| {
+        AvailableEnvelope::new(
+            Arc::new(envelope),
+            columns.clone(),
+            block.message().body().execution_payload_bid().unwrap(),
+            &harness.chain.custody_context,
+        )
+        .unwrap()
+    };
+
+    // The first block of the batch, signed by another validator.
+    let message = Arc::unwrap_or_clone(block.clone()).into_message();
+    let proposer_domain = spec.get_domain(
+        block.epoch(),
+        Domain::BeaconProposer,
+        &fork,
+        genesis_validators_root,
+    );
+    let forged_block = SignedBeaconBlock::from_block_pq(
+        message.clone(),
+        harness.sign_xmss_at_slot(
+            other_validator,
+            message.signing_root(proposer_domain),
+            slot,
+            XmssSlotLeaf::BlockProposal,
+        ),
+    )
+    .unwrap();
+    assert_eq!(forged_block.canonical_root(), block_root);
+    let mut batch_with_forged_block = blocks_to_backfill.clone();
+    batch_with_forged_block[0] = RangeSyncBlock::Gloas {
+        block_root,
+        block: Arc::new(forged_block),
+        envelope: Some(available_envelope(SignedExecutionPayloadEnvelope::Pq(
+            envelope.clone(),
+        ))),
+    };
+
+    // Its envelope, signed by another validator.
+    let forged_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+        message: envelope.message.clone(),
+        signature: harness.sign_xmss_at_slot(
+            other_validator,
+            envelope.signing_root(&fork, genesis_validators_root, &spec),
+            slot,
+            XmssSlotLeaf::PayloadEnvelope,
+        ),
+    });
+    let mut batch_with_forged_envelope = blocks_to_backfill.clone();
+    batch_with_forged_envelope[0] = RangeSyncBlock::Gloas {
+        block_root,
+        block: block.clone(),
+        envelope: Some(available_envelope(forged_envelope)),
+    };
+
+    for invalid_batch in [batch_with_forged_block, batch_with_forged_envelope] {
+        assert!(matches!(
+            beacon_chain
+                .import_historical_block_batch(invalid_batch)
+                .unwrap_err(),
+            HistoricalBlockError::InvalidSignature
+        ));
+        assert_eq!(beacon_chain.store.get_oldest_block_slot(), checkpoint_slot);
+    }
+
+    // Its envelope as one of the Gloas fork, whose signature is a BLS signature.
+    let bls_envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
+            payload: envelope.message.payload.clone(),
+            execution_requests: ExecutionRequestsGloas::default(),
+            builder_index: envelope.message.builder_index,
+            beacon_block_root: envelope.message.beacon_block_root,
+            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+        },
+        signature: Signature::empty(),
+    });
+    let mut batch_with_bls_envelope = blocks_to_backfill.clone();
+    batch_with_bls_envelope[0] = RangeSyncBlock::Gloas {
+        block_root,
+        block: block.clone(),
+        envelope: Some(available_envelope(bls_envelope)),
+    };
+    assert!(matches!(
+        beacon_chain
+            .import_historical_block_batch(batch_with_bls_envelope)
+            .unwrap_err(),
+        HistoricalBlockError::InvalidEnvelope { block_root: invalid_root, .. }
+            if invalid_root == block_root
+    ));
+    assert_eq!(beacon_chain.store.get_oldest_block_slot(), checkpoint_slot);
+
+    // The valid blocks are imported, in two batches from the checkpoint back to genesis.
+    let batch_size = blocks_to_backfill.len() / 2;
+    for batch in blocks_to_backfill.rchunks(batch_size) {
+        assert_eq!(
+            beacon_chain
+                .import_historical_block_batch(batch.to_vec())
+                .expect("should backfill a batch of Pq blocks"),
+            batch.len()
+        );
+    }
+    assert_eq!(beacon_chain.store.get_oldest_block_slot(), 0);
+    // The same blocks again are ignored.
+    assert_eq!(
+        beacon_chain
+            .import_historical_block_batch(blocks_to_backfill)
+            .unwrap(),
+        0
+    );
+
+    // Every backfilled block is stored with its envelope, under the root that the chain with
+    // the full history has at its slot.
+    for slot in backfill_slots {
+        let block_root = block_root_at(slot);
+        assert_eq!(
+            beacon_chain
+                .block_root_at_slot(slot, WhenSlotSkipped::None)
+                .unwrap(),
+            Some(block_root)
+        );
+        assert!(matches!(
+            beacon_chain.store.get_blinded_block(&block_root).unwrap(),
+            Some(SignedBeaconBlock::Pq(_))
+        ));
+        assert!(
+            beacon_chain
+                .store
+                .payload_envelope_summary_exists(&block_root)
+                .unwrap(),
+            "the envelope of the block at slot {slot} should be stored"
+        );
+    }
+    assert_eq!(
+        beacon_chain
+            .block_root_at_slot(Slot::new(0), WhenSlotSkipped::None)
+            .unwrap(),
+        Some(harness.chain.genesis_block_root)
+    );
 }
 
 // Ensure blocks from abandoned forks are pruned from the Hot DB

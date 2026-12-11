@@ -5,7 +5,13 @@ use crate::{BeaconChain, BeaconChainTypes, WhenSlotSkipped, metrics};
 use fixed_bytes::FixedBytesExtended;
 use itertools::Itertools;
 use state_processing::{
-    per_block_processing::ParallelSignatureSets,
+    per_block_processing::{
+        ParallelSignatureSets,
+        xmss_signature_sets::{
+            XmssSignatureSet, block_proposal_xmss_signature_set_from_parts,
+            verify_xmss_signature_sets,
+        },
+    },
     signature_sets::{Error as SignatureSetError, block_proposal_signature_set_from_parts},
 };
 use std::borrow::Cow;
@@ -15,7 +21,8 @@ use store::{AnchorInfo, DBColumn, DataInfo, Error as StoreError, KeyValueStore, 
 use strum::IntoStaticStr;
 use tracing::{debug, debug_span, instrument};
 use types::{
-    EthSpec, Hash256, SignedExecutionPayloadEnvelope, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    BeaconState, BuilderIndex, Epoch, EthSpec, Hash256, SignedExecutionPayloadEnvelope, Slot,
+    XmssPublicKey, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
 /// Use a longer timeout on the pubkey cache.
@@ -46,7 +53,8 @@ pub enum HistoricalBlockError {
     /// A Gloas payload envelope failed verification against its block's committed bid
     /// (e.g. the recomputed execution block hash doesn't match). Caller should retry/penalize.
     InvalidEnvelope { block_root: Hash256, reason: String },
-    /// The proposer pubkey of a root-chained block is missing from the pubkey cache.
+    /// The proposer pubkey of a root-chained block is missing from the pubkey cache, or the
+    /// head state holds no XMSS key for the proposer of a root-chained Pq block.
     /// Logic error: internal inconsistency, do not penalize peers.
     MissingProposerPubkey {
         block_root: Hash256,
@@ -54,9 +62,6 @@ pub enum HistoricalBlockError {
     },
     /// Internal store error
     StoreError(StoreError),
-    /// The named verification of a Pq payload envelope is not implemented. Do not penalize
-    /// peers.
-    PqNotImplemented(String),
 }
 
 impl From<StoreError> for HistoricalBlockError {
@@ -75,6 +80,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// root listed in its successor, then the whole batch will be discarded and
     /// `MismatchedBlockRoot` will be returned. If any proposer signature is invalid then
     /// `SignatureSetError` or `InvalidSignature` will be returned.
+    ///
+    /// The proposer signatures of Pq blocks and the signatures of their payload envelopes are
+    /// XMSS signatures, verified against the keys registered in the head state. If any of them
+    /// is invalid then `InvalidSignature` will be returned.
     ///
     /// To align with sync we allow some excess blocks with slots greater than or equal to
     /// `oldest_block_slot` to be provided. They will be re-imported to fill the columns of the
@@ -155,8 +164,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let mut cold_batch = Vec::with_capacity(blocks_to_import.len());
         let mut hot_batch = Vec::with_capacity(blocks_to_import.len());
         let mut signed_blocks = Vec::with_capacity(blocks_to_import.len());
-        // Self-built envelopes whose signatures are verified in the batch signature section
-        // below, using the proposer pubkey from the (batch-verified) block.
+        // Envelopes whose signatures are verified in the batch signature section below: the
+        // self-built ones, using the proposer pubkey from the (batch-verified) block, and
+        // every Pq envelope.
         let mut envelopes_to_verify = Vec::new();
 
         for range_sync_block in blocks_to_import.into_iter().rev() {
@@ -269,7 +279,22 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                             }
                         })?;
                     }
-                    if envelope.envelope().builder_index() == BUILDER_INDEX_SELF_BUILD {
+                    // [New in Pq] The envelope of a Pq block carries an XMSS signature, and the
+                    // envelope of no other block does. The peer chooses the type that an
+                    // envelope decodes as, so a BLS signature must not stand in for it.
+                    let is_pq_envelope = matches!(
+                        envelope.envelope().as_ref(),
+                        SignedExecutionPayloadEnvelope::Pq(_)
+                    );
+                    if is_pq_envelope != block.fork_name_unchecked().pq_enabled() {
+                        return Err(HistoricalBlockError::InvalidEnvelope {
+                            block_root,
+                            reason: "envelope is not of the fork of its block".to_string(),
+                        });
+                    }
+                    if is_pq_envelope
+                        || envelope.envelope().builder_index() == BUILDER_INDEX_SELF_BUILD
+                    {
                         envelopes_to_verify.push((
                             block_root,
                             envelope.envelope().clone(),
@@ -359,6 +384,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // is safe because we've already checked that `blocks_to_import` is non-empty.
         let sig_timer = metrics::start_timer(&metrics::BACKFILL_SIGNATURE_TOTAL_TIMES);
         let setup_timer = metrics::start_timer(&metrics::BACKFILL_SIGNATURE_SETUP_TIMES);
+
+        // [New in Pq] The signatures of Pq blocks and envelopes are XMSS signatures, collected
+        // here and verified in one batch below. Their keys are read from the registrations of
+        // the head state. Every block of the batch is root-chained to the anchor block, of
+        // which the head is a descendant, so the head state descends from the state that the
+        // block was valid in. Registrations are only ever appended and a validator is looked
+        // up by its first one, so the head state holds the key that the proposer signed with.
+        let head = self.canonical_head.cached_head();
+        let head_state = &head.snapshot.beacon_state;
+        let mut xmss_signature_sets = Vec::new();
+
         let pubkey_cache = self
             .validator_pubkey_cache
             .try_read_for(PUBKEY_CACHE_LOCK_TIMEOUT)
@@ -366,34 +402,61 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // Verify self-built envelope signatures with the proposer's pubkey. The proposer index
         // is trusted because the containing block's proposer signature is verified below.
-        // External-builder envelopes cannot be verified historically (the builder registry is
-        // not reconstructible without historical states); their contents are still bound to the
-        // bid via the block hash recompute above.
+        // External-builder envelopes with a BLS signature cannot be verified historically (the
+        // builder registry is not reconstructible without historical states); their contents
+        // are still bound to the bid via the block hash recompute above.
         for (envelope_block_root, signed_envelope, proposer_index, epoch) in &envelopes_to_verify {
-            let pubkey = pubkey_cache.get(*proposer_index as usize).ok_or(
-                HistoricalBlockError::MissingProposerPubkey {
-                    block_root: *envelope_block_root,
-                    proposer_index: *proposer_index,
-                },
-            )?;
             let fork = self.spec.fork_at_epoch(*epoch);
-            // A Pq envelope carries an XMSS signature, which this function does not verify.
-            let SignedExecutionPayloadEnvelope::Gloas(signed_envelope) = signed_envelope.as_ref()
-            else {
-                return Err(HistoricalBlockError::PqNotImplemented(
-                    "Pq envelope signature verification".to_owned(),
-                ));
-            };
-            if !signed_envelope.verify_signature(
-                pubkey,
-                &fork,
-                self.genesis_validators_root,
-                &self.spec,
-            ) {
-                return Err(HistoricalBlockError::InvalidEnvelope {
-                    block_root: *envelope_block_root,
-                    reason: "invalid self-build envelope signature".to_string(),
-                });
+            match signed_envelope.as_ref() {
+                SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                    let pubkey = pubkey_cache.get(*proposer_index as usize).ok_or(
+                        HistoricalBlockError::MissingProposerPubkey {
+                            block_root: *envelope_block_root,
+                            proposer_index: *proposer_index,
+                        },
+                    )?;
+                    if !signed_envelope.verify_signature(
+                        pubkey,
+                        &fork,
+                        self.genesis_validators_root,
+                        &self.spec,
+                    ) {
+                        return Err(HistoricalBlockError::InvalidEnvelope {
+                            block_root: *envelope_block_root,
+                            reason: "invalid self-build envelope signature".to_string(),
+                        });
+                    }
+                }
+                // [New in Pq] The XMSS signature of the proposer for a self-build, and of the
+                // builder otherwise.
+                SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
+                    let builder_index = signed_envelope.message.builder_index;
+                    let pubkey = if builder_index == BUILDER_INDEX_SELF_BUILD {
+                        proposer_xmss_pubkey(head_state, *envelope_block_root, *proposer_index)?
+                    } else if let Some(pubkey) =
+                        builder_xmss_pubkey(head_state, builder_index, *epoch)
+                    {
+                        pubkey
+                    } else {
+                        // The contents of the envelope are still bound to the bid via the
+                        // block hash recompute above.
+                        debug!(
+                            block_root = ?envelope_block_root,
+                            builder_index,
+                            "Not verifying backfilled envelope signature of unknown builder"
+                        );
+                        continue;
+                    };
+                    xmss_signature_sets.push(XmssSignatureSet::new(
+                        pubkey,
+                        signed_envelope.signing_root(
+                            &fork,
+                            self.genesis_validators_root,
+                            &self.spec,
+                        ),
+                        &signed_envelope.signature,
+                    ));
+                }
             }
         }
         let block_roots = signed_blocks
@@ -402,10 +465,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .iter()
             .map(|block| block.parent_root())
             .chain(iter::once(last_block_root));
-        let signature_set = signed_blocks
+        let (pq_blocks, bls_blocks): (Vec<_>, Vec<_>) = signed_blocks
             .iter()
             .zip_eq(block_roots)
             .filter(|&(_block, block_root)| block_root != self.genesis_block_root)
+            .partition(|(block, _block_root)| block.fork_name_unchecked().pq_enabled());
+        let bls_signature_sets = bls_blocks
+            .into_iter()
             .map(|(block, block_root)| {
                 block_proposal_signature_set_from_parts(
                     block,
@@ -418,13 +484,34 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 )
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(HistoricalBlockError::SignatureSet)
-            .map(ParallelSignatureSets::from)?;
+            .map_err(HistoricalBlockError::SignatureSet)?;
         drop(pubkey_cache);
+        for (block, block_root) in pq_blocks {
+            let proposer_index = block.message().proposer_index();
+            xmss_signature_sets.push(
+                block_proposal_xmss_signature_set_from_parts(
+                    block,
+                    Some(block_root),
+                    proposer_xmss_pubkey(head_state, block_root, proposer_index)?,
+                    &self.spec.fork_at_epoch(block.message().epoch()),
+                    self.genesis_validators_root,
+                    &self.spec,
+                )
+                .map_err(HistoricalBlockError::SignatureSet)?,
+            );
+        }
         drop(setup_timer);
 
+        // This function runs on a blocking thread of the beacon processor, so the BLS batch and
+        // the XMSS signatures, which are verified in parallel on the rayon pool of that thread,
+        // stay off the async executor.
         let verify_timer = metrics::start_timer(&metrics::BACKFILL_SIGNATURE_VERIFY_TIMES);
-        if !signature_set.verify() {
+        // A batch of Pq blocks only has no BLS signature. Otherwise an empty batch of BLS
+        // signatures is not valid.
+        let bls_signatures_valid = (bls_signature_sets.is_empty()
+            && !xmss_signature_sets.is_empty())
+            || ParallelSignatureSets::from(bls_signature_sets).verify();
+        if !bls_signatures_valid || !verify_xmss_signature_sets(&xmss_signature_sets) {
             return Err(HistoricalBlockError::InvalidSignature);
         }
         drop(verify_timer);
@@ -499,4 +586,43 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         Ok(num_relevant)
     }
+}
+
+/// The XMSS public key that the proposer of the root-chained Pq block with `block_root`
+/// registered, as `state` has it. `state` must descend from the block.
+///
+/// A proposer without a key is an internal inconsistency: the block could not have been valid.
+fn proposer_xmss_pubkey<E: EthSpec>(
+    state: &BeaconState<E>,
+    block_root: Hash256,
+    proposer_index: u64,
+) -> Result<XmssPublicKey, HistoricalBlockError> {
+    state
+        .get_validator_xmss_pubkey(proposer_index as usize)
+        .ok()
+        .filter(|pubkey| *pubkey != XmssPublicKey::empty())
+        .ok_or(HistoricalBlockError::MissingProposerPubkey {
+            block_root,
+            proposer_index,
+        })
+}
+
+/// The XMSS public key that the builder of the payload of a root-chained Pq block of
+/// `block_epoch` registered, as `state` has it. `state` must descend from the block.
+///
+/// A builder index is reused once its builder has withdrawn, and the registration of a builder
+/// is found by the BLS public key at its index. A builder can only bid once the epoch of its
+/// deposit is finalized, so the builder at `builder_index` in `state` is the one of the block
+/// if it was deposited before `block_epoch`. Returns `None` otherwise, and for an index that
+/// `state` does not know: the key of the builder of the block cannot be told then.
+fn builder_xmss_pubkey<E: EthSpec>(
+    state: &BeaconState<E>,
+    builder_index: BuilderIndex,
+    block_epoch: Epoch,
+) -> Option<XmssPublicKey> {
+    let builder = state.get_builder(builder_index).ok()?;
+    if builder.deposit_epoch >= block_epoch {
+        return None;
+    }
+    state.get_builder_xmss_pubkey(builder_index).ok()
 }

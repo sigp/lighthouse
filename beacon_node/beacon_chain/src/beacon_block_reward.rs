@@ -24,19 +24,16 @@ use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, 
 type BeaconBlockSubRewardValue = u64;
 
 impl<T: BeaconChainTypes> BeaconChain<T> {
-    /// Returns `BeaconChainError::PqNotImplemented` for a Pq block, whose rewards are those of
-    /// the Pq state transition.
+    /// The rewards that the proposer of `block` earns for what the block includes, given the
+    /// `state` that the block is applied to, advanced to the slot of the block.
+    ///
+    /// A Pq block has no sync aggregate. Its proposer is rewarded for the attestations and the
+    /// proposer and attester slashings of the block, as the proposer of a Gloas block is.
     pub fn compute_beacon_block_reward<Payload: AbstractExecPayload<T::EthSpec>>(
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
         state: &mut BeaconState<T::EthSpec>,
     ) -> Result<StandardBlockReward, BeaconChainError> {
-        if block.fork_name_unchecked().pq_enabled() {
-            return Err(BeaconChainError::PqNotImplemented(
-                "block reward of a Pq block".to_owned(),
-            ));
-        }
-
         if block.slot() != state.slot() {
             return Err(BeaconChainError::BlockRewardSlotError);
         }
@@ -153,12 +150,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
-        let proposer_slashings = block.body().proposer_slashings()?;
+        // [Modified in Pq] The proposer slashings of a Pq block are of XMSS-signed headers.
+        let slashed_proposer_indices: Vec<u64> =
+            if let Ok(proposer_slashings) = block.body().proposer_slashings_pq() {
+                proposer_slashings
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            } else {
+                block
+                    .body()
+                    .proposer_slashings()?
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            };
 
-        for proposer_slashing in proposer_slashings {
+        for slashed_proposer_index in slashed_proposer_indices {
             proposer_slashing_reward.safe_add_assign(
                 state
-                    .get_validator(proposer_slashing.proposer_index() as usize)?
+                    .get_validator(slashed_proposer_index as usize)?
                     .effective_balance
                     .safe_div(state.get_whistleblower_reward_quotient(&self.spec))?,
             )?;
