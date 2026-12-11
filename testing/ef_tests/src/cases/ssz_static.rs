@@ -5,7 +5,10 @@ use context_deserialize::ContextDeserialize;
 use serde::Deserialize;
 use ssz::Decode;
 use tree_hash::TreeHash;
-use types::{BeaconBlock, BeaconState, DataColumnsByRootIdentifier, Hash256, SignedBeaconBlock};
+use types::{
+    BeaconBlock, BeaconState, DataColumnsByRootIdentifier, ExecutionPayloadEnvelope,
+    ForkVersionDecode, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct SszStaticRoots {
@@ -17,44 +20,108 @@ struct SszStaticRoots {
 /// Runner for types that implement `ssz::Decode`.
 #[derive(Debug, Clone)]
 pub struct SszStatic<T> {
-    roots: SszStaticRoots,
+    roots: Option<SszStaticRoots>,
     serialized: Vec<u8>,
-    value: T,
+    value: Option<T>,
 }
 
 /// Runner for `BeaconState` (with tree hash cache).
 #[derive(Debug, Clone)]
 pub struct SszStaticTHC<T> {
-    roots: SszStaticRoots,
+    roots: Option<SszStaticRoots>,
     serialized: Vec<u8>,
-    value: T,
+    value: Option<T>,
 }
 
 /// Runner for types that require a `ChainSpec` to be decoded (`BeaconBlock`, etc).
 #[derive(Debug, Clone)]
 pub struct SszStaticWithSpec<T> {
-    roots: SszStaticRoots,
+    roots: Option<SszStaticRoots>,
     serialized: Vec<u8>,
-    value: T,
+    value: Option<T>,
+}
+
+/// The parts of an `ssz_static` case: the expected roots, the serialized bytes and the decoded
+/// value.
+///
+/// `ssz_limit` cases have no `value.yaml`: the bytes of a valid case come with roots, and the
+/// bytes of an invalid case (`meta.yaml` with `valid: false`) must fail to decode.
+type SszStaticParts<T> = (Option<SszStaticRoots>, Vec<u8>, Option<T>);
+
+#[derive(Debug, Clone, Deserialize)]
+struct SszStaticMeta {
+    valid: bool,
 }
 
 fn load_from_dir<T: SszStaticType + for<'de> ContextDeserialize<'de, ForkName>>(
     path: &Path,
     fork_name: ForkName,
-) -> Result<(SszStaticRoots, Vec<u8>, T), Error> {
+) -> Result<SszStaticParts<T>, Error> {
     load_from_dir_with_context(path, fork_name)
 }
 
 fn load_from_dir_with_context<T: SszStaticType + for<'de> ContextDeserialize<'de, C>, C>(
     path: &Path,
     context: C,
-) -> Result<(SszStaticRoots, Vec<u8>, T), Error> {
-    let roots = yaml_decode_file(&path.join("roots.yaml"))?;
-    let serialized = snappy_decode_file(&path.join("serialized.ssz_snappy"))
-        .expect("serialized.ssz_snappy exists");
-    let value = context_yaml_decode_file(&path.join("value.yaml"), context)?;
+) -> Result<SszStaticParts<T>, Error> {
+    let serialized = snappy_decode_file(&path.join("serialized.ssz_snappy"))?;
 
-    Ok((roots, serialized, value))
+    let meta_path = path.join("meta.yaml");
+    if meta_path.exists() && !yaml_decode_file::<SszStaticMeta>(&meta_path)?.valid {
+        return Ok((None, serialized, None));
+    }
+
+    let roots = yaml_decode_file(&path.join("roots.yaml"))?;
+    let value_path = path.join("value.yaml");
+    let value = if value_path.exists() {
+        Some(context_yaml_decode_file(&value_path, context)?)
+    } else {
+        None
+    };
+
+    Ok((Some(roots), serialized, value))
+}
+
+/// Checks one `ssz_static` case.
+///
+/// - With a value: it serializes to the bytes, the bytes decode to it, and its root matches.
+/// - Without a value (a valid `ssz_limit` case): the bytes decode, re-encode to themselves, and
+///   the root matches.
+/// - Without roots (an invalid `ssz_limit` case): the bytes fail to decode.
+fn check_case<T: SszStaticType>(
+    roots: &Option<SszStaticRoots>,
+    serialized: &[u8],
+    value: &Option<T>,
+    decode: impl Fn(&[u8]) -> Result<T, ssz::DecodeError>,
+    root_of: impl Fn(&T) -> Hash256,
+) -> Result<(), Error> {
+    let Some(roots) = roots else {
+        return match decode(serialized) {
+            Ok(_) => Err(Error::DidntFail(format!(
+                "invalid SSZ ({} bytes) decoded successfully",
+                serialized.len()
+            ))),
+            Err(_) => Ok(()),
+        };
+    };
+
+    let decoded;
+    let value = match value {
+        Some(value) => {
+            check_serialization(value, serialized, decode)?;
+            value
+        }
+        None => {
+            decoded = decode(serialized)
+                .map_err(|e| Error::NotEqual(format!("valid SSZ failed to decode: {e:?}")))?;
+            compare_result::<Vec<u8>, Error>(
+                &Ok(decoded.as_ssz_bytes()),
+                &Some(serialized.to_vec()),
+            )?;
+            &decoded
+        }
+    };
+    check_tree_hash(&roots.root, root_of(value).as_slice())
 }
 
 impl<T: SszStaticType + for<'de> ContextDeserialize<'de, ForkName>> LoadCase for SszStatic<T> {
@@ -104,24 +171,31 @@ pub fn check_tree_hash(expected_str: &str, actual_root: &[u8]) -> Result<(), Err
 
 impl<T: SszStaticType + TreeHash + Decode> Case for SszStatic<T> {
     fn result(&self, _case_index: usize, _fork_name: ForkName) -> Result<(), Error> {
-        check_serialization(&self.value, &self.serialized, T::from_ssz_bytes)?;
-        check_tree_hash(&self.roots.root, self.value.tree_hash_root().as_slice())?;
-        Ok(())
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            T::from_ssz_bytes,
+            |value| value.tree_hash_root(),
+        )
     }
 }
 
 impl<E: EthSpec> Case for SszStaticTHC<BeaconState<E>> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         let spec = &testing_spec::<E>(fork_name);
-        check_serialization(&self.value, &self.serialized, |bytes| {
-            BeaconState::from_ssz_bytes(bytes, spec)
-        })?;
-
-        let mut state = self.value.clone();
-        let cached_tree_hash_root = state.update_tree_hash_cache().unwrap();
-        check_tree_hash(&self.roots.root, cached_tree_hash_root.as_slice())?;
-
-        Ok(())
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            |bytes| BeaconState::from_ssz_bytes(bytes, spec),
+            |state| {
+                let mut state = state.clone();
+                state
+                    .update_tree_hash_cache()
+                    .expect("tree hash cache should build")
+            },
+        )
     }
 }
 
@@ -138,11 +212,13 @@ impl<E: EthSpec> LoadCase for SszStaticWithSpec<BeaconBlock<E>> {
 impl<E: EthSpec> Case for SszStaticWithSpec<BeaconBlock<E>> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         let spec = &testing_spec::<E>(fork_name);
-        check_serialization(&self.value, &self.serialized, |bytes| {
-            BeaconBlock::from_ssz_bytes(bytes, spec)
-        })?;
-        check_tree_hash(&self.roots.root, self.value.tree_hash_root().as_slice())?;
-        Ok(())
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            |bytes| BeaconBlock::from_ssz_bytes(bytes, spec),
+            |value| value.tree_hash_root(),
+        )
     }
 }
 
@@ -159,11 +235,59 @@ impl<E: EthSpec> LoadCase for SszStaticWithSpec<SignedBeaconBlock<E>> {
 impl<E: EthSpec> Case for SszStaticWithSpec<SignedBeaconBlock<E>> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         let spec = &testing_spec::<E>(fork_name);
-        check_serialization(&self.value, &self.serialized, |bytes| {
-            SignedBeaconBlock::from_ssz_bytes(bytes, spec)
-        })?;
-        check_tree_hash(&self.roots.root, self.value.tree_hash_root().as_slice())?;
-        Ok(())
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            |bytes| SignedBeaconBlock::from_ssz_bytes(bytes, spec),
+            |value| value.tree_hash_root(),
+        )
+    }
+}
+
+impl<E: EthSpec> LoadCase for SszStaticWithSpec<ExecutionPayloadEnvelope<E>> {
+    fn load_from_dir(path: &Path, fork_name: ForkName) -> Result<Self, Error> {
+        load_from_dir(path, fork_name).map(|(roots, serialized, value)| Self {
+            roots,
+            serialized,
+            value,
+        })
+    }
+}
+
+/// [Modified in Heze:EIP8483] the envelope type depends on the fork.
+impl<E: EthSpec> Case for SszStaticWithSpec<ExecutionPayloadEnvelope<E>> {
+    fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            |bytes| ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name),
+            |value| value.tree_hash_root(),
+        )
+    }
+}
+
+impl<E: EthSpec> LoadCase for SszStaticWithSpec<SignedExecutionPayloadEnvelope<E>> {
+    fn load_from_dir(path: &Path, fork_name: ForkName) -> Result<Self, Error> {
+        load_from_dir(path, fork_name).map(|(roots, serialized, value)| Self {
+            roots,
+            serialized,
+            value,
+        })
+    }
+}
+
+/// [Modified in Heze:EIP8483] the envelope type depends on the fork.
+impl<E: EthSpec> Case for SszStaticWithSpec<SignedExecutionPayloadEnvelope<E>> {
+    fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            |bytes| SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name),
+            |value| value.tree_hash_root(),
+        )
     }
 }
 
@@ -179,10 +303,12 @@ impl<E: EthSpec> LoadCase for SszStaticWithSpec<DataColumnsByRootIdentifier<E>> 
 
 impl<E: EthSpec> Case for SszStaticWithSpec<DataColumnsByRootIdentifier<E>> {
     fn result(&self, _case_index: usize, _fork_name: ForkName) -> Result<(), Error> {
-        check_serialization(&self.value, &self.serialized, |bytes| {
-            DataColumnsByRootIdentifier::from_ssz_bytes(bytes)
-        })?;
-        check_tree_hash(&self.roots.root, self.value.tree_hash_root().as_slice())?;
-        Ok(())
+        check_case(
+            &self.roots,
+            &self.serialized,
+            &self.value,
+            |bytes| DataColumnsByRootIdentifier::from_ssz_bytes(bytes),
+            |value| value.tree_hash_root(),
+        )
     }
 }

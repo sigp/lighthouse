@@ -6164,13 +6164,13 @@ async fn payload_envelope_storage_body_encoding() {
         },
     ] {
         let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+            message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
-            },
+            }),
             signature: Signature::empty(),
         };
         store.put_payload_envelope(&block_root, &envelope).unwrap();
@@ -6194,7 +6194,7 @@ async fn payload_envelope_schema_v31_migration() {
     let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
     let block_root = Hash256::repeat_byte(0x11);
     let envelope = SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash: ExecutionBlockHash::repeat_byte(0x22),
                 ..Default::default()
@@ -6203,7 +6203,7 @@ async fn payload_envelope_schema_v31_migration() {
             builder_index: 42,
             beacon_block_root: block_root,
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
-        },
+        }),
         signature: Signature::empty(),
     };
 
@@ -6376,7 +6376,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
     let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
@@ -6399,7 +6399,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             builder_index: 42,
             beacon_block_root: Hash256::from_low_u64_be(slot + 1),
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
-        },
+        }),
         signature: Signature::empty(),
     });
 

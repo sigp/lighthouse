@@ -121,6 +121,8 @@ pub enum BlockProcessingError {
     },
     /// Parent was not full but non-empty execution requests were provided
     NonEmptyParentExecutionRequests,
+    /// [New in Heze:EIP8483] A full parent from before the fork has PQ registration requests.
+    PqRegistrationRequestsFromPreForkParent,
 }
 
 impl From<BeaconStateError> for BlockProcessingError {

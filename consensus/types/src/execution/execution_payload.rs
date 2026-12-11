@@ -223,6 +223,55 @@ pub struct ExecutionPayload<E: EthSpec> {
     pub slot_number: Slot,
 }
 
+/// The Heze payload has the same fields as the Gloas payload, which the Heze execution payload
+/// envelope carries.
+impl<E: EthSpec> From<ExecutionPayloadHeze<E>> for ExecutionPayloadGloas<E> {
+    fn from(payload: ExecutionPayloadHeze<E>) -> Self {
+        let ExecutionPayloadHeze {
+            parent_hash,
+            fee_recipient,
+            state_root,
+            receipts_root,
+            logs_bloom,
+            prev_randao,
+            block_number,
+            gas_limit,
+            gas_used,
+            timestamp,
+            extra_data,
+            base_fee_per_gas,
+            block_hash,
+            transactions,
+            withdrawals,
+            blob_gas_used,
+            excess_blob_gas,
+            block_access_list,
+            slot_number,
+        } = payload;
+        Self {
+            parent_hash,
+            fee_recipient,
+            state_root,
+            receipts_root,
+            logs_bloom,
+            prev_randao,
+            block_number,
+            gas_limit,
+            gas_used,
+            timestamp,
+            extra_data,
+            base_fee_per_gas,
+            block_hash,
+            transactions,
+            withdrawals,
+            blob_gas_used,
+            excess_blob_gas,
+            block_access_list,
+            slot_number,
+        }
+    }
+}
+
 impl<'a, E: EthSpec> ExecutionPayloadRef<'a, E> {
     // this emulates clone on a normal reference type
     pub fn clone_from_ref(&self) -> ExecutionPayload<E> {

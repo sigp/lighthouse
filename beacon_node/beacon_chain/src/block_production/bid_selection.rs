@@ -22,8 +22,7 @@
 use sensitive_url::SensitiveUrl;
 use std::sync::Arc;
 use types::{
-    EthSpec, ExecutionPayloadGloas, ExecutionRequestsGloas, SignedExecutionPayloadBid, Slot,
-    Uint256,
+    EthSpec, ExecutionPayloadGloas, ExecutionRequests, SignedExecutionPayloadBid, Slot, Uint256,
 };
 
 const GWEI_TO_WEI: u64 = 1_000_000_000;
@@ -43,7 +42,8 @@ fn gwei_to_wei(gwei: u64) -> Uint256 {
 /// inspects them.
 pub struct ExecutionPayloadData<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    /// The requests in the type of the payload's fork.
+    pub execution_requests: ExecutionRequests<E>,
     pub builder_index: u64,
     pub slot: Slot,
     pub blobs_and_proofs: (types::BlobsList<E>, types::KzgProofs<E>),
@@ -356,7 +356,7 @@ mod tests {
             },
             ExecutionPayloadData {
                 payload: ExecutionPayloadGloas::default(),
-                execution_requests: ExecutionRequestsGloas::default(),
+                execution_requests: ExecutionRequests::Gloas(Default::default()),
                 builder_index: LOCAL_BUILDER,
                 slot: Slot::new(0),
                 blobs_and_proofs: (VariableList::empty(), VariableList::empty()),

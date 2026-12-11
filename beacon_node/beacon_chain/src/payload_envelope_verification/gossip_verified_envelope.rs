@@ -8,7 +8,7 @@ use store::DatabaseBlock;
 use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
-    ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
+    BeaconStateError, ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
@@ -26,6 +26,10 @@ use crate::{
     validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache},
 };
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
+use state_processing::envelope_processing::EnvelopeProcessingError;
+use state_processing::per_block_processing::{
+    errors::BlockProcessingError, verify_execution_request_list_lengths,
+};
 
 /// Bundles only the dependencies needed for gossip verification of execution payload envelopes,
 /// decoupling `GossipVerifiedEnvelope::new` from the full `BeaconChain`.
@@ -69,90 +73,80 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
         });
     }
 
-    if envelope.parent_beacon_block_root != block.parent_root() {
+    if envelope.parent_beacon_block_root() != block.parent_root() {
         return Err(EnvelopeError::ParentBeaconBlockRootMismatch {
             block: block.parent_root(),
-            envelope: envelope.parent_beacon_block_root,
+            envelope: envelope.parent_beacon_block_root(),
         });
     }
 
     // Builder index matches committed bid.
-    if envelope.builder_index != execution_bid.builder_index {
+    if envelope.builder_index() != execution_bid.builder_index {
         return Err(EnvelopeError::BuilderIndexMismatch {
             committed_bid: execution_bid.builder_index,
-            envelope: envelope.builder_index,
+            envelope: envelope.builder_index(),
         });
     }
 
-    if envelope.payload.prev_randao != execution_bid.prev_randao {
+    if envelope.payload().prev_randao != execution_bid.prev_randao {
         return Err(EnvelopeError::PrevRandaoMismatch {
             committed_bid: execution_bid.prev_randao,
-            envelope: envelope.payload.prev_randao,
+            envelope: envelope.payload().prev_randao,
         });
     }
 
-    if envelope.payload.gas_limit != execution_bid.gas_limit {
+    if envelope.payload().gas_limit != execution_bid.gas_limit {
         return Err(EnvelopeError::GasLimitMismatch {
             committed_bid: execution_bid.gas_limit,
-            envelope: envelope.payload.gas_limit,
+            envelope: envelope.payload().gas_limit,
         });
     }
 
     // The block hash should match the block hash of the execution bid.
-    if envelope.payload.block_hash != execution_bid.block_hash {
+    if envelope.payload().block_hash != execution_bid.block_hash {
         return Err(EnvelopeError::BlockHashMismatch {
             committed_bid: execution_bid.block_hash,
-            envelope: envelope.payload.block_hash,
+            envelope: envelope.payload().block_hash,
         });
     }
 
-    let requests = &envelope.execution_requests;
-    if requests.withdrawals.len() > E::max_withdrawal_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "withdrawal_requests",
-            length: requests.withdrawals.len(),
-            max: E::max_withdrawal_requests_per_payload(),
-        });
+    // [Modified in Heze:EIP8483] the envelope type follows the fork of its block.
+    if envelope.fork_name_unchecked() != block.fork_name_unchecked() {
+        return Err(EnvelopeError::EnvelopeProcessingError(
+            EnvelopeProcessingError::IncorrectEnvelopeVariant {
+                envelope: envelope.fork_name_unchecked(),
+                state: block.fork_name_unchecked(),
+            },
+        ));
     }
-    if requests.consolidations.len() > E::max_consolidation_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "consolidation_requests",
-            length: requests.consolidations.len(),
-            max: E::max_consolidation_requests_per_payload(),
-        });
-    }
-    if requests.builder_deposits.len() > E::max_builder_deposit_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "builder_deposit_requests",
-            length: requests.builder_deposits.len(),
-            max: E::max_builder_deposit_requests_per_payload(),
-        });
-    }
-    if requests.builder_exits.len() > E::max_builder_exit_requests_per_payload() {
-        return Err(EnvelopeError::OperationListTooLong {
-            kind: "builder_exit_requests",
-            length: requests.builder_exits.len(),
-            max: E::max_builder_exit_requests_per_payload(),
-        });
-    }
-    if envelope.payload.withdrawals.len() > E::max_withdrawals_per_payload() {
+
+    let requests = envelope.execution_requests();
+    verify_execution_request_list_lengths(requests).map_err(|e| match e {
+        BlockProcessingError::OperationListTooLong { kind, length, max } => {
+            EnvelopeError::OperationListTooLong { kind, length, max }
+        }
+        BlockProcessingError::BeaconStateError(e) => EnvelopeError::BeaconStateError(e),
+        // The helper only fails on list lengths or a pre-Gloas request variant.
+        _ => EnvelopeError::BeaconStateError(BeaconStateError::IncorrectStateVariant),
+    })?;
+    if envelope.payload().withdrawals.len() > E::max_withdrawals_per_payload() {
         return Err(EnvelopeError::OperationListTooLong {
             kind: "withdrawals",
-            length: envelope.payload.withdrawals.len(),
+            length: envelope.payload().withdrawals.len(),
             max: E::max_withdrawals_per_payload(),
         });
     }
 
     // For a valid block, `bid.parent_block_hash` equals the state's `latest_block_hash`.
-    if envelope.payload.parent_hash != execution_bid.parent_block_hash {
+    if envelope.payload().parent_hash != execution_bid.parent_block_hash {
         return Err(EnvelopeError::ParentHashMismatch {
             committed_bid: execution_bid.parent_block_hash,
-            envelope: envelope.payload.parent_hash,
+            envelope: envelope.payload().parent_hash,
         });
     }
 
     if let Some(index) = envelope
-        .payload
+        .payload()
         .transactions
         .iter()
         .position(|transaction| transaction.is_empty())
@@ -184,7 +178,7 @@ fn verify_payload_transaction_count<T: BeaconChainTypes>(
     let max = max_gas_limit
         .checked_div(ctx.spec.min_transaction_gas)
         .ok_or_else(|| EnvelopeError::InternalError("min_transaction_gas is zero".into()))?;
-    let count = envelope.payload.transactions.len();
+    let count = envelope.payload().transactions.len();
     if count as u64 > max {
         return Err(EnvelopeError::TooManyTransactions { count, max });
     }
@@ -251,7 +245,7 @@ fn load_parent_payload_gas_limit<T: BeaconChainTypes>(
         Some((block_root, true)) => Ok(ctx
             .store
             .get_payload_envelope_summary(&block_root)?
-            .map(|summary| summary.payload_header.gas_limit)),
+            .map(|summary| summary.payload_header().gas_limit)),
         Some((block_root, false)) => {
             Ok(ctx.store.get_blinded_block(&block_root)?.and_then(|block| {
                 block
@@ -281,10 +275,10 @@ fn verify_payload_timestamp<T: BeaconChainTypes>(
         .and_then(|ms| ms.safe_div(1000))
         .and_then(|secs| ctx.genesis_time.safe_add(secs))
         .map_err(|e| EnvelopeError::InternalError(format!("timestamp overflow: {e:?}")))?;
-    if envelope.payload.timestamp != expected {
+    if envelope.payload().timestamp != expected {
         return Err(EnvelopeError::IncorrectTimestamp {
             expected,
-            envelope: envelope.payload.timestamp,
+            envelope: envelope.payload().timestamp,
         });
     }
     Ok(())
@@ -296,7 +290,7 @@ fn verify_payload_withdrawals<E: EthSpec>(
     snapshot: &EnvelopeProcessingSnapshot<E>,
 ) -> Result<(), EnvelopeError> {
     let expected_withdrawals = snapshot.pre_state.payload_expected_withdrawals()?;
-    let withdrawals = &envelope.payload.withdrawals;
+    let withdrawals = &envelope.payload().withdrawals;
     if withdrawals.len() != expected_withdrawals.len()
         || !withdrawals.iter().eq(expected_withdrawals.iter())
     {
@@ -324,8 +318,8 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         ctx: &GossipVerificationContext<'_, T>,
     ) -> Result<Self, EnvelopeError> {
         let envelope = &signed_envelope.message;
-        let beacon_block_root = envelope.beacon_block_root;
-        let builder_index = envelope.builder_index;
+        let beacon_block_root = envelope.beacon_block_root();
+        let builder_index = envelope.builder_index();
 
         // Check that we've seen the beacon block for this envelope and that it passes validation.
         // TODO(EIP-7732): We might need some type of status table in order to differentiate between:
@@ -502,7 +496,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         }
 
         if !envelope_already_seen {
-            let payload = &gossip_verified_envelope.signed_envelope.message.payload;
+            let payload = &gossip_verified_envelope.signed_envelope.message.payload();
             ctx.observed_execution_payloads
                 .insert(payload.block_hash, payload.gas_limit);
 
@@ -576,7 +570,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .spawn_blocking_handle(
                 move || {
                     let slot = envelope.slot();
-                    let beacon_block_root = envelope.message.beacon_block_root;
+                    let beacon_block_root = envelope.message.beacon_block_root();
 
                     let ctx = chain.payload_envelope_gossip_verification_context(source);
                     match GossipVerifiedEnvelope::new(envelope, &ctx) {
@@ -618,9 +612,9 @@ mod tests {
     use types::{
         Address, BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, BuilderDepositRequest,
         BuilderExitRequest, ConsolidationRequest, Eth1Data, EthSpec, ExecutionBlockHash,
-        ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionPayloadGloas,
-        ExecutionRequestsGloas, Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
-        Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
+        ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
+        ExecutionPayloadGloas, ExecutionRequestsGloas, Graffiti, Hash256, SignedBeaconBlock,
+        SignedExecutionPayloadBid, Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
     };
 
     use super::verify_envelope_consistency;
@@ -634,7 +628,7 @@ mod tests {
         builder_index: u64,
         block_hash: ExecutionBlockHash,
     ) -> ExecutionPayloadEnvelope<E> {
-        ExecutionPayloadEnvelope {
+        ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash,
                 slot_number: slot,
@@ -644,7 +638,7 @@ mod tests {
             builder_index,
             beacon_block_root: Hash256::ZERO,
             parent_beacon_block_root: Hash256::ZERO,
-        }
+        })
     }
 
     fn make_block(slot: Slot) -> SignedBeaconBlock<E> {
@@ -757,7 +751,7 @@ mod tests {
         let mut envelope = make_envelope(slot, builder_index, block_hash);
         // The block's parent root is `Hash256::ZERO`; claim a different parent beacon
         // block root in the envelope.
-        envelope.parent_beacon_block_root = Hash256::repeat_byte(0x11);
+        *envelope.parent_beacon_block_root_mut() = Hash256::repeat_byte(0x11);
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
@@ -801,7 +795,7 @@ mod tests {
             amount: 0,
         };
         let max = E::max_withdrawals_per_payload();
-        envelope.payload.withdrawals =
+        envelope.payload_mut().withdrawals =
             ProgressiveVariableList::new(vec![withdrawal.clone(); max]).unwrap();
         assert!(verify_envelope_consistency::<E>(&envelope, &block, &bid, Slot::new(0)).is_ok());
 
@@ -825,11 +819,11 @@ mod tests {
         let mut envelope = make_envelope(slot, builder_index, block_hash);
         let block = make_block(slot);
 
-        set_len(&mut envelope.execution_requests, max).unwrap();
+        set_len(envelope.execution_requests_gloas_mut().unwrap(), max).unwrap();
         let bid = ExecutionPayloadBid {
             builder_index,
             block_hash,
-            execution_requests_root: envelope.execution_requests.tree_hash_root(),
+            execution_requests_root: envelope.execution_requests().tree_hash_root(),
             ..ExecutionPayloadBid::default()
         };
         assert!(
@@ -838,7 +832,7 @@ mod tests {
         );
 
         assert!(
-            set_len(&mut envelope.execution_requests, max + 1).is_err(),
+            set_len(envelope.execution_requests_gloas_mut().unwrap(), max + 1).is_err(),
             "{kind} over max should be rejected during construction"
         );
     }

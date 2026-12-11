@@ -20,6 +20,7 @@ pub fn upgrade_to_v31<T: BeaconChainTypes>(
         let (block_root, envelope_bytes) = result?;
         let envelope = SignedExecutionPayloadEnvelope::<T::EthSpec>::from_ssz_bytes(
             &envelope_bytes,
+            &db.spec,
         )
         .map_err(|error| {
             StoreError::MigrationError(format!(
@@ -47,7 +48,7 @@ pub fn upgrade_to_v31<T: BeaconChainTypes>(
                 block_root.as_slice().to_vec(),
             ));
         } else {
-            let payload = &envelope.message.payload;
+            let payload = &envelope.message.payload();
             ops.push(KeyValueStoreOp::PutKeyValue(
                 DBColumn::PayloadBody,
                 block_root.as_slice().to_vec(),
@@ -114,7 +115,7 @@ fn child_selects_empty<T: BeaconChainTypes>(
         return Ok(false);
     };
     Ok(child.parent_root() == block_root
-        && !child.is_parent_block_full(envelope.message.payload.block_hash))
+        && !child.is_parent_block_full(envelope.message.payload().block_hash))
 }
 
 /// Downgrade from schema v31 to v30.

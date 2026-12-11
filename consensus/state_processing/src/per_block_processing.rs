@@ -576,15 +576,37 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 
     if bid_parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
+        let is_empty = match requests {
+            ExecutionRequestsRef::Gloas(requests) => *requests == ExecutionRequestsGloas::default(),
+            ExecutionRequestsRef::Heze(requests) => *requests == ExecutionRequestsHeze::default(),
+            ExecutionRequestsRef::Electra(_) => false,
+        };
         block_verify!(
-            *requests == ExecutionRequestsGloas::default(),
+            is_empty,
             BlockProcessingError::NonEmptyParentExecutionRequests
         );
         return Ok(());
     }
 
+    // [New in Heze:EIP8483] A full parent from before the fork commits to the Gloas
+    // `ExecutionRequests` type, which cannot carry PQ registration requests.
+    let parent_is_pre_heze = spec.heze_fork_epoch.is_none_or(|heze_fork_epoch| {
+        parent_bid.slot.epoch(E::slots_per_epoch()) < heze_fork_epoch
+    });
+    let requests_root = match requests {
+        ExecutionRequestsRef::Heze(requests) if parent_is_pre_heze => {
+            block_verify!(
+                requests.validator_pq_registrations.is_empty()
+                    && requests.builder_pq_registrations.is_empty(),
+                BlockProcessingError::PqRegistrationRequestsFromPreForkParent
+            );
+            requests.to_gloas().tree_hash_root()
+        }
+        requests => requests.tree_hash_root(),
+    };
+
+    // [Modified in Heze:EIP8483]
     // Parent was FULL -- verify the bid commitment and apply the payload
-    let requests_root = requests.tree_hash_root();
     block_verify!(
         requests_root == parent_bid.execution_requests_root,
         BlockProcessingError::ExecutionRequestsRootMismatch {
@@ -593,7 +615,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         }
     );
 
-    apply_parent_execution_payload(state, ExecutionRequestsRef::Gloas(requests), spec)
+    apply_parent_execution_payload(state, requests, spec)
 }
 
 /// Apply the parent execution payload's deferred effects to the state.

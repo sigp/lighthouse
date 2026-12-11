@@ -61,7 +61,11 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
-    let envelope = ExecutionPayloadEnvelope::<E>::empty();
+    let ExecutionPayloadEnvelope::Gloas(envelope) =
+        ExecutionPayloadEnvelope::<E>::empty(ForkName::Gloas).unwrap()
+    else {
+        panic!("a Gloas envelope should be the Gloas variant");
+    };
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
         envelope,
@@ -91,6 +95,23 @@ fn check_limits<E: EthSpec>() {
     ])
     .unwrap();
     assert!(round_trip(&envelope).is_ok());
+
+    // [New in Heze:EIP8483] the Heze envelope carries the PQ registration requests.
+    let ExecutionPayloadEnvelope::Heze(heze_envelope) =
+        ExecutionPayloadEnvelope::<E>::empty(ForkName::Heze).unwrap()
+    else {
+        panic!("a Heze envelope should be the Heze variant");
+    };
+    check!(
+        heze_envelope,
+        execution_requests.validator_pq_registrations,
+        E::MaxValidatorPqRegistrationRequestsPerPayload
+    );
+    check!(
+        heze_envelope,
+        execution_requests.builder_pq_registrations,
+        E::MaxBuilderPqRegistrationRequestsPerPayload
+    );
 
     let attestation: IndexedAttestationGloas<E> = test_arbitrary_instance();
     check!(attestation, attesting_indices, E::MaxValidatorsPerSlot);

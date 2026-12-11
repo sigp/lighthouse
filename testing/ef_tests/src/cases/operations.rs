@@ -510,8 +510,10 @@ impl<E: EthSpec> Operation<E> for SignedExecutionPayloadEnvelope<E> {
         false
     }
 
-    fn decode(path: &Path, _: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        ssz_decode_file(path)
+    fn decode(path: &Path, _: ForkName, spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file_with(path, |bytes| {
+            SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes, spec)
+        })
     }
 
     fn apply_to(
@@ -595,6 +597,9 @@ impl<E: EthSpec> Operation<E> for ParentExecutionPayloadBlock<E> {
         spec: &ChainSpec,
         _: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
+        // The parent's execution requests look validators up by pubkey, as block processing does
+        // with its caches built.
+        state.update_pubkey_cache()?;
         process_parent_execution_payload(state, self.block.to_ref(), spec)
     }
 }
