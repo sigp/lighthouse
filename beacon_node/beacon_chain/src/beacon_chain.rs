@@ -469,6 +469,8 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     pub observed_voluntary_exits: Mutex<ObservedOperations<SignedVoluntaryExit, T::EthSpec>>,
     /// Maintains a record of which validators we've seen proposer slashings for.
     pub observed_proposer_slashings: Mutex<ObservedOperations<ProposerSlashing, T::EthSpec>>,
+    /// Maintains a record of which validators we've seen proposer slashings of the Pq fork for.
+    pub observed_proposer_slashings_pq: Mutex<ObservedOperations<ProposerSlashingPq, T::EthSpec>>,
     /// Maintains a record of which validators we've seen attester slashings for.
     pub observed_attester_slashings:
         Mutex<ObservedOperations<AttesterSlashing<T::EthSpec>, T::EthSpec>>,
@@ -598,6 +600,22 @@ fn gloas_parent_payload_status(
             fork_choice::PayloadStatus::Empty
         }
     })
+}
+
+/// Checks that a slashing carries the signatures of the scheme that the fork of `state` uses:
+/// XMSS signatures (`is_pq_slashing`) from Pq on, BLS signatures before.
+///
+/// A slashing of the other scheme is not valid in a block of the fork, and its encoding is not
+/// that of the fork's gossip topic.
+fn verify_slashing_signature_scheme<E: EthSpec>(
+    state: &BeaconState<E>,
+    is_pq_slashing: bool,
+) -> Result<(), Error> {
+    let fork_name = state.fork_name_unchecked();
+    if fork_name.pq_enabled() != is_pq_slashing {
+        return Err(Error::SlashingInconsistentWithFork(fork_name));
+    }
+    Ok(())
 }
 
 /// The components produced when the local beacon node creates a new block to extend the chain
@@ -3003,12 +3021,31 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         proposer_slashing: ProposerSlashing,
     ) -> Result<ObservationOutcome<ProposerSlashing, T::EthSpec>, Error> {
         let wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(&wall_clock_state, false)?;
 
         Ok(self.observed_proposer_slashings.lock().verify_and_observe(
             proposer_slashing,
             &wall_clock_state,
             &self.spec,
         )?)
+    }
+
+    /// Verify a proposer slashing of the Pq fork before allowing it to propagate on the gossip
+    /// network (consensus-specs `specs/_features/pq/p2p-interface.md`, `proposer_slashing`).
+    ///
+    /// The XMSS signatures of the two headers are verified on the calling thread, against the
+    /// key that the proposer registered in the head state advanced to the current slot.
+    pub fn verify_proposer_slashing_pq_for_gossip(
+        &self,
+        proposer_slashing: ProposerSlashingPq,
+    ) -> Result<ObservationOutcome<ProposerSlashingPq, T::EthSpec>, Error> {
+        let wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(&wall_clock_state, true)?;
+
+        Ok(self
+            .observed_proposer_slashings_pq
+            .lock()
+            .verify_and_observe(proposer_slashing, &wall_clock_state, &self.spec)?)
     }
 
     /// Accept some proposer slashing and queue it for inclusion in an appropriate block.
@@ -3027,12 +3064,51 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.op_pool.insert_proposer_slashing(proposer_slashing)
     }
 
+    /// Accept a proposer slashing of the Pq fork and queue it for inclusion in an appropriate
+    /// block.
+    ///
+    /// No event is sent to the subscribers of proposer slashings: the event carries the type
+    /// with BLS signatures.
+    pub fn import_proposer_slashing_pq(
+        &self,
+        proposer_slashing: SigVerifiedOp<ProposerSlashingPq, T::EthSpec>,
+    ) {
+        self.op_pool.insert_proposer_slashing_pq(proposer_slashing)
+    }
+
     /// Verify an attester slashing before allowing it to propagate on the gossip network.
+    ///
+    /// For a slashing of the Pq fork (consensus-specs `specs/_features/pq/p2p-interface.md`,
+    /// `attester_slashing`), one XMSS signature for each attesting index of each attestation is
+    /// verified on the calling thread, up to `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` in all,
+    /// against the keys registered in the head state advanced to the current slot. The caller
+    /// must be on a blocking thread.
     pub fn verify_attester_slashing_for_gossip(
         &self,
         attester_slashing: AttesterSlashing<T::EthSpec>,
     ) -> Result<ObservationOutcome<AttesterSlashing<T::EthSpec>, T::EthSpec>, Error> {
-        let wall_clock_state = self.wall_clock_state()?;
+        // [New in Pq] [REJECT] The attester slashing carries no more signatures than a block
+        // can. No SSZ type bounds them, so this comes before any other work on the slashing.
+        if let AttesterSlashing::Pq(pq_slashing) = &attester_slashing {
+            let count = pq_slashing
+                .attestation_1
+                .attesting_indices
+                .len()
+                .saturating_add(pq_slashing.attestation_2.attesting_indices.len());
+            let max = self.spec.max_attestation_signatures_per_block;
+            if count as u64 > max {
+                return Err(Error::AttesterSlashingSignaturesLimitExceeded { count, max });
+            }
+        }
+
+        let mut wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(
+            &wall_clock_state,
+            matches!(attester_slashing, AttesterSlashing::Pq(_)),
+        )?;
+        // A key is looked up for each attesting index: bring the cache of the registrations
+        // up to date once, so that no lookup scans their list. This does nothing before Pq.
+        wall_clock_state.update_pq_registration_cache()?;
 
         Ok(self.observed_attester_slashings.lock().verify_and_observe(
             attester_slashing,

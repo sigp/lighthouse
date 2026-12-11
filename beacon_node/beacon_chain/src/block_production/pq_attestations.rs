@@ -7,9 +7,9 @@
 //! validator indices.
 //!
 //! A block holds at most `MAX_ATTESTATIONS_ELECTRA` attestations and
-//! `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, and a signature costs the same block
-//! space whatever it earns. So the single attestations are taken in order of the reward they
-//! bring:
+//! `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, less those of its attester slashings, and
+//! a signature costs the same block space whatever it earns. So the single attestations are
+//! taken in order of the reward they bring:
 //!
 //! 1. Only those of attesters that the state does not yet credit, for the target epoch, with
 //!    every flag the attestation earns. The others earn nothing and are left out.
@@ -55,18 +55,21 @@ struct Group<'a> {
 type DataRank = (u8, Slot, Reverse<usize>, Hash256);
 
 /// Returns the attestations to include in a block on `state`, built from the single
-/// attestations of `pool`.
+/// attestations of `pool`, with at most `max_signatures` signatures in all.
+///
+/// `max_signatures` is what the attester slashings of the block leave of its
+/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation signatures.
 ///
 /// `state` is the state at the slot of the block, before the block is applied. Its committee
 /// caches of the previous and the current epoch must be built.
 pub fn compute_block_attestations<E: EthSpec>(
     state: &BeaconState<E>,
     pool: &SingleAttestationPool,
+    max_signatures: usize,
     spec: &ChainSpec,
 ) -> Result<Vec<AttestationPq<E>>, BlockProductionError> {
     let candidates = rewarded_single_attestations(state, pool, spec)?;
 
-    let max_signatures = spec.max_attestation_signatures_per_block as usize;
     let max_attestations = E::MaxAttestationsElectra::to_usize();
 
     // The spec's `compute_block_attestations`: keep the first single attestation of each

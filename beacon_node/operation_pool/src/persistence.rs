@@ -21,6 +21,10 @@ type PersistedSyncContributions<E> = Vec<(SyncAggregateId, Vec<SyncCommitteeCont
 ///
 /// Operations are stored in arbitrary order, so it's not a good idea to compare instances
 /// of this type (or its encoded form) for equality. Convert back to an `OperationPool` first.
+///
+/// Of the slashings of the Pq fork, the attester slashings are stored: they are a variant of
+/// the union that `attester_slashings` holds. The proposer slashings are not: they are a type
+/// of their own, which this schema has no field for, so a pool read back from disk holds none.
 #[superstruct(
     variants(V15, V20),
     variant_attributes(derive(Educe, PartialEq, Debug, Encode, Decode), educe(Clone),),
@@ -207,6 +211,7 @@ impl<E: EthSpec> PersistedOperationPool<E> {
             sync_contributions,
             attester_slashings,
             proposer_slashings,
+            proposer_slashings_pq: Default::default(),
             voluntary_exits,
             bls_to_execution_changes: RwLock::new(bls_to_execution_changes),
             payload_attestations: Default::default(),

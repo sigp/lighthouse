@@ -46,9 +46,9 @@ use tokio::time::Sleep;
 use tracing::{Span, debug, error, info, trace, warn};
 use typenum::Unsigned;
 use types::{
-    AttesterSlashing, BlobSidecar, DataColumnSidecar, EthSpec, ForkContext, Hash256,
-    PartialDataColumn, SignedBeaconBlock, SignedExecutionPayloadEnvelope, SubnetId,
-    SyncCommitteeSubscription, SyncSubnetId, ValidatorSubscription,
+    BlobSidecar, DataColumnSidecar, EthSpec, ForkContext, Hash256, PartialDataColumn,
+    SignedBeaconBlock, SignedExecutionPayloadEnvelope, SubnetId, SyncCommitteeSubscription,
+    SyncSubnetId, ValidatorSubscription,
 };
 
 mod tests;
@@ -1508,17 +1508,19 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                     ),
                 )
             }
-            // The beacon chain does not verify the slashings of the Pq fork, nor its builder bids
-            // and proposer preferences, which carry XMSS signatures. They are neither forwarded
-            // nor held against the peer.
-            PubsubMessage::AttesterSlashing(attester_slashing)
-                if matches!(*attester_slashing, AttesterSlashing::Pq(_)) =>
-            {
-                self.ignore_unverified_pq_gossip(message_id, peer_id, "attester_slashing")
+            PubsubMessage::ProposerSlashingPq(proposer_slashing) => {
+                debug!(
+                    %peer_id,
+                    "Received a proposer slashing"
+                );
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_proposer_slashing_pq(message_id, peer_id, proposer_slashing),
+                )
             }
-            PubsubMessage::ProposerSlashingPq(_) => {
-                self.ignore_unverified_pq_gossip(message_id, peer_id, "proposer_slashing")
-            }
+            // The beacon chain does not verify the builder bids and the proposer preferences of
+            // the Pq fork, which carry XMSS signatures. They are neither forwarded nor held
+            // against the peer.
             PubsubMessage::ExecutionPayloadBidPq(_) => {
                 self.ignore_unverified_pq_gossip(message_id, peer_id, "execution_payload_bid")
             }

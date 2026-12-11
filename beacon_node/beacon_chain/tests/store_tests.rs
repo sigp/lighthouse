@@ -2211,7 +2211,11 @@ async fn heze_block_production_across_boundary() {
 /// A harness of a chain that starts at Pq, on a disk store. Every validator registered the XMSS
 /// key and the VRF root derived from its interop BLS key at genesis.
 fn get_pq_harness(db_path: &TempDir) -> TestHarness {
-    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    get_pq_harness_with_spec(db_path, ForkName::Pq.make_genesis_spec(E::default_spec()))
+}
+
+/// A harness as `get_pq_harness` builds it, with `spec`, which must start at Pq.
+fn get_pq_harness_with_spec(db_path: &TempDir, spec: ChainSpec) -> TestHarness {
     let store = get_store_generic(db_path, Default::default(), spec.clone());
     let validators_keypairs =
         types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
@@ -2944,6 +2948,561 @@ async fn pq_attestations_and_payload_votes_with_invalid_signatures_are_rejected(
             PayloadAttnError::PriorPayloadAttestationMessageKnown { .. }
         ))
     ));
+}
+
+/// The proposers of the slots of the current epoch of `state`, from its first slot on.
+fn proposers_of_current_epoch(state: &BeaconState<E>, spec: &ChainSpec) -> Vec<u64> {
+    state
+        .current_epoch()
+        .slot_iter(E::slots_per_epoch())
+        .map(|slot| state.get_beacon_proposer_index(slot, spec).unwrap() as u64)
+        .collect()
+}
+
+/// The attesting indices of the two attestations of a Pq attester slashing.
+fn pq_attester_slashing_indices(slashing: &AttesterSlashingPq<E>) -> (Vec<u64>, Vec<u64>) {
+    (
+        slashing.attestation_1.attesting_indices.to_vec(),
+        slashing.attestation_2.attesting_indices.to_vec(),
+    )
+}
+
+/// The Pq attester slashings of the block, which must carry no other.
+fn pq_attester_slashings_of(block: &SignedBeaconBlock<E>) -> Vec<AttesterSlashingPq<E>> {
+    block
+        .message()
+        .body()
+        .attester_slashings()
+        .map(|slashing| match slashing {
+            AttesterSlashingRef::Pq(slashing) => slashing.clone(),
+            _ => panic!("a Pq block should carry Pq attester slashings"),
+        })
+        .collect()
+}
+
+/// A proposer slashing and an attester slashing of the Pq fork are verified as on gossip, with
+/// the XMSS signatures of the keys in the state, enter the operation pool and fork choice, and
+/// are included in the next block, the attester slashing trimmed to the validators that it
+/// still slashes. The validators end up slashed, and slashings that are not valid are rejected.
+#[tokio::test]
+async fn pq_slashings_are_verified_pooled_and_included() {
+    use beacon_chain::observed_operations::ObservationOutcome;
+    use fork_choice::ForkChoiceStore;
+    use operation_pool::PersistedOperationPool;
+    use state_processing::per_block_processing::errors::{
+        AttesterSlashingInvalid, BlockOperationError, IndexedAttestationInvalid,
+        ProposerSlashingInvalid,
+    };
+    use state_processing::per_block_processing::pq::get_attestation_signature_count;
+    use store::StoreItem;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let chain = &harness.chain;
+
+    let genesis_state = harness.get_current_state();
+    let proposers = proposers_of_current_epoch(&genesis_state, &spec);
+
+    // A first block. Its proposer equivocates: it signs a second header for the slot.
+    let (_, block_contents, state) = harness
+        .add_block_at_slot(Slot::new(1), genesis_state)
+        .await
+        .unwrap();
+    let block = block_contents.0;
+    let proposer = block.message().proposer_index();
+    assert_eq!(proposer, proposers[1]);
+    let proposer_slashing =
+        harness.make_proposer_slashing_pq(block.signed_block_header_pq().unwrap());
+    assert_eq!(
+        proposer_slashing.signed_header_1.message.slot,
+        proposer_slashing.signed_header_2.message.slot
+    );
+    assert_ne!(
+        proposer_slashing.signed_header_1.signature.leaf_index(),
+        proposer_slashing.signed_header_2.signature.leaf_index(),
+        "the two headers must not be signed at one leaf"
+    );
+
+    // A double vote in epoch 0. The proposer and three others sign both attestations, and each
+    // attestation has one more attester who signs it alone. No validator attested so far, so
+    // the leaves of the attestations of epoch 0 are unused. The others propose no block of the
+    // epoch, which a slashed validator cannot do.
+    let others = (0..LOW_VALIDATOR_COUNT as u64)
+        .filter(|validator_index| !proposers.contains(validator_index))
+        .take(5)
+        .collect::<Vec<_>>();
+    let mut double_voters = vec![proposer, others[1], others[2], others[3]];
+    double_voters.sort_unstable();
+    let only_first_vote = others[0];
+    let only_second_vote = others[4];
+    let attester_slashing = harness.make_attester_slashing_pq(
+        &[double_voters.clone(), vec![only_first_vote]].concat(),
+        &[double_voters.clone(), vec![only_second_vote]].concat(),
+        Epoch::new(0),
+    );
+    for (signature_1, signature_2) in attester_slashing
+        .attestation_1
+        .signatures()
+        .unwrap()
+        .zip(attester_slashing.attestation_2.signatures().unwrap())
+    {
+        assert_ne!(
+            signature_1.leaf_index(),
+            signature_2.leaf_index(),
+            "the two votes must not be signed at one leaf"
+        );
+    }
+
+    let verify_proposer_slashing = |slashing: &ProposerSlashingPq| {
+        chain.verify_proposer_slashing_pq_for_gossip(slashing.clone())
+    };
+    let verify_attester_slashing = |slashing: &AttesterSlashingPq<E>| {
+        chain.verify_attester_slashing_for_gossip(AttesterSlashing::Pq(slashing.clone()))
+    };
+
+    /*
+     * Proposer slashings that are not valid.
+     */
+
+    // The second header carries a signature of the proposer for another message.
+    let mut bad_signature = proposer_slashing.clone();
+    bad_signature.signed_header_2.signature = proposer_slashing.signed_header_1.signature.clone();
+    assert!(matches!(
+        verify_proposer_slashing(&bad_signature),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::BadProposal2Signature)
+        ))
+    ));
+
+    // The headers name another validator, whose key did not sign them.
+    let mut signed_by_another = proposer_slashing.clone();
+    signed_by_another.signed_header_1.message.proposer_index = others[0];
+    signed_by_another.signed_header_2.message.proposer_index = others[0];
+    assert!(matches!(
+        verify_proposer_slashing(&signed_by_another),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::BadProposal1Signature)
+        ))
+    ));
+
+    // One header, twice.
+    let mut identical_headers = proposer_slashing.clone();
+    identical_headers.signed_header_2 = proposer_slashing.signed_header_1.clone();
+    assert!(matches!(
+        verify_proposer_slashing(&identical_headers),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::ProposalsIdentical)
+        ))
+    ));
+
+    // A slashing with BLS signatures is not one of the Pq fork.
+    assert!(matches!(
+        chain.verify_proposer_slashing_for_gossip(harness.make_proposer_slashing(proposer)),
+        Err(BeaconChainError::SlashingInconsistentWithFork(ForkName::Pq))
+    ));
+
+    /*
+     * Attester slashings that are not valid.
+     */
+
+    // The first attester of the second attestation carries its signature of the first.
+    let mut bad_signature = attester_slashing.clone();
+    let first_signature_of_first_attestation = attester_slashing
+        .attestation_1
+        .signatures()
+        .unwrap()
+        .next()
+        .unwrap();
+    let mut signature_bytes = attester_slashing.attestation_2.signature.to_vec();
+    signature_bytes[..consts::pq::XMSS_SIGNATURE_SIZE]
+        .copy_from_slice(first_signature_of_first_attestation.as_bytes());
+    bad_signature.attestation_2.signature = VariableList::new(signature_bytes).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&bad_signature),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::IndexedAttestation2Invalid(
+                BlockOperationError::Invalid(IndexedAttestationInvalid::BadSignature)
+            ))
+        ))
+    ));
+
+    // An attestation without the signature of its last attester.
+    let mut missing_signature = attester_slashing.clone();
+    let mut signature_bytes = attester_slashing.attestation_1.signature.to_vec();
+    signature_bytes.truncate(signature_bytes.len() - consts::pq::XMSS_SIGNATURE_SIZE);
+    missing_signature.attestation_1.signature = VariableList::new(signature_bytes).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&missing_signature),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::IndexedAttestation1Invalid(
+                BlockOperationError::Invalid(
+                    IndexedAttestationInvalid::SignatureCountMismatch { .. }
+                )
+            ))
+        ))
+    ));
+
+    // The same vote twice is no double vote.
+    let mut same_vote = attester_slashing.clone();
+    same_vote.attestation_2 = attester_slashing.attestation_1.clone();
+    assert!(matches!(
+        verify_attester_slashing(&same_vote),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::NotSlashable)
+        ))
+    ));
+
+    // An attester that is no validator, in the attestation that it alone signs.
+    let mut unknown_attester = attester_slashing.clone();
+    let mut indices = attester_slashing.attestation_1.attesting_indices.to_vec();
+    indices.push(LOW_VALIDATOR_COUNT as u64);
+    let mut signature_bytes = attester_slashing.attestation_1.signature.to_vec();
+    signature_bytes.extend_from_slice(first_signature_of_first_attestation.as_bytes());
+    unknown_attester.attestation_1.attesting_indices =
+        ProgressiveVariableList::new(indices).unwrap();
+    unknown_attester.attestation_1.signature = VariableList::new(signature_bytes).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&unknown_attester),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::IndexedAttestation1Invalid(
+                BlockOperationError::Invalid(IndexedAttestationInvalid::UnknownValidator(index))
+            ))
+        )) if index == LOW_VALIDATOR_COUNT as u64
+    ));
+
+    // More signatures than a block can carry: the topic rejects the slashing before it looks
+    // at any of them.
+    let max_signatures = spec.max_attestation_signatures_per_block;
+    let mut too_many_signatures = attester_slashing.clone();
+    too_many_signatures.attestation_1.attesting_indices =
+        ProgressiveVariableList::new((0..max_signatures / 2 + 1).collect()).unwrap();
+    too_many_signatures.attestation_2.attesting_indices =
+        ProgressiveVariableList::new((0..max_signatures / 2).collect()).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&too_many_signatures),
+        Err(BeaconChainError::AttesterSlashingSignaturesLimitExceeded { count, max })
+            if count as u64 == max_signatures + 1 && max == max_signatures
+    ));
+
+    // A slashing with BLS signatures is not one of the Pq fork.
+    assert!(matches!(
+        chain.verify_attester_slashing_for_gossip(
+            harness.make_attester_slashing(double_voters.clone())
+        ),
+        Err(BeaconChainError::SlashingInconsistentWithFork(ForkName::Pq))
+    ));
+
+    /*
+     * The valid slashings are accepted once, and enter the pool and fork choice.
+     */
+    assert_eq!(chain.op_pool.num_proposer_slashings(), 0);
+    assert_eq!(chain.op_pool.num_attester_slashings(), 0);
+
+    let ObservationOutcome::New(verified_proposer_slashing) =
+        verify_proposer_slashing(&proposer_slashing).unwrap()
+    else {
+        panic!("the proposer slashing should be new");
+    };
+    chain.import_proposer_slashing_pq(verified_proposer_slashing);
+    assert!(matches!(
+        verify_proposer_slashing(&proposer_slashing),
+        Ok(ObservationOutcome::AlreadyKnown)
+    ));
+
+    let ObservationOutcome::New(verified_attester_slashing) =
+        verify_attester_slashing(&attester_slashing).unwrap()
+    else {
+        panic!("the attester slashing should be new");
+    };
+    chain.import_attester_slashing(verified_attester_slashing);
+    assert!(matches!(
+        verify_attester_slashing(&attester_slashing),
+        Ok(ObservationOutcome::AlreadyKnown)
+    ));
+
+    assert_eq!(
+        chain.op_pool.get_all_proposer_slashings_pq(),
+        vec![proposer_slashing.clone()]
+    );
+    assert!(chain.op_pool.get_all_proposer_slashings().is_empty());
+    assert_eq!(
+        chain.op_pool.get_all_attester_slashings(),
+        vec![AttesterSlashing::Pq(attester_slashing.clone())]
+    );
+    assert_eq!(chain.op_pool.num_proposer_slashings(), 1);
+    assert_eq!(chain.op_pool.num_attester_slashings(), 1);
+    // Fork choice no longer counts the votes of the double voters.
+    assert_eq!(
+        chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .fc_store()
+            .equivocating_indices()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        double_voters
+    );
+
+    // The pool persists the attester slashing, and not the proposer slashing.
+    let persisted = PersistedOperationPool::from_operation_pool(&chain.op_pool);
+    let restored = PersistedOperationPool::<E>::from_store_bytes(&persisted.as_store_bytes())
+        .unwrap()
+        .into_operation_pool()
+        .unwrap();
+    assert_eq!(
+        restored.get_all_attester_slashings(),
+        vec![AttesterSlashing::Pq(attester_slashing.clone())]
+    );
+    assert!(restored.get_all_proposer_slashings_pq().is_empty());
+
+    /*
+     * The next block includes both.
+     */
+    let (_, block_contents, state) = harness
+        .add_block_at_slot(Slot::new(2), state)
+        .await
+        .unwrap();
+    let block = block_contents.0;
+    let body = block.message().body();
+    assert_eq!(
+        body.proposer_slashings_pq().unwrap().to_vec(),
+        vec![proposer_slashing.clone()]
+    );
+    // The attester slashing is trimmed to the validators that both attestations share, less
+    // the proposer, whom the proposer slashing of the block slashes first.
+    let attesters_to_slash = double_voters
+        .iter()
+        .copied()
+        .filter(|validator_index| *validator_index != proposer)
+        .collect::<Vec<_>>();
+    let included = pq_attester_slashings_of(&block);
+    assert_eq!(included.len(), 1);
+    assert_eq!(
+        pq_attester_slashing_indices(&included[0]),
+        (attesters_to_slash.clone(), attesters_to_slash.clone())
+    );
+    assert_eq!(
+        included[0].attestation_1.data,
+        attester_slashing.attestation_1.data
+    );
+    assert_eq!(
+        included[0].attestation_2.data,
+        attester_slashing.attestation_2.data
+    );
+    assert_eq!(
+        get_attestation_signature_count(body).unwrap(),
+        2 * attesters_to_slash.len()
+    );
+    assert!(body.attester_slashings_len() <= E::max_attester_slashings_electra());
+
+    // The block was imported, with every signature verified, and slashed the validators.
+    assert_eq!(harness.head_slot(), Slot::new(2));
+    let head_state = harness.get_current_state();
+    for validator_index in 0..LOW_VALIDATOR_COUNT as u64 {
+        assert_eq!(
+            head_state
+                .get_validator(validator_index as usize)
+                .unwrap()
+                .slashed,
+            double_voters.contains(&validator_index),
+            "validator {validator_index}"
+        );
+    }
+
+    /*
+     * The validators are no longer slashable.
+     */
+    chain
+        .observed_proposer_slashings_pq
+        .lock()
+        .__reset_for_testing_only();
+    chain
+        .observed_attester_slashings
+        .lock()
+        .__reset_for_testing_only();
+    assert!(matches!(
+        verify_proposer_slashing(&proposer_slashing),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::ProposerNotSlashable(index))
+        )) if index == proposer
+    ));
+    assert!(matches!(
+        verify_attester_slashing(&attester_slashing),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::NoSlashableIndices)
+        ))
+    ));
+
+    // The pool still holds the slashings, and the blocks that follow carry none. The next
+    // block is that of the first proposer that is not slashed.
+    assert_eq!(chain.op_pool.num_proposer_slashings(), 1);
+    assert_eq!(chain.op_pool.num_attester_slashings(), 1);
+    let next_slot = (3..E::slots_per_epoch())
+        .find(|slot| proposers[*slot as usize] != proposer)
+        .map(Slot::new)
+        .unwrap();
+    let (_, block_contents, _) = harness.add_block_at_slot(next_slot, state).await.unwrap();
+    let block = block_contents.0;
+    assert!(
+        block
+            .message()
+            .body()
+            .proposer_slashings_pq()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pq_attester_slashings_of(&block).is_empty());
+}
+
+/// The attester slashings and the attestations of a Pq block share its limit of attestation
+/// signatures. A slashing with more signatures than the limit is rejected on gossip, and
+/// accepted once trimmed to the validators it slashes. The blocks then include it part by
+/// part, in at most half of their signatures, next to the attestations that the other half
+/// has room for.
+#[tokio::test]
+async fn pq_attester_slashings_share_the_signature_limit_with_attestations() {
+    use beacon_chain::observed_operations::ObservationOutcome;
+    use operation_pool::trim_attester_slashing_pq;
+    use state_processing::per_block_processing::pq::get_attestation_signature_count;
+
+    // Four attestation signatures in a block: two for an attester slashing of one validator,
+    // and half of the attestations of a slot, whose committee has four members.
+    const MAX_SIGNATURES: usize = 4;
+
+    let db_path = tempdir().unwrap();
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.max_attestation_signatures_per_block = MAX_SIGNATURES as u64;
+    let harness = get_pq_harness_with_spec(&db_path, spec);
+    let chain = &harness.chain;
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    // The double voters are in the committees of slots that the chain below does not reach,
+    // so they do not attest otherwise, and every committee below attests in full. They propose
+    // no block of the epoch, which a slashed validator cannot do.
+    let last_slot = Slot::new(4);
+    let mut state = harness.get_current_state();
+    state
+        .build_committee_cache(RelativeEpoch::Current, &harness.spec)
+        .unwrap();
+    let proposers = proposers_of_current_epoch(&state, &harness.spec);
+    let idle_validators = (last_slot.as_u64() + 1..E::slots_per_epoch())
+        .flat_map(|slot| {
+            state
+                .get_beacon_committees_at_slot(Slot::new(slot))
+                .unwrap()
+                .iter()
+                .flat_map(|beacon_committee| beacon_committee.committee.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|validator_index| validator_index as u64)
+        .filter(|validator_index| !proposers.contains(validator_index))
+        .collect::<Vec<_>>();
+    let mut double_voters = idle_validators[..2].to_vec();
+    double_voters.sort_unstable();
+    let only_first_vote = idle_validators[2];
+
+    // Both attestations carry the signatures of the double voters, and the first a third one.
+    let untrimmed_slashing = harness.make_attester_slashing_pq(
+        &[double_voters.clone(), vec![only_first_vote]].concat(),
+        &double_voters,
+        Epoch::new(0),
+    );
+    assert!(matches!(
+        chain.verify_attester_slashing_for_gossip(AttesterSlashing::Pq(untrimmed_slashing.clone())),
+        Err(BeaconChainError::AttesterSlashingSignaturesLimitExceeded { count, max })
+            if count == MAX_SIGNATURES + 1 && max == MAX_SIGNATURES as u64
+    ));
+
+    // Without the signature that slashes no one, the slashing is within the limit.
+    let attester_slashing = trim_attester_slashing_pq(&untrimmed_slashing, &double_voters).unwrap();
+    assert_eq!(
+        pq_attester_slashing_indices(&attester_slashing),
+        (double_voters.clone(), double_voters.clone())
+    );
+    let ObservationOutcome::New(verified_attester_slashing) = chain
+        .verify_attester_slashing_for_gossip(AttesterSlashing::Pq(attester_slashing))
+        .unwrap()
+    else {
+        panic!("the attester slashing should be new");
+    };
+    chain.import_attester_slashing(verified_attester_slashing);
+
+    let mut slashed = vec![];
+    let mut pending_attestations = 0;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        let (block_root, block_contents, mut post_state) =
+            harness.add_block_at_slot(slot, state).await.unwrap();
+        let block = block_contents.0;
+        let body = block.message().body();
+
+        // One double voter a block, while there is one: its two signatures are half of the
+        // signatures of the block.
+        let attester_slashings = pq_attester_slashings_of(&block);
+        let slashing_signatures = if slashed.len() < double_voters.len() {
+            assert_eq!(attester_slashings.len(), 1, "slot {slot}");
+            let (indices_1, indices_2) = pq_attester_slashing_indices(&attester_slashings[0]);
+            assert_eq!(indices_1.len(), 1, "slot {slot}");
+            assert_eq!(indices_1, indices_2);
+            assert!(double_voters.contains(&indices_1[0]));
+            assert!(!slashed.contains(&indices_1[0]), "slot {slot}");
+            slashed.push(indices_1[0]);
+            2
+        } else {
+            assert!(attester_slashings.is_empty(), "slot {slot}");
+            0
+        };
+
+        // The attestations take what is left, the limit being reached while more attestations
+        // wait than the block has room for.
+        let signature_count = get_attestation_signature_count(body).unwrap();
+        let attestation_signatures = signature_count - slashing_signatures;
+        assert_eq!(
+            attestation_signatures,
+            pending_attestations.min(MAX_SIGNATURES - slashing_signatures),
+            "slot {slot}"
+        );
+        assert!(signature_count <= MAX_SIGNATURES);
+        pending_attestations -= attestation_signatures;
+
+        // The committee of the slot attests to the block.
+        let attesters = post_state
+            .get_beacon_committees_at_slot(slot)
+            .unwrap()
+            .iter()
+            .map(|beacon_committee| beacon_committee.committee.len())
+            .sum::<usize>();
+        assert_eq!(attesters, MAX_SIGNATURES);
+        pending_attestations += attesters;
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+
+        state = post_state;
+    }
+
+    // Two blocks slashed one double voter each. The attestations got the other half of their
+    // signatures, and all of them once no slashing was left.
+    slashed.sort_unstable();
+    assert_eq!(slashed, double_voters);
+    let head_state = harness.get_current_state();
+    assert_eq!(head_state.slot(), last_slot);
+    for validator_index in 0..LOW_VALIDATOR_COUNT as u64 {
+        assert_eq!(
+            head_state
+                .get_validator(validator_index as usize)
+                .unwrap()
+                .slashed,
+            double_voters.contains(&validator_index),
+            "validator {validator_index}"
+        );
+    }
 }
 
 // Ensure blocks from abandoned forks are pruned from the Hot DB

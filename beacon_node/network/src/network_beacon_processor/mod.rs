@@ -379,6 +379,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    /// Create a new `Work` event for some proposer slashing of the Pq fork.
+    pub fn send_gossip_proposer_slashing_pq(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        proposer_slashing: Box<ProposerSlashingPq>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_proposer_slashing_pq(message_id, peer_id, *proposer_slashing);
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: false,
+            work: Work::GossipProposerSlashing(Box::new(process_fn)),
+        })
+    }
+
     /// Create a new `Work` event for some light client finality update.
     pub fn send_gossip_light_client_finality_update(
         self: &Arc<Self>,

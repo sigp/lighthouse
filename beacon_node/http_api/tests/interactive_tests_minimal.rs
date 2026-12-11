@@ -12,11 +12,11 @@ use reqwest::StatusCode;
 use std::sync::Arc;
 use tree_hash::TreeHash;
 use types::{
-    BeaconBlock, BeaconBlockHeader, Domain, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName,
-    Hash256, PayloadAttestationMessage, ProposerSlashing, SignedBeaconBlockHeader,
-    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopePq, SignedRoot,
-    SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot, Spec, VoluntaryExit,
-    XmssSlotLeaf,
+    AttesterSlashing, BeaconBlock, BeaconBlockHeader, Domain, Epoch, EthSpec,
+    ExecutionPayloadEnvelope, ForkName, Hash256, PayloadAttestationMessage, ProposerSlashing,
+    SignedBeaconBlockHeader, SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopePq,
+    SignedRoot, SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot, Spec,
+    VoluntaryExit, XmssSlotLeaf,
 };
 
 type E = Spec;
@@ -24,7 +24,8 @@ type E = Spec;
 /// The endpoints that a validator client uses at Pq, end to end with the XMSS keys and the VRF
 /// trees of the harness: a block is produced with the VRF proof of its proposer as RANDAO
 /// reveal, signed and published, then its envelope, the single attestations of the slot and the
-/// votes of its payload timeliness committee. The endpoints of what Pq removes are refused.
+/// votes of its payload timeliness committee. The endpoints of what Pq removes are refused, and
+/// the pool endpoints take and return the slashings with XMSS signatures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_validator_endpoints() {
     let validator_count = 16;
@@ -375,17 +376,7 @@ async fn pq_validator_endpoints() {
         bad_request
     );
 
-    // The rewards of a Pq block are not implemented, which the endpoint says, and so do the
-    // endpoints of the messages that the beacon chain does not verify at Pq.
-    let not_implemented = Some(StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(
-        client
-            .get_beacon_rewards_blocks(BlockId::Head)
-            .await
-            .unwrap_err()
-            .status(),
-        not_implemented
-    );
+    // A slashing with BLS signatures is not one of the Pq fork.
     let signed_header = SignedBeaconBlockHeader {
         message: BeaconBlockHeader::empty(),
         signature: Signature::empty(),
@@ -396,6 +387,106 @@ async fn pq_validator_endpoints() {
                 signed_header_1: signed_header.clone(),
                 signed_header_2: signed_header,
             })
+            .await
+            .unwrap_err()
+            .status(),
+        bad_request
+    );
+    assert_eq!(
+        client
+            .post_beacon_pool_attester_slashings_v2(
+                &harness.make_attester_slashing(vec![0, 1]),
+                ForkName::Gloas
+            )
+            .await
+            .unwrap_err()
+            .status(),
+        bad_request
+    );
+
+    // The proposer of the head block signs a second header for its slot. The slashing is
+    // taken once, and the pool returns it.
+    let head_block = harness.chain.head_beacon_block();
+    let proposer_slashing =
+        harness.make_proposer_slashing_pq(head_block.signed_block_header_pq().unwrap());
+    let mut headers_of_another_proposer = proposer_slashing.clone();
+    for signed_header in [
+        &mut headers_of_another_proposer.signed_header_1,
+        &mut headers_of_another_proposer.signed_header_2,
+    ] {
+        signed_header.message.proposer_index =
+            (signed_header.message.proposer_index + 1) % validator_count as u64;
+    }
+    assert_eq!(
+        client
+            .post_beacon_pool_proposer_slashings_pq(&headers_of_another_proposer)
+            .await
+            .unwrap_err()
+            .status(),
+        bad_request
+    );
+    assert!(
+        client
+            .get_beacon_pool_proposer_slashings_pq()
+            .await
+            .unwrap()
+            .data
+            .is_empty()
+    );
+    for _ in 0..2 {
+        client
+            .post_beacon_pool_proposer_slashings_pq(&proposer_slashing)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        client
+            .get_beacon_pool_proposer_slashings_pq()
+            .await
+            .unwrap()
+            .data,
+        vec![proposer_slashing]
+    );
+
+    // Two validators vote twice with a target epoch for which none of them attested above.
+    // The first attestation carries a third signature.
+    let attester_slashing = harness.make_attester_slashing_pq(&[0, 1, 2], &[0, 1], epoch + 1);
+    let mut without_a_signature = attester_slashing.clone();
+    without_a_signature.attestation_2.signature = <_>::default();
+    assert_eq!(
+        client
+            .post_beacon_pool_attester_slashings_v2(
+                &AttesterSlashing::<E>::Pq(without_a_signature),
+                ForkName::Pq
+            )
+            .await
+            .unwrap_err()
+            .status(),
+        bad_request
+    );
+    let attester_slashing = AttesterSlashing::<E>::Pq(attester_slashing);
+    for _ in 0..2 {
+        client
+            .post_beacon_pool_attester_slashings_v2(&attester_slashing, ForkName::Pq)
+            .await
+            .unwrap();
+    }
+    let pooled_attester_slashings = client
+        .get_beacon_pool_attester_slashings_v2::<E>()
+        .await
+        .unwrap();
+    assert_eq!(pooled_attester_slashings.version(), Some(ForkName::Pq));
+    assert_eq!(
+        pooled_attester_slashings.into_data(),
+        vec![attester_slashing]
+    );
+
+    // The rewards of a Pq block are not implemented, which the endpoint says, and so do the
+    // endpoints of the messages that the beacon chain does not verify at Pq.
+    let not_implemented = Some(StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        client
+            .get_beacon_rewards_blocks(BlockId::Head)
             .await
             .unwrap_err()
             .status(),
