@@ -11,7 +11,7 @@ use super::errors::{
     ProposerSlashingInvalid,
 };
 use super::process_operations::{
-    process_attestations, process_attester_slashings, process_builder_deposit_requests,
+    initiate_builder_exit, process_attestations, process_attester_slashings,
     process_builder_exit_requests, process_consolidation_requests, process_withdrawal_requests,
     verify_operation_list_lengths,
 };
@@ -32,11 +32,13 @@ use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{
     AbstractExecPayload, BeaconBlockBodyRef, BeaconBlockRef, BeaconState, BeaconStateError,
-    ChainSpec, DepositRequest, Domain, EthSpec, ExecutionRequestsPq, Hash256, PendingDeposit,
+    BuilderDepositRequest, BuilderPreregistration, BuilderPreregistrationRequest, ChainSpec,
+    DepositRequest, Domain, Epoch, EthSpec, ExecutionRequestsPq, Hash256, PendingDeposit,
     ProposerSlashingPq, SignedExecutionPayloadBidPq, Slot, ValidatorPreregistration,
     ValidatorPreregistrationRequest, VoluntaryExitRequest, VrfProof, XmssPublicKey, XmssSignature,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD, deposit_xmss_pubkey, is_valid_vrf_proof,
-    xmss_deposit_pubkey,
+    compute_deposit_pubkey,
+    consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
+    is_builder_withdrawal_credential, is_legacy_pubkey, is_valid_vrf_proof, xmss_deposit_pubkey,
 };
 
 /// The number of attestation signatures that `body` carries, in its attestations and its
@@ -60,6 +62,44 @@ pub fn get_attestation_signature_count<E: EthSpec, Payload: AbstractExecPayload<
         .into_iter()
         .safe_sum()?;
     attestation_signatures.safe_add(attester_slashing_signatures)
+}
+
+/// What block processing counts for an attester of an attestation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attester {
+    /// The base reward that the proposer reward counts for the attester (the spec's
+    /// `get_attester_base_reward`): its base reward, multiplied for a validator of the orbit as
+    /// its flag rewards are.
+    pub base_reward: u64,
+    /// Whether the attester is in the core of the target epoch, so its target vote justifies.
+    pub is_core: bool,
+}
+
+/// The attesters at `attesting_indices` of an attestation with the target epoch `epoch`, in
+/// the order of the indices.
+///
+/// Requires the epoch cache, and the attesting set of `epoch`, which the state holds for its
+/// previous and current epochs.
+pub fn get_attesters<E: EthSpec>(
+    state: &BeaconState<E>,
+    epoch: Epoch,
+    attesting_indices: impl Iterator<Item = u64>,
+) -> Result<Vec<Attester>, BlockProcessingError> {
+    let attesting_set = state.get_attesting_set(epoch)?;
+    attesting_indices
+        .map(|validator_index| {
+            let base_reward = state.get_base_reward(validator_index as usize)?;
+            let base_reward = if attesting_set.is_orbit(validator_index) {
+                attesting_set.scale_orbit_amount(base_reward)?
+            } else {
+                base_reward
+            };
+            Ok(Attester {
+                base_reward,
+                is_core: attesting_set.is_core(validator_index),
+            })
+        })
+        .collect()
 }
 
 /// The spec's `process_operations` of Pq.
@@ -282,7 +322,9 @@ pub fn process_parent_execution_payload_pq<E: EthSpec, Payload: AbstractExecPayl
     {
         // Parent was FULL before the upgrade -- its bid commits to the Heze type
         block_verify!(
-            requests.voluntary_exits.is_empty() && requests.validator_preregistrations.is_empty(),
+            requests.validator_preregistrations.is_empty()
+                && requests.builder_preregistrations.is_empty()
+                && requests.voluntary_exits.is_empty(),
             BlockProcessingError::InvalidPreForkParentExecutionRequests
         );
         requests.tree_hash_root_as_heze()
@@ -305,7 +347,9 @@ pub fn process_parent_execution_payload_pq<E: EthSpec, Payload: AbstractExecPayl
 /// The spec's `apply_parent_execution_payload` of Pq: settles the builder payment of the
 /// parent, processes the execution requests of its payload, and marks the payload available.
 ///
-/// The PQ registration requests of validators and builders are not processed.
+/// The PQ registration requests of validators and builders are not processed. The requests
+/// that name a validator or a builder do so by `XMSS_DEPOSIT_PREFIX` and its XMSS public key,
+/// which is what the `pubkey` of its record holds, see `process_operations`.
 pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     requests: &ExecutionRequestsPq<E>,
@@ -326,10 +370,15 @@ pub fn apply_parent_execution_payload_pq<E: EthSpec>(
     }
     process_withdrawal_requests(state, &requests.withdrawals, spec)?;
     process_consolidation_requests(state, &requests.consolidations, spec)?;
-    process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
+    for request in requests.builder_deposits.iter() {
+        process_builder_deposit_request_pq(state, request, spec)?;
+    }
     process_builder_exit_requests(state, &requests.builder_exits, spec)?;
     for request in requests.validator_preregistrations.iter() {
         process_validator_preregistration_request(state, request, spec)?;
+    }
+    for request in requests.builder_preregistrations.iter() {
+        process_builder_preregistration_request(state, request, spec)?;
     }
     for request in requests.voluntary_exits.iter() {
         process_voluntary_exit_request(state, request, spec)?;
@@ -410,7 +459,19 @@ pub fn get_validator_preregistration<'a, E: EthSpec>(
         .find(|preregistration| preregistration.pubkey == *pubkey))
 }
 
-/// Keeps the preregistrations of `state` that `keep` accepts, in their order.
+/// The builder preregistration of `pubkey` in `state`, if any (the spec's
+/// `get_builder_preregistration`).
+pub fn get_builder_preregistration<'a, E: EthSpec>(
+    state: &'a BeaconState<E>,
+    pubkey: &XmssPublicKey,
+) -> Result<Option<&'a BuilderPreregistration>, BeaconStateError> {
+    Ok(state
+        .builder_preregistrations()?
+        .iter()
+        .find(|preregistration| preregistration.pubkey == *pubkey))
+}
+
+/// Keeps the validator preregistrations of `state` that `keep` accepts, in their order.
 pub fn retain_validator_preregistrations<E: EthSpec>(
     state: &mut BeaconState<E>,
     keep: impl Fn(&ValidatorPreregistration) -> bool,
@@ -428,30 +489,47 @@ pub fn retain_validator_preregistrations<E: EthSpec>(
     Ok(())
 }
 
-/// Whether a validator, or a pending deposit, is named by the deposit public key of
-/// `xmss_pubkey`. Requires the pubkey cache.
-fn is_xmss_deposit_pubkey_known<E: EthSpec>(
+/// Keeps the builder preregistrations of `state` that `keep` accepts, in their order.
+pub fn retain_builder_preregistrations<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    keep: impl Fn(&BuilderPreregistration) -> bool,
+) -> Result<(), BeaconStateError> {
+    let preregistrations = state.builder_preregistrations()?;
+    if preregistrations.iter().all(&keep) {
+        return Ok(());
+    }
+    let kept = preregistrations
+        .iter()
+        .filter(|preregistration| keep(preregistration))
+        .cloned()
+        .collect::<Vec<_>>();
+    *state.builder_preregistrations_mut()? = milhouse::ProgressiveList::try_from_iter(kept)?;
+    Ok(())
+}
+
+/// Whether a pending deposit of `state` is for the validator with the XMSS public key
+/// `xmss_pubkey` (the spec's `is_pending_validator` of Pq). No deposit signature is verified.
+fn is_pending_validator<E: EthSpec>(
     state: &BeaconState<E>,
     xmss_pubkey: &XmssPublicKey,
 ) -> Result<bool, BeaconStateError> {
-    let deposit_pubkey = xmss_deposit_pubkey(xmss_pubkey);
-    Ok(state.pubkey_cache().get(&deposit_pubkey).is_some()
-        || state
-            .pending_deposits()?
-            .iter()
-            .any(|deposit| deposit.pubkey == deposit_pubkey))
+    Ok(state
+        .pending_deposits()?
+        .iter()
+        .any(|deposit| compute_deposit_pubkey(&deposit.pubkey) == *xmss_pubkey))
 }
 
 /// The spec's `process_deposit_request` of Pq (EIP-8205): while a preregistration binds the
 /// XMSS key of a deposit, the deposit is discarded unless it matches the binding, and the
 /// deposit that matches consumes it.
+///
+/// The XMSS key of a deposit that names a BLS public key is the legacy key of that key.
 pub fn process_deposit_request_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     deposit_request: &DepositRequest,
 ) -> Result<(), BlockProcessingError> {
-    if let Some(xmss_pubkey) = deposit_xmss_pubkey(&deposit_request.pubkey)
-        && let Some(preregistration) = get_validator_preregistration(state, &xmss_pubkey)?
-    {
+    let xmss_pubkey = compute_deposit_pubkey(&deposit_request.pubkey);
+    if let Some(preregistration) = get_validator_preregistration(state, &xmss_pubkey)? {
         if deposit_request.withdrawal_credentials != preregistration.withdrawal_credentials {
             return Ok(());
         }
@@ -478,11 +556,74 @@ pub fn process_deposit_request_pq<E: EthSpec>(
     Ok(())
 }
 
+/// The spec's `process_builder_deposit_request` of Pq (EIP-8205, EIP-8530).
+///
+/// A deposit names its builder by an XMSS public key, and no deposit signature is verified.
+/// While a preregistration binds the key, the deposit is discarded unless its withdrawal
+/// credentials are those of the binding, and the deposit that matches consumes it. A new
+/// builder that a BLS public key names gets the legacy key of that key and exits at once.
+pub fn process_builder_deposit_request_pq<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &BuilderDepositRequest,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    if !is_builder_withdrawal_credential(request.withdrawal_credentials, spec) {
+        return Ok(());
+    }
+
+    let xmss_pubkey = compute_deposit_pubkey(&request.pubkey);
+    if let Some(preregistration) = get_builder_preregistration(state, &xmss_pubkey)? {
+        if request.withdrawal_credentials != preregistration.withdrawal_credentials {
+            return Ok(());
+        }
+        retain_builder_preregistrations(state, |preregistration| {
+            preregistration.pubkey != xmss_pubkey
+        })?;
+    }
+
+    let builder_pubkey = xmss_deposit_pubkey(&xmss_pubkey);
+    let builder_index = state
+        .builders()?
+        .iter()
+        .position(|builder| builder.pubkey == builder_pubkey);
+
+    match builder_index {
+        None => {
+            let slot = state.slot();
+            let builder_index = state.add_builder_to_registry(
+                builder_pubkey,
+                PAYLOAD_BUILDER_VERSION,
+                request.withdrawal_credentials,
+                request.amount,
+                slot,
+                spec,
+            )?;
+            if is_legacy_pubkey(&request.pubkey) {
+                initiate_builder_exit(state, builder_index, spec)?;
+            }
+        }
+        Some(builder_index) => {
+            let current_epoch = state.current_epoch();
+            let builder = state
+                .builders_mut()?
+                .into_get_mut(builder_index)
+                .ok_or(BeaconStateError::UnknownBuilder(builder_index as u64))?;
+
+            if builder.withdrawable_epoch != spec.far_future_epoch && builder.balance == 0 {
+                builder.withdrawable_epoch =
+                    current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
+            }
+
+            builder.balance.safe_add_assign(request.amount)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// The spec's `process_validator_preregistration_request` (EIP-8205): binds an XMSS key to
 /// withdrawal credentials and a VRF root, unless the preregistrations are full or the key is
 /// already preregistered, that of a validator, or in a pending deposit.
-///
-/// Requires the pubkey cache.
 pub fn process_validator_preregistration_request<E: EthSpec>(
     state: &mut BeaconState<E>,
     request: &ValidatorPreregistrationRequest,
@@ -490,7 +631,10 @@ pub fn process_validator_preregistration_request<E: EthSpec>(
 ) -> Result<(), BlockProcessingError> {
     if state.validator_preregistrations()?.len() as u64 >= spec.preregistrations_limit
         || get_validator_preregistration(state, &request.pubkey)?.is_some()
-        || is_xmss_deposit_pubkey_known(state, &request.pubkey)?
+        || state
+            .get_validator_index(&xmss_deposit_pubkey(&request.pubkey))?
+            .is_some()
+        || is_pending_validator(state, &request.pubkey)?
     {
         return Ok(());
     }
@@ -504,6 +648,39 @@ pub fn process_validator_preregistration_request<E: EthSpec>(
             pubkey: request.pubkey,
             withdrawal_credentials: request.withdrawal_credentials,
             vrf_root: request.vrf_root,
+            expiry_epoch,
+        })?;
+
+    Ok(())
+}
+
+/// The spec's `process_builder_preregistration_request` (EIP-8205): binds an XMSS key to
+/// builder withdrawal credentials, unless the preregistrations are full or the key is already
+/// preregistered or that of a builder.
+pub fn process_builder_preregistration_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &BuilderPreregistrationRequest,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let builder_pubkey = xmss_deposit_pubkey(&request.pubkey);
+    if state.builder_preregistrations()?.len() as u64 >= spec.preregistrations_limit
+        || get_builder_preregistration(state, &request.pubkey)?.is_some()
+        || state
+            .builders()?
+            .iter()
+            .any(|builder| builder.pubkey == builder_pubkey)
+    {
+        return Ok(());
+    }
+
+    let expiry_epoch = state
+        .current_epoch()
+        .safe_add(spec.preregistration_expiry_epochs)?;
+    state
+        .builder_preregistrations_mut()?
+        .push(BuilderPreregistration {
+            pubkey: request.pubkey,
+            withdrawal_credentials: request.withdrawal_credentials,
             expiry_epoch,
         })?;
 

@@ -1,6 +1,6 @@
 use std::{fmt, hash::Hash, mem, sync::Arc};
 
-use bls::{AggregatePublicKey, PublicKeyBytes, Signature};
+use bls::{AggregatePublicKey, PublicKeyBytes, Signature, SignatureBytes};
 use compare_fields::CompareFields;
 use context_deserialize::ContextDeserialize;
 use educe::Educe;
@@ -45,14 +45,14 @@ use crate::{
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
     pq::{
-        AttestingSet, AttestingValidators, BuilderPreregistration, ValidatorPreregistration,
-        VrfRoot, XmssPublicKey,
+        AttestingSet, AttestingSetIndices, AttestingValidators, BuilderPreregistration,
+        ValidatorPreregistration, VrfRoot, XmssPublicKey, xmss_deposit_pubkey,
     },
     state::{
         BlockRootsIter, BuildersGloas, BuildersMut, BuildersPq, BuildersRef, CommitteeCache,
-        EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
-        ProgressiveBalancesCache, PubkeyCache, SlashingsCache, ValidatorCow, Validators,
-        ValidatorsGloas, ValidatorsMut, ValidatorsOwned, ValidatorsPq, ValidatorsRef,
+        CountedParticipation, EpochCache, EpochCacheError, ExitCache, HistoricalBatch,
+        HistoricalSummary, ProgressiveBalancesCache, PubkeyCache, SlashingsCache, ValidatorCow,
+        Validators, ValidatorsGloas, ValidatorsMut, ValidatorsOwned, ValidatorsPq, ValidatorsRef,
         get_active_validator_indices,
     },
     sync_committee::{SyncCommittee, SyncDuty},
@@ -1399,6 +1399,29 @@ impl<E: EthSpec> BeaconState<E> {
         }
     }
 
+    /// The participation `flags` of the validator at `validator_index` at `epoch`, as the
+    /// totals of the progressive balances cache count them: those of a validator that attests
+    /// at `epoch`, and whether its target vote justifies.
+    ///
+    /// From Pq on this fails for an epoch whose attesting set the state does not hold.
+    pub fn counted_participation(
+        &self,
+        validator_index: usize,
+        epoch: Epoch,
+        flags: ParticipationFlags,
+    ) -> Result<CountedParticipation, BeaconStateError> {
+        if self.fork_name_unchecked().pq_enabled() {
+            Ok(self
+                .get_attesting_set(epoch)?
+                .counted_participation(validator_index as u64, flags))
+        } else {
+            Ok(CountedParticipation {
+                flags,
+                is_core: true,
+            })
+        }
+    }
+
     /// The validators that can be in the attesting set at `epoch`, and that the proposers of
     /// `epoch` are drawn from in Pq (the spec's `get_attesting_candidates`): those that are
     /// active at `epoch` and not slashed, in the order of their indices.
@@ -1409,6 +1432,57 @@ impl<E: EthSpec> BeaconState<E> {
             .filter(|(_, validator)| validator.is_active_at(epoch) && !validator.slashed)
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// The orbit of `epoch` (the spec's `compute_orbit`): up to `ORBIT_SIZE` of
+    /// `orbit_candidates`, drawn uniformly with the `DOMAIN_ORBIT` seed of `epoch`, in the
+    /// order of their indices.
+    pub fn compute_orbit(
+        &self,
+        epoch: Epoch,
+        orbit_candidates: &[usize],
+        spec: &ChainSpec,
+    ) -> Result<Vec<u64>, BeaconStateError> {
+        let seed = self.get_seed(epoch, Domain::Orbit, spec)?;
+        let total = orbit_candidates.len();
+        let orbit_len = std::cmp::min(spec.orbit_size, total as u64) as usize;
+        let mut orbit = Vec::with_capacity(orbit_len);
+        for position in 0..orbit_len {
+            let shuffled_index =
+                compute_shuffled_index(position, total, seed.as_slice(), spec.shuffle_round_count)
+                    .ok_or(BeaconStateError::UnableToShuffle)?;
+            let validator_index = orbit_candidates
+                .get(shuffled_index)
+                .ok_or(BeaconStateError::ShuffleIndexOutOfBounds(shuffled_index))?;
+            orbit.push(*validator_index as u64);
+        }
+        orbit.sort_unstable();
+        Ok(orbit)
+    }
+
+    /// The attesting set of `epoch` with the core `core` (the spec's `compute_attesting_set`):
+    /// its orbit is drawn from the validators of `candidates` outside of `core`.
+    ///
+    /// `core` and `candidates` are in the order of the validator indices.
+    pub fn compute_attesting_set(
+        &self,
+        epoch: Epoch,
+        core: Vec<u64>,
+        candidates: &[usize],
+        spec: &ChainSpec,
+    ) -> Result<AttestingSet<E>, BeaconStateError> {
+        let orbit_candidates = candidates
+            .iter()
+            .copied()
+            .filter(|validator_index| core.binary_search(&(*validator_index as u64)).is_err())
+            .collect::<Vec<_>>();
+        let orbit = self.compute_orbit(epoch, &orbit_candidates, spec)?;
+        Ok(AttestingSet {
+            epoch,
+            core: AttestingSetIndices::<E>::new(core)?,
+            orbit: AttestingSetIndices::<E>::new(orbit)?,
+            orbit_candidate_count: orbit_candidates.len() as u64,
+        })
     }
 
     /// The combined effective balance of every validator that is active at the current epoch,
@@ -2742,6 +2816,27 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(index)
     }
 
+    /// Add a validator with the XMSS public key `xmss_pubkey` and the VRF root `vrf_root` to
+    /// the registry of a Pq state, and return the validator index that was allocated for it
+    /// (the spec's `add_validator_to_registry` of Pq).
+    pub fn add_pq_validator_to_registry(
+        &mut self,
+        xmss_pubkey: &XmssPublicKey,
+        vrf_root: VrfRoot,
+        withdrawal_credentials: Hash256,
+        amount: u64,
+        spec: &ChainSpec,
+    ) -> Result<usize, BeaconStateError> {
+        let index = self.add_validator_to_registry(
+            xmss_deposit_pubkey(xmss_pubkey),
+            withdrawal_credentials,
+            amount,
+            spec,
+        )?;
+        self.get_validator_mut(index)?.vrf_root = vrf_root;
+        Ok(index)
+    }
+
     /// Add a builder to the registry and return the builder index that was allocated for it.
     pub fn add_builder_to_registry(
         &mut self,
@@ -3548,6 +3643,16 @@ impl<E: EthSpec> BeaconState<E> {
         }
     }
 
+    /// The effective balance that can enter the core of the attesting set in an epoch, on top
+    /// of that which leaves it (the spec's `get_core_entry_churn_limit`): half of the
+    /// consolidation churn limit.
+    ///
+    /// Like the other churn limits it reads the total active balance cache. Epoch processing
+    /// computes its own from the effective balances that it has just updated.
+    pub fn get_core_entry_churn_limit(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
+        Ok(self.get_consolidation_churn_limit(spec)?.safe_div(2)?)
+    }
+
     pub fn get_pending_balance_to_withdraw(
         &self,
         validator_index: usize,
@@ -3602,11 +3707,19 @@ impl<E: EthSpec> BeaconState<E> {
             let excess_balance = balance.safe_sub(spec.min_activation_balance)?;
             *balance = spec.min_activation_balance;
             let validator = self.get_validator(validator_index)?.clone();
+            // [Modified in Pq:EIP8530] The deposit names the validator by its XMSS public key,
+            // which is what `validator.pubkey` holds from Pq on, and its signature field is
+            // empty.
+            let signature = if self.fork_name_unchecked().pq_enabled() {
+                SignatureBytes::empty()
+            } else {
+                Signature::infinity()?.into()
+            };
             self.pending_deposits_mut()?.push(PendingDeposit {
                 pubkey: validator.pubkey,
                 withdrawal_credentials: validator.withdrawal_credentials,
                 amount: excess_balance,
-                signature: Signature::infinity()?.into(),
+                signature,
                 slot: spec.genesis_slot,
             })?;
         }
@@ -3619,17 +3732,10 @@ impl<E: EthSpec> BeaconState<E> {
         validator_index: usize,
         spec: &ChainSpec,
     ) -> Result<(), BeaconStateError> {
-        let pq_enabled = self.fork_name_unchecked().pq_enabled();
         let validator = self
             .validators_mut()
             .into_get_mut(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))?;
-        // From Pq on, a switch request from a compounding validator raises its maximum
-        // effective balance to `MAX_EFFECTIVE_BALANCE_PQ`.
-        if pq_enabled && validator.has_compounding_withdrawal_credential(spec) {
-            validator.set_max_effective_balance(spec.max_effective_balance_pq, spec)?;
-            return Ok(());
-        }
         AsMut::<[u8; 32]>::as_mut(&mut validator.withdrawal_credentials)[0] =
             spec.compounding_withdrawal_prefix_byte;
 
@@ -3899,7 +4005,17 @@ impl<E: EthSpec> BeaconState<E> {
         let total_active_balance = self.get_total_active_balance()?;
         let fork_name = self.fork_name_unchecked();
 
-        if fork_name.gloas_enabled() {
+        if fork_name.pq_enabled() {
+            // [Modified in Pq] The total is the stake of the core, whose votes justify.
+            compute_weak_subjectivity_period_pq(
+                self.get_total_core_balance(spec)?,
+                self.get_exit_churn_limit(spec)?,
+                self.get_activation_exit_churn_limit(spec)?,
+                self.get_consolidation_churn_limit(spec)?,
+                self.get_core_entry_churn_limit(spec)?,
+                spec,
+            )
+        } else if fork_name.gloas_enabled() {
             // [Modified in Gloas:EIP8061]
             let exit_churn = self.get_exit_churn_limit(spec)?;
             let activation_churn = self.get_activation_exit_churn_limit(spec)?;
@@ -4525,6 +4641,33 @@ pub fn compute_weak_subjectivity_period_gloas(
     Ok(ws_period)
 }
 
+/// The spec's `compute_weak_subjectivity_period` of Pq (`specs/_features/pq/weak-subjectivity.md`).
+///
+/// The total is the stake of the core. Exit churn and core entry churn count at weight 1,
+/// since each changes the core.
+pub fn compute_weak_subjectivity_period_pq(
+    total_core_balance: u64,
+    exit_churn_limit: u64,
+    activation_churn_limit: u64,
+    consolidation_churn_limit: u64,
+    core_entry_churn_limit: u64,
+    spec: &ChainSpec,
+) -> Result<Epoch, BeaconStateError> {
+    // delta = exit_churn + activation_churn // 3 + consolidation_churn + core_entry_churn
+    let delta = exit_churn_limit
+        .safe_add(activation_churn_limit.safe_div(3)?)?
+        .safe_add(consolidation_churn_limit)?
+        .safe_add(core_entry_churn_limit)?;
+    let epochs_for_validator_set_churn = SAFETY_DECAY
+        .safe_mul(total_core_balance)?
+        .safe_div(delta.safe_mul(200)?)?;
+    let ws_period = spec
+        .min_validator_withdrawability_delay
+        .safe_add(epochs_for_validator_set_churn)?;
+
+    Ok(ws_period)
+}
+
 #[cfg(test)]
 mod progressive_container_tests {
     use super::*;
@@ -4562,10 +4705,51 @@ mod progressive_container_tests {
 
 #[cfg(test)]
 mod weak_subjectivity_tests {
-    use crate::state::beacon_state::compute_weak_subjectivity_period_electra;
+    use crate::state::beacon_state::{
+        compute_weak_subjectivity_period_electra, compute_weak_subjectivity_period_pq,
+    };
     use crate::{ChainSpec, Epoch, EthSpec, MainnetEthSpec};
 
     const GWEI_PER_ETH: u64 = 1_000_000_000;
+
+    /// The values of the pyspec test `test_weak_subjectivity_period_counts_core_entry`
+    /// (minimal preset): a core of 32 validators with 8,192 ETH each.
+    #[test]
+    fn test_compute_weak_subjectivity_period_pq() {
+        let spec = crate::MinimalEthSpec::default_spec();
+        let total_core_balance = 32 * 8192 * GWEI_PER_ETH;
+        let exit_churn_limit = 64 * GWEI_PER_ETH;
+        let activation_churn_limit = 64 * GWEI_PER_ETH;
+        let consolidation_churn_limit = 514 * GWEI_PER_ETH;
+        let core_entry_churn_limit = 257 * GWEI_PER_ETH;
+
+        // delta = 64 + 64 // 3 + 514 + 257 = 856 ETH, and 10 * 262,144 // (2 * 856 * 100) = 15.
+        let ws_period = compute_weak_subjectivity_period_pq(
+            total_core_balance,
+            exit_churn_limit,
+            activation_churn_limit,
+            consolidation_churn_limit,
+            core_entry_churn_limit,
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(ws_period, spec.min_validator_withdrawability_delay + 15);
+
+        // Without the core entry churn the period is longer.
+        let without_core_entry = compute_weak_subjectivity_period_pq(
+            total_core_balance,
+            exit_churn_limit,
+            activation_churn_limit,
+            consolidation_churn_limit,
+            0,
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(
+            without_core_entry,
+            spec.min_validator_withdrawability_delay + 21
+        );
+    }
 
     #[test]
     fn test_compute_weak_subjectivity_period_electra() {

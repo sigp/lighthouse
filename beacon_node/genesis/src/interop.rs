@@ -481,6 +481,85 @@ mod test {
         assert!(proposer < validator_count);
     }
 
+    /// With more validators than `CORE_SIZE`, the genesis attesting sets have a core of that
+    /// size and an orbit drawn from the others, and so do the sets of the epochs after.
+    #[test]
+    fn pq_interop_state_with_orbit() {
+        use state_processing::{GloasVerificationContext, per_slot_processing};
+        use types::Epoch;
+
+        let slots_per_epoch = TestEthSpec::slots_per_epoch();
+        let validator_count = 2 * slots_per_epoch as usize;
+        let mut spec = types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
+        // A committee at every slot, of which the PTC is drawn.
+        spec.core_size = slots_per_epoch;
+        spec.orbit_size = slots_per_epoch / 2;
+        let spec = &spec;
+        let keypairs = generate_deterministic_keypairs(validator_count);
+
+        let mut state = InteropGenesisBuilder::<TestEthSpec>::new()
+            .set_vrf_tree_depth(6)
+            .build_genesis_state(
+                &keypairs,
+                42,
+                Hash256::from_slice(DEFAULT_ETH1_BLOCK_HASH),
+                spec,
+            )
+            .expect("should build state");
+        state.build_caches(spec).unwrap();
+
+        let check_attesting_set = |state: &BeaconState<TestEthSpec>, epoch: u64| {
+            let attesting_set = state.get_attesting_set(Epoch::new(epoch)).unwrap();
+            assert_eq!(attesting_set.core.len() as u64, spec.core_size);
+            assert_eq!(attesting_set.orbit.len() as u64, spec.orbit_size);
+            assert_eq!(
+                attesting_set.orbit_candidate_count,
+                validator_count as u64 - spec.core_size
+            );
+            assert!(
+                attesting_set
+                    .orbit
+                    .iter()
+                    .all(|validator_index| !attesting_set.is_core(*validator_index))
+            );
+            assert!(attesting_set.core.is_sorted() && attesting_set.orbit.is_sorted());
+        };
+        check_attesting_set(&state, 0);
+        check_attesting_set(&state, 1);
+        assert_eq!(
+            state.get_attesting_set(Epoch::new(0)).unwrap().core,
+            state.get_attesting_set(Epoch::new(1)).unwrap().core
+        );
+        assert_eq!(
+            state.get_total_active_balance().unwrap(),
+            (spec.core_size + spec.orbit_size) * spec.max_effective_balance
+        );
+        assert_eq!(state.core_entry_balance().unwrap(), 0);
+
+        // The state advances through empty epochs with an attesting set for each.
+        for _ in 0..3 * slots_per_epoch {
+            per_slot_processing(
+                &mut state,
+                None,
+                GloasVerificationContext::FullVerification,
+                spec,
+            )
+            .unwrap();
+        }
+        assert_eq!(state.current_epoch(), Epoch::new(3));
+        for epoch in 2..=4 {
+            check_attesting_set(&state, epoch);
+        }
+        assert!(state.get_attesting_set(Epoch::new(1)).is_err());
+        assert_eq!(
+            state
+                .get_active_validator_indices(Epoch::new(3), spec)
+                .unwrap()
+                .len() as u64,
+            spec.core_size + spec.orbit_size
+        );
+    }
+
     #[test]
     fn interop_state_with_eth1() {
         let validator_count = 16;

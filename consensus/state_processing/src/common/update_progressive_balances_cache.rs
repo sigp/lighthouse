@@ -8,7 +8,8 @@ use metrics::set_gauge;
 use tracing::instrument;
 use types::{
     BeaconState, BeaconStateError, ChainSpec, Epoch, EpochTotalBalances, EthSpec,
-    ParticipationFlags, ProgressiveBalancesCache, Validator, is_progressive_balances_enabled,
+    ParticipationFlags, ProgressiveBalancesCache, Validator,
+    consts::altair::TIMELY_TARGET_FLAG_INDEX, is_progressive_balances_enabled,
 };
 
 /// Initializes the `ProgressiveBalancesCache` if it is unbuilt.
@@ -33,7 +34,7 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
     let mut previous_epoch_cache = EpochTotalBalances::new(spec);
     let mut current_epoch_cache = EpochTotalBalances::new(spec);
     // [Modified in Pq] The participating validators of an epoch are those of its attesting
-    // set.
+    // set, and the validators whose target votes justify are those of its core.
     let current_epoch_attesting = state.attesting_validators(current_epoch)?;
     let previous_epoch_attesting = state.attesting_validators(previous_epoch)?;
     for (index, ((validator, current_epoch_flags), previous_epoch_flags)) in state
@@ -50,13 +51,19 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
 
         // Update current epoch flag balances.
         if current_epoch_attesting.contains(index, validator) {
-            update_flag_total_balances(&mut current_epoch_cache, *current_epoch_flags, validator)?;
+            update_flag_total_balances(
+                &mut current_epoch_cache,
+                *current_epoch_flags,
+                current_epoch_attesting.is_core(index, validator),
+                validator,
+            )?;
         }
         // Update previous epoch flag balances.
         if previous_epoch_attesting.contains(index, validator) {
             update_flag_total_balances(
                 &mut previous_epoch_cache,
                 *previous_epoch_flags,
+                previous_epoch_attesting.is_core(index, validator),
                 validator,
             )?;
         }
@@ -80,9 +87,11 @@ pub fn initialize_progressive_balances_cache<E: EthSpec>(
 ///
 /// - `validator` must not be slashed
 /// - the `participation_flags` must be for `validator` in the same epoch as the `total_balances`
+/// - `validator` attests at that epoch, and `is_core` says whether its target vote justifies
 fn update_flag_total_balances(
     total_balances: &mut EpochTotalBalances,
     participation_flags: ParticipationFlags,
+    is_core: bool,
     validator: &Validator,
 ) -> Result<(), BeaconStateError> {
     for (flag, balance) in total_balances.total_flag_balances.iter_mut().enumerate() {
@@ -90,21 +99,31 @@ fn update_flag_total_balances(
             balance.safe_add_assign(validator.effective_balance)?;
         }
     }
+    if is_core && participation_flags.has_flag(TIMELY_TARGET_FLAG_INDEX)? {
+        total_balances
+            .core_target_balance
+            .safe_add_assign(validator.effective_balance)?;
+    }
     Ok(())
 }
 
 /// Updates the `ProgressiveBalancesCache` when a new target attestation has been processed.
+///
+/// `validator_is_core` says whether the target vote of the attester justifies at `epoch`:
+/// whether it is in the core of `epoch` from Pq on, `true` before.
 pub fn update_progressive_balances_on_attestation<E: EthSpec>(
     state: &mut BeaconState<E>,
     epoch: Epoch,
     flag_index: usize,
     validator_effective_balance: u64,
     validator_slashed: bool,
+    validator_is_core: bool,
 ) -> Result<(), BlockProcessingError> {
     if is_progressive_balances_enabled(state) {
         state.progressive_balances_cache_mut().on_new_attestation(
             epoch,
             validator_slashed,
+            validator_is_core,
             flag_index,
             validator_effective_balance,
         )?;
@@ -128,6 +147,18 @@ pub fn update_progressive_balances_on_slashing<E: EthSpec>(
             .current_epoch_participation()?
             .get(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))?;
+
+        // [Modified in Pq] The totals of an epoch count the validators of its attesting set.
+        let previous_epoch_participation = state.counted_participation(
+            validator_index,
+            state.previous_epoch(),
+            previous_epoch_participation,
+        )?;
+        let current_epoch_participation = state.counted_participation(
+            validator_index,
+            state.current_epoch(),
+            current_epoch_participation,
+        )?;
 
         state.progressive_balances_cache_mut().on_slashing(
             previous_epoch_participation,

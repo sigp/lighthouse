@@ -2,8 +2,7 @@ use crate::per_epoch_processing::{
     Error,
     single_pass::{SinglePassConfig, process_epoch_single_pass},
 };
-use types::consts::altair::PARTICIPATION_FLAG_WEIGHTS;
-use types::{BeaconState, ChainSpec, EthSpec};
+use types::{BeaconState, ChainSpec, EthSpec, ForkName};
 
 /// Apply attester and proposer rewards.
 ///
@@ -23,9 +22,10 @@ pub fn process_rewards_and_penalties_slow<E: EthSpec>(
     Ok(())
 }
 
-/// Get the weight for a `flag_index` from the constant list of all weights.
-pub fn get_flag_weight(flag_index: usize) -> Result<u64, Error> {
-    PARTICIPATION_FLAG_WEIGHTS
+/// Get the weight for a `flag_index` from the constant list of all weights of the fork.
+pub fn get_flag_weight(flag_index: usize, fork_name: ForkName) -> Result<u64, Error> {
+    fork_name
+        .participation_flag_weights()
         .get(flag_index)
         .copied()
         .ok_or(Error::InvalidFlagIndex(flag_index))

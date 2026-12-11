@@ -31,7 +31,8 @@ pub use historical_batch::HistoricalBatch;
 pub use historical_summary::HistoricalSummary;
 pub use iter::BlockRootsIter;
 pub use progressive_balances_cache::{
-    EpochTotalBalances, ProgressiveBalancesCache, is_progressive_balances_enabled,
+    CountedParticipation, EpochTotalBalances, ProgressiveBalancesCache,
+    is_progressive_balances_enabled,
 };
 pub use pubkey_cache::PubkeyCache;
 pub use registry::{

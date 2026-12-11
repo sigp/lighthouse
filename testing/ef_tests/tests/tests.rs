@@ -146,6 +146,11 @@ fn operations_builder_deposit_requests() {
 }
 
 #[test]
+fn operations_builder_deposit_requests_pq() {
+    OperationsHandler::<Spec, BuilderDepositRequestPq>::default().run();
+}
+
+#[test]
 fn operations_builder_exit_requests() {
     OperationsHandler::<Spec, BuilderExitRequest>::default().run();
 }
@@ -824,6 +829,11 @@ fn epoch_processing_ptc_window() {
 #[test]
 fn epoch_processing_builder_pending_payments() {
     EpochProcessingHandler::<Spec, BuilderPendingPayments>::default().run();
+}
+
+#[test]
+fn epoch_processing_attesting_set_update() {
+    EpochProcessingHandler::<Spec, AttestingSetUpdate>::default().run();
 }
 
 #[test]

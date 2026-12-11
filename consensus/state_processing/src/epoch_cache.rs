@@ -2,7 +2,6 @@ use crate::common::altair::BaseRewardPerIncrement;
 use crate::common::base::SqrtTotalActiveBalance;
 use crate::common::{altair, base};
 use crate::metrics;
-use crate::per_epoch_processing::pq::get_total_non_attesting_balance;
 use fixed_bytes::FixedBytesExtended;
 use safe_arith::SafeArith;
 use tracing::instrument;
@@ -11,15 +10,14 @@ use types::{ActivationQueue, BeaconState, ChainSpec, EthSpec, ForkName, Hash256}
 
 /// How the effective balance of a validator counts in the totals of an epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EpochStake {
+pub struct EpochStake {
     /// The validator attests at the epoch: its balance is part of the total active balance.
-    /// Before Pq this is every validator that is active at the epoch.
-    Attesting,
-    /// [New in Pq] The validator is active at the epoch outside of its attesting set: its
-    /// balance counts for the base reward only.
-    ActiveNotAttesting,
-    /// The validator is not active at the epoch.
-    Inactive,
+    /// Before Pq this is every validator that is active at the epoch; from Pq on those of the
+    /// attesting set of the epoch.
+    pub is_attesting: bool,
+    /// The validator is active at the epoch: its balance is part of the total active stake,
+    /// which the base reward is computed from in Pq.
+    pub is_active: bool,
 }
 
 /// Precursor to an `EpochCache`.
@@ -27,10 +25,10 @@ pub struct PreEpochCache {
     epoch_key: EpochCacheKey,
     effective_balances: Vec<u64>,
     total_active_balance: u64,
-    /// [New in Pq] The combined effective balance of the validators that are active outside of
-    /// the attesting set. The base reward counts it together with the total active balance,
-    /// which is that of the attesting set. Zero before Pq.
-    total_non_attesting_balance: u64,
+    /// [New in Pq] The combined effective balance of the validators that are active at the
+    /// epoch, in its attesting set or not (the spec's `get_total_active_stake`, without its
+    /// floor). The base reward of Pq is computed from it.
+    total_active_stake: u64,
 }
 
 impl PreEpochCache {
@@ -59,7 +57,7 @@ impl PreEpochCache {
             epoch_key,
             effective_balances: Vec::with_capacity(state.validators().len()),
             total_active_balance: 0,
-            total_non_attesting_balance: 0,
+            total_active_stake: 0,
         })
     }
 
@@ -74,22 +72,21 @@ impl PreEpochCache {
         effective_balance: u64,
         stake: EpochStake,
     ) -> Result<(), EpochCacheError> {
-        let total = match stake {
-            EpochStake::Attesting => Some(&mut self.total_active_balance),
-            EpochStake::ActiveNotAttesting => Some(&mut self.total_non_attesting_balance),
-            EpochStake::Inactive => None,
-        };
+        let totals = [
+            stake.is_attesting.then_some(&mut self.total_active_balance),
+            stake.is_active.then_some(&mut self.total_active_stake),
+        ];
         if validator_index == self.effective_balances.len() {
             self.effective_balances.push(effective_balance);
-            if let Some(total) = total {
+            for total in totals.into_iter().flatten() {
                 total.safe_add_assign(effective_balance)?;
             }
 
             Ok(())
         } else if let Some(existing_balance) = self.effective_balances.get_mut(validator_index) {
-            // Update the total for a late change in effective balance. This happens when
+            // Update the totals for a late change in effective balance. This happens when
             // processing consolidations.
-            if let Some(total) = total {
+            for total in totals.into_iter().flatten() {
                 total.safe_add_assign(effective_balance)?;
                 total.safe_sub_assign(*existing_balance)?;
             }
@@ -119,11 +116,15 @@ impl PreEpochCache {
         let total_active_balance =
             std::cmp::max(self.total_active_balance, spec.effective_balance_increment);
         let sqrt_total_active_balance = SqrtTotalActiveBalance::new(total_active_balance);
-        // [Modified in Pq] The base reward is the one total over all active stake.
-        let base_reward_per_increment = BaseRewardPerIncrement::new(
-            total_active_balance.safe_add(self.total_non_attesting_balance)?,
-            spec,
-        )?;
+        // [Modified in Pq] `get_base_reward_per_increment` counts the stake of every active
+        // validator (`get_total_active_stake`), not only that of the attesting set.
+        let base_reward_total_balance = if spec.fork_name_at_epoch(epoch).pq_enabled() {
+            std::cmp::max(self.total_active_stake, spec.effective_balance_increment)
+        } else {
+            total_active_balance
+        };
+        let base_reward_per_increment =
+            BaseRewardPerIncrement::new(base_reward_total_balance, spec)?;
 
         let effective_balance_increment = spec.effective_balance_increment;
         let max_effective_balance =
@@ -188,18 +189,16 @@ pub fn initialize_epoch_cache<E: EthSpec>(
     state.build_total_active_balance_cache(spec)?;
     let total_active_balance = state.get_total_active_balance_at_epoch(current_epoch)?;
 
-    let total_non_attesting_balance = if state.fork_name_unchecked().pq_enabled() {
-        get_total_non_attesting_balance(state)?
-    } else {
-        0
-    };
-
     // Collect effective balances and compute activation queue.
     let mut effective_balances = Vec::with_capacity(state.validators().len());
     let mut activation_queue = ActivationQueue::default();
+    let mut total_active_stake = 0u64;
 
     for (index, validator) in state.validators().iter().enumerate() {
         effective_balances.push(validator.effective_balance);
+        if validator.is_active_at(current_epoch) {
+            total_active_stake.safe_add_assign(validator.effective_balance)?;
+        }
 
         // Add to speculative activation queue.
         activation_queue
@@ -214,7 +213,7 @@ pub fn initialize_epoch_cache<E: EthSpec>(
         },
         effective_balances,
         total_active_balance,
-        total_non_attesting_balance,
+        total_active_stake,
     };
     *state.epoch_cache_mut() = pre_epoch_cache.into_epoch_cache(activation_queue, spec)?;
 
@@ -243,7 +242,7 @@ mod tests {
             },
             effective_balances: vec![0, 0, 0, 0],
             total_active_balance: 0,
-            total_non_attesting_balance: 0,
+            total_active_stake: 0,
         };
 
         // Verify the raw total is zero.

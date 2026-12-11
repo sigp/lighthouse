@@ -316,8 +316,11 @@ where
                 .current_epoch_target_attesting_balance()
                 .expect("should get child current target balance");
             let justification_and_finalization =
-                per_epoch_processing::altair::process_justification_and_finalization(&child_state)
-                    .expect("should recompute child justification and finalization");
+                per_epoch_processing::altair::process_justification_and_finalization(
+                    &child_state,
+                    &harness.chain.spec,
+                )
+                .expect("should recompute child justification and finalization");
             (current_target_balance, justification_and_finalization)
         } else {
             let validator_statuses = base_validator_statuses(&child_state, &harness.chain.spec);
