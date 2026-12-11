@@ -845,10 +845,9 @@ pub fn get_config<E: EthSpec>(
     if let Some(millis) = clap_utils::parse_optional::<u64>(cli_args, "block-delay")? {
         let builder_bid_deadline = spec.get_builder_bid_deadline();
         let block_delay = Duration::from_millis(millis);
-        let bid_end = block_delay
-            .checked_add(client_config.chain.builder_bid_timeout)
-            .ok_or("block-delay is too large")?;
-        if bid_end > builder_bid_deadline {
+        if block_delay.saturating_add(client_config.chain.builder_bid_timeout)
+            > builder_bid_deadline
+        {
             return Err(format!(
                 "block-delay plus builder-bid-timeout cannot exceed the bid deadline of {}ms",
                 builder_bid_deadline.as_millis()

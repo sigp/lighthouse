@@ -396,7 +396,7 @@ fn block_delay_with_timeout_above_deadline() {
 #[should_panic(
     expected = "block-delay plus builder-bid-timeout cannot exceed the bid deadline of 2000ms"
 )]
-fn block_delay_at_deadline() {
+fn block_delay_equal_to_deadline_rejected() {
     CommandLineTest::new()
         .flag("block-delay", Some("2000"))
         .run_with_zero_port();
