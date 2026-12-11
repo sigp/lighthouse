@@ -2213,9 +2213,9 @@ async fn heze_block_production_across_boundary() {
             "Heze state contains {field}"
         );
     }
-    assert_eq!(head_state.get_beacon_state_leaves().len(), 42);
+    assert_eq!(head_state.get_beacon_state_leaves().len(), 44);
     let mut active_fields = [0u8; 32];
-    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0x3f]);
+    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0xff]);
     assert_eq!(
         head_state
             .compute_current_sync_committee_proof()
@@ -2910,7 +2910,7 @@ async fn gloas_payload_database_invariants() {
         assert!(
             !child_contents
                 .0
-                .is_parent_block_full(envelope.message.payload.block_hash)
+                .is_parent_block_full(envelope.message.payload().block_hash)
         );
         let child_root = child_contents.0.canonical_root();
         let child_state_root = child_contents.0.state_root();
@@ -6179,7 +6179,7 @@ async fn payload_envelope_storage_body_encoding() {
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            Some(ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            Some(ExecutionPayloadBody::from(envelope.message.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store.get_signed_payload_envelope(&block_root).unwrap(),
@@ -6296,7 +6296,7 @@ async fn payload_envelope_schema_v31_migration_discards_finalized_empty_envelope
             assert_eq!(
                 child_contents
                     .0
-                    .is_parent_block_full(parent_envelope.message.payload.block_hash),
+                    .is_parent_block_full(parent_envelope.message.payload().block_hash),
                 parent_payload_status == PayloadStatus::Full
             );
             rig.process_block(child_slot, child_root, child_contents)
@@ -6408,7 +6408,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             .hot_db
             .put_bytes(
                 DBColumn::PayloadBody,
-                envelope.message.beacon_block_root.as_slice(),
+                envelope.message.beacon_block_root().as_slice(),
                 &envelope.as_ssz_bytes(),
             )
             .unwrap();
@@ -6418,7 +6418,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
         .expect("schema upgrade to v31 should succeed");
 
     for envelope in envelopes {
-        let block_root = envelope.message.beacon_block_root;
+        let block_root = envelope.message.beacon_block_root();
         let summary = store
             .get_payload_envelope_summary(&block_root)
             .unwrap()
@@ -6434,7 +6434,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
             retain_body
-                .then(|| ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+                .then(|| ExecutionPayloadBody::from(envelope.message.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store
