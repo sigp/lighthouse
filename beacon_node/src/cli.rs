@@ -1551,6 +1551,17 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("block-delay")
+                .long("block-delay")
+                .value_name("MILLISECONDS")
+                .help("After the Gloas fork, start block production this many milliseconds into \
+                       the slot, so that later builder bids can be used. A request that arrives \
+                       later starts at once. The delay plus the builder bid timeout cannot exceed \
+                       the bid deadline (2000 ms of a 12 s slot). [default: 0]")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("builder-user-agent")
                 .long("builder-user-agent")
                 .value_name("STRING")

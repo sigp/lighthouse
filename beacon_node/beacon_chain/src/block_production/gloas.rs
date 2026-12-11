@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use proto_array::PayloadStatus;
 
@@ -128,6 +128,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         builder_config: BuilderConfig,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         metrics::inc_counter(&metrics::BLOCK_PRODUCTION_REQUESTS);
+        if let Some(wait) = self.block_delay_wait(slot)? {
+            tokio::time::sleep(wait).await;
+        }
         let _complete_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_TIMES);
         // Part 1/2 (blocking)
         //
@@ -1317,6 +1320,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         if let Some(bid_streams) = self.builder_bid_streams() {
             bid_streams.close_streams(ctx.slot, ctx.proposer_pubkey);
         }
+    }
+
+    /// How long block production for `slot` waits to reach `block_delay` into the slot. `None`
+    /// when there is no delay or that point has passed.
+    pub fn block_delay_wait(&self, slot: Slot) -> Result<Option<Duration>, BlockProductionError> {
+        let block_delay = self.config.block_delay;
+        if block_delay.is_zero() {
+            return Ok(None);
+        }
+        let start = self
+            .slot_clock
+            .start_of(slot)
+            .and_then(|start| start.checked_add(block_delay))
+            .ok_or(BlockProductionError::UnableToReadSlot)?;
+        let now = self
+            .slot_clock
+            .now_duration()
+            .ok_or(BlockProductionError::UnableToReadSlot)?;
+        Ok(start.checked_sub(now).filter(|wait| !wait.is_zero()))
     }
 
     /// The instant by which every builder bid request for `slot` must have ended: the bid deadline

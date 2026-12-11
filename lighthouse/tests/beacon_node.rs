@@ -367,6 +367,42 @@ fn builder_bid_timeout_above_deadline() {
 }
 
 #[test]
+fn block_delay_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| assert_eq!(config.chain.block_delay, Duration::ZERO));
+}
+
+/// 1000 + 1000 (default timeout) reaches the 2000 ms bid deadline exactly.
+#[test]
+fn block_delay_flag() {
+    CommandLineTest::new()
+        .flag("block-delay", Some("1000"))
+        .run_with_zero_port()
+        .with_config(|config| assert_eq!(config.chain.block_delay, Duration::from_millis(1000)));
+}
+
+#[test]
+#[should_panic(
+    expected = "block-delay plus builder-bid-timeout cannot exceed the bid deadline of 2000ms"
+)]
+fn block_delay_with_timeout_above_deadline() {
+    CommandLineTest::new()
+        .flag("block-delay", Some("1001"))
+        .run_with_zero_port();
+}
+
+#[test]
+#[should_panic(
+    expected = "block-delay plus builder-bid-timeout cannot exceed the bid deadline of 2000ms"
+)]
+fn block_delay_at_deadline() {
+    CommandLineTest::new()
+        .flag("block-delay", Some("2000"))
+        .run_with_zero_port();
+}
+
+#[test]
 fn paranoid_block_proposal_default() {
     CommandLineTest::new()
         .run_with_zero_port()
