@@ -141,6 +141,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
                 Ok(status)
             }
+            // Already logged by the import.
+            Err(err @ BlockError::DuplicateFullyImported(_)) => Err(err),
             Err(err) => {
                 // A definitive EL rejection is attributable to the builder: the envelope's
                 // signature was verified at gossip and its payload is hash-bound to the committed
@@ -210,6 +212,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         ))
     }
 
+    /// Imports an available envelope.
+    ///
+    /// Returns `DuplicateFullyImported` if the payload was already imported and nothing changed.
     #[instrument(skip_all)]
     pub async fn import_available_execution_payload_envelope(
         self: &Arc<Self>,
@@ -222,20 +227,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         } = *envelope;
         let slot = envelope.envelope.slot();
 
-        let block_root = {
-            let chain = self.clone();
-            self.spawn_blocking_handle(
-                move || {
-                    chain.import_execution_payload_envelope(
-                        envelope,
-                        block_root,
-                        payload_verification_outcome.payload_verification_status,
-                    )
-                },
-                "payload_verification_handle",
-            )
-            .await??
-        };
+        let chain = self.clone();
+        self.spawn_blocking_handle(
+            move || {
+                chain.import_execution_payload_envelope(
+                    envelope,
+                    block_root,
+                    payload_verification_outcome.payload_verification_status,
+                )
+            },
+            "payload_verification_handle",
+        )
+        .await??;
 
         Ok(AvailabilityProcessingStatus::Imported(slot, block_root))
     }
@@ -245,6 +248,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ///
     /// An error is returned if the envelope was unable to be imported. It may be partially imported
     /// (i.e., this function is not atomic).
+    ///
+    /// Returns `DuplicateFullyImported` if the payload was already imported and nothing changed.
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all)]
     fn import_execution_payload_envelope(
@@ -252,7 +257,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         signed_envelope: AvailableEnvelope<T::EthSpec>,
         block_root: Hash256,
         payload_verification_status: PayloadVerificationStatus,
-    ) -> Result<Hash256, EnvelopeError> {
+    ) -> Result<(), EnvelopeError> {
         // Everything in this initial section is on the hot path for processing the envelope.
         // Take an upgradable read lock on fork choice so we can check if this block has already
         // been imported. We don't want to repeat work importing a block that is already imported.
@@ -261,9 +266,46 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             return Err(EnvelopeError::BlockRootNotInForkChoice(block_root));
         }
 
-        // TODO(gloas) add defensive check to see if payload envelope is already in fork choice
-        // Note that a duplicate cache/payload status table should prevent this from happening
-        // but it doesnt hurt to be defensive.
+        // A payload can reach this point again after import. Component entry points reject data
+        // for an imported payload, but a component that passed that check just before the import
+        // finished still completes the pending components, which are never removed from the
+        // pending payload cache. A re-delivered envelope is also imported again. Only the first
+        // import may proceed. Imports are serialized on this lock, and an import only releases it
+        // once the payload is persisted or fork choice is poisoned, so a received payload is fully
+        // imported here unless fork choice is poisoned.
+        if fork_choice_reader.is_payload_received(&block_root) {
+            if self.canonical_head.fork_choice_poisoned() {
+                return Err(BeaconChainError::ForkChoicePoisoned.into());
+            }
+
+            // The EL may have verified the payload since it was imported optimistically.
+            let promotes_optimistic_payload = payload_verification_status
+                == PayloadVerificationStatus::Verified
+                && fork_choice_reader
+                    .get_block_execution_status_assuming_full(&block_root)
+                    .map_err(|e| EnvelopeError::InternalError(format!("{e:?}")))?
+                    .is_some_and(|verdict| verdict.is_optimistic());
+            if promotes_optimistic_payload {
+                fork_choice_reader
+                    .upgrade()
+                    .on_payload_envelope_received(
+                        block_root,
+                        payload_verification_status,
+                        signed_envelope.message().payload.block_hash,
+                    )
+                    .map_err(|e| EnvelopeError::InternalError(format!("{e:?}")))?;
+            }
+            debug!(
+                ?block_root,
+                promotes_optimistic_payload, "Payload envelope already imported"
+            );
+            // A promotion changed fork choice, so report it as an import.
+            return if promotes_optimistic_payload {
+                Ok(())
+            } else {
+                Err(EnvelopeError::DuplicateFullyImported(block_root))
+            };
+        }
 
         // Take an exclusive write-lock on fork choice. It's very important to prevent deadlocks by
         // avoiding taking other locks whilst holding this lock.
@@ -344,7 +386,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             envelope_time_imported,
         );
 
-        Ok(block_root)
+        Ok(())
     }
 
     fn import_envelope_update_metrics_and_events(
@@ -450,21 +492,28 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // Import directly — we already have all components (envelope + columns).
         let chain = self.clone();
-        // Propagate both the spawn_blocking_handle (outer `?`) and the import_execution_payload_envelope error (inner `?`).
-        // So a failed envelope import returns Err(EnvelopeError) and retried
-        self.spawn_blocking_handle(
-            move || {
-                chain.import_execution_payload_envelope(
-                    available_envelope,
-                    block_root,
-                    payload_verification_status,
-                )
-            },
-            "range_sync_envelope_import",
-        )
-        .await
-        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(e)))??;
+        // Propagate both the spawn_blocking_handle error (the `?`) and the
+        // import_execution_payload_envelope error (the match below). So a failed envelope import
+        // returns Err(EnvelopeError) and is retried.
+        let import_result = self
+            .spawn_blocking_handle(
+                move || {
+                    chain.import_execution_payload_envelope(
+                        available_envelope,
+                        block_root,
+                        payload_verification_status,
+                    )
+                },
+                "range_sync_envelope_import",
+            )
+            .await
+            .map_err(|e| EnvelopeError::BeaconChainError(Box::new(e)))?;
 
-        Ok(())
+        match import_result {
+            // Range sync re-processes envelopes of already imported blocks, so a duplicate is not
+            // a failure.
+            Ok(()) | Err(EnvelopeError::DuplicateFullyImported(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
