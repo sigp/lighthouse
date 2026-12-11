@@ -1632,3 +1632,78 @@ async fn direct_bid_deadline_generic(past_deadline: bool) {
 
     assert_eq!(builder.bid_paths.lock().len(), usize::from(!past_deadline));
 }
+
+/// Gloas block production waits until `block_delay` into the slot, and a request that arrives
+/// after that point does not wait.
+#[tokio::test]
+async fn gloas_block_production_waits_for_block_delay() {
+    let spec = Arc::new(test_spec::<E>());
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+    let block_delay = Duration::from_millis(300);
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = get_harness_generic(
+        store,
+        LOW_VALIDATOR_COUNT,
+        ChainConfig {
+            archive: true,
+            block_delay,
+            ..ChainConfig::default()
+        },
+        NodeCustodyType::Fullnode,
+    );
+    harness
+        .extend_chain(
+            2,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let slot = harness.get_current_slot() + 1;
+    let slot_start = harness.chain.slot_clock.start_of(slot).unwrap();
+    let wait_at = |into_slot: Duration| {
+        harness
+            .chain
+            .slot_clock
+            .set_current_time(slot_start + into_slot);
+        harness.chain.block_delay_wait(slot).unwrap()
+    };
+    assert_eq!(
+        wait_at(Duration::from_millis(100)),
+        Some(Duration::from_millis(200))
+    );
+    assert_eq!(wait_at(block_delay), None);
+    assert_eq!(wait_at(block_delay * 2), None);
+    // A request before the slot starts waits no longer than the delay.
+    harness
+        .chain
+        .slot_clock
+        .set_current_time(slot_start - Duration::from_millis(500));
+    assert_eq!(
+        harness.chain.block_delay_wait(slot).unwrap(),
+        Some(block_delay)
+    );
+
+    // A request at the start of the slot waits for the delay.
+    harness.chain.slot_clock.set_current_time(slot_start);
+    let mut state = harness.get_current_state();
+    complete_state_advance(&mut state, None, slot, None, &spec).unwrap();
+    let proposer_index = state.get_beacon_proposer_index(slot, &spec).unwrap();
+    let randao_reveal = harness.sign_randao_reveal(&state, proposer_index, slot);
+    let started = std::time::Instant::now();
+    harness
+        .chain
+        .produce_block_with_verification_gloas(
+            randao_reveal,
+            slot,
+            GraffitiSettings::Unspecified,
+            ProduceBlockVerification::VerifyRandao,
+            eth2::types::BuilderConfig::empty(),
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= block_delay);
+}
