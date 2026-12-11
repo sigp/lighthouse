@@ -4,6 +4,7 @@ use beacon_chain::block_verification_types::{AsBlock, ExecutedBlock, LookupBlock
 use beacon_chain::custody_context::CustodyContext;
 use beacon_chain::data_availability_checker::{AvailabilityCheckError, AvailableBlockData};
 use beacon_chain::data_column_verification::CustodyDataColumn;
+use beacon_chain::observed_block_producers::SeenBlock;
 use beacon_chain::payload_envelope_verification::AvailableEnvelope;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainTypes, ExecutionPendingBlock,
@@ -1500,31 +1501,33 @@ async fn block_gossip_verification() {
         harness.chain.genesis_validators_root,
         &harness.chain.spec,
     );
-    assert!(
-        matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
-            BlockError::IncorrectBlockProposer {
-                block,
-                local_shuffling,
-            }
-            if block == other_proposer && local_shuffling == expected_proposer
-        ),
-        "should not import a block with the wrong proposer index"
-    );
-    // Check to ensure that we registered this is a valid block from this proposer.
-    assert!(
-        matches!(
-            unwrap_err(
+    // The proposal is stored even though the block fails, so the same block is received twice to
+    // check that it fails with the same error instead of being reported as known.
+    for attempt in ["first", "second"] {
+        assert!(
+            matches!(
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
+                BlockError::IncorrectBlockProposer {
+                    block,
+                    local_shuffling,
+                }
+                if block == other_proposer && local_shuffling == expected_proposer
+            ),
+            "should not import a block with the wrong proposer index on the {attempt} attempt"
+        );
+        // Check to ensure that we registered this is a valid block from this proposer.
+        assert!(
+            matches!(
                 harness
                     .chain
-                    .verify_block_for_gossip(Arc::new(block.clone()))
-                    .await
-            )
-            .into_block_error(),
-            BlockError::DuplicateImportStatusUnknown(_),
-        ),
-        "should register any valid signature against the proposer, even if the block failed later verification"
-    );
+                    .observed_block_producers
+                    .read()
+                    .proposer_has_been_observed(block.message(), block.canonical_root()),
+                Ok(SeenBlock::Duplicate),
+            ),
+            "should register any valid signature against the proposer, even if the block failed later verification"
+        );
+    }
 
     let block = chain_segment[block_index].beacon_block.clone();
     assert!(

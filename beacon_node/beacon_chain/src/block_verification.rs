@@ -1090,20 +1090,15 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         //
         // It's important to double-check that the proposer still hasn't been observed so we don't
         // have a race-condition when verifying two blocks simultaneously.
-        match chain
+        let seen_block = chain
             .observed_block_producers
             .write()
             .observe_proposal(block_root, block.message())
-            .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?
-        {
-            SeenBlock::Slashable => {
-                return Err(BlockError::Slashable);
-            }
-            SeenBlock::Duplicate => {
-                return Err(BlockError::DuplicateImportStatusUnknown(block_root));
-            }
-            SeenBlock::UniqueNonSlashable => {}
-        };
+            .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+
+        if matches!(seen_block, SeenBlock::Slashable) {
+            return Err(BlockError::Slashable);
+        }
 
         if block.message().proposer_index() != expected_proposer as u64 {
             return Err(BlockError::IncorrectBlockProposer {
@@ -1120,6 +1115,13 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             .gloas_enabled()
         {
             validate_execution_payload_for_gossip(&parent_block, block.message(), chain)?;
+        }
+
+        // The proposal is stored before the two checks above, so a block that failed them is seen
+        // as a duplicate when it is received again. Report it as known only after it has passed
+        // them, so that it fails with the same error as the first time.
+        if matches!(seen_block, SeenBlock::Duplicate) {
+            return Err(BlockError::DuplicateImportStatusUnknown(block_root));
         }
 
         // Beacon API block_gossip events
