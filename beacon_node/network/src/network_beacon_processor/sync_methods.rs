@@ -786,15 +786,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         warn!(error = ?e, "Backfill batch processing error");
                         // This is an internal error, don't penalize the peer.
                         None
-                    }
-                    HistoricalBlockError::PqNotImplemented(what) => {
-                        warn!(
-                            what,
-                            error = "pq_not_implemented",
-                            "Backfill batch processing error"
-                        );
-                        // This node cannot verify the envelope, don't penalize the peer.
-                        None
                     } //
                       // Do not use a fallback match, handle all errors explicitly
                 };

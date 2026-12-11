@@ -22,6 +22,7 @@ use state_processing::{
     common::update_progressive_balances_cache::initialize_progressive_balances_cache,
     epoch_cache::initialize_epoch_cache,
     per_epoch_processing::altair::rewards_and_penalties::get_flag_weight,
+    per_epoch_processing::pq::get_total_reserve_balance,
 };
 use std::collections::HashMap;
 use store::consts::altair::{
@@ -30,7 +31,7 @@ use store::consts::altair::{
 };
 use tracing::debug;
 use types::consts::altair::WEIGHT_DENOMINATOR;
-use types::{BeaconState, Epoch, EthSpec, RelativeEpoch};
+use types::{AttestingSet, BeaconState, Epoch, EthSpec, RelativeEpoch, Validator};
 
 impl<T: BeaconChainTypes> BeaconChain<T> {
     pub fn compute_attestation_rewards(
@@ -160,6 +161,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let previous_epoch = state.previous_epoch();
 
+        // [Modified in Pq] The base reward counts all active stake: that of the attesting set,
+        // which is the total active balance, and that of the reserve.
+        let total_reserve_balance = if state.fork_name_unchecked().pq_enabled() {
+            get_total_reserve_balance(&state)?
+        } else {
+            0
+        };
+
         let mut ideal_rewards_hashmap = HashMap::new();
 
         for flag_index in 0..PARTICIPATION_FLAG_WEIGHTS.len() {
@@ -178,8 +187,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let active_increments =
                 total_active_balance.safe_div(spec.effective_balance_increment)?;
 
-            let base_reward_per_increment =
-                BaseRewardPerIncrement::new(total_active_balance, spec)?;
+            let base_reward_per_increment = BaseRewardPerIncrement::new(
+                total_active_balance.safe_add(total_reserve_balance)?,
+                spec,
+            )?;
 
             for effective_balance_eth in
                 1..=self.max_effective_balance_increment_steps(previous_epoch)?
@@ -210,8 +221,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Calculate total_rewards
         let mut total_rewards: Vec<TotalAttestationRewards> = Vec::new();
 
+        // [Modified in Pq] The validators that are rewarded and penalized for attestations are
+        // those of the attesting set. An active validator outside of it is in the reserve.
+        let attesting_set = state.attesting_set()?;
+
         let validators = if validators.is_empty() {
-            Self::all_eligible_validator_indices(&state, previous_epoch)?
+            Self::all_eligible_validator_indices(&state, &attesting_set, previous_epoch)?
         } else {
             Self::validators_ids_to_indices(&mut state, validators)?
         };
@@ -238,7 +253,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .previous_epoch_participation()?
                 .get(validator_index)
                 .ok_or(BeaconChainError::AttestationRewardsError)?;
-            let eligible = state.is_eligible_validator(previous_epoch, validator)?;
+            let eligible = Self::is_eligible_validator(
+                &attesting_set,
+                validator_index,
+                validator,
+                previous_epoch,
+            )?;
             let mut head_reward = 0i64;
             let mut target_reward = 0i64;
             let mut source_reward = 0i64;
@@ -339,8 +359,25 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         Ok(max_steps)
     }
 
+    /// Whether `validator`, the validator at `validator_index`, is rewarded and penalized for
+    /// the attestations of `previous_epoch` (the spec's `get_eligible_validator_indices`): it
+    /// was in `attesting_set` then, or it is slashed and not yet withdrawable.
+    fn is_eligible_validator(
+        attesting_set: &AttestingSet,
+        validator_index: usize,
+        validator: &Validator,
+        previous_epoch: Epoch,
+    ) -> Result<bool, BeaconChainError> {
+        Ok(
+            attesting_set.contains(validator_index, validator, previous_epoch)
+                || (validator.slashed
+                    && previous_epoch.safe_add(1)? < validator.withdrawable_epoch),
+        )
+    }
+
     fn all_eligible_validator_indices(
         state: &BeaconState<T::EthSpec>,
+        attesting_set: &AttestingSet,
         previous_epoch: Epoch,
     ) -> Result<Vec<usize>, BeaconChainError> {
         state
@@ -348,10 +385,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .iter()
             .enumerate()
             .filter_map(|(i, validator)| {
-                state
-                    .is_eligible_validator(previous_epoch, validator)
+                Self::is_eligible_validator(attesting_set, i, validator, previous_epoch)
                     .map(|eligible| eligible.then_some(i))
-                    .map_err(BeaconChainError::BeaconStateError)
                     .transpose()
             })
             .collect()

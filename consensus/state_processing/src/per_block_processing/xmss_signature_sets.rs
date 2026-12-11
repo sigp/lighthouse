@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use tree_hash::TreeHash;
 use types::{
-    AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, Domain, EthSpec, Hash256,
+    AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, Domain, EthSpec, Fork, Hash256,
     IndexedAttestationPq, ProposerSlashingPq, SignedBeaconBlock, SignedBeaconBlockHeaderPq,
     SignedExecutionPayloadBidPq, SignedExecutionPayloadEnvelopePq, SignedRoot, SigningData,
     XmssPublicKey, XmssSignature, consts::gloas::BUILDER_INDEX_SELF_BUILD, xmss_verify,
@@ -88,13 +88,76 @@ where
         });
     }
 
+    Ok(XmssSignatureSet::new(
+        state.get_validator_xmss_pubkey(proposer_index as usize)?,
+        block_proposal_signing_root(
+            signed_block,
+            block_root,
+            &state.fork(),
+            state.genesis_validators_root(),
+            spec,
+        ),
+        signed_block.signature_pq()?,
+    ))
+}
+
+/// A signature set that is valid if the Pq block was signed with `pubkey`.
+///
+/// Unlike `block_proposal_xmss_signature_set`, this does not check that the proposer of the
+/// block is the one of the shuffling, and it reads no state: the caller supplies the XMSS key
+/// that the proposer registered. It should only be used if no suitable `BeaconState` is
+/// available.
+pub fn block_proposal_xmss_signature_set_from_parts<'a, E, Payload>(
+    signed_block: &'a SignedBeaconBlock<E, Payload>,
+    block_root: Option<Hash256>,
+    pubkey: XmssPublicKey,
+    fork: &Fork,
+    genesis_validators_root: Hash256,
+    spec: &ChainSpec,
+) -> Result<XmssSignatureSet<'a>>
+where
+    E: EthSpec,
+    Payload: AbstractExecPayload<E>,
+{
+    // Verify that the `SignedBeaconBlock` instantiation matches the fork at `signed_block.slot()`.
+    signed_block
+        .fork_name(spec)
+        .map_err(Error::InconsistentBlockFork)?;
+
+    Ok(XmssSignatureSet::new(
+        pubkey,
+        block_proposal_signing_root(
+            signed_block,
+            block_root,
+            fork,
+            genesis_validators_root,
+            spec,
+        ),
+        signed_block.signature_pq()?,
+    ))
+}
+
+/// The root that the proposer of `signed_block` signs. `block_root` is the root of the block,
+/// if the caller knows it.
+fn block_proposal_signing_root<E, Payload>(
+    signed_block: &SignedBeaconBlock<E, Payload>,
+    block_root: Option<Hash256>,
+    fork: &Fork,
+    genesis_validators_root: Hash256,
+    spec: &ChainSpec,
+) -> Hash256
+where
+    E: EthSpec,
+    Payload: AbstractExecPayload<E>,
+{
+    let block = signed_block.message();
     let domain = spec.get_domain(
         block.slot().epoch(E::slots_per_epoch()),
         Domain::BeaconProposer,
-        &state.fork(),
-        state.genesis_validators_root(),
+        fork,
+        genesis_validators_root,
     );
-    let message = if let Some(root) = block_root {
+    if let Some(root) = block_root {
         SigningData {
             object_root: root,
             domain,
@@ -102,13 +165,7 @@ where
         .tree_hash_root()
     } else {
         block.signing_root(domain)
-    };
-
-    Ok(XmssSignatureSet::new(
-        state.get_validator_xmss_pubkey(proposer_index as usize)?,
-        message,
-        signed_block.signature_pq()?,
-    ))
+    }
 }
 
 /// A signature set that is valid if `pubkey` signed the Pq `signed_header`.

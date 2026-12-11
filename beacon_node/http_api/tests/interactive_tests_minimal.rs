@@ -15,7 +15,7 @@ use types::{
     AttesterSlashing, BeaconBlock, BeaconBlockHeader, Domain, Epoch, EthSpec,
     ExecutionPayloadEnvelope, ForkName, Hash256, PayloadAttestationMessage, ProposerSlashing,
     SignedBeaconBlockHeader, SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopePq,
-    SignedRoot, SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot, Spec,
+    SignedRoot, SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot, Spec, Uint256,
     VoluntaryExit, XmssSlotLeaf,
 };
 
@@ -47,6 +47,8 @@ async fn pq_validator_endpoints() {
     let all_validators = (0..validator_count as u64).collect::<Vec<_>>();
 
     let slot_count = 3;
+    // What block production says the head block is worth to its proposer.
+    let mut head_consensus_block_value = Uint256::ZERO;
     for _ in 0..slot_count {
         harness.advance_slot();
         let slot = harness.chain.slot().unwrap();
@@ -99,6 +101,7 @@ async fn pq_validator_endpoints() {
             .await
             .unwrap();
         assert_eq!(metadata.consensus_version, ForkName::Pq);
+        head_consensus_block_value = metadata.consensus_block_value;
         let block = response.into_block();
         assert!(matches!(block, BeaconBlock::Pq(_)));
         assert_eq!(block.slot(), slot);
@@ -481,17 +484,28 @@ async fn pq_validator_endpoints() {
         vec![attester_slashing]
     );
 
-    // The rewards of a Pq block are not implemented, which the endpoint says, and so do the
-    // endpoints of the messages that the beacon chain does not verify at Pq.
-    let not_implemented = Some(StatusCode::NOT_IMPLEMENTED);
+    // The head block is rewarded for the attestations that it carries, which is the value
+    // that block production gave for it, in Wei.
+    let block_reward = client
+        .get_beacon_rewards_blocks(BlockId::Head)
+        .await
+        .unwrap()
+        .data;
     assert_eq!(
-        client
-            .get_beacon_rewards_blocks(BlockId::Head)
-            .await
-            .unwrap_err()
-            .status(),
-        not_implemented
+        block_reward.proposer_index,
+        head_block.message().proposer_index()
     );
+    assert!(block_reward.attestations > 0);
+    assert_eq!(block_reward.total, block_reward.attestations);
+    assert_eq!(block_reward.sync_aggregate, 0);
+    assert_eq!(
+        head_consensus_block_value,
+        Uint256::from(block_reward.total) * Uint256::from(1_000_000_000u64)
+    );
+
+    // The endpoints of the messages that the beacon chain does not verify at Pq say that they
+    // are not implemented.
+    let not_implemented = Some(StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
         client
             .post_validator_proposer_preferences(&[], ForkName::Pq)
