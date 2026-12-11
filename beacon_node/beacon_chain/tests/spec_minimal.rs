@@ -3,7 +3,6 @@ mod circuit_breaker;
 mod envelope_verification;
 mod events;
 mod fast_confirmation_restart;
-mod inclusion_list_store;
 mod op_verification;
 mod prepare_payload;
 mod rewards;
