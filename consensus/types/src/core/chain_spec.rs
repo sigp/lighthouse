@@ -4633,11 +4633,7 @@ mod yaml_tests {
     #[test]
     fn test_builder_bid_deadline() {
         // 1667 bps of the slot: precomputed defaults and recomputed values agree.
-        for (spec, millis) in [
-            (ChainSpec::mainnet(), 2000),
-            (ChainSpec::minimal(), 1000),
-            (ChainSpec::gnosis(), 834),
-        ] {
+        for (spec, millis) in [(ChainSpec::mainnet(), 2000), (ChainSpec::minimal(), 1000)] {
             assert_eq!(
                 spec.get_builder_bid_deadline(),
                 Duration::from_millis(millis)

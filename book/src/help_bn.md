@@ -34,7 +34,7 @@ Options:
           X-Timeout-Ms header. Every bid request ends by the bid deadline, 1667
           basis points of the slot (2000 ms of a 12 s slot), so a request that
           starts late waits less. The value cannot exceed the bid deadline.
-          [default: 1000, or the bid deadline when that is shorter]
+          [default: 1000]
       --builder-disable-ssz
           Disables sending requests using SSZ over the builder API. pre-Gloas,
           this applies to the --builder URL. post-Gloas, this applies to the

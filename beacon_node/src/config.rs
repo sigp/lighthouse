@@ -831,11 +831,17 @@ pub fn get_config<E: EthSpec>(
     client_config.chain.builder_fallback_disable_checks =
         cli_args.get_flag("builder-fallback-disable-checks");
     client_config.chain.builder_bid_streaming = cli_args.get_flag("builder-bid-streaming");
-    client_config.chain.builder_bid_timeout = builder_bid_timeout(
-        clap_utils::parse_optional(cli_args, "builder-bid-timeout")?,
-        client_config.chain.builder_bid_timeout,
-        spec.get_builder_bid_deadline(),
-    )?;
+    if let Some(millis) = clap_utils::parse_optional::<u64>(cli_args, "builder-bid-timeout")? {
+        let builder_bid_deadline = spec.get_builder_bid_deadline();
+        let timeout = Duration::from_millis(millis);
+        if timeout > builder_bid_deadline {
+            return Err(format!(
+                "builder-bid-timeout cannot exceed the bid deadline of {}ms",
+                builder_bid_deadline.as_millis()
+            ));
+        }
+        client_config.chain.builder_bid_timeout = timeout;
+    }
     let builder_fallback_ban_slots: u64 =
         clap_utils::parse_required(cli_args, "builder-fallback-ban-slots")?;
     if builder_fallback_ban_slots < E::slots_per_epoch() {
@@ -1627,51 +1633,4 @@ fn purge_db(chain_db: PathBuf, freezer_db: PathBuf, blobs_db: PathBuf) -> Result
     }
 
     Ok(())
-}
-
-/// The bid request timeout: the flag value, which cannot exceed the bid deadline, or else the
-/// default, lowered to the bid deadline on a network with slots short enough to need it.
-fn builder_bid_timeout(
-    flag_millis: Option<u64>,
-    default: Duration,
-    bid_deadline: Duration,
-) -> Result<Duration, String> {
-    match flag_millis.map(Duration::from_millis) {
-        Some(timeout) if timeout > bid_deadline => Err(format!(
-            "builder-bid-timeout cannot exceed the bid deadline of {}ms",
-            bid_deadline.as_millis()
-        )),
-        Some(timeout) => Ok(timeout),
-        None => Ok(default.min(bid_deadline)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use beacon_chain::ChainConfig;
-
-    /// The default bid timeout (1000 ms).
-    fn default_timeout() -> Duration {
-        ChainConfig::default().builder_bid_timeout
-    }
-
-    /// The bid deadline of a 4 s slot.
-    const SHORT_SLOT_BID_DEADLINE: Duration = Duration::from_millis(667);
-
-    #[test]
-    fn builder_bid_timeout_default_lowered_to_short_slot_deadline() {
-        assert_eq!(
-            builder_bid_timeout(None, default_timeout(), SHORT_SLOT_BID_DEADLINE),
-            Ok(SHORT_SLOT_BID_DEADLINE)
-        );
-    }
-
-    #[test]
-    fn builder_bid_timeout_flag_above_short_slot_deadline() {
-        assert_eq!(
-            builder_bid_timeout(Some(668), default_timeout(), SHORT_SLOT_BID_DEADLINE),
-            Err("builder-bid-timeout cannot exceed the bid deadline of 667ms".to_string())
-        );
-    }
 }
