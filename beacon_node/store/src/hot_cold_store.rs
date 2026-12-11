@@ -859,7 +859,8 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
     ) -> Result<Vec<LightClientUpdate<E>>, Error> {
         let column = DBColumn::LightClientUpdate;
         let mut light_client_updates = vec![];
-        let end_period = start_period.safe_add(count)?;
+        // A range that runs past the last period holds no more updates than one that ends there.
+        let end_period = start_period.saturating_add(count);
         for res in self
             .hot_db
             .iter_column_from::<Vec<u8>>(column, &start_period.to_be_bytes())
@@ -4041,6 +4042,38 @@ impl BytesKey {
 mod tests {
     use super::*;
     use bls::Signature;
+
+    #[test]
+    fn light_client_updates_range_past_last_period() {
+        type E = Spec;
+
+        let spec = ForkName::Altair.make_genesis_spec(E::default_spec());
+        let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
+            StoreConfig::default(),
+            Arc::new(spec),
+        )
+        .expect("store should open");
+
+        // An Altair update with zero fields and the point at infinity as its signature.
+        let len = <LightClientUpdateAltair<E> as Decode>::ssz_fixed_len();
+        let mut bytes = vec![0u8; len];
+        bytes[len - 8 - 96] = 0xc0;
+        let update = LightClientUpdate::<E>::from_ssz_bytes(&bytes, &ForkName::Altair)
+            .expect("update should decode");
+        store
+            .store_light_client_update(1, &update)
+            .expect("update should be stored");
+
+        let served = |start, count| {
+            store
+                .get_light_client_updates(start, count)
+                .expect("updates should be read")
+                .len()
+        };
+        assert_eq!(served(u64::MAX, 1), 0);
+        assert_eq!(served(u64::MAX, u64::MAX), 0);
+        assert_eq!(served(1, u64::MAX), 1);
+    }
 
     #[test]
     fn payload_pruning_fast_path_skips_withheld_gloas_blocks() {
