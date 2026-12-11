@@ -173,9 +173,8 @@ pub struct ProtoNode {
     /// to detect equivocations at the parent's slot.
     #[superstruct(only(V29), partial_getter(copy))]
     pub proposer_index: u64,
-    /// Weight from equivocating validators that voted for this block.
-    /// Used by `is_head_weak` to match the spec's monotonicity guarantee:
-    /// more attestations can only increase head weight, never decrease it.
+    /// Weight from equivocating validators that voted for this block. Not read: kept so the
+    /// stored V29 node format does not change.
     #[superstruct(only(V29), partial_getter(copy))]
     pub equivocating_attestation_score: u64,
 }
@@ -456,6 +455,9 @@ pub struct ProtoArray {
     /// node `i`. Maintained incrementally by `on_block` and `maybe_prune`.
     #[serde(skip)]
     pub children: Vec<Vec<usize>>,
+    /// Equivocating committee weight of the boost parent, keyed by its root. Not persisted.
+    #[serde(skip)]
+    pub equivocating_committee_weight: Option<(Hash256, u64)>,
 }
 
 impl ProtoArray {
@@ -790,20 +792,10 @@ impl ProtoArray {
     }
 
     /// Spec: `is_head_weak`.
-    // TODO(gloas): the spec adds weight from equivocating validators in the
-    // head slot's *committees*, regardless of who they voted for. We approximate
-    // with `equivocating_attestation_score` which only tracks equivocating
-    // validators whose vote pointed at this block. This under-counts when an
-    // equivocating validator is in the committee but voted for a different fork,
-    // which could allow a re-org the spec wouldn't. In practice the deviation
-    // is small — it requires equivocating validators voting for competing forks
-    // AND the head weight to be exactly at the reorg threshold boundary.
-    // Fixing this properly requires committee computation from BeaconState,
-    // which is not available in proto_array. The fix would be to pass
-    // pre-computed equivocating committee weight from the beacon_chain caller.
     fn is_head_weak<E: EthSpec>(
         &self,
         head_node: &ProtoNode,
+        equivocating_committee_weight: u64,
         justified_balances: &JustifiedBalances,
         spec: &ChainSpec,
     ) -> bool {
@@ -811,11 +803,7 @@ impl ProtoArray {
             calculate_committee_fraction::<E>(justified_balances, spec.reorg_head_weight_threshold)
                 .unwrap_or(0);
 
-        let head_weight = head_node
-            .attestation_score(PayloadStatus::Pending)
-            .saturating_add(head_node.equivocating_attestation_score().unwrap_or(0));
-
-        head_weight < reorg_threshold
+        head_weight_for_re_org(head_node, equivocating_committee_weight) < reorg_threshold
     }
 
     /// Spec's `should_apply_proposer_boost` for Gloas.
@@ -856,7 +844,16 @@ impl ProtoArray {
         }
 
         // Apply proposer boost if `parent` is not weak
-        if !self.is_head_weak::<E>(parent, justified_balances, spec) {
+        let parent_equivocating_committee_weight = self
+            .equivocating_committee_weight
+            .filter(|(root, _)| *root == parent.root())
+            .map_or(0, |(_, weight)| weight);
+        if !self.is_head_weak::<E>(
+            parent,
+            parent_equivocating_committee_weight,
+            justified_balances,
+            spec,
+        ) {
             return Ok(true);
         }
 
@@ -2383,6 +2380,13 @@ impl ProtoArray {
             .map(|(_, node)| node)
             .collect()
     }
+}
+
+/// Spec: the head weight in `is_head_weak`. Lighthouse passes 0 before Gloas, although the
+/// phase0 spec also adds this term.
+pub fn head_weight_for_re_org(node: &ProtoNode, equivocating_committee_weight: u64) -> u64 {
+    node.attestation_score(PayloadStatus::Pending)
+        .saturating_add(equivocating_committee_weight)
 }
 
 /// A helper method to calculate the proposer boost based on the given `justified_balances`.

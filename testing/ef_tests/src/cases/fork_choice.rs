@@ -1259,7 +1259,16 @@ impl<E: EthSpec> Tester<E> {
         let mut fc = self.harness.chain.canonical_head.fork_choice_write_lock();
         let slot = self.harness.chain.slot().unwrap();
         let canonical_head = fc.get_head(slot, &self.harness.spec).unwrap().root();
-        let proposer_head_result = fc.get_proposer_head(slot, canonical_head, &self.spec);
+        let head_equivocating_committee_weight = self
+            .harness
+            .chain
+            .head_equivocating_committee_weight(&fc, canonical_head);
+        let proposer_head_result = fc.get_proposer_head(
+            slot,
+            canonical_head,
+            head_equivocating_committee_weight,
+            &self.spec,
+        );
         let proposer_head = match proposer_head_result {
             Ok(head) => head.parent_node.root(),
             Err(ProposerHeadError::DoNotReOrg(_)) => canonical_head,

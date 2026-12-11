@@ -619,6 +619,49 @@ where
         Ok(head_node)
     }
 
+    /// Spec: the equivocating term of `is_head_weak`, for the committees of `state` at `slot`.
+    ///
+    /// The spec uses the justified state balance of every validator. Fork choice keeps balances
+    /// only for validators active in the justified epoch, so a validator activated later counts
+    /// as 0.
+    pub fn equivocating_committee_weight(
+        &self,
+        state: &BeaconState<E>,
+        slot: Slot,
+    ) -> Result<u64, BeaconStateError> {
+        let equivocating_indices = self.fc_store.equivocating_indices();
+        if equivocating_indices.is_empty() {
+            return Ok(0);
+        }
+
+        let relative_epoch =
+            RelativeEpoch::from_epoch(state.current_epoch(), slot.epoch(E::slots_per_epoch()))?;
+        let justified_balances = self.fc_store.justified_balances();
+        let mut weight = 0u64;
+        for &validator_index in equivocating_indices {
+            let in_committee = state
+                .get_attestation_duties(validator_index as usize, relative_epoch)?
+                .is_some_and(|duty| duty.slot == slot);
+            if !in_committee {
+                continue;
+            }
+            let balance = justified_balances
+                .effective_balances
+                .get(validator_index as usize)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(
+                    justified_balances
+                        .slashed_balances
+                        .get(&validator_index)
+                        .copied()
+                        .unwrap_or(0),
+                );
+            weight = weight.saturating_add(balance);
+        }
+        Ok(weight)
+    }
+
     /// Get the block to build on as proposer, taking into account proposer re-orgs.
     ///
     /// You *must* call `get_head` for the proposal slot prior to calling this function and pass
@@ -628,6 +671,7 @@ where
         &self,
         current_slot: Slot,
         canonical_head: Hash256,
+        head_equivocating_committee_weight: u64,
         spec: &ChainSpec,
     ) -> Result<ProposerHeadInfo, ProposerHeadError<Error<proto_array::Error>>> {
         // Ensure that fork choice has already been updated for the current slot. This prevents
@@ -657,6 +701,7 @@ where
             .get_proposer_head::<E>(
                 current_slot,
                 canonical_head,
+                head_equivocating_committee_weight,
                 self.fc_store.justified_balances(),
                 spec,
             )
@@ -887,6 +932,7 @@ where
         let is_timely = current_slot == block.slot() && is_before_attesting_interval;
         let is_first_block = self.fc_store.proposer_boost_root().is_zero();
 
+        let mut is_boosted = false;
         if is_timely && is_first_block {
             // The block isn't in fork choice so resolve its dependent root via its parent.
             let block_dependent_root =
@@ -898,6 +944,7 @@ where
             // existing block, with the same dependent root as the canonical chain head.
             if block_dependent_root.is_some() && block_dependent_root == head_dependent_root {
                 self.fc_store.set_proposer_boost_root(block_root);
+                is_boosted = true;
             }
         }
 
@@ -911,6 +958,13 @@ where
                     .map_err(Into::into)
             },
         )?;
+
+        if is_boosted && spec.fork_name_at_slot::<E>(block.slot()).gloas_enabled() {
+            let parent_slot = block.slot().saturating_sub(1u64);
+            let weight = self.equivocating_committee_weight(state, parent_slot)?;
+            self.proto_array
+                .set_equivocating_committee_weight(block.parent_root(), weight);
+        }
 
         // Update unrealized justified/finalized checkpoints.
         let block_epoch = block.slot().epoch(E::slots_per_epoch());
