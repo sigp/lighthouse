@@ -172,11 +172,6 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     type MaxBuilderDepositRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxBuilderExitRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
 
-    /*
-     * New in Heze
-     */
-    type InclusionListCommitteeSize: Unsigned + Clone + Sync + Send + Debug + PartialEq;
-
     fn default_spec() -> ChainSpec;
 
     fn spec_name() -> EthSpecId;
@@ -453,12 +448,6 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     /// Returns the `MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE` constant for this specification.
     fn max_signed_execution_payload_bid_size() -> usize;
 
-    /// Returns the `MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_HEZE` constant for this specification.
-    fn max_signed_execution_payload_bid_size_heze() -> usize;
-
-    /// Returns the `MAX_SIGNED_INCLUSION_LIST_SIZE` constant for this specification.
-    fn max_signed_inclusion_list_size() -> usize;
-
     /// Returns the `PAYLOAD_TIMELY_THRESHOLD` constant (PTC_SIZE / 2).
     fn payload_timely_threshold() -> usize {
         Self::PTCSize::to_usize() / 2
@@ -467,11 +456,6 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     /// Returns the `DATA_AVAILABILITY_TIMELY_THRESHOLD` constant (PTC_SIZE / 2).
     fn data_availability_timely_threshold() -> usize {
         Self::PTCSize::to_usize() / 2
-    }
-
-    /// Returns the `INCLUSION_LIST_COMMITTEE_SIZE` constant for this specification.
-    fn inclusion_list_committee_size() -> usize {
-        Self::InclusionListCommitteeSize::to_usize()
     }
 }
 
@@ -540,7 +524,6 @@ macro_rules! preset_types {
         type MaxBuilderDepositRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
         type MaxBuilderExitRequestsPerPayload = U<{ $spec::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD }>;
-        type InclusionListCommitteeSize = U<{ $spec::INCLUSION_LIST_COMMITTEE_SIZE }>;
     };
 }
 
@@ -571,14 +554,6 @@ impl EthSpec for MainnetEthSpec {
     fn max_signed_execution_payload_bid_size() -> usize {
         196932
     }
-
-    fn max_signed_execution_payload_bid_size_heze() -> usize {
-        196934
-    }
-
-    fn max_signed_inclusion_list_size() -> usize {
-        41112
-    }
 }
 
 /// Ethereum Foundation minimal spec, as defined in the eth2.0-specs repo.
@@ -608,14 +583,6 @@ impl EthSpec for MinimalEthSpec {
     fn max_signed_execution_payload_bid_size() -> usize {
         196932
     }
-
-    fn max_signed_execution_payload_bid_size_heze() -> usize {
-        196934
-    }
-
-    fn max_signed_inclusion_list_size() -> usize {
-        41112
-    }
 }
 
 /// Gnosis Beacon Chain specifications.
@@ -644,14 +611,6 @@ impl EthSpec for GnosisEthSpec {
 
     fn max_signed_execution_payload_bid_size() -> usize {
         196932
-    }
-
-    fn max_signed_execution_payload_bid_size_heze() -> usize {
-        196934
-    }
-
-    fn max_signed_inclusion_list_size() -> usize {
-        41112
     }
 }
 
