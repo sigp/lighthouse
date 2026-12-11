@@ -107,8 +107,8 @@ impl BuilderHttpClient {
     ///   required by the builder spec.
     ///
     /// The `Accept` header is best-effort (logged and skipped if it cannot be constructed). The two
-    /// required timing headers are built from `timeout` and the system clock, so their
-    /// construction cannot realistically fail.
+    /// required timing headers are built from `timeout` and the system clock, so their construction
+    /// cannot realistically fail.
     fn compute_get_execution_payload_bid_headers(&self, timeout: Duration) -> HeaderMap {
         let mut headers = HeaderMap::new();
 

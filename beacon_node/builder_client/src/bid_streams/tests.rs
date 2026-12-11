@@ -654,8 +654,6 @@ async fn connected_without_bid_requests_nothing() {
     case.assert_http_requests();
 }
 
-/// A stream that never connected falls back to HTTP: refused, answered with 2xx, still retrying,
-/// or for another parent.
 /// The request that stands in for a missing stream bid is not sent past the bid deadline.
 #[tokio::test]
 async fn fallback_request_past_the_bid_deadline_is_not_sent() {
@@ -671,6 +669,8 @@ async fn fallback_request_past_the_bid_deadline_is_not_sent() {
     case.assert_http_requests();
 }
 
+/// A stream that never connected falls back to HTTP: refused, answered with 2xx, still retrying,
+/// or for another parent.
 #[tokio::test]
 async fn never_connected_requests_over_http() {
     let cases = [

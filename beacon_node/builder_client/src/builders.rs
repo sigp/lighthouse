@@ -153,7 +153,7 @@ impl<E: EthSpec> Builders<E> {
     /// timeout or until `bid_deadline`, whichever is sooner, and sends that wait as
     /// `X-Timeout-Ms`. A request that would start at or after `bid_deadline` is not sent, and that
     /// builder gives no bid. The deadline bounds the request only, not the validation after it.
-    /// `None` leaves the bid timeout unbounded.
+    /// With `None`, each request waits for the bid timeout.
     ///
     /// Returns every bid that passed validation; the block producer turns each into a selection
     /// candidate and ranks them.

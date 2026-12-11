@@ -1325,7 +1325,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     fn builder_bid_deadline_instant(&self, slot: Slot) -> Option<Instant> {
         let deadline = self.slot_clock.start_of(slot)? + builder_bid_deadline(&self.spec);
         let now = self.slot_clock.now_duration()?;
-        Instant::now().checked_add(deadline.saturating_sub(now))
+        Some(Instant::now() + deadline.saturating_sub(now))
     }
 
     /// Get direct bids from the configured builders, from a bid stream or a request, and return
