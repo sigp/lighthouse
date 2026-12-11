@@ -1162,6 +1162,12 @@ async fn validator_pq_registration_requests() {
         address,
     );
     set_withdrawal_address(&mut state, 2, spec.bls_withdrawal_prefix_byte, address);
+    set_withdrawal_address(
+        &mut state,
+        3,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
 
     // Requests from the wrong address and for a validator with BLS credentials are ignored.
     let requests = [
@@ -1244,14 +1250,29 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
-    // An exit removes the registration, and an exited validator cannot register again.
+    // An exit moves the last registration into the slot of the removed one, and an exited
+    // validator cannot register again.
+    let requests = [validator_pq_registration_request(
+        &state,
+        3,
+        address,
+        pq_data(5, 5),
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
     initiate_validator_exit(&mut state, 0, &spec).unwrap();
     assert_eq!(
         validator_pq_registrations(&state),
-        vec![ValidatorPqRegistration {
-            validator_index: 1,
-            pq_data: matching_first_32_bytes,
-        }]
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 3,
+                pq_data: pq_data(5, 5),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: matching_first_32_bytes,
+            },
+        ]
     );
     let requests = [validator_pq_registration_request(
         &state,
@@ -1261,14 +1282,14 @@ async fn validator_pq_registration_requests() {
     )];
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
-    assert_eq!(validator_pq_registrations(&state).len(), 1);
+    assert_eq!(validator_pq_registrations(&state).len(), 2);
 }
 
 #[tokio::test]
 async fn builder_pq_registration_requests() {
     let (mut state, spec) = get_heze_state().await;
     let address = Address::repeat_byte(0x42);
-    for i in 0..2 {
+    for i in 0..3 {
         state
             .builders_mut()
             .unwrap()
@@ -1289,6 +1310,7 @@ async fn builder_pq_registration_requests() {
     };
     let builder_0 = KEYPAIRS[VALIDATOR_COUNT].pk.compress();
     let builder_1 = KEYPAIRS[VALIDATOR_COUNT + 1].pk.compress();
+    let builder_2 = KEYPAIRS[VALIDATOR_COUNT + 2].pk.compress();
 
     // The second builder cannot register PQ data already registered by the first, or register
     // from the wrong address. Once the first builder overwrites its registration, the second can
@@ -1320,7 +1342,11 @@ async fn builder_pq_registration_requests() {
         ]
     );
 
-    // A builder exit removes the registration. The builders must be active to exit.
+    // A builder exit moves the last registration into the slot of the removed one. The builders
+    // must be active to exit.
+    let requests = [request(builder_2, address, Bytes36::repeat_byte(4))];
+    process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
     *state.finalized_checkpoint_mut() = Checkpoint {
         epoch: Epoch::new(1),
         root: Hash256::ZERO,
@@ -1332,9 +1358,15 @@ async fn builder_pq_registration_requests() {
     process_operations::process_builder_exit_requests(&mut state, &exit_requests, &spec).unwrap();
     assert_eq!(
         state.builder_pq_registrations().unwrap().to_vec(),
-        vec![BuilderPqRegistration {
-            builder_pubkey: builder_1,
-            pq_data: Bytes36::repeat_byte(1),
-        }]
+        vec![
+            BuilderPqRegistration {
+                builder_pubkey: builder_2,
+                pq_data: Bytes36::repeat_byte(4),
+            },
+            BuilderPqRegistration {
+                builder_pubkey: builder_1,
+                pq_data: Bytes36::repeat_byte(1),
+            },
+        ]
     );
 }
