@@ -31,8 +31,7 @@ use types::{
     Blob, ChainSpec, EthSpec, ExecutionBlockHash, ExecutionPayload, ExecutionPayloadBellatrix,
     ExecutionPayloadCapella, ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu,
     ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeze, ExecutionRequests,
-    ExecutionRequestsRef, ForkName, Hash256, KzgProofs, ProgressiveTransactions, Transaction,
-    Transactions, Uint256,
+    ExecutionRequestsRef, ForkName, Hash256, KzgProofs, Transaction, Transactions, Uint256,
 };
 
 const TEST_BLOB_BUNDLE: &[u8] = include_bytes!("fixtures/mainnet/test_blobs_bundle.ssz");
@@ -189,11 +188,6 @@ pub struct ExecutionBlockGenerator<E: EthSpec> {
     /// execution requests with the generated payload ID.
     next_execution_requests: Option<ExecutionRequests<E>>,
     generate_blobs: bool,
-    /*
-     * Inclusion lists (heze+)
-     */
-    /// The transactions returned by `getInclusionList`.
-    inclusion_list: ProgressiveTransactions,
 }
 
 fn make_rng() -> Arc<Mutex<StdRng>> {
@@ -238,7 +232,6 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
             execution_requests: <_>::default(),
             next_execution_requests: None,
             generate_blobs: true,
-            inclusion_list: <_>::default(),
         };
 
         generator.insert_pow_block(0).unwrap();
@@ -507,16 +500,6 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
         self.next_execution_requests = Some(requests);
     }
 
-    /// Return the configured inclusion list transactions
-    pub fn get_inclusion_list(&self) -> ProgressiveTransactions {
-        self.inclusion_list.clone()
-    }
-
-    /// Set the transactions returned by `getInclusionList`.
-    pub fn set_inclusion_list(&mut self, transactions: ProgressiveTransactions) {
-        self.inclusion_list = transactions;
-    }
-
     /// Find the payload id, bundle, and blob index for a blob by versioned hash.
     fn find_blob(&self, versioned_hash: &Hash256) -> Option<(&PayloadId, &BlobsBundle<E>, usize)> {
         self.blobs_bundles
@@ -581,7 +564,6 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                 status: PayloadStatusV1Status::Syncing,
                 latest_valid_hash: None,
                 validation_error: None,
-                inclusion_list_satisfied: None,
             };
         };
 
@@ -590,7 +572,6 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                 status: PayloadStatusV1Status::Invalid,
                 latest_valid_hash: Some(parent.block_hash()),
                 validation_error: Some("invalid block number".to_string()),
-                inclusion_list_satisfied: None,
             };
         }
 
@@ -601,7 +582,6 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
             status: PayloadStatusV1Status::Valid,
             latest_valid_hash: Some(valid_hash),
             validation_error: None,
-            inclusion_list_satisfied: None,
         }
     }
 
@@ -859,9 +839,6 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                     block_access_list: ProgressiveVariableList::empty(),
                     slot_number: pa.slot_number.into(),
                 }),
-                _ => unreachable!(),
-            },
-            PayloadAttributes::V5(pa) => match self.get_fork_at_timestamp(pa.timestamp) {
                 ForkName::Heze => ExecutionPayload::Heze(ExecutionPayloadHeze {
                     parent_hash: head_block_hash,
                     fee_recipient: pa.suggested_fee_recipient,

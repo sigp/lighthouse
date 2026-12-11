@@ -63,9 +63,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .message()
                 .body()
                 .signed_execution_payload_bid()?
-                .clone_as_signed_execution_payload_bid(),
+                .clone(),
         );
-        let builder_index = bid.message().builder_index();
+        let builder_index = bid.message.builder_index;
 
         // Set observed time if not already set. Usually this should be set by gossip or RPC,
         // but just in case we set it again here (useful for tests).
