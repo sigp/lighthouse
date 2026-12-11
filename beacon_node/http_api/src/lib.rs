@@ -480,7 +480,9 @@ pub async fn serve<T: BeaconChainTypes>(
                 move |network_globals: Arc<NetworkGlobals<T::EthSpec>>,
                       chain: Arc<BeaconChain<T>>| async move {
                     match *network_globals.sync_state.read() {
-                        SyncState::SyncingFinalized { .. } | SyncState::SyncingHead { .. } => {
+                        SyncState::SyncingFinalized { .. }
+                        | SyncState::SyncingHead { .. }
+                        | SyncState::Stalled => {
                             let head_slot = chain.canonical_head.cached_head().head_slot();
 
                             let current_slot =
@@ -506,7 +508,6 @@ pub async fn serve<T: BeaconChainTypes>(
                         | SyncState::BackFillSyncing { .. }
                         | SyncState::CustodyBackFillSyncing { .. } => Ok(()),
                         SyncState::Synced => Ok(()),
-                        SyncState::Stalled => Ok(()),
                     }
                 },
             )
