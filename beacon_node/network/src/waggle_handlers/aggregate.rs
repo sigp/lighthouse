@@ -574,6 +574,11 @@ struct Aggregate<E: EthSpec> {
     /// It is a place in the order of all peers rather than in a list of them, so it is kept as
     /// peers come and go, and as what we have changes.
     announce_cursor: Option<(u64, PeerId)>,
+    /// The peers whose subscription ends just as we tell them our metadata, see
+    /// `update_metadata`. The cases can't make that happen otherwise: a sender whose
+    /// subscription ended before is not used to begin with, see `Peer::sender`.
+    #[cfg(test)]
+    closing: std::collections::HashSet<PeerId>,
     /// When the first chunk a peer sent us became valid, see `Timing::push_phase`.
     first_chunk_at: Option<Instant>,
     /// When to try again to request chunks, if a peer could not be asked as its subscription
@@ -2074,6 +2079,8 @@ impl<E: EthSpec> Aggregate<E> {
             last_announced: None,
             announce_seed: rand::random(),
             announce_cursor: None,
+            #[cfg(test)]
+            closing: Default::default(),
             first_chunk_at: None,
             request_retry_at: None,
             last_request_check: None,
@@ -2340,6 +2347,10 @@ impl<E: EthSpec> Aggregate<E> {
         request: Option<&ProofChunkBitmap<E>>,
         kind: &'static str,
     ) -> Option<usize> {
+        #[cfg(test)]
+        if self.closing.contains(&peer_id) {
+            return None;
+        }
         let announcement = self.announcement(have);
         let chunks = &self.chunks;
         let update = sender.update_metadata(self.object_id.clone(), |unsent| {
@@ -4573,27 +4584,43 @@ mod tests {
         }
     }
 
+    /// Sorts `receivers` by the turns of their peers in the rounds of announcements of
+    /// `aggregate`, see `Aggregate::announce_position`, and returns the peers with their
+    /// positions, in that order.
+    fn in_turn(
+        aggregate: &Aggregate<E>,
+        receivers: &mut [(PeerId, SentMessages)],
+    ) -> Vec<(u64, PeerId)> {
+        receivers.sort_by_key(|(peer_id, _)| (aggregate.announce_position(peer_id), *peer_id));
+        receivers
+            .iter()
+            .map(|(peer_id, _)| (aggregate.announce_position(peer_id), *peer_id))
+            .collect()
+    }
+
     #[test]
     fn omitted_peers_take_none_of_the_announcements_of_a_round() {
         let mut aggregate = TestAggregate::default().held(&[0, 1]);
+        aggregate.announce_seed = 3;
         let mut peers = TopicPeers::new();
         let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+        // The peers that are told nothing all have their turns ahead of the ones that are to be
+        // told, whatever their IDs.
+        let mut receivers = add_peers(&mut peers, 10 + ANNOUNCE_PEERS);
+        in_turn(&aggregate, &mut receivers);
+        let (omitted, lacking) = receivers.split_at(10);
         // The peers that have every chunk are told nothing.
-        let complete = add_peers(&mut peers, 5);
-        for (peer_id, _) in &complete {
+        for (peer_id, _) in &omitted[..5] {
             announced(&mut aggregate, *peer_id, &all_chunks);
         }
         // Nor are the ones we are done with.
-        let banned = add_peers(&mut peers, 3);
-        for (peer_id, _) in &banned {
+        for (peer_id, _) in &omitted[5..8] {
             aggregate.peers.entry(*peer_id).or_default().banned = true;
         }
         // Nor the ones that are not subscribed to us, or we to them.
-        let not_mutual = add_peers(&mut peers, 2);
-        peers.get_mut(&not_mutual[0].0).unwrap().subscribed = false;
-        peers.get_mut(&not_mutual[1].0).unwrap().sender = None;
-        // Whether they lack every chunk, or one.
-        let lacking = add_peers(&mut peers, ANNOUNCE_PEERS);
+        peers.get_mut(&omitted[8].0).unwrap().subscribed = false;
+        peers.get_mut(&omitted[9].0).unwrap().sender = None;
+        // The others are, whether they lack every chunk, or one.
         announced(&mut aggregate, lacking[0].0, &all_chunks[1..]);
 
         // One round tells every peer that is to be told: the others do not count toward its
@@ -4601,14 +4628,79 @@ mod tests {
         let now = Instant::now();
         aggregate.announcement_pending = true;
         aggregate.announce(&peers, now);
-        assert_eq!(told_by_announcement(&lacking).len(), ANNOUNCE_PEERS);
-        for (_, receiver) in complete.iter().chain(&banned).chain(&not_mutual) {
+        assert_eq!(told_by_announcement(lacking).len(), ANNOUNCE_PEERS);
+        for (_, receiver) in omitted {
             assert!(receiver.try_recv().is_none());
         }
         // So there is no further round.
         assert!(!aggregate.announcement_pending);
         aggregate.announce(&peers, now + ANNOUNCE_INTERVAL);
-        assert!(told_by_announcement(&lacking).is_empty());
+        assert!(told_by_announcement(lacking).is_empty());
+    }
+
+    #[test]
+    fn a_peer_whose_subscription_ends_as_it_is_told_takes_none_of_the_announcements() {
+        let mut aggregate = TestAggregate::default().held(&[0]);
+        aggregate.announce_seed = 7;
+        let mut peers = TopicPeers::new();
+        let mut receivers = add_peers(&mut peers, 9);
+        let turns = in_turn(&aggregate, &mut receivers);
+        let told = || {
+            told_by_announcement(&receivers)
+                .into_iter()
+                .map(|(peer_id, _)| peer_id)
+                .collect::<HashSet<_>>()
+        };
+        let peers_at = |range: std::ops::Range<usize>| {
+            turns[range]
+                .iter()
+                .map(|(_, peer_id)| *peer_id)
+                .collect::<HashSet<_>>()
+        };
+        let now = Instant::now();
+
+        // The subscription of the peer whose turn is first ends just as it is told. It does not
+        // count as told, and takes none of the six announcements of the round: the six peers
+        // behind it are told.
+        let closing = turns[0].1;
+        aggregate.closing.insert(closing);
+        aggregate.announcement_pending = true;
+        aggregate.announce(&peers, now);
+        assert_eq!(told(), peers_at(1..7));
+        assert!(
+            aggregate
+                .peers
+                .get(&closing)
+                .is_none_or(|peer| peer.announced.is_none())
+        );
+        // It is still to be told, so there are further rounds. They go on behind the last peer
+        // that was told.
+        assert!(aggregate.announcement_pending);
+        assert_eq!(aggregate.announce_cursor, Some(turns[6]));
+
+        // Its turn comes again once every other peer had its own.
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL);
+        assert_eq!(told(), peers_at(7..9));
+        assert!(aggregate.announcement_pending);
+        assert_eq!(aggregate.announce_cursor, Some(turns[0]));
+
+        // So it is not tried ahead of the other peers every time: once we have another chunk,
+        // the rounds go on behind it.
+        aggregate.chunks[1] = aggregate.chunks[0].clone();
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL * 2);
+        assert_eq!(told(), peers_at(1..7));
+        assert_eq!(aggregate.announce_cursor, Some(turns[6]));
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL * 3);
+        assert_eq!(told(), peers_at(7..9));
+        assert_eq!(aggregate.announce_cursor, Some(turns[0]));
+        assert!(aggregate.announcement_pending);
+
+        // It is told once it can be, and then there are no more rounds.
+        aggregate.closing.clear();
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL * 4);
+        assert_eq!(told_by_announcement(&receivers), [(closing, vec![0, 1])]);
+        assert_eq!(aggregate.peers[&closing].announced, Some(aggregate.have()));
+        assert!(!aggregate.announcement_pending);
     }
 
     #[test]
@@ -4698,6 +4790,9 @@ mod tests {
         aggregates: Mutex<Vec<AggregateToProcess>>,
         /// The peers that were reported, with the reasons.
         reports: Mutex<Vec<(PeerId, &'static str)>>,
+        /// The number of times the service looked for chunks to request, which it does whenever
+        /// it wakes up, and whenever a peer may have made chunks requestable.
+        request_checks: Mutex<usize>,
     }
 
     impl AggregateProcessor<E> for Arc<MockProcessor> {
@@ -4727,6 +4822,7 @@ mod tests {
         }
 
         fn verifies_headers(&self) -> bool {
+            *self.request_checks.lock() += 1;
             !*self.syncing.lock()
         }
 
@@ -4748,6 +4844,15 @@ mod tests {
         }
     }
 
+    /// What a service that is run is controlled with, see `Rig::with_controls`. The service
+    /// ends once this is dropped.
+    struct Controls {
+        _messages: mpsc::Sender<AggregateDisseminationMessage<E>>,
+        /// The events of the topic.
+        events: async_channel::Sender<TopicEvent>,
+        _unsubscribe: oneshot::Sender<()>,
+    }
+
     /// An aggregate dissemination service a second into `SLOT`, to pass the messages of peers to.
     struct Rig {
         service: AggregateDisseminationService<E, ManualSlotClock, Arc<MockProcessor>>,
@@ -4760,8 +4865,15 @@ mod tests {
             Self::with_timing(Timing::default())
         }
 
-        /// Returns a service with the push phase and the request delay of `timing`.
+        /// Returns a service with the push phase and the request delay of `timing`, which is not
+        /// run: the cases call what it does.
         fn with_timing(timing: Timing) -> Self {
+            Self::with_controls(timing).0
+        }
+
+        /// Returns a service with the push phase and the request delay of `timing`, and what a
+        /// case that runs it controls it with.
+        fn with_controls(timing: Timing) -> (Self, Controls) {
             let slot_duration = Duration::from_secs(12);
             let slot_clock = ManualSlotClock::new(Slot::new(0), Duration::ZERO, slot_duration);
             // Past the clock disparity that tracking windows allow for, so that the slots before
@@ -4769,13 +4881,15 @@ mod tests {
             slot_clock
                 .set_current_time(slot_duration * SLOT.as_u64() as u32 + Duration::from_secs(1));
             let processor = Arc::new(MockProcessor::default());
-            // The service is not run, so nothing is sent on these channels.
+            let (messages, message_recv) = mpsc::channel(1);
+            let (events, topic_events) = async_channel::unbounded();
+            let (unsubscribe_tx, unsubscribe) = oneshot::channel();
             let service = AggregateDisseminationService {
                 fork_digest: [0; 4],
                 epochs: (Epoch::new(0), None),
-                message_recv: mpsc::channel(1).1,
-                topic_events: async_channel::unbounded().1,
-                unsubscribe: oneshot::channel().1,
+                message_recv,
+                topic_events,
+                unsubscribe,
                 processor: processor.clone(),
                 slot_clock,
                 clock_disparity: Duration::from_millis(500),
@@ -4789,7 +4903,12 @@ mod tests {
                 header_verdicts: FuturesUnordered::new(),
                 aggregate_outcomes: FuturesUnordered::new(),
             };
-            Rig { service, processor }
+            let controls = Controls {
+                _messages: messages,
+                events,
+                _unsubscribe: unsubscribe_tx,
+            };
+            (Rig { service, processor }, controls)
         }
 
         /// Adds a peer we are mutually subscribed with, see `add_peer`.
@@ -6750,6 +6869,215 @@ mod tests {
         rig.service.flush_announcements();
         assert!(Sendings::take(&receivers).announced_to.is_empty());
         assert!(rig.reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publishing_makes_no_round_of_announcements_ahead_of_the_interval() {
+        let mut rig = Rig::new();
+        let aggregate = TestAggregate::default();
+        let id = aggregate.id;
+        // Peers sent us chunks of the aggregate of our validator, which they got from another
+        // node of ours, and we made a round of announcements just now.
+        rig.hold(&aggregate, &[1, 2]);
+        let receivers = (0..14).map(|_| rig.add_peer()).collect::<Vec<_>>();
+        rig.aggregate(id).announcement_pending = true;
+        rig.service.flush_announcements();
+        assert_eq!(
+            Sendings::take(&receivers).announced_to.len(),
+            ANNOUNCE_PEERS
+        );
+        tokio::time::advance(ANNOUNCE_INTERVAL - Duration::from_millis(1)).await;
+
+        // Our validator gives us the aggregate. Its push phase is over, so no chunk is pushed.
+        // Nor is a round of announcements made, as the interval has not passed: publishing
+        // makes none ahead of time.
+        rig.service
+            .publish(aggregate.new_aggregate(), None)
+            .unwrap();
+        assert!(rig.aggregate(id).complete);
+        let sendings = Sendings::take(&receivers);
+        assert!(sendings.announced_to.is_empty());
+        assert!(sendings.chunks.is_empty() && sendings.requests.is_empty());
+
+        // The round is made once the interval passed, and the service wakes up for it.
+        let now = Instant::now();
+        assert!(rig.aggregate(id).announcement_pending);
+        assert!(!rig.service.announcements_pending());
+        assert_eq!(
+            rig.aggregate(id).next_wake(now),
+            Some(now + Duration::from_millis(1))
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(rig.service.announcements_pending());
+        rig.service.flush_announcements();
+        assert_eq!(
+            Sendings::take(&receivers).announced_to.len(),
+            ANNOUNCE_PEERS
+        );
+        assert!(rig.aggregate(id).announcement_pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_aggregate_has_its_own_rounds_of_announcements() {
+        let mut rig = Rig::new();
+        let first = TestAggregate::default();
+        let second = TestAggregate::new(SLOT, AGGREGATOR + 1, &[0]);
+        rig.hold(&first, &[1]);
+        rig.hold(&second, &[2]);
+        rig.aggregate(first.id).announce_seed = 1;
+        rig.aggregate(second.id).announce_seed = 2;
+        let receivers = (0..13).map(|_| rig.add_peer()).collect::<Vec<_>>();
+        // The peers in the order of their turns, which differs between the aggregates.
+        let mut turns = [first.id, second.id].map(|id| {
+            let aggregate = rig.aggregate(id);
+            let mut turns = receivers
+                .iter()
+                .map(|(peer_id, _)| (aggregate.announce_position(peer_id), *peer_id))
+                .collect::<Vec<_>>();
+            turns.sort();
+            turns
+                .into_iter()
+                .map(|(_, peer_id)| peer_id)
+                .collect::<Vec<_>>()
+        });
+        let second_turns = std::mem::take(&mut turns[1]);
+        let first_turns = std::mem::take(&mut turns[0]);
+        assert_ne!(first_turns, second_turns);
+        // Returns the peers that were announced what we have of each of the two aggregates
+        // since the last call.
+        let announced_to = || {
+            let mut announced_to = [HashSet::new(), HashSet::new()];
+            for (peer_id, receiver) in &receivers {
+                for message in sent(receiver) {
+                    assert!(message.piece.is_none());
+                    assert!(message.metadata.unwrap().request.is_zero());
+                    let aggregate = usize::from(message.id == second.id);
+                    assert!(announced_to[aggregate].insert(*peer_id));
+                }
+            }
+            announced_to
+        };
+        let set = |peers: &[PeerId]| peers.iter().copied().collect::<HashSet<_>>();
+        let none = HashSet::new();
+
+        // The rounds of the first one start, and tell six peers each.
+        rig.aggregate(first.id).announcement_pending = true;
+        rig.service.flush_announcements();
+        assert_eq!(announced_to(), [set(&first_turns[..6]), none.clone()]);
+
+        // The ones of the second one start later. They do not wait for those of the first one,
+        // and tell six peers of their own, in their own order.
+        tokio::time::advance(Duration::from_millis(20)).await;
+        rig.aggregate(second.id).announcement_pending = true;
+        rig.service.flush_announcements();
+        assert_eq!(announced_to(), [none.clone(), set(&second_turns[..6])]);
+
+        // Each of them makes its next round an interval after its last one.
+        tokio::time::advance(Duration::from_millis(30)).await;
+        rig.service.flush_announcements();
+        assert_eq!(announced_to(), [set(&first_turns[6..12]), none.clone()]);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        rig.service.flush_announcements();
+        assert_eq!(announced_to(), [none.clone(), set(&second_turns[6..12])]);
+        tokio::time::advance(Duration::from_millis(30)).await;
+        rig.service.flush_announcements();
+        assert_eq!(announced_to(), [set(&first_turns[12..]), none.clone()]);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        rig.service.flush_announcements();
+        assert_eq!(announced_to(), [none.clone(), set(&second_turns[12..])]);
+        assert!(!rig.aggregate(first.id).announcement_pending);
+        assert!(!rig.aggregate(second.id).announcement_pending);
+
+        // We get a chunk of both at once. Each of them tells six peers in the same interval,
+        // from where its own rounds stopped.
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        for (aggregate, index) in [(&first, 1), (&second, 2)] {
+            let state = rig.aggregate(aggregate.id);
+            state.chunks[index + 1] = state.chunks[index].clone();
+            state.announcement_pending = true;
+        }
+        rig.service.flush_announcements();
+        assert_eq!(
+            announced_to(),
+            [set(&first_turns[..6]), set(&second_turns[..6])]
+        );
+    }
+
+    /// Lets the service that is run handle what it was sent, and do what is due.
+    async fn settle() {
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_running_service_makes_the_rounds_of_announcements_as_they_are_due() {
+        for timing in TIMINGS {
+            let (mut rig, controls) = Rig::with_controls(timing);
+            let aggregate = TestAggregate::default();
+            let id = aggregate.id;
+            rig.hold(&aggregate, &[1, 2]);
+            let receivers = (0..14).map(|_| rig.add_peer()).collect::<Vec<_>>();
+            let source = receivers[0].0;
+            let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+            let Rig { service, processor } = rig;
+            let running = tokio::spawn(service.start());
+
+            // No peer is to be told anything yet.
+            settle().await;
+            let sendings = Sendings::take(&receivers);
+            assert!(sendings.announced_to.is_empty());
+
+            // A peer that has every chunk tells us so. The service makes the first round of
+            // announcements as soon as it has nothing else to do, which tells six of the other
+            // thirteen peers.
+            let metadata = metadata(&all_chunks, &[]).as_ssz_bytes();
+            controls
+                .events
+                .send(TopicEvent::Pieces {
+                    peer_id: source,
+                    connection_id: connection(0),
+                    pieces: object_pieces(id, Some(metadata.into()), None),
+                })
+                .await
+                .unwrap();
+            settle().await;
+            let mut told = Sendings::take(&receivers).announced_to;
+            assert_eq!(told.len(), ANNOUNCE_PEERS);
+
+            // It wakes up for each of the next rounds an interval after the last one, and no
+            // earlier.
+            for left in [7, 1] {
+                tokio::time::advance(ANNOUNCE_INTERVAL - Duration::from_millis(1)).await;
+                settle().await;
+                assert!(Sendings::take(&receivers).announced_to.is_empty());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                settle().await;
+                let sendings = Sendings::take(&receivers);
+                assert_eq!(sendings.announced_to.len(), left.min(ANNOUNCE_PEERS));
+                told.extend(sendings.announced_to);
+            }
+            assert_eq!(told.iter().collect::<HashSet<_>>().len(), 13);
+            assert!(!told.contains(&source));
+
+            // Once every peer was told, it does not wake up anymore: there is nothing to do
+            // until the chunk it requested by now is overdue.
+            let request_checks = *processor.request_checks.lock();
+            assert!(request_checks > 0);
+            for _ in 0..7 {
+                tokio::time::advance(ANNOUNCE_INTERVAL).await;
+                settle().await;
+            }
+            let sendings = Sendings::take(&receivers);
+            assert!(sendings.announced_to.is_empty());
+            assert!(sendings.chunks.is_empty() && sendings.requests.is_empty());
+            assert_eq!(*processor.request_checks.lock(), request_checks);
+            assert!(processor.reports.lock().is_empty());
+
+            // The service ends once we unsubscribe.
+            drop(controls);
+            running.await.unwrap();
+        }
     }
 
     /// A node of the cases in which an aggregate spreads from the aggregator to every node.
