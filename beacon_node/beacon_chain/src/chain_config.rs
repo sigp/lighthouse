@@ -2,7 +2,7 @@ use crate::custody_context::NodeCustodyType;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
-use types::{Checkpoint, Hash256};
+use types::{ChainSpec, Checkpoint, Hash256};
 
 pub const DEFAULT_FORK_CHOICE_BEFORE_PROPOSAL_TIMEOUT: u64 = 250;
 
@@ -11,6 +11,21 @@ pub const DEFAULT_PREPARE_PAYLOAD_LOOKAHEAD_FACTOR: u32 = 3;
 
 /// Fraction of a slot lookahead for fork choice in the state advance timer (500ms on mainnet).
 pub const FORK_CHOICE_LOOKAHEAD_FACTOR: u32 = 24;
+
+/// Post-Gloas: the point in the slot, in basis points of the slot duration, by which every builder
+/// bid request must have ended (1667 bps is 2000 ms of a 12 s slot).
+///
+/// Attestations are due at `ATTESTATION_DUE_BPS_GLOAS` (3000 ms of a 12 s slot). After the bid
+/// wait the proposer still has to finish the block, sign and publish it, and the block has to
+/// reach attesters before then, or it gets no proposer boost and can be re-orged.
+pub const BUILDER_BID_DEADLINE_BPS: u64 = 1667;
+
+/// Post-Gloas: the time into a slot by which every builder bid request must have ended. See
+/// [`BUILDER_BID_DEADLINE_BPS`].
+pub fn builder_bid_deadline(spec: &ChainSpec) -> Duration {
+    spec.compute_slot_component_duration(BUILDER_BID_DEADLINE_BPS)
+        .unwrap_or_else(|_| spec.get_slot_duration())
+}
 
 /// Default sync tolerance epochs.
 pub const DEFAULT_SYNC_TOLERANCE_EPOCHS: u64 = 2;

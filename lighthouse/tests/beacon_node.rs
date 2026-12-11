@@ -319,10 +319,12 @@ fn builder_bid_timeout_default() {
     CommandLineTest::new()
         .run_with_zero_port()
         .with_config(|config| {
-            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(400))
+            assert_eq!(
+                config.chain.builder_bid_timeout,
+                Duration::from_millis(1000)
+            )
         });
 }
-
 #[test]
 fn builder_bid_timeout_flag() {
     CommandLineTest::new()
@@ -332,7 +334,6 @@ fn builder_bid_timeout_flag() {
             assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(750))
         });
 }
-
 #[test]
 #[should_panic(expected = "builder-bid-timeout must be greater than 0")]
 fn builder_bid_timeout_zero() {
@@ -340,12 +341,57 @@ fn builder_bid_timeout_zero() {
         .flag("builder-bid-timeout", Some("0"))
         .run_with_zero_port();
 }
-
+/// The bid deadline of a 12 s slot is 2000 ms.
 #[test]
-#[should_panic(expected = "builder-bid-timeout cannot exceed 3000ms")]
-fn builder_bid_timeout_above_max() {
+fn builder_bid_timeout_at_deadline() {
     CommandLineTest::new()
-        .flag("builder-bid-timeout", Some("3001"))
+        .flag("builder-bid-timeout", Some("2000"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.builder_bid_timeout,
+                Duration::from_millis(2000)
+            )
+        });
+}
+#[test]
+#[should_panic(expected = "builder-bid-timeout cannot exceed the bid deadline of 2000ms")]
+fn builder_bid_timeout_above_deadline() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("2001"))
+        .run_with_zero_port();
+}
+/// The bid deadline of a 5 s slot is 834 ms, below the 1000 ms default.
+/// Writes a copy of the mainnet network config with 5 s slots, where the bid deadline is 834 ms.
+fn five_second_slot_testnet_dir() -> TempDir {
+    let dir = TempDir::new().expect("Unable to create temporary directory");
+    let config = include_str!(
+        "../../common/eth2_network_config/built_in_network_configs/mainnet/config.yaml"
+    )
+    .replace("CONFIG_NAME: 'mainnet'", "CONFIG_NAME: 'five-second-slots'")
+    .replace("SECONDS_PER_SLOT: 12", "SECONDS_PER_SLOT: 5")
+    .replace("SLOT_DURATION_MS: 12000", "SLOT_DURATION_MS: 5000");
+    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+    std::fs::write(dir.path().join("deposit_contract_block.txt"), "0").unwrap();
+    dir
+}
+#[test]
+fn builder_bid_timeout_default_short_slot() {
+    let dir = five_second_slot_testnet_dir();
+    CommandLineTest::new()
+        .flag("testnet-dir", dir.path().to_str())
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(834))
+        });
+}
+#[test]
+#[should_panic(expected = "builder-bid-timeout cannot exceed the bid deadline of 834ms")]
+fn builder_bid_timeout_above_deadline_short_slot() {
+    let dir = five_second_slot_testnet_dir();
+    CommandLineTest::new()
+        .flag("testnet-dir", dir.path().to_str())
+        .flag("builder-bid-timeout", Some("835"))
         .run_with_zero_port();
 }
 

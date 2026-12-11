@@ -2,6 +2,7 @@ use account_utils::{STDIN_INPUTS_FLAG, read_input_from_user};
 use axum_utils::tls::TlsConfig;
 use beacon_chain::chain_config::{
     DEFAULT_PREPARE_PAYLOAD_LOOKAHEAD_FACTOR, FastConfirmationMode, INVALID_HOLESKY_BLOCK_ROOT,
+    builder_bid_deadline,
 };
 use beacon_chain::custody_context::NodeCustodyType;
 use beacon_chain::graffiti_calculator::GraffitiOrigin;
@@ -831,8 +832,21 @@ pub fn get_config<E: EthSpec>(
     client_config.chain.builder_fallback_disable_checks =
         cli_args.get_flag("builder-fallback-disable-checks");
     client_config.chain.builder_bid_streaming = cli_args.get_flag("builder-bid-streaming");
+    let builder_bid_deadline = builder_bid_deadline(spec);
     client_config.chain.builder_bid_timeout =
-        Duration::from_millis(clap_utils::parse_required(cli_args, "builder-bid-timeout")?);
+        match clap_utils::parse_optional::<u64>(cli_args, "builder-bid-timeout")? {
+            Some(millis) if Duration::from_millis(millis) > builder_bid_deadline => {
+                return Err(format!(
+                    "builder-bid-timeout cannot exceed the bid deadline of {}ms",
+                    builder_bid_deadline.as_millis()
+                ));
+            }
+            Some(millis) => Duration::from_millis(millis),
+            None => client_config
+                .chain
+                .builder_bid_timeout
+                .min(builder_bid_deadline),
+        };
     let builder_fallback_ban_slots: u64 =
         clap_utils::parse_required(cli_args, "builder-fallback-ban-slots")?;
     if builder_fallback_ban_slots < E::slots_per_epoch() {
