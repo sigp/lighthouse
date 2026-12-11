@@ -1,13 +1,16 @@
 use context_deserialize::context_deserialize;
 use educe::Educe;
+use safe_arith::{ArithError, SafeArith};
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use ssz_types::ProgressiveVariableList;
 use tree_hash_derive::TreeHash;
 
 use crate::{
+    attestation::ParticipationFlags,
     core::{Epoch, EthSpec},
     fork::ForkName,
+    state::CountedParticipation,
     validator::Validator,
 };
 
@@ -57,6 +60,41 @@ impl<E: EthSpec> AttestingSet<E> {
     /// the core or in the orbit.
     pub fn contains(&self, validator_index: u64) -> bool {
         self.is_core(validator_index) || self.is_orbit(validator_index)
+    }
+
+    /// The participation `flags` of the validator at `validator_index` at the epoch of this
+    /// set, as the totals of the epoch count them: no flag for a validator outside the set,
+    /// and only the target votes of the core justify.
+    pub fn counted_participation(
+        &self,
+        validator_index: u64,
+        flags: ParticipationFlags,
+    ) -> CountedParticipation {
+        if self.is_core(validator_index) {
+            CountedParticipation {
+                flags,
+                is_core: true,
+            }
+        } else if self.is_orbit(validator_index) {
+            CountedParticipation {
+                flags,
+                is_core: false,
+            }
+        } else {
+            CountedParticipation {
+                flags: ParticipationFlags::default(),
+                is_core: false,
+            }
+        }
+    }
+
+    /// Multiplies `amount`, a reward or a penalty of a validator of the orbit, by the number
+    /// of orbit candidates for each validator of the orbit: `orbit_candidate_count /
+    /// len(orbit)`, rounding down. Fails for an empty orbit.
+    pub fn scale_orbit_amount(&self, amount: u64) -> Result<u64, ArithError> {
+        amount
+            .safe_mul(self.orbit_candidate_count)?
+            .safe_div(self.orbit.len() as u64)
     }
 
     /// The number of validators in the core and the orbit.

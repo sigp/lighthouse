@@ -9,8 +9,9 @@ use state_processing::common::update_progressive_balances_cache::initialize_prog
 use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::epoch_cache::initialize_epoch_cache;
 use state_processing::per_block_processing::pq::{
-    process_deposit_request_pq, process_execution_payload_bid_pq, process_proposer_slashings_pq,
-    process_randao_pq, process_validator_preregistration_request, process_voluntary_exit_request,
+    process_builder_deposit_request_pq, process_deposit_request_pq,
+    process_execution_payload_bid_pq, process_proposer_slashings_pq, process_randao_pq,
+    process_validator_preregistration_request, process_voluntary_exit_request,
 };
 use state_processing::per_block_processing::process_operations::{
     process_builder_deposit_requests, process_builder_exit_requests,
@@ -88,6 +89,16 @@ pub struct ExecutionPayloadBidBlockPq<E: EthSpec> {
 #[derive(Debug, Clone)]
 pub struct DepositRequestPq {
     deposit_request: DepositRequest,
+}
+
+/// Newtype for testing the builder deposit requests of Pq, which name a builder by an XMSS
+/// public key and which a preregistration can bind.
+///
+/// Separate from `BuilderDepositRequest` so that it runs with `fake_crypto` too: no signature
+/// of a builder deposit request is verified in Pq.
+#[derive(Debug, Clone)]
+pub struct BuilderDepositRequestPq {
+    builder_deposit_request: BuilderDepositRequest,
 }
 
 /// Newtype for testing the RANDAO reveal of Pq, the VRF proof in a block body.
@@ -990,7 +1001,9 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        // From Pq on a deposit names its builder by an XMSS public key, see
+        // `BuilderDepositRequestPq`.
+        fork_name.gloas_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -1004,6 +1017,33 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         process_builder_deposit_requests(state, std::slice::from_ref(self), spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for BuilderDepositRequestPq {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "builder_deposit_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path).map(|builder_deposit_request| BuilderDepositRequestPq {
+            builder_deposit_request,
+        })
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        process_builder_deposit_request_pq(state, &self.builder_deposit_request, spec)
     }
 }
 

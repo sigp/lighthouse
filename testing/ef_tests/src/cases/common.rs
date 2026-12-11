@@ -70,9 +70,23 @@ pub(super) fn testing_spec_with_config<E: EthSpec>(
 ) -> Result<ChainSpec, Error> {
     let spec = testing_spec::<E>(fork_name);
     match config {
-        Some(config) => config.apply_to_chain_spec::<E>(&spec).ok_or_else(|| {
-            Error::FailedToParseTest("config does not match the preset or slot duration".into())
-        }),
+        Some(config) => {
+            let spec = config.apply_to_chain_spec::<E>(&spec).ok_or_else(|| {
+                Error::FailedToParseTest("config does not match the preset or slot duration".into())
+            })?;
+            // A Pq case that overrides config values without scheduling the forks has the fork
+            // epochs of the base config, all in the far future (pyspec's
+            // `spec_configured_state_test`). Its state is a Pq state all the same, so the forks
+            // keep the schedule of the testing spec.
+            let is_fork_scheduled = spec
+                .fork_epoch(fork_name)
+                .is_some_and(|fork_epoch| fork_epoch != spec.far_future_epoch);
+            if fork_name == ForkName::Pq && !is_fork_scheduled {
+                Ok(fork_name.make_genesis_spec(spec))
+            } else {
+                Ok(spec)
+            }
+        }
         None => Ok(spec),
     }
 }

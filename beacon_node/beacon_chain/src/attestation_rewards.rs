@@ -22,7 +22,6 @@ use state_processing::{
     common::update_progressive_balances_cache::initialize_progressive_balances_cache,
     epoch_cache::initialize_epoch_cache,
     per_epoch_processing::altair::rewards_and_penalties::get_flag_weight,
-    per_epoch_processing::pq::get_total_non_attesting_balance,
 };
 use std::collections::HashMap;
 use store::consts::altair::{
@@ -156,23 +155,23 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         state.build_committee_cache(RelativeEpoch::Current, spec)?;
 
         // Calculate ideal_rewards
-        process_justification_and_finalization(&state)?.apply_changes_to_state(&mut state);
+        process_justification_and_finalization(&state, spec)?.apply_changes_to_state(&mut state);
         process_inactivity_updates_slow(&mut state, spec)?;
 
         let previous_epoch = state.previous_epoch();
 
-        // [Modified in Pq] The base reward counts all active stake: that of the attesting set,
-        // which is the total active balance, and that of the active validators outside of it.
-        let total_non_attesting_balance = if state.fork_name_unchecked().pq_enabled() {
-            get_total_non_attesting_balance(&state)?
+        // [Modified in Pq] The base reward counts the stake of every active validator, not
+        // only that of the attesting set, which is the total active balance.
+        let total_active_stake = if state.fork_name_unchecked().pq_enabled() {
+            Some(state.get_total_active_stake(spec)?)
         } else {
-            0
+            None
         };
 
         let mut ideal_rewards_hashmap = HashMap::new();
 
         for flag_index in 0..PARTICIPATION_FLAG_WEIGHTS.len() {
-            let weight = get_flag_weight(flag_index)
+            let weight = get_flag_weight(flag_index, state.fork_name_unchecked())
                 .map_err(|_| BeaconChainError::AttestationRewardsError)?;
 
             let unslashed_participating_balance = state
@@ -188,7 +187,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 total_active_balance.safe_div(spec.effective_balance_increment)?;
 
             let base_reward_per_increment = BaseRewardPerIncrement::new(
-                total_active_balance.safe_add(total_non_attesting_balance)?,
+                total_active_stake.unwrap_or(total_active_balance),
                 spec,
             )?;
 

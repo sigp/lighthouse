@@ -10,7 +10,9 @@ use ssz_types::FixedVector;
 use typenum::U33;
 use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR};
 use types::consts::gloas::PAYLOAD_BUILDER_VERSION;
-use types::is_builder_withdrawal_credential;
+use types::{
+    is_builder_withdrawal_credential, is_legacy_pubkey, pubkey_xmss_bytes, xmss_deposit_pubkey,
+};
 
 /// The operations of a Pq block body are of the Pq types, see `pq::process_operations_pq`.
 pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
@@ -122,7 +124,12 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attestations",
             block_body.attestations_len(),
-            E::MaxAttestationsElectra::to_usize(),
+            // [Modified in Pq] `MAX_ATTESTATIONS_PQ`
+            if block_body.fork_name().pq_enabled() {
+                E::MaxAttestationsPq::to_usize()
+            } else {
+                E::MaxAttestationsElectra::to_usize()
+            },
         ),
         // Legacy deposits are no longer processed: `assert len(body.deposits) == 0`.
         ("deposits", block_body.deposits().len(), 0),
@@ -306,6 +313,7 @@ pub mod altair_deneb {
                             flag_index,
                             validator_effective_balance,
                             validator_slashed,
+                            true,
                         )?;
                     }
                 }
@@ -405,13 +413,36 @@ pub mod gloas {
             .withdrawal
             .amount;
 
+        // [Modified in Pq] The base reward that the proposer reward counts for each attester,
+        // and whether its target vote justifies, depend on its part in the attesting set of
+        // the target epoch.
+        let pq_attesters = if state.fork_name_unchecked().pq_enabled() {
+            Some(pq::get_attesters(
+                state,
+                data.target.epoch,
+                indexed_att.attesting_indices_iter().copied(),
+            )?)
+        } else {
+            None
+        };
+        let participation_flag_weights = state.fork_name_unchecked().participation_flag_weights();
+
         // Update epoch participation flags.
         let mut proposer_reward_numerator = 0;
-        for index in indexed_att.attesting_indices_iter() {
+        for (position, index) in indexed_att.attesting_indices_iter().enumerate() {
             let index = *index as usize;
 
             let validator_effective_balance = state.epoch_cache().get_effective_balance(index)?;
             let validator_slashed = state.slashings_cache().is_slashed(index);
+            let pq_attester = pq_attesters
+                .as_ref()
+                .map(|attesters| {
+                    attesters
+                        .get(position)
+                        .ok_or(BeaconStateError::UnknownValidator(index))
+                })
+                .transpose()?;
+            let validator_is_core = pq_attester.is_none_or(|attester| attester.is_core);
 
             // [New in Gloas:EIP7732]
             let had_no_participation = state
@@ -424,7 +455,7 @@ pub mod gloas {
             // [New in Gloas:EIP7732]
             let mut will_set_new_flag = false;
 
-            for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+            for (flag_index, &weight) in participation_flag_weights.iter().enumerate() {
                 let mut epoch_participation = state.get_epoch_participation_mut(
                     data.target.epoch,
                     previous_epoch,
@@ -438,8 +469,13 @@ pub mod gloas {
 
                     if !validator_participation.has_flag(flag_index)? {
                         validator_participation.add_flag(flag_index)?;
+                        // [Modified in Pq] `get_attester_base_reward`
+                        let attester_base_reward = match pq_attester {
+                            Some(attester) => attester.base_reward,
+                            None => state.get_base_reward(index)?,
+                        };
                         proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                            .safe_add_assign(attester_base_reward.safe_mul(weight)?)?;
                         will_set_new_flag = true;
 
                         update_progressive_balances_on_attestation(
@@ -448,6 +484,7 @@ pub mod gloas {
                             flag_index,
                             validator_effective_balance,
                             validator_slashed,
+                            validator_is_core,
                         )?;
                     }
                 }
@@ -619,7 +656,7 @@ pub fn process_exits<E: EthSpec>(
 }
 
 /// Initiate the exit of a builder. [New in Gloas:EIP7732]
-fn initiate_builder_exit<E: EthSpec>(
+pub(crate) fn initiate_builder_exit<E: EthSpec>(
     state: &mut BeaconState<E>,
     builder_index: u64,
     spec: &ChainSpec,
@@ -813,7 +850,16 @@ pub fn process_withdrawal_requests<E: EthSpec>(
     requests: &[WithdrawalRequest],
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    // [New in Pq:EIP8530] A request names its validator by `XMSS_DEPOSIT_PREFIX` and its XMSS
+    // public key, which is what the `pubkey` of the validator holds, so the pubkey cache finds
+    // it. A request that names a BLS public key is ignored.
+    let pq_enabled = state.fork_name_unchecked().pq_enabled();
+
     for request in requests {
+        if pq_enabled && is_legacy_pubkey(&request.validator_pubkey) {
+            continue;
+        }
+
         let amount = request.amount;
         let is_full_exit_request = amount == spec.full_exit_request_amount;
 
@@ -1011,10 +1057,17 @@ fn process_builder_exit_request<E: EthSpec>(
     builder_exit_request: &BuilderExitRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    // [Modified in Pq:EIP8530] The request names the builder by the XMSS public key in its
+    // last 36 bytes, whatever precedes it.
+    let builder_pubkey = if state.fork_name_unchecked().pq_enabled() {
+        xmss_deposit_pubkey(&pubkey_xmss_bytes(&builder_exit_request.pubkey))
+    } else {
+        builder_exit_request.pubkey
+    };
     let Some(builder_index) = state
         .builders()?
         .iter()
-        .position(|builder| builder.pubkey == builder_exit_request.pubkey)
+        .position(|builder| builder.pubkey == builder_pubkey)
         .map(|i| i as u64)
     else {
         return Ok(());
@@ -1070,18 +1123,11 @@ fn is_valid_switch_to_compounding_request<E: EthSpec>(
     };
 
     let source_validator = state.get_validator(source_index)?;
-    // [Modified in Pq] A compounding validator below the largest maximum effective balance can
-    // request the switch too, which raises its maximum effective balance to it.
-    let fork_name = state.fork_name_unchecked();
-    let can_raise_max_effective_balance = fork_name.pq_enabled()
-        && source_validator.has_compounding_withdrawal_credential(spec)
-        && source_validator.get_max_effective_balance(spec, fork_name)
-            < spec.max_effective_balance_pq;
     // Verify the source withdrawal credentials
     // Note: We need to specifically check for eth1 withdrawal credentials here
     // If the validator is already compounding, the compounding request is not valid.
-    if let Some(withdrawal_address) = (source_validator.has_eth1_withdrawal_credential(spec)
-        || can_raise_max_effective_balance)
+    if let Some(withdrawal_address) = source_validator
+        .has_eth1_withdrawal_credential(spec)
         .then(|| {
             source_validator
                 .withdrawal_credentials
@@ -1117,6 +1163,16 @@ pub fn process_consolidation_request<E: EthSpec>(
     consolidation_request: &ConsolidationRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    // [New in Pq:EIP8530] A request names its validators by `XMSS_DEPOSIT_PREFIX` and their
+    // XMSS public keys, which is what the `pubkey` of a validator holds, so the pubkey cache
+    // finds them. A request that names a BLS public key is ignored.
+    if state.fork_name_unchecked().pq_enabled()
+        && (is_legacy_pubkey(&consolidation_request.source_pubkey)
+            || is_legacy_pubkey(&consolidation_request.target_pubkey))
+    {
+        return Ok(());
+    }
+
     if is_valid_switch_to_compounding_request(state, consolidation_request, spec)? {
         let Some(source_index) = state
             .pubkey_cache()

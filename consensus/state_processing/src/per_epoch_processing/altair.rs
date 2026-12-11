@@ -43,7 +43,7 @@ pub fn process_epoch<E: EthSpec>(
     };
 
     // Justification and finalization.
-    let justification_and_finalization_state = process_justification_and_finalization(state)?;
+    let justification_and_finalization_state = process_justification_and_finalization(state, spec)?;
     justification_and_finalization_state.apply_changes_to_state(state);
 
     // In a single pass:

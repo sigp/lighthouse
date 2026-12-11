@@ -12,7 +12,9 @@ use state_processing::per_epoch_processing::capella::process_historical_summarie
 use state_processing::per_epoch_processing::effective_balance_updates::{
     process_effective_balance_updates, process_effective_balance_updates_slow,
 };
-use state_processing::per_epoch_processing::pq::process_preregistration_expiry;
+use state_processing::per_epoch_processing::pq::{
+    process_attesting_set_update, process_preregistration_expiry,
+};
 use state_processing::per_epoch_processing::process_epoch;
 use state_processing::per_epoch_processing::single_pass::{
     SinglePassConfig, process_epoch_single_pass, process_proposer_lookahead, process_ptc_window,
@@ -25,7 +27,7 @@ use state_processing::per_epoch_processing::{
     resets::{process_eth1_data_reset, process_randao_mixes_reset, process_slashings_reset},
 };
 use std::marker::PhantomData;
-use types::BeaconState;
+use types::{BeaconState, BeaconStateError, RelativeEpoch};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Metadata {
@@ -92,6 +94,8 @@ pub struct PtcWindow;
 #[derive(Debug)]
 pub struct BuilderPendingPayments;
 #[derive(Debug)]
+pub struct AttestingSetUpdate;
+#[derive(Debug)]
 pub struct PreregistrationExpiry;
 
 type_name!(
@@ -117,6 +121,7 @@ type_name!(ParticipationFlagUpdates, "participation_flag_updates");
 type_name!(ProposerLookahead, "proposer_lookahead");
 type_name!(PtcWindow, "ptc_window");
 type_name!(BuilderPendingPayments, "builder_pending_payments");
+type_name!(AttestingSetUpdate, "attesting_set_update");
 type_name!(PreregistrationExpiry, "preregistration_expiry");
 
 impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
@@ -124,7 +129,7 @@ impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
         if state.fork_name_unchecked().altair_enabled() {
             initialize_progressive_balances_cache(state, spec)?;
             let justification_and_finalization_state =
-                altair::process_justification_and_finalization(state)?;
+                altair::process_justification_and_finalization(state, spec)?;
             justification_and_finalization_state.apply_changes_to_state(state);
             Ok(())
         } else {
@@ -349,6 +354,12 @@ impl<E: EthSpec> EpochTransition<E> for BuilderPendingPayments {
     }
 }
 
+impl<E: EthSpec> EpochTransition<E> for AttestingSetUpdate {
+    fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        process_attesting_set_update(state, spec)
+    }
+}
+
 impl<E: EthSpec> EpochTransition<E> for PreregistrationExpiry {
     fn run(state: &mut BeaconState<E>, _spec: &ChainSpec) -> Result<(), EpochProcessingError> {
         process_preregistration_expiry(state)
@@ -396,6 +407,25 @@ impl<E: EthSpec, T: EpochTransition<E>> LoadCase for EpochProcessing<E, T> {
             post_epoch,
             _phantom: PhantomData,
         })
+    }
+}
+
+/// Builds the committee caches of `state`.
+///
+/// A Pq state holds the attesting sets of three epochs only. In the states of the steps that
+/// follow `process_attesting_set_update`, the set of the epoch after the next one is in place
+/// of that of the previous epoch; a state that a test builds without epoch processing can lack
+/// that of the next epoch. The cache of an epoch whose set the state does not hold is left out.
+fn build_committee_caches<E: EthSpec>(state: &mut BeaconState<E>, spec: &ChainSpec) {
+    for relative_epoch in [
+        RelativeEpoch::Previous,
+        RelativeEpoch::Current,
+        RelativeEpoch::Next,
+    ] {
+        match state.build_committee_cache(relative_epoch, spec) {
+            Ok(()) | Err(BeaconStateError::AttestingSetUnknown { .. }) => {}
+            Err(e) => panic!("unable to build the {relative_epoch:?} committee cache: {e:?}"),
+        }
     }
 }
 
@@ -450,7 +480,9 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
             return false;
         }
 
-        if !fork_name.pq_enabled() && T::name() == "preregistration_expiry" {
+        if !fork_name.pq_enabled()
+            && (T::name() == "attesting_set_update" || T::name() == "preregistration_expiry")
+        {
             return false;
         }
 
@@ -464,7 +496,7 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
         let mut pre_state = self.pre.clone();
 
         // Processing requires the committee caches.
-        pre_state.build_all_committee_caches(spec).unwrap();
+        build_committee_caches(&mut pre_state, spec);
 
         // Proposer index computation (e.g. proposer lookahead) requires the slashings cache post-Gloas
         pre_state.build_slashings_cache().unwrap();

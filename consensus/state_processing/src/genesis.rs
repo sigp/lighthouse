@@ -3,6 +3,7 @@ use super::per_block_processing::{
 };
 use crate::GloasVerificationContext;
 use crate::common::DepositDataTree;
+use crate::per_epoch_processing::pq::initialize_attesting_sets;
 use crate::upgrade::electra::upgrade_state_to_electra;
 use crate::upgrade::{
     upgrade_to_altair, upgrade_to_bellatrix, upgrade_to_capella, upgrade_to_deneb, upgrade_to_fulu,
@@ -11,7 +12,6 @@ use crate::upgrade::{
 use fixed_bytes::FixedBytesExtended;
 use safe_arith::{ArithError, SafeArith};
 use ssz_types::FixedVector;
-use std::cmp::Reverse;
 use std::sync::Arc;
 use tree_hash::TreeHash;
 use types::*;
@@ -251,9 +251,10 @@ pub fn initialize_beacon_state_from_eth1_with_pq_data<E: EthSpec>(
 ///
 /// - The validator at index `i` gets the XMSS public key and the VRF root of `pq_data[i]`, an
 ///   XMSS public key followed by a VRF root.
-/// - The attesting sets of the genesis epoch and of the one after it have the same core and no
-///   orbit: the validators that are active and not slashed, up to `CORE_SIZE`, largest
-///   effective balance first and ties by lowest index.
+/// - The attesting sets of the genesis epoch and of the one after it are those of the spec's
+///   `initialize_attesting_sets`: the core is the first `CORE_SIZE` of the validators that are
+///   active and not slashed, by rank, and each epoch has its orbit of up to `ORBIT_SIZE` of
+///   the others.
 /// - The PTC window and the proposer lookahead are computed again: committees are drawn from
 ///   the attesting set, the payload timeliness committees have `PTC_SIZE_PQ` members, and
 ///   proposers are drawn from every validator that is active and not slashed.
@@ -278,32 +279,7 @@ pub fn initialize_pq_genesis<E: EthSpec>(
         validator.vrf_root = vrf_root;
     }
 
-    let mut ranked = state
-        .get_attesting_candidates(current_epoch)
-        .into_iter()
-        .map(|validator_index| {
-            Ok((
-                Reverse(state.get_effective_balance(validator_index)?),
-                validator_index as u64,
-            ))
-        })
-        .collect::<Result<Vec<_>, BeaconStateError>>()?;
-    ranked.sort_unstable();
-    ranked.truncate(spec.core_size as usize);
-    let mut core = ranked
-        .into_iter()
-        .map(|(_, validator_index)| validator_index)
-        .collect::<Vec<_>>();
-    core.sort_unstable();
-    let core = AttestingSetIndices::<E>::new(core).map_err(BeaconStateError::SszTypesError)?;
-    for epoch in [current_epoch, current_epoch.safe_add(1)?] {
-        state.set_attesting_set(AttestingSet {
-            epoch,
-            core: core.clone(),
-            orbit: AttestingSetIndices::<E>::default(),
-            orbit_candidate_count: 0,
-        })?;
-    }
+    initialize_attesting_sets(state, spec)?;
 
     // The caches built so far count every active validator.
     state.drop_all_caches()?;
