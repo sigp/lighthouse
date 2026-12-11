@@ -47,6 +47,7 @@ const DEPRECATED_ENDPOINTS: &[&str] = &[
     "/eth/v3/validator/blocks/{slot}",
     "/eth/v1/beacon/blinded_blocks/{block_id}",
     "/eth/v2/beacon/blinded_blocks",
+    "/eth/v1/debug/fork_choice",
 ];
 
 struct ObjectSchemaByEndpoint {
@@ -553,6 +554,24 @@ fn check_field(
     {
         // if the type is an array, then the result_json will also be an array
         let result_array = result_json.as_array().unwrap();
+
+        // Check the number of items in the array against minItems and maxItems in the spec, example:
+        // ptc_window in Gloas has exactly 96 items:
+        // https://github.com/ethereum/beacon-APIs/blob/9341b5ce809aeff0d62ca3bbdd3f591fe020238a/types/gloas/state.yaml#L162-L168
+        let array_length = result_array.len() as u64;
+        if object_schema
+            .min_items
+            .is_some_and(|min_items| array_length < min_items)
+            || object_schema
+                .max_items
+                .is_some_and(|max_items| array_length > max_items)
+        {
+            return Err(format!(
+                "Array length check failed for endpoint {}. Expected minItems {:?} and maxItems {:?}, got {} items.",
+                endpoint, object_schema.min_items, object_schema.max_items, array_length
+            ));
+        }
+
         // if the schema_type is array, then it will contain items in the ObjectSchema
         // example: https://github.com/ethereum/beacon-APIs/blob/d8c98590a4380720252f64c1042a178f7c1d3940/apis/beacon/light_client/updates.yaml#L30C13-L30C19
         // (other endpoints with type: Object does not have items as a field)
@@ -565,6 +584,23 @@ fn check_field(
         for object in result_array.iter() {
             check_field(object, object_schema_items, endpoint)?;
         }
+    }
+
+    // Check the enum, the result_json needs to be one of the values allowed in the enum, example:
+    // client code in /eth/v2/node/version:
+    // https://github.com/ethereum/beacon-APIs/blob/9341b5ce809aeff0d62ca3bbdd3f591fe020238a/types/primitive.yaml#L20-L24
+    // The only exception here is: the execution client in the test is a mock EL with the code "MC":
+    // https://github.com/sigp/lighthouse/blob/57c2abc13078bf949e4d19df6178a644b064c32c/beacon_node/execution_layer/src/test_utils/mod.rs#L70-L76
+    // which is not in the spec's enum, so MC is allowed
+    let is_client_code_mc = endpoint == "/eth/v2/node/version" && result_json == "MC";
+    if !object_schema.enum_values.is_empty()
+        && !object_schema.enum_values.contains(result_json)
+        && !is_client_code_mc
+    {
+        return Err(format!(
+            "Enum check failed for endpoint {}. Expected one of {:?}, got {}.",
+            endpoint, object_schema.enum_values, result_json
+        ));
     }
 
     // Check the type
