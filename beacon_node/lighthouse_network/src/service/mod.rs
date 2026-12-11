@@ -18,7 +18,7 @@ use crate::service::partial_column_header_tracker::PartialColumnHeaderTracker;
 use crate::types::{
     GossipEncoding, GossipKind, GossipTopic, OutgoingPartialColumnFulu, OutgoingPartialColumnGloas,
     PubsubPartialMessage, SnappyTransform, Subnet, SubnetDiscovery, all_topics_at_fork,
-    core_topics_to_subscribe, is_fork_non_core_topic, subnet_from_topic_hash,
+    core_topics_to_subscribe, is_fork_non_core_topic,
 };
 use crate::{Enr, NetworkGlobals, PubsubMessage, TopicHash, decode_partial, metrics};
 use api_types::{Response, SyncRequestId};
@@ -1464,6 +1464,7 @@ impl<E: EthSpec> Network<E> {
                         self.network_globals.peers.write().add_subscription(
                             &peer_id,
                             subnet_id,
+                            topic.fork_digest,
                             supports_partial,
                         );
                     }
@@ -1512,11 +1513,14 @@ impl<E: EthSpec> Network<E> {
                 }
             }
             Event::Unsubscribed { peer_id, topic } => {
-                if let Some(subnet_id) = subnet_from_topic_hash(&topic) {
-                    self.network_globals
-                        .peers
-                        .write()
-                        .remove_subscription(&peer_id, &subnet_id);
+                if let Ok(topic) = GossipTopic::decode(topic.as_str())
+                    && let Some(subnet_id) = topic.subnet_id()
+                {
+                    self.network_globals.peers.write().remove_subscription(
+                        &peer_id,
+                        &subnet_id,
+                        topic.fork_digest,
+                    );
                 }
             }
             Event::GossipsubNotSupported { peer_id } => {
