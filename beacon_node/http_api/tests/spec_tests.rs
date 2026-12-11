@@ -369,7 +369,7 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
 async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
     // Use the latest release version (not the dev version)
     // TODO:: change to official v5.0.0 release when available
-    let url = "https://github.com/ethereum/beacon-APIs/releases/download/v5.0.0-beta.0/beacon-node-oapi.yaml";
+    let url = "https://github.com/ethereum/beacon-APIs/releases/download/v5.0.0-beta.1/beacon-node-oapi.yaml";
     let yaml = if std::env::var("CI").is_ok() {
         // In CI, download with Github token to avoid rate limiting
         let token = std::env::var("GITHUB_TOKEN").unwrap();
@@ -467,21 +467,32 @@ fn check_field(
     object_schema: &ObjectSchema,
     endpoint: &str,
 ) -> Result<(), String> {
-    // if there is anyOf, we select the first index [0] of the Vec<ObjectOrReference<ObjectSchema>>
-    // i.e., the first ObjectSchema, which is usually the latest fork version
-    if !object_schema.any_of.is_empty() {
-        let oor = &object_schema.any_of[0];
+    // Some schemas have anyOf, which lists the schema of each fork, example:
+    // the data field in /eth/v2/beacon/blocks/{block_id} can be a SignedBeaconBlock of any fork:
+    // https://github.com/ethereum/beacon-APIs/blob/9341b5ce809aeff0d62ca3bbdd3f591fe020238a/apis/beacon/blocks/block.v2.yaml#L36-L43
+    // the first schema corresponds to the latest fork, which is the fork used in this test
+    // so the result_json needs to satisfy the first schema
+    if let Some(oor) = object_schema.any_of.first() {
         let object_schema_any_of = return_object_schema(oor);
         check_field(result_json, object_schema_any_of, endpoint)?;
     }
 
-    // Some endpoints request_body has oneOf, example:
-    // https://github.com/ethereum/beacon-APIs/blob/ce1451bd9575137b62fa2c94696e962e46b25f19/apis/beacon/pool/attestations.v2.yaml#L81-L87
-    // we pick one of the schema to do the check
+    // Some schemas have oneOf, example:
+    // parent_payload_status in /eth/v2/debug/fork_choice, which is either null or a string:
+    // https://github.com/ethereum/beacon-APIs/blob/9341b5ce809aeff0d62ca3bbdd3f591fe020238a/types/fork_choice.yaml#L57-L62
+    // the result_json only needs to satisfy one of the schemas
     if !object_schema.one_of.is_empty() {
-        let oor = &object_schema.one_of[0];
-        let object_schema_one_of = return_object_schema(oor);
-        check_field(result_json, object_schema_one_of, endpoint)?;
+        let is_one_of_satisfied = object_schema.one_of.iter().any(|oor| {
+            let object_schema_one_of = return_object_schema(oor);
+            check_field(result_json, object_schema_one_of, endpoint).is_ok()
+        });
+        // If none of the schemas is satisfied, return error
+        if !is_one_of_satisfied {
+            return Err(format!(
+                "Endpoint {} does not match any of the oneOf schemas, got {}",
+                endpoint, result_json
+            ));
+        }
     }
 
     // Some endpoints have allOf, example: Gloas BeaconBlock:
