@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Instant;
 
 use proto_array::PayloadStatus;
 
@@ -42,6 +43,7 @@ use types::{
 use builder_client::BidRequestContext;
 use eth2::types::BuilderConfig;
 use sensitive_url::SensitiveUrl;
+use slot_clock::SlotClock;
 
 use crate::block_production::bid_selection::{self, BidCandidate, BidSource, ExecutionPayloadData};
 use crate::payload_bid_verification::PayloadBidError;
@@ -1317,6 +1319,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
     }
 
+    /// The instant by which every builder bid request for `slot` must have ended: the bid deadline
+    /// into `slot`. `None`, meaning no deadline, when the slot clock cannot read the time or the
+    /// deadline overflows; the bid timeout still bounds each request.
+    fn builder_bid_deadline_instant(&self, slot: Slot) -> Option<Instant> {
+        let deadline = self
+            .slot_clock
+            .start_of(slot)?
+            .checked_add(self.spec.get_builder_bid_deadline())?;
+        let now = self.slot_clock.now_duration()?;
+        Instant::now().checked_add(deadline.saturating_sub(now))
+    }
+
     /// Get direct bids from the configured builders, from a bid stream or a request, and return
     /// each valid one as a selection candidate.
     ///
@@ -1359,6 +1373,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let executed_ancestor_gas_limit = self
             .observed_execution_payloads
             .get_gas_limit(executed_ancestor_hash);
+        let bid_deadline = self.builder_bid_deadline_instant(slot);
 
         // Fan `getExecutionPayloadBid` out to the configured builders, validating each returned bid
         // against the production state, then turn each valid bid into a `Direct` selection candidate.
@@ -1366,6 +1381,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .request_and_validate_bids(
                 ctx,
                 &builder_config.builders,
+                bid_deadline,
                 move |signed_bid, expected_builder_pubkeys| {
                     let state = state.clone();
                     let spec = spec.clone();

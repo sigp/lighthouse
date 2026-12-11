@@ -19,9 +19,9 @@ use ssz::Encode;
 use std::time::Duration;
 use tracing::warn;
 
-/// This is a whole rabbithole.. see discussion:
-/// https://discord.com/channels/595666850260713488/874767108809031740/1529125867484348577
-pub const DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS: u64 = 400;
+/// Default timeout of a `getExecutionPayloadBid` request, the same as the pre-Gloas
+/// `--builder-header-timeout` default. The bid deadline bounds a request that starts late.
+pub const DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS: u64 = 1000;
 
 /// Default timeout for builder submit requests (preferences and signed block).
 pub const DEFAULT_SUBMIT_TIMEOUT_MILLIS: u64 = 1000;
@@ -107,9 +107,9 @@ impl BuilderHttpClient {
     ///   required by the builder spec.
     ///
     /// The `Accept` header is best-effort (logged and skipped if it cannot be constructed). The two
-    /// required timing headers are built from a static timeout and the system clock, so their
-    /// construction cannot realistically fail.
-    fn compute_get_execution_payload_bid_headers(&self) -> HeaderMap {
+    /// required timing headers are built from `timeout` and the system clock, so their construction
+    /// cannot realistically fail.
+    fn compute_get_execution_payload_bid_headers(&self, timeout: Duration) -> HeaderMap {
         let mut headers = HeaderMap::new();
 
         let accept_value = if self.disable_ssz {
@@ -128,10 +128,7 @@ impl BuilderHttpClient {
         }
 
         // Advertise our timeout to the builder so it can bound its own work.
-        headers.insert(
-            X_TIMEOUT_MS,
-            HeaderValue::from(DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS),
-        );
+        headers.insert(X_TIMEOUT_MS, HeaderValue::from(timeout.as_millis() as u64));
 
         // Timestamp the request (Unix ms) so the builder can measure one-way latency.
         match std::time::SystemTime::now()
@@ -154,6 +151,8 @@ impl BuilderHttpClient {
     /// Request a bid from a single builder. Returns `Ok(None)` if the builder has no bid available
     /// (HTTP 204).
     ///
+    /// `timeout` bounds the whole request and is sent to the builder as `X-Timeout-Ms`.
+    ///
     /// The `SignedRequestAuth` body is required by the builder spec (a builder returns 400 if it
     /// is missing), and `RequestAuth` is fork-versioned, so the `Eth-Consensus-Version` header is
     /// required too. The body is small and always sent as JSON; SSZ is only negotiated for the
@@ -169,6 +168,7 @@ impl BuilderHttpClient {
         proposer_pubkey: &PublicKeyBytes,
         signed_request_auth: &SignedRequestAuth,
         fork_name: ForkName,
+        timeout: Duration,
     ) -> Result<Option<SignedExecutionPayloadBid<E>>, Error> {
         let path = bid_url(
             builder_url,
@@ -180,8 +180,7 @@ impl BuilderHttpClient {
         )
         .ok_or_else(|| Error::InvalidUrl(builder_url.clone()))?;
 
-        let timeout = Duration::from_millis(DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS);
-        let headers = self.compute_get_execution_payload_bid_headers();
+        let headers = self.compute_get_execution_payload_bid_headers(timeout);
         // The auth body is tiny; always send it as JSON. SSZ-encoding it buys nothing and avoids
         // having to probe the builder's SSZ request-ingest support.
         let request = self
@@ -348,6 +347,9 @@ mod tests {
 
     type E = Spec;
 
+    const DEFAULT_BID_TIMEOUT: Duration =
+        Duration::from_millis(DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS);
+
     fn client_for() -> BuilderHttpClient {
         BuilderHttpClient::new(None, false).unwrap()
     }
@@ -393,18 +395,27 @@ mod tests {
     }
 
     async fn request_bid(server: &ServerGuard) -> Option<SignedExecutionPayloadBid<E>> {
+        request_bid_with(&builder_url(server), DEFAULT_BID_TIMEOUT)
+            .await
+            .expect("bid request should succeed")
+    }
+
+    async fn request_bid_with(
+        url: &SensitiveUrl,
+        timeout: Duration,
+    ) -> Result<Option<SignedExecutionPayloadBid<E>>, Error> {
         client_for()
             .get_execution_payload_bid::<E>(
-                &builder_url(server),
+                url,
                 Slot::new(1),
                 ExecutionBlockHash::repeat_byte(1),
                 Hash256::repeat_byte(2),
                 &PublicKeyBytes::empty(),
                 &signed_request_auth(),
                 ForkName::Gloas,
+                timeout,
             )
             .await
-            .expect("bid request should succeed")
     }
 
     #[tokio::test]
@@ -481,6 +492,53 @@ mod tests {
         mock.assert_async().await;
     }
 
+    /// The request's timeout is the `X-Timeout-Ms` the builder is sent.
+    #[tokio::test]
+    async fn bid_request_sends_its_timeout() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock(
+                "POST",
+                Matcher::Regex(r"^/eth/v1/builder/execution_payload_bid/.+$".to_string()),
+            )
+            .match_header(X_TIMEOUT_MS.as_str(), "750")
+            .with_status(204)
+            .create();
+
+        let result = request_bid_with(&builder_url(&server), Duration::from_millis(750))
+            .await
+            .expect("bid request should succeed");
+        assert!(result.is_none());
+        mock.assert_async().await;
+    }
+
+    /// A builder that accepts the connection but never answers fails the bid request once its
+    /// timeout has passed.
+    #[tokio::test]
+    async fn bid_request_times_out_at_its_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            SensitiveUrl::from_str(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        // Hold accepted connections open without ever writing a response.
+        let _server = tokio::spawn(async move {
+            let mut connections = vec![];
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            request_bid_with(&url, Duration::from_millis(50)),
+        )
+        .await
+        .expect("bid request should time out at its 50 ms timeout");
+        assert!(
+            matches!(&result, Err(Error::Reqwest(e)) if e.inner().is_timeout()),
+            "expected a timeout, got {result:?}"
+        );
+    }
+
     /// With SSZ responses disabled, the bid request's `Accept` asks for JSON only.
     #[tokio::test]
     async fn bid_request_accepts_json_only_when_ssz_disabled() {
@@ -504,6 +562,7 @@ mod tests {
                 &PublicKeyBytes::empty(),
                 &signed_request_auth(),
                 ForkName::Gloas,
+                DEFAULT_BID_TIMEOUT,
             )
             .await
             .expect("bid request should succeed");
@@ -565,6 +624,7 @@ mod tests {
                 &PublicKeyBytes::empty(),
                 &signed_request_auth(),
                 ForkName::Heze,
+                DEFAULT_BID_TIMEOUT,
             )
             .await;
         assert!(matches!(
