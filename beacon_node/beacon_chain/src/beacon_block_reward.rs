@@ -170,10 +170,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut attester_slashing_reward = 0;
 
+        // A validator slashed by an earlier slashing of the block is not slashable again.
+        let mut slashed_indices: HashSet<u64> = block
+            .body()
+            .proposer_slashings()
+            .iter()
+            .map(|slashing| slashing.proposer_index())
+            .collect();
+
         let attester_slashings = block.body().attester_slashings();
 
         for attester_slashing in attester_slashings {
             for attester_index in get_slashable_indices(state, attester_slashing)? {
+                if !slashed_indices.insert(attester_index) {
+                    continue;
+                }
                 attester_slashing_reward.safe_add_assign(
                     state
                         .get_validator(attester_index as usize)?
