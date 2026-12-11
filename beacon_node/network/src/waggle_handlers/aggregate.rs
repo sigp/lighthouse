@@ -31,7 +31,8 @@ use ssz::{Decode, DecodeError, Encode};
 use ssz_types::VariableList;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,10 +75,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 /// 0.5 Mbit/s.
 const REQUEST_TIMEOUT_PER_BYTE: Duration = Duration::from_micros(16);
 
-/// The longest we wait after a chunk became valid before announcing it, so that one announcement
-/// covers the chunks that become valid in the meantime. The first chunk of an aggregate and the
-/// complete aggregate are announced right away.
+/// The time between the rounds in which we announce what we have of an aggregate, see
+/// `Aggregate::announce`, so that one announcement covers the chunks that become valid in the
+/// meantime. The first round is made right away if none was made for this long, so at most this
+/// long after a chunk became valid.
 const ANNOUNCE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The maximum number of peers that are told what we have of an aggregate in each round of
+/// announcements. The other peers are told in the rounds that follow, in turn.
+///
+/// Without a limit, every chunk we get would be announced to every peer, most of which get it
+/// elsewhere in the meantime. The peers that are told what we have along with a chunk or a
+/// request, and the ones that are told nothing, do not count.
+const ANNOUNCE_PEERS: usize = 6;
 
 /// How long to wait before trying again to request the chunks that we could not ask a peer for,
 /// as its subscription ended in the meantime. They are then requested from another peer.
@@ -114,6 +124,28 @@ pub(crate) type ForkDigest = [u8; 4];
 
 /// The peers on the topic.
 type TopicPeers = HashMap<PeerId, Peer>;
+
+/// The times of the dissemination that the devnets differ in. They are those of the devnet this
+/// node is built for, see `Default`, and are kept with the service and its aggregates so that
+/// the cases can run with the ones of the other devnets too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Timing {
+    /// How long we push the chunks of an aggregate for after the first one a peer sent us became
+    /// valid, see `WAGGLE_PUSH_PHASE`.
+    push_phase: Duration,
+    /// How long we request no chunks of an aggregate for after we started to track it, see
+    /// `WAGGLE_REQUEST_DELAY`.
+    request_delay: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            push_phase: PUSH_PHASE,
+            request_delay: REQUEST_DELAY,
+        }
+    }
+}
 
 /// What the aggregate dissemination service needs of the beacon chain.
 ///
@@ -311,6 +343,8 @@ pub struct AggregateDisseminationService<E: EthSpec, S: SlotClock, P: AggregateP
     tracked_slots_after_own: u64,
     /// When to next clean up: once the tracking window moved on, see `clean_up`.
     next_clean_up: Instant,
+    /// The push phase and the request delay of the aggregates we track.
+    timing: Timing,
     /// Whether a peer may have made chunks of some aggregate requestable since we last requested
     /// any, see `Aggregate::requests_pending`.
     requests_pending: bool,
@@ -503,7 +537,9 @@ struct Aggregate<E: EthSpec> {
     /// same share it.
     announcement: Option<(ProofChunkBitmap<E>, Bytes)>,
     chunks: Vec<Chunk<E>>,
-    /// When we started to track the aggregate. See `REQUEST_DELAY`.
+    /// The push phase and the request delay of the aggregate.
+    timing: Timing,
+    /// When we started to track the aggregate. See `Timing::request_delay`.
     tracked_since: Instant,
     peers: HashMap<PeerId, AggregatePeer<E>>,
     /// Whether the application has the complete aggregate, either because it gave it to us or
@@ -522,14 +558,23 @@ struct Aggregate<E: EthSpec> {
     /// Whether a peer may have made chunks requestable since we last requested any: it told us
     /// about more chunks, or sent one we requested, so that it can be asked for another.
     requests_pending: bool,
-    /// Whether we have news for our peers, see
-    /// `AggregateDisseminationService::flush_announcements`.
+    /// Whether a peer may be to be told what we have, so that a round of announcements is to be
+    /// made, see `announce`: what we have changed, a peer subscribed, or the last round left
+    /// peers for the next one.
     announcement_pending: bool,
-    /// When we last announced what we have to all peers, see `ANNOUNCE_INTERVAL`.
+    /// When we last made a round of announcements, see `ANNOUNCE_INTERVAL`.
     last_announced: Option<Instant>,
-    /// Whether we announced to all peers that we have every chunk, which is done right away.
-    complete_announced: bool,
-    /// When the first chunk a peer sent us became valid, see `PUSH_PHASE`.
+    /// Decides the order in which our peers are taken by the rounds of announcements, see
+    /// `announce_position`. Random, so that the order and the peer it starts from differ from
+    /// one aggregate to the next.
+    announce_seed: u64,
+    /// The position of the peer that the last round of announcements took last. The next round
+    /// goes on behind it.
+    ///
+    /// It is a place in the order of all peers rather than in a list of them, so it is kept as
+    /// peers come and go, and as what we have changes.
+    announce_cursor: Option<(u64, PeerId)>,
+    /// When the first chunk a peer sent us became valid, see `Timing::push_phase`.
     first_chunk_at: Option<Instant>,
     /// When to try again to request chunks, if a peer could not be asked as its subscription
     /// ended, see `REQUEST_RETRY_DELAY`, or if none were requested as the header would not have
@@ -660,6 +705,30 @@ impl<E: EthSpec> AggregatePeer<E> {
         }
     }
 
+    /// Whether we omit announcing that we have `have` to the peer: it is told nothing, and does
+    /// not count as a peer that is still to be told.
+    ///
+    /// So if it has every chunk, see `has_every_chunk`. And, once the push phase of the
+    /// aggregate is over, as `push_phase_over` tells, if what we have is no news to it, see
+    /// `is_news`: it is told nothing until we have another chunk it lacks, and then all we
+    /// have. Until then, a peer also learns from what we announce which chunks not to push to
+    /// us, so it is told of the ones it has too. The push phase of a peer may end later than
+    /// ours: it may push us a chunk it was not told we have.
+    fn omits_announcement(&self, have: &ProofChunkBitmap<E>, push_phase_over: bool) -> bool {
+        self.has_every_chunk() || (push_phase_over && !self.is_news(have))
+    }
+
+    /// Whether the peer is still to be told that we have `have`, which is what we have now, by
+    /// a round of announcements, see `Aggregate::announce`.
+    ///
+    /// Not if we told it already, on its own, or along with a chunk or a request. Nor if the
+    /// announcement is omitted, see `omits_announcement`, or if we are done with the peer.
+    fn awaits_announcement(&self, have: &ProofChunkBitmap<E>, push_phase_over: bool) -> bool {
+        !self.banned
+            && self.announced.as_ref() != Some(have)
+            && !self.omits_announcement(have, push_phase_over)
+    }
+
     /// Whether the peer is known to hold the header, so that it need not be sent along with a
     /// chunk: it announced a chunk, which it verified against the header, it sent us a valid
     /// chunk, or we sent it the header before.
@@ -767,6 +836,7 @@ impl<T: BeaconChainTypes>
             processor: network_beacon_processor,
             // Due right away, which sets the time of the next one.
             next_clean_up: Instant::now(),
+            timing: Timing::default(),
             requests_pending: false,
             peers,
             aggregates: HashMap::new(),
@@ -884,11 +954,11 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         self.request_missing_chunks(true);
     }
 
-    /// Requests the chunks that peers may have made requestable, and announces the news that is
-    /// due, which is done once there is nothing else to do.
+    /// Requests the chunks that peers may have made requestable, and makes the rounds of
+    /// announcements that are due, which is done once there is nothing else to do.
     fn request_and_announce(&mut self) {
         // Requests first: they carry our metadata, which saves announcing it to the peers we
-        // request from.
+        // request from, and leaves the rounds of announcements to the other peers.
         if std::mem::take(&mut self.requests_pending) {
             self.request_missing_chunks(false);
         }
@@ -994,9 +1064,10 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             return Err(Error::OtherHeaderHeld(id));
         }
 
+        let timing = self.timing;
         let aggregate = self.aggregates.entry(id).or_insert_with(|| {
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
-            Aggregate::new(id)
+            Aggregate::with_timing(id, timing)
         });
         aggregate.close_reception("cancelled", "cancelled");
         // A peer may have sent us the header already, which is still being verified. Ours is
@@ -1042,9 +1113,14 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         aggregate.observe_origin_dispatch = observed_id.is_some() && !was_complete;
         aggregate.push_chunks(new_chunks, peers);
         // Tell our peers what we have, so that they request the chunks we don't push to them.
-        // This is important, so we do it immediately.
-        aggregate.announce(peers, Instant::now());
-        aggregate.announcement_pending = false;
+        // This is important, so the first round of announcements is made right away, unless
+        // one was made less than `ANNOUNCE_INTERVAL` ago. The peers it leaves out are told by
+        // the rounds that follow, see `flush_announcements`.
+        aggregate.announcement_pending = true;
+        let now = Instant::now();
+        if aggregate.announcement_due(now) {
+            aggregate.announce(peers, now);
+        }
         aggregate.observe_origin_dispatch = false;
         let dispatch = aggregate.origin_dispatch.take();
 
@@ -1160,7 +1236,6 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             return;
         }
 
-        let carried_chunk = message.piece.is_some();
         if let Some(piece) = &message.piece {
             let check = self.check_piece(peer_id, id, piece);
             if matches!(check, PieceCheck::New | PieceCheck::Duplicate)
@@ -1203,7 +1278,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         }
 
         if let Some(metadata) = message.metadata {
-            self.handle_metadata(peer_id, id, metadata, carried_chunk);
+            self.handle_metadata(peer_id, id, metadata);
         }
     }
 
@@ -1306,7 +1381,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         };
         if !header_roots.contains(&id.header_root) {
             header_roots.push(id.header_root);
-            let mut aggregate = Aggregate::new(id);
+            let mut aggregate = Aggregate::with_timing(id, self.timing);
             if pq_measurement::global().is_some() {
                 aggregate.reception = Reception::new(
                     telemetry::message(self.fork_digest, id),
@@ -1687,7 +1762,6 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         peer_id: PeerId,
         id: AggregateId,
         metadata: ProofChunkMetadata<E>,
-        carried_chunk: bool,
     ) {
         let Some(aggregate) = self.aggregates.get_mut(&id) else {
             return;
@@ -1752,16 +1826,14 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             }
         }
 
-        // Tell the peer what we have if it doesn't know yet. A peer tracks an aggregate from
-        // the first message about it, so it knows what we told it before.
-        if carried_chunk {
-            // The peer sends chunks, each with its new metadata. Answering each of them would
-            // defeat coalescing our announcements, so leave it to the next flush.
-            aggregate.announcement_pending = true;
-        } else if let Some(sender) = sender {
-            let have = aggregate.have();
-            aggregate.announce_to(peer_id, sender, &have);
-        }
+        // The peer is told what we have if it doesn't know yet, by a round of announcements,
+        // unless a chunk we served it brought our metadata along. A peer tracks an aggregate
+        // from the first message about it, so it knows what we told it before.
+        //
+        // Its metadata is not answered with ours right away: our peers tell us what they have
+        // whenever it changes, and answering each of them would announce what we have to more
+        // peers than a round may, see `ANNOUNCE_PEERS`.
+        aggregate.announcement_pending = true;
     }
 
     /// Returns the slots whose aggregates are in their tracking window, see `tracked_slots`.
@@ -1836,10 +1908,10 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     /// Makes sure that `peer_id`, which we may be mutually subscribed with by now, is told what
     /// we have of the aggregates we track, and is pushed the chunks that are still to be pushed.
     fn try_inform_new_peer(&mut self, peer_id: PeerId) {
-        let Some(sender) = self.peers.get(&peer_id).and_then(Peer::sender) else {
+        if self.peers.get(&peer_id).and_then(Peer::sender).is_none() {
             // This peer either has no sender yet or the sub isn't yet mutual.
             return;
-        };
+        }
         for aggregate in self.aggregates.values_mut() {
             // The peer may have reconnected, and what we sent it may have been lost. It sends us
             // the header again for the same reason.
@@ -1849,17 +1921,17 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                 aggregate_peer.assumes_header = false;
             }
             aggregate.push_pending_chunks(&self.peers);
-            // Our metadata takes no room in the send queue of the peer, so it is told what we
-            // have of every aggregate right away.
-            let have = aggregate.have();
-            aggregate.announce_to(peer_id, sender, &have);
+            // The peer is told what we have by the next round of announcements of each
+            // aggregate, like any peer that is still to be told. That round is made right away,
+            // unless one was made less than `ANNOUNCE_INTERVAL` ago, see `flush_announcements`.
+            aggregate.announcement_pending = true;
             // The peer may have chunks we lack, as it told us before.
             aggregate.requests_pending = true;
         }
         self.requests_pending = true;
     }
 
-    /// Whether any aggregate has news for our peers that is due to be announced.
+    /// Whether a round of announcements of any aggregate is due.
     fn announcements_pending(&self) -> bool {
         let now = Instant::now();
         self.aggregates
@@ -1867,19 +1939,19 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             .any(|aggregate| aggregate.announcement_pending && aggregate.announcement_due(now))
     }
 
-    /// Announces the aggregates with news to our peers.
+    /// Makes the rounds of announcements that are due, see `Aggregate::announce`: of the
+    /// aggregates that have peers that may still be to be told what we have.
     ///
     /// Announcing as soon as a chunk becomes valid would send a message per chunk to every peer
     /// whose stream keeps up. Instead, we wait until there is nothing else to do, which
     /// coalesces the announcements of chunks received in a burst.
     ///
-    /// News that is not due yet, see `Aggregate::announcement_due`, is held back until it is.
-    /// The service wakes up for it by then, see `next_wake`.
+    /// A round that is not due yet, see `Aggregate::announcement_due`, is held back until it
+    /// is. The service wakes up for it by then, see `next_wake`.
     fn flush_announcements(&mut self) {
         let now = Instant::now();
         for aggregate in self.aggregates.values_mut() {
             if aggregate.announcement_pending && aggregate.announcement_due(now) {
-                aggregate.announcement_pending = false;
                 aggregate.announce(&self.peers, now);
             }
         }
@@ -1988,7 +2060,16 @@ fn time_to_next_tracking_window(slot_clock: &impl SlotClock, disparity: Duration
 }
 
 impl<E: EthSpec> Aggregate<E> {
+    /// Returns the state of the aggregate `id`, which we start to track, with the push phase and
+    /// the request delay of this node.
+    #[cfg(test)]
     fn new(id: AggregateId) -> Self {
+        Self::with_timing(id, Timing::default())
+    }
+
+    /// Returns the state of the aggregate `id`, which we start to track, with the push phase and
+    /// the request delay of `timing`.
+    fn with_timing(id: AggregateId, timing: Timing) -> Self {
         Aggregate {
             id,
             reception: None,
@@ -1999,6 +2080,7 @@ impl<E: EthSpec> Aggregate<E> {
             header: Header::Unknown,
             announcement: None,
             chunks: vec![Chunk::unknown(); E::total_proof_chunks()],
+            timing,
             tracked_since: Instant::now(),
             peers: HashMap::new(),
             complete: false,
@@ -2007,7 +2089,8 @@ impl<E: EthSpec> Aggregate<E> {
             requests_pending: false,
             announcement_pending: false,
             last_announced: None,
-            complete_announced: false,
+            announce_seed: rand::random(),
+            announce_cursor: None,
             first_chunk_at: None,
             request_retry_at: None,
             last_request_check: None,
@@ -2022,19 +2105,17 @@ impl<E: EthSpec> Aggregate<E> {
         }
     }
 
-    /// Whether what we have may be announced to all peers at `now`: `ANNOUNCE_INTERVAL` after
-    /// the last time, or right away if we have every chunk and did not announce that yet, so
-    /// that peers stop sending us any.
+    /// Whether a round of announcements may be made at `now`: `ANNOUNCE_INTERVAL` after the last
+    /// one, or right away if there was none. Rounds are never closer to each other, whatever
+    /// we got in the meantime.
     fn announcement_due(&self, now: Instant) -> bool {
-        (self.complete && !self.complete_announced)
-            || self
-                .last_announced
-                .is_none_or(|last| now.saturating_duration_since(last) >= ANNOUNCE_INTERVAL)
+        self.last_announced
+            .is_none_or(|last| now.saturating_duration_since(last) >= ANNOUNCE_INTERVAL)
     }
 
     /// Returns when the service is to wake up for the aggregate, if nothing else happens, see
-    /// `AggregateDisseminationService::next_wake`: to announce news that is held back at `now`,
-    /// or to request chunks, which may be due already.
+    /// `AggregateDisseminationService::next_wake`: to make the round of announcements that is
+    /// held back at `now`, or to request chunks, which may be due already.
     fn next_wake(&self, now: Instant) -> Option<Instant> {
         let announce_at = self
             .last_announced
@@ -2047,10 +2128,11 @@ impl<E: EthSpec> Aggregate<E> {
     }
 
     /// Whether we are past the time we push the chunks we receive of the aggregate, see
-    /// `PUSH_PHASE`. Never of an aggregate we publish, none of whose chunks a peer sent us.
+    /// `Timing::push_phase`. Never of an aggregate we publish, none of whose chunks a peer sent
+    /// us.
     fn push_phase_over(&self) -> bool {
         self.first_chunk_at
-            .is_some_and(|first_chunk_at| first_chunk_at.elapsed() >= PUSH_PHASE)
+            .is_some_and(|first_chunk_at| first_chunk_at.elapsed() >= self.timing.push_phase)
     }
 
     /// Whether the chunks we lack are to be requested: not if we hold every chunk, if the
@@ -2069,8 +2151,8 @@ impl<E: EthSpec> Aggregate<E> {
     }
 
     /// Returns when `request_missing_chunks` is next to be called, if no peer tells us anything
-    /// until then: once `REQUEST_DELAY` passed, and from then on whenever a request times out, or
-    /// requesting is to be tried again, see `request_retry_at`.
+    /// until then: once the request delay passed, and from then on whenever a request times out,
+    /// or requesting is to be tried again, see `request_retry_at`.
     ///
     /// The time may have passed already. The service handles what its peers send first, so it
     /// can be late to wake up, and the chunks are still to be requested then. A time is
@@ -2081,7 +2163,7 @@ impl<E: EthSpec> Aggregate<E> {
         if !self.requestable() {
             return None;
         }
-        let request_at = self.tracked_since.checked_add(REQUEST_DELAY)?;
+        let request_at = self.tracked_since.checked_add(self.timing.request_delay)?;
         // Nothing is requested before `request_at`, so there is no earlier time to wake up at.
         let Some(last_request_check) = self.last_request_check else {
             return Some(request_at);
@@ -2259,6 +2341,12 @@ impl<E: EthSpec> Aggregate<E> {
     /// Metadata that waggle did not send yet is replaced, which adds nothing to what is sent.
     /// The chunks it requested, and that we still lack and last requested from the peer, are
     /// requested by the metadata that replaces it: the peer was never asked for them.
+    ///
+    /// The peer counts as told that we have `have` once waggle took our metadata, whether it is
+    /// sent on its own or along with a chunk, see `AggregatePeer::announced`. It is not queued
+    /// with the chunk it may go along with, so it is sent whatever becomes of the chunk. If
+    /// waggle did not take it, the peer was not told, and is still to be told by the rounds of
+    /// announcements, see `announce`.
     ///
     /// `kind` is what the metadata is sent for, to tell the send errors apart.
     fn update_metadata(
@@ -2511,58 +2599,112 @@ impl<E: EthSpec> Aggregate<E> {
         self.push_chunks((0..self.chunks.len()).collect(), peers);
     }
 
-    /// Announces our metadata at `now` to every peer we are mutually subscribed with, see
-    /// `announce_to`.
-    fn announce(&mut self, peers: &TopicPeers, now: Instant) {
-        self.last_announced = Some(now);
-        self.complete_announced |= self.complete;
-
-        let have = self.have();
-        for (peer_id, peer) in peers {
-            if let Some(sender) = peer.sender() {
-                self.announce_to(*peer_id, sender, &have);
-            }
-        }
+    /// Returns the position of `peer_id` in the order in which the rounds of announcements take
+    /// our peers, see `announce`.
+    ///
+    /// It only depends on the peer and on the `announce_seed` of the aggregate. So the order is
+    /// the same in every round, whichever peers come and go in the meantime, and nothing is
+    /// kept per peer for it. No peer can tell its position, or choose it.
+    fn announce_position(&self, peer_id: &PeerId) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.announce_seed.hash(&mut hasher);
+        peer_id.hash(&mut hasher);
+        hasher.finish()
     }
 
-    /// Tells `peer_id` our metadata, unless it knows already that we have `have`, which is what
-    /// we have now, or there is nothing to announce. It carries no requests but the ones that
-    /// are still to be sent to the peer, see `update_metadata`: requests are made by
-    /// `request_missing_chunks`.
+    /// Makes a round of announcements at `now`: tells up to `ANNOUNCE_PEERS` of the peers we are
+    /// mutually subscribed with, and that are still to be told what we have now, our metadata,
+    /// see `announce_to`. The peers that are left are told by the rounds that follow, which
+    /// `announcement_pending` then tells there are to be, `ANNOUNCE_INTERVAL` apart.
     ///
-    /// A peer that has every chunk is told nothing, see `AggregatePeer::has_every_chunk`: we
-    /// announce what we have for our peers to request it, and it has nothing to request.
+    /// A peer is still to be told unless it was told what we have now, on its own, or along
+    /// with a chunk or a request, see `update_metadata`, or its announcement is omitted, see
+    /// `AggregatePeer::awaits_announcement`. Only the peers that are told in the round count
+    /// toward `ANNOUNCE_PEERS`: the others take none of its announcements.
     ///
-    /// Nor is, once the push phase of the aggregate is over, see `push_phase_over`, a peer that
-    /// what we have is no news to, see `AggregatePeer::is_news`: it is told nothing until we
-    /// have another chunk it lacks, and then all we have. Until then, a peer also learns from
-    /// what we announce which chunks not to push to us, so it is told of the ones it has too.
-    /// The push phase of a peer may end later than ours: it may push us a chunk it was not told
-    /// we have.
-    fn announce_to(&mut self, peer_id: PeerId, sender: &PieceSender, have: &ProofChunkBitmap<E>) {
+    /// The peers are taken in turn, in an order that is random for each aggregate, see
+    /// `announce_position`, from where the last round stopped. With `P` peers, each of them is
+    /// so told within `ceil(P / ANNOUNCE_PEERS)` rounds. What we have changing does not start
+    /// the order over: if it did, the peers at its end would never be told while chunks keep
+    /// becoming valid. A round tells its peers what we have by then, so a peer is told once of
+    /// the chunks that became valid since it was last told.
+    ///
+    /// There are no more rounds once no peer is left to be told, until what we have changes or
+    /// a peer subscribes, see `announcement_pending`.
+    fn announce(&mut self, peers: &TopicPeers, now: Instant) {
+        self.announcement_pending = false;
+        let have = self.have();
         // While we hold no chunk, we have nothing to announce. Nor of an invalid aggregate, whose
         // chunks we no longer serve.
         if have.is_zero() || self.invalid {
             return;
         }
-        if let Some(aggregate_peer) = self.peers.get(&peer_id)
-            && (aggregate_peer.banned
-                || aggregate_peer.announced.as_ref() == Some(have)
-                || aggregate_peer.has_every_chunk()
-                || (self.push_phase_over() && !aggregate_peer.is_news(have)))
-        {
+
+        let push_phase_over = self.push_phase_over();
+        let mut untold = peers
+            .iter()
+            .filter_map(|(peer_id, peer)| {
+                let sender = peer.sender()?;
+                // A peer we know nothing about was told nothing.
+                if self.peers.get(peer_id).is_some_and(|aggregate_peer| {
+                    !aggregate_peer.awaits_announcement(&have, push_phase_over)
+                }) {
+                    return None;
+                }
+                Some(((self.announce_position(peer_id), *peer_id), sender))
+            })
+            .collect::<Vec<_>>();
+        if untold.is_empty() {
+            // No round is made, so the next one need not wait for the interval to pass.
             return;
         }
+        self.last_announced = Some(now);
 
+        // In turn, from behind the peer that the last round took last.
+        untold.sort_unstable_by_key(|(position, _)| *position);
+        let behind_cursor = self.announce_cursor.map_or(0, |cursor| {
+            untold.partition_point(|(position, _)| *position <= cursor)
+        });
+        let mut told = 0usize;
+        for (position, sender) in untold.iter().cycle().skip(behind_cursor).take(untold.len()) {
+            if told >= ANNOUNCE_PEERS {
+                break;
+            }
+            self.announce_cursor = Some(*position);
+            // A peer that could not be told, as its subscription ended, is not counted, and
+            // another peer is told in its place. It is still to be told if it subscribes again.
+            if self.announce_to(position.1, sender, &have) {
+                told = told.saturating_add(1);
+            }
+        }
+        // The peers that this round left out are told by the next ones.
+        self.announcement_pending = told < untold.len();
+    }
+
+    /// Tells `peer_id` our metadata: that we have `have`, which is what we have now. Returns
+    /// whether the peer was told, which it is not if its subscription ended. It carries no
+    /// requests but the ones that are still to be sent to the peer, see `update_metadata`:
+    /// requests are made by `request_missing_chunks`.
+    ///
+    /// Whether the peer is to be told is up to the caller, see `announce`.
+    fn announce_to(
+        &mut self,
+        peer_id: PeerId,
+        sender: &PieceSender,
+        have: &ProofChunkBitmap<E>,
+    ) -> bool {
         // If the subscription of the peer ended, the peer is cleaned up. An announcement that
         // replaces one waggle did not send yet is no further message.
-        if let Some(metadata_bytes) =
+        let Some(metadata_bytes) =
             self.update_metadata(peer_id, sender, have, None, "announcement")
-            && metadata_bytes > 0
-        {
+        else {
+            return false;
+        };
+        if metadata_bytes > 0 {
             self.observe_sent(0, metadata_bytes);
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_ANNOUNCEMENTS_SENT);
         }
+        true
     }
 
     /// How long to wait for a requested chunk before requesting it again, see
@@ -2582,10 +2724,11 @@ impl<E: EthSpec> Aggregate<E> {
     }
 
     /// Whether chunks may be requested at `now`: they are to be requested, see `requestable`,
-    /// and we started to track the aggregate at least `REQUEST_DELAY` before. If so, notes that
-    /// we looked for chunks to request at `now`, see `next_request_at`.
+    /// and we started to track the aggregate at least the request delay before. If so, notes
+    /// that we looked for chunks to request at `now`, see `next_request_at`.
     fn start_request_check(&mut self, now: Instant) -> bool {
-        if !self.requestable() || now.saturating_duration_since(self.tracked_since) < REQUEST_DELAY
+        if !self.requestable()
+            || now.saturating_duration_since(self.tracked_since) < self.timing.request_delay
         {
             return false;
         }
@@ -2604,7 +2747,7 @@ impl<E: EthSpec> Aggregate<E> {
     }
 
     /// Requests the chunks we lack from the peers that have them, if we started to track the
-    /// aggregate at least `REQUEST_DELAY` before `now`.
+    /// aggregate at least the request delay before `now`, see `Timing::request_delay`.
     ///
     /// Each chunk is requested from one peer, and again once it was not received within the
     /// timeout, see `request_timeout`, from another peer if one has it. The request then counts
@@ -3747,22 +3890,30 @@ mod tests {
     #[test]
     fn announcements_are_made_at_intervals() {
         let mut aggregate = TestAggregate::default().held(&[0]);
+        let mut peers = TopicPeers::new();
+        let (_, receiver) = add_peer(&mut peers);
         let now = Instant::now();
-        // The first announcement is made right away.
+        // The first round of announcements is made right away.
         assert!(aggregate.announcement_due(now));
+        aggregate.announce(&peers, now);
+        assert_eq!(sent(&receiver).len(), 1);
 
         // The next one waits for the interval to pass, so that the chunks that become valid in
         // the meantime are announced together.
-        aggregate.last_announced = Some(now);
+        assert_eq!(aggregate.last_announced, Some(now));
         assert!(!aggregate.announcement_due(now + ANNOUNCE_INTERVAL - Duration::from_millis(1)));
         assert!(aggregate.announcement_due(now + ANNOUNCE_INTERVAL));
 
-        // That we have every chunk is announced right away, so that peers stop sending us any.
+        // Also once we have every chunk: the rounds are never closer to each other.
         aggregate.complete = true;
-        assert!(aggregate.announcement_due(now));
-        // Once.
-        aggregate.announce(&TopicPeers::new(), now);
-        assert!(!aggregate.announcement_due(now));
+        assert!(!aggregate.announcement_due(now + ANNOUNCE_INTERVAL - Duration::from_millis(1)));
+
+        // A round that finds no peer to tell is none, so the next one need not wait for it.
+        let later = now + ANNOUNCE_INTERVAL * 3;
+        aggregate.announce(&peers, later);
+        assert!(receiver.try_recv().is_none());
+        assert_eq!(aggregate.last_announced, Some(now));
+        assert!(aggregate.announcement_due(later));
     }
 
     #[test]
@@ -4187,6 +4338,408 @@ mod tests {
     );
 
     /// What a `Rig` hands to the beacon processor, and what it tells the service of the chain.
+    /// The push phase and the request delay of the devnet that pushes the chunks it receives.
+    const WAGGLE: Timing = Timing {
+        push_phase: Duration::from_millis(250),
+        request_delay: Duration::from_millis(100),
+    };
+
+    /// The push phase and the request delay of the devnet that only announces the chunks it
+    /// receives, and requests the ones it lacks as soon as it learns of them.
+    const WAP: Timing = Timing {
+        push_phase: Duration::ZERO,
+        request_delay: Duration::ZERO,
+    };
+
+    /// The timings the cases of the rounds of announcements run with.
+    const TIMINGS: [Timing; 2] = [WAGGLE, WAP];
+
+    #[test]
+    fn the_timing_of_this_node_is_covered() {
+        // The cases that run with every timing of `TIMINGS` so cover the one of this node.
+        assert!(TIMINGS.contains(&Timing::default()));
+    }
+
+    /// Adds `count` peers we are mutually subscribed with to `peers`, see `add_peer`.
+    fn add_peers(peers: &mut TopicPeers, count: usize) -> Vec<(PeerId, SentMessages)> {
+        (0..count).map(|_| add_peer(peers)).collect()
+    }
+
+    /// Returns the peers that we announced what we have to since the last call, with the chunks
+    /// each of them was told we have: the ones that were sent our metadata on its own, without
+    /// requests. No peer is sent anything else in the meantime.
+    fn told_by_announcement(receivers: &[(PeerId, SentMessages)]) -> Vec<(PeerId, Vec<usize>)> {
+        receivers
+            .iter()
+            .filter_map(|(peer_id, receiver)| {
+                let messages = sent(receiver);
+                if messages.is_empty() {
+                    return None;
+                }
+                assert_eq!(messages.len(), 1);
+                assert!(messages[0].piece.is_none());
+                let metadata = messages[0].metadata.as_ref().unwrap();
+                assert!(metadata.request.is_zero());
+                Some((*peer_id, indices(&metadata.have)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_round_of_announcements_tells_at_most_six_peers() {
+        assert_eq!(ANNOUNCE_PEERS, 6);
+        assert_eq!(ANNOUNCE_INTERVAL, Duration::from_millis(50));
+        let peer_count = 20usize;
+        let mut aggregate = TestAggregate::default().held(&[0]);
+        let mut peers = TopicPeers::new();
+        let receivers = add_peers(&mut peers, peer_count);
+        // No chunk is requestable, so there is nothing else to wake up for.
+        let start = aggregate.tracked_since + REQUEST_DELAY;
+        aggregate.request_missing_chunks(&mut TopicPeers::new(), start);
+
+        // Every peer is told within as many rounds as it takes at six peers a round.
+        let rounds = peer_count.div_ceil(ANNOUNCE_PEERS);
+        let mut told = HashSet::new();
+        let mut now = start;
+        aggregate.announcement_pending = true;
+        for round in 0..rounds {
+            assert!(aggregate.announcement_pending && aggregate.announcement_due(now));
+            aggregate.announce(&peers, now);
+
+            let told_now = told_by_announcement(&receivers);
+            let left = peer_count - round * ANNOUNCE_PEERS;
+            assert_eq!(told_now.len(), left.min(ANNOUNCE_PEERS));
+            for (peer_id, have) in told_now {
+                assert_eq!(have, vec![0]);
+                // No peer is told twice.
+                assert!(told.insert(peer_id));
+            }
+
+            if left > ANNOUNCE_PEERS {
+                // The peers that are left are told by the next round, an interval later.
+                assert!(aggregate.announcement_pending);
+                assert!(
+                    !aggregate.announcement_due(now + ANNOUNCE_INTERVAL - Duration::from_millis(1))
+                );
+                assert_eq!(aggregate.next_wake(now), Some(now + ANNOUNCE_INTERVAL));
+                now += ANNOUNCE_INTERVAL;
+            }
+        }
+        assert_eq!(told.len(), peer_count);
+
+        // Once every peer was told, there are no more rounds, and nothing to wake up for.
+        assert!(!aggregate.announcement_pending);
+        assert_eq!(aggregate.next_wake(now), None);
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL);
+        assert!(told_by_announcement(&receivers).is_empty());
+
+        // They resume once what we have changes.
+        aggregate.chunks[1] = aggregate.chunks[0].clone();
+        aggregate.announcement_pending = true;
+        now += ANNOUNCE_INTERVAL;
+        aggregate.announce(&peers, now);
+        let told_now = told_by_announcement(&receivers);
+        assert_eq!(told_now.len(), ANNOUNCE_PEERS);
+        assert!(told_now.iter().all(|(_, have)| *have == [0, 1]));
+        assert!(aggregate.announcement_pending);
+    }
+
+    #[test]
+    fn the_peers_are_taken_in_turn_from_a_random_start_for_each_aggregate() {
+        let peer_count = 20usize;
+        let rounds_per_cycle = peer_count.div_ceil(ANNOUNCE_PEERS);
+        let mut peers = TopicPeers::new();
+        let receivers = add_peers(&mut peers, peer_count);
+        // Returns the peers that each round of announcements tells, of an aggregate with the
+        // seed `seed`, for `cycles` times that we get a chunk and every peer is told of it.
+        let rounds_of = |seed: u64, cycles: usize| {
+            let mut aggregate = TestAggregate::default().held(&[0]);
+            aggregate.announce_seed = seed;
+            let mut now = Instant::now();
+            let mut rounds = vec![];
+            for cycle in 0..cycles {
+                aggregate.chunks[cycle + 1] = aggregate.chunks[0].clone();
+                aggregate.announcement_pending = true;
+                for _ in 0..rounds_per_cycle {
+                    aggregate.announce(&peers, now);
+                    now += ANNOUNCE_INTERVAL;
+                    let told = told_by_announcement(&receivers)
+                        .into_iter()
+                        .map(|(peer_id, _)| peer_id)
+                        .collect::<HashSet<_>>();
+                    rounds.push(told);
+                }
+                assert!(!aggregate.announcement_pending);
+            }
+            (aggregate, rounds)
+        };
+
+        // The rounds take the peers in the order of their positions, from the first one.
+        let (aggregate, rounds) = rounds_of(1, 2);
+        let positions = |round: &HashSet<PeerId>| {
+            round
+                .iter()
+                .map(|peer_id| aggregate.announce_position(peer_id))
+                .collect::<Vec<_>>()
+        };
+        for round in 1..rounds_per_cycle {
+            let previous = positions(&rounds[round - 1]);
+            let next = positions(&rounds[round]);
+            assert!(previous.iter().max().unwrap() < next.iter().min().unwrap());
+        }
+        // Every peer has its turn once, and then again in the same order: each round tells the
+        // peers that the round `rounds_per_cycle` before it told.
+        assert_eq!(
+            rounds.iter().map(HashSet::len).sum::<usize>(),
+            2 * peer_count
+        );
+        assert_eq!(
+            rounds[..rounds_per_cycle]
+                .iter()
+                .flatten()
+                .collect::<HashSet<_>>()
+                .len(),
+            peer_count
+        );
+        assert_eq!(rounds[..rounds_per_cycle], rounds[rounds_per_cycle..]);
+
+        // The order is that of the seed of the aggregate.
+        assert_eq!(rounds_of(1, 1).1, rounds[..rounds_per_cycle]);
+        // So the peers that are told first differ from one aggregate to the next.
+        let first_rounds = (0..16)
+            .map(|seed| {
+                let mut first = rounds_of(seed, 1)
+                    .1
+                    .swap_remove(0)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                first.sort();
+                first
+            })
+            .collect::<HashSet<_>>();
+        assert!(first_rounds.len() > 1);
+        // The seed of an aggregate is random.
+        let id = TestAggregate::default().id;
+        assert_ne!(
+            Aggregate::<E>::new(id).announce_seed,
+            Aggregate::<E>::new(id).announce_seed
+        );
+    }
+
+    #[test]
+    fn what_we_have_changing_does_not_start_the_turns_over() {
+        let peer_count = 20usize;
+        let rounds_per_cycle = peer_count.div_ceil(ANNOUNCE_PEERS);
+        let mut aggregate = TestAggregate::default().held(&[0]);
+        let mut peers = TopicPeers::new();
+        let receivers = add_peers(&mut peers, peer_count);
+        let mut now = Instant::now();
+
+        // We get another chunk before every round, so no round finds a peer that was told what
+        // we have by then.
+        let rounds = 3 * rounds_per_cycle;
+        let mut told_in = HashMap::<PeerId, Vec<usize>>::new();
+        for round in 0..rounds {
+            aggregate.chunks[round + 1] = aggregate.chunks[0].clone();
+            aggregate.announcement_pending = true;
+            aggregate.announce(&peers, now);
+            now += ANNOUNCE_INTERVAL;
+
+            let told = told_by_announcement(&receivers);
+            assert_eq!(told.len(), ANNOUNCE_PEERS);
+            for (peer_id, have) in told {
+                // A peer is told what we have by the time of its round.
+                assert_eq!(have, (0..=round + 1).collect::<Vec<_>>());
+                told_in.entry(peer_id).or_default().push(round);
+            }
+            assert!(aggregate.announcement_pending);
+        }
+
+        // Every peer has its turn nonetheless: it is first told within the rounds it takes to
+        // tell every peer, and then again within as many rounds, every time.
+        assert_eq!(told_in.len(), peer_count);
+        for told_in in told_in.values() {
+            assert!(told_in[0] < rounds_per_cycle);
+            assert!(
+                told_in
+                    .windows(2)
+                    .all(|rounds| rounds[1] - rounds[0] <= rounds_per_cycle)
+            );
+            assert!(rounds - told_in[told_in.len() - 1] <= rounds_per_cycle);
+        }
+    }
+
+    #[test]
+    fn peers_that_are_told_along_with_a_chunk_or_a_request_are_not_announced_to() {
+        for timing in TIMINGS {
+            let mut aggregate = TestAggregate::default().held(&[0, 1]);
+            aggregate.timing = timing;
+            let mut peers = TopicPeers::new();
+            let receivers = add_peers(&mut peers, 9);
+            let (served, served_receiver) = &receivers[0];
+            let (asked, asked_receiver) = &receivers[1];
+
+            // We send a peer a chunk, and our metadata goes along with it.
+            let have = aggregate.have();
+            let sender = peers[served].sender().unwrap();
+            assert!(aggregate.send_chunk(0, *served, sender, &have));
+            let messages = sent(served_receiver);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].piece.as_ref().unwrap().chunk.index, 0);
+            assert_eq!(
+                indices(&messages[0].metadata.as_ref().unwrap().have),
+                [0, 1]
+            );
+
+            // We request a chunk from another peer, once we may, and the request tells it what
+            // we have.
+            announced(&mut aggregate, *asked, &[5]);
+            let now = aggregate.tracked_since + timing.request_delay;
+            if !timing.request_delay.is_zero() {
+                aggregate.request_missing_chunks(&mut peers, now - Duration::from_millis(1));
+                assert!(asked_receiver.try_recv().is_none());
+            }
+            aggregate.request_missing_chunks(&mut peers, now);
+            let messages = sent(asked_receiver);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].piece.is_none());
+            let metadata = messages[0].metadata.as_ref().unwrap();
+            assert_eq!(indices(&metadata.have), [0, 1]);
+            assert_eq!(indices(&metadata.request), [5]);
+
+            // Neither of them is announced to, and neither takes one of the six announcements
+            // of the round: those go to six of the other seven peers.
+            aggregate.announcement_pending = true;
+            aggregate.announce(&peers, now);
+            assert_eq!(told_by_announcement(&receivers[2..]).len(), ANNOUNCE_PEERS);
+            assert!(aggregate.announcement_pending);
+            aggregate.announce(&peers, now + ANNOUNCE_INTERVAL);
+            assert_eq!(told_by_announcement(&receivers[2..]).len(), 1);
+            assert!(!aggregate.announcement_pending);
+            assert!(served_receiver.try_recv().is_none());
+            assert!(asked_receiver.try_recv().is_none());
+
+            // Once we have another chunk, they are still to be told like every other peer.
+            aggregate.chunks[2] = aggregate.chunks[1].clone();
+            aggregate.announcement_pending = true;
+            aggregate.announce(&peers, now + ANNOUNCE_INTERVAL * 2);
+            aggregate.announce(&peers, now + ANNOUNCE_INTERVAL * 3);
+            let told = told_by_announcement(&receivers);
+            assert_eq!(told.len(), receivers.len());
+            assert!(told.iter().all(|(_, have)| *have == [0, 1, 2]));
+            assert!(!aggregate.announcement_pending);
+        }
+    }
+
+    #[test]
+    fn omitted_peers_take_none_of_the_announcements_of_a_round() {
+        let mut aggregate = TestAggregate::default().held(&[0, 1]);
+        let mut peers = TopicPeers::new();
+        let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+        // The peers that have every chunk are told nothing.
+        let complete = add_peers(&mut peers, 5);
+        for (peer_id, _) in &complete {
+            announced(&mut aggregate, *peer_id, &all_chunks);
+        }
+        // Nor are the ones we are done with.
+        let banned = add_peers(&mut peers, 3);
+        for (peer_id, _) in &banned {
+            aggregate.peers.entry(*peer_id).or_default().banned = true;
+        }
+        // Nor the ones that are not subscribed to us, or we to them.
+        let not_mutual = add_peers(&mut peers, 2);
+        peers.get_mut(&not_mutual[0].0).unwrap().subscribed = false;
+        peers.get_mut(&not_mutual[1].0).unwrap().sender = None;
+        // Whether they lack every chunk, or one.
+        let lacking = add_peers(&mut peers, ANNOUNCE_PEERS);
+        announced(&mut aggregate, lacking[0].0, &all_chunks[1..]);
+
+        // One round tells every peer that is to be told: the others do not count toward its
+        // six peers.
+        let now = Instant::now();
+        aggregate.announcement_pending = true;
+        aggregate.announce(&peers, now);
+        assert_eq!(told_by_announcement(&lacking).len(), ANNOUNCE_PEERS);
+        for (_, receiver) in complete.iter().chain(&banned).chain(&not_mutual) {
+            assert!(receiver.try_recv().is_none());
+        }
+        // So there is no further round.
+        assert!(!aggregate.announcement_pending);
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL);
+        assert!(told_by_announcement(&lacking).is_empty());
+    }
+
+    #[test]
+    fn a_peer_that_could_not_be_told_is_still_to_be_told() {
+        let mut aggregate = TestAggregate::default().held(&[0, 1]);
+        let have = aggregate.have();
+        let mut peers = TopicPeers::new();
+        let now = Instant::now();
+
+        // The send queue of a peer is full, so the chunk that our metadata would go along with
+        // is not queued for it. The peer does not count as told.
+        let (full, _) = add_peer(&mut peers);
+        let (sender, receiver) = piece_channel(1);
+        let other_object = Bytes::from_static(b"other");
+        sender.try_send(other_object.clone(), Bytes::new()).unwrap();
+        peers.get_mut(&full).unwrap().sender = Some(sender);
+        let sender = peers[&full].sender().unwrap();
+        assert!(!aggregate.send_chunk(0, full, sender, &have));
+        assert!(
+            aggregate
+                .peers
+                .get(&full)
+                .is_none_or(|peer| peer.announced.is_none() && peer.sent_to.is_zero())
+        );
+        // It is told by the next round: our metadata needs no room in the queue.
+        aggregate.announcement_pending = true;
+        aggregate.announce(&peers, now);
+        assert_eq!(aggregate.peers[&full].announced, Some(have.clone()));
+        assert!(!aggregate.announcement_pending);
+        let message = receiver.try_recv().unwrap();
+        assert_eq!(message.object_id, aggregate.object_id);
+        assert!(message.pieces.is_none());
+        let metadata = ProofChunkMetadata::<E>::from_ssz_bytes(&message.metadata.unwrap()).unwrap();
+        assert_eq!(metadata.have, have);
+        assert_eq!(receiver.try_recv().unwrap().object_id, other_object);
+
+        // The subscription of a peer ended, so it can't be told, and does not count as told.
+        let (sender, receiver) = piece_channel(QUEUE_LEN);
+        drop(receiver);
+        let gone = PeerId::random();
+        assert!(!aggregate.announce_to(gone, &sender, &have));
+        assert!(
+            aggregate
+                .peers
+                .get(&gone)
+                .is_none_or(|peer| peer.announced.is_none())
+        );
+
+        // Such a peer takes none of the announcements of a round, and no round waits for it.
+        peers.insert(
+            gone,
+            Peer {
+                sender: Some(sender),
+                subscribed: true,
+                ..Peer::new(connection(0))
+            },
+        );
+        let receivers = add_peers(&mut peers, ANNOUNCE_PEERS);
+        aggregate.announcement_pending = true;
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL);
+        assert_eq!(told_by_announcement(&receivers).len(), ANNOUNCE_PEERS);
+        assert!(!aggregate.announcement_pending);
+
+        // It is told once it subscribes again.
+        let (sender, receiver) = piece_channel(QUEUE_LEN);
+        peers.get_mut(&gone).unwrap().sender = Some(sender);
+        aggregate.announcement_pending = true;
+        aggregate.announce(&peers, now + ANNOUNCE_INTERVAL * 2);
+        assert_eq!(sent(&receiver).len(), 1);
+        assert_eq!(aggregate.peers[&gone].announced, Some(have));
+        assert!(!aggregate.announcement_pending);
+    }
+
     #[derive(Default)]
     struct MockProcessor {
         /// The validators that are no aggregators of any slot.
@@ -4260,7 +4813,13 @@ mod tests {
     }
 
     impl Rig {
+        /// Returns a service with the push phase and the request delay of this node.
         fn new() -> Self {
+            Self::with_timing(Timing::default())
+        }
+
+        /// Returns a service with the push phase and the request delay of `timing`.
+        fn with_timing(timing: Timing) -> Self {
             let slot_duration = Duration::from_secs(12);
             let slot_clock = ManualSlotClock::new(Slot::new(0), Duration::ZERO, slot_duration);
             // Past the clock disparity that tracking windows allow for, so that the slots before
@@ -4280,6 +4839,7 @@ mod tests {
                 clock_disparity: Duration::from_millis(500),
                 tracked_slots_after_own: 2,
                 next_clean_up: Instant::now(),
+                timing,
                 requests_pending: false,
                 peers: TopicPeers::new(),
                 aggregates: HashMap::new(),
@@ -5034,8 +5594,8 @@ mod tests {
         assert!(rig.holds_chunk(id, 3));
     }
 
-    #[tokio::test]
-    async fn metadata_is_answered_at_once_unless_it_came_with_a_chunk() {
+    #[tokio::test(start_paused = true)]
+    async fn metadata_is_answered_by_the_next_round_of_announcements() {
         let mut rig = Rig::new();
         let aggregate = TestAggregate::default();
         let id = aggregate.id;
@@ -5043,8 +5603,14 @@ mod tests {
         let (peer_id, receiver) = rig.add_peer();
         let (sender_id, sender_receiver) = rig.add_peer();
 
-        // The first metadata of a peer is answered with what we have.
+        // The first metadata of a peer is not answered right away, as every peer tells us what
+        // it has: the peer is told what we have by the next round of announcements, like the
+        // other peers that are still to be told.
         rig.receive(peer_id, id, Some(metadata(&[], &[])), None);
+        assert!(receiver.try_recv().is_none());
+        assert!(rig.aggregate(id).announcement_pending);
+        rig.service.flush_announcements();
+        assert_eq!(sent(&sender_receiver).len(), 1);
         let messages = sent(&receiver);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].piece.is_none());
@@ -5053,8 +5619,8 @@ mod tests {
             vec![1]
         );
 
-        // A peer sends a chunk, with its metadata. We don't answer every such message, but
-        // announce what we have once the burst is over.
+        // A peer sends a chunk, with its metadata. We don't answer every such message either,
+        // but announce what we have once the burst is over, and the interval passed.
         rig.receive(
             sender_id,
             id,
@@ -5062,10 +5628,12 @@ mod tests {
             Some(aggregate.piece(2, false)),
         );
         assert!(rig.holds_chunk(id, 2));
-        assert!(sent(&sender_receiver).is_empty());
         assert!(rig.aggregate(id).announcement_pending);
         rig.service.flush_announcements();
-        let messages = sent(&sender_receiver);
+        assert!(sent(&receiver).is_empty());
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        rig.service.flush_announcements();
+        let messages = sent(&receiver);
         assert_eq!(messages.len(), 1);
         assert_eq!(
             indices(&messages[0].metadata.as_ref().unwrap().have),
@@ -5548,7 +6116,7 @@ mod tests {
         assert!(rig.reports().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn peers_with_a_full_send_queue_are_told_what_we_have() {
         let mut rig = Rig::new();
         let aggregate = TestAggregate::default();
@@ -5578,8 +6146,10 @@ mod tests {
             messages[0].metadata.as_ref().unwrap().have.num_set_bits()
         };
 
-        // We publish an aggregate. No chunk can be queued for our peer, but our metadata is not
-        // queued: the peer is told what we have, and there is nothing to tell it later.
+        // We publish an aggregate. No chunk can be queued for our peer, so it is not told what
+        // we have along with one. But our metadata is not queued: the peer is told what we have
+        // by the first round of announcements, which is made right away, and there is nothing
+        // to tell it later.
         let (peer_id, receiver) = add_peer_with_full_queue(&mut rig);
         rig.service
             .publish(aggregate.new_aggregate(), None)
@@ -5588,9 +6158,11 @@ mod tests {
         assert!(!rig.aggregate(id).announcement_pending);
         assert_eq!(told(&receiver), E::total_proof_chunks());
 
-        // As is a peer whose metadata we answer.
+        // As is a peer whose metadata we answer, by the next round.
         let (peer_id, receiver) = add_peer_with_full_queue(&mut rig);
         rig.receive(peer_id, id, Some(metadata(&[], &[])), None);
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        rig.service.flush_announcements();
         assert!(!rig.aggregate(id).announcement_pending);
         assert_eq!(told(&receiver), E::total_proof_chunks());
     }
@@ -5652,12 +6224,14 @@ mod tests {
         rig.service.flush_announcements();
         assert!(receiver.try_recv().is_none());
 
-        // Once it is, the peer is told right away: our metadata is not queued, so there is
-        // no send queue to spare.
+        // Once it is, the peer is told by the next round of announcements, which is made as
+        // soon as there is nothing else to do: none was made of late.
         rig.service.handle_waggle_event(TopicEvent::Opened {
             peer_id,
             connection_id: connection(1),
         });
+        assert!(rig.service.announcements_pending());
+        rig.service.flush_announcements();
         let messages = sent(&receiver);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, id);
@@ -5691,6 +6265,8 @@ mod tests {
             peer_id,
             connection_id: connection(2),
         });
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        rig.service.flush_announcements();
         assert_eq!(sent(&receiver).len(), 1);
         rig.receive(peer_id, id, Some(metadata(&[], &[1, 2])), None);
         let messages = sent(&receiver);
@@ -5700,7 +6276,7 @@ mod tests {
         assert!(piece.signed_header.is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_peer_that_has_every_chunk_is_not_told_what_we_have() {
         let mut rig = Rig::new();
         let aggregate = TestAggregate::default();
@@ -5712,17 +6288,24 @@ mod tests {
 
         // A peer that tells us what it has is told what we have in return, as it may request
         // it. Unless it has every chunk: then it has no use for what we have.
+        rig.receive(complete, id, Some(metadata(&all_chunks, &[])), None);
         rig.receive(lacking, id, Some(metadata(&[1], &[])), None);
+        rig.service.flush_announcements();
         let messages = sent(&lacking_receiver);
         assert_eq!(messages.len(), 1);
         assert_eq!(
             indices(&messages[0].metadata.as_ref().unwrap().have),
             vec![1, 2]
         );
-        rig.receive(complete, id, Some(metadata(&all_chunks, &[])), None);
         assert!(complete_receiver.try_recv().is_none());
-        // There is nothing left to tell it, so no news is pending for it.
+        rig.receive(complete, id, Some(metadata(&all_chunks, &[])), None);
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        rig.service.flush_announcements();
+        assert!(complete_receiver.try_recv().is_none());
+        // There is nothing left to tell it, so no round is to be made for it. Nor did the one
+        // that found no peer to tell count as one.
         assert!(!rig.aggregate(id).announcement_pending);
+        assert!(rig.aggregate(id).announcement_due(Instant::now()));
 
         // Nor is it told about the chunks we get from then on.
         rig.receive(complete, id, None, Some(aggregate.piece(3, false)));
@@ -5875,7 +6458,359 @@ mod tests {
         assert!(rig.reports().is_empty());
     }
 
-    /// A node of `the_aggregate_spreads_from_the_aggregator_to_every_node`.
+    /// What a service sent to its peers in one go, see `Sendings::take`.
+    #[derive(Default)]
+    struct Sendings {
+        /// The peers that were announced what we have: sent our metadata on its own, without
+        /// requests.
+        announced_to: Vec<PeerId>,
+        /// The peers that were sent a chunk, with the message that carried it.
+        chunks: Vec<(PeerId, Message<E>)>,
+        /// The peers that chunks were requested from, with our metadata.
+        requests: Vec<(PeerId, ProofChunkMetadata<E>)>,
+    }
+
+    impl Sendings {
+        /// Takes what was sent to the peers of `receivers` since the last call.
+        fn take(receivers: &[(PeerId, SentMessages)]) -> Self {
+            let mut sendings = Self::default();
+            for (peer_id, receiver) in receivers {
+                for message in sent(receiver) {
+                    if message.piece.is_some() {
+                        sendings.chunks.push((*peer_id, message));
+                    } else if let Some(metadata) = message.metadata {
+                        if metadata.request.is_zero() {
+                            sendings.announced_to.push(*peer_id);
+                        } else {
+                            sendings.requests.push((*peer_id, metadata));
+                        }
+                    }
+                }
+            }
+            sendings
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rounds_of_announcements_are_made_an_interval_apart_with_either_timing() {
+        for timing in TIMINGS {
+            let mut rig = Rig::with_timing(timing);
+            let aggregate = TestAggregate::default();
+            let id = aggregate.id;
+            let receivers = (0..20).map(|_| rig.add_peer()).collect::<Vec<_>>();
+            let source = receivers[0].0;
+            let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+
+            // A peer that has every chunk sends us the first one.
+            rig.receive(
+                source,
+                id,
+                Some(metadata(&all_chunks, &[])),
+                Some(aggregate.piece(3, true)),
+            );
+            rig.verdict(Some(AggregateHeaderVerdict::Valid)).await;
+            assert!(rig.holds_chunk(id, 3));
+            assert_eq!(rig.aggregate(id).timing, timing);
+
+            // During the push phase, the chunk is pushed on, along with the header and our
+            // metadata. Without one, it is not.
+            let pushes = Sendings::take(&receivers);
+            assert!(pushes.announced_to.is_empty() && pushes.requests.is_empty());
+            let pushed_to = if timing.push_phase.is_zero() {
+                0
+            } else {
+                PUSH_PEERS
+            };
+            assert_eq!(pushes.chunks.len(), pushed_to);
+            let mut told = HashSet::new();
+            for (peer_id, message) in pushes.chunks {
+                assert!(message.piece.unwrap().signed_header.is_some());
+                assert_eq!(indices(&message.metadata.unwrap().have), [3]);
+                assert!(told.insert(peer_id));
+            }
+
+            // The first round of announcements is made once there is nothing else to do: at
+            // most an interval after the chunk became valid. It tells six of the peers that
+            // were not told along with a chunk. The peer that has every chunk is told nothing.
+            let untold = receivers.len() - 1 - pushed_to;
+            let mut rounds = 0;
+            loop {
+                assert!(rig.service.announcements_pending());
+                rig.service.catch_up();
+                rounds += 1;
+                let sendings = Sendings::take(&receivers);
+                let left = untold - (rounds - 1) * ANNOUNCE_PEERS;
+                assert_eq!(sendings.announced_to.len(), left.min(ANNOUNCE_PEERS));
+                for peer_id in sendings.announced_to {
+                    assert_ne!(peer_id, source);
+                    assert!(told.insert(peer_id));
+                }
+                // Chunks are requested from the peer that has them, once the request delay
+                // passed, and from no other peer.
+                assert!(sendings.chunks.is_empty());
+                let since_tracked = ANNOUNCE_INTERVAL * (rounds as u32 - 1);
+                for (peer_id, metadata) in &sendings.requests {
+                    assert_eq!(*peer_id, source);
+                    assert_eq!(indices(&metadata.have), [3]);
+                    assert!(since_tracked >= timing.request_delay);
+                }
+                if since_tracked >= timing.request_delay
+                    && since_tracked < timing.request_delay + ANNOUNCE_INTERVAL
+                {
+                    assert_eq!(sendings.requests.len(), 1);
+                }
+                if left <= ANNOUNCE_PEERS {
+                    break;
+                }
+
+                // The next round is held back until the interval passed, and the service wakes
+                // up for it by then.
+                let now = Instant::now();
+                assert!(rig.aggregate(id).announcement_pending);
+                assert!(!rig.service.announcements_pending());
+                assert_eq!(
+                    rig.aggregate(id).next_wake(now),
+                    Some(now + ANNOUNCE_INTERVAL)
+                );
+                tokio::time::advance(ANNOUNCE_INTERVAL - Duration::from_millis(1)).await;
+                assert!(!rig.service.announcements_pending());
+                rig.service.catch_up();
+                assert!(Sendings::take(&receivers).announced_to.is_empty());
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+
+            // Every peer but the one that has every chunk was told once, within the rounds
+            // that takes at six peers a round, and there are no more rounds.
+            assert_eq!(rounds, untold.div_ceil(ANNOUNCE_PEERS));
+            assert_eq!(told.len(), receivers.len() - 1);
+            assert!(!rig.aggregate(id).announcement_pending);
+            assert!(!rig.service.announcements_pending());
+            tokio::time::advance(ANNOUNCE_INTERVAL).await;
+            rig.service.catch_up();
+            assert!(Sendings::take(&receivers).announced_to.is_empty());
+            assert!(rig.reports().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_chunk_brings_the_header_whenever_a_peer_is_told_with_either_timing() {
+        for timing in TIMINGS {
+            let mut rig = Rig::with_timing(timing);
+            let aggregate = TestAggregate::default();
+            let id = aggregate.id;
+            let receivers = (0..11).map(|_| rig.add_peer()).collect::<Vec<_>>();
+            let (source, source_receiver) = &receivers[0];
+            let all_chunks = (0..E::total_proof_chunks()).collect::<Vec<_>>();
+
+            // A peer announces an aggregate we know nothing of. We hold no chunk of it, so we
+            // have nothing to announce, and no round of announcements is made.
+            rig.receive(*source, id, Some(metadata(&all_chunks, &[])), None);
+            rig.service.catch_up();
+            assert!(!rig.aggregate(id).announcement_pending);
+            assert!(!rig.service.announcements_pending());
+            // We request a first chunk of it, once the request delay passed, with nothing in
+            // what we have: the chunk is to bring the header.
+            if !timing.request_delay.is_zero() {
+                assert!(Sendings::take(&receivers).requests.is_empty());
+                tokio::time::advance(timing.request_delay).await;
+                rig.service.catch_up();
+            }
+            let mut sendings = Sendings::take(&receivers);
+            assert!(sendings.announced_to.is_empty() && sendings.chunks.is_empty());
+            assert_eq!(sendings.requests.len(), 1);
+            let (asked, request) = sendings.requests.remove(0);
+            assert_eq!(asked, *source);
+            assert!(request.have.is_zero());
+            assert_eq!(request.request.num_set_bits(), MAX_REQUESTS_PER_PEER);
+            let first = indices(&request.request)[0];
+
+            // The peer serves it, with the header.
+            rig.receive(*source, id, None, Some(aggregate.piece(first, true)));
+            rig.verdict(Some(AggregateHeaderVerdict::Valid)).await;
+            assert!(rig.holds_header(id) && rig.holds_chunk(id, first));
+
+            // We request the next chunk from it, which tells it what we have, and make the
+            // first round of announcements. During the push phase, the chunk was pushed on.
+            rig.service.catch_up();
+            let sendings = Sendings::take(&receivers);
+            assert_eq!(sendings.requests.len(), 1);
+            assert_eq!(sendings.requests[0].0, *source);
+            assert_eq!(indices(&sendings.requests[0].1.have), [first]);
+            assert_eq!(sendings.announced_to.len(), ANNOUNCE_PEERS);
+            let pushed_to = sendings
+                .chunks
+                .iter()
+                .map(|(peer_id, _)| *peer_id)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                pushed_to.len(),
+                if timing.push_phase.is_zero() {
+                    0
+                } else {
+                    PUSH_PEERS
+                }
+            );
+            assert!(source_receiver.try_recv().is_none());
+
+            // A peer we announced the chunk to requests it. It holds nothing, so it gets the
+            // header with the chunk. It knows what we have, so our metadata is not sent again.
+            let told = sendings.announced_to[0];
+            let receiver_of = |peer_id: PeerId| {
+                &receivers
+                    .iter()
+                    .find(|(receiver_id, _)| *receiver_id == peer_id)
+                    .unwrap()
+                    .1
+            };
+            rig.receive(told, id, Some(metadata(&[], &[first])), None);
+            let messages = sent(receiver_of(told));
+            assert_eq!(messages.len(), 1);
+            let piece = messages[0].piece.as_ref().unwrap();
+            assert_eq!(piece.chunk.index as usize, first);
+            assert!(piece.signed_header.is_some());
+            assert!(messages[0].metadata.is_none());
+
+            // A peer whose turn has not come requests the chunk as well. It is sent one
+            // message: the chunk, with the header, and with our metadata, which goes along
+            // with the chunk rather than ahead of it or after it.
+            let untold = receivers
+                .iter()
+                .map(|(peer_id, _)| *peer_id)
+                .find(|peer_id| {
+                    peer_id != source
+                        && !sendings.announced_to.contains(peer_id)
+                        && !pushed_to.contains(peer_id)
+                })
+                .unwrap();
+            rig.receive(untold, id, Some(metadata(&[], &[first])), None);
+            let messages = sent(receiver_of(untold));
+            assert_eq!(messages.len(), 1);
+            let piece = messages[0].piece.as_ref().unwrap();
+            assert_eq!(piece.chunk.index as usize, first);
+            assert!(piece.signed_header.is_some());
+            assert_eq!(
+                indices(&messages[0].metadata.as_ref().unwrap().have),
+                [first]
+            );
+
+            // So it is told, and the rounds that follow leave it out: they tell the peers that
+            // are left, and no peer twice.
+            let mut announced_to = sendings.announced_to.clone();
+            while rig.aggregate(id).announcement_pending {
+                tokio::time::advance(ANNOUNCE_INTERVAL).await;
+                rig.service.catch_up();
+                let sendings = Sendings::take(&receivers);
+                assert!(sendings.chunks.is_empty());
+                announced_to.extend(sendings.announced_to);
+            }
+            assert!(!announced_to.contains(&untold));
+            assert_eq!(announced_to.len(), receivers.len() - 2 - pushed_to.len());
+            assert_eq!(
+                announced_to.iter().collect::<HashSet<_>>().len(),
+                announced_to.len()
+            );
+            assert!(rig.reports().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peers_that_come_and_go_are_told_in_turn() {
+        let mut rig = Rig::new();
+        let aggregate = TestAggregate::default();
+        let id = aggregate.id;
+        rig.hold(&aggregate, &[1, 2]);
+        let mut receivers = (0..13).map(|_| rig.add_peer()).collect::<Vec<_>>();
+        let peer_count = receivers.len();
+
+        // The first round tells six of our peers.
+        rig.aggregate(id).announcement_pending = true;
+        rig.service.flush_announcements();
+        let mut told = Sendings::take(&receivers).announced_to;
+        assert_eq!(told.len(), ANNOUNCE_PEERS);
+
+        // A peer that is still to be told leaves, and another one subscribes.
+        let left = receivers
+            .iter()
+            .map(|(peer_id, _)| *peer_id)
+            .find(|peer_id| !told.contains(peer_id))
+            .unwrap();
+        rig.service.handle_waggle_event(TopicEvent::Closed {
+            peer_id: left,
+            connection_id: connection(0),
+        });
+        let (sender, receiver) = piece_channel(QUEUE_LEN);
+        let joined = PeerId::random();
+        rig.service
+            .handle_application_message(AggregateDisseminationMessage::PeerSubscribed {
+                peer_id: joined,
+                connection_id: connection(1),
+                sender,
+            })
+            .unwrap();
+        rig.service.handle_waggle_event(TopicEvent::Opened {
+            peer_id: joined,
+            connection_id: connection(1),
+        });
+        receivers.push((joined, SentMessages(receiver.0)));
+
+        // Neither is told ahead of the next round, which waits for the interval to pass.
+        rig.service.flush_announcements();
+        assert!(Sendings::take(&receivers).announced_to.is_empty());
+
+        // The rounds go on with the peers we have by then: every one of them is told once,
+        // within the rounds it takes to tell as many peers, and the one that left is not.
+        for _ in 1..peer_count.div_ceil(ANNOUNCE_PEERS) {
+            assert!(rig.aggregate(id).announcement_pending);
+            tokio::time::advance(ANNOUNCE_INTERVAL).await;
+            rig.service.flush_announcements();
+            told.extend(Sendings::take(&receivers).announced_to);
+        }
+        assert!(!rig.aggregate(id).announcement_pending);
+        assert_eq!(told.len(), peer_count);
+        assert_eq!(told.iter().collect::<HashSet<_>>().len(), peer_count);
+        assert!(told.contains(&joined) && !told.contains(&left));
+
+        // A peer that connects again is told again, as what we told it may have been lost.
+        // The other peers are not.
+        let again = told[0];
+        let (sender, receiver) = piece_channel(QUEUE_LEN);
+        rig.service
+            .handle_application_message(AggregateDisseminationMessage::PeerSubscribed {
+                peer_id: again,
+                connection_id: connection(2),
+                sender,
+            })
+            .unwrap();
+        rig.service.handle_waggle_event(TopicEvent::Opened {
+            peer_id: again,
+            connection_id: connection(2),
+        });
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        rig.service.flush_announcements();
+        assert_eq!(sent(&receiver).len(), 1);
+        assert!(Sendings::take(&receivers).announced_to.is_empty());
+        assert!(!rig.aggregate(id).announcement_pending);
+
+        // Nothing is kept for the turns of the peers but where the last round stopped, and what
+        // we told each peer, which is dropped along with the aggregate.
+        assert!(rig.aggregate(id).announce_cursor.is_some());
+        assert!(!rig.aggregate(id).peers.contains_key(&left));
+        assert_eq!(rig.aggregate(id).peers.len(), peer_count);
+
+        // Once the tracking window of the aggregate is over, no round is made for it, though
+        // one was to be.
+        rig.receive(told[1], id, None, Some(aggregate.piece(3, false)));
+        assert!(rig.aggregate(id).announcement_pending);
+        rig.clean_up_in_slot(SLOT + 3);
+        assert!(!rig.tracks(id));
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        assert!(!rig.service.announcements_pending());
+        rig.service.flush_announcements();
+        assert!(Sendings::take(&receivers).announced_to.is_empty());
+        assert!(rig.reports().is_empty());
+    }
+
+    /// A node of the cases in which an aggregate spreads from the aggregator to every node.
     struct Node {
         peer_id: PeerId,
         rig: Rig,
@@ -5988,5 +6923,104 @@ mod tests {
         // once, with its first chunk.
         assert_eq!(chunks_sent, (nodes.len() - 1) * E::total_proof_chunks());
         assert_eq!(headers_sent, nodes.len() - 1);
+    }
+
+    /// Nodes each of which is connected to every other one, so to more peers than a round of
+    /// announcements tells. The aggregator publishes its aggregate, and every node gets all of
+    /// it, whether the nodes push the chunks they receive or only announce them.
+    #[tokio::test(start_paused = true)]
+    async fn the_aggregate_spreads_through_a_mesh_with_either_timing() {
+        for timing in TIMINGS {
+            let aggregate = TestAggregate::default();
+            let id = aggregate.id;
+            let mut nodes = (0..ANNOUNCE_PEERS + 3)
+                .map(|_| Node {
+                    peer_id: PeerId::random(),
+                    rig: Rig::with_timing(timing),
+                    links: vec![],
+                })
+                .collect::<Vec<_>>();
+            for a in 0..nodes.len() {
+                for b in a + 1..nodes.len() {
+                    connect(&mut nodes, a, b);
+                }
+            }
+
+            nodes[0]
+                .rig
+                .service
+                .publish(aggregate.new_aggregate(), None)
+                .unwrap();
+
+            let mut complete = false;
+            for _ in 0..1_000 {
+                // Deliver what the nodes sent each other.
+                let mut delivered = false;
+                for from in 0..nodes.len() {
+                    let from_peer_id = nodes[from].peer_id;
+                    let messages = nodes[from]
+                        .links
+                        .iter()
+                        .flat_map(|(to, receiver)| {
+                            std::iter::from_fn(|| receiver.try_recv()).map(|message| (*to, message))
+                        })
+                        .collect::<Vec<_>>();
+                    // What a node sent since the nodes last did what they do once there is
+                    // nothing else to do, so in one round of announcements at most: no more
+                    // peers are announced to than a round may tell.
+                    let mut announced_to = 0;
+                    for (to, pieces) in messages {
+                        delivered = true;
+                        let message = Message::<E>::try_from(pieces).unwrap();
+                        if message.piece.is_none()
+                            && message
+                                .metadata
+                                .as_ref()
+                                .is_some_and(|metadata| metadata.request.is_zero())
+                        {
+                            announced_to += 1;
+                        }
+                        nodes[to].rig.service.handle_message(from_peer_id, message);
+                    }
+                    assert!(announced_to <= ANNOUNCE_PEERS);
+                }
+                // Let the beacon processors verify the headers, and the services do what they
+                // do once there is nothing else to do.
+                for node in &mut nodes {
+                    while node.rig.headers_to_verify() > 0 {
+                        node.rig.verdict(Some(AggregateHeaderVerdict::Valid)).await;
+                    }
+                    node.rig.service.catch_up();
+                }
+                complete = nodes.iter().all(|node| {
+                    node.rig
+                        .service
+                        .aggregates
+                        .get(&id)
+                        .is_some_and(|a| a.complete)
+                });
+                if !delivered && complete {
+                    break;
+                }
+                tokio::time::advance(ANNOUNCE_INTERVAL).await;
+            }
+            assert!(complete);
+
+            // Every node reassembled the aggregate that the aggregator signed, and handed it
+            // over.
+            for node in &mut nodes[1..] {
+                let reassembled = node.rig.reassembled();
+                assert_eq!(reassembled.len(), 1);
+                assert_eq!(
+                    reassembled[0].1,
+                    SignedAggregateAndProof::Pq(aggregate.signed_aggregate.clone())
+                );
+            }
+            // No node was penalized, so no node was sent a chunk twice by a peer, or asked for
+            // a chunk it was known to lack.
+            for node in &mut nodes {
+                assert!(node.rig.reports().is_empty());
+            }
+        }
     }
 }
