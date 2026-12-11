@@ -307,7 +307,7 @@ impl<E: EthSpec> Case for SszStaticWithSpec<DataColumnsByRootIdentifier<E>> {
             &self.roots,
             &self.serialized,
             &self.value,
-            |bytes| DataColumnsByRootIdentifier::from_ssz_bytes(bytes),
+            DataColumnsByRootIdentifier::from_ssz_bytes,
             |value| value.tree_hash_root(),
         )
     }
