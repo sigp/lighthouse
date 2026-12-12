@@ -380,8 +380,10 @@ impl<E: EthSpec> LoadCase for ForkChoiceTest<E> {
                     execution_payload,
                     valid,
                 } => {
-                    let envelope =
-                        ssz_decode_file(&path.join(format!("{execution_payload}.ssz_snappy")))?;
+                    let envelope = ssz_decode_file_with(
+                        &path.join(format!("{execution_payload}.ssz_snappy")),
+                        |bytes| SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes, spec),
+                    )?;
                     Ok(Step::OnExecutionPayload {
                         execution_payload: envelope,
                         valid,
@@ -1274,8 +1276,8 @@ impl<E: EthSpec> Tester<E> {
         signed_envelope: &SignedExecutionPayloadEnvelope<E>,
         valid: bool,
     ) -> Result<(), Error> {
-        let block_root = signed_envelope.message.beacon_block_root;
-        let block_hash = signed_envelope.message.payload.block_hash;
+        let block_root = signed_envelope.message.beacon_block_root();
+        let block_hash = signed_envelope.message.payload().block_hash;
         let store = &self.harness.chain.store;
         let spec = &self.harness.chain.spec;
 

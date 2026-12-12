@@ -129,6 +129,16 @@ fn operations_builder_exit_requests() {
 }
 
 #[test]
+fn operations_validator_pq_registration_requests() {
+    OperationsHandler::<Spec, ValidatorPqRegistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_builder_pq_registration_requests() {
+    OperationsHandler::<Spec, BuilderPqRegistrationRequest>::default().run();
+}
+
+#[test]
 fn operations_bls_to_execution_change() {
     OperationsHandler::<Spec, SignedBlsToExecutionChange>::default().run();
 }
@@ -562,6 +572,7 @@ mod ssz_static {
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<ExecutionRequestsGloas<Spec>, Spec>::gloas_only().run();
+        SszStaticHandler::<ExecutionRequestsHeze<Spec>, Spec>::heze_only().run();
     }
 
     // Gloas and later
@@ -612,12 +623,13 @@ mod ssz_static {
 
     #[test]
     fn execution_payload_envelope() {
-        SszStaticHandler::<ExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticWithSpecHandler::<ExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
     }
 
     #[test]
     fn signed_execution_payload_envelope() {
-        SszStaticHandler::<SignedExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticWithSpecHandler::<SignedExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later()
+            .run();
     }
 
     #[test]
@@ -628,6 +640,189 @@ mod ssz_static {
     #[test]
     fn signed_proposer_preferences() {
         SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_and_later().run();
+    }
+
+    // Heze and later
+    #[test]
+    fn validator_pq_registration_request() {
+        SszStaticHandler::<ValidatorPqRegistrationRequest, Spec>::heze_and_later().run();
+    }
+
+    #[test]
+    fn validator_pq_registration() {
+        SszStaticHandler::<ValidatorPqRegistration, Spec>::heze_and_later().run();
+    }
+
+    #[test]
+    fn builder_pq_registration_request() {
+        SszStaticHandler::<BuilderPqRegistrationRequest, Spec>::heze_and_later().run();
+    }
+
+    #[test]
+    fn builder_pq_registration() {
+        SszStaticHandler::<BuilderPqRegistration, Spec>::heze_and_later().run();
+    }
+    /// The `ssz_limit` cases of the list types that v1.7.0-beta.6 names, each run against the
+    /// field type Lighthouse uses for it.
+    mod ssz_limit {
+        use super::*;
+        use ef_tests::SszLimitHandler;
+        use ssz::ProgressiveBitList;
+        use ssz_types::ProgressiveVariableList;
+        use typenum::U0;
+
+        type Limited<T, N> = ProgressiveVariableList<T, N>;
+
+        #[test]
+        fn aggregation_bits() {
+            SszLimitHandler::<ProgressiveBitList, Spec>::new("AggregationBits").run();
+        }
+
+        #[test]
+        fn attestations() {
+            SszLimitHandler::<
+                Limited<AttestationGloas<Spec>, <Spec as EthSpec>::MaxAttestationsElectra>,
+                Spec,
+            >::new("Attestations")
+            .run();
+        }
+
+        #[test]
+        fn attester_slashings() {
+            SszLimitHandler::<
+                Limited<
+                    AttesterSlashingGloas<Spec>,
+                    <Spec as EthSpec>::MaxAttesterSlashingsElectra,
+                >,
+                Spec,
+            >::new("AttesterSlashings")
+            .run();
+        }
+
+        #[test]
+        fn attesting_indices() {
+            SszLimitHandler::<Limited<u64, <Spec as EthSpec>::MaxValidatorsPerSlot>, Spec>::new(
+                "AttestingIndices",
+            )
+            .run();
+        }
+
+        #[test]
+        fn blob_kzg_commitments() {
+            SszLimitHandler::<ProgressiveKzgCommitments<Spec>, Spec>::new("BlobKZGCommitments")
+                .run();
+        }
+
+        #[test]
+        fn bls_to_execution_changes() {
+            SszLimitHandler::<
+                Limited<SignedBlsToExecutionChange, <Spec as EthSpec>::MaxBlsToExecutionChanges>,
+                Spec,
+            >::new("BLSToExecutionChanges")
+            .run();
+        }
+
+        #[test]
+        fn builder_deposit_requests() {
+            SszLimitHandler::<
+                Limited<
+                    BuilderDepositRequest,
+                    <Spec as EthSpec>::MaxBuilderDepositRequestsPerPayload,
+                >,
+                Spec,
+            >::new("BuilderDepositRequests")
+            .run();
+        }
+
+        #[test]
+        fn builder_exit_requests() {
+            SszLimitHandler::<
+                Limited<BuilderExitRequest, <Spec as EthSpec>::MaxBuilderExitRequestsPerPayload>,
+                Spec,
+            >::new("BuilderExitRequests")
+            .run();
+        }
+
+        #[test]
+        fn consolidation_requests() {
+            SszLimitHandler::<
+                Limited<
+                    ConsolidationRequest,
+                    <Spec as EthSpec>::MaxConsolidationRequestsPerPayload,
+                >,
+                Spec,
+            >::new("ConsolidationRequests")
+            .run();
+        }
+
+        #[test]
+        fn data_column() {
+            SszLimitHandler::<
+                Limited<Cell<Spec>, <Spec as EthSpec>::MaxBlobCommitmentsPerBlock>,
+                Spec,
+            >::new("DataColumn")
+            .run();
+        }
+
+        #[test]
+        fn deposits() {
+            SszLimitHandler::<Limited<Deposit, U0>, Spec>::new("Deposits").run();
+        }
+
+        #[test]
+        fn kzg_proofs() {
+            SszLimitHandler::<
+                Limited<KzgProof, <Spec as EthSpec>::MaxBlobCommitmentsPerBlock>,
+                Spec,
+            >::new("KZGProofs")
+            .run();
+        }
+
+        #[test]
+        fn payload_attestations() {
+            SszLimitHandler::<
+                Limited<PayloadAttestation<Spec>, <Spec as EthSpec>::MaxPayloadAttestations>,
+                Spec,
+            >::new("PayloadAttestations")
+            .run();
+        }
+
+        #[test]
+        fn proposer_slashings() {
+            SszLimitHandler::<
+                Limited<ProposerSlashing, <Spec as EthSpec>::MaxProposerSlashings>,
+                Spec,
+            >::new("ProposerSlashings")
+            .run();
+        }
+
+        #[test]
+        fn transactions() {
+            SszLimitHandler::<ProgressiveTransactions<Spec>, Spec>::new("Transactions").run();
+        }
+
+        #[test]
+        fn voluntary_exits() {
+            SszLimitHandler::<
+                Limited<SignedVoluntaryExit, <Spec as EthSpec>::MaxVoluntaryExits>,
+                Spec,
+            >::new("VoluntaryExits")
+            .run();
+        }
+
+        #[test]
+        fn withdrawal_requests() {
+            SszLimitHandler::<
+                Limited<WithdrawalRequest, <Spec as EthSpec>::MaxWithdrawalRequestsPerPayload>,
+                Spec,
+            >::new("WithdrawalRequests")
+            .run();
+        }
+
+        #[test]
+        fn withdrawals() {
+            SszLimitHandler::<ProgressiveWithdrawals<Spec>, Spec>::new("Withdrawals").run();
+        }
     }
 }
 

@@ -45,11 +45,6 @@ pub trait Handler {
 
     fn run(&self) {
         for fork_name in ForkName::list_all() {
-            // TODO(heze): remove this skip once Heze spec test vectors are published in
-            // consensus-spec-tests.
-            if fork_name == ForkName::Heze {
-                continue;
-            }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
                 self.run_for_fork(fork_name);
             }
@@ -387,6 +382,10 @@ impl<T, E> SszStaticWithSpecHandler<T, E> {
     pub fn fulu_and_later() -> Self {
         Self::for_forks(ForkName::list_all()[6..].to_vec())
     }
+
+    pub fn gloas_and_later() -> Self {
+        Self::for_forks(ForkName::list_all()[7..].to_vec())
+    }
 }
 
 impl<T, E> Handler for SszStaticHandler<T, E>
@@ -414,6 +413,46 @@ where
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
         self.supported_forks.contains(&fork_name)
+    }
+}
+
+/// Handler for the `ssz_limit` cases of list types that have no container of their own, such as
+/// `Attestations`. The spec names these types, so the directory name is given explicitly.
+pub struct SszLimitHandler<T, E> {
+    name: &'static str,
+    _phantom: PhantomData<(T, E)>,
+}
+
+impl<T, E> SszLimitHandler<T, E> {
+    pub fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<T, E> Handler for SszLimitHandler<T, E>
+where
+    T: cases::SszStaticType + tree_hash::TreeHash + ssz::Decode,
+    E: TypeName,
+{
+    type Case = cases::SszLimit<T>;
+
+    fn config_name() -> &'static str {
+        E::name()
+    }
+
+    fn runner_name() -> &'static str {
+        "ssz_static"
+    }
+
+    fn handler_name(&self) -> String {
+        self.name.into()
+    }
+
+    fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
+        fork_name.gloas_enabled()
     }
 }
 
@@ -796,7 +835,8 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceComplianceHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        vec![]
+        // consensus-spec-tests v1.7.0-beta.6 has no Heze `fork_choice_compliance` vectors.
+        vec![ForkName::Heze]
     }
 }
 

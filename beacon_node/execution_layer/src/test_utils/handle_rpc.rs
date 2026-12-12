@@ -205,8 +205,8 @@ pub async fn handle_rpc<E: EthSpec>(
                     }
                 }
                 ForkName::Heze => {
-                    // TODO(heze): no `NewPayloadRequest::Heze` is built yet. The payload notifier
-                    // sends Heze payloads as a Gloas request, so Heze blocks use V5.
+                    // Heze keeps `engine_newPayloadV5`: the payload notifier sends Heze payloads
+                    // as a Gloas request holding the Heze execution requests.
                     if method != ENGINE_NEW_PAYLOAD_V5 {
                         return Err((
                             format!("{} called after Heze fork!", method),
@@ -812,7 +812,7 @@ pub async fn handle_rpc<E: EthSpec>(
                 match maybe_payload {
                     Some(payload) => {
                         let payload_body = ExecutionPayloadBodyV2::<E> {
-                            transactions: ProgressiveTransactions::new(
+                            transactions: ProgressiveTransactions::<E>::new(
                                 payload
                                     .transactions()
                                     .iter()

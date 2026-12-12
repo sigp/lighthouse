@@ -40,7 +40,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
             self.block.clone(),
             notify_execution_layer,
         )?;
-        let block_root = envelope.beacon_block_root;
+        let block_root = envelope.beacon_block_root();
         let slot = self.block.slot();
 
         let payload_verification_future = async move {

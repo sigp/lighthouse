@@ -3370,6 +3370,7 @@ impl BeaconNodeHttpClient {
         &self,
         slot: Slot,
         beacon_block_root: Hash256,
+        spec: &ChainSpec,
     ) -> Result<ExecutionPayloadEnvelope<E>, Error> {
         let mut path = self.eth_path(V1)?;
 
@@ -3386,7 +3387,11 @@ impl BeaconNodeHttpClient {
 
         let response_bytes = opt_response.ok_or(Error::StatusCode(StatusCode::NOT_FOUND))?;
 
-        ExecutionPayloadEnvelope::from_ssz_bytes(&response_bytes).map_err(Error::InvalidSsz)
+        ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+            &response_bytes,
+            spec.fork_name_at_slot::<E>(slot),
+        )
+        .map_err(Error::InvalidSsz)
     }
 
     /// Path for `v1/beacon/execution_payload_envelopes`
@@ -3617,13 +3622,14 @@ impl BeaconNodeHttpClient {
     pub async fn get_beacon_execution_payload_envelopes_ssz<E: EthSpec>(
         &self,
         block_id: BlockId,
+        spec: &ChainSpec,
     ) -> Result<Option<SignedExecutionPayloadEnvelope<E>>, Error> {
         let path = self.get_beacon_execution_payload_envelopes_path(block_id)?;
         let opt_response = self
             .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_beacon_blocks_ssz)
             .await?;
         match opt_response {
-            Some(bytes) => SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
+            Some(bytes) => SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes, spec)
                 .map(Some)
                 .map_err(Error::InvalidSsz),
             None => Ok(None),

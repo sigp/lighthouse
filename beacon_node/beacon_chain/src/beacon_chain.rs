@@ -5482,7 +5482,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .snapshot
                     .execution_envelope
                     .as_ref()
-                    .map(|summary| summary.execution_requests.clone())
+                    .map(|summary| summary.cloned_execution_requests())
             } else {
                 None
             };
@@ -5491,12 +5491,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None => self
                     .store
                     .get_payload_envelope_summary(&parent_block_root)?
-                    .map(|summary| summary.execution_requests)
+                    .map(|summary| summary.cloned_execution_requests())
                     .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
             };
 
-            apply_parent_execution_payload(&mut advanced_state, &execution_requests, &self.spec)
-                .map_err(Error::PrepareProposerFailed)?;
+            apply_parent_execution_payload(
+                &mut advanced_state,
+                execution_requests.to_ref(),
+                &self.spec,
+            )
+            .map_err(Error::PrepareProposerFailed)?;
         }
 
         get_expected_withdrawals(&advanced_state, &self.spec)
@@ -5943,7 +5947,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             self.op_pool.get_slashings_and_exits(&state, &self.spec);
         drop(slashings_and_exits_span);
 
-        let eth1_data = state.eth1_data().clone();
+        let eth1_data = state.eth1_data()?.clone();
 
         let deposits = vec![];
 

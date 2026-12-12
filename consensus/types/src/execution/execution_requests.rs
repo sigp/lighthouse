@@ -15,6 +15,7 @@ use crate::{
     core::{EthSpec, Hash256},
     deposit::DepositRequest,
     fork::{ForkName, ForkVersionDecode},
+    pq_registration::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
     state::BeaconStateError,
     withdrawal::WithdrawalRequest,
 };
@@ -34,9 +35,10 @@ pub type BuilderExitRequests<E> =
 ///
 /// The `Electra` variant is used from Electra through Fulu. The `Gloas` variant uses progressive
 /// lists (EIP-7688) with decoder limits, except for deposit requests which are unbounded. The
-/// builder request lists are new in Gloas (EIP-8282).
+/// builder request lists are new in Gloas (EIP-8282). The PQ registration request lists are new in
+/// Heze (EIP-8483).
 #[superstruct(
-    variants(Electra, Gloas),
+    variants(Electra, Gloas, Heze),
     variant_attributes(
         derive(
             Default,
@@ -58,10 +60,17 @@ pub type BuilderExitRequests<E> =
             arbitrary(bound = "E: EthSpec"),
         ),
     ),
-    specific_variant_attributes(Gloas(tree_hash(
-        struct_behaviour = "progressive_container",
-        active_fields(1, 1, 1, 1, 1)
-    ))),
+    specific_variant_attributes(
+        Gloas(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1)
+        )),
+        Heze(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1, 1, 1)
+        ))
+    ),
+    ref_attributes(derive(Debug, PartialEq)),
     cast_error(
         ty = "BeaconStateError",
         expr = "BeaconStateError::IncorrectStateVariant"
@@ -84,24 +93,36 @@ pub type BuilderExitRequests<E> =
 pub struct ExecutionRequests<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "deposits_electra"))]
     pub deposits: DepositRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "deposits_gloas"))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "deposits_gloas"))]
     pub deposits: ProgressiveVariableList<DepositRequest>,
     #[superstruct(only(Electra), partial_getter(rename = "withdrawals_electra"))]
     pub withdrawals: WithdrawalRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "withdrawals_gloas"))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "withdrawals_gloas"))]
     pub withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
     #[superstruct(only(Electra), partial_getter(rename = "consolidations_electra"))]
     pub consolidations: ConsolidationRequests<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "consolidations_gloas"))]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "consolidations_gloas"))]
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
-    // [New in Gloas:EIP8282] The builder request lists are only present on the Gloas variant.
-    #[superstruct(only(Gloas))]
+    // [New in Gloas:EIP8282] The builder request lists are not present on the Electra variant.
+    #[superstruct(only(Gloas, Heze))]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
-    #[superstruct(only(Gloas))]
+    #[superstruct(only(Gloas, Heze))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
+    // [New in Heze:EIP8483]
+    #[superstruct(only(Heze))]
+    pub validator_pq_registrations: ProgressiveVariableList<
+        ValidatorPqRegistrationRequest,
+        E::MaxValidatorPqRegistrationRequestsPerPayload,
+    >,
+    // [New in Heze:EIP8483]
+    #[superstruct(only(Heze))]
+    pub builder_pq_registrations: ProgressiveVariableList<
+        BuilderPqRegistrationRequest,
+        E::MaxBuilderPqRegistrationRequestsPerPayload,
+    >,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E> {
@@ -109,7 +130,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.gloas_enabled() {
+        if context.heze_enabled() {
+            ExecutionRequestsHeze::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(ExecutionRequests::Heze)
+        } else if context.gloas_enabled() {
             ExecutionRequestsGloas::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Gloas)
@@ -135,9 +160,8 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
             ForkName::Electra | ForkName::Fulu => {
                 ExecutionRequestsElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
-            ForkName::Gloas | ForkName::Heze => {
-                ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas)
-            }
+            ForkName::Gloas => ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas),
+            ForkName::Heze => ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze),
         }
     }
 }
@@ -166,12 +190,41 @@ fn execution_requests_hash(requests_list: &[Bytes]) -> Hash256 {
 }
 
 impl<E: EthSpec> ExecutionRequests<E> {
+    /// Empty requests in the type used by `fork_name`, or `None` before Electra.
+    pub fn default_for_fork(fork_name: ForkName) -> Option<Self> {
+        if fork_name.heze_enabled() {
+            Some(Self::Heze(ExecutionRequestsHeze::default()))
+        } else if fork_name.gloas_enabled() {
+            Some(Self::Gloas(ExecutionRequestsGloas::default()))
+        } else if fork_name.electra_enabled() {
+            Some(Self::Electra(ExecutionRequestsElectra::default()))
+        } else {
+            None
+        }
+    }
+
+    /// The requests in the type used by blocks of `fork_name`, for a block building on a parent
+    /// with these requests.
+    ///
+    /// [New in Heze:EIP8483] Requests from a pre-fork Gloas parent are converted to the Heze type
+    /// with empty PQ registration lists. Returns `None` if the requests can't be carried in that
+    /// fork's type.
+    pub fn into_fork(self, fork_name: ForkName) -> Option<Self> {
+        match self {
+            Self::Gloas(requests) if fork_name.heze_enabled() => Some(Self::Heze(requests.into())),
+            Self::Gloas(requests) if fork_name == ForkName::Gloas => Some(Self::Gloas(requests)),
+            Self::Heze(requests) if fork_name.heze_enabled() => Some(Self::Heze(requests)),
+            Self::Electra(_) | Self::Gloas(_) | Self::Heze(_) => None,
+        }
+    }
+
     /// Returns the encoding according to EIP-7685 to send to the execution layer over the engine
     /// api.
     pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
         match self {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
+            Self::Heze(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -182,12 +235,22 @@ impl<E: EthSpec> ExecutionRequests<E> {
 }
 
 impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
+    /// The hash tree root of the variant's container.
+    pub fn tree_hash_root(&self) -> Hash256 {
+        match self {
+            Self::Electra(requests) => tree_hash::TreeHash::tree_hash_root(*requests),
+            Self::Gloas(requests) => tree_hash::TreeHash::tree_hash_root(*requests),
+            Self::Heze(requests) => tree_hash::TreeHash::tree_hash_root(*requests),
+        }
+    }
+
     /// Returns the encoding according to EIP-7685 to send to the execution layer over the engine
     /// api.
     pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
         match self {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
+            Self::Heze(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -255,6 +318,90 @@ impl<E: EthSpec> ExecutionRequestsGloas<E> {
     }
 }
 
+impl<E: EthSpec> ExecutionRequestsHeze<E> {
+    /// EIP-7685 requests list to send to the EL over the engine API.
+    pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
+        build_execution_requests_list(vec![
+            (
+                RequestType::Deposit,
+                self.deposits.is_empty(),
+                self.deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Withdrawal,
+                self.withdrawals.is_empty(),
+                self.withdrawals.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Consolidation,
+                self.consolidations.is_empty(),
+                self.consolidations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderDeposit,
+                self.builder_deposits.is_empty(),
+                self.builder_deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderExit,
+                self.builder_exits.is_empty(),
+                self.builder_exits.as_ssz_bytes(),
+            ),
+            // [New in Heze:EIP8483]
+            (
+                RequestType::ValidatorPqRegistration,
+                self.validator_pq_registrations.is_empty(),
+                self.validator_pq_registrations.as_ssz_bytes(),
+            ),
+            // [New in Heze:EIP8483]
+            (
+                RequestType::BuilderPqRegistration,
+                self.builder_pq_registrations.is_empty(),
+                self.builder_pq_registrations.as_ssz_bytes(),
+            ),
+        ])
+    }
+}
+
+/// [New in Heze:EIP8483] A pre-fork parent's requests in the Heze type, with no PQ registration
+/// requests. Used by the proposer when building on a full parent from before the fork.
+impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
+    fn from(requests: ExecutionRequestsGloas<E>) -> Self {
+        let ExecutionRequestsGloas {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+        } = requests;
+        Self {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations: <_>::default(),
+            builder_pq_registrations: <_>::default(),
+        }
+    }
+}
+
+impl<E: EthSpec> ExecutionRequestsHeze<E> {
+    /// The requests in the Gloas type, dropping the PQ registration requests.
+    ///
+    /// [New in Heze:EIP8483] Used to verify the requests of a full parent from before the fork
+    /// against its bid, which commits to the Gloas type.
+    pub fn to_gloas(&self) -> ExecutionRequestsGloas<E> {
+        ExecutionRequestsGloas {
+            deposits: self.deposits.clone(),
+            withdrawals: self.withdrawals.clone(),
+            consolidations: self.consolidations.clone(),
+            builder_deposits: self.builder_deposits.clone(),
+            builder_exits: self.builder_exits.clone(),
+        }
+    }
+}
+
 impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloas<E> {
     type Error = ssz_types::Error;
 
@@ -279,6 +426,8 @@ pub enum RequestType {
     Consolidation,
     BuilderDeposit,
     BuilderExit,
+    ValidatorPqRegistration,
+    BuilderPqRegistration,
 }
 
 impl RequestType {
@@ -289,6 +438,8 @@ impl RequestType {
             2 => Some(Self::Consolidation),
             3 => Some(Self::BuilderDeposit),
             4 => Some(Self::BuilderExit),
+            5 => Some(Self::ValidatorPqRegistration),
+            6 => Some(Self::BuilderPqRegistration),
             _ => None,
         }
     }
@@ -299,6 +450,8 @@ impl RequestType {
             Self::Consolidation => 2,
             Self::BuilderDeposit => 3,
             Self::BuilderExit => 4,
+            Self::ValidatorPqRegistration => 5,
+            Self::BuilderPqRegistration => 6,
         }
     }
 }
@@ -317,4 +470,12 @@ mod gloas_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(ExecutionRequestsGloas<Spec>);
+}
+
+#[cfg(test)]
+mod heze_tests {
+    use super::*;
+    use crate::Spec;
+
+    ssz_and_tree_hash_tests!(ExecutionRequestsHeze<Spec>);
 }

@@ -1373,7 +1373,11 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
+            execution_requests_root: ExecutionRequests::<E>::default_for_fork(
+                self.spec.fork_name_at_slot::<E>(slot),
+            )
+            .expect("bids are post-Gloas")
+            .tree_hash_root(),
         };
 
         let builder_pubkey = state
@@ -1433,13 +1437,16 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let envelope = ExecutionPayloadEnvelope {
+        let fork_name = post_state.fork_name_unchecked();
+        let envelope = ExecutionPayloadEnvelope::from_parts(
             payload,
-            execution_requests: ExecutionRequestsGloas::default(),
-            builder_index: bid.builder_index,
-            beacon_block_root: block.canonical_root(),
-            parent_beacon_block_root: post_state.latest_block_header().parent_root,
-        };
+            ExecutionRequests::default_for_fork(fork_name)
+                .expect("Gloas state should have execution requests"),
+            bid.builder_index,
+            block.canonical_root(),
+            post_state.latest_block_header().parent_root,
+        )
+        .expect("Gloas state should have an envelope");
 
         let builder_pubkey = post_state
             .get_builder(bid.builder_index)
@@ -1815,7 +1822,7 @@ where
             state_root: Hash256::zero(),
             body: BeaconBlockBodyBellatrix {
                 randao_reveal,
-                eth1_data: state.eth1_data().clone(),
+                eth1_data: state.eth1_data().unwrap().clone(),
                 graffiti: Graffiti::default(),
                 proposer_slashings: VariableList::empty(),
                 attester_slashings: VariableList::empty(),
@@ -3272,9 +3279,9 @@ where
         let deposit_data_list = VariableList::<_, U4294967296>::try_from(leaves.clone()).unwrap();
 
         // Setting the deposit_root to be the tree_hash_root of the VarList
-        state.eth1_data_mut().deposit_root = deposit_data_list.tree_hash_root();
-        state.eth1_data_mut().deposit_count = num_deposits as u64;
-        *state.eth1_deposit_index_mut() = 0;
+        state.eth1_data_mut().unwrap().deposit_root = deposit_data_list.tree_hash_root();
+        state.eth1_data_mut().unwrap().deposit_count = num_deposits as u64;
+        *state.eth1_deposit_index_mut().unwrap() = 0;
 
         // Building the merkle tree used for generating proofs
         let tree = MerkleTree::create(&leaves[..], self.spec.deposit_contract_tree_depth as usize);
@@ -3416,7 +3423,7 @@ where
             slot = %signed_envelope.slot(),
             "Processing execution payload envelope"
         );
-        let payload_block_hash = signed_envelope.message.payload.block_hash;
+        let payload_block_hash = signed_envelope.message.payload().block_hash;
 
         state_processing::envelope_processing::verify_execution_payload_envelope(
             state,
@@ -3449,10 +3456,10 @@ where
             .collect();
 
         let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &signed_envelope.message.payload,
+            execution_payload: signed_envelope.message.payload(),
             versioned_hashes,
             parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &signed_envelope.message.execution_requests,
+            execution_requests: signed_envelope.message.execution_requests(),
         });
 
         self.chain

@@ -53,6 +53,8 @@ pub(crate) use chain_spec::{
 pub type Hash256 = alloy_primitives::B256;
 pub type Uint256 = alloy_primitives::U256;
 pub type Hash64 = alloy_primitives::B64;
+pub type Bytes36 = alloy_primitives::FixedBytes<36>;
+pub type Bytes72 = alloy_primitives::FixedBytes<72>;
 pub type Address = alloy_primitives::Address;
 pub type VersionedHash = Hash256;
 pub type MerkleProof = Vec<Hash256>;

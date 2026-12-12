@@ -914,7 +914,8 @@ impl HttpJsonRpc {
             ),
             new_payload_request_gloas.versioned_hashes,
             new_payload_request_gloas.parent_beacon_block_root,
-            types::ExecutionRequestsRef::Gloas(new_payload_request_gloas.execution_requests)
+            new_payload_request_gloas
+                .execution_requests
                 .get_execution_requests_list(),
         ]);
 
@@ -1080,9 +1081,7 @@ impl HttpJsonRpc {
         let params = json!([JsonPayloadIdRequest::from(payload_id)]);
 
         match fork_name {
-            // TODO(heze): deliberately reusing the Gloas response containers while the Heze
-            // payload is identical to the Gloas one. Switch to the Heze types if it diverges
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas => {
                 let response: JsonGetPayloadResponseGloas<E> = self
                     .rpc_request(
                         ENGINE_GET_PAYLOAD_V6,
@@ -1091,6 +1090,20 @@ impl HttpJsonRpc {
                     )
                     .await?;
                 JsonGetPayloadResponse::Gloas(response)
+                    .try_into()
+                    .map_err(Error::BadResponse)
+            }
+            // [Modified in Heze:EIP8483] the execution requests include the PQ registration
+            // request types.
+            ForkName::Heze => {
+                let response: JsonGetPayloadResponseHeze<E> = self
+                    .rpc_request(
+                        ENGINE_GET_PAYLOAD_V6,
+                        params,
+                        ENGINE_GET_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+                    )
+                    .await?;
+                JsonGetPayloadResponse::Heze(response)
                     .try_into()
                     .map_err(Error::BadResponse)
             }
@@ -1436,8 +1449,9 @@ impl HttpJsonRpc {
                     Err(Error::RequiredMethodUnsupported("engine_newPayloadV5"))
                 }
             }
-            // TODO(heze): nothing builds `NewPayloadRequest::Heze` yet. The payload notifier
-            // sends Heze payloads as a Gloas request over `engine_newPayloadV5`.
+            // Nothing builds `NewPayloadRequest::Heze`: the Heze envelope carries a Gloas payload,
+            // so the payload notifier sends a Gloas request holding the Heze execution requests
+            // over `engine_newPayloadV5`.
             NewPayloadRequest::Heze(_) => Err(Error::UnsupportedForkVariant(
                 "newPayload not implemented for Heze".to_string(),
             )),

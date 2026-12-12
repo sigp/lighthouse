@@ -1780,7 +1780,7 @@ async fn proposer_shuffling_changing_with_lookahead() {
     // XXX: This is a really nasty way to do this, but we need better test facilities in
     // MockExecutionLayer to address this.
     let deposit_request: DepositRequest = DepositRequest {
-        index: pre_deposit_state.eth1_deposit_index(),
+        index: pre_deposit_state.eth1_deposit_index().unwrap(),
         pubkey: validator_to_topup.pubkey,
         withdrawal_credentials: validator_to_topup.withdrawal_credentials,
         amount: 63_000_000_000,
@@ -2168,20 +2168,61 @@ async fn heze_block_production_across_boundary() {
     let harness = TestHarness::builder(E::default())
         .spec(spec.into())
         .keypairs(validators_keypairs)
+        .with_genesis_state_builder(|builder| {
+            builder
+                .set_alternating_eth1_withdrawal_credentials()
+                .set_deposit_requests_start_index(LOW_VALIDATOR_COUNT as u64)
+        })
         .fresh_disk_store(store)
         .mock_execution_layer()
         .build();
     let all_validators = harness.get_all_validators();
 
-    // Build through the first Heze epoch, ending at the first slot of the next epoch
-    let last_slot = (heze_fork_epoch + 1).start_slot(E::slots_per_epoch());
-    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    // Stop in Gloas to check the pre-fork deposit indices.
+    let pre_heze_slot = heze_fork_epoch.start_slot(E::slots_per_epoch()) - 1;
+    let pre_heze_slots: Vec<Slot> = (1..=pre_heze_slot.as_u64()).map(Into::into).collect();
     let state = harness.get_current_state();
+    let (_, _, _, pre_heze_state) = harness
+        .add_attested_blocks_at_slots(state, &pre_heze_slots, &all_validators)
+        .await;
+    assert!(matches!(pre_heze_state, BeaconState::Gloas(_)));
+    assert_eq!(
+        pre_heze_state.eth1_deposit_index().unwrap(),
+        pre_heze_state.deposit_requests_start_index().unwrap()
+    );
+
+    // Build through the first Heze epoch, ending at the first slot of the next epoch.
+    let last_slot = (heze_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let slots: Vec<Slot> = ((pre_heze_slot.as_u64() + 1)..=last_slot.as_u64())
+        .map(Into::into)
+        .collect();
     let (_, _, head_block_root, head_state) = harness
-        .add_attested_blocks_at_slots(state, &slots, &all_validators)
+        .add_attested_blocks_at_slots(pre_heze_state, &slots, &all_validators)
         .await;
 
     assert_eq!(head_state.current_epoch(), heze_fork_epoch + 1);
+    let state_json = serde_json::to_value(&head_state).unwrap();
+    for field in [
+        "eth1_data",
+        "eth1_data_votes",
+        "eth1_deposit_index",
+        "deposit_requests_start_index",
+    ] {
+        assert!(
+            state_json.get(field).is_none(),
+            "Heze state contains {field}"
+        );
+    }
+    assert_eq!(head_state.get_beacon_state_leaves().len(), 44);
+    let mut active_fields = [0u8; 32];
+    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0xff]);
+    assert_eq!(
+        head_state
+            .compute_current_sync_committee_proof()
+            .unwrap()
+            .last(),
+        Some(&Hash256::from(active_fields))
+    );
 
     let head_block_root: Hash256 = head_block_root.into();
     let head_block = harness
@@ -2869,7 +2910,7 @@ async fn gloas_payload_database_invariants() {
         assert!(
             !child_contents
                 .0
-                .is_parent_block_full(envelope.message.payload.block_hash)
+                .is_parent_block_full(envelope.message.payload().block_hash)
         );
         let child_root = child_contents.0.canonical_root();
         let child_state_root = child_contents.0.state_root();
@@ -6106,7 +6147,7 @@ async fn payload_envelope_storage_body_encoding() {
     for payload in [
         ExecutionPayloadGloas::default(),
         ExecutionPayloadGloas {
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<E>::new(vec![
                 ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                 ProgressiveVariableList::new(vec![0x03]).unwrap(),
             ])
@@ -6123,13 +6164,13 @@ async fn payload_envelope_storage_body_encoding() {
         },
     ] {
         let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+            message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
-            },
+            }),
             signature: Signature::empty(),
         };
         store.put_payload_envelope(&block_root, &envelope).unwrap();
@@ -6138,7 +6179,7 @@ async fn payload_envelope_storage_body_encoding() {
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            Some(ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            Some(ExecutionPayloadBody::from(envelope.message.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store.get_signed_payload_envelope(&block_root).unwrap(),
@@ -6150,10 +6191,14 @@ async fn payload_envelope_storage_body_encoding() {
 #[tokio::test]
 async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let store = get_store_generic(
+        &db_path,
+        StoreConfig::default(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
+    );
     let block_root = Hash256::repeat_byte(0x11);
     let envelope = SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash: ExecutionBlockHash::repeat_byte(0x22),
                 ..Default::default()
@@ -6162,7 +6207,7 @@ async fn payload_envelope_schema_v31_migration() {
             builder_index: 42,
             beacon_block_root: block_root,
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
-        },
+        }),
         signature: Signature::empty(),
     };
 
@@ -6255,7 +6300,7 @@ async fn payload_envelope_schema_v31_migration_discards_finalized_empty_envelope
             assert_eq!(
                 child_contents
                     .0
-                    .is_parent_block_full(parent_envelope.message.payload.block_hash),
+                    .is_parent_block_full(parent_envelope.message.payload().block_hash),
                 parent_payload_status == PayloadStatus::Full
             );
             rig.process_block(child_slot, child_root, child_contents)
@@ -6329,17 +6374,17 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             prune_payloads,
             ..StoreConfig::default()
         },
-        test_spec::<E>(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
     );
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
     let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
-                transactions: ProgressiveTransactions::new(vec![
+                transactions: ProgressiveTransactions::<E>::new(vec![
                     ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                     ProgressiveVariableList::new(vec![0x03]).unwrap(),
                 ])
@@ -6358,7 +6403,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             builder_index: 42,
             beacon_block_root: Hash256::from_low_u64_be(slot + 1),
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
-        },
+        }),
         signature: Signature::empty(),
     });
 
@@ -6367,7 +6412,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             .hot_db
             .put_bytes(
                 DBColumn::PayloadBody,
-                envelope.message.beacon_block_root.as_slice(),
+                envelope.message.beacon_block_root().as_slice(),
                 &envelope.as_ssz_bytes(),
             )
             .unwrap();
@@ -6377,7 +6422,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
         .expect("schema upgrade to v31 should succeed");
 
     for envelope in envelopes {
-        let block_root = envelope.message.beacon_block_root;
+        let block_root = envelope.message.beacon_block_root();
         let summary = store
             .get_payload_envelope_summary(&block_root)
             .unwrap()
@@ -6393,7 +6438,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
             retain_body
-                .then(|| ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+                .then(|| ExecutionPayloadBody::from(envelope.message.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store

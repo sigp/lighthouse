@@ -329,9 +329,10 @@ impl TestContext {
         block_root: Hash256,
         builder_exit: BuilderExitRequest,
     ) {
-        let mut envelope = ExecutionPayloadEnvelope::<E>::empty();
+        let mut envelope = ExecutionPayloadEnvelope::<E>::empty(types::ForkName::Gloas).unwrap();
         envelope
-            .execution_requests
+            .execution_requests_gloas_mut()
+            .unwrap()
             .builder_exits
             .push(builder_exit)
             .unwrap();

@@ -49,8 +49,8 @@ use types::builder::BuilderBid;
 use types::execution::BlockProductionVersion;
 use types::kzg_ext::{KzgCommitments, ProgressiveKzgCommitments};
 use types::{
-    AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, KzgProofs, SignedBlindedBeaconBlock,
+    AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra, KzgProofs,
+    SignedBlindedBeaconBlock,
 };
 use types::{
     BeaconStateError, BlindedPayload, ChainSpec, ColumnIndex, Epoch, ExecutionPayloadGloas,
@@ -208,7 +208,8 @@ pub struct BlockProposalContentsGloas<E: EthSpec> {
     pub payload_value: Uint256,
     pub blob_kzg_commitments: ProgressiveKzgCommitments<E>,
     pub blobs_and_proofs: (BlobsList<E>, KzgProofs<E>),
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    /// [Modified in Heze:EIP8483] the requests have the type of the payload's fork.
+    pub execution_requests: ExecutionRequests<E>,
     pub should_override_builder: bool,
 }
 
@@ -225,7 +226,25 @@ impl<E: EthSpec> TryFrom<GetPayloadResponseGloas<E>> for BlockProposalContentsGl
                 response.blobs_bundle.commitments.into(),
             )?,
             blobs_and_proofs: (response.blobs_bundle.blobs, response.blobs_bundle.proofs),
-            execution_requests: response.requests,
+            execution_requests: ExecutionRequests::Gloas(response.requests),
+            should_override_builder: response.should_override_builder,
+        })
+    }
+}
+
+impl<E: EthSpec> TryFrom<GetPayloadResponseHeze<E>> for BlockProposalContentsGloas<E> {
+    type Error = ssz_types::Error;
+
+    /// The Heze payload has the same fields as the Gloas one, which the envelope carries.
+    fn try_from(response: GetPayloadResponseHeze<E>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            payload: response.execution_payload.into(),
+            payload_value: response.block_value,
+            blob_kzg_commitments: ProgressiveKzgCommitments::<E>::new(
+                response.blobs_bundle.commitments.into(),
+            )?,
+            blobs_and_proofs: (response.blobs_bundle.blobs, response.blobs_bundle.proofs),
+            execution_requests: ExecutionRequests::Heze(response.requests),
             should_override_builder: response.should_override_builder,
         })
     }
@@ -293,7 +312,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> TryFrom<GetPayloadResponse<E>>
                 // Gloas payloads are handled via `BlockProposalContentsGloas`, not this path.
                 requests: match maybe_requests {
                     Some(ExecutionRequests::Electra(requests)) => Some(requests),
-                    Some(ExecutionRequests::Gloas(_)) => {
+                    Some(ExecutionRequests::Gloas(_) | ExecutionRequests::Heze(_)) => {
                         return Err(Error::InvalidPayloadConversion);
                     }
                     None => None,
@@ -945,11 +964,15 @@ impl<E: EthSpec> ExecutionLayer<E> {
                 "get_payload_gloas should never return a blinded payload".to_owned(),
             ));
         };
-        let GetPayloadResponse::Gloas(payload_response) = payload_response else {
-            return Err(Error::Unexpected(
-                "get_payload_gloas should always return a gloas `GetPayloadResponse` variant"
-                    .to_owned(),
-            ));
+        let contents = match payload_response {
+            GetPayloadResponse::Gloas(payload_response) => payload_response.try_into()?,
+            GetPayloadResponse::Heze(payload_response) => payload_response.try_into()?,
+            _ => {
+                return Err(Error::Unexpected(
+                    "get_payload_gloas should always return a Gloas or Heze `GetPayloadResponse`"
+                        .to_owned(),
+                ));
+            }
         };
         metrics::inc_counter_vec(
             &metrics::EXECUTION_LAYER_GET_PAYLOAD_OUTCOME,
@@ -960,7 +983,7 @@ impl<E: EthSpec> ExecutionLayer<E> {
             &[metrics::LOCAL],
         );
 
-        Ok(payload_response.try_into()?)
+        Ok(contents)
     }
 
     /// Maps to the `engine_getPayload` JSON-RPC call.
@@ -2120,7 +2143,7 @@ mod test {
         let payload = ExecutionPayloadGloas {
             block_hash,
             block_number,
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<Spec>::new(vec![
                 ssz_types::ProgressiveVariableList::new(vec![0x01, 0x02, 0x03]).unwrap(),
             ])
             .unwrap(),

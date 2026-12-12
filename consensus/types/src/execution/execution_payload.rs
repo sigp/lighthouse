@@ -23,7 +23,8 @@ pub type Transactions<E> = VariableList<
 >;
 
 /// Progressive transactions list \[Modified in Gloas:EIP7688\].
-pub type ProgressiveTransactions = ProgressiveVariableList<ProgressiveVariableList<u8>>;
+pub type ProgressiveTransactions<E> =
+    ProgressiveVariableList<ProgressiveVariableList<u8>, <E as EthSpec>::MaxTransactionsPerPayload>;
 
 /// Progressive withdrawals list \[Modified in Gloas:EIP7688\].
 pub type ProgressiveWithdrawals<E> =
@@ -36,7 +37,7 @@ pub type BlockAccessList = ProgressiveVariableList<u8>;
 #[derive(Debug)]
 pub enum TransactionsRef<'a, E: EthSpec> {
     Bounded(&'a Transactions<E>),
-    Progressive(&'a ProgressiveTransactions),
+    Progressive(&'a ProgressiveTransactions<E>),
 }
 
 impl<E: EthSpec> Clone for TransactionsRef<'_, E> {
@@ -74,8 +75,8 @@ impl<'a, E: EthSpec> From<&'a Transactions<E>> for TransactionsRef<'a, E> {
     }
 }
 
-impl<'a, E: EthSpec> From<&'a ProgressiveTransactions> for TransactionsRef<'a, E> {
-    fn from(transactions: &'a ProgressiveTransactions) -> Self {
+impl<'a, E: EthSpec> From<&'a ProgressiveTransactions<E>> for TransactionsRef<'a, E> {
+    fn from(transactions: &'a ProgressiveTransactions<E>) -> Self {
         Self::Progressive(transactions)
     }
 }
@@ -201,7 +202,7 @@ pub struct ExecutionPayload<E: EthSpec> {
     pub transactions: Transactions<E>,
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "transactions_progressive"))]
-    pub transactions: ProgressiveTransactions,
+    pub transactions: ProgressiveTransactions<E>,
     #[superstruct(
         only(Capella, Deneb, Electra, Fulu),
         partial_getter(rename = "withdrawals_bounded")
@@ -221,6 +222,55 @@ pub struct ExecutionPayload<E: EthSpec> {
     pub block_access_list: BlockAccessList,
     #[superstruct(only(Gloas, Heze), partial_getter(copy))]
     pub slot_number: Slot,
+}
+
+/// The Heze payload has the same fields as the Gloas payload, which the Heze execution payload
+/// envelope carries.
+impl<E: EthSpec> From<ExecutionPayloadHeze<E>> for ExecutionPayloadGloas<E> {
+    fn from(payload: ExecutionPayloadHeze<E>) -> Self {
+        let ExecutionPayloadHeze {
+            parent_hash,
+            fee_recipient,
+            state_root,
+            receipts_root,
+            logs_bloom,
+            prev_randao,
+            block_number,
+            gas_limit,
+            gas_used,
+            timestamp,
+            extra_data,
+            base_fee_per_gas,
+            block_hash,
+            transactions,
+            withdrawals,
+            blob_gas_used,
+            excess_blob_gas,
+            block_access_list,
+            slot_number,
+        } = payload;
+        Self {
+            parent_hash,
+            fee_recipient,
+            state_root,
+            receipts_root,
+            logs_bloom,
+            prev_randao,
+            block_number,
+            gas_limit,
+            gas_used,
+            timestamp,
+            extra_data,
+            base_fee_per_gas,
+            block_hash,
+            transactions,
+            withdrawals,
+            blob_gas_used,
+            excess_blob_gas,
+            block_access_list,
+            slot_number,
+        }
+    }
 }
 
 impl<'a, E: EthSpec> ExecutionPayloadRef<'a, E> {

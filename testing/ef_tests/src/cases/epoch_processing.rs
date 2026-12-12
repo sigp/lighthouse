@@ -415,6 +415,11 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
             return false;
         }
 
+        // [Removed in Heze:EIP8015] the eth1 data votes are removed.
+        if fork_name.heze_enabled() && T::name() == "eth1_data_reset" {
+            return false;
+        }
+
         if !fork_name.electra_enabled()
             && (T::name() == "pending_consolidations" || T::name() == "pending_deposits")
         {
