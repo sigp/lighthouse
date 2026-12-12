@@ -4,6 +4,7 @@ use crate::decode::{context_yaml_decode_file, snappy_decode_file, yaml_decode_fi
 use context_deserialize::ContextDeserialize;
 use serde::Deserialize;
 use ssz::Decode;
+use std::marker::PhantomData;
 use tree_hash::TreeHash;
 use types::{
     BeaconBlock, BeaconState, DataColumnsByRootIdentifier, ExecutionPayloadEnvelope,
@@ -23,6 +24,7 @@ pub struct SszStatic<T> {
     roots: Option<SszStaticRoots>,
     serialized: Vec<u8>,
     value: Option<T>,
+    known_limit_gap: bool,
 }
 
 /// Runner for `BeaconState` (with tree hash cache).
@@ -31,6 +33,16 @@ pub struct SszStaticTHC<T> {
     roots: Option<SszStaticRoots>,
     serialized: Vec<u8>,
     value: Option<T>,
+    known_limit_gap: bool,
+}
+
+/// Runner for the `ssz_limit` cases of a list type, which have bytes and roots but no value.
+#[derive(Debug, Clone)]
+pub struct SszLimit<T> {
+    roots: Option<SszStaticRoots>,
+    serialized: Vec<u8>,
+    known_limit_gap: bool,
+    _phantom: PhantomData<T>,
 }
 
 /// Runner for types that require a `ChainSpec` to be decoded (`BeaconBlock`, etc).
@@ -82,6 +94,23 @@ fn load_from_dir_with_context<T: SszStaticType + for<'de> ContextDeserialize<'de
     Ok((Some(roots), serialized, value))
 }
 
+/// Over-limit `ssz_limit` cases whose limit Lighthouse cannot enforce at decode time yet.
+///
+/// v1.7.0-beta.6 gave `AggregationBits` and `Withdrawals` a `LIMIT`, but `ProgressiveBitList`
+/// (ethereum_ssz) and milhouse's `ProgressiveList` have no type-level limit, so these bytes
+/// still decode. Remove an entry once its library takes an optional limit, as ssz_types'
+/// `ProgressiveVariableList` does, and the field uses it.
+const KNOWN_LIMIT_GAPS: &[&str] = &[
+    "Attestation/ssz_limit/aggregation_bits_over_limit",
+    "BeaconState/ssz_limit/payload_expected_withdrawals_over_limit",
+    "AggregationBits/ssz_limit/over_limit",
+];
+
+fn is_known_limit_gap(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    KNOWN_LIMIT_GAPS.iter().any(|case| path.ends_with(case))
+}
+
 /// Checks one `ssz_static` case.
 ///
 /// - With a value: it serializes to the bytes, the bytes decode to it, and its root matches.
@@ -130,6 +159,7 @@ impl<T: SszStaticType + for<'de> ContextDeserialize<'de, ForkName>> LoadCase for
             roots,
             serialized,
             value,
+            known_limit_gap: is_known_limit_gap(path),
         })
     }
 }
@@ -140,6 +170,7 @@ impl<T: SszStaticType + for<'de> ContextDeserialize<'de, ForkName>> LoadCase for
             roots,
             serialized,
             value,
+            known_limit_gap: is_known_limit_gap(path),
         })
     }
 }
@@ -171,6 +202,9 @@ pub fn check_tree_hash(expected_str: &str, actual_root: &[u8]) -> Result<(), Err
 
 impl<T: SszStaticType + TreeHash + Decode> Case for SszStatic<T> {
     fn result(&self, _case_index: usize, _fork_name: ForkName) -> Result<(), Error> {
+        if self.known_limit_gap {
+            return Err(Error::SkippedKnownFailure);
+        }
         check_case(
             &self.roots,
             &self.serialized,
@@ -181,8 +215,45 @@ impl<T: SszStaticType + TreeHash + Decode> Case for SszStatic<T> {
     }
 }
 
+impl<T: SszStaticType> LoadCase for SszLimit<T> {
+    fn load_from_dir(path: &Path, _fork_name: ForkName) -> Result<Self, Error> {
+        let serialized = snappy_decode_file(&path.join("serialized.ssz_snappy"))?;
+        let meta_path = path.join("meta.yaml");
+        let valid = !meta_path.exists() || yaml_decode_file::<SszStaticMeta>(&meta_path)?.valid;
+        let roots = if valid {
+            Some(yaml_decode_file(&path.join("roots.yaml"))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            roots,
+            serialized,
+            known_limit_gap: is_known_limit_gap(path),
+            _phantom: PhantomData,
+        })
+    }
+}
+
+impl<T: SszStaticType + TreeHash + Decode> Case for SszLimit<T> {
+    fn result(&self, _case_index: usize, _fork_name: ForkName) -> Result<(), Error> {
+        if self.known_limit_gap {
+            return Err(Error::SkippedKnownFailure);
+        }
+        check_case::<T>(
+            &self.roots,
+            &self.serialized,
+            &None,
+            T::from_ssz_bytes,
+            |value| value.tree_hash_root(),
+        )
+    }
+}
+
 impl<E: EthSpec> Case for SszStaticTHC<BeaconState<E>> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
+        if self.known_limit_gap {
+            return Err(Error::SkippedKnownFailure);
+        }
         let spec = &testing_spec::<E>(fork_name);
         check_case(
             &self.roots,

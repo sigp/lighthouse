@@ -6147,7 +6147,7 @@ async fn payload_envelope_storage_body_encoding() {
     for payload in [
         ExecutionPayloadGloas::default(),
         ExecutionPayloadGloas {
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<E>::new(vec![
                 ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                 ProgressiveVariableList::new(vec![0x03]).unwrap(),
             ])
@@ -6191,7 +6191,11 @@ async fn payload_envelope_storage_body_encoding() {
 #[tokio::test]
 async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let store = get_store_generic(
+        &db_path,
+        StoreConfig::default(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
+    );
     let block_root = Hash256::repeat_byte(0x11);
     let envelope = SignedExecutionPayloadEnvelope {
         message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
@@ -6370,7 +6374,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             prune_payloads,
             ..StoreConfig::default()
         },
-        test_spec::<E>(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
     );
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
@@ -6380,7 +6384,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
-                transactions: ProgressiveTransactions::new(vec![
+                transactions: ProgressiveTransactions::<E>::new(vec![
                     ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                     ProgressiveVariableList::new(vec![0x03]).unwrap(),
                 ])

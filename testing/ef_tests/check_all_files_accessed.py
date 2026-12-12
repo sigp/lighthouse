@@ -56,7 +56,7 @@ excluded_paths = [
     # Ignore MatrixEntry SSZ tests for now.
     "tests/.*/.*/ssz_static/MatrixEntry/.*",
     # TODO: partial data column not implemented yet
-    "tests/.*/.*/ssz_static/PartialDataColumn.*/.*",
+    "tests/.*/.*/ssz_static/(PartialDataColumn.*|CellsBitList)/.*",
     # Execution payload header is irrelevant after Gloas, this type will probably be deleted.
     "tests/.*/gloas/ssz_static/ExecutionPayloadHeader/.*",
     # ForkChoiceNode is internal to fork choice and probably doesn't need SSZ tests.

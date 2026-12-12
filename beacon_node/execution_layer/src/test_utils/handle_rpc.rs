@@ -812,7 +812,7 @@ pub async fn handle_rpc<E: EthSpec>(
                 match maybe_payload {
                     Some(payload) => {
                         let payload_body = ExecutionPayloadBodyV2::<E> {
-                            transactions: ProgressiveTransactions::new(
+                            transactions: ProgressiveTransactions::<E>::new(
                                 payload
                                     .transactions()
                                     .iter()

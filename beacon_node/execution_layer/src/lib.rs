@@ -2143,7 +2143,7 @@ mod test {
         let payload = ExecutionPayloadGloas {
             block_hash,
             block_number,
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<Spec>::new(vec![
                 ssz_types::ProgressiveVariableList::new(vec![0x01, 0x02, 0x03]).unwrap(),
             ])
             .unwrap(),
