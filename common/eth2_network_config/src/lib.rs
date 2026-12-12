@@ -463,12 +463,19 @@ async fn get_state_bytes(timeout: Duration, url: Url, client: Client) -> Result<
         .await
 }
 
-/// Parses the `url` and joins the necessary state download path.
+/// Appends the genesis state endpoint to the base URL's path.
 fn parse_state_download_url(url: &str) -> Result<Url, String> {
-    Url::parse(url)
-        .map_err(|e| format!("Invalid genesis state URL: {:?}", e))?
-        .join("eth/v2/debug/beacon/states/genesis")
-        .map_err(|e| format!("Failed to append genesis state path to URL: {:?}", e))
+    let mut url = Url::parse(url).map_err(|e| format!("Invalid genesis state URL: {:?}", e))?;
+    url.path_segments_mut()
+        .map_err(|()| "Failed to append genesis state path to URL: not a base URL".to_string())?
+        .pop_if_empty()
+        .extend(["eth", "v2", "debug", "beacon", "states", "genesis"]);
+
+    // Drop the base URL's query and fragment, as a relative URL join would.
+    url.set_query(None);
+    url.set_fragment(None);
+
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -553,6 +560,31 @@ mod tests {
             }
 
             assert_eq!(config.config.config_name, Some(net.config_dir.to_string()));
+        }
+    }
+
+    #[test]
+    fn genesis_state_download_url_preserves_base_path() {
+        for (base_url, expected_url) in [
+            (
+                "https://example.com",
+                "https://example.com/eth/v2/debug/beacon/states/genesis",
+            ),
+            (
+                "https://example.com/proxy/hoodi",
+                "https://example.com/proxy/hoodi/eth/v2/debug/beacon/states/genesis",
+            ),
+            (
+                "https://example.com/proxy/hoodi/",
+                "https://example.com/proxy/hoodi/eth/v2/debug/beacon/states/genesis",
+            ),
+            (
+                "https://example.com/proxy%2Fhoodi?query=value#fragment",
+                "https://example.com/proxy%2Fhoodi/eth/v2/debug/beacon/states/genesis",
+            ),
+        ] {
+            let url = parse_state_download_url(base_url).unwrap();
+            assert_eq!(url.as_str(), expected_url, "base URL: {base_url}");
         }
     }
 
