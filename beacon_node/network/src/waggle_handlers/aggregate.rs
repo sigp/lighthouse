@@ -2188,6 +2188,13 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     *requested = None;
                 }
             }
+            // Do not leave unsent requests for those indices at the banned
+            // peer when reassigning them without waiting for a timeout.
+            if aggregate.qualified()
+                && let Some(sender) = self.peers.get(&peer_id).and_then(Peer::sender)
+            {
+                aggregate.retire_expired_bitmap(peer_id, sender, &ProofChunkBitmap::<E>::new());
+            }
             aggregate.requests_pending = true;
             self.requests_pending = true;
         };
@@ -2603,14 +2610,28 @@ impl<E: EthSpec> Aggregate<E> {
         }
         let announcement = self.announcement(have);
         let chunks = &self.chunks;
-        let first_accelerated_peer = request.is_some()
-            && self.accelerating()
+        let guard = self
+            .cover
+            .as_ref()
+            .filter(|_| request.is_some() && self.accelerating());
+        let first_accelerated_peer = guard.is_some()
             && self
                 .peers
                 .get(&peer_id)
                 .is_some_and(|peer| !peer.accelerated_request_admitted);
         let requests = self.reception.as_mut().and_then(|r| r.requests());
         let update = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
+            // A revocation or cutoff may occur while waiting for the writer's
+            // metadata lock. Check at admission and preserve any older observation.
+            if let Some(reason) = guard.and_then(|cover| cover.expired(Instant::now())) {
+                let observation = requests.and_then(|requests| {
+                    let old = ProofChunkMetadata::<E>::from_ssz_bytes(unsent.as_deref()?).ok()?;
+                    requests
+                        .frame(piece_bits(old.request.iter()))
+                        .map(|frame| WapFlush::Request(frame).boxed())
+                });
+                return (Err(reason), observation);
+            }
             let (metadata, final_request) = Self::replacing_metadata(
                 chunks,
                 peer_id,
@@ -2637,11 +2658,15 @@ impl<E: EthSpec> Aggregate<E> {
                     .frame(piece_bits(final_request.iter()))
                     .map(|frame| WapFlush::Request(frame).boxed())
             });
-            (added_bytes, observation)
+            (Ok(added_bytes), observation)
         });
 
         match update {
-            Ok(added_bytes) => {
+            Ok(Err(reason)) => {
+                self.end_cover(reason);
+                None
+            }
+            Ok(Ok(added_bytes)) => {
                 let peer = self.peers.entry(peer_id).or_default();
                 peer.announced = Some(have.clone());
                 peer.accelerated_request_admitted |= first_accelerated_peer;
@@ -3119,15 +3144,9 @@ impl<E: EthSpec> Aggregate<E> {
                         if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests()) {
                             requests.expired(index);
                         }
-                        // A previous accelerated request may still be waiting on the
-                        // stream after the duty has ended and native credits resume.
-                        if parallel
-                            || (self.cover.is_some()
-                                && self
-                                    .peers
-                                    .get(peer)
-                                    .is_some_and(|p| p.accelerated_request_admitted))
-                        {
+                        // An expired index can still be queued. Retire it before
+                        // reassigning credit, even for the one-credit control.
+                        if self.qualified() {
                             expired_peers.push(*peer);
                         }
                     }
@@ -4676,6 +4695,7 @@ mod tests {
             trace: None,
             deadline: Duration::from_secs(2),
             claimed: Default::default(),
+            stopped: Default::default(),
         }
     }
 
@@ -4830,20 +4850,14 @@ mod tests {
             let mut now = ag.tracked_since;
             ag.request_missing_chunks(&mut peers, now);
             assert_eq!(indices(&Aggregate::requested_from(&ag.chunks, a)), first);
-            // Leave A's first request queued in treatment. The unchanged native
-            // control does not prune timed-out frames at the experiment hook.
-            if strategy == wap::Strategy::Baseline {
-                assert_eq!(requested_chunks(&a_rx), first);
-            }
+            // Leave A's first request queued for every arm. Even the single-credit
+            // control must not resurrect it while assigning those indices to B.
             announced(&mut ag, a, &(1..=2 * cap).collect::<Vec<_>>());
             announced(&mut ag, b, &first);
             now += ag.request_timeout();
             ag.request_missing_chunks(&mut peers, now);
             assert_eq!(requested_chunks(&a_rx), second);
             assert_eq!(requested_chunks(&b_rx), first);
-            if strategy == wap::Strategy::Baseline {
-                continue;
-            }
             // After cutoff live requests stay in flight until expiry. Reuse just
             // one credit even if neither metadata frame has been written.
             now += ag.request_timeout();
@@ -4854,6 +4868,75 @@ mod tests {
             assert_eq!(requested_chunks(&a_rx).len(), 1);
             assert_eq!(requested_chunks(&b_rx).len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn covering_rechecks_cutoff_and_revocation_at_metadata_admission() {
+        for cutoff in [false, true] {
+            let test = TestAggregate::default();
+            let mut ag = test.held(&[0]);
+            ag.timing = WAP;
+            ag.covering_strategy = Some(wap::Strategy::Parallel8);
+            ag.cover = Some(Cover::Verified(Hash256::ZERO));
+            let mut peers = TopicPeers::new();
+            let (peer, receiver) = add_peer(&mut peers);
+            announced(&mut ag, peer, &[1]);
+            ag.request_missing_chunks(&mut peers, ag.tracked_since);
+            let duty = Arc::new(covering_duty());
+            ag.consider_cover(
+                &peers,
+                &[Arc::downgrade(&duty)],
+                Some(Duration::ZERO),
+                |_| false,
+            );
+            assert!(ag.parallel_pass(&peers));
+            // Simulate a duty ending between selection and metadata admission.
+            if cutoff {
+                tokio::time::advance(duty.deadline).await;
+            } else {
+                duty.stopped.set(wap::End::Ineligible).unwrap();
+            }
+            let sender = peers.get(&peer).unwrap().sender().unwrap();
+            let request = metadata(&[], &[2, 3]).request;
+            assert!(
+                ag.update_metadata(peer, sender, &ag.have(), Some(&request), None, "request")
+                    .is_none()
+            );
+            assert!(!ag.accelerating());
+            assert_eq!(requested_chunks(&receiver), vec![1]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn covering_banned_peer_loses_pending_bitmap_before_reassignment() {
+        let mut rig = Rig::with_timing(WAP);
+        let test = TestAggregate::default();
+        rig.hold(&test, &[0]);
+        let (a, a_rx) = rig.add_peer();
+        let (b, b_rx) = rig.add_peer();
+        let duty = Arc::new(covering_duty());
+        let peers = &mut rig.service.peers;
+        let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
+        ag.covering_strategy = Some(wap::Strategy::Parallel4);
+        ag.cover = Some(Cover::Verified(Hash256::ZERO));
+        announced(ag, a, &[1, 2, 3, 4]);
+        ag.consider_cover(
+            peers,
+            &[Arc::downgrade(&duty)],
+            Some(Duration::ZERO),
+            |_| false,
+        );
+        ag.request_missing_chunks(peers, ag.tracked_since);
+        assert_eq!(
+            indices(&Aggregate::requested_from(&ag.chunks, a)),
+            [1, 2, 3, 4]
+        );
+        announced(ag, b, &[1, 2, 3, 4]);
+        rig.service
+            .penalize_peer(a, Some(test.id), PeerAction::MidToleranceError, "invalid");
+        rig.service.request_and_announce();
+        assert_eq!(requested_chunks(&b_rx), [1, 2, 3, 4]);
+        assert!(requested_chunks(&a_rx).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

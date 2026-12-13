@@ -135,7 +135,7 @@ impl FrameStamps {
     }
 }
 
-fn indices(mut bitmap: u64) -> impl Iterator<Item = usize> {
+pub(super) fn indices(mut bitmap: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         if bitmap == 0 {
             return None;

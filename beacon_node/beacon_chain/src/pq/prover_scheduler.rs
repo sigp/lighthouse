@@ -144,6 +144,9 @@ pub struct WapDuty<E: EthSpec> {
     pub trace: Option<(pq_measurement::Reference, u64)>,
     /// At most one tracker may use additional credits for this prepared duty.
     pub claimed: std::sync::atomic::AtomicBool,
+    /// Let trackers distinguish an aborted prover or shutdown from replacement
+    /// without owning the prepared input or extending the scheduler's lifetime.
+    pub stopped: Arc<OnceLock<pq_measurement::wap::End>>,
 }
 
 impl<E: EthSpec> WapDuty<E> {
@@ -629,6 +632,7 @@ impl<E: EthSpec> ProverScheduler<E> {
             validator,
             deadline: entry.window.end,
             claimed: Default::default(),
+            stopped: Default::default(),
         }));
         self.wap_sender();
         self.notify_wap(&schedule);
@@ -785,7 +789,10 @@ impl<E: EthSpec> ProverScheduler<E> {
                     && duty.attempted == Some(job)
                 {
                     duty.pending = None;
-                    if duty.ready.is_none() && duty.wap.take().is_some() {
+                    if duty.ready.is_none()
+                        && let Some(wap) = duty.wap.take()
+                    {
+                        let _ = wap.stopped.set(pq_measurement::wap::End::Ineligible);
                         self.notify_wap(&schedule);
                     }
                 }
@@ -1333,7 +1340,9 @@ impl<E: EthSpec> Drop for Driver<E> {
         let mut schedule = self.0.schedule.lock();
         schedule.stopped = true;
         for duty in schedule.committees.values_mut() {
-            duty.wap = None;
+            if let Some(wap) = duty.wap.take() {
+                let _ = wap.stopped.set(pq_measurement::wap::End::Cancelled);
+            }
         }
         self.0.notify_wap(&schedule);
     }
@@ -1580,6 +1589,37 @@ mod tests {
         assert!(weak.upgrade().is_none());
         scheduler.prepared_for_wap(job, &local.attestation, Hash256::ZERO);
         assert!(duties.borrow().is_empty());
+    }
+
+    #[test]
+    fn wap_aborted_attempt_and_shutdown_are_not_proof_replacement() {
+        for shutdown in [false, true] {
+            let scheduler = Arc::new(Scheduler::default());
+            let duties = scheduler.subscribe_wap();
+            let cutoff = Duration::from_millis(16_500);
+            scheduler.replace(seconds(12), committee(0), BTreeMap::new(), 0);
+            let job = scheduler.next(cutoff).unwrap();
+            let _active = scheduler
+                .start_committee(|| Some(cutoff), job, Some(Hash256::ZERO))
+                .unwrap();
+            let local = committee_candidate(Slot::new(1));
+            scheduler.prepared_for_wap(job, &local.attestation, Hash256::ZERO);
+            let duty = duties.borrow()[0].upgrade().unwrap();
+            if shutdown {
+                drop(Driver(Arc::clone(&scheduler)));
+                assert!(matches!(
+                    duty.stopped.get(),
+                    Some(pq_measurement::wap::End::Cancelled)
+                ));
+            } else {
+                scheduler.task_finished(job);
+                assert!(matches!(
+                    duty.stopped.get(),
+                    Some(pq_measurement::wap::End::Ineligible)
+                ));
+            }
+            assert!(duties.borrow().is_empty());
+        }
     }
 
     #[tokio::test]

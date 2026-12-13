@@ -1,5 +1,5 @@
 //! Optional per-duty diagnostics on the native tracker. Never feeds back into scheduling.
-use super::{PIECES, Requests, loss};
+use super::{PIECES, Requests, flush::indices, loss};
 use crate::{Point, Reference};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -183,10 +183,13 @@ impl Acceleration {
     }
 
     fn reservation(&mut self, mask: u64, first_peer: bool, advertisers: &[usize; PIECES]) {
-        for (i, &count) in advertisers.iter().enumerate() {
-            if mask & (1u64 << i) != 0 && self.first_batch[i] == 0 {
-                self.first_batch[i] = mask.count_ones() as u8;
-                if let Ok(count) = u16::try_from(count) {
+        // This runs under the stream writer's metadata lock. Visit only newly
+        // admitted indices, not every piece in a proof.
+        let batch_size = mask.count_ones() as u8;
+        for i in indices(mask) {
+            if self.first_batch[i] == 0 {
+                self.first_batch[i] = batch_size;
+                if let Ok(count) = u16::try_from(advertisers[i]) {
                     self.advertisers[i] = count;
                 } else {
                     self.valid = false;
@@ -257,7 +260,7 @@ impl Requests {
     /// Exactly one new reservation batch, excluding older bits retained on replacement.
     pub fn admitted_batch(
         &mut self,
-        mut mask: u64,
+        mask: u64,
         providers: &[usize; PIECES],
         advertisers: &[usize; PIECES],
         first_accelerated_peer: bool,
@@ -268,13 +271,6 @@ impl Requests {
         if let Some(capture) = self.acceleration.as_mut() {
             capture.reservation(mask, first_accelerated_peer, advertisers);
         }
-        self.admitted(std::iter::from_fn(|| {
-            if mask == 0 {
-                return None;
-            }
-            let i = mask.trailing_zeros() as usize;
-            mask &= mask.saturating_sub(1);
-            Some((i, providers[i]))
-        }));
+        self.admitted(indices(mask).map(|i| (i, providers[i])));
     }
 }

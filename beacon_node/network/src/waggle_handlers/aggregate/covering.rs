@@ -32,6 +32,7 @@ pub(super) enum Cover<E: EthSpec> {
     Verified(Hash256),
     Eligible {
         duty: Weak<WapDuty<E>>,
+        stopped: Arc<std::sync::OnceLock<wap::End>>,
         deadline: Instant,
         selected: bool,
         activated: bool,
@@ -39,7 +40,34 @@ pub(super) enum Cover<E: EthSpec> {
     Ended,
 }
 
+impl<E: EthSpec> Cover<E> {
+    pub(super) fn expired(&self, now: Instant) -> Option<wap::End> {
+        let Self::Eligible {
+            deadline,
+            duty,
+            stopped,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if now >= *deadline {
+            return Some(wap::End::Deadline);
+        }
+        stopped
+            .get()
+            .copied()
+            .or_else(|| (duty.strong_count() == 0).then_some(wap::End::Superseded))
+    }
+}
+
 impl<E: EthSpec> Aggregate<E> {
+    /// Apply the same queued-bitmap hygiene to every arm after qualification,
+    /// even after the cutoff when the tracker returns to ordinary credits.
+    pub(super) fn qualified(&self) -> bool {
+        matches!(self.cover, Some(Cover::Eligible { .. } | Cover::Ended))
+    }
+
     /// The native scheduler retains the last provider for timeout preference.
     /// It no longer consumes a credit, so do not let coalescing bring its stale
     /// bits back into a later frame. Never add a frame or touch flushed requests.
@@ -171,6 +199,7 @@ impl<E: EthSpec> Aggregate<E> {
             && !duty.claimed.swap(true, Ordering::Relaxed);
         self.cover = Some(Cover::Eligible {
             duty: Arc::downgrade(&duty),
+            stopped: Arc::clone(&duty.stopped),
             deadline,
             selected,
             activated: false,
@@ -192,12 +221,8 @@ impl<E: EthSpec> Aggregate<E> {
     }
 
     pub(super) fn expire_cover(&mut self, now: Instant) {
-        if let Some(Cover::Eligible { deadline, duty, .. }) = &self.cover {
-            if now >= *deadline {
-                self.end_cover(wap::End::Deadline);
-            } else if duty.strong_count() == 0 {
-                self.end_cover(wap::End::Superseded);
-            }
+        if let Some(reason) = self.cover.as_ref().and_then(|cover| cover.expired(now)) {
+            self.end_cover(reason);
         }
     }
 
