@@ -677,25 +677,30 @@ impl Recorder {
                 return false;
             }
         }
-        if let Some(strategy) = data
+        let arm = match data
             .get("wap_acceleration")
             .and_then(|a| a["strategy"].as_str())
         {
-            let strategy = if strategy == "parallel" {
-                wap::Strategy::Parallel
-            } else {
-                wap::Strategy::Baseline
-            };
-            strategy.count(if event_name == "pq.aggregate_received" {
-                "attached_complete"
-            } else {
-                "attached_incomplete"
-            });
-        }
-        transport::emit(
+            Some("parallel") => Some(wap::Strategy::Parallel),
+            Some("baseline") => Some(wap::Strategy::Baseline),
+            _ => None,
+        };
+        let admitted = transport::emit(
             &self.logger,
             &self.record_with_context(event_name, sequence, at, mode, data, context_id),
-        )
+        );
+        if let Some(strategy) = arm {
+            if admitted {
+                strategy.count(if event_name == "pq.aggregate_received" {
+                    "attached_complete"
+                } else {
+                    "attached_incomplete"
+                });
+            } else {
+                wap::loss("acceleration", "export_admission");
+            }
+        }
+        admitted
     }
 
     fn valid_record_body(&self, event_name: &str, data: &Value) -> bool {

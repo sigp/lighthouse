@@ -139,6 +139,9 @@ pub struct WapDuty<E: EthSpec> {
     pub position: u64,
     pub validator: u64,
     pub deadline: Duration,
+    /// Frozen at preparation. A later assignment may reuse the same duty key.
+    /// This optional measurement identity never participates in scheduling.
+    pub trace: Option<(pq_measurement::Reference, u64)>,
     /// At most one tracker may use additional credits for this prepared duty.
     pub claimed: std::sync::atomic::AtomicBool,
 }
@@ -566,12 +569,22 @@ impl<E: EthSpec> ProverScheduler<E> {
     // under its watch read guard and never enters the scheduler.
     fn notify_wap(&self, schedule: &Schedule<E>) {
         if let Some(sender) = self.wap.get() {
-            let duties = schedule
+            let duties: WapSnapshot<E> = schedule
                 .committees
                 .values()
                 .filter_map(|entry| entry.wap.as_ref().map(Arc::downgrade))
                 .collect();
-            sender.send_replace(duties);
+            // Subscription refreshes can repeat the identical live input set.
+            // Do not wake the network task and rescan trackers for those.
+            sender.send_if_modified(|previous| {
+                if previous.len() == duties.len()
+                    && previous.iter().zip(duties.iter()).all(|(a, b)| a.ptr_eq(b))
+                {
+                    return false;
+                }
+                *previous = duties;
+                true
+            });
         }
     }
 
@@ -600,7 +613,16 @@ impl<E: EthSpec> ProverScheduler<E> {
         {
             return;
         }
+        let trace = pq_measurement::duty::prepared_committee_reference(
+            slot.as_u64(),
+            committee,
+            position,
+            validator,
+            input.aggregation_bits.len(),
+            entry.window.end,
+        );
         entry.wap = Some(Arc::new(WapDuty {
+            trace,
             input: input.clone(),
             assignment,
             position,
@@ -1538,7 +1560,7 @@ mod tests {
     #[test]
     fn wap_preparation_is_live_only_for_the_current_local_attempt() {
         let scheduler = Arc::new(Scheduler::default());
-        let duties = scheduler.subscribe_wap();
+        let mut duties = scheduler.subscribe_wap();
         let slot = Slot::new(1);
         let cutoff = Duration::from_millis(16_500);
         scheduler.replace(seconds(12), committee(0), BTreeMap::new(), 0);
@@ -1549,9 +1571,10 @@ mod tests {
         assert!(duties.borrow().is_empty());
         let local = committee_candidate(slot);
         scheduler.prepared_for_wap(job, &local.attestation, Hash256::ZERO);
-        let weak = duties.borrow()[0].clone();
+        let weak = duties.borrow_and_update()[0].clone();
         assert_eq!(weak.upgrade().unwrap().deadline, seconds(18));
         scheduler.head_changed(Some(Slot::new(2)));
+        assert!(!duties.has_changed().unwrap());
         assert!(weak.upgrade().is_some());
         scheduler.head_changed(None);
         assert!(weak.upgrade().is_none());

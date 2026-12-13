@@ -1,7 +1,9 @@
 //! Optional covering-proof experiment. The native task owns every request and
 //! expiry, with no second queue, duplicate attempts, or trust in an unverified proof.
 use super::{Aggregate, EthSpec, Hash256, Header, Instant, TopicPeers, wap};
+use super::{PeerId, PieceSender, ProofChunkBitmap, ProofChunkMetadata, WapFlush, piece_bits};
 use beacon_chain::{WapDuties, WapDuty};
+use ssz::{Decode, Encode};
 use std::{
     sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
@@ -39,6 +41,36 @@ pub(super) enum Cover<E: EthSpec> {
 }
 
 impl<E: EthSpec> Aggregate<E> {
+    /// The native scheduler retains the last provider for timeout preference.
+    /// It no longer consumes a credit, so do not let coalescing bring its stale
+    /// bits back into a later frame. Never add a frame or touch flushed requests.
+    pub(super) fn retire_expired_bitmap(
+        &mut self,
+        peer: PeerId,
+        sender: &PieceSender,
+        missing: &ProofChunkBitmap<E>,
+    ) {
+        let chunks = &self.chunks;
+        let requests = self.reception.as_mut().and_then(|r| r.requests());
+        let _ = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
+            let Some(mut metadata) = unsent
+                .as_deref()
+                .and_then(|bytes| ProofChunkMetadata::<E>::from_ssz_bytes(bytes).ok())
+            else {
+                return ((), None);
+            };
+            metadata.request = metadata
+                .request
+                .intersection(&Self::requested_from(chunks, peer))
+                .difference(missing);
+            *unsent = Some(metadata.as_ssz_bytes().into());
+            let observation = requests
+                .and_then(|requests| requests.frame(piece_bits(metadata.request.iter())))
+                .map(|frame| WapFlush::Request(frame).boxed());
+            ((), observation)
+        });
+    }
+
     fn snapshot(&self, peers: &TopicPeers) -> wap::Snapshot {
         let have = self.have();
         let remaining = have.iter().filter(|held| !held).count();
@@ -114,6 +146,19 @@ impl<E: EthSpec> Aggregate<E> {
         let Some(committee) = remote.committee_index() else {
             return false;
         };
+        // Timestamp the instant the trigger is established, before consulting
+        // the cache of fully verified proofs (which can require a write lock).
+        if self
+            .reception
+            .as_ref()
+            .is_some_and(|r| r.observes_acceleration())
+            && let Some(point) = pq_measurement::point()
+        {
+            let snapshot = self.snapshot(peers);
+            if let Some(capture) = self.reception.as_mut().and_then(|r| r.acceleration()) {
+                capture.eligible(committee, duty.trace.clone(), point, snapshot);
+            }
+        }
         // The first matching tracker takes the one available priority slot. Every
         // other tracker remains eligible for measurement but gets ordinary credits.
         // A valid local superset may cover the prepared input without covering
@@ -128,23 +173,6 @@ impl<E: EthSpec> Aggregate<E> {
             selected,
             activated: false,
         });
-        if self
-            .reception
-            .as_ref()
-            .is_some_and(|r| r.observes_acceleration())
-            && let Some(point) = pq_measurement::point()
-        {
-            let snapshot = self.snapshot(peers);
-            let reference = pq_measurement::duty::prepared_committee_reference(
-                self.id.slot.as_u64(),
-                committee,
-                duty.position,
-                duty.validator,
-            );
-            if let Some(capture) = self.reception.as_mut().and_then(|r| r.acceleration()) {
-                capture.eligible(committee, reference, point, snapshot);
-            }
-        }
         if superseded {
             self.end_cover(wap::End::Superseded);
         }

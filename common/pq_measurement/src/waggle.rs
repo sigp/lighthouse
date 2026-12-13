@@ -158,9 +158,13 @@ impl Reception {
         if matches!(
             self.cohort.as_ref().and_then(Cohort::sample),
             Some("duty" | "both")
-        ) && let Some(requests) = self.requests()
-        {
-            requests.acceleration = Some(wap::Acceleration::new(strategy));
+        ) {
+            strategy.count("selected");
+            if let Some(requests) = self.requests() {
+                requests.acceleration = Some(wap::Acceleration::new(strategy));
+            } else {
+                wap::loss("acceleration", "request_capacity");
+            }
         }
     }
 
@@ -271,8 +275,18 @@ impl Reception {
         let attached = sample
             .as_ref()
             .is_some_and(|sample| self.add_samples(&mut data, sample, &received));
+        let accelerated = data.get("wap_acceleration").is_some();
         let receipt =
             crate::gossip::waggle_received(self.message.clone(), received, metadata, data);
+        if accelerated && let Err(gap) = &receipt {
+            wap::loss(
+                "acceleration",
+                match gap {
+                    ReceiptGap::Duplicate => "duplicate_complete",
+                    ReceiptGap::ObservationLost => "receipt_state",
+                },
+            );
+        }
         if let Some(sample) = sample {
             progress(match (sample.valid, &receipt) {
                 (false, _) => "invalid_capture",
@@ -456,9 +470,21 @@ pub(crate) async fn exercise_export() {
         Some(22),
     )
     .unwrap();
-    assert!(crate::duty::prepared_committee_reference(3102, 3, 0, 21).is_none());
-    assert!(crate::duty::prepared_committee_reference(3102, 3, 1, 22).is_none());
-    let reference = crate::duty::prepared_committee_reference(3102, 3, 0, 22);
+    let owner_for = |position, validator, members, deadline| {
+        crate::duty::prepared_committee_reference(
+            3102,
+            3,
+            position,
+            validator,
+            members,
+            std::time::Duration::from_nanos(deadline),
+        )
+    };
+    assert!(owner_for(0, 21, 64, 200).is_none());
+    assert!(owner_for(1, 22, 64, 200).is_none());
+    assert!(owner_for(0, 22, 128, 200).is_none());
+    assert!(owner_for(0, 22, 64, 201).is_none());
+    let reference = owner_for(0, 22, 64, 200);
     assert_eq!(reference, Some(owner));
     wap::note_duty(3102, 3);
     let (message, mut received, object_id) = new(3102, true);
@@ -552,7 +578,9 @@ pub(crate) async fn exercise_export() {
         .map(|_| new(3105, false).1)
         .collect::<Vec<_>>();
     assert!(capacity.iter().all(|r| r.observes_requests()));
-    let overflow = new(3105, false).1;
+    let mut overflow = new(3105, false).1;
+    overflow.observe_acceleration(wap::Strategy::Parallel);
+    assert!(!overflow.observes_acceleration());
     assert!(!overflow.observes_requests());
     overflow.incomplete(&recorder.point(), "expired", "timeout");
     for tracker in capacity {

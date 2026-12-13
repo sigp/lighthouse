@@ -723,7 +723,7 @@ struct AggregatePeer<E: EthSpec> {
     /// the header. None are requested from it until then.
     assumes_header: bool,
     /// Retained across reconnects, like the other per-object peer state.
-    acceleration_counted: bool,
+    accelerated_request_admitted: bool,
 }
 
 impl<E: EthSpec> AggregatePeer<E> {
@@ -1021,13 +1021,21 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             return;
         };
         let duties = experiment.snapshot();
-        let wall_time = self.slot_clock.now_duration();
-        for aggregate in self.aggregates.values_mut() {
+        // When several valid headers predate preparation, reserve the single
+        // treatment opportunity deterministically, independently of HashMap order.
+        let mut candidates = self
+            .aggregates
+            .values_mut()
+            .filter(|a| matches!(a.cover, Some(Cover::Verified(_) | Cover::Eligible { .. })))
+            .collect::<Vec<_>>();
+        candidates
+            .sort_unstable_by_key(|a| (a.tracked_since, a.id.aggregator_index, a.id.header_root));
+        for aggregate in candidates {
             self.requests_pending |= aggregate.consider_cover(
                 &self.peers,
                 experiment.strategy,
                 &duties,
-                wall_time,
+                self.slot_clock.now_duration(),
                 |input| self.processor.is_superset_known(input),
             );
         }
@@ -2598,7 +2606,7 @@ impl<E: EthSpec> Aggregate<E> {
             && self
                 .peers
                 .get(&peer_id)
-                .is_some_and(|peer| !peer.acceleration_counted);
+                .is_some_and(|peer| !peer.accelerated_request_admitted);
         let requests = self.reception.as_mut().and_then(|r| r.requests());
         let update = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
             let (metadata, final_request) = Self::replacing_metadata(
@@ -2634,7 +2642,7 @@ impl<E: EthSpec> Aggregate<E> {
             Ok(added_bytes) => {
                 let peer = self.peers.entry(peer_id).or_default();
                 peer.announced = Some(have.clone());
-                peer.acceleration_counted |= first_accelerated_peer;
+                peer.accelerated_request_admitted |= first_accelerated_peer;
                 Some(added_bytes)
             }
             Err(err) => {
@@ -3090,6 +3098,7 @@ impl<E: EthSpec> Aggregate<E> {
         let request_timeout = self.request_timeout();
         // The chunks to request, and the number of requests outstanding with each peer.
         let mut missing = vec![];
+        let mut expired_peers = Vec::new();
         let mut outstanding = HashMap::<PeerId, usize>::new();
         for (index, chunk) in self.chunks.iter().enumerate() {
             let Chunk::Unknown { requested } = chunk else {
@@ -3103,10 +3112,21 @@ impl<E: EthSpec> Aggregate<E> {
                     *requests = requests.saturating_add(1);
                 }
                 previous => {
-                    if previous.is_some()
-                        && let Some(requests) = self.reception.as_mut().and_then(|r| r.requests())
-                    {
-                        requests.expired(index);
+                    if let Some((peer, _)) = previous {
+                        if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests()) {
+                            requests.expired(index);
+                        }
+                        // A previous accelerated request may still be waiting on the
+                        // stream after the duty has ended and native credits resume.
+                        if parallel
+                            || (self.cover.is_some()
+                                && self
+                                    .peers
+                                    .get(peer)
+                                    .is_some_and(|p| p.accelerated_request_admitted))
+                        {
+                            expired_peers.push(*peer);
+                        }
                     }
                     missing.push(index);
                 }
@@ -3118,6 +3138,14 @@ impl<E: EthSpec> Aggregate<E> {
         let mut missing_chunks = ProofChunkBitmap::<E>::new();
         for index in &missing {
             let _ = missing_chunks.set(*index, true);
+        }
+
+        expired_peers.sort_unstable();
+        expired_peers.dedup();
+        for peer in expired_peers {
+            if let Some(sender) = peers.get(&peer).and_then(Peer::sender) {
+                self.retire_expired_bitmap(peer, sender, &missing_chunks);
+            }
         }
 
         // Look up the peers that can be asked once, rather than for every chunk.
@@ -4642,6 +4670,7 @@ mod tests {
             assignment: Hash256::ZERO,
             position: 1,
             validator: 8,
+            trace: None,
             deadline: Duration::from_secs(2),
             claimed: Default::default(),
         }
@@ -4656,6 +4685,13 @@ mod tests {
         let remote = &test.signed_header.message.aggregate;
         assert!(duty.covered_by(remote, Hash256::ZERO));
         assert!(!duty.covered_by(remote, Hash256::repeat_byte(1)));
+        duty.input.committee_bits.set(0, false).unwrap();
+        duty.input.committee_bits.set(1, true).unwrap();
+        assert!(!duty.covered_by(remote, Hash256::ZERO));
+        duty.input.committee_bits = remote.committee_bits.clone();
+        duty.input.data.slot = SLOT + 1;
+        assert!(!duty.covered_by(remote, Hash256::ZERO));
+        duty.input.data.slot = SLOT;
         duty.input.data.beacon_block_root = Hash256::ZERO;
         assert!(!duty.covered_by(remote, Hash256::ZERO));
         duty.input.data = remote.data.clone();
@@ -4680,6 +4716,44 @@ mod tests {
         ag.expire_cover(Instant::now());
         assert!(matches!(ag.cover, Some(Cover::Ended)));
         assert!(!ag.parallel_pass(&peers));
+    }
+
+    #[test]
+    fn covering_arms_bind_the_same_first_duty_and_never_retarget() {
+        for strategy in [wap::Strategy::Baseline, wap::Strategy::Parallel] {
+            let peer_set = TopicPeers::new();
+            let earliest = Arc::new(covering_duty());
+            let mut other = covering_duty();
+            other.validator = 9;
+            other.position = 2;
+            let other = Arc::new(other);
+            let mut later = covering_duty();
+            later.validator = 10;
+            later.position = 0;
+            later.deadline += Duration::from_secs(1);
+            let later = Arc::new(later);
+            let mut ag = TestAggregate::default().held(&[0]);
+            ag.cover = Some(Cover::Verified(Hash256::ZERO));
+            let duties = [
+                Arc::downgrade(&later),
+                Arc::downgrade(&other),
+                Arc::downgrade(&earliest),
+            ];
+            ag.consider_cover(&peer_set, strategy, &duties, Some(Duration::ZERO), |_| {
+                false
+            });
+            let Some(Cover::Eligible { duty, .. }) = &ag.cover else {
+                panic!("expected the tie to resolve to a pending duty");
+            };
+            assert!(duty.ptr_eq(&Arc::downgrade(&earliest)));
+            drop(earliest);
+            assert!(
+                !ag.consider_cover(&peer_set, strategy, &duties, Some(Duration::ZERO), |_| {
+                    false
+                })
+            );
+            assert!(matches!(ag.cover, Some(Cover::Ended)));
+        }
     }
 
     #[test]
@@ -4728,6 +4802,50 @@ mod tests {
             ag.request_missing_chunks(&mut peers, now + timeout + timeout);
             assert_eq!(requested_chunks(&receiver).len(), 1);
         }
+    }
+
+    #[test]
+    fn covering_retries_retire_unsent_bits_before_reusing_credit() {
+        let test = TestAggregate::default();
+        let mut ag = test.held(&[0]);
+        ag.timing = WAP;
+        ag.cover = Some(Cover::Verified(Hash256::ZERO));
+        let duty = Arc::new(covering_duty());
+        let mut peers = TopicPeers::new();
+        let (a, a_rx) = add_peer(&mut peers);
+        let (b, b_rx) = add_peer(&mut peers);
+        announced(&mut ag, a, &[1, 2, 3, 4]);
+        ag.consider_cover(
+            &peers,
+            wap::Strategy::Parallel,
+            &[Arc::downgrade(&duty)],
+            Some(Duration::ZERO),
+            |_| false,
+        );
+        let mut now = ag.tracked_since;
+        ag.request_missing_chunks(&mut peers, now);
+        // Leave A's original request in the writer. Its timed-out bits will
+        // move to B while A supplies a different batch of four.
+        assert_eq!(
+            indices(&Aggregate::requested_from(&ag.chunks, a)),
+            [1, 2, 3, 4]
+        );
+        announced(&mut ag, a, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        announced(&mut ag, b, &[1, 2, 3, 4]);
+        now += ag.request_timeout();
+        ag.request_missing_chunks(&mut peers, now);
+        assert_eq!(requested_chunks(&a_rx), [5, 6, 7, 8]);
+        assert_eq!(requested_chunks(&b_rx), [1, 2, 3, 4]);
+
+        // After cutoff the outstanding four remain live until expiry. Reuse
+        // just one credit even if neither metadata frame has been written.
+        now += ag.request_timeout();
+        ag.request_missing_chunks(&mut peers, now);
+        ag.expire_cover(ag.cover_deadline().unwrap());
+        now += ag.request_timeout();
+        ag.request_missing_chunks(&mut peers, now);
+        assert_eq!(requested_chunks(&a_rx).len(), 1);
+        assert_eq!(requested_chunks(&b_rx).len(), 1);
     }
 
     #[tokio::test]

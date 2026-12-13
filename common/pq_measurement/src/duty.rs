@@ -352,11 +352,14 @@ pub fn prepared_committee_reference(
     committee: u64,
     position: u64,
     validator: u64,
+    committee_members: usize,
+    deadline: Duration,
 ) -> Option<(Reference, u64)> {
     if !crate::wap::enabled() {
         return None;
     }
-    let Some(registry) = lock() else {
+    let Ok(registry) = registry().try_lock() else {
+        // A missed optional correlation is not a lost duty completion.
         crate::wap::loss("acceleration", "duty_contention");
         return None;
     };
@@ -368,8 +371,13 @@ pub fn prepared_committee_reference(
         && duty.schedule["kind"] == "committee"
         && duty.schedule["slot"] == slot
         && duty.schedule["committee_index"] == committee
-        && duty.schedule["aggregator_position"] == position)
-        .then(|| (duty.reference.clone(), duty.revision))
+        && duty.schedule["aggregator_position"] == position
+        && duty.schedule["committee_members"] == committee_members
+        && duty.schedule["scheduled_publish_unix_ns"]
+            .as_str()
+            .and_then(|ns| ns.parse::<u128>().ok())
+            == Some(deadline.as_nanos()))
+    .then(|| (duty.reference.clone(), duty.revision))
 }
 
 pub fn get(key: &str) -> Option<(Reference, u64)> {

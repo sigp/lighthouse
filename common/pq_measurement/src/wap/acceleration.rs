@@ -24,7 +24,7 @@ impl Strategy {
         json!({
             "coverage": "observed",
             "strategies": [self],
-            "description": format!("Fixed BN arm. Duty/both samples. First verified header with matching data, ordered committee and signer superset of a pending prepared input. Tie by scheduled broadcast, position, validator. First tracker per duty may activate parallel at request pass. Cap {} pieces per peer/tracker, one peer/index. Admission before coalescing. Stop at scheduled broadcast, supersession, revocation, final retention or closure. Duty revision from exact assignment or handoff if available.", self.limit()),
+            "description": format!("Fixed BN arm. Duty/both samples. First verified header with matching data, ordered committee and signer superset of a pending prepared input. Tie by scheduled broadcast, position, validator. First tracker per duty may activate parallel at request pass, oldest tracked first on late prep. Cap {} pieces per peer/tracker, one peer/index. Admission before coalescing. Stop at scheduled broadcast, supersession, revocation, final retention or closure. Duty revision pinned at preparation if known.", self.limit()),
         })
     }
 }
@@ -87,7 +87,6 @@ pub struct Acceleration {
 
 impl Acceleration {
     pub(crate) fn new(strategy: Strategy) -> Box<Self> {
-        strategy.count("selected");
         Box::new(Self {
             strategy,
             first_batch: [0; PIECES],
