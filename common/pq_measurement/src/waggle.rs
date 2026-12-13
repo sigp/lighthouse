@@ -2,6 +2,7 @@
 use crate::{
     Mode, Point, Reference, global,
     gossip::{AggregateMessage, AggregateMetadata, ReceiptGap, WaggleReceipt},
+    wap::{self, Cohort, Requests},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,7 @@ struct PieceProgress {
     first_piece: Option<Point>,
     offsets: [u32; PIECES],
     valid: bool,
+    requests: Option<Box<Requests>>,
 }
 
 impl PieceProgress {
@@ -49,6 +51,7 @@ impl PieceProgress {
             first_piece: None,
             offsets: [NEVER_RETAINED; PIECES],
             valid: true,
+            requests: None,
         }))
     }
 
@@ -94,20 +97,53 @@ pub struct Reception {
     tracking: Option<Reference>,
     ready: Option<Point>,
     progress: Option<Box<PieceProgress>>,
+    cohort: Option<Cohort>,
 }
 
 impl Reception {
-    pub fn new(message: AggregateMessage, object_id: &[u8], chunks: usize) -> Option<Box<Self>> {
+    pub fn new(
+        message: AggregateMessage,
+        object_id: &[u8],
+        chunks: usize,
+        committee: impl FnOnce() -> Option<u64>,
+    ) -> Option<Box<Self>> {
         let recorder = global()?;
         progress("tracker");
         let node_offset =
             *SAMPLE_NODE_OFFSET.get_or_init(|| Sha256::digest(recorder.node_id())[0] & 0x0f);
-        let selected = chunks == PIECES && Sha256::digest(object_id)[0] & 0x0f == node_offset;
-        let sample = selected.then(PieceProgress::new).flatten();
+        let ordinary = chunks == PIECES && Sha256::digest(object_id)[0] & 0x0f == node_offset;
+        let cohort = if recorder.wap_enabled
+            && let Some(slot) = message.waggle_slot()
+        {
+            wap::tracker("all", "candidate");
+            if chunks == PIECES {
+                Cohort::at_creation(slot, ordinary, committee)
+            } else {
+                wap::loss("requests", "unsupported_piece_count");
+                None
+            }
+        } else {
+            None
+        };
+        let wap_sample = cohort.as_ref().and_then(Cohort::sample);
+        let selected = ordinary || wap_sample.is_some();
+        let mut sample = selected.then(PieceProgress::new).flatten();
         if selected {
             progress("selected");
             if sample.is_none() {
                 progress("capacity");
+            }
+        }
+        if let Some(cohort) = wap_sample {
+            wap::tracker(cohort, "selected");
+            if let Some(sample) = &mut sample {
+                sample.requests = Requests::new(recorder);
+                if sample.requests.is_none() {
+                    wap::loss("requests", "clock");
+                }
+            } else {
+                wap::tracker(cohort, "capacity");
+                wap::loss("requests", "capacity");
             }
         }
         Some(Box::new(Self {
@@ -115,13 +151,53 @@ impl Reception {
             tracking: Some(recorder.reference()),
             ready: None,
             progress: sample,
+            cohort,
         }))
     }
 
-    pub fn header(&mut self) {
+    pub fn requests(&mut self) -> Option<&mut Requests> {
+        self.progress.as_mut()?.requests.as_deref_mut()
+    }
+
+    pub fn observes_requests(&self) -> bool {
+        self.progress.as_ref().is_some_and(|p| p.requests.is_some())
+    }
+
+    pub fn header(&mut self, committee: impl FnOnce() -> Option<u64>) {
         if let Some(sample) = &mut self.progress {
             sample.header_ready = crate::point();
         }
+        if let Some(cohort) = &mut self.cohort
+            && let Some(committee) = committee()
+        {
+            let previous_sample = cohort.sample();
+            cohort.verified_committee(committee);
+            if let Some(previous) = previous_sample
+                && previous_sample != cohort.sample()
+            {
+                wap::tracker(previous, "resolved_other_committee");
+                if !cohort.ordinary {
+                    self.progress = None;
+                }
+            }
+        }
+    }
+
+    fn add_samples(&self, data: &mut Value, sample: &PieceProgress) -> bool {
+        let wap_sample = self.cohort.as_ref().and_then(Cohort::sample);
+        if let Some(value) = sample.data() {
+            data["waggle_progress"] = value;
+            if let (Some(cohort), Some(requests)) = (wap_sample, &sample.requests) {
+                if let Some(value) = requests.data(cohort) {
+                    data["wap_requests"] = value;
+                    return true;
+                }
+                wap::loss("requests", "invalid_capture");
+            }
+        } else if sample.requests.is_some() {
+            wap::loss("requests", "invalid_progress");
+        }
+        false
     }
 
     /// Called once per newly retained, validated index. The final index and readiness
@@ -145,14 +221,16 @@ impl Reception {
         metadata: AggregateMetadata,
     ) -> Option<WaggleReceipt> {
         let tracking = self.tracking.take()?;
+        if let Some(cohort) = &self.cohort {
+            cohort.close();
+        }
         let sample = self.progress.take();
-        let progress_data = sample.as_ref().and_then(|sample| sample.data());
         let mut data = json!({
             "tracking": tracking, "reconstruction_ready": point(&self.ready, "not_exposed")
         });
-        if let Some(value) = progress_data {
-            data["waggle_progress"] = value;
-        }
+        let attached = sample
+            .as_ref()
+            .is_some_and(|sample| self.add_samples(&mut data, sample));
         let receipt =
             crate::gossip::waggle_received(self.message.clone(), received, metadata, data);
         if let Some(sample) = sample {
@@ -162,6 +240,13 @@ impl Reception {
                 (true, Err(ReceiptGap::Duplicate)) => "duplicate_complete",
                 (true, Err(ReceiptGap::ObservationLost)) => "state_lost",
             });
+        }
+        if attached && let Some(cohort) = self.cohort.as_ref().and_then(Cohort::sample) {
+            match receipt {
+                Ok(_) => wap::tracker(cohort, "attached"),
+                Err(ReceiptGap::Duplicate) => wap::tracker(cohort, "duplicate_complete"),
+                Err(ReceiptGap::ObservationLost) => wap::loss("requests", "receipt_state"),
+            }
         }
         receipt.ok()
     }
@@ -175,13 +260,20 @@ impl Reception {
             "outcome":outcome, "reason":reason,
             "reconstruction_ready":point(&self.ready, if reason == "assembly_error" {"not_exposed"} else {"not_reached"}),
         });
+        if let Some(cohort) = &self.cohort {
+            cohort.close();
+        }
         if let Some(sample) = self.progress.take() {
-            if let Some(value) = sample.data() {
-                data["waggle_progress"] = value;
-                progress("attached");
-            } else {
-                progress("invalid_capture");
+            if self.add_samples(&mut data, &sample)
+                && let Some(cohort) = self.cohort.as_ref().and_then(Cohort::sample)
+            {
+                wap::tracker(cohort, "attached");
             }
+            progress(if sample.valid {
+                "attached"
+            } else {
+                "invalid_capture"
+            });
         }
         crate::emit(
             "pq.aggregate_receive_incomplete",
@@ -200,6 +292,9 @@ impl Drop for Reception {
             recorder.record_summary_eviction("pq.aggregate_receive_incomplete");
             if self.progress.is_some() {
                 progress("state_lost");
+            }
+            if self.observes_requests() {
+                wap::loss("requests", "tracker_dropped");
             }
         }
     }
@@ -245,13 +340,13 @@ pub(crate) fn exercise_export() {
 
     let recorder = global().unwrap();
     let node_offset = Sha256::digest(recorder.node_id())[0] & 0x0f;
-    let new = |slot: u64| {
+    let new = |slot: u64, ordinary: bool| {
         let mut object_id = [0_u8; 48];
         object_id[..8].copy_from_slice(&slot.to_le_bytes());
         object_id[8..16].copy_from_slice(&42_u64.to_le_bytes());
         for value in 0..=u8::MAX {
             object_id[16] = value;
-            if Sha256::digest(object_id)[0] & 0x0f == node_offset {
+            if (Sha256::digest(object_id)[0] & 0x0f == node_offset) == ordinary {
                 let root = object_id[16..]
                     .iter()
                     .fold(String::from("0x"), |mut text, value| {
@@ -265,19 +360,21 @@ pub(crate) fn exercise_export() {
                     42,
                     root,
                 );
-                let tracker = Reception::new(message.clone(), &object_id, 64).unwrap();
-                assert!(tracker.progress.is_some());
+                let tracker = Reception::new(message.clone(), &object_id, 64, || None).unwrap();
                 return (message, tracker);
             }
         }
         panic!("test identity selection failed");
     };
 
-    let (_, empty) = new(3100);
+    let (_, empty) = new(3100, true);
+    // An actual later duty does not promote an ordinary tracker.
+    wap::note_duty(3100, 3);
     empty.incomplete(&recorder.point(), "expired", "timeout");
 
-    let (_, mut failed) = new(3101);
-    failed.header();
+    wap::note_duty(3101, 3);
+    let (_, mut failed) = new(3101, false);
+    failed.header(|| Some(3));
     for index in (0..PIECES).rev() {
         failed.retain(index, index == 0);
     }
@@ -295,23 +392,56 @@ pub(crate) fn exercise_export() {
             85,
         )
     };
-    let (message, mut received) = new(3102);
-    received.header();
+    wap::note_duty(3102, 3);
+    let (message, mut received) = new(3102, true);
+    let requests = received.requests().unwrap();
+    requests.advertised((0..PIECES).map(|index| [0, 1, 63].contains(&index)));
+    requests.admitted(0, 1);
+    requests.admitted(63, 2);
+    requests.expired(0);
+    requests.expired(0);
+    requests.admitted(0, 3);
+    received.header(|| Some(3));
     for index in (0..PIECES).rev() {
         received.retain(index, index == 0);
     }
     let receipt = received.complete(recorder.point(), metadata()).unwrap();
     let retry_observation = receipt.submitted().unwrap();
     retry_observation.executing();
-    gossip::started(receipt.key());
-    gossip::finished(receipt.key());
+    let scope = gossip::started(receipt.key()).unwrap();
+    scope.finish_waggle(None);
+    drop(scope);
     let mut deferred = gossip::Deferred::new(receipt.key().into()).unwrap();
     deferred.resolve(crate::DeferralOutcome::Retained);
     let retry = deferred.submit_retry().unwrap();
     retry.executing();
-    gossip::started(receipt.key());
-    gossip::finished(receipt.key());
+    let scope = gossip::started(receipt.key()).unwrap();
+    scope.finish_waggle(wap::CachePoint::now());
+    drop(scope);
     gossip::pool_result(receipt.key(), "capacity");
+
+    // A known slot with an unresolved committee is retained. A validated header for
+    // another committee drops a duty-only candidate's progress and request attachment.
+    for (slot, committee) in [(3103, None), (3104, Some(4))] {
+        wap::note_duty(slot, 3);
+        let (_, mut tracker) = new(slot, false);
+        tracker.header(|| committee);
+        tracker.incomplete(&recorder.point(), "expired", "timeout");
+    }
+
+    // Duty-only and ordinary trackers use the same bounded progress allocation.
+    wap::note_duty(3105, 3);
+    let capacity = (0..SAMPLE_CAPACITY)
+        .map(|_| new(3105, false).1)
+        .collect::<Vec<_>>();
+    assert!(capacity.iter().all(|r| r.observes_requests()));
+    let overflow = new(3105, false).1;
+    assert!(!overflow.observes_requests());
+    overflow.incomplete(&recorder.point(), "expired", "timeout");
+    for tracker in capacity {
+        // No need to fill the OTLP queue to test state capacity.
+        drop(tracker);
+    }
 
     let handoff = recorder.point();
     let invoked = recorder.point();
@@ -348,6 +478,12 @@ pub(crate) fn check_export(records: &[Value]) {
         .next()
         .unwrap();
     assert_eq!(expiry["reconstruction_ready"]["missing"], "not_reached");
+    assert_eq!(expiry["wap_requests"]["sample"], "ordinary");
+    assert_eq!(
+        expiry["wap_requests"]["first_request_us"][63],
+        NEVER_RETAINED
+    );
+    assert_eq!(expiry["wap_requests"]["providers_at_request"][63], 0);
     assert!(
         expiry["waggle_progress"]["piece_offsets_us"]
             .as_array()
@@ -359,6 +495,7 @@ pub(crate) fn check_export(records: &[Value]) {
         .next()
         .unwrap();
     assert!(failure["reconstruction_ready"]["mono_ns"].is_string());
+    assert_eq!(failure["wap_requests"]["sample"], "duty");
     assert!(
         failure["waggle_progress"]["piece_offsets_us"]
             .as_array()
@@ -367,6 +504,16 @@ pub(crate) fn check_export(records: &[Value]) {
             .all(|offset| offset.as_u64().unwrap() < u64::from(NEVER_RETAINED))
     );
     let receipt = waggle("pq.aggregate_received", 3102).next().unwrap();
+    let requests = &receipt["wap_requests"];
+    assert_eq!(requests["sample"], "both");
+    assert!(requests.get("first_write_us").is_none());
+    assert!(requests.get("first_write_tags").is_none());
+    assert_eq!(requests["providers_at_request"][0], 1);
+    assert_eq!(requests["providers_at_request"][63], 2);
+    assert_eq!(requests["retries"][0], 1);
+    assert_eq!(requests["timeouts"][0], 1);
+    assert_eq!(requests["first_available_us"][2], NEVER_RETAINED);
+    assert_eq!(requests["first_request_us"][1], NEVER_RETAINED);
     let attempts = waggle("pq.aggregate_processed", 3102).collect::<Vec<_>>();
     assert_eq!(attempts.len(), 2);
     assert!(
@@ -380,6 +527,31 @@ pub(crate) fn check_export(records: &[Value]) {
             .iter()
             .any(|attempt| attempt["pool_outcome"] == "not_inserted")
     );
+    let uncached = attempts
+        .iter()
+        .find(|attempt| attempt["wap_suppression_ready"]["missing"] == "not_reached")
+        .unwrap();
+    assert_ne!(uncached["pool_outcome"], "not_inserted");
+    let cached = attempts
+        .iter()
+        .find(|attempt| attempt["pool_outcome"] == "not_inserted")
+        .unwrap();
+    assert!(cached["wap_suppression_ready"]["mono_ns"].is_string());
+    assert_eq!(cached["usable"]["missing"], "not_reached");
+    let mono = |value: &Value| value["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(mono(&cached["started"]) <= mono(&cached["wap_suppression_ready"]));
+    assert!(mono(&cached["wap_suppression_ready"]) <= mono(&cached["finished"]));
+    let unresolved = waggle("pq.aggregate_receive_incomplete", 3103)
+        .next()
+        .unwrap();
+    assert_eq!(unresolved["wap_requests"]["sample"], "duty");
+    for slot in [3104, 3105] {
+        let unsampled = waggle("pq.aggregate_receive_incomplete", slot)
+            .next()
+            .unwrap();
+        assert!(unsampled.get("wap_requests").is_none());
+        assert!(unsampled.get("waggle_progress").is_none());
+    }
     let publication = waggle("pq.aggregate_publication", 3102).next().unwrap();
     assert_eq!(publication["result"]["outcome"], "accepted");
     assert_eq!(publication["origin_dispatch"]["missing"], "not_reached");

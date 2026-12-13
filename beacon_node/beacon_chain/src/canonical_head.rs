@@ -102,6 +102,10 @@ impl<T> CanonicalHeadRwLock<T> {
         self.0.read()
     }
 
+    fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+
     fn upgradable_read(&self) -> RwLockUpgradableReadGuard<'_, T> {
         self.0.upgradable_read()
     }
@@ -730,6 +734,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// See `Self::head` for more information.
     pub fn head_snapshot(&self) -> Arc<BeaconSnapshot<T::EthSpec>> {
         self.canonical_head.cached_head_read_lock().snapshot.clone()
+    }
+
+    /// A measurement-only snapshot. A concurrent head update must never delay capture callers.
+    pub(crate) fn try_head_snapshot(&self) -> Option<Arc<BeaconSnapshot<T::EthSpec>>> {
+        Some(self.canonical_head.cached_head.try_read()?.snapshot.clone())
     }
 
     /// Returns the beacon block at the head of the canonical chain.

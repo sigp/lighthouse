@@ -1,6 +1,6 @@
 use crate::attestation_verification::{
     Error as AttestationError, VerifiedAggregatedAttestation, VerifiedAttestation,
-    VerifiedUnaggregatedAttestation,
+    VerifiedUnaggregatedAttestation, WapVerification,
 };
 use crate::beacon_block_streamer::{BeaconBlockStreamer, CheckCaches};
 use crate::beacon_proposer_cache::{BeaconProposerCache, EpochBlockProposers};
@@ -2468,11 +2468,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         signed_aggregate: &'a SignedAggregateAndProof<T::EthSpec>,
     ) -> Result<VerifiedAggregatedAttestation<'a, T>, AttestationError> {
+        self.verify_aggregated_attestation_observed(signed_aggregate, None)
+    }
+
+    pub fn verify_aggregated_attestation_observed<'a>(
+        &self,
+        signed_aggregate: &'a SignedAggregateAndProof<T::EthSpec>,
+        wap: Option<WapVerification<'_>>,
+    ) -> Result<VerifiedAggregatedAttestation<'a, T>, AttestationError> {
         metrics::inc_counter(&metrics::AGGREGATED_ATTESTATION_PROCESSING_REQUESTS);
         let _timer =
             metrics::start_timer(&metrics::AGGREGATED_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
 
-        VerifiedAggregatedAttestation::verify(signed_aggregate, self).inspect(|v| {
+        VerifiedAggregatedAttestation::verify_observed(signed_aggregate, self, wap).inspect(|v| {
             self.register_aggregated_attestation_event(v);
             metrics::inc_counter(&metrics::AGGREGATED_ATTESTATION_PROCESSING_SUCCESSES);
         })

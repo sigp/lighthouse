@@ -26,6 +26,7 @@ mod tests;
 pub mod traffic;
 mod transport;
 pub mod waggle;
+pub mod wap;
 pub use settings::{ExportSettings, Protocol};
 
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,7 @@ pub struct Config {
     pub context_id: String,
     pub context_data: Value,
     pub pq_enabled: bool,
+    pub wap_enabled: bool,
     pub cl_context_data: Option<Value>,
     pub vote_config: Option<cl_votes::Config>,
     pub bandwidth_context_data: Option<Value>,
@@ -222,6 +224,7 @@ impl Config {
             context_id: context_id.into(),
             context_data,
             pq_enabled: true,
+            wap_enabled: false,
             cl_context_data: None,
             vote_config: None,
             bandwidth_context_data: None,
@@ -264,6 +267,7 @@ impl Config {
             || self.service_name.is_empty()
             || self.context_id.is_empty()
             || !self.context_data.is_object()
+            || (self.wap_enabled && !self.pq_enabled)
             || self.queue_capacity == 0
             || self.queue_capacity > 65_536
             || self.batch_size == 0
@@ -364,6 +368,7 @@ pub struct Recorder {
     service_name: String,
     context_id: String,
     pq_enabled: bool,
+    wap_enabled: bool,
     cl_context_id: Option<String>,
     cl_pending: Arc<AtomicUsize>,
     votes: Option<cl_votes::Capture>,
@@ -438,6 +443,7 @@ impl Recorder {
             service_name: config.service_name.clone(),
             context_id: config.context_id.clone(),
             pq_enabled: config.pq_enabled,
+            wap_enabled: config.wap_enabled,
             cl_context_id: config
                 .cl_context_data
                 .as_ref()
@@ -617,7 +623,7 @@ impl Recorder {
         event_name: &'static str,
         at: &Point,
         mode: Mode,
-        data: Value,
+        mut data: Value,
         context_id: Option<String>,
     ) -> bool {
         let Some(index) = EVENT_NAMES.iter().position(|n| *n == event_name) else {
@@ -636,10 +642,23 @@ impl Recorder {
         if self.stopped.load(Ordering::Relaxed)
             || at.unix_ns.parse::<u64>().is_err()
             || at.process_id != self.process_id
-            || !self.valid_record_body(event_name, &data)
         {
             self.health.dropped(index, 1);
             return false;
+        }
+        if !self.valid_record_body(event_name, &data) {
+            let dropped_attachment = is_wap_request_record(event_name, &data)
+                && data
+                    .as_object_mut()
+                    .and_then(|data| data.remove("wap_requests"))
+                    .is_some();
+            if dropped_attachment {
+                wap::loss("requests", "record_size");
+            }
+            if !dropped_attachment || !self.valid_record_body(event_name, &data) {
+                self.health.dropped(index, 1);
+                return false;
+            }
         }
         transport::emit(
             &self.logger,
@@ -651,9 +670,9 @@ impl Recorder {
         let object_record = event_name == "eth.cl.traffic_object_bytes";
         let expanded_context = event_name == "eth.cl.traffic_context"
             && (data.get("rpc_io").is_some() || data.get("protocol_io").is_some());
-        if object_record || expanded_context {
-            // The closed protocol/context maps and bounded object batches contain many small
-            // nested values. Allow a larger traversal budget but keep the serialized limit.
+        if object_record || expanded_context || is_wap_request_record(event_name, data) {
+            // The closed protocol/context maps, bounded object batches and fixed-length WAP
+            // vectors contain many small nested values. Keep the serialized record limit.
             let integer_limit = if object_record {
                 i64::MAX as u64
             } else {
@@ -812,6 +831,13 @@ pub(crate) fn unix_ns(time: SystemTime) -> u64 {
 }
 fn duration_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn is_wap_request_record(event_name: &str, data: &Value) -> bool {
+    matches!(
+        event_name,
+        "pq.aggregate_received" | "pq.aggregate_receive_incomplete"
+    ) && data.get("wap_requests").is_some()
 }
 
 // Bounded traversal rejects null/floating point/nonrepresentable integer values rather than

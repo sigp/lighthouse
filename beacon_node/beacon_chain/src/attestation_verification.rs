@@ -37,7 +37,7 @@ mod pq;
 
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, metrics,
-    observed_aggregates::{ObserveOutcome, ObservedAttestationKey},
+    observed_aggregates::{ObserveOutcome, ObservedAggregateAttestations, ObservedAttestationKey},
     observed_attesters::Error as ObservedAttestersError,
     single_attestation::single_attestation_to_attestation,
 };
@@ -553,6 +553,27 @@ fn process_slash_info<T: BeaconChainTypes>(
     }
 }
 
+/// An optional cache observation owned by this synchronous verification invocation.
+pub enum WapVerification<'a> {
+    Received(&'a mut dyn FnMut()),
+    LocalPublication(&'a mut dyn FnMut(pq_measurement::wap::Decision)),
+}
+
+fn observed_subset<E: EthSpec>(
+    cache: &mut ObservedAggregateAttestations<E>,
+    attestation: AttestationRef<'_, E>,
+    key: Hash256,
+    wap: Option<&mut WapVerification<'_>>,
+) -> Result<bool, Error> {
+    let subset = cache
+        .is_known_subset(attestation, key)
+        .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?;
+    if subset && let Some(WapVerification::LocalPublication(checked)) = wap {
+        checked(pq_measurement::wap::Decision::Suppress);
+    }
+    Ok(subset)
+}
+
 impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
     /// Returns `Ok(Self)` if the `signed_aggregate` is valid to be (re)published on the gossip
     /// network.
@@ -568,6 +589,7 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
     fn verify_early_checks(
         signed_aggregate: &SignedAggregateAndProof<T::EthSpec>,
         chain: &BeaconChain<T>,
+        wap: Option<&mut WapVerification<'_>>,
     ) -> Result<Hash256, Error> {
         let attestation = signed_aggregate.message().aggregate();
 
@@ -606,16 +628,15 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
         // [New in Electra:EIP7549]
         verify_committee_index(attestation, fork_name)?;
 
-        if chain
-            .observed_attestations
-            .write()
-            .is_known_subset(attestation, observed_attestation_key_root)
-            .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         {
-            metrics::inc_counter(&metrics::AGGREGATED_ATTESTATION_SUBSETS);
-            return Err(Error::AttestationSupersetKnown(
-                observed_attestation_key_root,
-            ));
+            let mut cache = chain.observed_attestations.write();
+            if observed_subset(&mut cache, attestation, observed_attestation_key_root, wap)? {
+                drop(cache);
+                metrics::inc_counter(&metrics::AGGREGATED_ATTESTATION_SUBSETS);
+                return Err(Error::AttestationSupersetKnown(
+                    observed_attestation_key_root,
+                ));
+            }
         }
 
         let aggregator_index = signed_aggregate.message().aggregator_index();
@@ -694,16 +715,16 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
         chain: &BeaconChain<T>,
     ) -> Result<Self, AttestationSlashInfo<'a, T, Error>> {
         use AttestationSlashInfo::*;
-        let observed_attestation_key_root = match Self::verify_early_checks(signed_aggregate, chain)
-        {
-            Ok(root) => root,
-            Err(e) => {
-                return Err(SignatureNotChecked(
-                    signed_aggregate.message().aggregate(),
-                    e,
-                ));
-            }
-        };
+        let observed_attestation_key_root =
+            match Self::verify_early_checks(signed_aggregate, chain, None) {
+                Ok(root) => root,
+                Err(e) => {
+                    return Err(SignatureNotChecked(
+                        signed_aggregate.message().aggregate(),
+                        e,
+                    ));
+                }
+            };
 
         // Committees must be sorted by ascending index order 0..committees_per_slot
         let get_indexed_attestation_with_committee =
@@ -867,8 +888,16 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
         signed_aggregate: &'a SignedAggregateAndProof<T::EthSpec>,
         chain: &BeaconChain<T>,
     ) -> Result<Self, Error> {
+        Self::verify_observed(signed_aggregate, chain, None)
+    }
+
+    pub(crate) fn verify_observed(
+        signed_aggregate: &'a SignedAggregateAndProof<T::EthSpec>,
+        chain: &BeaconChain<T>,
+        wap: Option<WapVerification<'_>>,
+    ) -> Result<Self, Error> {
         if let SignedAggregateAndProof::Pq(aggregate) = signed_aggregate {
-            return Self::verify_pq(signed_aggregate, aggregate, chain);
+            return Self::verify_pq(signed_aggregate, aggregate, chain, wap);
         }
         let indexed = IndexedAggregatedAttestation::verify(signed_aggregate, chain)?;
         Self::from_indexed(indexed, chain, CheckAttestationSignature::Yes)

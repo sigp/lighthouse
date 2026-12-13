@@ -25,7 +25,7 @@ pub struct ValidatorClient {
         long,
         value_name = "FAMILIES",
         value_parser = pq_measurement::client::event_families,
-        help = "Enable the selected measurement event families (pq). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces or ordinary-log export."
+        help = "Enable the selected measurement event families (pq, or pq,wap). Native WAP observations are collected on the beacon node. Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces or ordinary-log export."
     )]
     pub telemetry_events: Option<String>,
     #[clap(
@@ -601,7 +601,19 @@ mod pq_measurement_cli_tests {
             let enabled = parse(["validator_client", "--telemetry-events", family]).unwrap();
             assert_eq!(enabled.telemetry_events.as_deref(), Some("pq"));
         }
-        for family in ["", "pq,", "*", "pq.*", "eth.cl", "pq,eth.cl", " pq", "PQ"] {
+        let wap = parse(["validator_client", "--telemetry-events", "wap,pq"]).unwrap();
+        assert_eq!(wap.telemetry_events.as_deref(), Some("pq,wap"));
+        for family in [
+            "",
+            "pq,",
+            "*",
+            "pq.*",
+            "eth.cl",
+            "pq,eth.cl",
+            " pq",
+            "PQ",
+            "wap",
+        ] {
             assert!(parse(["validator_client", "--telemetry-events", family]).is_err());
         }
         assert!(

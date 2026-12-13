@@ -462,7 +462,7 @@ pub fn cli_app() -> Command {
                 .long("telemetry-events")
                 .value_name("FAMILIES")
                 .value_parser(pq_measurement::client::event_families)
-                .help("Enable the selected measurement event families (pq, cl, bandwidth, cl-ptc, cl-attestation). Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
+                .help("Enable the selected measurement event families (pq, cl, bandwidth, cl-ptc, cl-attestation, wap). The wap profile requires pq. Configure export with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in OTEL_RESOURCE_ATTRIBUTES; does not enable traces, ordinary-log export or observer duties.")
         )
         .arg(
             Arg::new("telemetry-ptc-slots")
@@ -1806,6 +1806,8 @@ mod pq_measurement_cli_tests {
         for families in [
             "pq",
             "pq,pq",
+            "pq,wap",
+            "wap,pq",
             "cl",
             "pq,cl",
             "cl,pq,cl",
@@ -1920,7 +1922,18 @@ mod pq_measurement_cli_tests {
 
     #[test]
     fn events_require_known_explicit_family_and_single_option() {
-        for family in ["", "pq,", "*", "pq.*", "eth.cl", "pq,eth.cl", " pq", "PQ"] {
+        for family in [
+            "",
+            "pq,",
+            "*",
+            "pq.*",
+            "eth.cl",
+            "pq,eth.cl",
+            " pq",
+            "PQ",
+            "wap",
+            "cl,wap",
+        ] {
             assert!(
                 cli_app()
                     .try_get_matches_from([

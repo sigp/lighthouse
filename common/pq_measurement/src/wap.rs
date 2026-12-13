@@ -1,0 +1,517 @@
+//! Opt-in native Waggle requester and publication-suppression observations.
+use crate::{Point, Recorder, global};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{LazyLock, Mutex},
+};
+
+pub const PIECES: usize = 64;
+const NEVER: u32 = u32::MAX;
+const DUTY_SLOTS: usize = 256;
+static DUTIES: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+static COHORTS: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
+    metrics::try_create_int_counter_vec(
+        "pq_measurement_wap_trackers_total",
+        "Native remote receive tracker selections and attachment dispositions",
+        &["sample", "outcome"],
+    )
+});
+static LOSSES: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
+    metrics::try_create_int_counter_vec(
+        "pq_measurement_wap_observation_losses_total",
+        "WAP observations lost before a record or attachment exists",
+        &["hook", "reason"],
+    )
+});
+
+pub(crate) const SAMPLING_POLICY: &str = "Select at native remote tracker creation. Ordinary: the low nibble of SHA-256(48-byte SSZ AggregateID)[0] equals the corresponding nibble of SHA-256(eth.node.id)[0]. Duty: candidates for committees known locally at creation, using the slot if head state cannot identify a unique committee. Resolve slot candidates with the verified header where available; keep unresolved slot candidates. Both counts once. Piece progress and request timings share the selection and a 256-active-tracker process cap, including incomplete closures.";
+
+pub(crate) fn context(observed: bool) -> Value {
+    let coverage = if observed {
+        "observed"
+    } else {
+        "not_applicable"
+    };
+    json!({
+        "requests": {
+            "coverage": coverage,
+            "description": if observed {format!("{SAMPLING_POLICY} Duty discovery uses the BN's validated local aggregation duties (256 slots retained). Accepted metadata, provider count at scheduler reservation with remaining per-peer capacity, and successful native metadata admission. Timeouts are observed in native expiry scans and the overdue other-peer retention path, once per outstanding attempt. A reply/cancellation that clears an attempt before an expiry observation contributes no timeout. Health counts candidates, cohort selection, capacity, attachment, late discovery and loss. No retrospective promotion or request tags.")} else {"No native Waggle requester in this process.".into()}
+        },
+        "request_writes": {
+            "coverage": "disabled",
+            "description": "Outbound frame flushes are outside this profile. No request tags."
+        },
+        "suppression_ready": {
+            "coverage": coverage,
+            "description": if observed {"PQ aggregate verifier, under the observed-attestations cache write guard after a new insertion or replacement, before production pool admission. Unsampled for every Waggle processing attempt. Subsets and attempts without a new cache update use not_reached; correlation loss uses not_exposed."} else {"No native Waggle aggregate validator in this process."}
+        },
+        "suppression": {
+            "coverage": coverage,
+            "description": if observed {"Local PQ publication verifier, at the positive early observed-attestations cache lookup or at the final cache observe decision under the same cache guard. Bound to a unique local duty or the exact revision in the current validated HTTP handoff. Each revision closes once in this process. A boolean coverage check exposes no covering message identity."} else {"No native Waggle publication verifier in this process."}
+        },
+        "service": {
+            "coverage": "disabled",
+            "description": "No provider response timing or cross-peer tags."
+        }
+    })
+}
+
+pub fn enabled() -> bool {
+    global().is_some_and(|recorder| recorder.wap_enabled)
+}
+
+pub(crate) fn tracker(sample: &'static str, outcome: &'static str) {
+    metrics::inc_counter_vec(&COHORTS, &[sample, outcome]);
+}
+
+pub(crate) fn loss(hook: &'static str, reason: &'static str) {
+    metrics::inc_counter_vec(&LOSSES, &[hook, reason]);
+}
+
+fn committee_bit(committee: u64) -> Option<u64> {
+    1_u64.checked_shl(committee.try_into().ok()?)
+}
+
+/// Called at real BN duty discovery, before receipt or publication. This does not inform
+/// dissemination policy. Both this writer and the network tracker reader use try_lock.
+pub fn note_duty(slot: u64, committee: u64) {
+    if !enabled() {
+        return;
+    }
+    let Some(bit) = committee_bit(committee) else {
+        loss("duty_selection", "overflow");
+        return;
+    };
+    let Ok(mut duties) = DUTIES.try_lock() else {
+        loss("duty_selection", "contention");
+        return;
+    };
+    if duties.len() == DUTY_SLOTS && !duties.contains_key(&slot) {
+        // Keep the newest bounded window from repeated duty refreshes.
+        if duties
+            .first_key_value()
+            .is_some_and(|(&oldest, _)| slot <= oldest)
+        {
+            return;
+        }
+        duties.pop_first();
+    }
+    *duties.entry(slot).or_default() |= bit;
+}
+
+fn duties_at(slot: u64) -> Option<u64> {
+    match DUTIES.try_lock() {
+        Ok(duties) => Some(duties.get(&slot).copied().unwrap_or_default()),
+        Err(_) => {
+            loss("duty_selection", "contention");
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Cohort {
+    pub(crate) ordinary: bool,
+    slot: u64,
+    known_duties: u64,
+    committee: Option<u64>,
+}
+
+impl Cohort {
+    pub(crate) fn at_creation(
+        slot: u64,
+        ordinary: bool,
+        committee: impl FnOnce() -> Option<u64>,
+    ) -> Option<Self> {
+        let known_duties = duties_at(slot)?;
+        Some(Self {
+            ordinary,
+            slot,
+            known_duties,
+            committee: (known_duties != 0).then(committee).flatten(),
+        })
+    }
+
+    fn duty_matches(&self, duties: u64) -> bool {
+        match self.committee {
+            Some(committee) => committee_bit(committee).is_some_and(|bit| duties & bit != 0),
+            None => duties != 0,
+        }
+    }
+
+    pub(crate) fn sample(&self) -> Option<&'static str> {
+        match (self.ordinary, self.duty_matches(self.known_duties)) {
+            (true, true) => Some("both"),
+            (true, false) => Some("ordinary"),
+            (false, true) => Some("duty"),
+            (false, false) => None,
+        }
+    }
+
+    pub(crate) fn verified_committee(&mut self, committee: u64) {
+        self.committee.get_or_insert(committee);
+    }
+
+    pub(crate) fn close(&self) {
+        if !self.duty_matches(self.known_duties)
+            && duties_at(self.slot).is_some_and(|duties| self.duty_matches(duties))
+        {
+            tracker(self.sample().unwrap_or("unselected"), "late_duty");
+        }
+    }
+}
+
+/// Fixed-size storage for a sampled native tracker; no peer identifiers are retained.
+#[derive(Debug)]
+pub struct Requests {
+    started: Point,
+    started_ns: u64,
+    first_available_us: [u32; PIECES],
+    first_request_us: [u32; PIECES],
+    providers_at_request: [u16; PIECES],
+    retries: [u16; PIECES],
+    timeouts: [u16; PIECES],
+    timed_out: u64,
+    valid: bool,
+}
+
+impl Requests {
+    pub(crate) fn new(recorder: &Recorder) -> Option<Box<Self>> {
+        let started = recorder.point();
+        let started_ns = started.mono_ns.parse().ok()?;
+        Some(Box::new(Self {
+            started,
+            started_ns,
+            first_available_us: [NEVER; PIECES],
+            first_request_us: [NEVER; PIECES],
+            providers_at_request: [0; PIECES],
+            retries: [0; PIECES],
+            timeouts: [0; PIECES],
+            timed_out: 0,
+            valid: true,
+        }))
+    }
+
+    pub fn advertised(&mut self, have: impl Iterator<Item = bool>) {
+        if let Some(recorder) = global() {
+            self.advertised_at(recorder.monotonic_ns(), have);
+        }
+    }
+
+    fn advertised_at(&mut self, now: u64, have: impl Iterator<Item = bool>) {
+        let elapsed = self.offset(now);
+        for (advertised, current) in have.zip(&mut self.first_available_us) {
+            if advertised && *current == NEVER {
+                if let Some(value) = elapsed {
+                    *current = value;
+                } else {
+                    self.valid = false;
+                }
+            }
+        }
+    }
+
+    pub fn needs_providers(&self, index: usize) -> bool {
+        self.first_request_us.get(index) == Some(&NEVER)
+    }
+
+    pub fn admitted(&mut self, index: usize, providers: usize) {
+        if let Some(recorder) = global() {
+            self.admitted_at(recorder.monotonic_ns(), index, providers);
+        }
+    }
+
+    fn admitted_at(&mut self, now: u64, index: usize, providers: usize) {
+        let elapsed = self.offset(now);
+        let Some(bit) = committee_bit(index as u64) else {
+            self.valid = false;
+            return;
+        };
+        self.timed_out &= !bit;
+        if self.needs_providers(index) {
+            if let (Some(value), Ok(providers), Some(first), Some(count)) = (
+                elapsed,
+                u16::try_from(providers),
+                self.first_request_us.get_mut(index),
+                self.providers_at_request.get_mut(index),
+            ) {
+                *first = value;
+                *count = providers;
+            } else {
+                self.valid = false;
+            }
+        } else {
+            self.valid &= increment(&mut self.retries, index);
+        }
+    }
+
+    /// The native attempt is still outstanding and the caller observed its effective expiry.
+    pub fn expired(&mut self, index: usize) {
+        let Some(bit) = committee_bit(index as u64) else {
+            self.valid = false;
+            return;
+        };
+        if self.timed_out & bit == 0 {
+            self.valid &= !self.needs_providers(index) && increment(&mut self.timeouts, index);
+            self.timed_out |= bit;
+        }
+    }
+
+    fn offset(&self, now: u64) -> Option<u32> {
+        u32::try_from(now.checked_sub(self.started_ns)? / 1000)
+            .ok()
+            .filter(|&elapsed| elapsed != NEVER)
+    }
+
+    pub fn data(&self, sample: &str) -> Option<Value> {
+        self.valid.then(|| {
+            json!({
+                "started": self.started,
+                "sample": sample,
+                "first_available_us": self.first_available_us.as_slice(),
+                "first_request_us": self.first_request_us.as_slice(),
+                "providers_at_request": self.providers_at_request.as_slice(),
+                "retries": self.retries.as_slice(),
+                "timeouts": self.timeouts.as_slice()
+            })
+        })
+    }
+}
+
+fn increment(counts: &mut [u16; PIECES], index: usize) -> bool {
+    if let Some(count) = counts.get_mut(index)
+        && let Some(incremented) = count.checked_add(1)
+    {
+        *count = incremented;
+        return true;
+    }
+    false
+}
+
+/// Compact paired reading taken under the observed-attestations guard. Convert it after
+/// releasing the native lock so no telemetry mutex or allocation is used at the boundary.
+#[derive(Debug, Clone, Copy)]
+pub struct CachePoint {
+    mono_ns: u64,
+    unix_ns: u64,
+}
+
+impl CachePoint {
+    pub fn now() -> Option<Self> {
+        let recorder = global()?;
+        let (mono_ns, unix_ns) = recorder.source_times();
+        Some(Self { mono_ns, unix_ns })
+    }
+
+    pub(crate) fn point(self, recorder: &Recorder) -> Point {
+        Point {
+            process_id: recorder.process_id().to_owned(),
+            mono_ns: self.mono_ns.to_string(),
+            unix_ns: self.unix_ns.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Suppress,
+    Proceed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Suppression {
+    checked: CachePoint,
+    decision: Decision,
+}
+
+impl Suppression {
+    pub fn observe(decision: Decision) -> Option<Self> {
+        Some(Self {
+            checked: CachePoint::now()?,
+            decision,
+        })
+    }
+
+    pub(crate) fn data(self, recorder: &Recorder) -> Value {
+        let decision = match self.decision {
+            Decision::Suppress => "suppress",
+            Decision::Proceed => "proceed",
+        };
+        json!({"checked": self.checked.point(recorder), "decision": decision})
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_duties() {
+    use crate::{duty, handoff};
+
+    let recorder = global().unwrap();
+    let schedule = |slot, committee| {
+        json!({"kind":"committee","slot":slot,"committee_index":committee,"committee_members":64,
+            "committees_per_slot":16,"aggregator_position":0,
+            "collection_unix_ns":"100","scheduled_publish_unix_ns":"200"})
+    };
+    let early = duty::committee_key(3110, 0, 0);
+    duty::schedule(early.clone(), schedule(3110, 0), Some(42)).unwrap();
+    let committee = duty::committee_for_wap(&[], 3110, 0, 42).unwrap();
+    committee
+        .checked(Suppression::observe(Decision::Suppress).unwrap())
+        .finish(
+            &recorder.point(),
+            "suppressed",
+            "already_covered",
+            None,
+            None,
+        );
+
+    let selected = duty::committee_key(3111, 0, 0);
+    let first = duty::schedule(selected.clone(), schedule(3111, 0), Some(42)).unwrap();
+    let stale = handoff::encode(std::slice::from_ref(&selected)).unwrap();
+    let mut revised = schedule(3111, 0);
+    revised["scheduled_publish_unix_ns"] = json!("300");
+    let second = duty::schedule(selected.clone(), revised, Some(42)).unwrap();
+    assert_eq!(second, (first.0, 1));
+    let current = handoff::encode(std::slice::from_ref(&selected)).unwrap();
+    duty::forget_for_test(&selected);
+
+    let mut imported = Vec::new();
+    handoff::import_observed(
+        &current,
+        |_| true,
+        |entry| {
+            imported.push(duty::CommitteeDuty::imported(entry).unwrap());
+        },
+    );
+    handoff::import_observed(
+        &stale,
+        |_| true,
+        |entry| {
+            let old = duty::CommitteeDuty::imported(entry).unwrap();
+            old.checked(Suppression::observe(Decision::Suppress).unwrap())
+                .finish(
+                    &recorder.point(),
+                    "suppressed",
+                    "already_covered",
+                    None,
+                    None,
+                );
+        },
+    );
+    assert_eq!(duty::get(&selected), Some(second.clone()));
+    let committee = duty::committee_for_wap(&imported, 3111, 0, 42).unwrap();
+    committee
+        .checked(Suppression::observe(Decision::Proceed).unwrap())
+        .finish(&recorder.point(), "failed", "queue_full", None, None);
+    assert!(duty::get(&selected).is_none());
+}
+
+#[cfg(test)]
+pub(crate) fn check_duties(records: &[Value]) {
+    let event = |slot| {
+        records
+            .iter()
+            .map(|event| &event["data"])
+            .find(|data| data["slot"] == slot && data.get("wap_suppression").is_some())
+            .unwrap()
+    };
+    let early = event(3110);
+    assert_eq!(early["outcome"], "suppressed");
+    assert_eq!(early["wap_suppression"]["decision"], "suppress");
+    assert!(early["wap_suppression"].get("covering_message").is_none());
+    let later = event(3111);
+    assert_eq!(later["revision"], 1);
+    assert_eq!(later["outcome"], "failed");
+    assert_eq!(later["reason"], "queue_full");
+    assert_eq!(later["wap_suppression"]["decision"], "proceed");
+    assert!(later.get("published_at").is_none());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requests() -> Requests {
+        Requests {
+            started: Point {
+                process_id: "p".into(),
+                unix_ns: "100".into(),
+                mono_ns: "100".into(),
+            },
+            started_ns: 100,
+            first_available_us: [NEVER; PIECES],
+            first_request_us: [NEVER; PIECES],
+            providers_at_request: [0; PIECES],
+            retries: [0; PIECES],
+            timeouts: [0; PIECES],
+            timed_out: 0,
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn requester_preserves_zero_first_observation_and_native_attempt_identity() {
+        let mut requests = requests();
+        requests.advertised_at(1099, (0..PIECES).map(|index| index == 63));
+        requests.advertised_at(1100, (0..PIECES).map(|index| index >= 62));
+        assert_eq!(requests.first_available_us[63], 0);
+        assert_eq!(requests.first_available_us[62], 1);
+        assert_eq!(requests.first_available_us[61], NEVER);
+        requests.admitted_at(500, 63, 2);
+        // Repeated scans, and a late reply from another provider, can see the same deadline.
+        requests.expired(63);
+        requests.expired(63);
+        // A subsequent admitted attempt starts a new deadline even after native cancellation.
+        requests.admitted_at(1200, 63, 1);
+        requests.admitted_at(2200, 63, 3);
+        requests.expired(63);
+        assert_eq!(requests.first_request_us[63], 0);
+        assert_eq!(requests.providers_at_request[63], 2);
+        assert_eq!(requests.retries[63], 2);
+        assert_eq!(requests.timeouts[63], 2);
+        assert!(requests.data("ordinary").is_some());
+        assert_eq!(requests.providers_at_request[62], 0);
+        assert_eq!(requests.timeouts[62], 0);
+    }
+
+    #[test]
+    fn requester_drops_invalid_and_overflowed_vectors() {
+        let mut overflow = requests();
+        overflow.admitted_at(100, 0, usize::from(u16::MAX) + 1);
+        assert!(overflow.data("ordinary").is_none());
+
+        let mut overflow = requests();
+        overflow.admitted_at(100, 0, 1);
+        overflow.retries[0] = u16::MAX;
+        overflow.admitted_at(100, 0, 1);
+        assert!(overflow.data("ordinary").is_none());
+
+        let mut overflow = requests();
+        overflow.advertised_at(100 + 1_000 * u64::from(NEVER), std::iter::once(true));
+        assert!(overflow.data("ordinary").is_none());
+
+        let mut missed_admission = requests();
+        missed_admission.expired(0);
+        assert!(missed_admission.data("ordinary").is_none());
+    }
+
+    #[test]
+    fn immutable_coverage_is_independent_and_optional_paths_are_disabled() {
+        for observed in [false, true] {
+            let context = context(observed);
+            for field in ["requests", "suppression_ready", "suppression"] {
+                assert_eq!(
+                    context[field]["coverage"],
+                    if observed {
+                        "observed"
+                    } else {
+                        "not_applicable"
+                    }
+                );
+            }
+            for field in ["request_writes", "service"] {
+                assert_eq!(context[field]["coverage"], "disabled");
+            }
+        }
+    }
+}

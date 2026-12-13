@@ -1,10 +1,11 @@
 use super::{
     Error, IndexedAggregatedAttestation, IndexedUnaggregatedAttestation,
-    VerifiedAggregatedAttestation, VerifiedUnaggregatedAttestation, verify_committee_index,
+    VerifiedAggregatedAttestation, VerifiedUnaggregatedAttestation, WapVerification,
+    verify_committee_index,
 };
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, metrics,
-    observed_aggregates::{ObserveOutcome, ObservedAttestationKey},
+    observed_aggregates::{ObserveOutcome, ObservedAggregateAttestations, ObservedAttestationKey},
 };
 use pq_prover::Proof;
 use state_processing::{per_block_processing::errors::AttestationInvalid, pq};
@@ -82,6 +83,7 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
         signed_aggregate: &'a SignedAggregateAndProof<T::EthSpec>,
         aggregate: &SignedAggregateAndProofPq<T::EthSpec>,
         chain: &BeaconChain<T>,
+        mut wap: Option<WapVerification<'_>>,
     ) -> Result<Self, Error> {
         let attestation = &aggregate.message.aggregate;
         let data = &attestation.data;
@@ -89,7 +91,11 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
             return Err(Error::InvalidSignature);
         }
         verify_committee_index(AttestationRef::Pq(attestation), ForkName::Pq)?;
-        let key = IndexedAggregatedAttestation::verify_early_checks(signed_aggregate, chain)?;
+        let key = IndexedAggregatedAttestation::verify_early_checks(
+            signed_aggregate,
+            chain,
+            wap.as_mut(),
+        )?;
         let aggregator_index = aggregate.message.aggregator_index;
         let state = pq_aggregate_state(chain, data.target.epoch)?;
         // [Modified in EIP-8529] The aggregator signs the `AggregateHeader`, which commits to the
@@ -135,13 +141,13 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
         {
             return Err(Error::AggregatorAlreadyKnown(aggregator_index));
         }
-        if let ObserveOutcome::Subset = chain
-            .observed_attestations
-            .write()
-            .observe_item(AttestationRef::Pq(attestation), Some(key))
-            .map_err(BeaconChainError::from)?
         {
-            return Err(Error::AttestationSupersetKnown(key));
+            let mut cache = chain.observed_attestations.write();
+            if observe_verified_coverage(&mut cache, attestation, key, wap)?
+                == ObserveOutcome::Subset
+            {
+                return Err(Error::AttestationSupersetKnown(key));
+            }
         }
         let mut indices = indices;
         indices.sort_unstable();
@@ -155,6 +161,32 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
             }),
         })
     }
+}
+
+/// The caller holds the observed-attestations write guard until the resulting observation
+/// is captured. This is independent of subsequent fork-choice and pool outcomes.
+fn observe_verified_coverage<E: EthSpec>(
+    cache: &mut ObservedAggregateAttestations<E>,
+    attestation: &AttestationPq<E>,
+    key: Hash256,
+    wap: Option<WapVerification<'_>>,
+) -> Result<ObserveOutcome, Error> {
+    use pq_measurement::wap::Decision;
+
+    let outcome = cache
+        .observe_item(AttestationRef::Pq(attestation), Some(key))
+        .map_err(BeaconChainError::from)?;
+    match (wap, &outcome) {
+        (Some(WapVerification::LocalPublication(checked)), ObserveOutcome::Subset) => {
+            checked(Decision::Suppress);
+        }
+        (Some(WapVerification::LocalPublication(checked)), ObserveOutcome::New) => {
+            checked(Decision::Proceed);
+        }
+        (Some(WapVerification::Received(ready)), ObserveOutcome::New) => ready(),
+        _ => {}
+    }
+    Ok(outcome)
 }
 
 /// Returns the state that the aggregates of `target_epoch` are validated against: the state of
@@ -267,6 +299,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         pq::is_aggregator_at_slot(&head.beacon_state, slot, aggregator_index).ok()
     }
 
+    /// The aggregator's unique committee according to the current head. The signed
+    /// header resolves candidates that were ambiguous or unavailable at tracker creation.
+    pub fn pq_aggregation_committee_at_slot(&self, slot: Slot, aggregator: u64) -> Option<u64> {
+        let head = self.try_head_snapshot()?;
+        let mut matches = pq::aggregation_committees_at_slot(&head.beacon_state, slot)
+            .ok()?
+            .iter()
+            .enumerate()
+            .filter_map(|(index, committee)| committee.contains(&aggregator).then_some(index));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first as u64)
+    }
+
     /// Whether a valid aggregate with the attestation data and committee of `attestation` is known
     /// whose attesters include all attesters of `attestation`.
     ///
@@ -329,5 +374,126 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             &signed_header.signature,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wap_tests {
+    use super::*;
+    use crate::attestation_verification::observed_subset;
+    use pq_measurement::wap::Decision;
+    use types::{AttestationData, Checkpoint, CommitteeBitsPq, MainnetEthSpec};
+
+    fn candidate(signers: &[usize]) -> AttestationPq<MainnetEthSpec> {
+        let mut committee_bits = CommitteeBitsPq::<MainnetEthSpec>::default();
+        committee_bits.set(0, true).unwrap();
+        let mut aggregation_bits = ssz::ProgressiveBitList::with_capacity(4);
+        for &index in signers {
+            aggregation_bits.set(index, true).unwrap();
+        }
+        AttestationPq {
+            data: AttestationData {
+                slot: Slot::new(1),
+                index: 0,
+                beacon_block_root: Hash256::ZERO,
+                source: Checkpoint::default(),
+                target: Checkpoint::default(),
+            },
+            committee_bits,
+            aggregation_bits,
+        }
+    }
+
+    #[test]
+    fn cache_update_is_readiness_and_duplicate_adds_no_visibility() {
+        let mut cache = ObservedAggregateAttestations::default();
+        let attestation = candidate(&[0]);
+        let cover = candidate(&[0, 1]);
+        let key = Hash256::ZERO;
+        let calls = std::cell::Cell::new(0);
+        let mut ready = || calls.set(calls.get() + 1);
+        assert!(!observed_subset(&mut cache, AttestationRef::Pq(&attestation), key, None).unwrap());
+
+        // First insertion and a replacement are observable directly in the real cache.
+        for update in [&attestation, &cover] {
+            assert_eq!(
+                observe_verified_coverage(
+                    &mut cache,
+                    update,
+                    key,
+                    Some(WapVerification::Received(&mut ready))
+                )
+                .unwrap(),
+                ObserveOutcome::New,
+            );
+        }
+        assert!(observed_subset(&mut cache, AttestationRef::Pq(&attestation), key, None).unwrap());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            observe_verified_coverage(
+                &mut cache,
+                &attestation,
+                key,
+                Some(WapVerification::Received(&mut ready))
+            )
+            .unwrap(),
+            ObserveOutcome::Subset,
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn local_check_records_early_hit_or_final_cache_outcome() {
+        let mut cache = ObservedAggregateAttestations::default();
+        let attestation = candidate(&[0]);
+        let cover = candidate(&[0, 1]);
+        let key = Hash256::ZERO;
+        let decision = std::cell::Cell::new(None);
+        let mut observe = |result| decision.set(Some(result));
+
+        // An early negative is provisional. While proof verification runs, another
+        // attempt can put verified coverage in the cache.
+        assert!(
+            !observed_subset(
+                &mut cache,
+                AttestationRef::Pq(&attestation),
+                key,
+                Some(&mut WapVerification::LocalPublication(&mut observe)),
+            )
+            .unwrap()
+        );
+        assert_eq!(decision.get(), None);
+        observe_verified_coverage(&mut cache, &cover, key, None).unwrap();
+        observe_verified_coverage(
+            &mut cache,
+            &attestation,
+            key,
+            Some(WapVerification::LocalPublication(&mut observe)),
+        )
+        .unwrap();
+        assert_eq!(decision.get(), Some(Decision::Suppress));
+
+        decision.set(None);
+        assert!(
+            observed_subset(
+                &mut cache,
+                AttestationRef::Pq(&attestation),
+                key,
+                Some(&mut WapVerification::LocalPublication(&mut observe)),
+            )
+            .unwrap()
+        );
+        assert_eq!(decision.get(), Some(Decision::Suppress));
+
+        decision.set(None);
+        let mut new_cache = ObservedAggregateAttestations::default();
+        observe_verified_coverage(
+            &mut new_cache,
+            &attestation,
+            key,
+            Some(WapVerification::LocalPublication(&mut observe)),
+        )
+        .unwrap();
+        assert_eq!(decision.get(), Some(Decision::Proceed));
     }
 }

@@ -139,7 +139,8 @@ Options:
           URL of the OpenTelemetry collector to export tracing spans (e.g.,
           http://localhost:4317). If not set, tracing export is disabled.
       --telemetry-events <FAMILIES>
-          Enable the selected measurement event families (pq). Configure export
+          Enable the selected measurement event families (pq, or pq,wap). Native
+          WAP observations are collected on the beacon node. Configure export
           with OTEL_EXPORTER_OTLP_LOGS_* and eth.node.id in
           OTEL_RESOURCE_ATTRIBUTES; does not enable traces or ordinary-log
           export.

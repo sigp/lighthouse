@@ -1169,8 +1169,11 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
         crate::client::AggregateTransports {
             gossipsub: true,
             waggle: Some((Duration::from_millis(250), Duration::from_millis(100))),
+            wap: true,
         },
     );
+    c.context_data["wap"] = crate::wap::context(true);
+    c.wap_enabled = true;
     c.cl_context_data = Some(crate::cl::context(
         &format!("0x{:064x}", 1),
         0,
@@ -1193,6 +1196,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     crate::gossip::exercise_test_eviction_and_full_export_queue();
     let (handoff_owner, handoff_operation) = crate::handoff::exercise_test_ownership();
     crate::waggle::exercise_export();
+    crate::wap::exercise_duties();
 
     let proposal_key = duty::proposal_key(100);
     let deadline = recorder.point().unix_ns.parse::<u64>().unwrap() + 1_000_000_000;
@@ -1373,6 +1377,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     crate::cl::check_test_queued_admission(&records);
     crate::cl::check_registry_regression_records(&records);
     crate::waggle::check_export(&records);
+    crate::wap::check_duties(&records);
     for record in &records {
         assert_eq!(record["schema_version"], "eth.telemetry/0.6");
         if record["event_name"] == "pq.duty_completed" {

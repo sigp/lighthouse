@@ -56,6 +56,13 @@ impl AggregateMessage {
         }
     }
 
+    pub(crate) fn waggle_slot(&self) -> Option<u64> {
+        match self.identity {
+            AggregateIdentity::Waggle { slot, .. } => Some(slot),
+            AggregateIdentity::Gossipsub { .. } => None,
+        }
+    }
+
     pub fn gossipsub(topic: &str, gossip_message_id: Option<&str>) -> Self {
         Self {
             topic: topic.into(),
@@ -141,6 +148,7 @@ struct Attempt {
     submitted: Option<Point>,
     started: Option<Point>,
     finished: Option<Point>,
+    wap_ready: Option<crate::wap::CachePoint>,
     closed: bool,
     loss_epoch: u64,
     committee: Value,
@@ -210,6 +218,7 @@ fn fresh(reference: Reference) -> Attempt {
         submitted: None,
         started: None,
         finished: None,
+        wap_ready: None,
         closed: false,
         loss_epoch: LOSS_EPOCH.load(Ordering::Relaxed),
         committee: json!({"missing":"not_checked"}),
@@ -423,6 +432,33 @@ impl ValidationScope {
         }
     }
 }
+impl ValidationScope {
+    /// Capture both boundaries against the exact Waggle attempt that entered validation.
+    /// If correlation was lost, leave the base summary's existing loss handling in effect.
+    pub fn finish_waggle(&self, ready: Option<crate::wap::CachePoint>) {
+        let Some(recorder) = global() else { return };
+        let finished = recorder.point();
+        let captured = VALIDATION.with(|value| {
+            let current = value.borrow();
+            let (id, reference) = current.as_ref()?;
+            with_state_result("finished_waggle", |state| {
+                if let Some(receipt) = state.messages.get_mut(id)
+                    && &receipt.current.reference == reference
+                    && !receipt.current.closed
+                {
+                    receipt.current.finished = Some(finished);
+                    receipt.current.wap_ready = ready;
+                    return true;
+                }
+                false
+            })
+        });
+        if captured != Some(true) {
+            crate::wap::loss("suppression_ready", "attempt_state");
+        }
+    }
+}
+
 impl Drop for ValidationScope {
     fn drop(&mut self) {
         VALIDATION.with(|value| *value.borrow_mut() = self.previous.take());
@@ -591,6 +627,12 @@ fn complete_if(id: &str, close: Close, expected: Option<&Reference>) {
         "outcome":close.outcome,"pool_outcome":close.pool,"reason":close.reason,
         "closed":{"at":closed,"cause":"resolved"}
     });
+    if recorder.wap_enabled && receipt.message.waggle_slot().is_some() {
+        data["wap_suppression_ready"] = match attempt.wap_ready {
+            Some(ready) => json!(ready.point(recorder)),
+            None => json!({"missing": if refused { "not_reached" } else { missing }}),
+        };
+    }
     if let Some(stage) = close.decision_stage {
         data["decision_stage"] = json!(stage);
     }

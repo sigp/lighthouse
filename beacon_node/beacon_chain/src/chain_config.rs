@@ -51,6 +51,9 @@ pub struct ChainConfig {
     /// Explicitly enable the PQ event family; OTLP environment alone does not enable collection.
     #[serde(default)]
     pub telemetry_events: bool,
+    /// Extend PQ telemetry with native Waggle request and suppression observations.
+    #[serde(default)]
+    pub telemetry_wap: bool,
     /// Independently enable consensus-object timing.
     #[serde(default)]
     pub telemetry_cl: bool,
@@ -188,6 +191,7 @@ impl Default for ChainConfig {
             pq_timing_output: None,
             pq_observer_merge_output: None,
             telemetry_events: false,
+            telemetry_wap: false,
             telemetry_cl: false,
             telemetry_bandwidth: false,
             telemetry_votes: Default::default(),

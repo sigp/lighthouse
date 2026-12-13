@@ -6,6 +6,7 @@ use std::time::Duration;
 pub struct AggregateTransports {
     pub gossipsub: bool,
     pub waggle: Option<(Duration, Duration)>,
+    pub wap: bool,
 }
 
 impl Default for AggregateTransports {
@@ -13,6 +14,7 @@ impl Default for AggregateTransports {
         Self {
             gossipsub: true,
             waggle: None,
+            wap: false,
         }
     }
 }
@@ -23,16 +25,20 @@ pub fn event_families(value: &str) -> Result<String, String> {
     if value.split(',').all(|family| {
         matches!(
             family,
-            "pq" | "cl" | "bandwidth" | "cl-ptc" | "cl-attestation"
+            "pq" | "cl" | "bandwidth" | "cl-ptc" | "cl-attestation" | "wap"
         )
     }) {
-        Ok(["pq", "cl", "bandwidth", "cl-ptc", "cl-attestation"]
+        let has = |selector| value.split(',').any(|family| family == selector);
+        if has("wap") && !has("pq") {
+            return Err("--telemetry-events=wap requires pq in --telemetry-events".into());
+        }
+        Ok(["pq", "cl", "bandwidth", "cl-ptc", "cl-attestation", "wap"]
             .into_iter()
             .filter(|family| value.split(',').any(|v| v == *family))
             .collect::<Vec<_>>()
             .join(","))
     } else {
-        Err("--telemetry-events accepts pq,cl,bandwidth,cl-ptc,cl-attestation (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
+        Err("--telemetry-events accepts pq,cl,bandwidth,cl-ptc,cl-attestation,wap (comma-separated, case-sensitive, no whitespace or empty selectors)".into())
     }
 }
 
@@ -45,6 +51,7 @@ pub fn start(
     slot_duration: Duration,
     client_commit: &str,
     prover: Option<(&str, Option<usize>)>,
+    wap: bool,
 ) -> Result<(), String> {
     start_families(
         role,
@@ -58,7 +65,10 @@ pub fn start(
         false,
         false,
         false,
-        AggregateTransports::default(),
+        AggregateTransports {
+            wap,
+            ..Default::default()
+        },
     )
 }
 
@@ -129,6 +139,8 @@ pub fn start_with_votes(
         }
     }
     let node_id = &settings.node_id;
+    let wap_selected = transports.wap;
+    let observes_wap = wap_selected && bn && transports.waggle.is_some();
     let aggregate_transports = aggregate_context(bn, transports);
     let mut data = json!({
         "network":network,"genesis_root":genesis_root,"genesis_unix_ns":Duration::from_secs(genesis_time).as_nanos().to_string(),
@@ -177,9 +189,17 @@ pub fn start_with_votes(
             execution_enabled,
         )
     });
+    if wap_selected {
+        data["wap"] = crate::wap::context(observes_wap);
+        if let Some(revision) = data["instrumentation_revision"].as_str() {
+            data["instrumentation_revision"] =
+                json!(format!("{revision}. Native WAP spec d3bbf2f."));
+        }
+    }
     let producer = settings.resources.get("eth.cl.producer.ref").cloned();
     let mut config = Config::from_settings(settings, format!("lighthouse-{role}"), data)?;
     config.pq_enabled = pq_enabled;
+    config.wap_enabled = observes_wap;
     config.cl_context_data = cl_context;
     config.bandwidth_context_data = bandwidth_enabled.then(|| {
         let resource = |key: &str| {
@@ -264,7 +284,7 @@ pub(crate) fn aggregate_context(bn: bool, transports: AggregateTransports) -> Va
             "piece_progress":{
                 "coverage":"observed","format":"woof_all_64_v1",
                 "code_location":"validated header retention and first validated index insertion in the native remote tracker",
-                "sampling_policy":crate::waggle::SAMPLING_POLICY
+                "sampling_policy":if transports.wap {crate::wap::SAMPLING_POLICY} else {crate::waggle::SAMPLING_POLICY}
             },
             "dissemination_policy":{
                 "push_phase_ms":duration(push_phase), "request_delay_ms":duration(request_delay)
@@ -339,6 +359,8 @@ mod tests {
         assert_eq!(event_families("pq,pq").unwrap(), "pq");
         assert_eq!(event_families("cl").unwrap(), "cl");
         assert_eq!(event_families("cl,pq,cl").unwrap(), "pq,cl");
+        assert_eq!(event_families("wap,pq,wap").unwrap(), "pq,wap");
+        assert_eq!(event_families("wap,cl,pq").unwrap(), "pq,cl,wap");
         for value in [
             "",
             "pq,",
@@ -353,6 +375,8 @@ mod tests {
             "pq,eth.cl",
             "cl-readiness",
             "pq,cl-readiness",
+            "wap",
+            "cl,wap",
         ] {
             assert!(event_families(value).is_err(), "{value}");
         }

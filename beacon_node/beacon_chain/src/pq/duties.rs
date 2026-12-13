@@ -34,13 +34,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             || slot < current
             || slot > current.saturating_add(slots_per_epoch.saturating_mul(2))
             || committee as usize >= T::EthSpec::max_committees_per_slot_pq()
-            || self
-                .head_snapshot()
+        {
+            return;
+        }
+        {
+            let head = self.head_snapshot();
+            if head
                 .beacon_state
                 .get_validator(validator_index as usize)
                 .is_err()
-        {
-            return;
+            {
+                return;
+            }
+            if pq_measurement::wap::enabled()
+                && pq::is_aggregator(&head.beacon_state, slot, committee, validator_index)
+                    == Ok(true)
+            {
+                pq_measurement::wap::note_duty(slot.as_u64(), committee);
+            }
         }
         provers
             .local_duties
@@ -167,6 +178,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     && let Some(window) = self.pq_committee_window_at(duty.slot, position)
                     && let Some(publish_until) = self.pq_committee_publish_until(duty.slot)
                 {
+                    if duty.slot >= clock_slot {
+                        pq_measurement::wap::note_duty(duty.slot.as_u64(), duty.index);
+                    }
                     if duty.slot >= clock_slot
                         && pq_measurement::global().is_some()
                         && let (Ok(beacon_committee), Ok(count)) = (

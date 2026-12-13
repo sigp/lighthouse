@@ -9,7 +9,7 @@ use crate::utils::{
 };
 use crate::version::{V1, V2, V3, add_ssz_content_type_header, unsupported_version_rejection};
 use crate::{StateId, attester_duties, metrics, proposer_duties, ptc_duties, sync_committees};
-use beacon_chain::attestation_verification::VerifiedAttestation;
+use beacon_chain::attestation_verification::{VerifiedAttestation, WapVerification};
 use beacon_chain::inclusion_list_store::InsertOutcome;
 use beacon_chain::inclusion_list_verification::InclusionListVerificationError;
 use beacon_chain::proposer_preferences_verification::ProposerPreferencesError;
@@ -1342,11 +1342,23 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                         ))
                     })?;
                     let seen_timestamp = chain.slot_clock.now_duration().unwrap_or_default();
+                    let observe_wap = pq_measurement::wap::enabled() && fork_name == ForkName::Pq;
+                    let mut imported_duties = Vec::new();
                     if let Some(header) = measurement_headers.get(pq_measurement::handoff::HEADER).and_then(|value|value.to_str().ok()) {
-                        pq_measurement::handoff::import(header, |entry| !entry.is_proposal() && aggregates.iter().any(|item|
-                            Some(item.message().aggregate().data().slot.as_u64())==entry.slot()
-                            && item.message().aggregate().committee_index()==entry.committee()
-                            && Some(item.message().aggregator_index())==entry.validator_index));
+                        pq_measurement::handoff::import_observed(
+                            header,
+                            |entry| !entry.is_proposal() && aggregates.iter().any(|item|
+                                Some(item.message().aggregate().data().slot.as_u64())==entry.slot()
+                                && item.message().aggregate().committee_index()==entry.committee()
+                                && Some(item.message().aggregator_index())==entry.validator_index),
+                            |entry| {
+                                if observe_wap
+                                    && let Some(duty) = pq_measurement::duty::CommitteeDuty::imported(entry)
+                                {
+                                    imported_duties.push(duty);
+                                }
+                            },
+                        );
                     }
                     let mut verified_aggregates = Vec::with_capacity(aggregates.len());
                     let mut messages = Vec::with_capacity(aggregates.len());
@@ -1355,7 +1367,27 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
 
                     // Verify that all messages in the post are valid before processing further
                     for (index, aggregate) in aggregates.iter().enumerate() {
-                        match chain.verify_aggregated_attestation_for_gossip(aggregate) {
+                        let duty = if observe_wap {
+                            let message = aggregate.message();
+                            message.aggregate().committee_index().and_then(|committee| {
+                                pq_measurement::duty::committee_for_wap(
+                                    &imported_duties,
+                                    message.aggregate().data().slot.as_u64(),
+                                    committee,
+                                    message.aggregator_index(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let mut checked_at = None;
+                        let mut capture_check = |decision| {
+                            checked_at = pq_measurement::wap::Suppression::observe(decision);
+                        };
+                        let observation = duty.as_ref().map(|_| WapVerification::LocalPublication(&mut capture_check));
+                        let verified = chain.verify_aggregated_attestation_observed(aggregate, observation);
+                        let mut checked = duty.zip(checked_at).map(|(duty, check)| duty.checked(check));
+                        match verified {
                             Ok(verified_aggregate) => {
                                 match verified_aggregate.aggregate() {
                                     // [Modified in Pq:EIP8529] The aggregates of the PQ fork are
@@ -1364,10 +1396,18 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                                     // that header.
                                     SignedAggregateAndProof::Pq(aggregate) => {
                                         match NewAggregate::new(aggregate) {
-                                            Ok(new_aggregate) => {
+                                            Ok(mut new_aggregate) => {
+                                                if let Some(checked) = checked.take() {
+                                                    new_aggregate.attach_wap(checked);
+                                                }
                                                 new_aggregates.push((index, new_aggregate))
                                             }
                                             Err(e) => {
+                                                if let Some(checked) = checked.take()
+                                                    && let Some(terminal) = pq_measurement::point()
+                                                {
+                                                    checked.finish(&terminal, "failed", "invalid", None, None);
+                                                }
                                                 error!(
                                                     error = ?e,
                                                     request_index = index,
@@ -1408,7 +1448,11 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                             // identical aggregates, especially if they're using the same beacon
                             // node.
                             Err(AttestationError::AttestationSupersetKnown(_)) => {
-                                if pq_measurement::global().is_some() && fork_name == ForkName::Pq {
+                                if let Some(checked) = checked
+                                    && let Some(terminal) = pq_measurement::point()
+                                {
+                                    checked.finish(&terminal, "suppressed", "already_covered", None, None);
+                                } else if !observe_wap && pq_measurement::global().is_some() && fork_name == ForkName::Pq {
                                     let slot = aggregate.message().aggregate().data().slot.as_u64();
                                     let validator = aggregate.message().aggregator_index();
                                     if let Some(committee) = aggregate.message().aggregate().committee_index() {
@@ -1428,6 +1472,11 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                             // aggregate has been successfully published by some other node.
                             Err(AttestationError::AggregatorAlreadyKnown(_)) => continue,
                             Err(e) => {
+                                if let Some(checked) = checked
+                                    && let Some(terminal) = pq_measurement::point()
+                                {
+                                    checked.finish(&terminal, "failed", "invalid", None, None);
+                                }
                                 error!(
                                     error = ?e,
                                     request_index = index,

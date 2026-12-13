@@ -170,6 +170,131 @@ pub fn committee_suppressed(slot: u64, committee: u64, validator: u64) {
     }
 }
 
+/// Exact duty identity captured before the publication verifier runs. Foreign entries
+/// must come from the current request, since a previous request may have used another revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeDuty {
+    key: String,
+    reference: Reference,
+    revision: u64,
+    slot: u64,
+    committee: u64,
+    validator: u64,
+}
+
+impl CommitteeDuty {
+    pub fn imported(entry: &crate::handoff::Entry) -> Option<Self> {
+        Some(Self {
+            key: entry.key()?,
+            reference: entry.duty.clone(),
+            revision: entry.revision,
+            slot: entry.slot()?,
+            committee: entry.committee()?,
+            validator: entry.validator_index?,
+        })
+    }
+
+    pub fn matches(&self, slot: u64, committee: u64, validator: u64) -> bool {
+        (self.slot, self.committee, self.validator) == (slot, committee, validator)
+    }
+
+    pub fn checked(self, check: crate::wap::Suppression) -> CheckedCommittee {
+        CheckedCommittee { duty: self, check }
+    }
+}
+
+pub fn committee_for_wap(
+    imported: &[CommitteeDuty],
+    slot: u64,
+    committee: u64,
+    validator: u64,
+) -> Option<CommitteeDuty> {
+    let mut candidates = imported
+        .iter()
+        .filter(|duty| duty.matches(slot, committee, validator));
+    if let Some(duty) = candidates.next() {
+        if candidates.any(|other| other != duty) {
+            crate::wap::loss("suppression", "ambiguous_imported_revision");
+            return None;
+        }
+        return Some(duty.clone());
+    }
+    local_committee_for_wap(slot, committee, validator)
+}
+
+fn local_committee_for_wap(slot: u64, committee: u64, validator: u64) -> Option<CommitteeDuty> {
+    let Some(registry) = lock() else {
+        crate::wap::loss("duty_lookup", "contention");
+        return None;
+    };
+    let mut candidates = registry.duties.iter().filter(|(_, duty)| {
+        !duty.foreign
+            && duty.schedule["kind"] == "committee"
+            && duty.schedule["slot"] == slot
+            && duty.schedule["committee_index"] == committee
+            && duty.validator == Some(validator)
+    });
+    let (key, duty) = candidates.next()?;
+    if candidates.next().is_some() {
+        crate::wap::loss("suppression", "ambiguous_local_revision");
+        return None;
+    }
+    Some(CommitteeDuty {
+        key: key.clone(),
+        reference: duty.reference.clone(),
+        revision: duty.revision,
+        slot,
+        committee,
+        validator,
+    })
+}
+
+#[derive(Debug)]
+pub struct CheckedCommittee {
+    duty: CommitteeDuty,
+    check: crate::wap::Suppression,
+}
+
+impl CheckedCommittee {
+    pub fn bind_publication(&self, data: &mut Value) {
+        data["duty"] = json!(self.duty.reference);
+        data["duty_revision"] = json!(self.duty.revision);
+    }
+
+    pub fn finish(
+        self,
+        terminal: &Point,
+        outcome: &'static str,
+        reason: &'static str,
+        publication: Option<&Reference>,
+        published_at: Option<&Point>,
+    ) {
+        let Some(recorder) = global() else { return };
+        let Some(mut registry) = lock() else {
+            crate::wap::loss("suppression", "contention");
+            return;
+        };
+        let Some(duty) = registry.duties.get_mut(&self.duty.key).filter(|duty| {
+            duty.reference == self.duty.reference && duty.revision == self.duty.revision
+        }) else {
+            crate::wap::loss("suppression", "revision_replaced");
+            return;
+        };
+        if duty.terminal {
+            crate::wap::loss("suppression", "revision_already_closed");
+            return;
+        }
+        duty.details["wap_suppression"] = self.check.data(recorder);
+        if let Some(publication) = publication {
+            duty.details["publication"] = json!(publication);
+        }
+        if let Some(published_at) = published_at {
+            duty.details["published_at"] = json!(published_at);
+        }
+        close(duty, terminal, outcome, reason, None);
+    }
+}
+
 /// Import only a validated carrier attached to an actual duty request. This does not
 /// invent another scheduled event: the referenced VC is the original owner.
 pub fn import_reference(

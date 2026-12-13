@@ -457,6 +457,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                 context.eth2_config.spec.get_slot_duration(),
                 lighthouse_version::COMMIT,
                 None,
+                config.telemetry_wap,
             )?;
         }
 

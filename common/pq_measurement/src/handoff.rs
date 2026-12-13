@@ -24,7 +24,7 @@ impl Entry {
     pub fn is_proposal(&self) -> bool {
         self.schedule["kind"] == "proposal"
     }
-    fn key(&self) -> Option<String> {
+    pub(crate) fn key(&self) -> Option<String> {
         Some(if self.is_proposal() {
             duty::proposal_key(self.slot()?)
         } else {
@@ -123,6 +123,15 @@ pub fn encode(keys: &[String]) -> Option<String> {
 }
 /// The endpoint additionally binds each entry to the validator/slot/committee in its real body.
 pub fn import(header: &str, allowed: impl Fn(&Entry) -> bool) {
+    import_observed(header, allowed, |_| {});
+}
+
+/// Expose the validated current request entries to a measurement-only caller before import.
+pub fn import_observed(
+    header: &str,
+    allowed: impl Fn(&Entry) -> bool,
+    mut observe: impl FnMut(&Entry),
+) {
     let Some(recorder) = global() else { return };
     let entries = if header.len() <= MAX_BYTES {
         serde_json::from_str::<Vec<Entry>>(header).ok()
@@ -139,6 +148,7 @@ pub fn import(header: &str, allowed: impl Fn(&Entry) -> bool) {
             continue;
         }
         if let Some(key) = entry.key() {
+            observe(&entry);
             duty::import_reference(
                 key,
                 entry.duty,

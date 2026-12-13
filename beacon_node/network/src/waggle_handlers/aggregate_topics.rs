@@ -155,6 +155,8 @@ impl<E: EthSpec> AggregateDisseminationSenders<E> {
         let Some(topic) = topic else {
             if let Some(publication) = &mut publication {
                 publication.finish(None, None, None, "failed", "no_topic");
+            } else {
+                aggregate.fail_wap();
             }
             return Err(AggregateDisseminationError::NoTopic);
         };

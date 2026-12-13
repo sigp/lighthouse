@@ -994,10 +994,20 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
         let measurement_id = measurement.as_ref().map(|receipt| receipt.key());
         let scope = measurement_id.and_then(pq_measurement::gossip::started);
+        let observe_wap = measurement_id.is_some() && pq_measurement::wap::enabled();
+        let mut ready = None;
+        let mut capture_ready = || ready = pq_measurement::wap::CachePoint::now();
+        let wap = (observe_wap && scope.is_some()).then_some(
+            attestation_verification::WapVerification::Received(&mut capture_ready),
+        );
         let verified = self
             .chain
-            .verify_aggregated_attestation_for_gossip(&aggregate);
-        if let Some(id) = measurement_id {
+            .verify_aggregated_attestation_observed(&aggregate, wap);
+        if observe_wap {
+            if let Some(scope) = &scope {
+                scope.finish_waggle(ready);
+            }
+        } else if let Some(id) = measurement_id {
             pq_measurement::gossip::finished(id);
         }
         drop(scope);

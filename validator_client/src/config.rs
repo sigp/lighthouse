@@ -30,6 +30,8 @@ pub struct Config {
     /// Explicit event-family enablement, independent of ordinary logs and tracing.
     #[serde(default)]
     pub telemetry_events: bool,
+    #[serde(default)]
+    pub telemetry_wap: bool,
     /// Configuration parameters for the validator store.
     #[serde(flatten)]
     pub validator_store: ValidatorStoreConfig,
@@ -121,6 +123,7 @@ impl Default for Config {
         ];
         Self {
             telemetry_events: false,
+            telemetry_wap: false,
             validator_store: ValidatorStoreConfig::default(),
             validator_dir,
             secrets_dir,
@@ -165,7 +168,8 @@ impl Config {
     ) -> Result<Config, String> {
         let mut config = Config::default();
         if let Some(families) = &validator_client_config.telemetry_events {
-            if pq_measurement::client::event_families(families)? != "pq" {
+            let selected = pq_measurement::client::event_families(families)?;
+            if !matches!(selected.as_str(), "pq" | "pq,wap") {
                 return Err(
                     "cl, cl-ptc, cl-attestation and bandwidth events are emitted by the beacon node; enable those profiles on the BN"
                         .into(),
@@ -173,6 +177,7 @@ impl Config {
             }
             pq_measurement::Config::validate_env("lighthouse-vc")?;
             config.telemetry_events = true;
+            config.telemetry_wap = selected == "pq,wap";
         }
 
         let default_root_dir = dirs::home_dir()

@@ -37,6 +37,7 @@ fn recorder(capacity: usize) -> (Arc<Recorder>, mpsc::Receiver<crate::transport:
     (
         Arc::new(Recorder {
             pq_enabled: true,
+            wap_enabled: false,
             cl_context_id: None,
             cl_pending: Default::default(),
             votes: None,

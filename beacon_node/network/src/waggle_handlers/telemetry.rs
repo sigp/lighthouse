@@ -23,6 +23,7 @@ pub(super) fn message(fork_digest: [u8; 4], id: AggregateId) -> AggregateMessage
 pub(super) struct OriginMetadata {
     aggregate: AggregateMetadata,
     duty: Value,
+    wap: Option<duty::CheckedCommittee>,
 }
 
 impl OriginMetadata {
@@ -36,7 +37,21 @@ impl OriginMetadata {
                 Some(signed.aggregator_index),
                 signed.proof.as_ref(),
             ),
+            wap: None,
         }))
+    }
+
+    pub(super) fn attach_wap(&mut self, checked: duty::CheckedCommittee) {
+        checked.bind_publication(&mut self.duty);
+        self.wap = Some(checked);
+    }
+
+    pub(super) fn fail_wap(&mut self) {
+        if let Some(checked) = self.wap.take()
+            && let Some(terminal) = pq_measurement::point()
+        {
+            checked.finish(&terminal, "failed", "other", None, None);
+        }
     }
 }
 
@@ -92,7 +107,24 @@ impl OriginPublication {
             metadata.aggregate,
             metadata.duty,
         );
-        if let Some(publication) = publication
+        if let Some(checked) = metadata.wap {
+            let (duty_outcome, duty_reason) = match (outcome, reason) {
+                ("accepted", _) => ("published", "none"),
+                (_, "shutdown") => ("cancelled", "shutdown"),
+                ("cancelled", _) => ("cancelled", "other"),
+                (_, "duplicate") => ("failed", "duplicate"),
+                (_, "invalid") => ("failed", "invalid"),
+                (_, "queue_full") => ("failed", "queue_full"),
+                _ => ("failed", "other"),
+            };
+            checked.finish(
+                &returned,
+                duty_outcome,
+                duty_reason,
+                publication.as_ref(),
+                (duty_outcome == "published").then_some(invoked).flatten(),
+            );
+        } else if let Some(publication) = publication
             && outcome == "accepted"
         {
             duty::published(

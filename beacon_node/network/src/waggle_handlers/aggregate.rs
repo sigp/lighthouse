@@ -166,6 +166,11 @@ pub(crate) trait AggregateProcessor<E: EthSpec>: Send + Sync + 'static {
     /// `slot`. `None` if the state of the head block doesn't tell.
     fn is_aggregator_at_slot(&self, slot: Slot, aggregator_index: u64) -> Option<bool>;
 
+    /// A unique committee from the head state, for prospective WAP selection only.
+    fn wap_committee_at_slot(&self, _slot: Slot, _aggregator_index: u64) -> Option<u64> {
+        None
+    }
+
     /// Whether a valid aggregate with the attestation data and committee of `attestation` is
     /// known whose attesters include all attesters of `attestation`.
     fn is_superset_known(&self, attestation: &AttestationPq<E>) -> bool;
@@ -199,6 +204,11 @@ pub(crate) trait AggregateProcessor<E: EthSpec>: Send + Sync + 'static {
 impl<T: BeaconChainTypes> AggregateProcessor<T::EthSpec> for Arc<NetworkBeaconProcessor<T>> {
     fn is_aggregator_at_slot(&self, slot: Slot, aggregator_index: u64) -> Option<bool> {
         self.chain.is_pq_aggregator_at_slot(slot, aggregator_index)
+    }
+
+    fn wap_committee_at_slot(&self, slot: Slot, aggregator_index: u64) -> Option<u64> {
+        self.chain
+            .pq_aggregation_committee_at_slot(slot, aggregator_index)
     }
 
     fn is_superset_known(&self, attestation: &AttestationPq<T::EthSpec>) -> bool {
@@ -305,6 +315,18 @@ impl<E: EthSpec> NewAggregate<E> {
             chunks: chunks.into_iter().map(Arc::new).collect(),
             origin_metadata: OriginMetadata::new(aggregate),
         })
+    }
+
+    pub fn attach_wap(&mut self, checked: pq_measurement::duty::CheckedCommittee) {
+        if let Some(metadata) = &mut self.origin_metadata {
+            metadata.attach_wap(checked);
+        }
+    }
+
+    pub(super) fn fail_wap(&mut self) {
+        if let Some(metadata) = &mut self.origin_metadata {
+            metadata.fail_wap();
+        }
     }
 
     pub(super) fn observe_publication(
@@ -1406,6 +1428,10 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     telemetry::message(self.fork_digest, id),
                     &aggregate.object_id,
                     E::total_proof_chunks(),
+                    || {
+                        self.processor
+                            .wap_committee_at_slot(id.slot, id.aggregator_index)
+                    },
                 );
             }
             self.aggregates.insert(id, aggregate);
@@ -1603,8 +1629,10 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             .processor
             .is_superset_known(&signed_header.message.aggregate);
         aggregate.header = Header::Held(signed_header);
-        if let Some(reception) = &mut aggregate.reception {
-            reception.header();
+        if let Some(reception) = &mut aggregate.reception
+            && let Header::Held(header) = &aggregate.header
+        {
+            reception.header(|| header.message.aggregate.committee_index());
         }
 
         let aggregator = self
@@ -1656,6 +1684,11 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                 *requested_from != peer_id && requested_at.elapsed() >= request_timeout
             })
             .map(|(requested_from, _)| requested_from);
+        if unanswered_by.is_some()
+            && let Some(requests) = aggregate.reception.as_mut().and_then(|r| r.requests())
+        {
+            requests.expired(index);
+        }
         if let Some(peer) = unanswered_by.and_then(|peer| self.peers.get_mut(&peer)) {
             peer.request_timed_out();
         }
@@ -1820,6 +1853,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         }
 
         peer.has = Some(metadata.have.clone());
+        if let Some(requests) = aggregate.reception.as_mut().and_then(|r| r.requests()) {
+            requests.advertised(metadata.have.iter());
+        }
 
         // Serve the requests right away. We never send a peer a chunk twice. The chunks of an
         // invalid aggregate are not served.
@@ -2885,7 +2921,14 @@ impl<E: EthSpec> Aggregate<E> {
                     let requests = outstanding.entry(*peer_id).or_default();
                     *requests = requests.saturating_add(1);
                 }
-                _ => missing.push(index),
+                previous => {
+                    if previous.is_some()
+                        && let Some(requests) = self.reception.as_mut().and_then(|r| r.requests())
+                    {
+                        requests.expired(index);
+                    }
+                    missing.push(index);
+                }
             }
         }
         if missing.is_empty() {
@@ -2942,6 +2985,15 @@ impl<E: EthSpec> Aggregate<E> {
                 .count()
         });
 
+        let mut providers = if self
+            .reception
+            .as_ref()
+            .is_some_and(|r| r.observes_requests())
+        {
+            Some([0; pq_measurement::wap::PIECES])
+        } else {
+            None
+        };
         for index in missing {
             // The peer that did not send the chunk in time, if we requested it before.
             let timed_out = match self.chunks.get(index) {
@@ -2950,18 +3002,29 @@ impl<E: EthSpec> Aggregate<E> {
                 }) => Some(*peer_id),
                 _ => None,
             };
-            let chosen = candidates
-                .iter_mut()
-                .filter(|candidate| {
-                    candidate.outstanding < MAX_REQUESTS_PER_PEER && candidate.has_chunk(index)
-                })
-                .min_by_key(|candidate| {
-                    (
-                        Some(candidate.peer_id) == timed_out,
-                        candidate.unanswered,
-                        candidate.outstanding,
-                    )
-                });
+            let eligible = candidates.iter_mut().filter(|candidate| {
+                candidate.outstanding < MAX_REQUESTS_PER_PEER && candidate.has_chunk(index)
+            });
+            let preference = |candidate: &&mut RequestCandidate<'_, E>| {
+                (
+                    Some(candidate.peer_id) == timed_out,
+                    candidate.unanswered,
+                    candidate.outstanding,
+                )
+            };
+            let chosen = if let Some(count) = providers.as_mut().and_then(|p| p.get_mut(index))
+                && self
+                    .reception
+                    .as_mut()
+                    .and_then(|r| r.requests())
+                    .is_some_and(|r| r.needs_providers(index))
+            {
+                // Count the same candidates we may reserve below, after prior
+                // reservations consumed some of their outstanding request capacity.
+                eligible.inspect(|_| *count += 1).min_by_key(preference)
+            } else {
+                eligible.min_by_key(preference)
+            };
             let Some(candidate) = chosen else {
                 continue;
             };
@@ -2986,7 +3049,7 @@ impl<E: EthSpec> Aggregate<E> {
                 continue;
             };
             self.observe_sent(0, metadata_bytes);
-            for (requested, chunk) in request.iter().zip(&mut self.chunks) {
+            for (index, (requested, chunk)) in request.iter().zip(&mut self.chunks).enumerate() {
                 if requested
                     && let Chunk::Unknown {
                         requested: previous_request,
@@ -3001,6 +3064,14 @@ impl<E: EthSpec> Aggregate<E> {
                         unanswered_by.push(*previous_peer);
                     }
                     *previous_request = Some((peer_id, now));
+                    if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests()) {
+                        let count = providers
+                            .as_ref()
+                            .and_then(|p| p.get(index))
+                            .copied()
+                            .unwrap_or_default();
+                        requests.admitted(index, count);
+                    }
                 }
             }
         }
@@ -4293,6 +4364,108 @@ mod tests {
         aggregate.request_missing_chunks(&mut peers, now + Duration::from_millis(1));
         assert!(receiver_a.try_recv().is_none());
         assert!(receiver_b.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn wap_requester_counts_native_reservations_admissions_and_expiry() {
+        use pq_measurement::wap;
+
+        // Assert the default has no native capture before installing an opt-in recorder.
+        assert!(!wap::enabled());
+        let mut config = pq_measurement::Config::new(
+            "http://127.0.0.1:1",
+            "wap-native-test",
+            "wap-native-test",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        config.wap_enabled = true;
+        let recorder = pq_measurement::Recorder::start(config).unwrap();
+        assert!(pq_measurement::install_global(recorder).is_ok());
+
+        let mut rig = Rig::with_timing(WAP);
+        let id = TestAggregate::default().id;
+        wap::note_duty(id.slot.as_u64(), 0);
+        let (rare, rare_rx) = rig.add_peer();
+        let (common, common_rx) = rig.add_peer();
+        let (closing, closing_rx) = rig.add_peer();
+        let (banned, _banned_rx) = rig.add_peer();
+        let (needs_header, _needs_header_rx) = rig.add_peer();
+        let (closed_sender, _) = rig.add_peer();
+        let (reject, _reject_rx) = rig.add_peer();
+        for (peer, indices) in [
+            (rare, &[0, 1][..]),
+            (common, &[1]),
+            (closing, &[2]),
+            (banned, &[0, 1]),
+            (needs_header, &[0, 1]),
+            (closed_sender, &[0, 1]),
+        ] {
+            rig.receive(peer, id, Some(metadata(indices, &[])), None);
+        }
+        rig.receive(reject, id, Some(metadata(&[3], &[3])), None);
+        let tracked = rig.aggregate(id);
+        tracked.peers.get_mut(&banned).unwrap().banned = true;
+        tracked.peers.get_mut(&needs_header).unwrap().assumes_header = true;
+        tracked.closing.insert(closing);
+        let start = tracked.tracked_since;
+        let timeout = tracked.request_timeout();
+        let run = |rig: &mut Rig, at| {
+            let service = &mut rig.service;
+            service
+                .aggregates
+                .get_mut(&id)
+                .unwrap()
+                .request_missing_chunks(&mut service.peers, at);
+        };
+        let snapshot = |rig: &mut Rig| {
+            rig.aggregate(id)
+                .reception
+                .as_mut()
+                .unwrap()
+                .requests()
+                .unwrap()
+                .data("duty")
+                .unwrap()
+        };
+
+        run(&mut rig, start);
+        assert_eq!(requested_chunks(&rare_rx), [0]);
+        assert_eq!(requested_chunks(&common_rx), [1]);
+        assert!(closing_rx.try_recv().is_none());
+        let first = snapshot(&mut rig);
+        assert_eq!(first["providers_at_request"][0], 1);
+        assert_eq!(first["providers_at_request"][1], 1);
+        assert_eq!(first["providers_at_request"][2], 0);
+        assert_eq!(first["first_request_us"][2], u32::MAX);
+        assert_ne!(first["first_available_us"][2], u32::MAX);
+        assert_eq!(first["first_available_us"][3], u32::MAX);
+
+        // A failed admission left the piece untouched. A ban clears an admitted piece
+        // before its deadline, so choosing another peer counts as a retry without expiry.
+        rig.aggregate(id).closing.remove(&closing);
+        rig.service
+            .penalize_peer(rare, Some(id), PeerAction::MidToleranceError, "test_ban");
+        let (replacement, replacement_rx) = rig.add_peer();
+        rig.receive(replacement, id, Some(metadata(&[0], &[])), None);
+        run(&mut rig, start);
+        assert_eq!(requested_chunks(&replacement_rx), [0]);
+        assert_eq!(requested_chunks(&closing_rx), [2]);
+        let subsequent = snapshot(&mut rig);
+        assert_eq!(subsequent["retries"][0], 1);
+        assert_eq!(subsequent["timeouts"][0], 0);
+        assert_eq!(subsequent["providers_at_request"][0], 1);
+        assert_eq!(subsequent["providers_at_request"][2], 1);
+        assert_eq!(subsequent["retries"][2], 0);
+
+        // The provider leaves while its attempt is still outstanding. A scan observes
+        // expiry with no replacement, and repeated scans cannot count it again.
+        rig.service.peers.remove(&replacement);
+        run(&mut rig, start + timeout);
+        run(&mut rig, start + timeout);
+        let final_state = snapshot(&mut rig);
+        assert_eq!(final_state["timeouts"][0], 1);
+        assert_eq!(final_state["retries"][0], 1);
     }
 
     #[test]
