@@ -3677,8 +3677,6 @@ dependencies = [
  "bytes",
  "enr",
  "eth2_config",
- "ethereum_ssz",
- "fixed_bytes",
  "kzg",
  "pretty_reqwest_error",
  "reqwest 0.12.28",
