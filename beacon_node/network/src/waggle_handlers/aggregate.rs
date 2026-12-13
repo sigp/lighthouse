@@ -2240,7 +2240,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             aggregate.cancel_stale_hedges(&self.peers);
             // Do not leave unsent requests for those indices at the banned
             // peer when reassigning them without waiting for a timeout.
-            if aggregate.qualified()
+            if aggregate.covering_strategy.is_some()
                 && let Some(sender) = self.peers.get(&peer_id).and_then(Peer::sender)
             {
                 aggregate.retire_expired_bitmap(peer_id, sender, &ProofChunkBitmap::<E>::new());
@@ -3270,9 +3270,11 @@ impl<E: EthSpec> Aggregate<E> {
                         if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests()) {
                             requests.expired(index);
                         }
-                        // An expired index can still be queued. Retire it before
-                        // reassigning credit, even under ordinary credits.
-                        if self.qualified() {
+                        // Even before the header or local duty is available,
+                        // retire the old queued bit before switching peers. A
+                        // later covering match would otherwise inherit a
+                        // duplicate outside the overlap window and budget.
+                        if self.covering_strategy.is_some() {
                             expired_peers.push(*peer);
                         }
                     }
@@ -5201,6 +5203,45 @@ mod tests {
         ag.request_missing_chunks(&mut peers, Instant::now());
         ag.request_hedges(&peers, Instant::now());
         assert_eq!(requested_chunks(&b_rx), [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn covering_late_preparation_does_not_inherit_a_stale_queued_primary() {
+        for arm in wap::Strategy::ALL {
+            for ban in [false, true] {
+                let mut rig = Rig::with_timing(WAP);
+                let test = TestAggregate::default();
+                rig.hold(&test, &[0]);
+                let (a, a_rx) = rig.add_peer();
+                let (b, b_rx) = rig.add_peer();
+                let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
+                ag.covering_strategy = Some(arm);
+                ag.cover = Some(Cover::Verified(Hash256::ZERO));
+                announced(ag, a, &[1]);
+                ag.request_missing_chunks(&mut rig.service.peers, Instant::now());
+                assert_eq!(indices(&Aggregate::requested_from(&ag.chunks, a)), [1]);
+                // A's frame is still queued when the scheduler switches
+                // provider. Preparation happens after that native retry.
+                announced(ag, b, &[1]);
+                if ban {
+                    rig.service.penalize_peer(
+                        a,
+                        Some(test.id),
+                        PeerAction::MidToleranceError,
+                        "invalid",
+                    );
+                } else {
+                    tokio::time::advance(ag.request_timeout()).await;
+                }
+                let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
+                ag.request_missing_chunks(&mut rig.service.peers, Instant::now());
+                assert_eq!(indices(&Aggregate::requested_from(&ag.chunks, b)), [1]);
+                let _duty = select_cover(ag, &rig.service.peers, arm);
+                ag.request_missing_chunks(&mut rig.service.peers, Instant::now());
+                assert_eq!(requested_chunks(&b_rx), [1]);
+                assert!(requested_chunks(&a_rx).is_empty(), "{arm:?}, ban={ban}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

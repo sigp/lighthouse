@@ -62,12 +62,6 @@ impl<E: EthSpec> Cover<E> {
 }
 
 impl<E: EthSpec> Aggregate<E> {
-    /// Apply the same queued-bitmap hygiene to every arm after qualification,
-    /// even after the cutoff when the tracker returns to ordinary credits.
-    pub(super) fn qualified(&self) -> bool {
-        matches!(self.cover, Some(Cover::Eligible { .. } | Cover::Ended))
-    }
-
     /// The native scheduler retains the last provider for timeout preference.
     /// It no longer consumes a credit, so do not let coalescing bring its stale
     /// bits back into a later frame. Never add a frame or touch flushed requests.
