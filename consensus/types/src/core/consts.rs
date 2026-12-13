@@ -49,11 +49,11 @@ pub mod pq {
     /// The number of leaves of a leanXMSS key that signs at every leaf.
     pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
 
-    // Incentivization weights. Sync committees are removed, so their weight is that of the
-    // source and target flags; the weights sum to `WEIGHT_DENOMINATOR`.
+    // Incentivization weights. Sync committees are removed, so their weight moves to the
+    // source and head flags; the weights sum to `WEIGHT_DENOMINATOR`.
     pub const TIMELY_SOURCE_WEIGHT: u64 = 15;
-    pub const TIMELY_TARGET_WEIGHT: u64 = 27;
-    pub const TIMELY_HEAD_WEIGHT: u64 = 14;
+    pub const TIMELY_TARGET_WEIGHT: u64 = 26;
+    pub const TIMELY_HEAD_WEIGHT: u64 = 15;
     pub const SYNC_REWARD_WEIGHT: u64 = 0;
     pub const PARTICIPATION_FLAG_WEIGHTS: [u64; super::altair::NUM_FLAG_INDICES] = [
         TIMELY_SOURCE_WEIGHT,

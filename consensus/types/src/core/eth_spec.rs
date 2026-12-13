@@ -5,7 +5,7 @@ use std::{
 
 use safe_arith::{ArithError, SafeArith};
 use serde::{Deserialize, Serialize};
-use typenum::{Prod, U, Unsigned};
+use typenum::{U, Unsigned};
 
 use crate::core::{ChainSpec, Epoch};
 
@@ -193,6 +193,7 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     /// The limit of the core and of the orbit of an attesting set.
     type AttestingSetLimit: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxAttestationsPq: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttesterSlashingsPq: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxVoluntaryExitRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxValidatorPreregistrationRequestsPerPayload: Unsigned
         + Clone
@@ -206,9 +207,6 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         + Send
         + Debug
         + PartialEq;
-    /// The limit of `XMSSSignatures`: one signature for each validator of each committee of a
-    /// slot.
-    type MaxXmssSignaturesBytes: Unsigned + Clone + Sync + Send + Debug + PartialEq + Eq;
 
     fn default_spec() -> ChainSpec;
 
@@ -509,6 +507,11 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::MaxAttestationsPq::to_usize()
     }
 
+    /// Returns the `MAX_ATTESTER_SLASHINGS_PQ` constant for this specification.
+    fn max_attester_slashings_pq() -> usize {
+        Self::MaxAttesterSlashingsPq::to_usize()
+    }
+
     /// Returns the `MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
     /// specification.
     fn max_builder_preregistration_requests_per_payload() -> usize {
@@ -619,16 +622,13 @@ macro_rules! preset_types {
         type AttestingSetEpochs = U<{ $spec::ATTESTING_SET_EPOCHS }>;
         type AttestingSetLimit = U<{ $spec::ATTESTING_SET_LIMIT }>;
         type MaxAttestationsPq = U<{ $spec::MAX_ATTESTATIONS_PQ }>;
+        type MaxAttesterSlashingsPq = U<{ $spec::MAX_ATTESTER_SLASHINGS_PQ }>;
         type MaxBuilderPreregistrationRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD }>;
         type MaxVoluntaryExitRequestsPerPayload =
             U<{ $spec::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD }>;
         type MaxValidatorPreregistrationRequestsPerPayload =
             U<{ $spec::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD }>;
-        // `MAX_VALIDATORS_PER_SLOT * XMSS_SIGNATURE_SIZE`, with 1894 as 2 * 947: typenum has
-        // no constant for the product, nor for 1894.
-        type MaxXmssSignaturesBytes =
-            Prod<Prod<U<{ $spec::MAX_VALIDATORS_PER_SLOT }>, U<2>>, U<947>>;
     };
 }
 

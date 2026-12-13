@@ -176,9 +176,7 @@ impl<T: BeaconChainTypes> VerifiedSingleAttestationPq<T> {
             attestation: Attestation::Pq(AttestationPq {
                 aggregation_bits,
                 data: data.clone(),
-                signature: XmssSignatures::<T::EthSpec>::new(
-                    attestation.signature.as_bytes().to_vec(),
-                )?,
+                signature: XmssSignatures::<T::EthSpec>::new(vec![attestation.signature.clone()])?,
                 committee_bits,
             }),
             indexed_attestation: attestation.to_indexed()?,

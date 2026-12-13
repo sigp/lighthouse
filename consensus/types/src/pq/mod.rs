@@ -28,7 +28,7 @@ pub use registration::{
     is_pq_consolidation_entry, pq_data_consolidation_target, pq_data_vrf_root, pq_data_xmss_pubkey,
     pubkey_xmss_bytes, vrf_root_deposit_signature, xmss_deposit_pubkey,
 };
-pub use signatures::{RandaoReveal, XmssSignatures, split_xmss_signatures, xmss_sign, xmss_verify};
+pub use signatures::{RandaoReveal, XmssSignatures, xmss_sign, xmss_verify};
 pub use voluntary_exit_request::VoluntaryExitRequest;
 pub use vrf::{
     VrfProof, VrfProofLength, VrfRoot, VrfTree, compute_vrf_leaf, compute_vrf_proof_root,

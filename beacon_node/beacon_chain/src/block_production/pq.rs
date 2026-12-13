@@ -40,19 +40,6 @@ use crate::{
     ProduceBlockVerification, graffiti_calculator::GraffitiSettings, metrics,
 };
 
-/// The part of the `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation signatures of a block
-/// that its attester slashings may use, as a divisor: one half.
-///
-/// The attester slashings and the attestations of a block share that limit. Slashings are
-/// packed first, as in the blocks of the earlier forks, and one slashing of
-/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK // 2` validators would leave no room for any
-/// attestation, block after block while a large slashing is included part by part. With one
-/// half, a block slashes up to `MAX_ATTESTATION_SIGNATURES_PER_BLOCK // 4` attesters and still
-/// has room for the attestations of one slot of a full attesting set (on mainnet), so that the
-/// attesters of the previous slot keep the rewards that depend on timely inclusion. What the
-/// slashings do not use goes to the attestations.
-const ATTESTER_SLASHING_SIGNATURES_DIVISOR: usize = 2;
-
 /// The operations of a Pq block: those that carry XMSS signatures.
 #[derive(Default)]
 pub struct PqBlockOperations<E: EthSpec> {
@@ -256,20 +243,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ///
     /// The slashings come from the operation pool, which trims each attester slashing to the
     /// validators that it still slashes in `state`. The attestations are built from the single
-    /// attestations that this node verified. The attester slashings take up to one part in
-    /// `ATTESTER_SLASHING_SIGNATURES_DIVISOR` of the attestation signatures that the block may
-    /// carry, and the attestations what is left.
+    /// attestations that this node verified. The attester slashings are included first, with up
+    /// to `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` of the `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`
+    /// attestation signatures that the block may carry, and the attestations get what is left.
     fn get_pq_block_operations(
         &self,
         state: &BeaconState<T::EthSpec>,
     ) -> Result<PqBlockOperations<T::EthSpec>, BlockProductionError> {
         let max_signatures = self.spec.max_attestation_signatures_per_block as usize;
 
-        let (mut proposer_slashings, mut attester_slashings) = self.op_pool.get_slashings_pq(
-            state,
-            max_signatures / ATTESTER_SLASHING_SIGNATURES_DIVISOR,
-            &self.spec,
-        );
+        let (mut proposer_slashings, mut attester_slashings) =
+            self.op_pool.get_slashings_pq(state, &self.spec);
 
         // The block must not be lost to a slashing that the state transition refuses. Gossip
         // checked the signatures against another state, which another branch can give other

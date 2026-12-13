@@ -119,7 +119,12 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attester_slashings",
             block_body.attester_slashings_len(),
-            E::MaxAttesterSlashingsElectra::to_usize(),
+            // [Modified in Pq] `MAX_ATTESTER_SLASHINGS_PQ`
+            if block_body.fork_name().pq_enabled() {
+                E::MaxAttesterSlashingsPq::to_usize()
+            } else {
+                E::MaxAttesterSlashingsElectra::to_usize()
+            },
         ),
         (
             "attestations",

@@ -126,14 +126,18 @@ impl PreviousEpochAttesting {
     fn new<E: EthSpec>(state: &BeaconState<E>, spec: &ChainSpec) -> Result<Self, Error> {
         let attesting_set = state.get_attesting_set(state.previous_epoch())?;
         let mut total_balance = 0u64;
-        for validator_index in attesting_set.core.iter().chain(attesting_set.orbit.iter()) {
+        for validator_index in attesting_set
+            .core()
+            .iter()
+            .chain(attesting_set.orbit().iter())
+        {
             total_balance
                 .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
         }
         Ok(Self {
             total_balance: max(total_balance, spec.effective_balance_increment),
             orbit_candidate_count: attesting_set.orbit_candidate_count,
-            orbit_len: attesting_set.orbit.len() as u64,
+            orbit_len: attesting_set.orbit().len() as u64,
         })
     }
 

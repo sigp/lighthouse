@@ -208,15 +208,12 @@ pub fn indexed_attestation_xmss_signature_sets<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<Vec<XmssSignatureSet<'static>>> {
     let indices = &indexed_attestation.attesting_indices;
-    let count_mismatch = || Error::XmssSignatureCountMismatch {
-        signature_bytes: indexed_attestation.signature.len(),
-        indices: indices.len(),
-    };
-    let signatures = indexed_attestation
-        .signatures()
-        .ok_or_else(count_mismatch)?;
+    let signatures = indexed_attestation.signatures();
     if signatures.len() != indices.len() {
-        return Err(count_mismatch());
+        return Err(Error::XmssSignatureCountMismatch {
+            signatures: signatures.len(),
+            indices: indices.len(),
+        });
     }
 
     let domain = spec.get_domain(
@@ -234,7 +231,7 @@ pub fn indexed_attestation_xmss_signature_sets<E: EthSpec>(
             Ok(XmssSignatureSet::owned(
                 state.get_validator_xmss_pubkey(validator_index as usize)?,
                 message,
-                signature,
+                signature.clone(),
             ))
         })
         .collect()

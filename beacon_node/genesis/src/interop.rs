@@ -417,8 +417,8 @@ mod test {
         let keys = interop_pq_keys(&keypairs, 6).unwrap();
         state.build_caches(spec).unwrap();
         let attesting_set = state.get_attesting_set(Epoch::new(0)).unwrap();
-        assert_eq!(attesting_set.core.len(), validator_count);
-        assert!(attesting_set.orbit.is_empty());
+        assert_eq!(attesting_set.core().len(), validator_count);
+        assert!(attesting_set.orbit().is_empty());
         for (index, keys) in keys.iter().enumerate() {
             assert_eq!(
                 state.get_validator_xmss_pubkey(index).unwrap(),
@@ -467,7 +467,7 @@ mod test {
         }
         assert_eq!(state.current_epoch(), Epoch::new(3));
         assert_eq!(
-            state.get_attesting_set(Epoch::new(3)).unwrap().core.len(),
+            state.get_attesting_set(Epoch::new(3)).unwrap().core().len(),
             validator_count
         );
         assert_eq!(
@@ -510,25 +510,26 @@ mod test {
 
         let check_attesting_set = |state: &BeaconState<TestEthSpec>, epoch: u64| {
             let attesting_set = state.get_attesting_set(Epoch::new(epoch)).unwrap();
-            assert_eq!(attesting_set.core.len() as u64, spec.core_size);
-            assert_eq!(attesting_set.orbit.len() as u64, spec.orbit_size);
+            assert_eq!(attesting_set.core().len() as u64, spec.core_size);
+            assert_eq!(attesting_set.orbit().len() as u64, spec.orbit_size);
             assert_eq!(
                 attesting_set.orbit_candidate_count,
                 validator_count as u64 - spec.core_size
             );
             assert!(
                 attesting_set
-                    .orbit
+                    .orbit()
                     .iter()
                     .all(|validator_index| !attesting_set.is_core(*validator_index))
             );
-            assert!(attesting_set.core.is_sorted() && attesting_set.orbit.is_sorted());
+            // The orbit is in the order of the validator indices, the core in rank order.
+            assert!(attesting_set.orbit().is_sorted());
         };
         check_attesting_set(&state, 0);
         check_attesting_set(&state, 1);
         assert_eq!(
-            state.get_attesting_set(Epoch::new(0)).unwrap().core,
-            state.get_attesting_set(Epoch::new(1)).unwrap().core
+            state.get_attesting_set(Epoch::new(0)).unwrap().core(),
+            state.get_attesting_set(Epoch::new(1)).unwrap().core()
         );
         assert_eq!(
             state.get_total_active_balance().unwrap(),

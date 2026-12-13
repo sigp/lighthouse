@@ -1434,10 +1434,10 @@ impl<E: EthSpec> BeaconState<E> {
             .collect()
     }
 
-    /// The orbit of `epoch` (the spec's `compute_orbit`): up to `ORBIT_SIZE` of
+    /// The orbit of `epoch` (the spec's `compute_orbit_indices`): up to `ORBIT_SIZE` of
     /// `orbit_candidates`, drawn uniformly with the `DOMAIN_ORBIT` seed of `epoch`, in the
     /// order of their indices.
-    pub fn compute_orbit(
+    pub fn compute_orbit_indices(
         &self,
         epoch: Epoch,
         orbit_candidates: &[usize],
@@ -1460,29 +1460,35 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(orbit)
     }
 
-    /// The attesting set of `epoch` with the core `core` (the spec's `compute_attesting_set`):
-    /// its orbit is drawn from the validators of `candidates` outside of `core`.
+    /// The attesting set of `epoch` with the core `core`: its orbit is drawn from the
+    /// attesting candidates of `epoch` outside of `core` (the part that the spec's
+    /// `process_attesting_set_update` and `initialize_attesting_sets` share).
     ///
-    /// `core` and `candidates` are in the order of the validator indices.
+    /// `core` is in core rank order.
     pub fn compute_attesting_set(
         &self,
         epoch: Epoch,
         core: Vec<u64>,
-        candidates: &[usize],
         spec: &ChainSpec,
     ) -> Result<AttestingSet<E>, BeaconStateError> {
-        let orbit_candidates = candidates
-            .iter()
-            .copied()
-            .filter(|validator_index| core.binary_search(&(*validator_index as u64)).is_err())
+        let mut sorted_core = core.clone();
+        sorted_core.sort_unstable();
+        let orbit_candidates = self
+            .get_attesting_candidates(epoch)
+            .into_iter()
+            .filter(|validator_index| {
+                sorted_core
+                    .binary_search(&(*validator_index as u64))
+                    .is_err()
+            })
             .collect::<Vec<_>>();
-        let orbit = self.compute_orbit(epoch, &orbit_candidates, spec)?;
-        Ok(AttestingSet {
+        let orbit = self.compute_orbit_indices(epoch, &orbit_candidates, spec)?;
+        Ok(AttestingSet::new(
             epoch,
-            core: AttestingSetIndices::<E>::new(core)?,
-            orbit: AttestingSetIndices::<E>::new(orbit)?,
-            orbit_candidate_count: orbit_candidates.len() as u64,
-        })
+            AttestingSetIndices::<E>::new(core)?,
+            AttestingSetIndices::<E>::new(orbit)?,
+            orbit_candidates.len() as u64,
+        ))
     }
 
     /// The combined effective balance of every validator that is active at the current epoch,
@@ -1510,7 +1516,7 @@ impl<E: EthSpec> BeaconState<E> {
     /// Returns minimum `EFFECTIVE_BALANCE_INCREMENT`, to avoid div by 0.
     pub fn get_total_core_balance(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
         let mut total_core_balance = 0u64;
-        for validator_index in self.get_attesting_set(self.current_epoch())?.core.iter() {
+        for validator_index in self.get_attesting_set(self.current_epoch())?.core().iter() {
             total_core_balance
                 .safe_add_assign(self.get_effective_balance(*validator_index as usize)?)?;
         }

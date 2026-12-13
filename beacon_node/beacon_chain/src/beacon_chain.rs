@@ -3080,8 +3080,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ///
     /// For a slashing of the Pq fork (consensus-specs `specs/_features/pq/p2p-interface.md`,
     /// `attester_slashing`), one XMSS signature for each attesting index of each attestation is
-    /// verified on the calling thread, up to `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` in all,
-    /// against the keys registered in the head state advanced to the current slot. The caller
+    /// verified on the calling thread, up to `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` in
+    /// all, against the keys registered in the head state advanced to the current slot. The caller
     /// must be on a blocking thread.
     pub fn verify_attester_slashing_for_gossip(
         &self,
@@ -3095,7 +3095,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .attesting_indices
                 .len()
                 .saturating_add(pq_slashing.attestation_2.attesting_indices.len());
-            let max = self.spec.max_attestation_signatures_per_block;
+            let max = self.spec.max_attester_slashing_signatures_per_block;
             if count as u64 > max {
                 return Err(Error::AttesterSlashingSignaturesLimitExceeded { count, max });
             }

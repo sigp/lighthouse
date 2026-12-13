@@ -17,7 +17,7 @@ use crate::{
     attestation::{AttestationData, AttestationError},
     core::EthSpec,
     fork::ForkName,
-    pq::{XmssSignature, XmssSignatures, split_xmss_signatures},
+    pq::{XmssSignature, XmssSignatures},
 };
 
 /// Details an attestation that can be slashable.
@@ -91,7 +91,6 @@ pub struct IndexedAttestation<E: EthSpec> {
     /// One XMSS signature for each of `attesting_indices`, in the same order.
     // [Modified in Pq]
     #[superstruct(only(Pq), partial_getter(rename = "signature_pq"))]
-    #[serde(with = "ssz_types::serde_utils::hex_var_list")]
     pub signature: XmssSignatures<E>,
 }
 
@@ -259,11 +258,9 @@ impl<E: EthSpec> Hash for IndexedAttestation<E> {
 }
 
 impl<E: EthSpec> IndexedAttestationPq<E> {
-    /// The signatures of `attesting_indices`, in the same order.
-    ///
-    /// Returns `None` unless `signature` is a whole number of signatures.
-    pub fn signatures(&self) -> Option<impl ExactSizeIterator<Item = XmssSignature> + '_> {
-        split_xmss_signatures(&self.signature)
+    /// The signatures of `attesting_indices`, in the same order if there is one for each.
+    pub fn signatures(&self) -> impl ExactSizeIterator<Item = &XmssSignature> + '_ {
+        self.signature.iter()
     }
 }
 

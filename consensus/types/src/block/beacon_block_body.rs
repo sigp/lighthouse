@@ -185,10 +185,11 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "attester_slashings_gloas"))]
     pub attester_slashings:
         ProgressiveVariableList<AttesterSlashingGloas<E>, E::MaxAttesterSlashingsElectra>,
-    /// [Modified in Pq] The indexed attestations carry XMSS signatures.
+    /// [Modified in Pq] The indexed attestations carry XMSS signatures, and the limit is
+    /// `MAX_ATTESTER_SLASHINGS_PQ`.
     #[superstruct(only(Pq), partial_getter(rename = "attester_slashings_pq"))]
     pub attester_slashings:
-        ProgressiveVariableList<AttesterSlashingPq<E>, E::MaxAttesterSlashingsElectra>,
+        ProgressiveVariableList<AttesterSlashingPq<E>, E::MaxAttesterSlashingsPq>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb),
         partial_getter(rename = "attestations_base")

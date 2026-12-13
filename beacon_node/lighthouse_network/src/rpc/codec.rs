@@ -1889,7 +1889,7 @@ mod tests {
         let max_signatures =
             MainnetEthSpec::default_spec().max_attestation_signatures_per_block as usize;
         assert_eq!(max_signatures, 1024);
-        let max_attestations = <Spec as EthSpec>::MaxAttestationsElectra::to_usize();
+        let max_attestations = <Spec as EthSpec>::MaxAttestationsPq::to_usize();
         let signatures_per_attestation = max_signatures / max_attestations;
         let mut aggregation_bits = ProgressiveBitList::with_capacity(signatures_per_attestation);
         for position in 0..signatures_per_attestation {
@@ -1898,9 +1898,11 @@ mod tests {
         let attestation = AttestationPq::<Spec> {
             aggregation_bits,
             data: AttestationData::default(),
-            signature: VariableList::new(vec![
-                0xaa;
-                signatures_per_attestation * XMSS_SIGNATURE_SIZE
+            signature: ProgressiveVariableList::new(vec![
+                XmssSignature::from(
+                    [0xaa; XMSS_SIGNATURE_SIZE]
+                );
+                signatures_per_attestation
             ])
             .unwrap(),
             committee_bits: BitVector::default(),
@@ -1912,7 +1914,7 @@ mod tests {
                 .body
                 .attestations
                 .iter()
-                .map(|attestation| attestation.signatures().unwrap().len())
+                .map(|attestation| attestation.signatures().len())
                 .sum::<usize>(),
             max_signatures
         );
@@ -1932,14 +1934,17 @@ mod tests {
         let indexed_attestation = IndexedAttestationPq::<Spec> {
             attesting_indices: ProgressiveVariableList::new(vec![0]).unwrap(),
             data: AttestationData::default(),
-            signature: VariableList::new(vec![0xbb; XMSS_SIGNATURE_SIZE]).unwrap(),
+            signature: ProgressiveVariableList::new(vec![XmssSignature::from(
+                [0xbb; XMSS_SIGNATURE_SIZE],
+            )])
+            .unwrap(),
         };
         block.body.attester_slashings = ProgressiveVariableList::new(vec![
             AttesterSlashingPq {
                 attestation_1: indexed_attestation.clone(),
                 attestation_2: indexed_attestation,
             };
-            <Spec as EthSpec>::MaxAttesterSlashingsElectra::to_usize()
+            <Spec as EthSpec>::MaxAttesterSlashingsPq::to_usize()
         ])
         .unwrap();
 

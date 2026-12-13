@@ -9,9 +9,9 @@ use state_processing::common::update_progressive_balances_cache::initialize_prog
 use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::epoch_cache::initialize_epoch_cache;
 use state_processing::per_block_processing::pq::{
-    process_builder_deposit_request_pq, process_deposit_request_pq,
-    process_execution_payload_bid_pq, process_proposer_slashings_pq, process_randao_pq,
-    process_validator_preregistration_request, process_voluntary_exit_request,
+    process_builder_deposit_request_pq, process_builder_preregistration_request,
+    process_deposit_request_pq, process_execution_payload_bid_pq, process_proposer_slashings_pq,
+    process_randao_pq, process_validator_preregistration_request, process_voluntary_exit_request,
 };
 use state_processing::per_block_processing::process_operations::{
     process_builder_deposit_requests, process_builder_exit_requests,
@@ -37,11 +37,11 @@ use types::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconBlockBodyBellatrix,
     BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
     BeaconBlockBodyPq, BeaconBlockPq, BeaconState, BlindedPayload, BuilderDepositRequest,
-    BuilderExitRequest, ConsolidationRequest, Deposit, DepositRequest, ExecutionPayload,
-    ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashing, ProposerSlashingPq,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidPq,
-    SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
-    ValidatorPreregistrationRequest, VoluntaryExitRequest, WithdrawalRequest,
+    BuilderExitRequest, BuilderPreregistrationRequest, ConsolidationRequest, Deposit,
+    DepositRequest, ExecutionPayload, ForkVersionDecode, FullPayload, PayloadAttestation,
+    ProposerSlashing, ProposerSlashingPq, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    SignedExecutionPayloadBidPq, SignedExecutionPayloadEnvelope, SignedVoluntaryExit,
+    SyncAggregate, ValidatorPreregistrationRequest, VoluntaryExitRequest, WithdrawalRequest,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -939,6 +939,32 @@ impl<E: EthSpec> Operation<E> for ValidatorPreregistrationRequest {
     ) -> Result<(), BlockProcessingError> {
         state.update_pubkey_cache()?;
         process_validator_preregistration_request(state, self, spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for BuilderPreregistrationRequest {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "builder_preregistration_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        state.update_pubkey_cache()?;
+        process_builder_preregistration_request(state, self, spec)
     }
 }
 

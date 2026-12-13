@@ -3429,13 +3429,7 @@ where
                 IndexedAttestationPq {
                     attesting_indices: ProgressiveVariableList::new(validator_indices).unwrap(),
                     data,
-                    signature: VariableList::new(
-                        signatures
-                            .iter()
-                            .flat_map(|signature| signature.as_bytes().iter().copied())
-                            .collect(),
-                    )
-                    .unwrap(),
+                    signature: ProgressiveVariableList::new(signatures).unwrap(),
                 }
             };
 

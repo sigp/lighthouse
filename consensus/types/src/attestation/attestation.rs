@@ -20,7 +20,7 @@ use crate::{
     },
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot, SlotData},
     fork::{Fork, ForkName},
-    pq::{XmssSignature, XmssSignatures, split_xmss_signatures},
+    pq::{XmssSignature, XmssSignatures},
 };
 
 #[derive(Debug, PartialEq, Clone)]
@@ -100,7 +100,6 @@ pub struct Attestation<E: EthSpec> {
     /// One XMSS signature for each attester, in the order of their validator indices.
     // [Modified in Pq]
     #[superstruct(only(Pq), partial_getter(rename = "signature_pq"))]
-    #[serde(with = "ssz_types::serde_utils::hex_var_list")]
     pub signature: XmssSignatures<E>,
     #[superstruct(only(Electra, Gloas, Pq))]
     pub committee_bits: BitVector<E::MaxCommitteesPerSlot>,
@@ -656,10 +655,8 @@ impl<E: EthSpec> AttestationPq<E> {
     }
 
     /// The signatures of the attesters, in the order of their validator indices.
-    ///
-    /// Returns `None` unless `signature` is a whole number of signatures.
-    pub fn signatures(&self) -> Option<impl ExactSizeIterator<Item = XmssSignature> + '_> {
-        split_xmss_signatures(&self.signature)
+    pub fn signatures(&self) -> impl ExactSizeIterator<Item = &XmssSignature> + '_ {
+        self.signature.iter()
     }
 }
 
@@ -938,7 +935,7 @@ impl SingleAttestationPq {
         Ok(IndexedAttestation::Pq(IndexedAttestationPq {
             attesting_indices: vec![self.attester_index].try_into()?,
             data: self.data.clone(),
-            signature: XmssSignatures::<E>::new(self.signature.as_bytes().to_vec())?,
+            signature: XmssSignatures::<E>::new(vec![self.signature.clone()])?,
         }))
     }
 }
@@ -971,11 +968,8 @@ mod tests {
             );
             assert_eq!(indexed_attestation.data, single_attestation.data);
             assert_eq!(
-                indexed_attestation
-                    .signatures()
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-                [single_attestation.signature]
+                indexed_attestation.signatures().collect::<Vec<_>>(),
+                [&single_attestation.signature]
             );
         }
     }
@@ -1038,14 +1032,20 @@ mod tests {
             let attestation = Attestation::<Spec>::Pq(AttestationPq {
                 aggregation_bits: ProgressiveBitList::with_capacity(4),
                 data: AttestationData::default(),
-                signature: XmssSignatures::<Spec>::new(vec![7; 2 * xmss::XMSS_SIGNATURE_BYTES_LEN])
-                    .unwrap(),
+                signature: XmssSignatures::<Spec>::new(vec![
+                    XmssSignature::from(
+                        [7; xmss::XMSS_SIGNATURE_BYTES_LEN]
+                    );
+                    2
+                ])
+                .unwrap(),
                 committee_bits: BitVector::default(),
             });
             let json = serde_json::to_value(&attestation).unwrap();
+            let signature_json = format!("0x{}", "07".repeat(xmss::XMSS_SIGNATURE_BYTES_LEN));
             assert_eq!(
                 json["signature"],
-                format!("0x{}", "07".repeat(2 * xmss::XMSS_SIGNATURE_BYTES_LEN))
+                serde_json::json!([signature_json, signature_json])
             );
 
             // The fork picks the variant.

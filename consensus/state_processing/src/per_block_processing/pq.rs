@@ -50,8 +50,15 @@ pub fn get_attestation_signature_count<E: EthSpec, Payload: AbstractExecPayload<
         .attestations()
         .map(|attestation| attestation.num_set_aggregation_bits())
         .safe_sum()?;
-    let attester_slashing_signatures = body
-        .attester_slashings()
+    attestation_signatures.safe_add(get_attester_slashing_signature_count(body)?)
+}
+
+/// The number of signatures that the attester slashings of `body` carry, in both indexed
+/// attestations of each (the spec's `get_attester_slashing_signature_count`).
+pub fn get_attester_slashing_signature_count<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<E, Payload>,
+) -> Result<usize, ArithError> {
+    body.attester_slashings()
         .map(|attester_slashing| {
             attester_slashing
                 .attestation_1()
@@ -60,8 +67,35 @@ pub fn get_attestation_signature_count<E: EthSpec, Payload: AbstractExecPayload<
         })
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .safe_sum()?;
-    attestation_signatures.safe_add(attester_slashing_signatures)
+        .safe_sum()
+}
+
+/// Checks that `body` carries no more attestation signatures, and no more attester slashing
+/// signatures, than a block can (the spec's `has_valid_signature_counts`).
+///
+/// No SSZ type bounds the signatures of a block, so block processing and the gossip
+/// verification of a block both check them with this function.
+pub fn verify_signature_counts<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<E, Payload>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let count = get_attestation_signature_count(body)?;
+    block_verify!(
+        count as u64 <= spec.max_attestation_signatures_per_block,
+        BlockProcessingError::AttestationSignaturesLimitExceeded {
+            count,
+            max: spec.max_attestation_signatures_per_block,
+        }
+    );
+    let count = get_attester_slashing_signature_count(body)?;
+    block_verify!(
+        count as u64 <= spec.max_attester_slashing_signatures_per_block,
+        BlockProcessingError::AttesterSlashingSignaturesLimitExceeded {
+            count,
+            max: spec.max_attester_slashing_signatures_per_block,
+        }
+    );
+    Ok(())
 }
 
 /// What block processing counts for an attester of an attestation.
@@ -106,7 +140,8 @@ pub fn get_attesters<E: EthSpec>(
 ///
 /// A Pq block has no deposits, voluntary exits, BLS to execution changes or payload
 /// attestations, and carries at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation
-/// signatures, counting those of its attester slashings.
+/// signatures, counting those of its attester slashings, of which there are at most
+/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`.
 pub fn process_operations_pq<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block_body: BeaconBlockBodyRef<E, Payload>,
@@ -117,14 +152,7 @@ pub fn process_operations_pq<E: EthSpec, Payload: AbstractExecPayload<E>>(
 ) -> Result<(), BlockProcessingError> {
     verify_operation_list_lengths(block_body)?;
 
-    let signature_count = get_attestation_signature_count(block_body)?;
-    block_verify!(
-        signature_count as u64 <= spec.max_attestation_signatures_per_block,
-        BlockProcessingError::AttestationSignaturesLimitExceeded {
-            count: signature_count,
-            max: spec.max_attestation_signatures_per_block,
-        }
-    );
+    verify_signature_counts(block_body, spec)?;
 
     process_proposer_slashings_pq(
         state,

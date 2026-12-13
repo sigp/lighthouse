@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use context_deserialize::context_deserialize;
 use educe::Educe;
 use safe_arith::{ArithError, SafeArith};
@@ -14,7 +16,7 @@ use crate::{
     validator::Validator,
 };
 
-/// The validator indices of a core or an orbit, sorted (the spec's `AttestingSetIndices`).
+/// The validator indices of a core or an orbit (the spec's `AttestingSetIndices`).
 pub type AttestingSetIndices<E> = ProgressiveVariableList<u64, <E as EthSpec>::AttestingSetLimit>;
 
 /// The validators that attest at one epoch (the spec's `AttestingSet`): those of the core and
@@ -25,7 +27,11 @@ pub type AttestingSetIndices<E> = ProgressiveVariableList<u64, <E as EthSpec>::A
 /// choice. The orbit is drawn anew for each epoch from the other candidates, of which there
 /// were `orbit_candidate_count`. Both attest and sit in committees.
 ///
-/// `core` and `orbit` are sorted by validator index and have no validator in common.
+/// `core` is in core rank order, best first, as of the last update that ranked it. `orbit` is
+/// sorted by validator index. The two have no validator in common.
+///
+/// The lists cannot be changed once the set is built: membership in the core is looked up in
+/// a sorted copy of it that is made on first use.
 #[cfg_attr(
     feature = "arbitrary",
     derive(arbitrary::Arbitrary),
@@ -38,17 +44,60 @@ pub type AttestingSetIndices<E> = ProgressiveVariableList<u64, <E as EthSpec>::A
 pub struct AttestingSet<E: EthSpec> {
     pub epoch: Epoch,
     #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
-    pub core: AttestingSetIndices<E>,
+    core: AttestingSetIndices<E>,
     #[serde(with = "ssz_types::serde_utils::quoted_u64_var_list")]
-    pub orbit: AttestingSetIndices<E>,
+    orbit: AttestingSetIndices<E>,
     #[serde(with = "serde_utils::quoted_u64")]
     pub orbit_candidate_count: u64,
+    /// The validators of `core` sorted by index. Not part of the container.
+    #[serde(skip)]
+    #[ssz(skip_serializing, skip_deserializing)]
+    #[tree_hash(skip_hashing)]
+    #[educe(PartialEq(ignore), Hash(ignore))]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    sorted_core: OnceLock<Arc<[u64]>>,
 }
 
 impl<E: EthSpec> AttestingSet<E> {
+    /// The attesting set of `epoch`: `core` in core rank order, and `orbit`, sorted by
+    /// validator index, which was drawn from `orbit_candidate_count` candidates.
+    pub fn new(
+        epoch: Epoch,
+        core: AttestingSetIndices<E>,
+        orbit: AttestingSetIndices<E>,
+        orbit_candidate_count: u64,
+    ) -> Self {
+        Self {
+            epoch,
+            core,
+            orbit,
+            orbit_candidate_count,
+            sorted_core: OnceLock::new(),
+        }
+    }
+
+    /// The validators of the core, in core rank order, best first.
+    pub fn core(&self) -> &AttestingSetIndices<E> {
+        &self.core
+    }
+
+    /// The validators of the orbit, sorted by validator index.
+    pub fn orbit(&self) -> &AttestingSetIndices<E> {
+        &self.orbit
+    }
+
+    /// The validators of the core, sorted by validator index.
+    pub fn sorted_core(&self) -> &[u64] {
+        self.sorted_core.get_or_init(|| {
+            let mut sorted_core = self.core.to_vec();
+            sorted_core.sort_unstable();
+            sorted_core.into()
+        })
+    }
+
     /// Whether the validator at `validator_index` is in the core.
     pub fn is_core(&self, validator_index: u64) -> bool {
-        self.core.binary_search(&validator_index).is_ok()
+        self.sorted_core().binary_search(&validator_index).is_ok()
     }
 
     /// Whether the validator at `validator_index` is in the orbit.
@@ -112,7 +161,7 @@ impl<E: EthSpec> AttestingSet<E> {
     pub fn validator_indices(&self) -> Vec<usize> {
         let mut indices = Vec::with_capacity(self.len());
         let mut orbit = self.orbit.iter().peekable();
-        for core_index in self.core.iter() {
+        for core_index in self.sorted_core() {
             while let Some(orbit_index) = orbit.next_if(|orbit_index| *orbit_index < core_index) {
                 indices.push(*orbit_index as usize);
             }
@@ -184,18 +233,21 @@ mod tests {
     ssz_and_tree_hash_tests!(AttestingSet<E>);
 
     fn attesting_set(core: Vec<u64>, orbit: Vec<u64>) -> AttestingSet<E> {
-        AttestingSet {
-            epoch: Epoch::new(5),
-            core: AttestingSetIndices::<E>::new(core).unwrap(),
-            orbit: AttestingSetIndices::<E>::new(orbit).unwrap(),
-            orbit_candidate_count: 9,
-        }
+        AttestingSet::new(
+            Epoch::new(5),
+            AttestingSetIndices::<E>::new(core).unwrap(),
+            AttestingSetIndices::<E>::new(orbit).unwrap(),
+            9,
+        )
     }
 
     #[test]
     fn membership_and_merged_indices() {
-        let set = attesting_set(vec![1, 4, 5, 9], vec![0, 3, 7, 12, 13]);
+        // The core is in rank order, not in the order of the indices.
+        let set = attesting_set(vec![5, 1, 9, 4], vec![0, 3, 7, 12, 13]);
         assert_eq!(set.len(), 9);
+        assert_eq!(set.core().to_vec(), [5, 1, 9, 4]);
+        assert_eq!(set.sorted_core(), [1, 4, 5, 9]);
         assert_eq!(set.validator_indices(), [0, 1, 3, 4, 5, 7, 9, 12, 13]);
         for index in [1, 4, 5, 9] {
             assert!(set.is_core(index) && !set.is_orbit(index) && set.contains(index));
@@ -249,13 +301,15 @@ mod tests {
 
     #[test]
     fn json_is_that_of_the_spec_container() {
-        let set = attesting_set(vec![1, 4], vec![3]);
+        let set = attesting_set(vec![4, 1], vec![3]);
+        // The sorted copy of the core is not part of the container.
+        assert!(set.is_core(1));
         let json = serde_json::to_value(&set).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
                 "epoch": "5",
-                "core": ["1", "4"],
+                "core": ["4", "1"],
                 "orbit": ["3"],
                 "orbit_candidate_count": "9",
             })

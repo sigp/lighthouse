@@ -589,14 +589,14 @@ impl<E: EthSpec> OperationPool<E> {
     /// The slashings are computed together, because an attester slashing may be invalidated by
     /// a proposer slashing included earlier in the block.
     ///
-    /// A block carries at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation signatures,
-    /// counting both attestations of each attester slashing. The attester slashings returned
-    /// carry at most `max_attester_slashing_signatures` of them, which the caller takes from
-    /// what the attestations of the block may use.
+    /// A block carries at most `MAX_ATTESTER_SLASHINGS_PQ` attester slashings, with at most
+    /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` signatures in all, counting both
+    /// attestations of each. The proposer includes the attester slashings first, and the
+    /// attestations of the block get the signatures of `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`
+    /// that they leave.
     pub fn get_slashings_pq(
         &self,
         state: &BeaconState<E>,
-        max_attester_slashing_signatures: usize,
         spec: &ChainSpec,
     ) -> (Vec<ProposerSlashingPq>, Vec<AttesterSlashingPq<E>>) {
         let proposer_slashings = filter_limit_operations(
@@ -619,33 +619,28 @@ impl<E: EthSpec> OperationPool<E> {
             .map(ProposerSlashingPq::proposer_index)
             .collect();
 
-        let attester_slashings = self.get_attester_slashings_pq(
-            state,
-            &mut to_be_slashed,
-            max_attester_slashing_signatures,
-            spec,
-        );
+        let attester_slashings = self.get_attester_slashings_pq(state, &mut to_be_slashed, spec);
 
         (proposer_slashings, attester_slashings)
     }
 
     /// Get attester slashings of the Pq fork for the validators that are slashable in `state`
-    /// and not in `to_be_slashed`, carrying at most `max_signatures` signatures in total.
+    /// and not in `to_be_slashed`: at most `MAX_ATTESTER_SLASHINGS_PQ` of them, carrying at
+    /// most `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` signatures in total.
     ///
     /// A slashing of the pool is not included as it was received. Each one is trimmed to the
     /// indices that both of its attestations share and that are still to be slashed, and these
-    /// are split into slashings of at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK // 2` indices
-    /// (consensus-specs `specs/_features/pq/validator.md`, "Attester slashings"), or fewer if
-    /// `max_signatures` leaves less room. The part with the highest effective balance to slash
-    /// is taken first. The validators of the other parts stay slashable, so the blocks that
-    /// follow include them one by one.
+    /// are split into slashings of at most `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK // 2`
+    /// indices (consensus-specs `specs/_features/pq/validator.md`, "Attester slashings"), or
+    /// fewer if the slashings taken before leave less room. The part with the highest
+    /// effective balance to slash is taken first. The validators of the other parts stay
+    /// slashable, so the blocks that follow include them one by one.
     ///
     /// This function *must* remain private.
     fn get_attester_slashings_pq(
         &self,
         state: &BeaconState<E>,
         to_be_slashed: &mut HashSet<u64>,
-        max_signatures: usize,
         spec: &ChainSpec,
     ) -> Vec<AttesterSlashingPq<E>> {
         let epoch = state.current_epoch();
@@ -662,11 +657,12 @@ impl<E: EthSpec> OperationPool<E> {
             .collect::<Vec<_>>();
 
         // Each index of a slashing has a signature in both of its attestations.
-        let max_indices_per_slashing = spec.max_attestation_signatures_per_block as usize / 2;
+        let max_signatures = spec.max_attester_slashing_signatures_per_block as usize;
+        let max_indices_per_slashing = max_signatures / 2;
         let mut remaining_signatures = max_signatures;
         let mut attester_slashings = Vec::new();
 
-        while attester_slashings.len() < E::max_attester_slashings_electra() {
+        while attester_slashings.len() < E::max_attester_slashings_pq() {
             let max_indices = max_indices_per_slashing.min(remaining_signatures / 2);
             let best_part = pooled_slashings
                 .iter()

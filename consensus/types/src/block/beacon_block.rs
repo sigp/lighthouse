@@ -1446,10 +1446,11 @@ mod tests {
         let block = BeaconBlock::Pq(BeaconBlockPq::arbitrary(&mut u).unwrap());
         let json = serde_json::to_value(&block).unwrap();
 
-        // The RANDAO reveal is a VRF proof, and the fields that Pq removed are absent.
+        // The RANDAO reveal is a VRF proof, the secret of the slot followed by the nodes of
+        // its Merkle path, and the fields that Pq removed are absent.
         assert_eq!(
             json["body"]["randao_reveal"].as_array().map(Vec::len),
-            Some(32)
+            Some(crate::core::consts::pq::VRF_TREE_DEPTH + 1)
         );
         assert!(json["body"].get("eth1_data").is_none());
         assert!(json["body"].get("sync_aggregate").is_none());

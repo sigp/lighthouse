@@ -130,6 +130,11 @@ fn operations_validator_preregistration_requests() {
 }
 
 #[test]
+fn operations_builder_preregistration_requests() {
+    OperationsHandler::<Spec, BuilderPreregistrationRequest>::default().run();
+}
+
+#[test]
 fn operations_voluntary_exit_requests() {
     OperationsHandler::<Spec, VoluntaryExitRequest>::default().run();
 }

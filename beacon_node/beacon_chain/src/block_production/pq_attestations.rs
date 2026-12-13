@@ -6,7 +6,7 @@
 //! bit for each attester in committee order and their signatures in the order of their
 //! validator indices.
 //!
-//! A block holds at most `MAX_ATTESTATIONS_ELECTRA` attestations and
+//! A block holds at most `MAX_ATTESTATIONS_PQ` attestations and
 //! `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, less those of its attester slashings, and
 //! a signature costs the same block space whatever it earns. So the single attestations are
 //! taken in order of the reward they bring:
@@ -29,7 +29,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::consts::altair::TIMELY_SOURCE_FLAG_INDEX;
-use types::consts::pq::XMSS_SIGNATURE_SIZE;
 use types::{
     Attestation, AttestationData, AttestationPq, BeaconState, BeaconStateError, ChainSpec, Domain,
     EthSpec, Hash256, SignedRoot, Slot, XmssSignature, XmssSignatures, xmss_verify,
@@ -70,7 +69,7 @@ pub fn compute_block_attestations<E: EthSpec>(
 ) -> Result<Vec<AttestationPq<E>>, BlockProductionError> {
     let candidates = rewarded_single_attestations(state, pool, spec)?;
 
-    let max_attestations = E::MaxAttestationsElectra::to_usize();
+    let max_attestations = E::MaxAttestationsPq::to_usize();
 
     // The spec's `compute_block_attestations`: keep the first single attestation of each
     // attester for each data, skip one whose attester is not in its committee in `state` or
@@ -312,16 +311,17 @@ fn build_attestation<E: EthSpec>(
         }
     }
 
-    let mut signature_bytes =
-        Vec::with_capacity(group.signatures.len().saturating_mul(XMSS_SIGNATURE_SIZE));
-    for (_, signature) in group.signatures.values() {
-        signature_bytes.extend_from_slice(signature.as_bytes());
-    }
+    // In the order of the validator indices, which is that of the keys.
+    let signatures = group
+        .signatures
+        .values()
+        .map(|(_, signature)| (*signature).clone())
+        .collect();
 
     Ok(AttestationPq {
         aggregation_bits,
         data: data.clone(),
-        signature: XmssSignatures::<E>::new(signature_bytes)
+        signature: XmssSignatures::<E>::new(signatures)
             .map_err(BlockProductionError::SszTypesError)?,
         committee_bits,
     })

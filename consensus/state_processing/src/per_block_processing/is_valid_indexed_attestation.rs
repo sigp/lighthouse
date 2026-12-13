@@ -59,11 +59,9 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     // order. Their number is checked whether or not `verify_signatures` is set.
     if let IndexedAttestationRef::Pq(indexed_attestation) = indexed_attestation {
         verify!(
-            indexed_attestation
-                .signatures()
-                .is_some_and(|signatures| signatures.len() == indices.len()),
+            indexed_attestation.signature.len() == indices.len(),
             Invalid::SignatureCountMismatch {
-                signature_bytes: indexed_attestation.signature.len(),
+                signatures: indexed_attestation.signature.len(),
                 indices: indices.len(),
             }
         );

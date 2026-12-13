@@ -62,15 +62,11 @@ fn check_limits<E: EthSpec>() {
     );
 
     // The lists of a Pq body hold the Pq operations, with the limits of the Gloas lists but
-    // for the attestations.
+    // for the attester slashings and the attestations.
     let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
     let block = BeaconBlockPq::<E>::empty(&spec);
     check!(block, body.proposer_slashings, E::MaxProposerSlashings);
-    check!(
-        block,
-        body.attester_slashings,
-        E::MaxAttesterSlashingsElectra
-    );
+    check!(block, body.attester_slashings, E::MaxAttesterSlashingsPq);
     check!(block, body.attestations, E::MaxAttestationsPq);
     check!(
         block,

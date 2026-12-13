@@ -358,8 +358,8 @@ mod tests {
     fn pq_max_size_counts_the_pq_request_lists() {
         assert_eq!(
             ExecutionPayloadEnvelopePq::<Spec>::min_size(),
-            // One offset for each of the four request lists that Pq adds.
-            ExecutionPayloadEnvelopeGloas::<Spec>::min_size() + 4 * BYTES_PER_LENGTH_OFFSET
+            // One offset for each of the five request lists that Pq adds.
+            ExecutionPayloadEnvelopeGloas::<Spec>::min_size() + 5 * BYTES_PER_LENGTH_OFFSET
         );
         assert!(
             ExecutionPayloadEnvelopePq::<Spec>::max_size()

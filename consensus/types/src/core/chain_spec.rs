@@ -298,6 +298,8 @@ pub struct ChainSpec {
     /// The attestation signatures that a block can carry, those of its attester slashings
     /// included.
     pub max_attestation_signatures_per_block: u64,
+    /// The signatures that the attester slashings of a block can carry.
+    pub max_attester_slashing_signatures_per_block: u64,
     /// The most preregistrations that the state stores, of validators and of builders each.
     pub preregistrations_limit: u64,
     pub preregistration_expiry_epochs: Epoch,
@@ -1533,6 +1535,7 @@ impl ChainSpec {
             })
             .expect("calculation does not overflow"),
             max_attestation_signatures_per_block: 1024,
+            max_attester_slashing_signatures_per_block: 128,
             preregistrations_limit: 524_288,
             preregistration_expiry_epochs: Epoch::new(8192),
             unregistered_validator_withdrawability_delay: Epoch::new(16_384),
@@ -1701,6 +1704,7 @@ impl ChainSpec {
             pq_fork_version: [0xef, 0x00, 0x00, 0x01],
             pq_fork_epoch: None,
             max_attestation_signatures_per_block: 128,
+            max_attester_slashing_signatures_per_block: 64,
             preregistrations_limit: 64,
             preregistration_expiry_epochs: Epoch::new(8),
 
@@ -2014,6 +2018,7 @@ impl ChainSpec {
             })
             .expect("calculation does not overflow"),
             max_attestation_signatures_per_block: 1024,
+            max_attester_slashing_signatures_per_block: 128,
             preregistrations_limit: 524_288,
             preregistration_expiry_epochs: Epoch::new(8192),
             unregistered_validator_withdrawability_delay: Epoch::new(16_384),

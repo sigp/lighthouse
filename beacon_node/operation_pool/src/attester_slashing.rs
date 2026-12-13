@@ -1,8 +1,7 @@
 use crate::max_cover::MaxCover;
-use ssz_types::{ProgressiveVariableList, VariableList};
+use ssz_types::ProgressiveVariableList;
 use state_processing::per_block_processing::get_slashable_indices_modular;
 use std::collections::{HashMap, HashSet};
-use types::consts::pq::XMSS_SIGNATURE_SIZE;
 use types::{
     AttesterSlashing, AttesterSlashingPq, AttesterSlashingRef, BeaconState, EthSpec,
     IndexedAttestationPq,
@@ -84,19 +83,20 @@ fn trim_indexed_attestation_pq<E: EthSpec>(
     attestation: &IndexedAttestationPq<E>,
     indices: &HashSet<u64>,
 ) -> Result<IndexedAttestationPq<E>, TrimAttesterSlashingError> {
-    let (signatures, []) = attestation.signature.as_chunks::<XMSS_SIGNATURE_SIZE>() else {
-        return Err(TrimAttesterSlashingError::SignatureCountMismatch);
-    };
-    if signatures.len() != attestation.attesting_indices.len() {
+    if attestation.signature.len() != attestation.attesting_indices.len() {
         return Err(TrimAttesterSlashingError::SignatureCountMismatch);
     }
 
     let mut kept_indices = Vec::with_capacity(indices.len());
-    let mut kept_signatures = Vec::with_capacity(indices.len().saturating_mul(XMSS_SIGNATURE_SIZE));
-    for (index, signature) in attestation.attesting_indices.iter().zip(signatures) {
+    let mut kept_signatures = Vec::with_capacity(indices.len());
+    for (index, signature) in attestation
+        .attesting_indices
+        .iter()
+        .zip(attestation.signatures())
+    {
         if indices.contains(index) {
             kept_indices.push(*index);
-            kept_signatures.extend_from_slice(signature);
+            kept_signatures.push(signature.clone());
         }
     }
     if kept_indices.len() != indices.len() {
@@ -106,7 +106,7 @@ fn trim_indexed_attestation_pq<E: EthSpec>(
     Ok(IndexedAttestationPq {
         attesting_indices: ProgressiveVariableList::new(kept_indices)?,
         data: attestation.data.clone(),
-        signature: VariableList::new(kept_signatures)?,
+        signature: ProgressiveVariableList::new(kept_signatures)?,
     })
 }
 
@@ -181,16 +181,17 @@ impl<'a, E: EthSpec> MaxCover for AttesterSlashingMaxCover<'a, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{AttestationData, Hash256, MainnetEthSpec};
+    use types::consts::pq::XMSS_SIGNATURE_SIZE;
+    use types::{AttestationData, Hash256, MainnetEthSpec, XmssSignature};
 
     type E = MainnetEthSpec;
 
     /// A stand-in for the signature of the validator at `index` in the attestation numbered
     /// `attestation`: the trimming moves signatures and never reads them.
-    fn signature(attestation: u8, index: u64) -> [u8; XMSS_SIGNATURE_SIZE] {
+    fn signature(attestation: u8, index: u64) -> XmssSignature {
         let mut signature = [attestation; XMSS_SIGNATURE_SIZE];
         signature[..8].copy_from_slice(&index.to_le_bytes());
-        signature
+        XmssSignature::from(signature)
     }
 
     fn indexed_attestation(attestation: u8, indices: &[u64]) -> IndexedAttestationPq<E> {
@@ -201,10 +202,10 @@ mod tests {
                 beacon_block_root: Hash256::repeat_byte(attestation),
                 ..AttestationData::default()
             },
-            signature: VariableList::new(
+            signature: ProgressiveVariableList::new(
                 indices
                     .iter()
-                    .flat_map(|&index| signature(attestation, index))
+                    .map(|&index| signature(attestation, index))
                     .collect(),
             )
             .unwrap(),
@@ -243,13 +244,10 @@ mod tests {
         ] {
             assert_eq!(trimmed_attestation.attesting_indices.to_vec(), indices);
             assert_eq!(trimmed_attestation.data, original_attestation.data);
-            let signatures = trimmed_attestation
-                .signatures()
-                .expect("a whole number of signatures")
-                .collect::<Vec<_>>();
+            let signatures = trimmed_attestation.signatures().collect::<Vec<_>>();
             assert_eq!(signatures.len(), indices.len());
-            for (trimmed_signature, &index) in signatures.iter().zip(indices) {
-                assert_eq!(trimmed_signature.as_bytes(), &signature(number, index));
+            for (trimmed_signature, &index) in signatures.into_iter().zip(indices) {
+                assert_eq!(trimmed_signature, &signature(number, index));
             }
         }
     }
@@ -259,13 +257,13 @@ mod tests {
         let original = slashing(&[1, 2, 3, 5, 8, 13], &[0, 2, 3, 4, 8, 9, 13, 21]);
 
         // One slashing holds every shared index if it has room for them.
-        let trimmed = trim_and_split(&original, 512, |_| true);
+        let trimmed = trim_and_split(&original, 64, |_| true);
         assert_eq!(trimmed.len(), 1);
         assert_trimmed_to(&trimmed[0], &original, &[2, 3, 8, 13]);
 
         // A slashing whose attestations hold the same indices is left as it is.
         let shared_only = slashing(&[2, 3, 8, 13], &[2, 3, 8, 13]);
-        assert_eq!(trim_and_split(&shared_only, 512, |_| true), [shared_only]);
+        assert_eq!(trim_and_split(&shared_only, 64, |_| true), [shared_only]);
     }
 
     #[test]
@@ -295,19 +293,19 @@ mod tests {
     }
 
     /// A slashing with more shared indices than a block has room for is split into slashings
-    /// of at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK // 2` indices, each of which a block
-    /// can carry, and which together slash every shared validator once.
+    /// of at most `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK // 2` indices, each of which a
+    /// block can carry, and which together slash every shared validator once.
     #[test]
     fn splitting_a_slashing_larger_than_a_block() {
-        let max_signatures_per_block = E::default_spec().max_attestation_signatures_per_block;
+        let max_signatures_per_block = E::default_spec().max_attester_slashing_signatures_per_block;
         let max_indices = max_signatures_per_block as usize / 2;
-        assert_eq!(max_indices, 512);
+        assert_eq!(max_indices, 64);
 
-        // The 1,300 even indices are shared. Of the odd ones, each attestation holds some that
+        // The 150 even indices are shared. Of the odd ones, each attestation holds some that
         // the other does not.
-        let shared = (0..2_600).step_by(2).collect::<Vec<u64>>();
-        let indices_1 = (0..2_600).filter(|index| index % 2 == 0 || index % 6 == 1);
-        let indices_2 = (0..2_600).filter(|index| index % 2 == 0 || index % 6 == 3);
+        let shared = (0..300).step_by(2).collect::<Vec<u64>>();
+        let indices_1 = (0..300).filter(|index| index % 2 == 0 || index % 6 == 1);
+        let indices_2 = (0..300).filter(|index| index % 2 == 0 || index % 6 == 3);
         let original = slashing(
             &indices_1.collect::<Vec<_>>(),
             &indices_2.collect::<Vec<_>>(),
@@ -319,7 +317,7 @@ mod tests {
                 .iter()
                 .map(|part| part.attestation_1.attesting_indices.len())
                 .collect::<Vec<_>>(),
-            [512, 512, 276]
+            [64, 64, 22]
         );
         for (part, indices) in parts.iter().zip(shared.chunks(max_indices)) {
             assert_trimmed_to(part, &original, indices);
@@ -334,21 +332,21 @@ mod tests {
         let original = slashing(&[1, 2, 3, 5, 8, 13], &[0, 2, 3, 4, 8, 9, 13, 21]);
 
         // As for validators that are slashed already, or to be slashed earlier in the block.
-        let parts = trim_and_split(&original, 512, |index| index != 3 && index != 13);
+        let parts = trim_and_split(&original, 64, |index| index != 3 && index != 13);
         assert_eq!(parts.len(), 1);
         assert_trimmed_to(&parts[0], &original, &[2, 8]);
 
         // The filter only sees shared indices.
         let mut seen = vec![];
-        split_shared_indices(&original, 512, |index| {
+        split_shared_indices(&original, 64, |index| {
             seen.push(index);
             true
         });
         assert_eq!(seen, [2, 3, 8, 13]);
 
-        assert!(trim_and_split(&original, 512, |_| false).is_empty());
+        assert!(trim_and_split(&original, 64, |_| false).is_empty());
         // Attestations without a shared index slash no one.
-        assert!(trim_and_split(&slashing(&[1, 2], &[3, 4]), 512, |_| true).is_empty());
+        assert!(trim_and_split(&slashing(&[1, 2], &[3, 4]), 64, |_| true).is_empty());
     }
 
     #[test]
@@ -369,20 +367,20 @@ mod tests {
             Err(TrimAttesterSlashingError::IndexNotShared)
         );
 
-        // An attestation without one whole signature for each index.
+        // An attestation without one signature for each index.
         let mut missing_signature = original.clone();
         missing_signature.attestation_2.signature =
-            VariableList::new(signature(2, 2).to_vec()).unwrap();
+            ProgressiveVariableList::new(vec![signature(2, 2)]).unwrap();
         assert_eq!(
             trim_attester_slashing_pq(&missing_signature, &[2]),
             Err(TrimAttesterSlashingError::SignatureCountMismatch)
         );
-        let mut partial_signature = original.clone();
-        let mut bytes = partial_signature.attestation_1.signature.to_vec();
-        bytes.pop();
-        partial_signature.attestation_1.signature = VariableList::new(bytes).unwrap();
+        let mut extra_signature = original.clone();
+        let mut signatures = extra_signature.attestation_1.signature.to_vec();
+        signatures.push(signature(1, 4));
+        extra_signature.attestation_1.signature = ProgressiveVariableList::new(signatures).unwrap();
         assert_eq!(
-            trim_attester_slashing_pq(&partial_signature, &[2]),
+            trim_attester_slashing_pq(&extra_signature, &[2]),
             Err(TrimAttesterSlashingError::SignatureCountMismatch)
         );
     }

@@ -840,7 +840,7 @@ mod tests {
     use bls::AggregateSignature;
     use bls::Signature;
     use libp2p::gossipsub::partial_messages::Partial;
-    use ssz_types::{ProgressiveVariableList, VariableList};
+    use ssz_types::ProgressiveVariableList;
     use types::consts::pq::XMSS_SIGNATURE_SIZE;
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
@@ -944,7 +944,13 @@ mod tests {
             let indexed_attestation = IndexedAttestationPq::<E> {
                 attesting_indices: ProgressiveVariableList::new(vec![0, 1]).unwrap(),
                 data: AttestationData::default(),
-                signature: VariableList::new(vec![0xbb; 2 * XMSS_SIGNATURE_SIZE]).unwrap(),
+                signature: ProgressiveVariableList::new(vec![
+                    XmssSignature::from(
+                        [0xbb; XMSS_SIGNATURE_SIZE]
+                    );
+                    2
+                ])
+                .unwrap(),
             };
             vec![
                 (

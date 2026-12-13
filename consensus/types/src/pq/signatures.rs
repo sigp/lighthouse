@@ -1,9 +1,6 @@
 use bls::Signature;
-use ssz_types::VariableList;
-use xmss::{
-    LeafIndex, XMSS_MESSAGE_BYTES_LEN, XMSS_SIGNATURE_BYTES_LEN, XmssPublicKey, XmssSecretKey,
-    XmssSignature,
-};
+use ssz_types::ProgressiveVariableList;
+use xmss::{LeafIndex, XMSS_MESSAGE_BYTES_LEN, XmssPublicKey, XmssSecretKey, XmssSignature};
 
 use crate::{
     core::{EthSpec, Hash256},
@@ -48,12 +45,11 @@ impl RandaoReveal {
     }
 }
 
-/// The XMSS signatures of the participants of an attestation, concatenated in the order of
-/// their validator indices (the spec's `XMSSSignatures`).
-///
-/// Fields of this type must use `#[serde(with = "ssz_types::serde_utils::hex_var_list")]` so
-/// that the JSON encoding is a hex string.
-pub type XmssSignatures<E> = VariableList<u8, <E as EthSpec>::MaxXmssSignaturesBytes>;
+/// The XMSS signatures of the participants of an attestation, in the order of their validator
+/// indices (the spec's `XMSSSignatures`): at most one for each validator of each committee of a
+/// slot.
+pub type XmssSignatures<E> =
+    ProgressiveVariableList<XmssSignature, <E as EthSpec>::MaxValidatorsPerSlot>;
 
 /// The message that leanXMSS signs for `signing_root`: the root followed by zero bytes, to the
 /// length of an XMSS message (the padding of the spec's `compute_signing_root`).
@@ -93,40 +89,9 @@ pub fn xmss_verify(
     xmss::verify(pubkey, &xmss_message(signing_root), signature)
 }
 
-/// The signatures that `bytes` concatenates, in order.
-///
-/// Returns `None` unless `bytes` is a whole number of signatures.
-pub fn split_xmss_signatures(
-    bytes: &[u8],
-) -> Option<impl ExactSizeIterator<Item = XmssSignature> + '_> {
-    let (signatures, []) = bytes.as_chunks::<XMSS_SIGNATURE_BYTES_LEN>() else {
-        return None;
-    };
-    Some(signatures.iter().copied().map(XmssSignature::from))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn splits_whole_signatures_only() {
-        let mut bytes = vec![1; XMSS_SIGNATURE_BYTES_LEN];
-        bytes.extend_from_slice(&[2; XMSS_SIGNATURE_BYTES_LEN]);
-
-        let signatures: Vec<_> = split_xmss_signatures(&bytes).unwrap().collect();
-        assert_eq!(
-            signatures,
-            [
-                XmssSignature::from([1; XMSS_SIGNATURE_BYTES_LEN]),
-                XmssSignature::from([2; XMSS_SIGNATURE_BYTES_LEN])
-            ]
-        );
-        assert_eq!(split_xmss_signatures(&[]).unwrap().len(), 0);
-        assert!(split_xmss_signatures(&bytes[1..]).is_none());
-        bytes.push(0);
-        assert!(split_xmss_signatures(&bytes).is_none());
-    }
 
     #[test]
     fn signs_and_verifies_the_padded_signing_root() {

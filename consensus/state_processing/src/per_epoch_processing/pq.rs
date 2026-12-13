@@ -106,28 +106,19 @@ fn sort_by_core_rank<E: EthSpec>(
     Ok(ranked)
 }
 
-/// The spec's `get_core_entrants`: the validators of `candidates` outside of `core` that are
-/// not exiting, with their ranks for the core of the epoch of `seed`, best rank first.
-///
-/// `core` is in the order of the validator indices.
-pub fn get_core_entrants<E: EthSpec>(
+/// The validators at `validator_indices` that are not exiting.
+fn retain_non_exiting<E: EthSpec>(
     state: &BeaconState<E>,
-    seed: Hash256,
-    core: &[u64],
-    candidates: &[usize],
+    validator_indices: impl Iterator<Item = u64>,
     spec: &ChainSpec,
-) -> Result<Vec<(CoreRank, u64)>, BeaconStateError> {
-    let mut entrants = Vec::new();
-    for validator_index in candidates {
-        if core.binary_search(&(*validator_index as u64)).is_ok() {
-            continue;
+) -> Result<Vec<u64>, BeaconStateError> {
+    let mut non_exiting = Vec::new();
+    for validator_index in validator_indices {
+        if state.get_validator(validator_index as usize)?.exit_epoch == spec.far_future_epoch {
+            non_exiting.push(validator_index);
         }
-        if state.get_validator(*validator_index)?.exit_epoch != spec.far_future_epoch {
-            continue;
-        }
-        entrants.push(*validator_index as u64);
     }
-    sort_by_core_rank(state, seed, entrants.into_iter(), spec)
+    Ok(non_exiting)
 }
 
 /// The spec's `get_core_entry_churn_limit`: half of the consolidation churn limit of the
@@ -142,7 +133,11 @@ fn get_core_entry_churn_limit<E: EthSpec>(
 ) -> Result<u64, BeaconStateError> {
     let attesting_set = state.get_attesting_set(state.current_epoch())?;
     let mut total_active_balance = 0u64;
-    for validator_index in attesting_set.core.iter().chain(attesting_set.orbit.iter()) {
+    for validator_index in attesting_set
+        .core()
+        .iter()
+        .chain(attesting_set.orbit().iter())
+    {
         total_active_balance
             .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
     }
@@ -155,161 +150,113 @@ fn get_core_entry_churn_limit<E: EthSpec>(
     Ok(consolidation_churn_limit.safe_div(2)?)
 }
 
-/// The spec's `is_core_entry_frozen`: during an inactivity leak no validator enters a core
-/// that still has validators.
-fn is_core_entry_frozen<E: EthSpec>(
-    state: &BeaconState<E>,
-    staying_core: &[u64],
-    spec: &ChainSpec,
-) -> Result<bool, BeaconStateError> {
-    Ok(state.is_in_inactivity_leak(state.previous_epoch(), spec)? && !staying_core.is_empty())
-}
-
-/// The spec's `get_core_entry_budget`: the effective balance that can enter the core. It is
-/// the balance carried from the epoch before, that of the validators that left the core, and,
-/// unless entry is frozen, the entry churn limit. A frozen budget is capped at
-/// `MAX_EFFECTIVE_BALANCE_PQ`.
+/// The spec's `compute_core_indices_and_update_churn`: sets `state.core_entry_balance` and
+/// returns the core of `epoch`, in core rank order, best first.
 ///
-/// `previous_core` and `staying_core` are in the order of the validator indices.
-fn get_core_entry_budget<E: EthSpec>(
-    state: &BeaconState<E>,
-    previous_core: &[u64],
-    staying_core: &[u64],
-    is_frozen: bool,
+/// The core of the epoch before `epoch` loses the validators that are no longer attesting
+/// candidates. The target core is the best `CORE_SIZE`, by rank, of what is left of the core
+/// and of the candidates that are not exiting. Its validators outside the core enter in rank
+/// order while the entry budget covers their effective balances, each into a free seat or in
+/// place of the worst ranked validator of the core.
+///
+/// The budget is the balance carried from the epoch before, the entry churn limit and the
+/// effective balance of the validators that left the core. What is left of it is carried only
+/// if an entrant is waiting for it. During an inactivity leak no validator enters a core that
+/// still has validators: the core keeps its order, and the carried balance grows only by the
+/// departures, up to `MAX_EFFECTIVE_BALANCE_PQ`.
+pub fn compute_core_indices_and_update_churn<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    epoch: Epoch,
     spec: &ChainSpec,
-) -> Result<u64, BeaconStateError> {
+) -> Result<Vec<u64>, BeaconStateError> {
+    // In the order of the validator indices.
+    let candidates = state.get_attesting_candidates(epoch);
+    let is_candidate = |validator_index: &u64| {
+        candidates
+            .binary_search(&(*validator_index as usize))
+            .is_ok()
+    };
+    let previous_core = state.get_attesting_set(epoch.safe_sub(1)?)?.core().to_vec();
+
+    // Core validators that are no longer candidates leave.
     let mut departed_balance = 0u64;
+    let mut core = Vec::with_capacity(previous_core.len());
     for validator_index in previous_core {
-        if staying_core.binary_search(validator_index).is_err() {
+        if is_candidate(&validator_index) {
+            core.push(validator_index);
+        } else {
             departed_balance
-                .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
+                .safe_add_assign(state.get_effective_balance(validator_index as usize)?)?;
         }
     }
     let core_entry_balance = state.core_entry_balance()?;
-    if is_frozen {
-        return Ok(std::cmp::min(
+
+    // During an inactivity leak no validator enters a non-empty core.
+    if state.is_in_inactivity_leak(state.previous_epoch(), spec)? && !core.is_empty() {
+        *state.core_entry_balance_mut()? = std::cmp::min(
             core_entry_balance.safe_add(departed_balance)?,
             spec.max_effective_balance_pq,
-        ));
+        );
+        return Ok(core);
     }
-    Ok(core_entry_balance
+    let mut budget = core_entry_balance
         .safe_add(get_core_entry_churn_limit(state, spec)?)?
-        .safe_add(departed_balance)?)
-}
+        .safe_add(departed_balance)?;
 
-/// The spec's `get_qualified_core_entrants`: the entrants that fill the free seats of the
-/// core, and those that outrank a validator staying in it, best rank first.
-///
-/// `entrants` is ordered by rank, best first, and `staying_by_rank` worst first.
-fn get_qualified_core_entrants(
-    staying_by_rank: &[(CoreRank, u64)],
-    entrants: &[(CoreRank, u64)],
-    spec: &ChainSpec,
-) -> Vec<u64> {
-    let free_seats = (spec.core_size as usize).saturating_sub(staying_by_rank.len());
-    let mut entrants = entrants.iter();
-    let mut qualified = entrants
-        .by_ref()
-        .take(free_seats)
-        .map(|(_, validator_index)| *validator_index)
-        .collect::<Vec<_>>();
-    for ((entrant_rank, entrant), (incumbent_rank, _)) in entrants.zip(staying_by_rank) {
-        if entrant_rank >= incumbent_rank {
-            break;
-        }
-        qualified.push(*entrant);
-    }
-    qualified
-}
-
-/// The spec's `compute_funded_core_entrants`: the first of `qualified_entrants` that `budget`
-/// covers, and the budget carried to the next epoch.
-///
-/// Budget is carried only if an entrant is left waiting for it; what is left once every
-/// qualified entrant is in is dropped.
-fn compute_funded_core_entrants<E: EthSpec>(
-    state: &BeaconState<E>,
-    qualified_entrants: &[u64],
-    budget: u64,
-) -> Result<(Vec<u64>, u64), BeaconStateError> {
-    let mut accepted = Vec::new();
-    let mut remaining_budget = budget;
-    let mut carried_budget = 0;
-    for validator_index in qualified_entrants {
-        let effective_balance = state.get_effective_balance(*validator_index as usize)?;
-        if effective_balance > remaining_budget {
-            carried_budget = remaining_budget;
-            break;
-        }
-        accepted.push(*validator_index);
-        remaining_budget.safe_sub_assign(effective_balance)?;
-    }
-    Ok((accepted, carried_budget))
-}
-
-/// The spec's `update_core`: sets `state.core_entry_balance` and returns the core of `epoch`,
-/// in the order of the validator indices.
-///
-/// The core of the epoch before `epoch` loses the validators that are no longer in
-/// `candidates`. Unless entry is frozen, the best ranked candidates outside of it enter as far
-/// as the entry budget covers their effective balances: into its free seats first, then in
-/// place of the worst ranked validators that they outrank.
-///
-/// `candidates` is in the order of the validator indices.
-pub fn update_core<E: EthSpec>(
-    state: &mut BeaconState<E>,
-    epoch: Epoch,
-    candidates: &[usize],
-    spec: &ChainSpec,
-) -> Result<Vec<u64>, BeaconStateError> {
-    let previous_core = state.get_attesting_set(epoch.safe_sub(1)?)?.core.to_vec();
-    let staying_core = previous_core
-        .iter()
-        .copied()
-        .filter(|validator_index| {
-            candidates
-                .binary_search(&(*validator_index as usize))
-                .is_ok()
-        })
-        .collect::<Vec<_>>();
-
-    let is_frozen = is_core_entry_frozen(state, &staying_core, spec)?;
-    let budget = get_core_entry_budget(state, &previous_core, &staying_core, is_frozen, spec)?;
-
+    // The target core is the top of the core and the non-exiting candidates.
+    let mut sorted_core = core.clone();
+    sorted_core.sort_unstable();
+    let in_core = |validator_index: &u64| sorted_core.binary_search(validator_index).is_ok();
+    let outsiders = retain_non_exiting(
+        state,
+        candidates
+            .iter()
+            .map(|validator_index| *validator_index as u64)
+            .filter(|validator_index| !in_core(validator_index)),
+        spec,
+    )?;
     let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
-    let mut staying_by_rank = sort_by_core_rank(state, seed, staying_core.iter().copied(), spec)?;
-    staying_by_rank.reverse();
+    let mut ranked_core = sort_by_core_rank(state, seed, core.iter().copied(), spec)?;
+    let ranked_outsiders = sort_by_core_rank(state, seed, outsiders.into_iter(), spec)?;
+    let core_size = spec.core_size as usize;
+    let mut target = ranked_core
+        .iter()
+        .chain(ranked_outsiders.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    target.sort_unstable();
+    target.truncate(core_size);
 
-    let (entrants, carried_budget) = if is_frozen {
-        (Vec::new(), budget)
+    // Target validators outside the core enter in rank order while the budget lasts.
+    let entrants = target
+        .into_iter()
+        .filter(|(_, validator_index)| !in_core(validator_index))
+        .collect::<Vec<_>>();
+    let mut admitted = Vec::new();
+    for (rank, validator_index) in entrants.iter().copied() {
+        let effective_balance = state.get_effective_balance(validator_index as usize)?;
+        if effective_balance > budget {
+            break;
+        }
+        admitted.push((rank, validator_index));
+        budget.safe_sub_assign(effective_balance)?;
+    }
+
+    // The leftover budget is kept only while an entrant waits.
+    *state.core_entry_balance_mut()? = if admitted.len() < entrants.len() {
+        budget
     } else {
-        let ranked_entrants = get_core_entrants(state, seed, &staying_core, candidates, spec)?;
-        let qualified_entrants =
-            get_qualified_core_entrants(&staying_by_rank, &ranked_entrants, spec);
-        compute_funded_core_entrants(state, &qualified_entrants, budget)?
+        0
     };
 
-    // `get_displaced_core_validators`: the entrants beyond the free seats take the seats of the
-    // worst ranked validators of the core.
-    let free_seats = (spec.core_size as usize).saturating_sub(staying_core.len());
-    let displaced_count = entrants.len().saturating_sub(free_seats);
-    let mut displaced = staying_by_rank
-        .iter()
-        .take(displaced_count)
-        .map(|(_, validator_index)| *validator_index)
-        .collect::<Vec<_>>();
-    displaced.sort_unstable();
-
-    *state.core_entry_balance_mut()? = carried_budget;
-
-    // `compute_updated_core`
-    let mut core = staying_core
+    // Each entrant takes a free seat or displaces the lowest-ranked core validator.
+    ranked_core.extend(admitted);
+    ranked_core.sort_unstable();
+    ranked_core.truncate(core_size);
+    Ok(ranked_core
         .into_iter()
-        .filter(|validator_index| displaced.binary_search(validator_index).is_err())
-        .chain(entrants)
-        .collect::<Vec<_>>();
-    core.sort_unstable();
-    Ok(core)
+        .map(|(_, validator_index)| validator_index)
+        .collect())
 }
 
 /// The spec's `process_attesting_set_update`: fixes the attesting set of the epoch after the
@@ -326,9 +273,8 @@ pub fn process_attesting_set_update<E: EthSpec>(
         .current_epoch()
         .safe_add(spec.min_seed_lookahead)?
         .safe_add(1)?;
-    let candidates = state.get_attesting_candidates(epoch);
-    let core = update_core(state, epoch, &candidates, spec)?;
-    let attesting_set = state.compute_attesting_set(epoch, core, &candidates, spec)?;
+    let core = compute_core_indices_and_update_churn(state, epoch, spec)?;
+    let attesting_set = state.compute_attesting_set(epoch, core, spec)?;
     state.set_attesting_set(attesting_set)?;
     Ok(())
 }
@@ -337,39 +283,37 @@ pub fn process_attesting_set_update<E: EthSpec>(
 /// Pq state, those of its current epoch and of the next one, and an empty set for the previous
 /// epoch if there is one.
 ///
-/// The core of the current epoch is the first `CORE_SIZE` of its candidates that are not
-/// exiting, by rank. That of the next epoch is the same without the validators that are not
-/// candidates then. Each epoch has its own orbit.
+/// The core of the current epoch is the best `CORE_SIZE`, by rank, of its candidates that are
+/// not exiting. The next epoch keeps that core. Each epoch has its own orbit.
 pub fn initialize_attesting_sets<E: EthSpec>(
     state: &mut BeaconState<E>,
     spec: &ChainSpec,
 ) -> Result<(), BeaconStateError> {
     let current_epoch = state.current_epoch();
     if current_epoch > E::genesis_epoch() {
-        state.set_attesting_set(AttestingSet {
-            epoch: current_epoch.safe_sub(1)?,
-            ..AttestingSet::default()
-        })?;
+        let mut previous_attesting_set = AttestingSet::default();
+        previous_attesting_set.epoch = current_epoch.safe_sub(1)?;
+        state.set_attesting_set(previous_attesting_set)?;
     }
 
+    let eligible = retain_non_exiting(
+        state,
+        state
+            .get_attesting_candidates(current_epoch)
+            .into_iter()
+            .map(|validator_index| validator_index as u64),
+        spec,
+    )?;
     let seed = state.get_seed(current_epoch, Domain::Orbit, spec)?;
-    let current_candidates = state.get_attesting_candidates(current_epoch);
-    let mut current_core = get_core_entrants(state, seed, &[], &current_candidates, spec)?;
-    current_core.truncate(spec.core_size as usize);
+    let mut ranked = sort_by_core_rank(state, seed, eligible.into_iter(), spec)?;
+    ranked.truncate(spec.core_size as usize);
+    let core = ranked
+        .into_iter()
+        .map(|(_, validator_index)| validator_index)
+        .collect::<Vec<_>>();
 
     for epoch in [current_epoch, current_epoch.safe_add(1)?] {
-        let candidates = state.get_attesting_candidates(epoch);
-        let mut core = current_core
-            .iter()
-            .map(|(_, validator_index)| *validator_index)
-            .filter(|validator_index| {
-                candidates
-                    .binary_search(&(*validator_index as usize))
-                    .is_ok()
-            })
-            .collect::<Vec<_>>();
-        core.sort_unstable();
-        let attesting_set = state.compute_attesting_set(epoch, core, &candidates, spec)?;
+        let attesting_set = state.compute_attesting_set(epoch, core.clone(), spec)?;
         state.set_attesting_set(attesting_set)?;
     }
     Ok(())

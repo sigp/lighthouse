@@ -82,7 +82,7 @@ use ssz::Encode;
 use ssz_derive::{Decode, Encode};
 use state_processing::per_block_processing::errors::IntoWithIndex;
 use state_processing::per_block_processing::{
-    pq::{get_attestation_signature_count, verify_execution_request_list_lengths_pq},
+    pq::{verify_execution_request_list_lengths_pq, verify_signature_counts},
     process_operations::verify_operation_list_lengths,
     verify_execution_request_list_lengths,
 };
@@ -104,8 +104,8 @@ use strum::{AsRefStr, IntoStaticStr};
 use task_executor::JoinHandle;
 use tracing::{Instrument, Span, debug, debug_span, error, info_span, instrument};
 use types::{
-    BeaconBlockBodyRef, BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec,
-    ColumnIndex, DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
+    BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
+    DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
     InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader, Slot,
     XmssPublicKey, data::DataColumnSidecarError,
 };
@@ -376,22 +376,6 @@ pub(crate) fn head_xmss_pubkey<T: BeaconChainTypes>(
     state
         .get_validator_xmss_pubkey(validator_index as usize)
         .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))
-}
-
-/// [New in Pq] Checks that the block carries at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`
-/// attestation signatures, in its attestations and its attester slashings.
-fn verify_attestation_signature_count<E: EthSpec>(
-    body: BeaconBlockBodyRef<'_, E>,
-    spec: &ChainSpec,
-) -> Result<(), BlockProcessingError> {
-    let count = get_attestation_signature_count(body)?;
-    if count as u64 > spec.max_attestation_signatures_per_block {
-        return Err(BlockProcessingError::AttestationSignaturesLimitExceeded {
-            count,
-            max: spec.max_attestation_signatures_per_block,
-        });
-    }
-    Ok(())
 }
 
 /// Wraps the `BlockError` with the root of the block being computed to avoid
@@ -1026,7 +1010,7 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_execution_request_list_lengths_pq(parent_execution_requests)
                 .map_err(BlockError::PerBlockProcessingError)?;
-            verify_attestation_signature_count(block.message().body(), &chain.spec)
+            verify_signature_counts(block.message().body(), &chain.spec)
                 .map_err(BlockError::PerBlockProcessingError)?;
         }
 

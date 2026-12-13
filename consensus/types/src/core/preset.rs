@@ -404,6 +404,10 @@ pub struct PqPreset {
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_attestation_signatures_per_block: u64,
     #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attester_slashing_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attester_slashings_pq: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
     pub max_voluntary_exit_requests_per_payload: u64,
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_validator_preregistration_requests_per_payload: u64,
@@ -424,6 +428,9 @@ impl PqPreset {
             max_effective_balance_pq: spec.max_effective_balance_pq,
             max_attestations_pq: E::max_attestations_pq() as u64,
             max_attestation_signatures_per_block: spec.max_attestation_signatures_per_block,
+            max_attester_slashing_signatures_per_block: spec
+                .max_attester_slashing_signatures_per_block,
+            max_attester_slashings_pq: E::max_attester_slashings_pq() as u64,
             max_voluntary_exit_requests_per_payload: E::max_voluntary_exit_requests_per_payload()
                 as u64,
             max_validator_preregistration_requests_per_payload:
