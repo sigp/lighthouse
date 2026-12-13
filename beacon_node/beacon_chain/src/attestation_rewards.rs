@@ -168,6 +168,30 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             None
         };
 
+        // [Modified in Pq] The validators that are rewarded and penalized for attestations are
+        // those of the attesting set of the epoch, and the participating balance of a flag is
+        // weighed against the stake of that set.
+        let previous_attesting_set = if state.fork_name_unchecked().pq_enabled() {
+            Some(state.get_attesting_set(previous_epoch)?.clone())
+        } else {
+            None
+        };
+        let previous_attesting_balance = match &previous_attesting_set {
+            Some(attesting_set) => {
+                let mut total_balance = 0u64;
+                for validator_index in attesting_set
+                    .core()
+                    .iter()
+                    .chain(attesting_set.orbit().iter())
+                {
+                    total_balance
+                        .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
+                }
+                std::cmp::max(total_balance, spec.effective_balance_increment)
+            }
+            None => state.get_total_active_balance()?,
+        };
+
         let mut ideal_rewards_hashmap = HashMap::new();
 
         for flag_index in 0..PARTICIPATION_FLAG_WEIGHTS.len() {
@@ -184,7 +208,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let total_active_balance = state.get_total_active_balance()?;
 
             let active_increments =
-                total_active_balance.safe_div(spec.effective_balance_increment)?;
+                previous_attesting_balance.safe_div(spec.effective_balance_increment)?;
 
             let base_reward_per_increment = BaseRewardPerIncrement::new(
                 total_active_stake.unwrap_or(total_active_balance),
@@ -220,13 +244,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Calculate total_rewards
         let mut total_rewards: Vec<TotalAttestationRewards> = Vec::new();
 
-        // [Modified in Pq] The validators that are rewarded and penalized for attestations are
-        // those of the attesting set of the epoch.
-        let previous_attesting_set = if state.fork_name_unchecked().pq_enabled() {
-            Some(state.get_attesting_set(previous_epoch)?.clone())
-        } else {
-            None
-        };
         let attesting_validators = match &previous_attesting_set {
             Some(attesting_set) => AttestingValidators::Set(attesting_set),
             None => AttestingValidators::Active(previous_epoch),
@@ -269,25 +286,38 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             if eligible {
                 let effective_balance = validator.effective_balance;
+                // [New in Pq] The flag rewards and penalties of a validator of the orbit are
+                // multiplied by the number of orbit candidates for each validator of the orbit.
+                // Its inactivity penalty is not.
+                let orbit_attesting_set = previous_attesting_set
+                    .as_ref()
+                    .filter(|attesting_set| attesting_set.is_orbit(validator_index as u64));
 
                 for flag_index in 0..PARTICIPATION_FLAG_WEIGHTS.len() {
                     let (ideal_reward, penalty) = ideal_rewards_hashmap
                         .get(&(flag_index, effective_balance))
                         .ok_or(BeaconChainError::AttestationRewardsError)?;
+                    let (ideal_reward, penalty) = match orbit_attesting_set {
+                        Some(attesting_set) => (
+                            attesting_set.scale_orbit_amount(*ideal_reward)?,
+                            -(attesting_set.scale_orbit_amount(penalty.unsigned_abs())? as i64),
+                        ),
+                        None => (*ideal_reward, *penalty),
+                    };
                     let voted_correctly = !validator.slashed
                         && previous_epoch_participation_flags.has_flag(flag_index)?;
                     if voted_correctly {
                         if flag_index == TIMELY_HEAD_FLAG_INDEX {
-                            head_reward += *ideal_reward as i64;
+                            head_reward += ideal_reward as i64;
                         } else if flag_index == TIMELY_TARGET_FLAG_INDEX {
-                            target_reward += *ideal_reward as i64;
+                            target_reward += ideal_reward as i64;
                         } else if flag_index == TIMELY_SOURCE_FLAG_INDEX {
-                            source_reward += *ideal_reward as i64;
+                            source_reward += ideal_reward as i64;
                         }
                     } else if flag_index == TIMELY_HEAD_FLAG_INDEX {
                         head_reward = 0;
                     } else if flag_index == TIMELY_TARGET_FLAG_INDEX {
-                        target_reward = *penalty;
+                        target_reward = penalty;
 
                         let penalty_numerator = effective_balance
                             .safe_mul(state.get_inactivity_score(validator_index)?)?;
@@ -297,7 +327,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         inactivity_penalty =
                             -(penalty_numerator.safe_div(penalty_denominator)? as i64);
                     } else if flag_index == TIMELY_SOURCE_FLAG_INDEX {
-                        source_reward = *penalty;
+                        source_reward = penalty;
                     }
                 }
             }

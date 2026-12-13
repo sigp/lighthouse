@@ -358,12 +358,11 @@ pub enum BlockError {
     EnvelopeError(Box<EnvelopeError>),
 }
 
-/// The XMSS public key that the validator at `validator_index` registered, as the head state
-/// has it. A validator that did not register has the zero key, which no signature verifies
-/// against.
+/// The XMSS public key of the validator at `validator_index`, as the head state has it.
 ///
 /// Gossip verification checks the signatures of Pq messages against the head state, as the
-/// spec does. Registrations made on another branch are not seen until that branch is the head.
+/// spec does. A validator that another branch created is not seen until that branch is the
+/// head.
 pub(crate) fn head_xmss_pubkey<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     validator_index: u64,
@@ -1128,7 +1127,7 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
 
         let signature_is_valid = if block.fork_name_unchecked().pq_enabled() {
             // [Modified in Pq] The block carries the XMSS signature of its proposer, checked
-            // against the key that the proposer registered, as the head state has it.
+            // against the key of the proposer, as the head state has it.
             let pubkey = head_xmss_pubkey(chain, block.message().proposer_index())?;
             block.verify_signature_pq(
                 Some(block_root),

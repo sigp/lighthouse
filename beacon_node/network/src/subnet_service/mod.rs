@@ -121,12 +121,23 @@ impl<T: BeaconChainTypes> SubnetService<T> {
             info!("Subscribing to all subnets");
         }
 
+        // [Modified in Pq] The attestation subnets are those of the fork: from Pq on there is
+        // one, `beacon_attestation_0`, which every node subscribes to and sets bit 0 of
+        // `attnets` for. The subscriptions are those of the fork at the time the service is
+        // made: a fork that changes the subnets while the node runs is not followed.
+        let fork_name = beacon_chain
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(beacon_chain.slot_clock.now().unwrap_or_default());
+
         // Build the list of known permanent subscriptions, so that we know not to subscribe or
         // discover them.
         let mut permanent_attestation_subscriptions = HashSet::default();
         if config.subscribe_all_subnets {
             // We are subscribed to all subnets, set all the bits to true.
-            for index in 0..beacon_chain.spec.attestation_subnet_count {
+            for index in 0..beacon_chain
+                .spec
+                .attestation_subnet_count_at_fork(fork_name)
+            {
                 permanent_attestation_subscriptions
                     .insert(Subnet::Attestation(SubnetId::from(index)));
             }
@@ -134,7 +145,7 @@ impl<T: BeaconChainTypes> SubnetService<T> {
             // Not subscribed to all subnets, so just calculate the required subnets from the node
             // id.
             for subnet_id in
-                SubnetId::compute_attestation_subnets(node_id.raw(), &beacon_chain.spec)
+                SubnetId::compute_attestation_subnets(node_id.raw(), fork_name, &beacon_chain.spec)
             {
                 permanent_attestation_subscriptions.insert(Subnet::Attestation(subnet_id));
             }
@@ -231,17 +242,15 @@ impl<T: BeaconChainTypes> SubnetService<T> {
                 Subscription::Attestation(subscription) => {
                     metrics::inc_counter(&metrics::SUBNET_SUBSCRIPTION_REQUESTS);
 
-                    // [Modified in Pq] There are no aggregators, so the proposer of the next slot
-                    // needs the single attestation of every attester: a node with attached
-                    // validators subscribes to every attestation subnet and sets every bit of
-                    // `attnets`.
+                    // [Modified in Pq] There is one attestation subnet, which every node is
+                    // subscribed to for as long as it runs, and there are no aggregators: a
+                    // subscription for a duty changes nothing.
                     if self
                         .beacon_chain
                         .spec
                         .fork_name_at_slot::<T::EthSpec>(subscription.slot)
                         .pq_enabled()
                     {
-                        self.subscribe_to_all_attestation_subnets();
                         continue;
                     }
 
@@ -400,37 +409,6 @@ impl<T: BeaconChainTypes> SubnetService<T> {
                 .fork_name_at_slot::<T::EthSpec>(slot)
                 .pq_enabled()
         })
-    }
-
-    /// Makes every attestation subnet a permanent subscription of this node: subscribes to the
-    /// subnets it is not permanently subscribed to yet, and sets their bits of `attnets`.
-    fn subscribe_to_all_attestation_subnets(&mut self) {
-        let new_subnets = (0..self.beacon_chain.spec.attestation_subnet_count)
-            .map(|index| Subnet::Attestation(SubnetId::from(index)))
-            .filter(|subnet| self.permanent_attestation_subscriptions.insert(*subnet))
-            .collect::<Vec<_>>();
-        if new_subnets.is_empty() {
-            return;
-        }
-        info!("Subscribing to all attestation subnets for the attached validators");
-
-        if !self.discovery_disabled {
-            self.queue_event(SubnetServiceMessage::DiscoverPeers(
-                new_subnets
-                    .iter()
-                    .map(|subnet| SubnetDiscovery {
-                        subnet: *subnet,
-                        min_ttl: None,
-                    })
-                    .collect(),
-            ));
-        }
-        for subnet in new_subnets {
-            // A short-lived subscription to the subnet does not end it any more.
-            self.subscriptions.remove(&subnet);
-            self.queue_event(SubnetServiceMessage::Subscribe(subnet));
-            self.queue_event(SubnetServiceMessage::EnrAdd(subnet));
-        }
     }
 
     /// Adds an event to the event queue and notifies that this service is ready to be polled

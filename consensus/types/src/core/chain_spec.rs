@@ -434,6 +434,40 @@ impl ChainSpec {
         Some((next_fork_name, fork_epoch))
     }
 
+    /// The number of attestation subnets at `fork_name`: `ATTESTATION_SUBNET_COUNT`, and from
+    /// Pq on `ATTESTATION_SUBNET_COUNT_PQ`.
+    pub fn attestation_subnet_count_at_fork(&self, fork_name: ForkName) -> u64 {
+        if fork_name.pq_enabled() {
+            self.attestation_subnet_count_pq
+        } else {
+            self.attestation_subnet_count
+        }
+    }
+
+    /// The number of attestation subnets that a node subscribes to at `fork_name`:
+    /// `SUBNETS_PER_NODE`, and from Pq on `SUBNETS_PER_NODE_PQ`.
+    pub fn subnets_per_node_at_fork(&self, fork_name: ForkName) -> u8 {
+        if fork_name.pq_enabled() {
+            self.subnets_per_node_pq
+        } else {
+            self.subnets_per_node
+        }
+    }
+
+    /// The number of bits of a node ID that map it to the attestation subnets it subscribes to
+    /// at `fork_name` (the spec's `compute_attestation_subnet_prefix_bits`, which counts
+    /// `ATTESTATION_SUBNET_COUNT_PQ` subnets from Pq on).
+    pub fn attestation_subnet_prefix_bits_at_fork(&self, fork_name: ForkName) -> u8 {
+        if fork_name.pq_enabled() {
+            compute_attestation_subnet_prefix_bits(
+                self.attestation_subnet_count_pq,
+                self.attestation_subnet_extra_bits,
+            )
+        } else {
+            self.attestation_subnet_prefix_bits
+        }
+    }
+
     /// Returns the name of the fork which is active at `slot`.
     pub fn fork_name_at_slot<E: EthSpec>(&self, slot: Slot) -> ForkName {
         self.fork_name_at_epoch(slot.epoch(E::slots_per_epoch()))

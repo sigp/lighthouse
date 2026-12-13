@@ -8,8 +8,9 @@ pub struct JustifiedBalances {
     /// The effective balances for every validator in a given justified state.
     ///
     /// Any validator who is not active in the epoch of the justified state is assigned a balance of
-    /// zero. From Pq on, so is any validator outside of the attesting set: an active validator
-    /// of the reserve does not attest, and its stake weighs nothing.
+    /// zero. From Pq on, so is any validator outside of the core of that epoch (the spec's
+    /// `get_fork_choice_indices`): a validator of the orbit attests, and its vote weighs
+    /// nothing in fork choice.
     pub effective_balances: Vec<u64>,
     /// The sum of `self.effective_balances`.
     pub total_effective_balance: u64,
@@ -35,7 +36,7 @@ impl JustifiedBalances {
             .iter()
             .enumerate()
             .map(|(i, validator)| {
-                let is_active = attesting_validators.contains(i, validator);
+                let is_active = attesting_validators.is_core(i, validator);
                 if !validator.slashed && is_active {
                     total_effective_balance.safe_add_assign(validator.effective_balance)?;
                     num_active_validators.safe_add_assign(1)?;

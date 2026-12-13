@@ -6,9 +6,10 @@
 //! fork choice and to the `SingleAttestationPool`, from which a proposer builds the
 //! attestations of its block.
 //!
-//! The signature is checked against the key that the attester registered, as the head state
-//! has it. Another branch can hold another key for the attester, so block production checks
-//! the signature again against the state the block is built on, unless it is the same key.
+//! The signature is checked against the key of the attester in the registry of the head
+//! state. Another branch can hold another validator at the index of the attester, so block
+//! production checks the signature again against the state the block is built on, unless it
+//! is the same key.
 
 use super::{Error, VerifiedAttestation, verify_unaggregated_attestation_data};
 use crate::{BeaconChain, BeaconChainError, BeaconChainTypes, metrics};
@@ -48,8 +49,35 @@ impl<T: BeaconChainTypes> VerifiedSingleAttestationPq<T> {
         let attester_index = attestation.attester_index;
         let committee_index = attestation.committee_index;
 
-        // Before Pq an attestation carries a BLS signature. One with an XMSS signature is signed
-        // by nothing the chain accepts.
+        // [IGNORE] No other valid attestation was seen for this target epoch and validator.
+        // This comes first, as in the spec. A target epoch or an index that the record of the
+        // attesters cannot hold was not seen, and fails a check below.
+        if chain
+            .observed_gossip_attesters
+            .read()
+            .validator_has_been_observed(data.target.epoch, attester_index as usize)
+            .unwrap_or(false)
+        {
+            return Err(Error::PriorAttestationKnown {
+                validator_index: attester_index,
+                epoch: data.target.epoch,
+            });
+        }
+
+        // The slot, the target and the block of the attestation.
+        verify_unaggregated_attestation_data(data, chain)?;
+
+        // [IGNORE] The attestation is for the upgrade epoch or later. Before Pq an attestation
+        // carries a BLS signature: one with an XMSS signature is signed by nothing the chain
+        // accepts.
+        if let Some(pq_fork_epoch) = chain.spec.pq_fork_epoch
+            && data.target.epoch < pq_fork_epoch
+        {
+            return Err(Error::PastSlot {
+                attestation_slot: data.slot,
+                earliest_permissible_slot: pq_fork_epoch.start_slot(T::EthSpec::slots_per_epoch()),
+            });
+        }
         if !chain
             .spec
             .fork_name_at_slot::<T::EthSpec>(data.slot)
@@ -58,9 +86,6 @@ impl<T: BeaconChainTypes> VerifiedSingleAttestationPq<T> {
             return Err(Error::InvalidSignature);
         }
 
-        // The slot, the target and the block of the attestation.
-        verify_unaggregated_attestation_data(data, chain)?;
-
         // [REJECT] The attester is a known validator.
         let head = chain.canonical_head.cached_head();
         let head_state = &head.snapshot.beacon_state;
@@ -68,19 +93,11 @@ impl<T: BeaconChainTypes> VerifiedSingleAttestationPq<T> {
             return Err(Error::ValidatorIndexTooHigh(attester_index as usize));
         }
 
-        // [IGNORE] No other valid attestation was seen for this target epoch and validator.
-        if chain
-            .observed_gossip_attesters
-            .read()
-            .validator_has_been_observed(data.target.epoch, attester_index as usize)
-            .map_err(BeaconChainError::from)?
-        {
-            return Err(Error::PriorAttestationKnown {
-                validator_index: attester_index,
-                epoch: data.target.epoch,
-            });
-        }
-
+        // The spec reads the committees from the head state processed to the target epoch, and
+        // ignores an attestation whose target epoch is before the previous epoch of the head
+        // state, whose attesting set that state no longer holds. Here the committees are those
+        // of the chain of the target, and the target epoch is the current or the previous one,
+        // which no head state is two epochs ahead of.
         // [REJECT] The committee index is in range, and the attester is a member of the
         // committee. Committees are drawn from the attesting set.
         let (committee_opt, committees_per_slot) = chain.with_committee_cache(
@@ -129,7 +146,7 @@ impl<T: BeaconChainTypes> VerifiedSingleAttestationPq<T> {
             });
         }
 
-        // [REJECT] The signature is valid for the key that the attester registered.
+        // [REJECT] The signature is valid for the key of the attester.
         let xmss_pubkey = head_state
             .get_validator_xmss_pubkey(attester_index as usize)
             .map_err(BeaconChainError::from)?;

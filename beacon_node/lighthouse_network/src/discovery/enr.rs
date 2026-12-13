@@ -16,7 +16,7 @@ use std::io::prelude::*;
 use std::path::Path;
 use std::str::FromStr;
 use tracing::{debug, warn};
-use types::{ChainSpec, EnrForkId, EthSpec};
+use types::{ChainSpec, EnrForkId, EthSpec, ForkName};
 
 /// The ENR field specifying the fork id.
 pub const ETH2_ENR_KEY: &str = "eth2";
@@ -160,6 +160,7 @@ pub fn build_or_load_enr<E: EthSpec>(
     enr_fork_id: &EnrForkId,
     custody_group_count: u64,
     next_fork_digest: [u8; 4],
+    fork_name: ForkName,
     spec: &ChainSpec,
 ) -> Result<Enr, String> {
     // Build the local ENR.
@@ -172,6 +173,7 @@ pub fn build_or_load_enr<E: EthSpec>(
         enr_fork_id,
         custody_group_count,
         next_fork_digest,
+        fork_name,
         spec,
     )?;
 
@@ -180,12 +182,16 @@ pub fn build_or_load_enr<E: EthSpec>(
 }
 
 /// Builds a lighthouse ENR given a `NetworkConfig`.
+///
+/// `fork_name` is the fork at the time the ENR is built. From Pq on sync committees are
+/// removed, and the ENR has no `syncnets` field.
 pub fn build_enr<E: EthSpec>(
     enr_key: &CombinedKey,
     config: &NetworkConfig,
     enr_fork_id: &EnrForkId,
     custody_group_count: u64,
     next_fork_digest: [u8; 4],
+    fork_name: ForkName,
     spec: &ChainSpec,
 ) -> Result<Enr, String> {
     let mut builder = enr::Enr::builder();
@@ -277,12 +283,15 @@ pub fn build_enr<E: EthSpec>(
     );
 
     // set the "syncnets" field on our ENR
-    let bitfield = BitVector::<E::SyncCommitteeSubnetCount>::new();
+    // [Modified in Pq] Sync committees are removed: the ENR has no `syncnets` field.
+    if !fork_name.pq_enabled() {
+        let bitfield = BitVector::<E::SyncCommitteeSubnetCount>::new();
 
-    builder.add_value::<Bytes>(
-        SYNC_COMMITTEE_BITFIELD_ENR_KEY,
-        &bitfield.as_ssz_bytes().into(),
-    );
+        builder.add_value::<Bytes>(
+            SYNC_COMMITTEE_BITFIELD_ENR_KEY,
+            &bitfield.as_ssz_bytes().into(),
+        );
+    }
 
     // only set `cgc` and `nfd` if PeerDAS fork (Fulu) epoch has been scheduled
     if spec.is_peer_das_scheduled() {
@@ -377,8 +386,37 @@ mod test {
         let keypair = libp2p::identity::secp256k1::Keypair::generate();
         let enr_key = CombinedKey::from_secp256k1(&keypair);
         let enr_fork_id = EnrForkId::default();
-        let enr = build_enr::<E>(&enr_key, &config, &enr_fork_id, cgc, TEST_NFD, spec).unwrap();
+        let enr = build_enr::<E>(
+            &enr_key,
+            &config,
+            &enr_fork_id,
+            cgc,
+            TEST_NFD,
+            ForkName::Gloas,
+            spec,
+        )
+        .unwrap();
         (enr, enr_key)
+    }
+
+    /// From Pq on the ENR has no `syncnets` field, and keeps its `attnets` field.
+    #[test]
+    fn pq_enr_has_no_syncnets() {
+        let spec = E::default_spec();
+        let keypair = libp2p::identity::secp256k1::Keypair::generate();
+        let enr_key = CombinedKey::from_secp256k1(&keypair);
+        let enr = build_enr::<E>(
+            &enr_key,
+            &NetworkConfig::default(),
+            &EnrForkId::default(),
+            spec.custody_requirement,
+            TEST_NFD,
+            ForkName::Pq,
+            &spec,
+        )
+        .unwrap();
+        assert!(enr.sync_committee_bitfield::<E>().is_err());
+        assert!(enr.attestation_bitfield::<E>().unwrap().is_zero());
     }
 
     #[test]

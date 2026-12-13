@@ -10,13 +10,13 @@ use state_processing::{
     },
     epoch_cache::initialize_epoch_cache,
     per_block_processing::{
-        altair::sync_committee::compute_sync_aggregate_rewards, get_slashable_indices,
+        altair::sync_committee::compute_sync_aggregate_rewards, get_slashable_indices, pq,
     },
 };
 use std::collections::HashSet;
 use store::{
     RelativeEpoch,
-    consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
+    consts::altair::{PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
 };
 use tracing::error;
 use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, EthSpec};
@@ -307,6 +307,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .latest_execution_payload_bid()
             .ok()
             .map(|bid| bid.slot);
+        let fork_name = state.fork_name_unchecked();
+        // [Modified in Pq] The weights of the flags.
+        let participation_flag_weights = fork_name.participation_flag_weights();
 
         for attestation in block.body().attestations() {
             let data = attestation.data();
@@ -322,10 +325,28 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             )?;
 
             let attesting_indices = get_attesting_indices_from_state(state, attestation)?;
+            // [Modified in Pq] The base reward that the proposer reward counts for an attester
+            // of the orbit is scaled as its flag rewards are (the spec's
+            // `get_attester_base_reward`).
+            let base_rewards = if fork_name.pq_enabled() {
+                pq::get_attesters(state, data.target.epoch, attesting_indices.iter().copied())
+                    .map_err(|e| {
+                        error!(error = ?e, "Failed to get the attesters of a Pq attestation");
+                        BeaconChainError::BlockRewardAttestationError
+                    })?
+                    .into_iter()
+                    .map(|attester| attester.base_reward)
+                    .collect::<Vec<_>>()
+            } else {
+                attesting_indices
+                    .iter()
+                    .map(|index| state.get_base_reward(*index as usize))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let mut proposer_reward_numerator = 0;
-            for index in attesting_indices {
+            for (index, base_reward) in attesting_indices.into_iter().zip(base_rewards) {
                 let index = index as usize;
-                for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+                for (flag_index, &weight) in participation_flag_weights.iter().enumerate() {
                     let epoch_participation = if data.target.epoch == state.current_epoch() {
                         &mut current_epoch_participation
                     } else {
@@ -341,8 +362,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         && !validator_participation.has_flag(flag_index)?
                     {
                         validator_participation.add_flag(flag_index)?;
-                        proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                        proposer_reward_numerator.safe_add_assign(base_reward.safe_mul(weight)?)?;
                     }
                 }
             }

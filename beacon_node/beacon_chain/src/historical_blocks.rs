@@ -82,8 +82,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// `SignatureSetError` or `InvalidSignature` will be returned.
     ///
     /// The proposer signatures of Pq blocks and the signatures of their payload envelopes are
-    /// XMSS signatures, verified against the keys registered in the head state. If any of them
-    /// is invalid then `InvalidSignature` will be returned.
+    /// XMSS signatures, verified against the keys in the registries of the head state. If any of
+    /// them is invalid then `InvalidSignature` will be returned.
     ///
     /// To align with sync we allow some excess blocks with slots greater than or equal to
     /// `oldest_block_slot` to be provided. They will be re-imported to fill the columns of the
@@ -386,11 +386,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let setup_timer = metrics::start_timer(&metrics::BACKFILL_SIGNATURE_SETUP_TIMES);
 
         // [New in Pq] The signatures of Pq blocks and envelopes are XMSS signatures, collected
-        // here and verified in one batch below. Their keys are read from the registrations of
-        // the head state. Every block of the batch is root-chained to the anchor block, of
+        // here and verified in one batch below. Their keys are read from the validator registry
+        // of the head state. Every block of the batch is root-chained to the anchor block, of
         // which the head is a descendant, so the head state descends from the state that the
-        // block was valid in. Registrations are only ever appended and a validator is looked
-        // up by its first one, so the head state holds the key that the proposer signed with.
+        // block was valid in. The key of a validator never changes, so the head state holds
+        // the key that the proposer signed with.
         let head = self.canonical_head.cached_head();
         let head_state = &head.snapshot.beacon_state;
         let mut xmss_signature_sets = Vec::new();
@@ -588,8 +588,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     }
 }
 
-/// The XMSS public key that the proposer of the root-chained Pq block with `block_root`
-/// registered, as `state` has it. `state` must descend from the block.
+/// The XMSS public key of the proposer of the root-chained Pq block with `block_root`, as
+/// `state` has it. `state` must descend from the block.
 ///
 /// A proposer without a key is an internal inconsistency: the block could not have been valid.
 fn proposer_xmss_pubkey<E: EthSpec>(
@@ -607,14 +607,14 @@ fn proposer_xmss_pubkey<E: EthSpec>(
         })
 }
 
-/// The XMSS public key that the builder of the payload of a root-chained Pq block of
-/// `block_epoch` registered, as `state` has it. `state` must descend from the block.
+/// The XMSS public key of the builder of the payload of a root-chained Pq block of
+/// `block_epoch`, as `state` has it. `state` must descend from the block.
 ///
-/// A builder index is reused once its builder has withdrawn, and the registration of a builder
-/// is found by the BLS public key at its index. A builder can only bid once the epoch of its
-/// deposit is finalized, so the builder at `builder_index` in `state` is the one of the block
-/// if it was deposited before `block_epoch`. Returns `None` otherwise, and for an index that
-/// `state` does not know: the key of the builder of the block cannot be told then.
+/// A builder index is reused once its builder has withdrawn, for a builder with another key.
+/// A builder can only bid once the epoch of its deposit is finalized, so the builder at
+/// `builder_index` in `state` is the one of the block if it was deposited before
+/// `block_epoch`. Returns `None` otherwise, and for an index that `state` does not know: the
+/// key of the builder of the block cannot be told then.
 fn builder_xmss_pubkey<E: EthSpec>(
     state: &BeaconState<E>,
     builder_index: BuilderIndex,

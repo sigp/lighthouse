@@ -105,8 +105,8 @@ impl From<ArithError> for EnvelopeProcessingError {
 /// for beacon_block_root verification). If `None`, the latest_block_header must already have
 /// its state_root filled in.
 ///
-/// The signature of a Pq envelope is an XMSS signature, verified against the key of its
-/// builder, or of the proposer for a self-build.
+/// The signature is verified last. That of a Pq envelope is an XMSS signature, verified
+/// against the key of its builder, or of the proposer for a self-build.
 pub fn verify_execution_payload_envelope<E: EthSpec>(
     state: &BeaconState<E>,
     signed_envelope: &SignedExecutionPayloadEnvelope<E>,
@@ -114,27 +114,6 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     block_state_root: Hash256,
     spec: &ChainSpec,
 ) -> Result<(), EnvelopeProcessingError> {
-    if verify_signatures.is_true() {
-        let is_signature_valid = match signed_envelope {
-            SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
-                signed_envelope.verify_signature_with_state(state, spec)?
-            }
-            SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
-                execution_payload_envelope_xmss_signature_set(state, signed_envelope, spec)
-                    .map_err(|e| match e {
-                        SignatureSetError::BeaconStateError(e) => {
-                            EnvelopeProcessingError::BeaconStateError(e)
-                        }
-                        _ => EnvelopeProcessingError::BadSignature,
-                    })?
-                    .verify()
-            }
-        };
-        if !is_signature_valid {
-            return Err(EnvelopeProcessingError::BadSignature);
-        }
-    }
-
     let envelope = signed_envelope.message();
     let payload = envelope.payload();
 
@@ -249,6 +228,29 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
             envelope: execution_requests_root,
         }
     );
+
+    // Verify the signature, once the envelope is known to be that of the block: this is the
+    // order of the spec's `verify_execution_payload_envelope`.
+    if verify_signatures.is_true() {
+        let is_signature_valid = match signed_envelope {
+            SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                signed_envelope.verify_signature_with_state(state, spec)?
+            }
+            SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
+                execution_payload_envelope_xmss_signature_set(state, signed_envelope, spec)
+                    .map_err(|e| match e {
+                        SignatureSetError::BeaconStateError(e) => {
+                            EnvelopeProcessingError::BeaconStateError(e)
+                        }
+                        _ => EnvelopeProcessingError::BadSignature,
+                    })?
+                    .verify()
+            }
+        };
+        if !is_signature_valid {
+            return Err(EnvelopeProcessingError::BadSignature);
+        }
+    }
 
     // TODO(gloas): newPayload happens here in the spec, ensure we wire that up correctly
 

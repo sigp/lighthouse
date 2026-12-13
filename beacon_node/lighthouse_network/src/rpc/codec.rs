@@ -95,6 +95,9 @@ impl<E: EthSpec> SSZSnappyInboundCodec<E> {
                         SupportedProtocol::MetaDataV3 => {
                             res.metadata_v3(&self.fork_context.spec).as_ssz_bytes()
                         }
+                        SupportedProtocol::MetaDataV4 => {
+                            res.metadata_v4(&self.fork_context.spec).as_ssz_bytes()
+                        }
                         _ => unreachable!(
                             "We only send metadata responses on negotiating metadata requests"
                         ),
@@ -163,6 +166,9 @@ impl<E: EthSpec> Decoder for SSZSnappyInboundCodec<E> {
         }
         if self.protocol.versioned_protocol == SupportedProtocol::MetaDataV3 {
             return Ok(Some(RequestType::MetaData(MetadataRequest::new_v3())));
+        }
+        if self.protocol.versioned_protocol == SupportedProtocol::MetaDataV4 {
+            return Ok(Some(RequestType::MetaData(MetadataRequest::new_v4())));
         }
         let Some(length) = handle_length(&mut self.inner, &mut self.len, src)? else {
             return Ok(None);
@@ -612,6 +618,15 @@ fn handle_rpc_request<E: EthSpec>(
         }
         // MetaData requests return early from InboundUpgrade and do not reach the decoder.
         // Handle this case just for completeness.
+        SupportedProtocol::MetaDataV4 => {
+            if !decoded_buffer.is_empty() {
+                Err(RPCError::InternalError(
+                    "Metadata requests shouldn't reach decoder",
+                ))
+            } else {
+                Ok(Some(RequestType::MetaData(MetadataRequest::new_v4())))
+            }
+        }
         SupportedProtocol::MetaDataV3 => {
             if !decoded_buffer.is_empty() {
                 Err(RPCError::InternalError(
@@ -865,7 +880,12 @@ fn handle_rpc_response<E: EthSpec>(
                 ),
             )),
         },
-        // MetaData V2/V3 responses have no context bytes, so behave similarly to V1 responses
+        // MetaData V2/V3/V4 responses have no context bytes, so behave similarly to V1 responses
+        // [New in Pq] A V4 response has no `syncnets` field. It is kept as a V3 `MetaData`
+        // with no bit of `syncnets` set.
+        SupportedProtocol::MetaDataV4 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
+            MetaDataV4::from_ssz_bytes(decoded_buffer)?.into(),
+        )))),
         SupportedProtocol::MetaDataV3 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
             MetaData::V3(MetaDataV3::from_ssz_bytes(decoded_buffer)?),
         )))),
@@ -1871,6 +1891,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    // [New in Pq] `GetMetaData v4` answers with the `MetaData` without the `syncnets` field,
+    // which is kept with no bit of `syncnets` set.
+    #[test]
+    fn test_metadata_v4() {
+        let chain_spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+        let mut attnets = EnrAttestationBitfield::<Spec>::default();
+        attnets.set(0, true).unwrap();
+        let mut syncnets = EnrSyncCommitteeBitfield::<Spec>::default();
+        syncnets.set(1, true).unwrap();
+        let metadata = Arc::new(MetaData::V3(MetaDataV3 {
+            seq_number: 7,
+            attnets: attnets.clone(),
+            syncnets,
+            custody_group_count: 5,
+        }));
+        let without_syncnets = Arc::new(MetaData::V3(MetaDataV3 {
+            seq_number: 7,
+            attnets: attnets.clone(),
+            syncnets: EnrSyncCommitteeBitfield::<Spec>::default(),
+            custody_group_count: 5,
+        }));
+
+        let wire = metadata.metadata_v4(&chain_spec);
+        assert_eq!(
+            wire.as_ssz_bytes().len(),
+            metadata.as_ssz_bytes().len()
+                - EnrSyncCommitteeBitfield::<Spec>::default()
+                    .as_ssz_bytes()
+                    .len()
+        );
+        assert_eq!(MetaData::from(wire), *without_syncnets);
+
+        assert_eq!(
+            encode_then_decode_response(
+                SupportedProtocol::MetaDataV4,
+                RpcResponse::Success(RpcSuccessResponse::MetaData(metadata.clone())),
+                ForkName::Pq,
+                &chain_spec,
+            ),
+            Ok(Some(RpcSuccessResponse::MetaData(without_syncnets))),
+        );
+        // The earlier versions are still served, with the `syncnets` field.
+        assert_eq!(
+            encode_then_decode_response(
+                SupportedProtocol::MetaDataV3,
+                RpcResponse::Success(RpcSuccessResponse::MetaData(metadata.clone())),
+                ForkName::Pq,
+                &chain_spec,
+            ),
+            Ok(Some(RpcSuccessResponse::MetaData(metadata))),
+        );
+
+        let request = RequestType::<Spec>::MetaData(MetadataRequest::new_v4());
+        assert_eq!(request.versioned_protocol(), SupportedProtocol::MetaDataV4);
+        assert_eq!(
+            request
+                .supported_protocols()
+                .first()
+                .map(|protocol| protocol.versioned_protocol),
+            Some(SupportedProtocol::MetaDataV4)
+        );
     }
 
     // A Pq block with as many attestation signatures as a block may carry, and full slashing

@@ -58,8 +58,9 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
         GossipKind::AttesterSlashing,
     ];
 
+    // [Modified in Pq] The attestation subnets are those of the fork: one from Pq on.
     if opts.subscribe_all_subnets {
-        for i in 0..spec.attestation_subnet_count {
+        for i in 0..spec.attestation_subnet_count_at_fork(fork_name) {
             topics.push(GossipKind::Attestation(i.into()));
         }
     }
@@ -626,7 +627,6 @@ mod tests {
             GossipKind::ProposerSlashing,
             GossipKind::AttesterSlashing,
             GossipKind::Attestation(0.into()),
-            GossipKind::Attestation((spec.attestation_subnet_count - 1).into()),
             GossipKind::DataColumnSidecar(1.into()),
             GossipKind::ExecutionPayload,
             GossipKind::ExecutionPayloadBid,
@@ -636,6 +636,23 @@ mod tests {
             assert!(topics.contains(&kept), "Should contain {kept:?}");
             assert!(!is_removed_in_pq(&kept));
         }
+
+        // There is one attestation subnet from Pq on.
+        assert_eq!(spec.attestation_subnet_count_at_fork(ForkName::Pq), 1);
+        assert_eq!(
+            topics
+                .iter()
+                .filter(|kind| matches!(kind, GossipKind::Attestation(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            core_topics_to_subscribe::<E>(ForkName::Heze, &topic_config, &spec)
+                .iter()
+                .filter(|kind| matches!(kind, GossipKind::Attestation(_)))
+                .count() as u64,
+            spec.attestation_subnet_count
+        );
 
         // A sync committee subnet is not subscribed to outside of the core topics either.
         let sync_topic = GossipTopic::new(

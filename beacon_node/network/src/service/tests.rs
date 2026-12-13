@@ -154,6 +154,7 @@ fn test_removing_topic_weight_on_old_topics() {
     let (old_topic1, old_topic2) = {
         let mut subnets = SubnetId::compute_attestation_subnets(
             network_globals.local_enr().node_id().raw(),
+            spec.fork_name_at_epoch(Epoch::new(0)),
             &spec,
         )
         .collect::<Vec<_>>();
@@ -319,12 +320,14 @@ fn run_fork_schedule(spec: ChainSpec, start_slot: Slot, sync_slot: Slot, port: u
     });
 }
 
-/// From Pq on a node that subscribes to all subnets is on every attestation subnet, with every
-/// bit of `attnets` set, and on no topic that Pq removes, with no bit of `syncnets` set.
+/// From Pq on there is one attestation subnet. A node that subscribes to all subnets is on it,
+/// with bit 0 of `attnets` set and no other, and on no topic that Pq removes, with no bit of
+/// `syncnets` set in its `MetaData` and no `syncnets` field in its ENR.
 #[test]
 fn test_pq_topics_and_subnet_bitfields_with_all_subnets() {
     let spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
-    let attestation_subnet_count = spec.attestation_subnet_count;
+    let attestation_subnet_count = spec.attestation_subnet_count_at_fork(ForkName::Pq);
+    assert_eq!(attestation_subnet_count, 1);
     let beacon_chain = build_beacon_chain(spec, Slot::new(0));
     let mut config = NetworkConfig::default();
     config.set_ipv4_listening_address(std::net::Ipv4Addr::UNSPECIFIED, 21300, 21300, 21301);
@@ -375,6 +378,10 @@ fn test_pq_topics_and_subnet_bitfields_with_all_subnets() {
         }
         for topic in &subscriptions {
             assert!(!is_removed_in_pq(topic.kind()), "removed in Pq: {topic}");
+            assert!(
+                !matches!(topic.kind(), GossipKind::Attestation(subnet_id) if **subnet_id != 0),
+                "not the one attestation subnet: {topic}"
+            );
         }
 
         let enr = network_globals.local_enr();
@@ -387,8 +394,10 @@ fn test_pq_topics_and_subnet_bitfields_with_all_subnets() {
             enr.attestation_bitfield::<Spec>().unwrap().num_set_bits() as u64,
             attestation_subnet_count
         );
+        assert!(metadata.attnets().get(0).unwrap());
         assert!(metadata.syncnets().unwrap().is_zero());
-        assert!(enr.sync_committee_bitfield::<Spec>().unwrap().is_zero());
+        // The ENR has no `syncnets` field.
+        assert!(enr.sync_committee_bitfield::<Spec>().is_err());
     });
 }
 

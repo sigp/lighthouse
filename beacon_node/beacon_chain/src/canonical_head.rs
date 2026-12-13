@@ -1376,6 +1376,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             ))
         })?;
 
+        // [New in Pq] Load the state that the committees of the epoch before the previous one
+        // are read from, if it will be required.
+        let shuffling_source = fcr
+            .shuffling_source_needed(&head_state)?
+            .map(|epoch| {
+                Self::load_fcr_shuffling_source(store, builder_onboarding_cache, &head_state, epoch)
+            })
+            .transpose()?;
+
         // Load the checkpoint state if it will be required.
         let checkpoint_state = fcr
             .checkpoint_state_needed::<T::EthSpec>(current_slot)
@@ -1394,6 +1403,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             votes,
             equivocating_indices,
             &head_state,
+            shuffling_source.as_ref(),
             checkpoint_state.as_ref(),
             &store.spec,
         )?;
@@ -1451,9 +1461,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 finalized_checkpoint,
             )?)
         };
+        let shuffling_source =
+            FastConfirmationRule::initial_shuffling_source_needed(&snapshot.beacon_state)?
+                .map(|epoch| {
+                    Self::load_fcr_shuffling_source(store, None, &snapshot.beacon_state, epoch)
+                })
+                .transpose()?;
         FastConfirmationRule::new(
             snapshot.beacon_block_root,
             &snapshot.beacon_state,
+            shuffling_source.as_ref(),
             finalized_checkpoint,
             loaded_checkpoint_state
                 .as_ref()
@@ -1463,6 +1480,27 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             spec.proposer_score_boost,
             spec,
         )
+    }
+
+    /// [New in Pq] Load a state of the chain of `head_state` that holds the attesting set of
+    /// `epoch`, which `head_state` itself no longer holds (spec: `get_slot_committee`, which
+    /// reads the committees of a slot from the state of the head's ancestor at that slot).
+    ///
+    /// It is the state of the last block of `epoch`, or that of the last block before `epoch`
+    /// advanced to the first slot of `epoch`.
+    fn load_fcr_shuffling_source(
+        store: &BeaconStore<T>,
+        builder_onboarding_cache: Option<&OnboardBuildersCache>,
+        head_state: &BeaconState<T::EthSpec>,
+        epoch: Epoch,
+    ) -> Result<BeaconState<T::EthSpec>, FastConfirmationError> {
+        let last_slot = epoch.end_slot(T::EthSpec::slots_per_epoch());
+        let root = *head_state.get_block_root(last_slot).map_err(|e| {
+            FastConfirmationError::UnableToObtainCheckpointState(format!(
+                "No block root at slot {last_slot} for the committees of epoch {epoch}: {e:?}"
+            ))
+        })?;
+        Self::load_fcr_checkpoint_state(store, builder_onboarding_cache, Checkpoint { epoch, root })
     }
 
     /// Load the state for `checkpoint` (spec: `store.checkpoint_states[checkpoint]`) — the

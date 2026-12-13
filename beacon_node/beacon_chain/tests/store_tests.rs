@@ -2687,7 +2687,7 @@ async fn pq_chain_with_attestations_justifies_and_finalizes() {
             "the block at slot {slot} should carry the attestations of the previous slot"
         );
         assert!(signature_count as u64 <= spec.max_attestation_signatures_per_block);
-        assert!(body.attestations_len() <= E::max_attestations_electra());
+        assert!(body.attestations_len() <= E::max_attestations_pq());
         for attestation in body.attestations() {
             let AttestationRef::Pq(attestation) = attestation else {
                 panic!("a Pq block should carry Pq attestations");
@@ -2695,7 +2695,7 @@ async fn pq_chain_with_attestations_justifies_and_finalizes() {
             assert_eq!(attestation.data.slot + 1, slot);
             assert_eq!(
                 attestation.signature.len(),
-                attestation.aggregation_bits.num_set_bits() * consts::pq::XMSS_SIGNATURE_SIZE
+                attestation.aggregation_bits.num_set_bits()
             );
         }
 
@@ -2770,6 +2770,121 @@ async fn pq_chain_with_attestations_justifies_and_finalizes() {
             .read()
             .num_signatures()
             <= 2 * LOW_VALIDATOR_COUNT
+    );
+}
+
+/// Fast confirmation runs on a Pq chain, and is built again on it after a restart.
+///
+/// A Pq state holds the attesting sets of its previous, current and next epochs only. The
+/// committees of the epoch before the previous one, which fast confirmation needs too, are
+/// those it computed when that epoch was the previous one. After a restart it has none, and
+/// reads them from the state of an ancestor of the head.
+#[tokio::test]
+async fn pq_fast_confirmation_runs_and_restarts() {
+    use fast_confirmation::FastConfirmationRule;
+
+    let db_path = tempdir().unwrap();
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let chain_config = ChainConfig {
+        fast_confirmation: FastConfirmationMode::Enabled,
+        ..ChainConfig::default()
+    };
+    let keypairs = types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
+    let harness = TestHarness::builder(E::default())
+        .spec(spec.clone().into())
+        .keypairs(keypairs.clone())
+        .fresh_disk_store(get_store_generic(
+            &db_path,
+            Default::default(),
+            spec.clone(),
+        ))
+        .mock_execution_layer()
+        .chain_config(chain_config.clone())
+        .build();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_epoch = E::slots_per_epoch();
+    let confirmed_root = |harness: &TestHarness| {
+        harness
+            .chain
+            .canonical_head
+            .fast_confirmation
+            .as_ref()
+            .expect("fast confirmation is enabled")
+            .lock()
+            .fcr
+            .confirmed_root
+    };
+    let slot_of = |harness: &TestHarness, block_root: Hash256| {
+        harness
+            .chain
+            .get_blinded_block(&block_root)
+            .unwrap()
+            .expect("the confirmed block is known")
+            .slot()
+    };
+
+    // Every validator attests in every slot of four epochs.
+    let restart_slot = Slot::new(4 * slots_per_epoch + 2);
+    let mut state = harness.get_current_state();
+    for slot in (1..=restart_slot.as_u64()).map(Slot::new) {
+        let (block_root, block_contents, mut post_state) =
+            harness.add_block_at_slot(slot, state).await.unwrap();
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block_contents.0,
+            &all_validators,
+        );
+        state = post_state;
+    }
+    harness.chain.recompute_head_at_current_slot().await;
+
+    // With every validator voting, blocks are confirmed long before they are finalized.
+    let finalized_slot = harness
+        .finalized_checkpoint()
+        .epoch
+        .start_slot(slots_per_epoch);
+    let confirmed_slot_before_restart = slot_of(&harness, confirmed_root(&harness));
+    assert!(
+        confirmed_slot_before_restart > finalized_slot,
+        "confirmed slot {confirmed_slot_before_restart}, finalized slot {finalized_slot}"
+    );
+
+    // The head state no longer holds the attesting set of the epoch before its previous one.
+    let head_state = harness.get_current_state();
+    assert_eq!(
+        FastConfirmationRule::initial_shuffling_source_needed(&head_state).unwrap(),
+        Some(head_state.previous_epoch() - 1)
+    );
+    assert!(
+        head_state
+            .get_attesting_set(head_state.previous_epoch() - 1)
+            .is_err()
+    );
+
+    // Restart: the rule is built again, with the committees of that epoch read from a state of
+    // an ancestor of the head.
+    let slot_clock = harness.chain.slot_clock.clone();
+    drop(harness);
+    let resumed = TestHarness::builder(E::default())
+        .spec(spec.clone().into())
+        .keypairs(keypairs)
+        .resumed_disk_store(get_store_generic(&db_path, Default::default(), spec))
+        .testing_slot_clock(slot_clock)
+        .mock_execution_layer()
+        .chain_config(chain_config)
+        .build();
+    assert_eq!(resumed.head_slot(), restart_slot);
+
+    // Fast confirmation runs on the restarted node, and confirms nothing before the finalized
+    // checkpoint.
+    resumed.chain.recompute_head_at_current_slot().await;
+    let confirmed_slot = slot_of(&resumed, confirmed_root(&resumed));
+    assert!(
+        confirmed_slot >= finalized_slot,
+        "confirmed slot {confirmed_slot}, finalized slot {finalized_slot}"
     );
 }
 
@@ -3582,20 +3697,25 @@ fn assert_pq_block_reward(
 }
 
 /// The reward of a Pq block is what its proposer earns for the attestations that the block
-/// includes. The attestation rewards of an epoch are those of the attesting set, with a base
-/// reward that counts the stake of the reserve too. A validator of the reserve is paid at the
-/// epoch transition without attesting, which is no attestation reward.
+/// includes. The attestation rewards of an epoch are those of its attesting set, with a base
+/// reward that counts the stake of every active validator. Those of a validator of the orbit
+/// are multiplied by the number of orbit candidates for each seat of the orbit, and so is what
+/// the proposer earns for its attestation. A validator outside the attesting set earns
+/// nothing.
 #[tokio::test]
 async fn pq_block_and_attestation_rewards_match_balance_changes() {
     use eth2::types::ValidatorId;
 
     let db_path = tempdir().unwrap();
-    // The attesting set is a core that is smaller than the validator set, and no orbit: the
-    // other validators do not attest.
-    let attesting_validator_count = LOW_VALIDATOR_COUNT - 8;
+    // The attesting set is a core that is smaller than the validator set, and an orbit with a
+    // seat for half of the other validators. The rest do not attest.
+    const ORBIT_CANDIDATE_COUNT: usize = 8;
+    const ORBIT_SIZE: usize = 4;
+    let core_size = LOW_VALIDATOR_COUNT - ORBIT_CANDIDATE_COUNT;
+    let attesting_validator_count = core_size + ORBIT_SIZE;
     let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
-    spec.core_size = attesting_validator_count as u64;
-    spec.orbit_size = 0;
+    spec.core_size = core_size as u64;
+    spec.orbit_size = ORBIT_SIZE as u64;
     let harness = get_pq_harness_with_spec(&db_path, spec.clone());
     let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
     let slots_per_epoch = E::slots_per_epoch();
@@ -3649,15 +3769,26 @@ async fn pq_block_and_attestation_rewards_match_balance_changes() {
         .get_active_validator_indices_unchecked(rewards_epoch)
         .unwrap();
     assert_eq!(attesting_validators.len(), attesting_validator_count);
-    let reserve_validators = all_validators
+    let attesting_set = state_before_transition
+        .get_attesting_set(rewards_epoch)
+        .unwrap();
+    assert_eq!(attesting_set.core().len(), core_size);
+    assert_eq!(attesting_set.orbit().len(), ORBIT_SIZE);
+    assert_eq!(
+        attesting_set.orbit_candidate_count,
+        ORBIT_CANDIDATE_COUNT as u64
+    );
+    let other_validators = all_validators
         .iter()
         .copied()
         .filter(|validator_index| !attesting_validators.contains(validator_index))
         .collect::<Vec<_>>();
+    assert_eq!(other_validators.len(), ORBIT_CANDIDATE_COUNT - ORBIT_SIZE);
 
     // The attestation rewards are those of the attesting set, and they are what the epoch
     // transition pays. Every attester voted in time for the source, the target and the head,
-    // so each of them earns the ideal reward of its effective balance.
+    // so each of the core earns the ideal reward of its effective balance, and each of the
+    // orbit that reward for each of the orbit candidates that it stands for.
     let rewards = harness
         .chain
         .compute_attestation_rewards(rewards_epoch, vec![])
@@ -3689,39 +3820,46 @@ async fn pq_block_and_attestation_rewards_match_balance_changes() {
             .iter()
             .find(|ideal_reward| ideal_reward.effective_balance == effective_balance)
             .expect("ideal reward of the effective balance");
+        let orbit_factor = if attesting_set.is_orbit(validator_index as u64) {
+            (ORBIT_CANDIDATE_COUNT / ORBIT_SIZE) as i64
+        } else {
+            assert!(attesting_set.is_core(validator_index as u64));
+            1
+        };
         assert_eq!(
             total,
-            (ideal_reward.head + ideal_reward.target + ideal_reward.source) as i64,
+            orbit_factor * (ideal_reward.head + ideal_reward.target + ideal_reward.source) as i64,
             "validator {validator_index} should earn the ideal reward"
         );
     }
 
-    // A validator of the reserve is paid, and has no attestation reward.
-    for &validator_index in &reserve_validators {
-        assert!(
-            balance_change(validator_index) > 0,
-            "validator {validator_index} of the reserve should be paid"
+    // A validator outside the attesting set earns nothing, and has no attestation reward.
+    for &validator_index in &other_validators {
+        assert_eq!(
+            balance_change(validator_index),
+            0,
+            "validator {validator_index} outside the attesting set should not be paid"
         );
     }
-    let rewards_of_reserve = harness
+    let rewards_of_others = harness
         .chain
         .compute_attestation_rewards(
             rewards_epoch,
-            reserve_validators
+            other_validators
                 .iter()
                 .map(|validator_index| ValidatorId::Index(*validator_index as u64))
                 .collect(),
         )
         .unwrap();
     assert_eq!(
-        rewards_of_reserve.total_rewards.len(),
-        reserve_validators.len()
+        rewards_of_others.total_rewards.len(),
+        other_validators.len()
     );
-    for reward in &rewards_of_reserve.total_rewards {
+    for reward in &rewards_of_others.total_rewards {
         assert_eq!(
             (reward.head, reward.target, reward.source, reward.inactivity),
             (0, 0, 0, 0),
-            "validator {} of the reserve has no attestation reward",
+            "validator {} outside the attesting set has no attestation reward",
             reward.validator_index
         );
     }

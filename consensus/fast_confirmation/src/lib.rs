@@ -83,6 +83,9 @@ pub enum Error {
     CommitteeCacheError(BeaconStateError),
     /// The attesting set of a Pq state could not be read.
     AttestingSetError(BeaconStateError),
+    /// The committees of the epoch are needed, the head state of the Pq fork no longer holds
+    /// its attesting set, and no shuffling source was supplied.
+    MissingShufflingSource(types::Epoch),
     SupportDiscountExceedsMaximumSupport {
         support_discount: u64,
         maximum_support: u64,
@@ -196,6 +199,7 @@ impl FastConfirmationRule {
     pub fn new<E: EthSpec>(
         head_root: Hash256,
         head_state: &BeaconState<E>,
+        shuffling_source: Option<&BeaconState<E>>,
         finalized_checkpoint: Checkpoint,
         checkpoint_state: &BeaconState<E>,
         root_confirmed_before_restart: Option<Hash256>,
@@ -230,7 +234,7 @@ impl FastConfirmationRule {
             current_slot_head: finalized_checkpoint.root,
             byzantine_threshold,
             proposer_score_boost,
-            slot_assignments: SlotAssignments::new(head_state, spec, None)?,
+            slot_assignments: SlotAssignments::new(head_state, shuffling_source, spec, None)?,
             head_balance_source: BalanceSourceData::new(head_state, head_root, spec)?,
             last_update_slot: None,
             spec_test_mode: false,
@@ -269,6 +273,7 @@ impl FastConfirmationRule {
         votes: &[VoteTracker],
         equivocating_indices: &BTreeSet<u64>,
         head_state: &BeaconState<E>,
+        shuffling_source: Option<&BeaconState<E>>,
         checkpoint_state: Option<&BeaconState<E>>,
         spec: &ChainSpec,
     ) -> Result<(), Error> {
@@ -279,6 +284,7 @@ impl FastConfirmationRule {
             unrealized_justified_checkpoint,
             current_slot,
             head_state,
+            shuffling_source,
             checkpoint_state,
             spec,
         )?;
@@ -324,6 +330,34 @@ impl FastConfirmationRule {
         .then_some(self.previous_epoch_greatest_unrealized_checkpoint)
     }
 
+    /// [New in Pq] The epoch whose committees `on_fast_confirmation` needs from a shuffling
+    /// source when run with `head_state`, or `None` if it needs none.
+    ///
+    /// A Pq state holds the attesting sets of its previous, current and next epochs only, so
+    /// the committees of the epoch before the previous one (spec: `get_slot_committee`, which
+    /// reads them from the state of the head's ancestor) come from the assignments held here
+    /// while the shuffling is unchanged. Otherwise the caller must supply a state of the chain
+    /// of the head that holds the attesting set of the returned epoch: that of the last block
+    /// of the epoch, or of the last block before it advanced to the epoch.
+    pub fn shuffling_source_needed<E: EthSpec>(
+        &self,
+        head_state: &BeaconState<E>,
+    ) -> Result<Option<types::Epoch>, Error> {
+        if *self.slot_assignments.key()
+            == attestation_shuffling_id(head_state, WindowEpoch::Current)?
+        {
+            return Ok(None);
+        }
+        SlotAssignments::shuffling_source_needed(head_state, Some(&self.slot_assignments))
+    }
+
+    /// [New in Pq] As [`Self::shuffling_source_needed`], for [`Self::new`].
+    pub fn initial_shuffling_source_needed<E: EthSpec>(
+        head_state: &BeaconState<E>,
+    ) -> Result<Option<types::Epoch>, Error> {
+        SlotAssignments::shuffling_source_needed(head_state, None)
+    }
+
     /// Spec: `get_previous_balance_source`.
     fn get_previous_balance_source(&self) -> &BalanceSourceData {
         self.previous_epoch_observed_justified.balances()
@@ -335,12 +369,14 @@ impl FastConfirmationRule {
     }
 
     /// Spec: `update_fast_confirmation_variables`.
+    #[allow(clippy::too_many_arguments)]
     fn update_fast_confirmation_variables<E: EthSpec>(
         &mut self,
         head_root: Hash256,
         unrealized_justified_checkpoint: &Checkpoint,
         current_slot: Slot,
         head_state: &BeaconState<E>,
+        shuffling_source: Option<&BeaconState<E>>,
         checkpoint_state: Option<&BeaconState<E>>,
         spec: &ChainSpec,
     ) -> Result<(), Error> {
@@ -354,8 +390,12 @@ impl FastConfirmationRule {
 
         if *self.slot_assignments.key() != head_current_epoch_shuffling_id {
             let _span = debug_span!("fcr_rebuild_assignments").entered();
-            self.slot_assignments =
-                SlotAssignments::new(head_state, spec, Some(&self.slot_assignments))?;
+            self.slot_assignments = SlotAssignments::new(
+                head_state,
+                shuffling_source,
+                spec,
+                Some(&self.slot_assignments),
+            )?;
         }
 
         let head_balance_key = BalanceSourceKey::compute(head_state, head_root)?;
@@ -1093,7 +1133,11 @@ impl FastConfirmationRule {
             return Ok(0);
         }
 
-        if is_full_validator_set_covered::<E>(start_slot, end_slot)? {
+        // [Modified in Pq] The shortcut for a range that covers an entire epoch is removed: the
+        // committees of an epoch hold its orbit too, and the total is that of the core.
+        if !balance_source.counts_core_only
+            && is_full_validator_set_covered::<E>(start_slot, end_slot)?
+        {
             return Ok(balance_source.total_active_balance);
         }
 
@@ -1722,6 +1766,7 @@ mod tests {
         let fcr = FastConfirmationRule::new::<E>(
             genesis_root,
             &state,
+            None,
             checkpoint,
             &state,
             None,
@@ -1859,6 +1904,7 @@ mod tests {
         let mut fcr = FastConfirmationRule::new::<E>(
             head_root_a,
             &state,
+            None,
             checkpoint,
             &state,
             None,
@@ -1890,6 +1936,7 @@ mod tests {
             state.slot(),
             &state,
             None,
+            None,
             &spec,
         )
         .expect("update variables");
@@ -1911,6 +1958,7 @@ mod tests {
             &checkpoint,
             state.slot(),
             &state,
+            None,
             None,
             &spec,
         )

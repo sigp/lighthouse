@@ -133,8 +133,8 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessagePq<T> {
 
         let ptc = verify_vote_and_get_ptc(data, validator_index, ctx)?;
 
-        // [REJECT] The signature is valid for the key that the validator registered, as the
-        // head state has it.
+        // [REJECT] The signature is valid for the key of the validator, as the head state has
+        // it.
         let xmss_pubkey = {
             let head = ctx.canonical_head.cached_head();
             let head_state = &head.snapshot.beacon_state;

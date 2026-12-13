@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(offsets.len(), SLOT_LEAVES.len());
         assert!(offsets.iter().all(|offset| *offset < XMSS_LEAVES_PER_SLOT));
         assert!(!offsets.contains(&XMSS_ATTESTATION_LEAF_OFFSET));
-        assert!(XMSS_ATTESTATION_LEAF_OFFSET < XMSS_LEAVES_PER_SLOT);
+        const { assert!(XMSS_ATTESTATION_LEAF_OFFSET < XMSS_LEAVES_PER_SLOT) };
     }
 
     #[test]

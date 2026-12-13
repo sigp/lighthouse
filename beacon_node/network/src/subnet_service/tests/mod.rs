@@ -201,83 +201,52 @@ mod test {
             .collect()
     }
 
-    /// From Pq on a node with attached validators subscribes to every attestation subnet and
-    /// sets every bit of `attnets`, and subscribes to no sync committee subnet.
+    /// From Pq on every node is subscribed to the one attestation subnet, with or without
+    /// attached validators, and subscribes to no sync committee subnet.
     #[tokio::test]
-    async fn pq_validator_subscription_subscribes_to_every_attestation_subnet() {
-        let mut subnet_service = SubnetService::new(
-            PQ_CHAIN.chain.clone(),
-            enr::NodeId::random(),
-            &NetworkConfig::default(),
-        );
-        let spec = subnet_service.beacon_chain.spec.clone();
-        let subnet_count = spec.attestation_subnet_count as usize;
-        let subnets_per_node = spec.subnets_per_node as usize;
+    async fn pq_node_subscribes_to_the_one_attestation_subnet() {
+        let the_subnet = Subnet::Attestation(SubnetId::new(0));
+        for subscribe_all_subnets in [false, true] {
+            let mut config = NetworkConfig::default();
+            config.subscribe_all_subnets = subscribe_all_subnets;
+            let mut subnet_service =
+                SubnetService::new(PQ_CHAIN.chain.clone(), enr::NodeId::random(), &config);
 
-        // Before any validator subscribes, only the long-lived subnets of the node.
-        let _events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
-        assert_eq!(
-            subnet_service.permanent_subscriptions().count(),
-            subnets_per_node
-        );
-
-        let current_slot = subnet_service
-            .beacon_chain
-            .slot_clock
-            .now()
-            .expect("Could not get current slot");
-        subnet_service.validator_subscriptions(
-            [
-                // Not an aggregator: there are none.
-                get_subscription(0, current_slot + 1, 1, false),
-                Subscription::SyncCommittee(SyncCommitteeSubscription {
-                    validator_index: 0,
-                    sync_committee_indices: vec![0],
-                    until_epoch: Epoch::new(10),
-                }),
-            ]
-            .into_iter(),
-        );
-
-        let events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
-        let new_subnet_count = subnet_count - subnets_per_node;
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(
-                    event,
-                    SubnetServiceMessage::Subscribe(Subnet::Attestation(_))
-                ))
-                .count(),
-            new_subnet_count
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(
-                    event,
-                    SubnetServiceMessage::EnrAdd(Subnet::Attestation(_))
-                ))
-                .count(),
-            new_subnet_count
-        );
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            SubnetServiceMessage::Subscribe(Subnet::SyncCommittee(_))
-                | SubnetServiceMessage::EnrAdd(Subnet::SyncCommittee(_))
-                | SubnetServiceMessage::Unsubscribe(_)
-        )));
-        for index in 0..spec.attestation_subnet_count {
-            assert!(
-                subnet_service.is_subscribed_permanent(&Subnet::Attestation(SubnetId::new(index)))
+            // Before any validator subscribes, the node is on the one subnet.
+            let _events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+            assert_eq!(
+                subnet_service.permanent_subscriptions().collect::<Vec<_>>(),
+                [&the_subnet]
             );
-        }
 
-        // A second subscription changes nothing.
-        subnet_service
-            .validator_subscriptions([get_subscription(1, current_slot + 2, 1, false)].into_iter());
-        let events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
-        assert!(events.is_empty(), "unexpected events: {events:?}");
+            let current_slot = subnet_service
+                .beacon_chain
+                .slot_clock
+                .now()
+                .expect("Could not get current slot");
+            subnet_service.validator_subscriptions(
+                [
+                    // Not an aggregator: there are none.
+                    get_subscription(0, current_slot + 1, 1, false),
+                    get_subscription(1, current_slot + 2, 1, true),
+                    Subscription::SyncCommittee(SyncCommitteeSubscription {
+                        validator_index: 0,
+                        sync_committee_indices: vec![0],
+                        until_epoch: Epoch::new(10),
+                    }),
+                ]
+                .into_iter(),
+            );
+
+            // The subscriptions of the validators change nothing.
+            let events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+            assert!(events.is_empty(), "unexpected events: {events:?}");
+            assert_eq!(
+                subnet_service.permanent_subscriptions().collect::<Vec<_>>(),
+                [&the_subnet]
+            );
+            assert!(subnet_service.is_subscribed_permanent(&the_subnet));
+        }
     }
 
     #[tokio::test]

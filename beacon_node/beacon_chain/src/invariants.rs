@@ -68,10 +68,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 let cache = self.validator_pubkey_cache.read();
                 (0..cache.len())
                     .filter_map(|i| {
-                        cache.get(i).map(|pk| {
+                        cache.get_database_pubkey(i).map(|database_pubkey| {
                             use store::StoreItem;
-                            crate::validator_pubkey_cache::DatabasePubkey::from_pubkey(pk)
-                                .as_store_bytes()
+                            database_pubkey.as_store_bytes()
                         })
                     })
                     .collect()
