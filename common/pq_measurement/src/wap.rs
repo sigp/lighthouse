@@ -30,7 +30,7 @@ static LOSSES: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new
     )
 });
 
-pub(crate) const SAMPLING_POLICY: &str = "Select at native remote tracker creation. Ordinary: the low nibble of SHA-256(48-byte SSZ AggregateID)[0] equals the corresponding nibble of SHA-256(eth.node.id)[0]. Duty: candidates for committees known locally at creation, using the slot if head state cannot identify a unique committee. Resolve slot candidates with the verified header where available; keep unresolved slot candidates. Both counts once. Piece progress and request timings share the selection and a 256-active-tracker process cap, including incomplete closures.";
+pub(crate) const SAMPLING_POLICY: &str = "Remote tracker creation, including incomplete. Ordinary if SHA256(48-byte SSZ AggregateID)[0] and SHA256(eth.node.id)[0] match low nibbles. Duty if known local committee or ambiguous slot candidate. Narrow by verified header, retain unresolved. Both count once. Cap 256 active per process.";
 
 pub(crate) fn context(observed: bool) -> Value {
     let coverage = if observed {
@@ -41,23 +41,23 @@ pub(crate) fn context(observed: bool) -> Value {
     json!({
         "requests": {
             "coverage": coverage,
-            "description": if observed {format!("{SAMPLING_POLICY} Duty discovery uses the BN's validated local aggregation duties (256 slots retained). A contended duty snapshot counts as a duty-selection loss and preserves the ordinary sample. Accepted metadata, provider count at scheduler reservation with remaining per-peer capacity, and successful native metadata admission. Timeouts are observed in native expiry scans and the overdue other-peer retention path, once per outstanding attempt. A reply/cancellation that clears an attempt before an expiry observation contributes no timeout. Health counts candidates, cohort selection, capacity, attachment, late discovery and loss. No retrospective promotion or request tags.")} else {"No native Waggle requester in this process.".into()}
+            "description": if observed {"Use aggregate_transports.waggle.piece_progress.sampling_policy. Validated BN duties retained 256 slots. Contention loses duty selection only. No late promotion or request tags. Accepted metadata, providers with credit at reservation, native admission. Timeout once per live attempt at expiry scan or overdue other-peer retention. Health tracks selection, capacity, attachments, late discovery and loss."} else {"No native Waggle requester in this process."}
         },
         "request_writes": {
             "coverage": coverage,
-            "description": if observed {"Waggle stream writer after successful flush of the complete frame, using the final outgoing SSZ request bitmap after replacement and coalescing. Uses the request tracker cohort and closure. The writer commits successful flushes synchronously. A flush with unresolved ordering at closure or invalid timing counts as capture loss. Correlation stays local to the tracker."} else {"No native Waggle requester in this process."}
+            "description": if observed {"Same request tracker cohort, local correlation and closure. Synchronous Waggle writer flush of the complete frame with final coalesced SSZ bitmap. Unresolved ordering or invalid timing counts as loss."} else {"No native Waggle requester in this process."}
         },
         "suppression_ready": {
             "coverage": coverage,
-            "description": if observed {"PQ aggregate verifier, under the observed-attestations cache write guard after a new insertion or replacement, before production pool admission. Unsampled for every Waggle processing attempt. Subsets and attempts without a new cache update use not_reached; correlation loss uses not_exposed."} else {"No native Waggle aggregate validator in this process."}
+            "description": if observed {"All Waggle attempts. Verifier under cache write lock after insertion/replacement before pool admission. No update gives not_reached, lost join not_exposed."} else {"No native Waggle aggregate validator in this process."}
         },
         "suppression": {
             "coverage": coverage,
-            "description": if observed {"Local PQ publication verifier, at the positive early observed-attestations cache lookup or at the final cache observe decision under the same cache guard. Bound to a unique local duty or the exact revision in the current validated HTTP handoff. Each revision closes once in this process. A boolean coverage check exposes no covering message identity."} else {"No native Waggle publication verifier in this process."}
+            "description": if observed {"Publisher cache hit or final observe under lock. Once per unique local duty revision or validated HTTP handoff revision. Boolean only, no covering ID."} else {"No native Waggle publication verifier in this process."}
         },
         "service": {
             "coverage": coverage,
-            "description": if observed {"At native AggregateID and SSZ metadata decode, sample nonempty 64-piece bitmaps using the ordinary AggregateID rule (one sixteenth). This includes metadata with a malformed accompanying piece and decodes rejected by native handling. Only exact response pieces queued by this request are counted at successful complete Waggle frame flush. Close on final local disposition, when the response subscription ends, or at the first observed two-second timer expiry. Writes are limited to the first two seconds from decode. Each process tracks up to 256 active requests. Unresolved flush polls and observations still pending at topic shutdown count as loss. Correlation stays local to the decoded request."} else {"No native Waggle provider in this process."}
+            "description": if observed {"Ordinary 1/16 IDs at AggregateID and SSZ decode of nonempty 64-piece requests, including malformed companion pieces and rejected requests. Correlate only their response flushes locally until final disposition, disconnect or 2s. Cap 256 active. Pending flush/shutdown gaps count as loss."} else {"No native Waggle provider in this process."}
         }
     })
 }

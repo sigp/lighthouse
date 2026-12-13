@@ -148,17 +148,17 @@ pub fn start_with_votes(
         "hardware_ref":std::env::var("PQ_MEASUREMENT_HARDWARE_REF").unwrap_or_else(|_|"unavailable:CPU model, allocation, quota, affinity, memory limit and execution environment; deployment must supply host metadata".into()),
         "metrics_node_ref":format!("deployment:{node_id}"),"schedule_ref":"per-duty collection/broadcast/proposal timestamps",
         "aggregate_transports":aggregate_transports,
-        "instrumentation_revision":"lighthouse-eth.telemetry/0.6 (spec 2644078, registry 0.12.0); aggregate submissions use the beacon-processor ingress or the scheduler ready-work send, whose refusal is a rejected admission at its return while acceptance time is not exposed; dependency holds are reported at retention or discard; summaries close resolved at the deciding hook and are never emitted pending or unknown (evicted attempts stay counted loss); nominal publication targets and actual abandonment cutoffs; bounded original decoded vote/bitlist metadata; actual committee length when verifier consults it; WOOF sizes omit GossipSub representations and retain reconstructed proof length; WOOF metadata-only identities can remain unbound; exact committee state root not exposed by cloned/advanced states; received compressed payload size not exposed, publication size measured from existing compression; traffic nominal UTC boundaries use fixed observer-start paired anchor; no wall-step reanchor",
+        "instrumentation_revision":"lighthouse-eth.telemetry/0.6 (spec 2644078, registry 0.12.0). Beacon processor or retry ready-work send. Admission stamped at refused return only. Dependency holds at retention/discard. Resolved summaries at deciding hook, evictions counted as loss. Nominal targets and actual cutoffs. Bounded vote/bitlist, actual committee size if consulted, cloned state root unavailable. WOOF reconstructed proof size only, metadata ID may stay unbound. Compressed size from publication only. UTC traffic bins use fixed observer-start anchor.",
         "hooks":{
-            "validation_start":if bn{"network_beacon_processor::process_gossip_aggregate, process_waggle_aggregate and per-item PQ batch callback; after inline SSZ decode and queue admission; submitted is stamped before send_gossip_aggregate try_send, or at the reprocess scheduler ready-work send for a retry"}else{"not_exposed"},
+            "validation_start":if bn{"Network processor process_gossip_aggregate, process_waggle_aggregate or PQ batch item after SSZ decode and admission. Submitted before try_send or retry ready-work send."}else{"not_exposed"},
             "validation_batching":if bn{"individual"}else{"not_applicable"},
-            "validation_batch":if bn{"attestation_verification::batch_verify_aggregated_attestations_observed detects PQ inputs and loops over VerifiedAggregatedAttestation::verify with per-item start/finish callbacks; single/reprocess gossip, WOOF reconstructed aggregates and HTTP aggregate submission also verify individually; no inseparable PQ batch invocation"}else{"not_applicable: validator client submits to the beacon node and has no aggregate gossip validation"},
-            "validation_finish":if bn{"single/reprocess: public chain verifier returns including SSE registration; PQ executor batch: per-item lower-level verifier returns before SSE registration; both before fork-choice/proposal-pool insertion; elapsed validation includes state and committee lookup, internal lock waiting, and proof verification"}else{"not_exposed"},
+            "validation_batch":if bn{"PQ batch loops over VerifiedAggregatedAttestation::verify with per-item callbacks. Single, retry, WOOF and HTTP also verify individually."}else{"not_applicable: validator client submits to the beacon node and has no aggregate gossip validation"},
+            "validation_finish":if bn{"Public verifier return after SSE registration for single/retry, lower-level verifier return before SSE for batch. Includes state, committee, locks and proof. Before fork choice and pool."}else{"not_exposed"},
             "usable":if bn{"BeaconChain::add_to_block_inclusion_pool_with_origin after production op_pool.insert_pq_attestation_with_outcome"}else{"not_exposed"},
             "backend_start":if bn{"pq_prover::in_process::aggregate immediately before lean_vm::aggregate"}else{"not_exposed: aggregation backend is in BN"},
             "backend_finish":if bn{"pq_prover::in_process::aggregate immediately after lean_vm::aggregate returns"}else{"not_exposed"},
-            "backend_scope":"one synchronous lean_vm::aggregate call; native internal lock waiting included; child decoding, caller gathering, output serialization and final policy checks excluded; fixed native inputs admitted on existing blocking worker; no additional queue introduced",
-            "caller_scope":if bn{"not_exposed; submission counters unavailable for Tokio blocking executor; aggregate traffic: compressed decoded copies including invalid entries before filtering, TX successful per-peer queue insertion; full scopes in traffic records; no NIC bytes or whole-frame predecode failures"}else{"not_exposed; validator client has no gossip stack"},
+            "backend_scope":"Synchronous lean_vm::aggregate including locks on existing blocking worker. Excludes child decoding, input gathering, serialization and final policy.",
+            "caller_scope":if bn{"not_exposed for blocking executor. Traffic counts compressed decoded copies before filtering and per-peer TX admissions. Excludes NIC and predecode failures."}else{"not_exposed; validator client has no gossip stack"},
             "proof_verify_scope":"not_exposed"
         },"unavailable":[]
     });
@@ -255,9 +255,9 @@ pub(crate) fn aggregate_context(bn: bool, transports: AggregateTransports) -> Va
             "receipt":{"code_location":"lighthouse_network::service::inject_gs_event before SSZ decode","decompression":"before","deduplication":"before"},
             "incomplete_receive":{"coverage":"not_applicable","code_location":"GossipSub delivers complete payloads without a native partial-object tracker"},
             "publish":{
-                "code_location":"network::observe_publication before the network channel send; lighthouse_network::Service::publish_observed around the libp2p publish API; cache retries expose invocation only",
+                "code_location":"network::observe_publication before channel send, Service::publish_observed around libp2p. Cache retries expose invocation only.",
                 "acceptance":"peer_queue",
-                "origin_dispatch":"first gossipsub payload observer TX callback during the native whole-object publish invocation, after the peer queue accepts the payload"
+                "origin_dispatch":"First payload TX callback after peer queue acceptance during publish"
             }
         }})
     } else {
@@ -270,20 +270,20 @@ pub(crate) fn aggregate_context(bn: bool, transports: AggregateTransports) -> Va
         };
         aggregate_transports["waggle"] = json!({
             "identity_rule":"woof-aggregate-id-v1",
-            "receipt":{"code_location":"AggregateDisseminationService::process_complete after signed aggregate assembly before beacon processor admission","decompression":"before","deduplication":"before"},
-            "incomplete_receive":{"coverage":"observed","code_location":"native tracker removal, local origin takeover, canonical assembly failure and graceful topic shutdown; abrupt task loss is counted if the tracker drops"},
+            "receipt":{"code_location":"AggregateDisseminationService::process_complete after assembly before processor admission","decompression":"before","deduplication":"before"},
+            "incomplete_receive":{"coverage":"observed","code_location":"Tracker removal, local takeover, assembly failure or topic shutdown. Abrupt loss counted on drop."},
             "publish":{
-                "code_location":"AggregateDisseminationSenders::publish before topic routing/try_send, then AggregateDisseminationService::publish native origin result; queue acceptance timestamp is unavailable",
+                "code_location":"AggregateDisseminationSenders::publish before routing/send then service publish result. Acceptance untimed.",
                 "acceptance":"origin_admission",
-                "origin_dispatch":"first successful Aggregate::observe_sent peer handoff, of queued pieces or of metadata, during the initial local push/announcement; closes at native return, later dispatch outside coverage"
+                "origin_dispatch":"First Aggregate::observe_sent peer handoff of queued piece or metadata in initial push/announcement. Ends at publish return."
             },
             "reconstruction":{
                 "coverage":"observed", "code_location":"Aggregate::on_chunk_valid before push and proof assembly",
-                "condition":"native retention of the validated signed header and every required inclusion-validated proof chunk"
+                "condition":"Validated signed header and all inclusion-checked chunks retained"
             },
             "piece_progress":{
                 "coverage":"observed","format":"woof_all_64_v1",
-                "code_location":"validated header retention and first validated index insertion in the native remote tracker",
+                "code_location":"Remote tracker verified header and first valid retention per index",
                 "sampling_policy":if transports.wap {crate::wap::SAMPLING_POLICY} else {crate::waggle::SAMPLING_POLICY}
             },
             "dissemination_policy":{
@@ -316,6 +316,78 @@ pub(crate) fn bandwidth_context(
 #[cfg(test)]
 mod tests {
     use super::event_families;
+
+    #[tokio::test]
+    async fn production_wap_context_fits_startup_budget() {
+        // A recorder installs process-global state. Exercise the actual BN entry point
+        // in a clean child for each profile mix, without touching the runner's env.
+        const CASE: &str = "LIGHTHOUSE_TEST_WAP_STARTUP";
+        const STARTED: &str = "WAP recorder started";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["devnet-4", "bandwidth", "dual", "pq-only"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture",
+                    ])
+                    .env_clear()
+                    .env(CASE, case)
+                    .env(
+                        "OTEL_RESOURCE_ATTRIBUTES",
+                        "eth.node.id=lighthouse-geth-control-large-unshaped-1",
+                    )
+                    .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains(STARTED),
+                    "startup failed for {case}: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return;
+        };
+        let cl = case != "pq-only";
+        let bandwidth = matches!(case.as_str(), "bandwidth" | "dual");
+        let votes = if cl {
+            crate::cl_votes::Profiles::parse(
+                "cl-ptc,cl-attestation",
+                Some("6,10,18,26"),
+                Some("4,8,16,24"),
+                32,
+            )
+            .unwrap()
+        } else {
+            Default::default()
+        };
+        let commit = "a".repeat(40);
+        super::start_with_votes(
+            "bn",
+            "testnet",
+            format!("0x{:064x}", 1),
+            1_797_000_000,
+            std::time::Duration::from_secs(12),
+            &commit,
+            Some((&commit, None)),
+            true,
+            cl,
+            bandwidth,
+            true,
+            votes,
+            super::AggregateTransports {
+                gossipsub: case == "dual",
+                waggle: Some((std::time::Duration::ZERO, std::time::Duration::ZERO)),
+                wap: true,
+            },
+        )
+        .unwrap();
+        assert!(crate::wap::enabled());
+        assert_eq!(crate::cl_global().is_some(), cl);
+        assert_eq!(crate::bandwidth_global().is_some(), bandwidth);
+        println!("{STARTED}");
+    }
 
     #[test]
     fn cl_context_does_not_claim_execution_without_an_el() {
