@@ -383,10 +383,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             header.tree_hash_root(),
             &signed_header.signature,
         )?;
-        Ok(self.config.wap_covering_proof.and_then(|_| {
-            let committee = state
-                .get_beacon_committee(data.slot, attestation.committee_index()?)
-                .ok()?;
+        if !crate::pq::covering_enabled::<T::EthSpec>(&self.spec) {
+            return Ok(None);
+        }
+        Ok(attestation.committee_index().and_then(|index| {
+            let committee = state.get_beacon_committee(data.slot, index).ok()?;
             Some(crate::pq::assignment_hash(committee.committee))
         }))
     }

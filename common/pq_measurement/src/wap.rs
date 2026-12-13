@@ -524,6 +524,34 @@ mod tests {
     }
 
     #[test]
+    fn covering_vote_slot_permutations_have_stable_portable_vectors_and_balanced_blocks() {
+        // Independent hashlib vectors. Exercise every offset, including the last u64 slot.
+        for (epoch, expected) in [
+            (0_u64, [2, 4, 1, 8]),
+            (1, [4, 2, 8, 1]),
+            (2, [2, 1, 8, 4]),
+            (42, [1, 4, 2, 8]),
+            (0x0010_2030_4050_6070, [4, 2, 1, 8]),
+            (u64::MAX / 32, [2, 4, 1, 8]),
+        ] {
+            for offset in 0..32 {
+                let cap = Strategy::for_vote_slot(epoch * 32 + offset).limit();
+                assert_eq!(cap, expected[(offset / 8) as usize]);
+            }
+        }
+        for epoch in 0..128 {
+            let mut caps = [0, 8, 16, 24].map(|offset| {
+                let first = epoch * 32 + offset;
+                let arm = Strategy::for_vote_slot(first);
+                assert!((first..first + 8).all(|slot| Strategy::for_vote_slot(slot) == arm));
+                arm.limit()
+            });
+            caps.sort_unstable();
+            assert_eq!(caps, [1, 2, 4, 8]);
+        }
+    }
+
+    #[test]
     fn covering_baseline_never_activates_and_tracks_pre_header_requests() {
         let mut trace = requests();
         trace.acceleration = Some(Acceleration::new(Strategy::Baseline));

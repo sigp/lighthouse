@@ -311,7 +311,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Only advertise accepted scheduler inputs. The immutable ordered committee
         // and signer mask come from exactly the state used by prepare() above.
         let prepared_for_wap = || {
-            if self.config.wap_covering_proof.is_some()
+            if super::covering_enabled::<T::EthSpec>(&self.spec)
                 && data_root.is_some()
                 && let Ok(members) = state.get_beacon_committee(slot, committee)
             {

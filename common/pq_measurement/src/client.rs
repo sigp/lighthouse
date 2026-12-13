@@ -7,7 +7,7 @@ pub struct AggregateTransports {
     pub gossipsub: bool,
     pub waggle: Option<(Duration, Duration)>,
     pub wap: bool,
-    pub covering_proof: Option<crate::wap::Strategy>,
+    pub covering_proof: bool,
 }
 
 impl Default for AggregateTransports {
@@ -16,7 +16,7 @@ impl Default for AggregateTransports {
             gossipsub: true,
             waggle: None,
             wap: false,
-            covering_proof: None,
+            covering_proof: false,
         }
     }
 }
@@ -194,8 +194,8 @@ pub fn start_with_votes(
     });
     if wap_selected {
         data["wap"] = crate::wap::context(observes_wap);
-        let version = if observes_wap && let Some(strategy) = covering_proof {
-            data["wap"]["acceleration"] = strategy.context();
+        let version = if observes_wap && covering_proof {
+            data["wap"]["acceleration"] = crate::wap::Strategy::context();
             "14783f8"
         } else {
             "d3bbf2f"

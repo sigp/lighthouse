@@ -837,18 +837,6 @@ pub fn get_config<E: EthSpec>(
                     .ok_or("Missing PQ prover threads")?,
             });
     client_config.chain.pq_aggregate_all = cli_args.get_flag("pq-aggregate-all");
-    client_config.chain.wap_covering_proof = match cli_args
-        .get_one::<String>("wap-covering-proof")
-        .map(String::as_str)
-    {
-        None | Some("off") => None,
-        _ if !spec.is_pq_scheduled() => {
-            return Err("--wap-covering-proof requires a scheduled PQ fork".into());
-        }
-        Some("baseline") => Some(pq_measurement::wap::Strategy::Baseline),
-        Some("parallel") => Some(pq_measurement::wap::Strategy::Parallel),
-        Some(other) => return Err(format!("Unknown covering proof strategy {other}")),
-    };
     client_config.chain.pq_measurement = cli_args.get_flag("pq-measurement");
     if let Some(families) = cli_args.get_one::<String>("telemetry-events") {
         let selected = pq_measurement::client::event_families(families)?;

@@ -22,9 +22,24 @@ pub(crate) fn assignment_hash(members: &[usize]) -> types::Hash256 {
     types::Hash256::from_slice(&ethereum_hashing::hash(&bytes))
 }
 
+/// This branch runs the experiment only on pq-devnet-4. Devnets 2, 3 and 4
+/// share CONFIG_NAME, chain ID and validators. The two fork versions below
+/// identify the WAP network in network-configs/devnet-4/metadata/config.yaml.
+pub(crate) fn covering_enabled<E: EthSpec>(spec: &types::ChainSpec) -> bool {
+    WAGGLE_PUSH_PHASE.is_zero()
+        && WAGGLE_REQUEST_DELAY.is_zero()
+        && E::slots_per_epoch() == 32
+        && spec.genesis_fork_version == [0x10, 0x30, 0x88, 0x02]
+        && spec.pq_fork_version == [0xe0, 0x30, 0x88, 0x02]
+        && spec.pq_fork_epoch == Some(types::Epoch::new(0))
+        && spec.deposit_chain_id == 708_091_750
+}
+
 impl<T: crate::BeaconChainTypes> crate::BeaconChain<T> {
     pub fn wap_duties(&self) -> Option<prover_scheduler::WapDuties<T::EthSpec>> {
-        self.config.wap_covering_proof?;
+        if !covering_enabled::<T::EthSpec>(&self.spec) {
+            return None;
+        }
         Some(self.pq_provers.as_ref()?.scheduler.subscribe_wap())
     }
 }
@@ -70,3 +85,30 @@ impl<E: EthSpec> Provers<E> {
 // The native WOOF topic service and its measurement context use the same effective policy.
 pub const WAGGLE_PUSH_PHASE: std::time::Duration = std::time::Duration::from_millis(0);
 pub const WAGGLE_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_millis(0);
+
+#[cfg(test)]
+mod tests {
+    use super::covering_enabled;
+    use types::{ChainSpec, Epoch, MainnetEthSpec, MinimalEthSpec};
+
+    #[test]
+    fn wap_schedule_activates_only_on_the_announce_pull_devnet_without_flags() {
+        let mut spec = ChainSpec::mainnet();
+        assert!(!covering_enabled::<MainnetEthSpec>(&spec));
+        spec.config_name = Some("testnet".to_string());
+        spec.deposit_chain_id = 708_091_750;
+        spec.pq_fork_epoch = Some(Epoch::new(0));
+        for (genesis, pq, active) in [
+            (0x10770090_u32, 0xe0770090_u32, false),
+            (0x10397780, 0xe0397780, false),
+            (0x10308802, 0xe0308802, true),
+        ] {
+            spec.genesis_fork_version = genesis.to_be_bytes();
+            spec.pq_fork_version = pq.to_be_bytes();
+            assert_eq!(covering_enabled::<MainnetEthSpec>(&spec), active);
+        }
+        assert!(!covering_enabled::<MinimalEthSpec>(&spec));
+        spec.pq_fork_epoch = None;
+        assert!(!covering_enabled::<MainnetEthSpec>(&spec));
+    }
+}

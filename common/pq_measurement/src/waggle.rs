@@ -436,7 +436,7 @@ pub(crate) async fn exercise_export() {
         remaining: 64,
         best_provider: 3,
     };
-    failed.observe_acceleration(wap::Strategy::Parallel);
+    failed.observe_acceleration(wap::Strategy::for_vote_slot(3101));
     failed.header(|| Some(3));
     failed
         .acceleration()
@@ -488,7 +488,7 @@ pub(crate) async fn exercise_export() {
     assert_eq!(reference, Some(owner));
     wap::note_duty(3102, 3);
     let (message, mut received, object_id) = new(3102, true);
-    received.observe_acceleration(wap::Strategy::Parallel);
+    received.observe_acceleration(wap::Strategy::for_vote_slot(3102));
     received.header(|| Some(3));
     let capture = received.acceleration().unwrap();
     capture.eligible(3, reference, recorder.point(), full);
@@ -560,7 +560,7 @@ pub(crate) async fn exercise_export() {
 
     wap::note_duty(3108, 3);
     let (_, mut partial, _) = new(3108, false);
-    partial.observe_acceleration(wap::Strategy::Parallel);
+    partial.observe_acceleration(wap::Strategy::for_vote_slot(3108));
     partial.header(|| Some(3));
     let capture = partial.acceleration().unwrap();
     capture.eligible(3, None, recorder.point(), full);
@@ -572,6 +572,18 @@ pub(crate) async fn exercise_export() {
         .admitted_batch(1, &[1; PIECES], &[1; PIECES], false);
     partial.incomplete(&recorder.point(), "expired", "timeout");
 
+    // Every block of epoch 97, including eligible but never activated treatments.
+    for slot in [3109, 3112, 3120, 3128] {
+        wap::note_duty(slot, 3);
+        let (_, mut tracker, _) = new(slot, false);
+        tracker.observe_acceleration(wap::Strategy::for_vote_slot(slot));
+        tracker.header(|| Some(3));
+        let capture = tracker.acceleration().unwrap();
+        capture.eligible(3, None, recorder.point(), full);
+        capture.end(&recorder.point(), wap::End::Deadline);
+        tracker.incomplete(&recorder.point(), "expired", "timeout");
+    }
+
     // Duty-only and ordinary trackers use the same bounded progress allocation.
     wap::note_duty(3105, 3);
     let capacity = (0..SAMPLE_CAPACITY)
@@ -579,7 +591,7 @@ pub(crate) async fn exercise_export() {
         .collect::<Vec<_>>();
     assert!(capacity.iter().all(|r| r.observes_requests()));
     let mut overflow = new(3105, false).1;
-    overflow.observe_acceleration(wap::Strategy::Parallel);
+    overflow.observe_acceleration(wap::Strategy::for_vote_slot(3105));
     assert!(!overflow.observes_acceleration());
     assert!(!overflow.observes_requests());
     overflow.incomplete(&recorder.point(), "expired", "timeout");
@@ -742,6 +754,20 @@ pub(crate) fn check_export(records: &[Value]) {
     let mono = |value: &Value| value["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
     assert!(mono(&cached["started"]) <= mono(&cached["wap_suppression_ready"]));
     assert!(mono(&cached["wap_suppression_ready"]) <= mono(&cached["finished"]));
+    for (slot, cap) in [(3109, 4), (3112, 2), (3120, 1), (3128, 8)] {
+        let record = waggle("pq.aggregate_receive_incomplete", slot)
+            .next()
+            .unwrap();
+        let observed = &record["wap_acceleration"];
+        assert_eq!(
+            observed["strategy"],
+            if cap == 1 { "baseline" } else { "parallel" }
+        );
+        assert_eq!(observed["max_outstanding_per_peer"], cap);
+        assert!(observed.get("activated_at").is_none());
+        assert_eq!(observed["distinct_providers_used"], 0);
+        assert_eq!(observed["accelerated_requests"], "0x0000000000000000");
+    }
     let partial = waggle("pq.aggregate_receive_incomplete", 3108)
         .next()
         .unwrap();

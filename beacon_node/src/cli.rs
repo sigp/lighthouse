@@ -450,15 +450,6 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
-            Arg::new("wap-covering-proof")
-                .long("wap-covering-proof")
-                .value_name("MODE")
-                .value_parser(["off", "baseline", "parallel"])
-                .default_value("off")
-                .help("Experiment on verified WAP headers covering a pending local PQ proof. Baseline keeps one outstanding piece per peer and aggregate. Parallel allows four until the scheduled broadcast. Use --telemetry-events=pq,wap to observe either arm.")
-                .display_order(0)
-        )
-        .arg(
             Arg::new("pq-measurement")
                 .long("pq-measurement")
                 .help("Run PQ observer timing experiments using live gossip on all attestation subnets.")
@@ -1803,26 +1794,6 @@ mod pq_measurement_cli_tests {
     use super::*;
 
     #[test]
-    fn wap_covering_proof_is_independent_of_telemetry() {
-        let base = ["beacon_node", "--execution-endpoint=http://localhost:8551"];
-        for mode in ["off", "baseline", "parallel"] {
-            let matches = cli_app()
-                .try_get_matches_from(base.into_iter().chain(["--wap-covering-proof", mode]))
-                .unwrap();
-            assert_eq!(
-                matches.get_one::<String>("wap-covering-proof").unwrap(),
-                mode
-            );
-            assert!(matches.get_one::<String>("telemetry-events").is_none());
-        }
-        assert!(
-            cli_app()
-                .try_get_matches_from(base.into_iter().chain(["--wap-covering-proof", "hedged"]))
-                .is_err()
-        );
-    }
-
-    #[test]
     fn events_do_not_enable_observer_or_subscriptions() {
         let disabled = cli_app()
             .try_get_matches_from([
@@ -1864,10 +1835,6 @@ mod pq_measurement_cli_tests {
                         .unwrap()
                         .as_str()
                 )
-            );
-            assert_eq!(
-                enabled.get_one::<String>("wap-covering-proof").unwrap(),
-                "off"
             );
             assert!(!enabled.get_flag("pq-measurement"));
             assert!(!enabled.get_flag("pq-aggregate-all"));

@@ -564,6 +564,9 @@ fn remove_peer_on_connection(peers: &mut TopicPeers, peer_id: PeerId, connection
 struct Aggregate<E: EthSpec> {
     id: AggregateId,
     reception: Option<Box<Reception>>,
+    /// Fixed by the aggregate vote slot at tracker creation for both scheduler
+    /// and telemetry. Never recomputed when a header, retry or duty arrives.
+    covering_strategy: Option<wap::Strategy>,
     cover: Option<Cover<E>>,
     bandwidth: Option<&'static WaggleIo>,
     observe_origin_dispatch: bool,
@@ -889,11 +892,7 @@ impl<T: BeaconChainTypes>
             slot_clock: chain.slot_clock.clone(),
             clock_disparity: chain.spec.maximum_gossip_clock_disparity(),
             tracked_slots_after_own: chain.spec.min_attestation_inclusion_delay_pq,
-            experiment: chain
-                .config
-                .wap_covering_proof
-                .zip(chain.wap_duties())
-                .map(|(strategy, duties)| Experiment { strategy, duties }),
+            experiment: chain.wap_duties().map(|duties| Experiment { duties }),
             processor: network_beacon_processor,
             // Due right away, which sets the time of the next one.
             next_clean_up: Instant::now(),
@@ -1033,7 +1032,6 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         for aggregate in candidates {
             self.requests_pending |= aggregate.consider_cover(
                 &self.peers,
-                experiment.strategy,
                 &duties,
                 self.slot_clock.now_duration(),
                 |input| self.processor.is_superset_known(input),
@@ -1533,8 +1531,12 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     },
                 );
             }
-            if let (Some(exp), Some(reception)) = (&self.experiment, &mut aggregate.reception) {
-                reception.observe_acceleration(exp.strategy);
+            if self.experiment.is_some() {
+                let arm = wap::Strategy::for_vote_slot(id.slot.as_u64());
+                aggregate.covering_strategy = Some(arm);
+                if let Some(reception) = &mut aggregate.reception {
+                    reception.observe_acceleration(arm);
+                }
             }
             self.aggregates.insert(id, aggregate);
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
@@ -1693,7 +1695,6 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     aggregate.cover = Some(Cover::Verified(assignment));
                     self.requests_pending |= aggregate.consider_cover(
                         &self.peers,
-                        exp.strategy,
                         &exp.snapshot(),
                         self.slot_clock.now_duration(),
                         |input| self.processor.is_superset_known(input),
@@ -2257,6 +2258,7 @@ impl<E: EthSpec> Aggregate<E> {
         Aggregate {
             id,
             reception: None,
+            covering_strategy: None,
             cover: None,
             bandwidth: WaggleIo::active(),
             observe_origin_dispatch: false,
@@ -3088,7 +3090,8 @@ impl<E: EthSpec> Aggregate<E> {
         }
         let parallel = self.parallel_pass(peers);
         let limit = if parallel {
-            wap::Strategy::Parallel.limit()
+            self.covering_strategy
+                .map_or(MAX_REQUESTS_PER_PEER, wap::Strategy::limit)
         } else {
             MAX_REQUESTS_PER_PEER
         };
@@ -4702,16 +4705,17 @@ mod tests {
         assert!(!duty.covered_by(remote, Hash256::ZERO));
         let duty = Arc::new(covering_duty());
         let duties = [Arc::downgrade(&duty)];
-        let arm = wap::Strategy::Parallel;
-        assert!(!ag.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false));
+        ag.covering_strategy = Some(wap::Strategy::Parallel4);
+        assert!(!ag.consider_cover(&peers, &duties, Some(Duration::ZERO), |_| false));
         ag.cover = Some(Cover::Verified(Hash256::ZERO));
-        assert!(!ag.consider_cover(&peers, arm, &duties, Some(duty.deadline), |_| false));
-        assert!(!ag.consider_cover(&peers, arm, &duties, None, |_| false));
+        assert!(!ag.consider_cover(&peers, &duties, Some(duty.deadline), |_| false));
+        assert!(!ag.consider_cover(&peers, &duties, None, |_| false));
         let mut stale = test.held(&[0]);
+        stale.covering_strategy = ag.covering_strategy;
         stale.cover = Some(Cover::Verified(Hash256::ZERO));
-        assert!(!stale.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| true));
+        assert!(!stale.consider_cover(&peers, &duties, Some(Duration::ZERO), |_| true));
         assert!(matches!(stale.cover, Some(Cover::Ended)));
-        assert!(ag.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false));
+        assert!(ag.consider_cover(&peers, &duties, Some(Duration::ZERO), |_| false));
         drop(duty);
         ag.expire_cover(Instant::now());
         assert!(matches!(ag.cover, Some(Cover::Ended)));
@@ -4720,7 +4724,7 @@ mod tests {
 
     #[test]
     fn covering_arms_bind_the_same_first_duty_and_never_retarget() {
-        for strategy in [wap::Strategy::Baseline, wap::Strategy::Parallel] {
+        for strategy in wap::Strategy::ALL {
             let peer_set = TopicPeers::new();
             let earliest = Arc::new(covering_duty());
             let mut other = covering_duty();
@@ -4733,57 +4737,53 @@ mod tests {
             later.deadline += Duration::from_secs(1);
             let later = Arc::new(later);
             let mut ag = TestAggregate::default().held(&[0]);
+            ag.covering_strategy = Some(strategy);
             ag.cover = Some(Cover::Verified(Hash256::ZERO));
             let duties = [
                 Arc::downgrade(&later),
                 Arc::downgrade(&other),
                 Arc::downgrade(&earliest),
             ];
-            ag.consider_cover(&peer_set, strategy, &duties, Some(Duration::ZERO), |_| {
-                false
-            });
+            ag.consider_cover(&peer_set, &duties, Some(Duration::ZERO), |_| false);
             let Some(Cover::Eligible { duty, .. }) = &ag.cover else {
                 panic!("expected the tie to resolve to a pending duty");
             };
             assert!(duty.ptr_eq(&Arc::downgrade(&earliest)));
             drop(earliest);
-            assert!(
-                !ag.consider_cover(&peer_set, strategy, &duties, Some(Duration::ZERO), |_| {
-                    false
-                })
-            );
+            assert!(!ag.consider_cover(&peer_set, &duties, Some(Duration::ZERO), |_| { false }));
             assert!(matches!(ag.cover, Some(Cover::Ended)));
         }
     }
 
     #[test]
     fn covering_parallel_reuses_native_credits_and_bounds_the_number_of_candidates() {
-        for arm in [wap::Strategy::Baseline, wap::Strategy::Parallel] {
+        for arm in wap::Strategy::ALL {
             let test = TestAggregate::default();
             let mut ag = test.held(&[0]);
             ag.timing = WAP;
+            ag.covering_strategy = Some(arm);
             let mut peers = TopicPeers::new();
             let (peer, receiver) = add_peer(&mut peers);
-            announced(&mut ag, peer, &[1, 2, 3, 4, 5, 6]);
+            announced(&mut ag, peer, &(1..=12).collect::<Vec<_>>());
             let now = ag.tracked_since;
             ag.cover = Some(Cover::Verified(Hash256::ZERO));
             // Header before preparation. A native admission is already outstanding.
-            assert!(!ag.consider_cover(&peers, arm, &[], Some(Duration::ZERO), |_| false));
+            assert!(!ag.consider_cover(&peers, &[], Some(Duration::ZERO), |_| false));
             ag.request_missing_chunks(&mut peers, now);
             let first = requested_chunks(&receiver);
             assert_eq!(first.len(), 1);
             let duty = Arc::new(covering_duty());
             let duties = [Arc::downgrade(&duty)];
-            let treatment = arm == wap::Strategy::Parallel;
+            let treatment = arm != wap::Strategy::Baseline;
             assert_eq!(
-                ag.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false),
+                ag.consider_cover(&peers, &duties, Some(Duration::ZERO), |_| false),
                 treatment
             );
             assert!(ag.cover_deadline().is_some());
             ag.request_missing_chunks(&mut peers, now);
             if treatment {
                 let next = requested_chunks(&receiver);
-                assert_eq!(next.len(), 3);
+                assert_eq!(next.len(), arm.limit() - 1);
                 assert!(!next.contains(&first[0]));
             }
             ag.request_missing_chunks(&mut peers, now);
@@ -4791,8 +4791,9 @@ mod tests {
             // Other matching trackers stay eligible for diagnostics but do not
             // multiply the extra credits available for this one duty.
             let mut second = TestAggregate::new(SLOT, 9, &[0, 2]).held(&[0]);
+            second.covering_strategy = Some(arm);
             second.cover = Some(Cover::Verified(Hash256::ZERO));
-            assert!(!second.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false));
+            assert!(!second.consider_cover(&peers, &duties, Some(Duration::ZERO), |_| false));
             assert!(second.cover_deadline().is_some());
             assert!(!second.parallel_pass(&peers));
             let timeout = ag.request_timeout();
@@ -4806,56 +4807,84 @@ mod tests {
 
     #[test]
     fn covering_retries_retire_unsent_bits_before_reusing_credit() {
-        let test = TestAggregate::default();
-        let mut ag = test.held(&[0]);
-        ag.timing = WAP;
-        ag.cover = Some(Cover::Verified(Hash256::ZERO));
-        let duty = Arc::new(covering_duty());
-        let mut peers = TopicPeers::new();
-        let (a, a_rx) = add_peer(&mut peers);
-        let (b, b_rx) = add_peer(&mut peers);
-        announced(&mut ag, a, &[1, 2, 3, 4]);
-        ag.consider_cover(
-            &peers,
-            wap::Strategy::Parallel,
-            &[Arc::downgrade(&duty)],
-            Some(Duration::ZERO),
-            |_| false,
-        );
-        let mut now = ag.tracked_since;
-        ag.request_missing_chunks(&mut peers, now);
-        // Leave A's original request in the writer. Its timed-out bits will
-        // move to B while A supplies a different batch of four.
-        assert_eq!(
-            indices(&Aggregate::requested_from(&ag.chunks, a)),
-            [1, 2, 3, 4]
-        );
-        announced(&mut ag, a, &[1, 2, 3, 4, 5, 6, 7, 8]);
-        announced(&mut ag, b, &[1, 2, 3, 4]);
-        now += ag.request_timeout();
-        ag.request_missing_chunks(&mut peers, now);
-        assert_eq!(requested_chunks(&a_rx), [5, 6, 7, 8]);
-        assert_eq!(requested_chunks(&b_rx), [1, 2, 3, 4]);
+        for strategy in wap::Strategy::ALL {
+            let cap = strategy.limit();
+            let first = (1..=cap).collect::<Vec<_>>();
+            let second = (cap + 1..=2 * cap).collect::<Vec<_>>();
+            let test = TestAggregate::default();
+            let mut ag = test.held(&[0]);
+            ag.timing = WAP;
+            ag.covering_strategy = Some(strategy);
+            ag.cover = Some(Cover::Verified(Hash256::ZERO));
+            let duty = Arc::new(covering_duty());
+            let mut peers = TopicPeers::new();
+            let (a, a_rx) = add_peer(&mut peers);
+            let (b, b_rx) = add_peer(&mut peers);
+            announced(&mut ag, a, &first);
+            ag.consider_cover(
+                &peers,
+                &[Arc::downgrade(&duty)],
+                Some(Duration::ZERO),
+                |_| false,
+            );
+            let mut now = ag.tracked_since;
+            ag.request_missing_chunks(&mut peers, now);
+            assert_eq!(indices(&Aggregate::requested_from(&ag.chunks, a)), first);
+            // Leave A's first request queued in treatment. The unchanged native
+            // control does not prune timed-out frames at the experiment hook.
+            if strategy == wap::Strategy::Baseline {
+                assert_eq!(requested_chunks(&a_rx), first);
+            }
+            announced(&mut ag, a, &(1..=2 * cap).collect::<Vec<_>>());
+            announced(&mut ag, b, &first);
+            now += ag.request_timeout();
+            ag.request_missing_chunks(&mut peers, now);
+            assert_eq!(requested_chunks(&a_rx), second);
+            assert_eq!(requested_chunks(&b_rx), first);
+            if strategy == wap::Strategy::Baseline {
+                continue;
+            }
+            // After cutoff live requests stay in flight until expiry. Reuse just
+            // one credit even if neither metadata frame has been written.
+            now += ag.request_timeout();
+            ag.request_missing_chunks(&mut peers, now);
+            ag.expire_cover(ag.cover_deadline().unwrap());
+            now += ag.request_timeout();
+            ag.request_missing_chunks(&mut peers, now);
+            assert_eq!(requested_chunks(&a_rx).len(), 1);
+            assert_eq!(requested_chunks(&b_rx).len(), 1);
+        }
+    }
 
-        // After cutoff the outstanding four remain live until expiry. Reuse
-        // just one credit even if neither metadata frame has been written.
-        now += ag.request_timeout();
-        ag.request_missing_chunks(&mut peers, now);
-        ag.expire_cover(ag.cover_deadline().unwrap());
-        now += ag.request_timeout();
-        ag.request_missing_chunks(&mut peers, now);
-        assert_eq!(requested_chunks(&a_rx).len(), 1);
-        assert_eq!(requested_chunks(&b_rx).len(), 1);
+    #[tokio::test(start_paused = true)]
+    async fn covering_nodes_agree_across_epoch_rollover_without_telemetry_or_cli() {
+        // Vote 63 is baseline. A tracker opened in slot 64 would get cap 2 if
+        // it used the local arrival slot rather than the aggregate identity.
+        let test = TestAggregate::new(Slot::new(63), AGGREGATOR, &[0, 1, 2]);
+        for (arrival, enabled) in [(63, true), (64, true), (64, false)] {
+            let mut rig = Rig::with_timing(WAP);
+            if enabled {
+                rig.service.experiment = Some(Experiment {
+                    duties: tokio::sync::watch::channel(Arc::default()).1,
+                });
+            }
+            let (peer, _rx) = rig.add_peer();
+            let expected = enabled.then_some(wap::Strategy::Baseline);
+            for slot in [arrival, 65] {
+                rig.clean_up_in_slot(Slot::new(slot));
+                rig.receive(peer, test.id, Some(metadata(&[1, 2], &[])), None);
+                rig.service.request_and_announce();
+                assert_eq!(rig.aggregate(test.id).covering_strategy, expected);
+                assert!(!rig.aggregate(test.id).accelerating());
+            }
+        }
     }
 
     #[tokio::test]
     async fn covering_late_preparation_wakes_requests_without_suppressing_a_proof() {
         let mut rig = Rig::with_timing(WAP);
         let (tx, duties) = tokio::sync::watch::channel(Arc::default());
-        rig.service.experiment = Some(Experiment {
-            strategy: wap::Strategy::Parallel,
-            duties,
-        });
+        rig.service.experiment = Some(Experiment { duties });
         let (peer, receiver) = rig.add_peer();
         let test = TestAggregate::default();
         let id = test.id;
@@ -4880,7 +4909,12 @@ mod tests {
         assert!(Experiment::changed(&mut rig.service.experiment).await);
         rig.service.refresh_covering_duties();
         rig.service.request_and_announce();
-        assert_eq!(requested_chunks(&receiver).len(), 3);
+        // Vote slot 70 belongs to the first (cap 2) block of epoch 2.
+        assert_eq!(
+            rig.aggregate(id).covering_strategy,
+            Some(wap::Strategy::Parallel2)
+        );
+        assert_eq!(requested_chunks(&receiver).len(), 1);
         assert!(rig.aggregate(id).accelerating());
         assert!(rig.processor.valid_aggregates.lock().is_empty());
         // A different, fully validated proof covers the local input but not the

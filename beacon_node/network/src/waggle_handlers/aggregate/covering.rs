@@ -10,7 +10,6 @@ use std::{
 };
 
 pub(super) struct Experiment<E: EthSpec> {
-    pub strategy: wap::Strategy,
     pub duties: WapDuties<E>,
 }
 
@@ -106,15 +105,18 @@ impl<E: EthSpec> Aggregate<E> {
     pub(super) fn consider_cover(
         &mut self,
         peers: &TopicPeers,
-        strategy: wap::Strategy,
         duties: &[Weak<WapDuty<E>>],
         wall_time: Option<Duration>,
         already_covered: impl FnOnce(&types::AttestationPq<E>) -> bool,
     ) -> bool {
         let now = Instant::now();
         self.expire_cover(now);
-        let (Some(Cover::Verified(assignment)), Header::Held(header), Some(wall_time)) =
-            (&self.cover, &self.header, wall_time)
+        let (
+            Some(strategy),
+            Some(Cover::Verified(assignment)),
+            Header::Held(header),
+            Some(wall_time),
+        ) = (self.covering_strategy, &self.cover, &self.header, wall_time)
         else {
             return false;
         };
@@ -165,7 +167,7 @@ impl<E: EthSpec> Aggregate<E> {
         // every additional signer advertised by this particular remote header.
         let superseded = self.superseded || already_covered(&duty.input);
         let selected = !superseded
-            && strategy == wap::Strategy::Parallel
+            && strategy != wap::Strategy::Baseline
             && !duty.claimed.swap(true, Ordering::Relaxed);
         self.cover = Some(Cover::Eligible {
             duty: Arc::downgrade(&duty),

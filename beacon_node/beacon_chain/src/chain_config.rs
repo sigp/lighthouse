@@ -54,9 +54,6 @@ pub struct ChainConfig {
     /// Extend PQ telemetry with native Waggle request and suppression observations.
     #[serde(default)]
     pub telemetry_wap: bool,
-    /// Optional native scheduling experiment, independent of the export selector.
-    #[serde(default)]
-    pub wap_covering_proof: Option<pq_measurement::wap::Strategy>,
     /// Independently enable consensus-object timing.
     #[serde(default)]
     pub telemetry_cl: bool,
@@ -195,7 +192,6 @@ impl Default for ChainConfig {
             pq_observer_merge_output: None,
             telemetry_events: false,
             telemetry_wap: false,
-            wap_covering_proof: None,
             telemetry_cl: false,
             telemetry_bandwidth: false,
             telemetry_votes: Default::default(),

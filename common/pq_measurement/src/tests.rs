@@ -1170,11 +1170,11 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
             gossipsub: true,
             waggle: Some((Duration::from_millis(250), Duration::from_millis(100))),
             wap: true,
-            covering_proof: Some(crate::wap::Strategy::Parallel),
+            covering_proof: true,
         },
     );
     c.context_data["wap"] = crate::wap::context(true);
-    c.context_data["wap"]["acceleration"] = crate::wap::Strategy::Parallel.context();
+    c.context_data["wap"]["acceleration"] = crate::wap::Strategy::context();
     c.wap_enabled = true;
     c.cl_context_data = Some(crate::cl::context(
         &format!("0x{:064x}", 1),

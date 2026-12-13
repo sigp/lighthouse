@@ -1,30 +1,70 @@
 //! Optional per-duty diagnostics on the native tracker. Never feeds back into scheduling.
 use super::{PIECES, Requests, loss};
 use crate::{Point, Reference};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Shared deterministic assignment. This computation requires no recorder, wall
+/// clock, peer identity, secret seed, or mutable RNG. It can also be replayed by
+/// sorting [1,2,4,8] by (sha256(b"lighthouse/wap/v1" + epoch.to_bytes(8,
+/// "little") + bytes([cap])).digest(), cap) and taking (vote_slot % 32) // 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Strategy {
-    Baseline,
-    Parallel,
+    Baseline = 1,
+    Parallel2 = 2,
+    Parallel4 = 4,
+    Parallel8 = 8,
 }
 
 impl Strategy {
+    pub const ALL: [Self; 4] = [
+        Self::Baseline,
+        Self::Parallel2,
+        Self::Parallel4,
+        Self::Parallel8,
+    ];
+
     pub fn limit(self) -> usize {
-        match self {
-            Self::Baseline => 1,
-            Self::Parallel => 4,
+        self as usize
+    }
+
+    pub fn for_vote_slot(slot: u64) -> Self {
+        let epoch = (slot / 32).to_le_bytes();
+        let mut ranks = Self::ALL.map(|arm| {
+            let score: [u8; 32] = Sha256::new()
+                .chain_update(b"lighthouse/wap/v1")
+                .chain_update(epoch)
+                .chain_update([arm as u8])
+                .finalize()
+                .into();
+            (score, arm)
+        });
+        ranks.sort_unstable_by_key(|&(score, arm)| (score, arm as u8));
+        let [a, b, c, d] = ranks;
+        match slot % 32 {
+            0..=7 => a.1,
+            8..=15 => b.1,
+            16..=23 => c.1,
+            _ => d.1,
         }
     }
 
-    pub(crate) fn context(self) -> Value {
+    fn label(self) -> &'static str {
+        if self == Self::Baseline {
+            "baseline"
+        } else {
+            "parallel"
+        }
+    }
+
+    pub(crate) fn context() -> Value {
         json!({
             "coverage": "observed",
-            "strategies": [self],
-            "description": format!("Fixed BN arm. Duty/both samples. First verified header with matching data, ordered committee and signer superset of a pending prepared input. Tie by scheduled broadcast, position, validator. First tracker per duty may activate parallel at request pass, oldest tracked first on late prep. Cap {} pieces per peer/tracker, one peer/index. Admission before coalescing. Stop at scheduled broadcast, supersession, revocation, final retention or closure. Duty revision pinned at preparation if known.", self.limit()),
+            "strategies": ["baseline", "parallel"],
+            "description": "Vote slot: four 8-slot blocks per 32. Sort per-peer/tracker caps 1,2,4,8 by SHA256(ASCII lighthouse/wap/v1 + LE64(epoch) + U8(cap)), then cap. 1 baseline. Duty/both: verified header matching pending prepared data, ordered committee and signer superset. Tie by due, position, validator. First tracker per duty (oldest on late prep) activates at request pass. Admission before coalescing. End at due, revocation, supersession, final piece or closure. Duty ref pinned at prep if known.",
         })
     }
 }
@@ -33,17 +73,19 @@ static ACCELERATION: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLoc
     metrics::try_create_int_counter_vec(
         "pq_measurement_wap_acceleration_total",
         "Duty-sampled covering-proof observations by assigned arm and capture boundary",
-        &["strategy", "outcome"],
+        &["strategy", "cap", "outcome"],
     )
 });
 
 impl Strategy {
     pub(crate) fn count(self, outcome: &'static str) {
-        let arm = match self {
-            Self::Baseline => "baseline",
-            Self::Parallel => "parallel",
+        let cap = match self {
+            Self::Baseline => "1",
+            Self::Parallel2 => "2",
+            Self::Parallel4 => "4",
+            Self::Parallel8 => "8",
         };
-        metrics::inc_counter_vec(&ACCELERATION, &[arm, outcome]);
+        metrics::inc_counter_vec(&ACCELERATION, &[self.label(), cap, outcome]);
     }
 }
 
@@ -118,7 +160,7 @@ impl Acceleration {
     }
 
     pub fn activate(&mut self, point: Point, snapshot: Snapshot) {
-        if self.strategy == Strategy::Parallel
+        if self.strategy != Strategy::Baseline
             && let Some(episode) = self.episode.as_mut()
             && episode.activated.is_none()
             && episode.ended.is_none()
@@ -181,7 +223,7 @@ impl Acceleration {
         let concurrent = self.first_batch.map(|count| u8::from(count > 0));
         let (eligible, snapshot) = &episode.eligible;
         let mut data = json!({
-            "strategy": self.strategy,
+            "strategy": self.strategy.label(),
             "committee_index": episode.committee,
             "eligible_at": eligible,
             "ended_at": ended,
