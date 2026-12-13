@@ -2167,12 +2167,14 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName>
             blobs: BlobsList<E>,
         }
         let helper = Helper::<E>::deserialize(deserializer).map_err(serde::de::Error::custom)?;
+
         let signed_execution_payload_envelope =
             SignedExecutionPayloadEnvelope::context_deserialize(
                 helper.signed_execution_payload_envelope,
                 context,
             )
             .map_err(serde::de::Error::custom)?;
+
         Ok(Self {
             signed_execution_payload_envelope,
             kzg_proofs: helper.kzg_proofs,
@@ -2185,15 +2187,18 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeContents<E> {
     /// SSZ decode with fork variant passed in explicitly (the envelope is fork-versioned).
     pub fn from_ssz_bytes_for_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, DecodeError> {
         let mut builder = ssz::SszDecoderBuilder::new(bytes);
+
         builder.register_anonymous_variable_length_item()?;
         builder.register_type::<KzgProofs<E>>()?;
         builder.register_type::<BlobsList<E>>()?;
+
         let mut decoder = builder.build()?;
         let signed_execution_payload_envelope = decoder.decode_next_with(|bytes| {
             SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
         })?;
         let kzg_proofs = decoder.decode_next()?;
         let blobs = decoder.decode_next()?;
+
         Ok(Self {
             signed_execution_payload_envelope,
             kzg_proofs,

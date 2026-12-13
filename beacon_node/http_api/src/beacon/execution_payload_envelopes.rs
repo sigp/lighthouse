@@ -63,8 +63,6 @@ fn ensure_gloas_consensus_version(fork_name: ForkName) -> Result<(), Rejection> 
 }
 
 impl<E: EthSpec> SignedEnvelopeSubmission<E> {
-    /// Decodes the body as the envelope type of `fork_name`, from the `Eth-Consensus-Version`
-    /// header.
     fn from_ssz_bytes(
         blob_data_included: bool,
         bytes: &[u8],
@@ -84,8 +82,6 @@ impl<E: EthSpec> SignedEnvelopeSubmission<E> {
         })
     }
 
-    /// Decodes the body as the envelope type of `fork_name`, from the `Eth-Consensus-Version`
-    /// header.
     fn from_json(
         blob_data_included: bool,
         bytes: &[u8],
@@ -249,18 +245,18 @@ pub async fn publish_execution_payload_envelope<T: BeaconChainTypes>(
             let blobs = chain
                 .pending_payload_envelopes
                 .write()
-                .take_blobs(envelope.message.beacon_block_root());
+                .take_blobs(envelope.beacon_block_root());
             (*envelope, blobs.map(|blobs| (blobs, None)))
         }
     };
 
     let slot = envelope.slot();
-    let beacon_block_root = envelope.message.beacon_block_root();
+    let beacon_block_root = envelope.beacon_block_root();
 
     info!(
         %slot,
         %beacon_block_root,
-        builder_index = envelope.message.builder_index(),
+        builder_index = envelope.builder_index(),
         "Publishing signed execution payload envelope to network"
     );
 

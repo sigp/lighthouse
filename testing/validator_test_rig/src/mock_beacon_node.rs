@@ -392,12 +392,14 @@ impl<E: EthSpec> MockBeaconNode<E> {
         .unwrap();
 
         let ssz_bytes = envelope.as_ssz_bytes();
+        let fork_name = envelope.fork_name_unchecked();
 
         self.server
             .mock("GET", Matcher::Regex(path_pattern.to_string()))
             .match_header("accept", "application/octet-stream")
             .with_status(200)
             .with_header("content-type", "application/octet-stream")
+            .with_header("Eth-Consensus-Version", &fork_name.to_string())
             .with_body(ssz_bytes)
             .create()
     }
@@ -601,17 +603,10 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                // The Gloas and Heze envelopes never decode as each other.
                 let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
                     body,
                     ForkName::Gloas,
                 )
-                .or_else(|_| {
-                    SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
-                        body,
-                        ForkName::Heze,
-                    )
-                })
                 .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
                 execution_payload_envelope.lock().unwrap().push(envelope);
                 vec![]
@@ -632,12 +627,6 @@ impl<E: EthSpec> MockBeaconNode<E> {
                         body,
                         ForkName::Gloas,
                     )
-                    .or_else(|_| {
-                        SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes_for_fork(
-                            body,
-                            ForkName::Heze,
-                        )
-                    })
                     .expect(
                         "Failed to deserialize SignedExecutionPayloadEnvelopeContents from SSZ",
                     );

@@ -28,7 +28,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         notify_execution_layer: NotifyExecutionLayer,
     ) -> Result<ExecutionPendingEnvelope<T::EthSpec>, EnvelopeError> {
         let signed_envelope = self.signed_envelope;
-        let envelope = &signed_envelope.message;
+        let envelope = signed_envelope.message();
 
         // Define a future that will verify the execution payload with an execution engine.
         //

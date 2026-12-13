@@ -510,9 +510,9 @@ impl<E: EthSpec> Operation<E> for SignedExecutionPayloadEnvelope<E> {
         false
     }
 
-    fn decode(path: &Path, _: ForkName, spec: &ChainSpec) -> Result<Self, Error> {
+    fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
         ssz_decode_file_with(path, |bytes| {
-            SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes, spec)
+            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
         })
     }
 

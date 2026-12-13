@@ -180,6 +180,17 @@ impl fmt::Display for BeaconNodeHttpClient {
     }
 }
 
+/// Parse the `Eth-Consensus-Version` header of a response.
+fn consensus_version_from_headers(headers: &HeaderMap) -> Result<ForkName, Error> {
+    headers
+        .get(CONSENSUS_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<ForkName>().ok())
+        .ok_or_else(|| {
+            Error::InvalidHeaders("missing or invalid Eth-Consensus-Version header".into())
+        })
+}
+
 impl BeaconNodeHttpClient {
     pub fn new(server: SensitiveUrl, timeouts: Timeouts) -> Self {
         Self {
@@ -3370,7 +3381,6 @@ impl BeaconNodeHttpClient {
         &self,
         slot: Slot,
         beacon_block_root: Hash256,
-        spec: &ChainSpec,
     ) -> Result<ExecutionPayloadEnvelope<E>, Error> {
         let mut path = self.eth_path(V1)?;
 
@@ -3381,17 +3391,19 @@ impl BeaconNodeHttpClient {
             .push(&slot.to_string())
             .push(&beacon_block_root.to_string());
 
-        let opt_response = self
-            .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_validator_block)
-            .await?;
-
-        let response_bytes = opt_response.ok_or(Error::StatusCode(StatusCode::NOT_FOUND))?;
-
-        ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
-            &response_bytes,
-            spec.fork_name_at_slot::<E>(slot),
+        self.get_response_with_response_headers(
+            path,
+            Accept::Ssz,
+            self.timeouts.get_validator_block,
+            |response, headers| async move {
+                let fork_name = consensus_version_from_headers(&headers)?;
+                let bytes = response.bytes().await?;
+                ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&bytes, fork_name)
+                    .map_err(Error::InvalidSsz)
+            },
         )
-        .map_err(Error::InvalidSsz)
+        .await?
+        .ok_or(Error::StatusCode(StatusCode::NOT_FOUND))
     }
 
     /// Path for `v1/beacon/execution_payload_envelopes`
@@ -3622,18 +3634,20 @@ impl BeaconNodeHttpClient {
     pub async fn get_beacon_execution_payload_envelopes_ssz<E: EthSpec>(
         &self,
         block_id: BlockId,
-        spec: &ChainSpec,
     ) -> Result<Option<SignedExecutionPayloadEnvelope<E>>, Error> {
         let path = self.get_beacon_execution_payload_envelopes_path(block_id)?;
-        let opt_response = self
-            .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_beacon_blocks_ssz)
-            .await?;
-        match opt_response {
-            Some(bytes) => SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes, spec)
-                .map(Some)
-                .map_err(Error::InvalidSsz),
-            None => Ok(None),
-        }
+        self.get_response_with_response_headers(
+            path,
+            Accept::Ssz,
+            self.timeouts.get_beacon_blocks_ssz,
+            |response, headers| async move {
+                let fork_name = consensus_version_from_headers(&headers)?;
+                let bytes = response.bytes().await?;
+                SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&bytes, fork_name)
+                    .map_err(Error::InvalidSsz)
+            },
+        )
+        .await
     }
 
     /// `GET v2/validator/blocks/{slot}` in ssz format

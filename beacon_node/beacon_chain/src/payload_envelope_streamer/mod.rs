@@ -295,9 +295,9 @@ fn reconstruct_envelope_from_body<E: EthSpec>(
         block_access_list,
     );
     let (computed_payload_hash, _) = execution_layer::calculate_execution_block_hash(
-        ExecutionPayloadRef::Gloas(envelope.message.payload()),
-        Some(envelope.message.parent_beacon_block_root()),
-        Some(envelope.message.execution_requests()),
+        ExecutionPayloadRef::Gloas(envelope.payload()),
+        Some(envelope.parent_beacon_block_root()),
+        Some(envelope.execution_requests()),
     );
     if expected_payload_hash != computed_payload_hash {
         return Err(Error::ComputedPayloadHashMismatch {

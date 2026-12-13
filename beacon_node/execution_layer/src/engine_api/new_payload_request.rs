@@ -55,7 +55,6 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
         partial_getter(rename = "execution_requests_electra")
     )]
     pub execution_requests: &'block ExecutionRequestsElectra<E>,
-    /// [Modified in Heze:EIP8483] the requests have the type of the envelope's fork.
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsRef<'block, E>,
 }

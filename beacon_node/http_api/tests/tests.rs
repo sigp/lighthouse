@@ -5610,10 +5610,7 @@ impl ApiTester {
         let signing_root = envelope.signing_root(domain);
         let signature = sk.sign(signing_root);
 
-        SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        }
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
     }
 
     fn advance_to_gloas_slot(&self) -> Option<(Slot, Epoch, ForkName)> {
@@ -5687,7 +5684,8 @@ impl ApiTester {
         let (sk, _, mut envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        envelope.payload_mut().gas_limit = envelope.payload().gas_limit.saturating_add(1);
+        let payload = envelope.payload_mut();
+        payload.gas_limit = payload.gas_limit.saturating_add(1);
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -6215,7 +6213,7 @@ impl ApiTester {
         assert!(
             self.chain
                 .store
-                .get_payload_envelope_summary(&block_root)
+                .get_payload_envelope_summary(&block_root, fork_name)
                 .unwrap()
                 .is_some()
         );
@@ -6238,10 +6236,7 @@ impl ApiTester {
 
         let ssz_envelope = self
             .client
-            .get_beacon_execution_payload_envelopes_ssz::<E>(
-                CoreBlockId::Root(block_root),
-                &self.chain.spec,
-            )
+            .get_beacon_execution_payload_envelopes_ssz::<E>(CoreBlockId::Root(block_root))
             .await
             .unwrap()
             .expect("envelope should be returned");
@@ -6387,11 +6382,7 @@ impl ApiTester {
 
             let envelope = self
                 .client
-                .get_validator_execution_payload_envelopes_ssz::<E>(
-                    slot,
-                    block.tree_hash_root(),
-                    &self.chain.spec,
-                )
+                .get_validator_execution_payload_envelopes_ssz::<E>(slot, block.tree_hash_root())
                 .await
                 .unwrap();
 

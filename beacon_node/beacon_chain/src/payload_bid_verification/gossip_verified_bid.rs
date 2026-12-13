@@ -19,7 +19,7 @@ use state_processing::signature_sets::{
 };
 use tracing::debug;
 use types::{
-    BeaconState, Builder, ChainSpec, EthSpec, ExecutionPayloadBid, ExecutionRequestsRef,
+    BeaconState, Builder, BuilderExitRequest, ChainSpec, EthSpec, ExecutionPayloadBid,
     SignedExecutionPayloadBid, SignedProposerPreferences, Slot,
     consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
@@ -236,8 +236,11 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
 
     let builder = head_state.get_builder(bid.builder_index)?;
     // Only the execution requests are needed, and the summary survives payload body pruning.
+    let parent_fork = store
+        .get_chain_spec()
+        .fork_name_at_slot::<T::EthSpec>(parent_block.slot);
     let parent_summary = store
-        .get_payload_envelope_summary(&bid.parent_block_root)
+        .get_payload_envelope_summary(&bid.parent_block_root, parent_fork)
         .map_err(|e| {
             PayloadBidError::InternalError(format!("failed to load parent payload summary: {e:?}"))
         })?
@@ -247,23 +250,17 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
 
     Ok(builder_exit_requested(
         builder,
-        parent_summary.execution_requests(),
+        parent_summary.execution_requests().builder_exits()?,
     ))
 }
 
-pub(crate) fn builder_exit_requested<E: EthSpec>(
+pub(crate) fn builder_exit_requested(
     builder: &Builder,
-    execution_requests: ExecutionRequestsRef<'_, E>,
+    builder_exits: &[BuilderExitRequest],
 ) -> bool {
-    // Post-Gloas requests always have builder exits.
-    execution_requests
-        .builder_exits()
-        .is_ok_and(|builder_exits| {
-            builder_exits.iter().any(|request| {
-                request.pubkey == builder.pubkey
-                    && request.source_address == builder.execution_address
-            })
-        })
+    builder_exits.iter().any(|request| {
+        request.pubkey == builder.pubkey && request.source_address == builder.execution_address
+    })
 }
 
 /// Checks if `bid` is compatible with the head branch

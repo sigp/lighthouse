@@ -3,8 +3,8 @@ use crate::per_block_processing::compute_timestamp_at_slot;
 use safe_arith::ArithError;
 use tree_hash::TreeHash;
 use types::{
-    BeaconState, BeaconStateError, BuilderIndex, ChainSpec, EthSpec, ExecutionBlockHash, ForkName,
-    Hash256, SignedExecutionPayloadEnvelope, Slot,
+    BeaconState, BeaconStateError, BuilderIndex, ChainSpec, EthSpec, ExecutionBlockHash, Hash256,
+    SignedExecutionPayloadEnvelope, Slot,
 };
 
 macro_rules! envelope_verify {
@@ -31,11 +31,6 @@ pub enum EnvelopeProcessingError {
     ParentBeaconBlockRootMismatch {
         envelope: Hash256,
         state: Hash256,
-    },
-    /// The envelope's type is not the one for the fork of the state.
-    IncorrectEnvelopeVariant {
-        envelope: ForkName,
-        state: ForkName,
     },
     /// Envelope doesn't match latest beacon block slot
     SlotMismatch {
@@ -118,17 +113,8 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
         return Err(EnvelopeProcessingError::BadSignature);
     }
 
-    let envelope = &signed_envelope.message;
+    let envelope = signed_envelope.message();
     let payload = envelope.payload();
-
-    // [Modified in Heze:EIP8483] the envelope type follows the fork of its slot.
-    envelope_verify!(
-        envelope.fork_name_unchecked() == state.fork_name_unchecked(),
-        EnvelopeProcessingError::IncorrectEnvelopeVariant {
-            envelope: envelope.fork_name_unchecked(),
-            state: state.fork_name_unchecked(),
-        }
-    );
 
     // Verify consistency with the beacon block.
     // Use a copy of the header with state_root filled in, matching the spec's approach.
@@ -286,7 +272,7 @@ mod tests {
         let mut envelope = envelope.unwrap();
 
         // Manually modify the beacon_block_root to make it invalid.
-        *envelope.message.beacon_block_root_mut() = Hash256::zero();
+        *envelope.message_mut().beacon_block_root_mut() = Hash256::zero();
 
         let block_state_root = block.state_root();
 
@@ -320,7 +306,7 @@ mod tests {
         let mut envelope = envelope.unwrap();
 
         // Manually modify the parent beacon_block_root to make it invalid.
-        *envelope.message.parent_beacon_block_root_mut() = Hash256::zero();
+        *envelope.message_mut().parent_beacon_block_root_mut() = Hash256::zero();
 
         let block_state_root = block.state_root();
 

@@ -248,7 +248,6 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
         partial_getter(rename = "parent_execution_requests_gloas")
     )]
     pub parent_execution_requests: ExecutionRequestsGloas<E>,
-    // [Modified in Heze:EIP8483]
     #[superstruct(only(Heze), partial_getter(rename = "parent_execution_requests_heze"))]
     pub parent_execution_requests: ExecutionRequestsHeze<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze))]
@@ -273,13 +272,6 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBody<E, Payload> {
         self.to_ref().deposits()
     }
 
-    /// The parent block's execution requests, present from Gloas onwards.
-    pub fn parent_execution_requests(
-        &self,
-    ) -> Result<ExecutionRequestsRef<'_, E>, BeaconStateError> {
-        self.to_ref().parent_execution_requests()
-    }
-
     pub fn voluntary_exits(&self) -> ListRef<'_, SignedVoluntaryExit, E::MaxVoluntaryExits> {
         self.to_ref().voluntary_exits()
     }
@@ -297,6 +289,12 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBody<E, Payload> {
     pub fn fork_name(&self) -> ForkName {
         self.to_ref().fork_name()
     }
+
+    pub fn parent_execution_requests(
+        &self,
+    ) -> Result<ExecutionRequestsRef<'_, E>, BeaconStateError> {
+        self.to_ref().parent_execution_requests()
+    }
 }
 
 impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, Payload> {
@@ -310,6 +308,22 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             Self::Fulu(body) => Ok(Payload::Ref::from(&body.execution_payload)),
             Self::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    pub fn parent_execution_requests(
+        &self,
+    ) -> Result<ExecutionRequestsRef<'a, E>, BeaconStateError> {
+        match self {
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+            Self::Gloas(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
+            Self::Heze(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
         }
     }
 
@@ -517,23 +531,6 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
     /// This is a slice because the list's limit differs by fork: it is `MaxDeposits` pre-Gloas
     /// and zero from Gloas onwards. [Modified in Heze:EIP8015] the field is removed, so a Heze body
     /// has no deposits.
-    /// The parent block's execution requests, present from Gloas onwards.
-    pub fn parent_execution_requests(
-        &self,
-    ) -> Result<ExecutionRequestsRef<'a, E>, BeaconStateError> {
-        match self {
-            Self::Gloas(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
-            Self::Heze(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
-            Self::Base(_)
-            | Self::Altair(_)
-            | Self::Bellatrix(_)
-            | Self::Capella(_)
-            | Self::Deneb(_)
-            | Self::Electra(_)
-            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
-        }
-    }
-
     pub fn deposits(&self) -> &'a [Deposit] {
         match self {
             Self::Base(body) => &body.deposits[..],

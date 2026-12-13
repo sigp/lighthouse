@@ -33,10 +33,10 @@ pub type BuilderExitRequests<E> =
 
 /// EIP-7685 execution requests.
 ///
-/// The `Electra` variant is used from Electra through Fulu. The `Gloas` variant uses progressive
-/// lists (EIP-7688) with decoder limits, except for deposit requests which are unbounded. The
-/// builder request lists are new in Gloas (EIP-8282). The PQ registration request lists are new in
-/// Heze (EIP-8483).
+/// The `Electra` variant is used from Electra through Fulu. The `Gloas` and `Heze` variants use
+/// progressive lists (EIP-7688) with decoder limits, except for deposit requests which are
+/// unbounded. The builder request lists are new in Gloas (EIP-8282). The PQ registration request
+/// lists are new in Heze (EIP-8483).
 #[superstruct(
     variants(Electra, Gloas, Heze),
     variant_attributes(
@@ -70,7 +70,10 @@ pub type BuilderExitRequests<E> =
             active_fields(1, 1, 1, 1, 1, 1, 1)
         ))
     ),
-    ref_attributes(derive(Debug, PartialEq)),
+    ref_attributes(
+        derive(Debug, PartialEq, TreeHash),
+        tree_hash(enum_behaviour = "transparent")
+    ),
     cast_error(
         ty = "BeaconStateError",
         expr = "BeaconStateError::IncorrectStateVariant"
@@ -190,34 +193,6 @@ fn execution_requests_hash(requests_list: &[Bytes]) -> Hash256 {
 }
 
 impl<E: EthSpec> ExecutionRequests<E> {
-    /// Empty requests in the type used by `fork_name`, or `None` before Electra.
-    pub fn default_for_fork(fork_name: ForkName) -> Option<Self> {
-        if fork_name.heze_enabled() {
-            Some(Self::Heze(ExecutionRequestsHeze::default()))
-        } else if fork_name.gloas_enabled() {
-            Some(Self::Gloas(ExecutionRequestsGloas::default()))
-        } else if fork_name.electra_enabled() {
-            Some(Self::Electra(ExecutionRequestsElectra::default()))
-        } else {
-            None
-        }
-    }
-
-    /// The requests in the type used by blocks of `fork_name`, for a block building on a parent
-    /// with these requests.
-    ///
-    /// [New in Heze:EIP8483] Requests from a pre-fork Gloas parent are converted to the Heze type
-    /// with empty PQ registration lists. Returns `None` if the requests can't be carried in that
-    /// fork's type.
-    pub fn into_fork(self, fork_name: ForkName) -> Option<Self> {
-        match self {
-            Self::Gloas(requests) if fork_name.heze_enabled() => Some(Self::Heze(requests.into())),
-            Self::Gloas(requests) if fork_name == ForkName::Gloas => Some(Self::Gloas(requests)),
-            Self::Heze(requests) if fork_name.heze_enabled() => Some(Self::Heze(requests)),
-            Self::Electra(_) | Self::Gloas(_) | Self::Heze(_) => None,
-        }
-    }
-
     /// Returns the encoding according to EIP-7685 to send to the execution layer over the engine
     /// api.
     pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
@@ -235,15 +210,6 @@ impl<E: EthSpec> ExecutionRequests<E> {
 }
 
 impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
-    /// The hash tree root of the variant's container.
-    pub fn tree_hash_root(&self) -> Hash256 {
-        match self {
-            Self::Electra(requests) => tree_hash::TreeHash::tree_hash_root(*requests),
-            Self::Gloas(requests) => tree_hash::TreeHash::tree_hash_root(*requests),
-            Self::Heze(requests) => tree_hash::TreeHash::tree_hash_root(*requests),
-        }
-    }
-
     /// Returns the encoding according to EIP-7685 to send to the execution layer over the engine
     /// api.
     pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
@@ -363,45 +329,6 @@ impl<E: EthSpec> ExecutionRequestsHeze<E> {
     }
 }
 
-/// [New in Heze:EIP8483] A pre-fork parent's requests in the Heze type, with no PQ registration
-/// requests. Used by the proposer when building on a full parent from before the fork.
-impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
-    fn from(requests: ExecutionRequestsGloas<E>) -> Self {
-        let ExecutionRequestsGloas {
-            deposits,
-            withdrawals,
-            consolidations,
-            builder_deposits,
-            builder_exits,
-        } = requests;
-        Self {
-            deposits,
-            withdrawals,
-            consolidations,
-            builder_deposits,
-            builder_exits,
-            validator_pq_registrations: <_>::default(),
-            builder_pq_registrations: <_>::default(),
-        }
-    }
-}
-
-impl<E: EthSpec> ExecutionRequestsHeze<E> {
-    /// The requests in the Gloas type, dropping the PQ registration requests.
-    ///
-    /// [New in Heze:EIP8483] Used to verify the requests of a full parent from before the fork
-    /// against its bid, which commits to the Gloas type.
-    pub fn to_gloas(&self) -> ExecutionRequestsGloas<E> {
-        ExecutionRequestsGloas {
-            deposits: self.deposits.clone(),
-            withdrawals: self.withdrawals.clone(),
-            consolidations: self.consolidations.clone(),
-            builder_deposits: self.builder_deposits.clone(),
-            builder_exits: self.builder_exits.clone(),
-        }
-    }
-}
-
 impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloas<E> {
     type Error = ssz_types::Error;
 
@@ -415,6 +342,22 @@ impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloa
             builder_deposits: ProgressiveVariableList::default(),
             builder_exits: ProgressiveVariableList::default(),
         })
+    }
+}
+
+impl<E: EthSpec> From<&ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
+    /// Re-type the Gloas requests as the Heze variant.
+    /// The Heze-only PQ registration request lists start empty.
+    fn from(requests: &ExecutionRequestsGloas<E>) -> Self {
+        Self {
+            deposits: requests.deposits.clone(),
+            withdrawals: requests.withdrawals.clone(),
+            consolidations: requests.consolidations.clone(),
+            builder_deposits: requests.builder_deposits.clone(),
+            builder_exits: requests.builder_exits.clone(),
+            validator_pq_registrations: ProgressiveVariableList::default(),
+            builder_pq_registrations: ProgressiveVariableList::default(),
+        }
     }
 }
 

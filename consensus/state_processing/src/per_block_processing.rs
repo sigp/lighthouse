@@ -577,9 +577,11 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     if bid_parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
         let is_empty = match requests {
+            ExecutionRequestsRef::Electra(_) => {
+                return Err(BeaconStateError::IncorrectStateVariant.into());
+            }
             ExecutionRequestsRef::Gloas(requests) => *requests == ExecutionRequestsGloas::default(),
             ExecutionRequestsRef::Heze(requests) => *requests == ExecutionRequestsHeze::default(),
-            ExecutionRequestsRef::Electra(_) => false,
         };
         block_verify!(
             is_empty,
@@ -588,24 +590,29 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         return Ok(());
     }
 
-    // [New in Heze:EIP8483] A full parent from before the fork commits to the Gloas
-    // `ExecutionRequests` type, which cannot carry PQ registration requests.
-    let parent_is_pre_heze = spec.heze_fork_epoch.is_none_or(|heze_fork_epoch| {
-        parent_bid.slot.epoch(E::slots_per_epoch()) < heze_fork_epoch
-    });
     let requests_root = match requests {
-        ExecutionRequestsRef::Heze(requests) if parent_is_pre_heze => {
+        // [New in Heze:EIP8483]
+        ExecutionRequestsRef::Heze(requests)
+            if !spec.fork_name_at_slot::<E>(parent_bid.slot).heze_enabled() =>
+        {
+            // Parent was FULL before the fork -- its bid commits to the Gloas type
             block_verify!(
                 requests.validator_pq_registrations.is_empty()
                     && requests.builder_pq_registrations.is_empty(),
-                BlockProcessingError::PqRegistrationRequestsFromPreForkParent
+                BlockProcessingError::PreForkParentPqRegistrationRequests
             );
-            requests.to_gloas().tree_hash_root()
+            ExecutionRequestsGloas::<E> {
+                deposits: requests.deposits.clone(),
+                withdrawals: requests.withdrawals.clone(),
+                consolidations: requests.consolidations.clone(),
+                builder_deposits: requests.builder_deposits.clone(),
+                builder_exits: requests.builder_exits.clone(),
+            }
+            .tree_hash_root()
         }
-        requests => requests.tree_hash_root(),
+        _ => requests.tree_hash_root(),
     };
 
-    // [Modified in Heze:EIP8483]
     // Parent was FULL -- verify the bid commitment and apply the payload
     block_verify!(
         requests_root == parent_bid.execution_requests_root,

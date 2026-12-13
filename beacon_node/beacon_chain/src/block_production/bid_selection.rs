@@ -42,7 +42,6 @@ fn gwei_to_wei(gwei: u64) -> Uint256 {
 /// inspects them.
 pub struct ExecutionPayloadData<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
-    /// The requests in the type of the payload's fork.
     pub execution_requests: ExecutionRequests<E>,
     pub builder_index: u64,
     pub slot: Slot,
@@ -272,7 +271,7 @@ mod tests {
     use super::*;
     use bls::Signature;
     use ssz_types::VariableList;
-    use types::{ExecutionPayloadBid, SignedExecutionPayloadBid, Spec};
+    use types::{ExecutionPayloadBid, ExecutionRequestsGloas, SignedExecutionPayloadBid, Spec};
 
     type TestSpec = Spec;
 
@@ -356,7 +355,7 @@ mod tests {
             },
             ExecutionPayloadData {
                 payload: ExecutionPayloadGloas::default(),
-                execution_requests: ExecutionRequests::Gloas(Default::default()),
+                execution_requests: ExecutionRequests::Gloas(ExecutionRequestsGloas::default()),
                 builder_index: LOCAL_BUILDER,
                 slot: Slot::new(0),
                 blobs_and_proofs: (VariableList::empty(), VariableList::empty()),

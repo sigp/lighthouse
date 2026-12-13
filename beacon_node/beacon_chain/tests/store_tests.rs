@@ -2238,7 +2238,7 @@ async fn heze_block_production_across_boundary() {
     assert!(
         harness
             .chain
-            .get_payload_envelope(&head_block_root)
+            .get_payload_envelope(&head_block_root, head_block.fork_name_unchecked())
             .unwrap()
             .is_some(),
         "the Heze block's execution payload envelope should be stored"
@@ -2907,11 +2907,7 @@ async fn gloas_payload_database_invariants() {
         let (child_contents, child_envelope, child_state) = rig
             .make_block_with_envelope_on(state, child_slot, PayloadStatus::Empty)
             .await;
-        assert!(
-            !child_contents
-                .0
-                .is_parent_block_full(envelope.message.payload().block_hash)
-        );
+        assert!(!child_contents.0.is_parent_block_full(envelope.block_hash()));
         let child_root = child_contents.0.canonical_root();
         let child_state_root = child_contents.0.state_root();
         rig.process_block(child_slot, child_root, child_contents)
@@ -3177,16 +3173,17 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
     assert_eq!(canonical_state.finalized_checkpoint().epoch, Epoch::new(0));
 
     // Every block on every branch has a complete envelope prior to finalization.
-    for block_hash in common_blocks
-        .values()
-        .chain(canonical_branch_blocks.values())
-        .chain(fork_one_blocks.values())
-        .chain(fork_two_blocks.values())
+    for (&slot, block_hash) in common_blocks
+        .iter()
+        .chain(canonical_branch_blocks.iter())
+        .chain(fork_one_blocks.iter())
+        .chain(fork_two_blocks.iter())
     {
         let block_root = (*block_hash).into();
+        let fork_name = rig.spec.fork_name_at_slot::<E>(slot);
         assert!(
             store
-                .get_payload_envelope_summary(&block_root)
+                .get_payload_envelope_summary(&block_root, fork_name)
                 .unwrap()
                 .is_some(),
             "summary for pre-finalization block {block_root:?} should exist"
@@ -3221,10 +3218,11 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
         }
 
         let block_root = (*block_hash).into();
+        let fork_name = rig.spec.fork_name_at_slot::<E>(slot);
         assert!(rig.block_exists(*block_hash));
         assert!(
             store
-                .get_payload_envelope_summary(&block_root)
+                .get_payload_envelope_summary(&block_root, fork_name)
                 .unwrap()
                 .is_some(),
             "summary for finalized canonical block {block_root:?} should be retained"
@@ -3235,7 +3233,7 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
         );
         assert!(
             store
-                .get_signed_payload_envelope(&block_root)
+                .get_signed_payload_envelope(&block_root, fork_name)
                 .unwrap()
                 .is_none()
         );
@@ -3258,12 +3256,13 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
     );
 
     // Abandoned branches are removed completely, including their summaries and payload bodies.
-    for block_hash in fork_one_blocks.values().chain(fork_two_blocks.values()) {
+    for (&slot, block_hash) in fork_one_blocks.iter().chain(fork_two_blocks.iter()) {
         let block_root = (*block_hash).into();
+        let fork_name = rig.spec.fork_name_at_slot::<E>(slot);
         assert!(!rig.block_exists(*block_hash));
         assert!(
             store
-                .get_payload_envelope_summary(&block_root)
+                .get_payload_envelope_summary(&block_root, fork_name)
                 .unwrap()
                 .is_none(),
             "summary for abandoned block {block_root:?} should be pruned"
@@ -3271,7 +3270,7 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
         assert!(store.get_payload_body(&block_root).unwrap().is_none());
         assert!(
             store
-                .get_signed_payload_envelope(&block_root)
+                .get_signed_payload_envelope(&block_root, fork_name)
                 .unwrap()
                 .is_none()
         );
@@ -4645,7 +4644,7 @@ async fn weak_subjectivity_sync_test(
     if let Some(envelope) = harness
         .chain
         .store
-        .get_signed_payload_envelope(&wss_block.canonical_root())
+        .get_signed_payload_envelope(&wss_block.canonical_root(), wss_block.fork_name_unchecked())
         .unwrap_or(None)
     {
         beacon_chain
@@ -4701,7 +4700,7 @@ async fn weak_subjectivity_sync_test(
     if let Some(envelope) = harness
         .chain
         .store
-        .get_signed_payload_envelope(&wss_block_root)
+        .get_signed_payload_envelope(&wss_block_root, wss_block.fork_name_unchecked())
         .unwrap()
     {
         beacon_chain
@@ -6163,26 +6162,28 @@ async fn payload_envelope_storage_body_encoding() {
             ..Default::default()
         },
     ] {
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
                 beacon_block_root: block_root,
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
-            }),
+            },
             signature: Signature::empty(),
-        };
+        });
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         assert_eq!(
             store
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            Some(ExecutionPayloadBody::from(envelope.message.payload()).as_ssz_bytes())
+            Some(ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
-            store.get_signed_payload_envelope(&block_root).unwrap(),
+            store
+                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
+                .unwrap(),
             Some(envelope)
         );
     }
@@ -6197,8 +6198,8 @@ async fn payload_envelope_schema_v31_migration() {
         ForkName::Gloas.make_genesis_spec(E::default_spec()),
     );
     let block_root = Hash256::repeat_byte(0x11);
-    let envelope = SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+    let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash: ExecutionBlockHash::repeat_byte(0x22),
                 ..Default::default()
@@ -6207,9 +6208,9 @@ async fn payload_envelope_schema_v31_migration() {
             builder_index: 42,
             beacon_block_root: block_root,
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
-        }),
+        },
         signature: Signature::empty(),
-    };
+    });
 
     // Write the v30 full-envelope representation directly into `PayloadEnvelope`.
     store
@@ -6225,12 +6226,14 @@ async fn payload_envelope_schema_v31_migration() {
         .expect("schema upgrade to v31 should succeed");
     assert!(
         store
-            .get_payload_envelope_summary(&block_root)
+            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
             .unwrap()
             .is_some()
     );
     assert_eq!(
-        store.get_signed_payload_envelope(&block_root).unwrap(),
+        store
+            .get_signed_payload_envelope(&block_root, ForkName::Gloas)
+            .unwrap(),
         Some(envelope.clone())
     );
 
@@ -6238,12 +6241,14 @@ async fn payload_envelope_schema_v31_migration() {
         .expect_err("schema downgrade after Gloas should fail");
     assert!(
         store
-            .get_payload_envelope_summary(&block_root)
+            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
             .unwrap()
             .is_some()
     );
     assert_eq!(
-        store.get_signed_payload_envelope(&block_root).unwrap(),
+        store
+            .get_signed_payload_envelope(&block_root, ForkName::Gloas)
+            .unwrap(),
         Some(envelope)
     );
 }
@@ -6300,7 +6305,7 @@ async fn payload_envelope_schema_v31_migration_discards_finalized_empty_envelope
             assert_eq!(
                 child_contents
                     .0
-                    .is_parent_block_full(parent_envelope.message.payload().block_hash),
+                    .is_parent_block_full(parent_envelope.block_hash()),
                 parent_payload_status == PayloadStatus::Full
             );
             rig.process_block(child_slot, child_root, child_contents)
@@ -6379,32 +6384,34 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
-    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
-            payload: ExecutionPayloadGloas {
-                slot_number: Slot::new(slot),
-                block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
-                transactions: ProgressiveTransactions::<E>::new(vec![
-                    ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
-                    ProgressiveVariableList::new(vec![0x03]).unwrap(),
-                ])
-                .unwrap(),
-                withdrawals: ProgressiveWithdrawals::<E>::new(vec![Withdrawal {
-                    index: 1,
-                    validator_index: 2,
-                    address: Address::repeat_byte(0x44),
-                    amount: 3,
-                }])
-                .unwrap(),
-                block_access_list: BlockAccessList::new(vec![0x05, 0x06, 0x07]).unwrap(),
-                ..Default::default()
+    let envelopes = [0, 7, 8, 9].map(|slot| {
+        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
+                payload: ExecutionPayloadGloas {
+                    slot_number: Slot::new(slot),
+                    block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
+                    transactions: ProgressiveTransactions::<E>::new(vec![
+                        ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
+                        ProgressiveVariableList::new(vec![0x03]).unwrap(),
+                    ])
+                    .unwrap(),
+                    withdrawals: ProgressiveWithdrawals::<E>::new(vec![Withdrawal {
+                        index: 1,
+                        validator_index: 2,
+                        address: Address::repeat_byte(0x44),
+                        amount: 3,
+                    }])
+                    .unwrap(),
+                    block_access_list: BlockAccessList::new(vec![0x05, 0x06, 0x07]).unwrap(),
+                    ..Default::default()
+                },
+                execution_requests: Default::default(),
+                builder_index: 42,
+                beacon_block_root: Hash256::from_low_u64_be(slot + 1),
+                parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
-            execution_requests: Default::default(),
-            builder_index: 42,
-            beacon_block_root: Hash256::from_low_u64_be(slot + 1),
-            parent_beacon_block_root: Hash256::repeat_byte(0x33),
-        }),
-        signature: Signature::empty(),
+            signature: Signature::empty(),
+        })
     });
 
     for envelope in &envelopes {
@@ -6412,7 +6419,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             .hot_db
             .put_bytes(
                 DBColumn::PayloadBody,
-                envelope.message.beacon_block_root().as_slice(),
+                envelope.beacon_block_root().as_slice(),
                 &envelope.as_ssz_bytes(),
             )
             .unwrap();
@@ -6422,9 +6429,9 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
         .expect("schema upgrade to v31 should succeed");
 
     for envelope in envelopes {
-        let block_root = envelope.message.beacon_block_root();
+        let block_root = envelope.beacon_block_root();
         let summary = store
-            .get_payload_envelope_summary(&block_root)
+            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
             .unwrap()
             .expect("every migrated envelope should retain its summary");
         assert_eq!(
@@ -6437,8 +6444,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            retain_body
-                .then(|| ExecutionPayloadBody::from(envelope.message.payload()).as_ssz_bytes())
+            retain_body.then(|| ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store
@@ -6450,7 +6456,9 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             envelope.slot()
         );
         assert_eq!(
-            store.get_signed_payload_envelope(&block_root).unwrap(),
+            store
+                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
+                .unwrap(),
             retain_body.then_some(envelope)
         );
     }
@@ -7929,14 +7937,14 @@ async fn test_gloas_block_and_envelope_storage_generic(
     // Verify block storage.
     for (i, block_root) in block_roots.iter().enumerate() {
         // Block can be loaded.
-        assert!(
-            store.get_blinded_block(block_root).unwrap().is_some(),
-            "block at slot {} should be in DB",
-            i + 1
-        );
+        let block = store.get_blinded_block(block_root).unwrap();
+        assert!(block.is_some(), "block at slot {} should be in DB", i + 1);
 
         // Envelope can be loaded.
-        let loaded_envelope = store.get_signed_payload_envelope(block_root).unwrap();
+        let fork_name = block.unwrap().fork_name_unchecked();
+        let loaded_envelope = store
+            .get_signed_payload_envelope(block_root, fork_name)
+            .unwrap();
         assert!(
             loaded_envelope.is_some(),
             "envelope at slot {} should be in DB",
