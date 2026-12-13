@@ -204,15 +204,13 @@ impl<E: EthSpec> Aggregate<E> {
         if superseded {
             self.end_cover(wap::End::Superseded, peers);
         }
-        if selected && strategy.hedged() {
+        if selected {
             self.hedges
                 .get_or_insert_with(Default::default)
-                .start(deadline, strategy);
+                .start(now, deadline, strategy);
+            self.requests_pending = true;
         } else {
             self.hedges = None;
-        }
-        if selected {
-            self.requests_pending = true;
         }
         selected
     }

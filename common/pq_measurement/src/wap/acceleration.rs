@@ -6,46 +6,52 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
+const STRATEGY_LABEL: &str = "hedged";
+
 /// Shared deterministic assignment. This computation requires no recorder, wall
 /// clock, peer identity, secret seed, or mutable RNG. It can also be replayed by
 /// sorting [1,2,4,8] by (sha256(b"lighthouse/wap/v1" + epoch.to_bytes(8,
 /// "little") + bytes([key])).digest(), key) and taking (vote_slot % 32) // 8.
-/// The keys retain the previous permutation. They no longer encode the cap.
+/// The keys retain the previous permutation and identify arms A, B, C and D.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Strategy {
-    Parallel8 = 1,
-    Parallel16 = 2,
-    Hedged16Budget8 = 4,
-    Hedged16Budget32 = 8,
+    Hedged8Window150 = 1,
+    Hedged8Window250 = 2,
+    Hedged16Window250 = 4,
+    Hedged16Window250Budget64 = 8,
 }
 
 impl Strategy {
     pub const ALL: [Self; 4] = [
-        Self::Parallel8,
-        Self::Parallel16,
-        Self::Hedged16Budget8,
-        Self::Hedged16Budget32,
+        Self::Hedged8Window150,
+        Self::Hedged8Window250,
+        Self::Hedged16Window250,
+        Self::Hedged16Window250Budget64,
     ];
 
     pub fn limit(self) -> usize {
         match self {
-            Self::Parallel8 => 8,
-            Self::Parallel16 | Self::Hedged16Budget8 | Self::Hedged16Budget32 => 16,
+            Self::Hedged8Window150 | Self::Hedged8Window250 => 8,
+            Self::Hedged16Window250 | Self::Hedged16Window250Budget64 => 16,
         }
     }
 
     /// Lifetime alternate piece admissions per selected covering proof.
     pub fn hedge_budget(self) -> usize {
         match self {
-            Self::Parallel8 | Self::Parallel16 => 0,
-            Self::Hedged16Budget8 => 8,
-            Self::Hedged16Budget32 => 32,
+            Self::Hedged8Window150 | Self::Hedged8Window250 | Self::Hedged16Window250 => 32,
+            Self::Hedged16Window250Budget64 => 64,
         }
     }
 
-    pub fn hedged(self) -> bool {
-        self.hedge_budget() != 0
+    pub fn hedge_window_ms(self) -> u64 {
+        match self {
+            Self::Hedged8Window150 => 150,
+            Self::Hedged8Window250 | Self::Hedged16Window250 | Self::Hedged16Window250Budget64 => {
+                250
+            }
+        }
     }
 
     pub fn for_vote_slot(slot: u64) -> Self {
@@ -69,25 +75,31 @@ impl Strategy {
         }
     }
 
-    /// The two hedged arms have the same wire strategy and peer cap. Always
-    /// identify assignment from the vote slot, even if no alternate was used.
+    /// Recover the arm from the vote slot, including observations without
+    /// activation or a duty reference. The attachment carries the peer cap.
     pub(crate) fn for_attachment(data: &Value) -> Option<Self> {
         let observation = data.get("wap_acceleration")?;
         let arm = Self::for_vote_slot(data.get("message")?.get("slot")?.as_u64()?);
-        (observation["strategy"] == arm.label()
+        (observation["strategy"] == STRATEGY_LABEL
             && observation["max_outstanding_per_peer"] == arm.limit())
         .then_some(arm)
     }
 
-    fn label(self) -> &'static str {
-        if self.hedged() { "hedged" } else { "parallel" }
-    }
-
     pub(crate) fn context() -> Value {
+        let settings = Self::ALL
+            .map(|arm| {
+                format!(
+                    "{}/{}/{}",
+                    arm.limit(),
+                    arm.hedge_budget(),
+                    arm.hedge_window_ms()
+                )
+            })
+            .join(",");
         json!({
             "coverage": "observed",
-            "strategies": ["parallel", "hedged"],
-            "description": "Vote slot s. Keys 1,2,4,8 = peer cap/hedges per proof 8/0,16/0,16/8,16/32. Sort by SHA256(ASCII lighthouse/wap/v1 + LE64(s//32) + U8(key)), then key. Zero-based index (s%32)//8. One alternate/piece in last 150ms. Duty/both: verified header covers pending data, committee, signers. Tie by due, position, validator. First tracker activates at request pass. Count pre-coalescing. End at due, revoke, supersede, last piece or close. Duty ref if known.",
+            "strategies": [STRATEGY_LABEL],
+            "description": format!("Vote slot s. A/B/C/D keys 1/2/4/8, peer cap/proof budget/window ms {settings}. Rank SHA256(ASCII lighthouse/wap/v1+LE64(s//32)+U8(key)), then key. Use (s%32)//8. Hedge after primary flush until scheduled publication, one/piece. Duty/both observes verified duty cover claims. Tie by due, position, validator. First tracker activates at request pass. Count pre-coalescing. End at due, revoke, supersede, final piece or close. Duty ref if known."),
         })
     }
 }
@@ -96,19 +108,28 @@ static ACCELERATION: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLoc
     metrics::try_create_int_counter_vec(
         "pq_measurement_wap_acceleration_total",
         "Duty-sampled covering-proof observations by assigned arm and capture boundary",
-        &["strategy", "cap", "overlap_budget", "outcome"],
+        &[
+            "strategy",
+            "cap",
+            "overlap_budget",
+            "hedge_window_ms",
+            "outcome",
+        ],
     )
 });
 
 impl Strategy {
     pub(crate) fn count(self, outcome: &'static str) {
-        let cap = if self.limit() == 8 { "8" } else { "16" };
-        let budget = match self {
-            Self::Parallel8 | Self::Parallel16 => "0",
-            Self::Hedged16Budget8 => "8",
-            Self::Hedged16Budget32 => "32",
+        let (cap, budget, window) = match self {
+            Self::Hedged8Window150 => ("8", "32", "150"),
+            Self::Hedged8Window250 => ("8", "32", "250"),
+            Self::Hedged16Window250 => ("16", "32", "250"),
+            Self::Hedged16Window250Budget64 => ("16", "64", "250"),
         };
-        metrics::inc_counter_vec(&ACCELERATION, &[self.label(), cap, budget, outcome]);
+        metrics::inc_counter_vec(
+            &ACCELERATION,
+            &[STRATEGY_LABEL, cap, budget, window, outcome],
+        );
     }
 }
 
@@ -258,7 +279,7 @@ impl Acceleration {
         });
         let (eligible, snapshot) = &episode.eligible;
         let mut data = json!({
-            "strategy": self.strategy.label(),
+            "strategy": STRATEGY_LABEL,
             "committee_index": episode.committee,
             "eligible_at": eligible,
             "ended_at": ended,
@@ -326,38 +347,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hedged_assignment_and_counters_are_distinct_even_with_zero_admissions() {
+    fn hedged_assignment_and_counters_are_distinct_before_activation() {
         let context = Strategy::context();
         let description = context["description"].as_str().unwrap();
-        assert!(description.contains("8/0,16/0,16/8,16/32"));
-        assert!(description.contains("150ms"));
+        assert_eq!(context["strategies"], json!(["hedged"]));
+        assert!(description.contains("A/B/C/D keys 1/2/4/8"));
+        assert!(description.contains("8/32/150,8/32/250,16/32/250,16/64/250"));
         assert!(description.contains("(s%32)//8"));
-        for (slot, expected) in [
-            (8, Strategy::Hedged16Budget8),
-            (24, Strategy::Hedged16Budget32),
-        ] {
+        let counters = [
+            (16, Strategy::Hedged8Window150, "8", "32", "150"),
+            (0, Strategy::Hedged8Window250, "8", "32", "250"),
+            (8, Strategy::Hedged16Window250, "16", "32", "250"),
+            (24, Strategy::Hedged16Window250Budget64, "16", "64", "250"),
+        ]
+        .map(|(slot, expected, cap, budget, window)| {
             let record = json!({
                 "message": {"slot":slot},
                 "wap_acceleration": {
                     "strategy": "hedged",
-                    "max_outstanding_per_peer":16,
+                    "max_outstanding_per_peer":cap.parse::<usize>().unwrap(),
                     "redundant_requests":"0x0000000000000000",
                     "distinct_providers_used":0
                 }
             });
             let arm = Strategy::for_attachment(&record).unwrap();
             assert_eq!(arm, expected);
-            let budget = arm.hedge_budget().to_string();
-            let count = metrics::get_int_counter(&ACCELERATION, &["hedged", "16", &budget, "test"])
-                .unwrap();
+            let count =
+                metrics::get_int_counter(&ACCELERATION, &["hedged", cap, budget, window, "test"])
+                    .unwrap();
             let before = count.get();
+            (arm, count, before)
+        });
+        for (arm, _, _) in &counters {
             arm.count("test");
+        }
+        for (_, count, before) in counters {
             assert_eq!(count.get(), before + 1);
         }
-        // A missing vote slot cannot be replaced by local arrival time or by
-        // the observed number of overlapping requests.
         let missing =
             json!({"wap_acceleration":{"strategy":"hedged", "max_outstanding_per_peer":16}});
         assert!(Strategy::for_attachment(&missing).is_none());
+        let mismatched_cap = json!({
+            "message": {"slot":16},
+            "wap_acceleration": {"strategy":"hedged", "max_outstanding_per_peer":16}
+        });
+        assert!(Strategy::for_attachment(&mismatched_cap).is_none());
     }
 }

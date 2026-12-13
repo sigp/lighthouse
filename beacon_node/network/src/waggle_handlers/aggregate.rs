@@ -2686,10 +2686,10 @@ impl<E: EthSpec> Aggregate<E> {
         }
         let announcement = self.announcement(have);
         let request = reservation.as_ref().map(|r| r.pieces);
-        // Preserve early writes that can precede the local duty preparation,
-        // but allocate no write observers on announce-only or ordinary arms.
+        // Preserve early writes that can precede the local duty preparation.
+        // Trackers outside the experiment never allocate these observers.
         if request.is_some()
-            && self.covering_strategy.is_some_and(wap::Strategy::hedged)
+            && self.covering_strategy.is_some()
             && matches!(self.cover, None | Some(Cover::Verified(_)))
         {
             self.hedges.get_or_insert_with(Default::default);
@@ -4878,7 +4878,7 @@ mod tests {
         assert!(!duty.covered_by(remote, Hash256::ZERO));
         let duty = Arc::new(covering_duty());
         let duties = [Arc::downgrade(&duty)];
-        ag.covering_strategy = Some(wap::Strategy::Parallel8);
+        ag.covering_strategy = Some(wap::Strategy::Hedged8Window150);
         assert!(!ag.consider_cover(&peers, &duties, Some(Duration::ZERO), |_| false));
         ag.cover = Some(Cover::Verified(Hash256::ZERO));
         assert!(!ag.consider_cover(&peers, &duties, Some(duty.deadline), |_| false));
@@ -5064,120 +5064,227 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn covering_hedges_oldest_successful_writes_once_with_a_lifetime_budget() {
+    async fn covering_hedge_wakes_follow_the_publication_deadline_without_advancing_other_trackers()
+    {
+        for (arm, window_ms) in [
+            (wap::Strategy::Hedged8Window150, 150),
+            (wap::Strategy::Hedged8Window250, 250),
+            (wap::Strategy::Hedged16Window250, 250),
+            (wap::Strategy::Hedged16Window250Budget64, 250),
+        ] {
+            let mut rig = Rig::with_timing(WAP);
+            let (_duties_tx, duties) = tokio::sync::watch::channel(Arc::default());
+            rig.service.experiment = Some(Experiment { duties });
+            // Schedule the normal cleanup before measuring hedge-only wakes.
+            rig.service.on_wake();
+            let proof = TestAggregate::default();
+            let ordinary = TestAggregate::new(SLOT, AGGREGATOR + 1, &[0]);
+            rig.hold(&proof, &[0]);
+            rig.hold(&ordinary, &[0]);
+            let (a, a_rx) = rig.add_peer();
+            let (b, b_rx) = rig.add_peer();
+            let (other_peer, other_rx) = rig.add_peer();
+            let duty = Arc::new(covering_duty());
+            let now = Instant::now();
+            let lead = Duration::from_millis(350);
+            let peers = &mut rig.service.peers;
+            let ag = rig.service.aggregates.get_mut(&ordinary.id).unwrap();
+            ag.timing = WAP;
+            announced(ag, other_peer, &[1, 2]);
+            ag.request_missing_chunks(peers, now);
+            assert_eq!(requested_chunks(&other_rx).len(), MAX_REQUESTS_PER_PEER);
+
+            let ag = rig.service.aggregates.get_mut(&proof.id).unwrap();
+            ag.timing = WAP;
+            ag.covering_strategy = Some(arm);
+            ag.cover = Some(Cover::Verified(Hash256::ZERO));
+            assert!(ag.consider_cover(
+                peers,
+                &[Arc::downgrade(&duty)],
+                Some(duty.deadline - lead),
+                |_| false,
+            ));
+            let deadline = now + lead;
+            let opening = deadline - Duration::from_millis(window_ms);
+            assert_eq!(ag.cover_deadline(), Some(deadline));
+            assert_eq!(ag.next_hedge_at(), Some(opening));
+
+            announced(ag, a, &[1, 2, 3]);
+            ag.request_missing_chunks(peers, now);
+            assert_eq!(requested_chunks(&a_rx), [1, 2, 3]);
+            primary_observer(ag, 1).poll_finished(flushed());
+            announced(ag, b, &[1]);
+
+            let tick = Duration::from_nanos(1);
+            tokio::time::advance(opening - now - tick).await;
+            assert_eq!(rig.service.next_wake(Instant::now()), opening);
+            assert!(b_rx.try_recv().is_none());
+            tokio::time::advance(tick).await;
+            rig.service.on_wake();
+            assert_eq!(requested_chunks(&b_rx), [1]);
+            let ag = rig.aggregate(proof.id);
+            assert!(
+                matches!(&ag.chunks[1], Chunk::Unknown{requested:Some((peer, at))} if *peer == a && *at == now)
+            );
+            assert_eq!(ag.next_request_at(), Some(now + ag.request_timeout()));
+            assert_eq!(rig.aggregate(ordinary.id).last_request_check, Some(now));
+
+            // The service can handle a due recheck late while busy with peer events.
+            tokio::time::advance(deadline - opening - tick).await;
+            announced(rig.aggregate(proof.id), b, &[2]);
+            assert!(rig.service.next_wake(Instant::now()) <= Instant::now());
+            rig.service.on_wake();
+            assert_eq!(requested_chunks(&b_rx), [2]);
+            assert_eq!(rig.service.next_wake(Instant::now()), deadline);
+            tokio::time::advance(tick).await;
+            announced(rig.aggregate(proof.id), b, &[3]);
+            rig.service.on_wake();
+            assert!(b_rx.try_recv().is_none());
+            let ag = rig.aggregate(proof.id);
+            assert!(ag.hedges.is_none());
+            assert!(matches!(ag.cover, Some(Cover::Ended)));
+            assert_eq!(rig.aggregate(ordinary.id).last_request_check, Some(now));
+            assert!(other_rx.try_recv().is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn covering_late_selection_can_hedge_an_already_written_primary() {
         let mut peers = TopicPeers::new();
         let (a, a_rx) = add_peer(&mut peers);
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
-        let first = (9..=16).collect::<Vec<_>>();
-        let second = (1..=8).collect::<Vec<_>>();
-        announced(&mut ag, a, &first);
+        let arm = wap::Strategy::Hedged8Window250;
+        ag.timing = WAP;
+        ag.covering_strategy = Some(arm);
+        announced(&mut ag, a, &[1]);
         let now = Instant::now();
         ag.request_missing_chunks(&mut peers, now);
-        assert_eq!(requested_chunks(&a_rx), first);
-        primary_observer(&ag, 9).poll_finished(flushed());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        announced(&mut ag, a, &second);
-        ag.request_missing_chunks(&mut peers, Instant::now());
-        assert_eq!(requested_chunks(&a_rx), second);
+        assert_eq!(requested_chunks(&a_rx), [1]);
         primary_observer(&ag, 1).poll_finished(flushed());
-        announced(&mut ag, b, &(1..=16).collect::<Vec<_>>());
-        assert_eq!(ag.next_hedge_at(), Some(now + Duration::from_millis(50)));
-        tokio::time::advance(Duration::from_millis(48)).await;
-        ag.request_hedges(&peers, Instant::now());
+        announced(&mut ag, b, &[1]);
+        ag.request_hedges(&peers, now);
         assert!(b_rx.try_recv().is_none());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        ag.request_hedges(&peers, Instant::now());
-        assert_eq!(requested_chunks(&b_rx), first);
-        assert!(a_rx.try_recv().is_none());
         assert!(ag.next_hedge_at().is_none());
-        assert!(
-            matches!(&ag.chunks[9], Chunk::Unknown{requested:Some((peer, at))} if *peer == a && *at == now)
-        );
-        ag.cancel_hedges(&peers, |_, _| true);
-        tokio::time::advance(Duration::from_millis(20)).await;
-        ag.request_hedges(&peers, Instant::now());
-        assert!(b_rx.try_recv().is_none());
-        assert_eq!(ag.next_request_at(), Some(now + ag.request_timeout()));
+
+        // Only 200 ms remain when the matching duty appears.
+        let _duty = select_cover(&mut ag, &peers, arm);
+        assert_eq!(ag.next_hedge_at(), Some(now));
+        announced(&mut ag, a, &[2]);
+        ag.request_missing_chunks(&mut peers, now);
+        assert_eq!(requested_chunks(&a_rx), [2]);
+        ag.request_hedges(&peers, now);
+        assert_eq!(requested_chunks(&b_rx), [1]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn covering_32_alternates_are_a_lifetime_budget_with_a_16_piece_peer_cap() {
-        let mut peers = TopicPeers::new();
-        let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget32);
-        // Three different flush times make the ordering independent of peer selection.
-        let primaries = add_peers(&mut peers, 3);
-        for (start, (primary, rx)) in [1, 17, 33].into_iter().zip(&primaries) {
-            let batch = (start..start + 16).collect::<Vec<_>>();
-            announced(&mut ag, *primary, &batch);
-            ag.request_missing_chunks(&mut peers, Instant::now());
-            assert_eq!(requested_chunks(rx), batch);
-            primary_observer(&ag, start).poll_finished(flushed());
-            tokio::time::advance(Duration::from_millis(1)).await;
-        }
-        let (alternate, rx) = add_peer(&mut peers);
-        announced(&mut ag, alternate, &(1..=48).collect::<Vec<_>>());
-        tokio::time::advance(Duration::from_millis(47)).await;
-        ag.closing.insert(alternate);
-        ag.request_hedges(&peers, Instant::now());
-        assert!(rx.try_recv().is_none());
-        ag.closing.remove(&alternate);
-        for start in [1, 17] {
-            tokio::time::advance(Duration::from_millis(10)).await;
+    async fn covering_hedges_oldest_writes_once_under_each_arms_lifetime_budget_and_peer_cap() {
+        for (arm, budget) in [
+            (wap::Strategy::Hedged8Window150, 32),
+            (wap::Strategy::Hedged8Window250, 32),
+            (wap::Strategy::Hedged16Window250, 32),
+            (wap::Strategy::Hedged16Window250Budget64, 64),
+        ] {
+            let cap = arm.limit();
+            let mut peers = TopicPeers::new();
+            // Keep all 64 pieces missing to exercise D's full budget.
+            let mut ag = TestAggregate::default().held(&[]);
+            let _duty = select_cover(&mut ag, &peers, arm);
+            let mut starts = (0..wap::PIECES).step_by(cap).collect::<Vec<_>>();
+            // Flush the second batch before the first to distinguish age from index order.
+            starts.swap(0, 1);
+            let primaries = add_peers(&mut peers, starts.len());
+            for (&start, (primary, rx)) in starts.iter().zip(&primaries) {
+                let batch = (start..start + cap).collect::<Vec<_>>();
+                announced(&mut ag, *primary, &batch);
+                ag.request_missing_chunks(&mut peers, Instant::now());
+                assert_eq!(requested_chunks(rx), batch);
+                primary_observer(&ag, start).poll_finished(flushed());
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            let (alternate, rx) = add_peer(&mut peers);
+            announced(&mut ag, alternate, &(0..wap::PIECES).collect::<Vec<_>>());
+            let wait = ag
+                .next_hedge_at()
+                .unwrap()
+                .saturating_duration_since(Instant::now());
+            tokio::time::advance(wait).await;
+            ag.closing.insert(alternate);
             ag.request_hedges(&peers, Instant::now());
-            assert_eq!(
-                requested_chunks(&rx),
-                (start..start + 16).collect::<Vec<_>>()
-            );
-            // Releasing provider credit must not replenish the proof budget or
-            // allow a second alternate for an already hedged piece.
-            ag.cancel_hedges(&peers, |_, _| true);
+            assert!(rx.try_recv().is_none());
+            ag.closing.remove(&alternate);
+
+            let recheck = Duration::from_millis(10);
+            for (batch, start) in starts.into_iter().take(budget / cap).enumerate() {
+                tokio::time::advance(recheck).await;
+                ag.request_hedges(&peers, Instant::now());
+                assert_eq!(
+                    requested_chunks(&rx),
+                    (start..start + cap).collect::<Vec<_>>()
+                );
+                if batch == 0 {
+                    // The alternate provider is at its cap until its credits retire.
+                    tokio::time::advance(recheck).await;
+                    ag.request_hedges(&peers, Instant::now());
+                    assert!(rx.try_recv().is_none());
+                }
+                // Releasing provider credit allows the next batch of distinct pieces.
+                ag.cancel_hedges(&peers, |_, _| true);
+            }
+            assert!(ag.next_hedge_at().is_none());
+            tokio::time::advance(recheck).await;
+            ag.request_hedges(&peers, Instant::now());
+            assert!(rx.try_recv().is_none());
+            assert!(ag.accelerating());
         }
-        assert!(ag.next_hedge_at().is_none());
-        tokio::time::advance(Duration::from_millis(10)).await;
-        ag.request_hedges(&peers, Instant::now());
-        assert!(rx.try_recv().is_none());
-        assert!(ag.accelerating());
     }
 
     #[tokio::test(start_paused = true)]
     async fn covering_only_hedges_written_pieces_to_spare_advertised_credit() {
-        let mut peers = TopicPeers::new();
-        let (a, a_rx) = add_peer(&mut peers);
-        let (b, b_rx) = add_peer(&mut peers);
-        let (c, c_rx) = add_peer(&mut peers);
-        let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
-        announced(&mut ag, a, &[1, 2, 3]);
-        ag.request_missing_chunks(&mut peers, Instant::now());
-        assert_eq!(requested_chunks(&a_rx), [1, 2, 3]);
-        let mut observer = primary_observer(&ag, 1);
-        observer.poll_finished(FlushOutcome::Pending);
-        announced(&mut ag, b, &(2..=18).collect::<Vec<_>>());
-        tokio::time::advance(Duration::from_millis(50)).await;
-        ag.request_missing_chunks(&mut peers, Instant::now());
-        ag.request_hedges(&peers, Instant::now());
-        assert_eq!(requested_chunks(&b_rx), (4..=18).collect::<Vec<_>>());
-        assert!(ag.next_hedge_at().unwrap() > Instant::now());
-        observer.poll_finished(flushed());
-        ag.closing.insert(b);
-        tokio::time::advance(Duration::from_millis(10)).await;
-        ag.request_hedges(&peers, Instant::now());
-        assert_eq!(ag.hedges.as_ref().unwrap().pending_mask(b), 0);
-        ag.closing.remove(&b);
-        tokio::time::advance(Duration::from_millis(10)).await;
-        ag.request_hedges(&peers, Instant::now());
-        assert_eq!(requested_chunks(&b_rx), [2]);
-        assert!(c_rx.try_recv().is_none());
-        ag.cancel_hedges(&peers, |_, _| true);
-        announced(&mut ag, c, &[2]);
-        tokio::time::advance(Duration::from_millis(10)).await;
-        ag.request_hedges(&peers, Instant::now());
-        assert_eq!(requested_chunks(&b_rx), [3]);
-        assert!(c_rx.try_recv().is_none());
-        assert!(a_rx.try_recv().is_none());
+        for arm in wap::Strategy::ALL {
+            let mut peers = TopicPeers::new();
+            let (a, a_rx) = add_peer(&mut peers);
+            let (b, b_rx) = add_peer(&mut peers);
+            let (c, c_rx) = add_peer(&mut peers);
+            let mut ag = TestAggregate::default().held(&[0]);
+            let _duty = select_cover(&mut ag, &peers, arm);
+            announced(&mut ag, a, &[1, 2, 3]);
+            ag.request_missing_chunks(&mut peers, Instant::now());
+            assert_eq!(requested_chunks(&a_rx), [1, 2, 3]);
+            let mut observer = primary_observer(&ag, 1);
+            observer.poll_finished(FlushOutcome::Pending);
+            let last_primary = arm.limit() + 2;
+            announced(&mut ag, b, &(2..=last_primary).collect::<Vec<_>>());
+            let wait = ag
+                .next_hedge_at()
+                .unwrap()
+                .saturating_duration_since(Instant::now());
+            tokio::time::advance(wait).await;
+            ag.request_missing_chunks(&mut peers, Instant::now());
+            ag.request_hedges(&peers, Instant::now());
+            assert_eq!(
+                requested_chunks(&b_rx),
+                (4..=last_primary).collect::<Vec<_>>()
+            );
+            assert!(ag.next_hedge_at().unwrap() > Instant::now());
+            observer.poll_finished(flushed());
+            ag.closing.insert(b);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            ag.request_hedges(&peers, Instant::now());
+            assert_eq!(ag.hedges.as_ref().unwrap().pending_mask(b), 0);
+            ag.closing.remove(&b);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            ag.request_hedges(&peers, Instant::now());
+            assert_eq!(requested_chunks(&b_rx), [2]);
+            assert!(c_rx.try_recv().is_none());
+            ag.cancel_hedges(&peers, |_, _| true);
+            announced(&mut ag, c, &[2]);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            ag.request_hedges(&peers, Instant::now());
+            assert_eq!(requested_chunks(&b_rx), [3]);
+            assert!(c_rx.try_recv().is_none());
+            assert!(a_rx.try_recv().is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -5186,7 +5293,7 @@ mod tests {
         let (a, a_rx) = add_peer(&mut peers);
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Window250);
         announced(&mut ag, a, &[1]);
         announced(&mut ag, b, &(2..=16).collect::<Vec<_>>());
         ag.request_missing_chunks(&mut peers, Instant::now());
@@ -5251,7 +5358,7 @@ mod tests {
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
         ag.timing = WAP;
-        ag.covering_strategy = Some(wap::Strategy::Hedged16Budget8);
+        ag.covering_strategy = Some(wap::Strategy::Hedged16Window250);
         announced(&mut ag, a, &[1]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), [1]);
@@ -5259,7 +5366,7 @@ mod tests {
         assert!(ag.next_hedge_at().is_none());
         tokio::time::advance(ag.request_timeout()).await;
         announced(&mut ag, b, &[1]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Window250);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&b_rx), [1]);
         stale.poll_finished(flushed());
@@ -5279,13 +5386,13 @@ mod tests {
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
         ag.timing = WAP;
-        ag.covering_strategy = Some(wap::Strategy::Hedged16Budget8);
+        ag.covering_strategy = Some(wap::Strategy::Hedged16Window250);
         announced(&mut ag, a, &[1]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), [1]);
         primary_observer(&ag, 1).poll_finished(flushed());
         tokio::time::advance(ag.request_timeout() - Duration::from_millis(60)).await;
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Window250);
         announced(&mut ag, b, &[1]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         tokio::time::advance(Duration::from_millis(50)).await;
@@ -5318,7 +5425,7 @@ mod tests {
             let (b, b_rx) = rig.add_peer();
             let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
             let peers = &mut rig.service.peers;
-            let duty = select_cover(ag, peers, wap::Strategy::Hedged16Budget8);
+            let duty = select_cover(ag, peers, wap::Strategy::Hedged16Window250);
             announced(ag, a, &[1, 2]);
             ag.request_missing_chunks(peers, Instant::now());
             assert_eq!(requested_chunks(&a_rx), [1, 2]);
@@ -5368,7 +5475,7 @@ mod tests {
         let (b, b_rx) = rig.add_peer();
         let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
         let peers = &mut rig.service.peers;
-        let _duty = select_cover(ag, peers, wap::Strategy::Hedged16Budget32);
+        let _duty = select_cover(ag, peers, wap::Strategy::Hedged16Window250);
         let pieces = (1..=16).collect::<Vec<_>>();
         announced(ag, a, &pieces);
         ag.request_missing_chunks(peers, Instant::now());
@@ -5398,7 +5505,7 @@ mod tests {
             let (b, b_rx) = rig.add_peer();
             let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
             let peers = &mut rig.service.peers;
-            let _duty = select_cover(ag, peers, wap::Strategy::Hedged16Budget8);
+            let _duty = select_cover(ag, peers, wap::Strategy::Hedged16Window250);
             announced(ag, a, &[1]);
             ag.request_missing_chunks(peers, Instant::now());
             assert_eq!(requested_chunks(&a_rx), [1]);
@@ -5442,7 +5549,7 @@ mod tests {
             let test = TestAggregate::default();
             let mut ag = test.held(&[0]);
             ag.timing = WAP;
-            ag.covering_strategy = Some(wap::Strategy::Parallel8);
+            ag.covering_strategy = Some(wap::Strategy::Hedged8Window150);
             ag.cover = Some(Cover::Verified(Hash256::ZERO));
             let mut peers = TopicPeers::new();
             let (peer, receiver) = add_peer(&mut peers);
@@ -5494,7 +5601,7 @@ mod tests {
         let duty = Arc::new(covering_duty());
         let peers = &mut rig.service.peers;
         let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
-        ag.covering_strategy = Some(wap::Strategy::Parallel8);
+        ag.covering_strategy = Some(wap::Strategy::Hedged8Window150);
         ag.cover = Some(Cover::Verified(Hash256::ZERO));
         announced(ag, a, &[1, 2, 3, 4]);
         ag.consider_cover(
@@ -5518,8 +5625,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn covering_nodes_agree_across_epoch_rollover_without_telemetry_or_cli() {
-        // Vote 63 uses cap 8. A tracker opened in slot 64 would get cap 16 if
-        // it used the local arrival slot rather than the aggregate identity.
+        // Vote 63 uses A (150 ms). A tracker opened in slot 64 would get B
+        // (250 ms) if it used the local arrival slot instead of the vote slot.
         let test = TestAggregate::new(Slot::new(63), AGGREGATOR, &[0, 1, 2]);
         for (arrival, enabled) in [(63, true), (64, true), (64, false)] {
             let mut rig = Rig::with_timing(WAP);
@@ -5529,7 +5636,7 @@ mod tests {
                 });
             }
             let (peer, _rx) = rig.add_peer();
-            let expected = enabled.then_some(wap::Strategy::Parallel8);
+            let expected = enabled.then_some(wap::Strategy::Hedged8Window150);
             for slot in [arrival, 65] {
                 rig.clean_up_in_slot(Slot::new(slot));
                 rig.receive(peer, test.id, Some(metadata(&[1, 2], &[])), None);
@@ -5569,10 +5676,10 @@ mod tests {
         assert!(Experiment::changed(&mut rig.service.experiment).await);
         rig.service.refresh_covering_duties();
         rig.service.request_and_announce();
-        // Vote slot 70 belongs to the first (cap 16) block of epoch 2.
+        // Vote slot 70 belongs to arm B in the first block of epoch 2.
         assert_eq!(
             rig.aggregate(id).covering_strategy,
-            Some(wap::Strategy::Parallel16)
+            Some(wap::Strategy::Hedged8Window250)
         );
         assert_eq!(requested_chunks(&receiver).len(), 4);
         assert!(rig.aggregate(id).accelerating());
@@ -5613,7 +5720,7 @@ mod tests {
         rig.hold(&test, &[0]);
         let ag = rig.service.aggregates.get_mut(&id).unwrap();
         let peers = &mut rig.service.peers;
-        let arm = wap::Strategy::Hedged16Budget8;
+        let arm = wap::Strategy::Hedged8Window250;
         let mut reception = Reception::new(
             telemetry::message(rig.service.fork_digest, id),
             &ag.object_id,

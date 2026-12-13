@@ -544,17 +544,20 @@ mod tests {
                 let first = epoch * 32 + offset;
                 let arm = Strategy::for_vote_slot(first);
                 assert!((first..first + 8).all(|slot| Strategy::for_vote_slot(slot) == arm));
-                (arm.limit(), arm.hedge_budget())
+                (arm.limit(), arm.hedge_budget(), arm.hedge_window_ms())
             });
             arms.sort_unstable();
-            assert_eq!(arms, [(8, 0), (16, 0), (16, 8), (16, 32)]);
+            assert_eq!(
+                arms,
+                [(8, 32, 150), (8, 32, 250), (16, 32, 250), (16, 64, 250)]
+            );
         }
     }
 
     #[test]
     fn unselected_covering_proof_never_activates_and_tracks_pre_header_requests() {
         let mut trace = requests();
-        trace.acceleration = Some(Acceleration::new(Strategy::Parallel8));
+        trace.acceleration = Some(Acceleration::new(Strategy::Hedged8Window150));
         trace.admitted_batch(1, &[1; PIECES], &[3; PIECES], true);
         let capture = trace.acceleration.as_mut().unwrap();
         let snapshot = Snapshot {
@@ -568,7 +571,7 @@ mod tests {
         let data = capture.data(&terminal()).unwrap();
         assert!(data.get("activated_at").is_none());
         assert_eq!(data["termination"], "superseded");
-        assert_eq!(data["strategy"], "parallel");
+        assert_eq!(data["strategy"], "hedged");
         assert_eq!(data["max_outstanding_per_peer"], 8);
         assert_eq!(data["first_request_batch_size"][0], 1);
         assert_eq!(data["advertising_providers"][0], 3);

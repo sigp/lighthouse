@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-const WINDOW: Duration = Duration::from_millis(150);
 // A flush callback or an alternate becoming free need not produce a topic event.
 // Only the selected tracker wakes and only until the budget or window is spent.
 const RECHECK: Duration = Duration::from_millis(10);
@@ -45,9 +44,11 @@ impl Default for Hedges {
 }
 
 impl Hedges {
-    pub(super) fn start(&mut self, deadline: Instant, strategy: wap::Strategy) {
+    pub(super) fn start(&mut self, now: Instant, deadline: Instant, strategy: wap::Strategy) {
+        // A duty can become eligible with part of its hedge window already elapsed.
+        let window = Duration::from_millis(strategy.hedge_window_ms());
         self.budget = strategy.hedge_budget();
-        self.next = deadline.checked_sub(WINDOW);
+        self.next = Some(deadline.checked_sub(window).unwrap_or(now).max(now));
     }
 
     fn remaining(&self) -> usize {

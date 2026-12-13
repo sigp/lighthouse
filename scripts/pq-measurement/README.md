@@ -23,3 +23,38 @@ The renderer emits PNG and SVG per scenario and known geometry, plus a receipt-o
 Run the report logic checks with `python3 scripts/pq-measurement/test_plot.py`.
 
 The [private sixteen-committee observer experiment](observer-merge.md) writes a separate local stream.
+
+## WAP covering-proof hedge experiment
+
+Each remote proof selected to cover a local duty has a lifetime budget for
+alternate requests, with at most one alternate per piece after the primary has
+flushed.
+The hedge window opens at the listed offset before the local duty's scheduled
+publication deadline and closes at the deadline. The cap counts outstanding
+primary and alternate pieces together, per peer. A verified signed header must
+match the pending duty's attestation data and committee and cover its signer set.
+
+| Arm | Permutation key | Outstanding pieces per peer | Alternate admissions per proof | Hedge window |
+| --- | ---: | ---: | ---: | ---: |
+| A | 1 | 8 | 32 | 150 ms |
+| B | 2 | 8 | 32 | 250 ms |
+| C | 4 | 16 | 32 | 250 ms |
+| D | 8 | 16 | 64 | 250 ms |
+
+Use the aggregate's vote slot `s` (`message.slot`). For each epoch, sort the
+keys by `SHA-256(b"lighthouse/wap/v1" || LE64(s // 32) || U8(key))`, with the key
+ascending as the tie-breaker. Pick the key at zero-based index `(s % 32) // 8`.
+This gives each arm one contiguous eight-slot block per epoch with the same
+assignment across Lighthouse nodes. Scope the mapping to producer contexts whose
+`wap.acceleration.description` declares this arm table. Earlier experiments
+used the same permutation keys with different arm settings.
+
+On `pq.aggregate_received` and `pq.aggregate_receive_incomplete`, the
+`wap_acceleration` attachment reports `strategy="hedged"` and the assigned
+`max_outstanding_per_peer`. Replay the vote-slot assignment to recover the
+window and lifetime budget, including eligible observations without
+`activated_at` or alternate admissions. Rows with a missing duty reference use
+the same vote-slot assignment.
+Prometheus counter `pq_measurement_wap_acceleration_total` splits
+the capture outcomes by `cap`, `overlap_budget` and `hedge_window_ms`.
+The attachment schema remains compatible with Xatu.

@@ -585,6 +585,23 @@ pub(crate) async fn exercise_export() {
         tracker.incomplete(&recorder.point(), "expired", "timeout");
     }
 
+    // Arm D can export all 64 overlapping admissions, including the high bit.
+    let slot = 3129;
+    wap::note_duty(slot, 3);
+    let (_, mut tracker, _) = new(slot, false);
+    tracker.observe_acceleration(wap::Strategy::for_vote_slot(slot));
+    tracker.header(|| Some(3));
+    let capture = tracker.acceleration().unwrap();
+    capture.eligible(3, None, recorder.point(), full);
+    capture.activate(recorder.point(), full);
+    let requests = tracker.requests().unwrap();
+    for start in (0..PIECES).step_by(16) {
+        let batch = 0xffff_u64 << start;
+        requests.admitted_batch(batch, &[2; PIECES], &[2; PIECES], true);
+        requests.admitted_hedge(batch, true);
+    }
+    tracker.incomplete(&recorder.point(), "expired", "timeout");
+
     // Duty-only and ordinary trackers use the same bounded progress allocation.
     wap::note_duty(3105, 3);
     let capacity = (0..SAMPLE_CAPACITY)
@@ -641,6 +658,14 @@ pub(crate) async fn exercise_export() {
 
 #[cfg(test)]
 pub(crate) fn check_export(records: &[Value]) {
+    let context = records
+        .iter()
+        .find(|record| record["event_name"] == "pq.context")
+        .unwrap();
+    assert_eq!(
+        context["data"]["wap"]["acceleration"],
+        wap::Strategy::context()
+    );
     let waggle = |name, slot| {
         records
             .iter()
@@ -695,7 +720,7 @@ pub(crate) fn check_export(records: &[Value]) {
     assert_eq!(active["max_outstanding_per_peer"], 16);
     assert_eq!(
         wap::Strategy::for_attachment(receipt),
-        Some(wap::Strategy::Hedged16Budget8)
+        Some(wap::Strategy::Hedged16Window250)
     );
     assert!(active["activated_at"]["mono_ns"].is_string());
     // This is the loopback export, after runtime record admission. Both
@@ -773,11 +798,11 @@ pub(crate) fn check_export(records: &[Value]) {
     let mono = |value: &Value| value["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
     assert!(mono(&cached["started"]) <= mono(&cached["wap_suppression_ready"]));
     assert!(mono(&cached["wap_suppression_ready"]) <= mono(&cached["finished"]));
-    for (slot, strategy, cap, arm) in [
-        (3109, "hedged", 16, wap::Strategy::Hedged16Budget8),
-        (3112, "parallel", 16, wap::Strategy::Parallel16),
-        (3120, "parallel", 8, wap::Strategy::Parallel8),
-        (3128, "hedged", 16, wap::Strategy::Hedged16Budget32),
+    for (slot, cap, arm) in [
+        (3109, 16, wap::Strategy::Hedged16Window250),
+        (3112, 8, wap::Strategy::Hedged8Window250),
+        (3120, 8, wap::Strategy::Hedged8Window150),
+        (3128, 16, wap::Strategy::Hedged16Window250Budget64),
     ] {
         let record = waggle("pq.aggregate_receive_incomplete", slot)
             .next()
@@ -785,12 +810,28 @@ pub(crate) fn check_export(records: &[Value]) {
         let observed = &record["wap_acceleration"];
         assert_eq!(wap::Strategy::for_attachment(record), Some(arm));
         assert_eq!(observed["redundant_requests"], "0x0000000000000000");
-        assert_eq!(observed["strategy"], strategy);
+        assert_eq!(observed["strategy"], "hedged");
+        assert!(observed.get("hedge_window_ms").is_none());
+        assert!(observed.get("overlap_budget").is_none());
         assert_eq!(observed["max_outstanding_per_peer"], cap);
+        assert_eq!(observed["duty"], json!({"missing":"not_exposed"}));
+        assert!(observed.get("duty_revision").is_none());
         assert!(observed.get("activated_at").is_none());
         assert_eq!(observed["distinct_providers_used"], 0);
         assert_eq!(observed["accelerated_requests"], "0x0000000000000000");
     }
+    let record = waggle("pq.aggregate_receive_incomplete", 3129)
+        .next()
+        .unwrap();
+    assert_eq!(
+        wap::Strategy::for_attachment(record),
+        Some(wap::Strategy::Hedged16Window250Budget64)
+    );
+    let observed = &record["wap_acceleration"];
+    assert_eq!(observed["redundant_requests"], "0xffffffffffffffff");
+    assert_eq!(observed["max_concurrent_requests"], json!(vec![2; PIECES]));
+    assert_eq!(record["wap_requests"]["retries"], json!(vec![1; PIECES]));
+
     let partial = waggle("pq.aggregate_receive_incomplete", 3108)
         .next()
         .unwrap();
