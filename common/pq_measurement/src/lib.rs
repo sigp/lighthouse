@@ -39,7 +39,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 pub const MAX_COUNT: u64 = (1_u64 << 53) - 1;
-pub const EVENT_NAMES: [&str; 19] = [
+pub const EVENT_NAMES: [&str; 20] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_receive_incomplete",
@@ -51,6 +51,7 @@ pub const EVENT_NAMES: [&str; 19] = [
     "pq.duty_scheduled",
     "pq.duty_completed",
     "pq.aggregate_traffic",
+    "pq.wap_service",
     "eth.cl.context",
     "eth.cl.object_publication",
     "eth.cl.object_received",
@@ -567,6 +568,10 @@ impl Recorder {
         duration_ns(self.origin.elapsed())
     }
 
+    fn monotonic_at(&self, instant: Instant) -> Option<u64> {
+        u64::try_from(instant.checked_duration_since(self.origin)?.as_nanos()).ok()
+    }
+
     pub fn new_id(&self) -> String {
         match self
             .next_ref
@@ -670,7 +675,11 @@ impl Recorder {
         let object_record = event_name == "eth.cl.traffic_object_bytes";
         let expanded_context = event_name == "eth.cl.traffic_context"
             && (data.get("rpc_io").is_some() || data.get("protocol_io").is_some());
-        if object_record || expanded_context || is_wap_request_record(event_name, data) {
+        if object_record
+            || expanded_context
+            || is_wap_request_record(event_name, data)
+            || event_name == "pq.wap_service"
+        {
             // The closed protocol/context maps, bounded object batches and fixed-length WAP
             // vectors contain many small nested values. Keep the serialized record limit.
             let integer_limit = if object_record {

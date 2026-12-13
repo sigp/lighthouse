@@ -24,6 +24,7 @@ use pq_measurement::{
     bandwidth::{Direction, waggle::WaggleIo},
     gossip::{HandoffAdmission, WaggleReceipt},
     waggle::Reception,
+    wap::{self, FlushTimes, ProviderRequest, RequestFrame, ResponseFrame},
 };
 use rand::seq::SliceRandom;
 use slot_clock::SlotClock;
@@ -47,7 +48,7 @@ use types::{
     ProofChunkBitmap, ProofChunkError, ProofChunkMetadata, SignedAggregateAndProof,
     SignedAggregateAndProofPq, SignedAggregateHeader, Slot, proof_from_chunks,
 };
-use waggle::handler::{ObjectPieces, PieceSender, TopicEvent};
+use waggle::handler::{FlushObserver, FlushOutcome, ObjectPieces, PieceSender, TopicEvent};
 
 /// The number of peers each valid chunk is pushed to, if as many peers aren't known to have the
 /// chunk. The other peers learn about the chunk from our metadata, and may request it.
@@ -392,6 +393,7 @@ pub struct AggregateDisseminationService<E: EthSpec, S: SlotClock, P: AggregateP
     /// there is none, as the aggregate was not processed.
     aggregate_outcomes:
         FuturesUnordered<BoxFuture<'static, (AggregateId, Option<WaggleAggregateOutcome>)>>,
+    service_observations: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
 /// What we know about the aggregates of an aggregator at a slot.
@@ -884,6 +886,7 @@ impl<T: BeaconChainTypes>
             aggregators: HashMap::new(),
             header_verdicts: FuturesUnordered::new(),
             aggregate_outcomes: FuturesUnordered::new(),
+            service_observations: FuturesUnordered::new(),
         };
 
         executor.spawn(service.start(), "aggregate_dissemination");
@@ -907,6 +910,8 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             if handled_in_a_row >= MAX_HANDLED_IN_A_ROW {
                 handled_in_a_row = 0;
                 self.catch_up();
+                // Make bounded telemetry progress under sustained native traffic.
+                let _ = self.service_observations.next().now_or_never();
             }
 
             let wake_at = self.next_wake(Instant::now());
@@ -957,6 +962,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     self.request_and_announce();
                     Ok(())
                 }
+                Some(()) = self.service_observations.next() => Ok(()),
             };
 
             if let Err(err) = result {
@@ -966,6 +972,16 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         for aggregate in self.aggregates.values_mut() {
             aggregate.close_reception("cancelled", "cancelled");
         }
+        // Dropping deferred messages settles their requests. Export completed observations;
+        // work still pending in the stream is accounted as lost when its future drops.
+        self.aggregates.clear();
+        while self
+            .service_observations
+            .next()
+            .now_or_never()
+            .flatten()
+            .is_some()
+        {}
         // Dropping `self.topic_events` unsubscribes from the topic.
         debug!(fork_digest, "Aggregate dissemination service shutting down");
     }
@@ -1211,7 +1227,21 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     debug!(%peer_id, "Ignoring waggle message of a previous connection");
                     return;
                 }
-                let message = match Message::<E>::try_from(pieces) {
+                let message = match Message::<E>::decode(pieces, |id, object_id, request| {
+                    if !wap::enabled()
+                        || request.is_zero()
+                        || E::total_proof_chunks() != wap::PIECES
+                    {
+                        return None;
+                    }
+                    let (request, observation) = ProviderRequest::decoded(
+                        object_id,
+                        || piece_bits(request.iter()),
+                        || telemetry::message(self.fork_digest, id),
+                    )?;
+                    self.service_observations.push(observation.emit().boxed());
+                    Some(request)
+                }) {
                     Ok(message) => message,
                     Err(err) => {
                         // The peer sent garbage, this is not an error on our side.
@@ -1319,7 +1349,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         }
 
         if let Some(metadata) = message.metadata {
-            self.handle_metadata(peer_id, id, metadata);
+            self.handle_metadata(peer_id, id, metadata, message.service);
         }
     }
 
@@ -1819,6 +1849,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         peer_id: PeerId,
         id: AggregateId,
         metadata: ProofChunkMetadata<E>,
+        mut service: Option<ProviderRequest>,
     ) {
         let Some(aggregate) = self.aggregates.get_mut(&id) else {
             return;
@@ -1874,9 +1905,12 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             && !aggregate.invalid
             && let Some(sender) = sender
         {
+            if let Some(service) = &mut service {
+                service.bind_subscription(sender.subscription_ended());
+            }
             let have = aggregate.have();
             for index in send {
-                if !aggregate.send_chunk(index, peer_id, sender, &have) {
+                if !aggregate.send_chunk(index, peer_id, sender, &have, service.as_mut()) {
                     break;
                 }
                 metrics::inc_counter_vec(
@@ -2359,6 +2393,7 @@ impl<E: EthSpec> Aggregate<E> {
         index: usize,
         peer_id: PeerId,
         sender: &PieceSender,
+        service: Option<&mut ProviderRequest>,
     ) -> Option<usize> {
         let with_header = !self
             .peers
@@ -2366,7 +2401,12 @@ impl<E: EthSpec> Aggregate<E> {
             .is_some_and(AggregatePeer::holds_header);
         let encoded_piece = self.encoded_piece(index, with_header)?;
         let pieces_bytes = encoded_piece.len();
-        if let Err(err) = sender.try_send(self.object_id.clone(), encoded_piece) {
+        let observation = service
+            .and_then(|request| request.response(index))
+            .map(|response| WapFlush::Response(response).boxed());
+        if let Err(err) =
+            sender.try_send_observed(self.object_id.clone(), encoded_piece, observation)
+        {
             debug!(%err, %peer_id, index, "Unable to send chunk");
             metrics::inc_counter_vec(&metrics::AGGREGATE_DISSEMINATION_SEND_ERRORS, &["chunk"]);
             return None;
@@ -2395,7 +2435,7 @@ impl<E: EthSpec> Aggregate<E> {
         have: &ProofChunkBitmap<E>,
         request: Option<&ProofChunkBitmap<E>>,
         announcement: Bytes,
-    ) -> Bytes {
+    ) -> (Bytes, ProofChunkBitmap<E>) {
         let mut request = request.cloned().unwrap_or_else(ProofChunkBitmap::<E>::new);
         if let Some(unsent_request) = unsent
             .and_then(|metadata| ProofChunkMetadata::<E>::from_ssz_bytes(metadata).ok())
@@ -2407,13 +2447,13 @@ impl<E: EthSpec> Aggregate<E> {
             request = request.union(&still_requested);
         }
         if request.is_zero() {
-            announcement
+            (announcement, request)
         } else {
             let metadata = ProofChunkMetadata::<E> {
                 have: have.clone(),
                 request,
             };
-            Bytes::from(metadata.as_ssz_bytes())
+            (Bytes::from(metadata.as_ssz_bytes()), metadata.request)
         }
     }
 
@@ -2444,6 +2484,7 @@ impl<E: EthSpec> Aggregate<E> {
         sender: &PieceSender,
         have: &ProofChunkBitmap<E>,
         request: Option<&ProofChunkBitmap<E>>,
+        providers: Option<&[usize; wap::PIECES]>,
         kind: &'static str,
     ) -> Option<usize> {
         #[cfg(test)]
@@ -2452,8 +2493,9 @@ impl<E: EthSpec> Aggregate<E> {
         }
         let announcement = self.announcement(have);
         let chunks = &self.chunks;
-        let update = sender.update_metadata(self.object_id.clone(), |unsent| {
-            let metadata = Self::replacing_metadata(
+        let requests = self.reception.as_mut().and_then(|r| r.requests());
+        let update = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
+            let (metadata, final_request) = Self::replacing_metadata(
                 chunks,
                 peer_id,
                 unsent.as_deref(),
@@ -2464,7 +2506,27 @@ impl<E: EthSpec> Aggregate<E> {
             // Our metadata is as long whatever it tells, so replacing it adds nothing.
             let added_bytes = if unsent.is_some() { 0 } else { metadata.len() };
             *unsent = Some(metadata);
-            added_bytes
+            let observation = requests.and_then(|requests| {
+                // The update closure runs only on native admission, before the
+                // writer can take the metadata. Replacements can carry older bits.
+                if let (Some(request), Some(providers)) = (request, providers) {
+                    requests.admitted(
+                        request
+                            .iter()
+                            .zip(chunks)
+                            .zip(providers)
+                            .enumerate()
+                            .filter_map(|(index, ((requested, chunk), &count))| {
+                                (requested && matches!(chunk, Chunk::Unknown { .. }))
+                                    .then_some((index, count))
+                            }),
+                    );
+                }
+                requests
+                    .frame(piece_bits(final_request.iter()))
+                    .map(|frame| WapFlush::Request(frame).boxed())
+            });
+            (added_bytes, observation)
         });
 
         match update {
@@ -2511,19 +2573,24 @@ impl<E: EthSpec> Aggregate<E> {
         let announcement = self.announcement(have);
         for (peer_id, sender) in omitted {
             let chunks = &self.chunks;
-            let refreshed = sender.update_metadata(self.object_id.clone(), |unsent| {
+            let requests = self.reception.as_mut().and_then(|r| r.requests());
+            let refreshed = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
                 if unsent.is_none() {
-                    return false;
+                    return (false, None);
                 }
-                *unsent = Some(Self::replacing_metadata(
+                let (metadata, final_request) = Self::replacing_metadata(
                     chunks,
                     peer_id,
                     unsent.as_deref(),
                     have,
                     None,
                     announcement.clone(),
-                ));
-                true
+                );
+                *unsent = Some(metadata);
+                let observation = requests
+                    .and_then(|requests| requests.frame(piece_bits(final_request.iter())))
+                    .map(|frame| WapFlush::Request(frame).boxed());
+                (true, observation)
             });
             // If the subscription of the peer ended, there is nothing left to send to it.
             if matches!(refreshed, Ok(true)) {
@@ -2566,8 +2633,9 @@ impl<E: EthSpec> Aggregate<E> {
         peer_id: PeerId,
         sender: &PieceSender,
         have: &ProofChunkBitmap<E>,
+        service: Option<&mut ProviderRequest>,
     ) -> bool {
-        let Some(pieces_bytes) = self.queue_chunk(index, peer_id, sender) else {
+        let Some(pieces_bytes) = self.queue_chunk(index, peer_id, sender, service) else {
             return false;
         };
         let is_news = self
@@ -2575,7 +2643,7 @@ impl<E: EthSpec> Aggregate<E> {
             .get(&peer_id)
             .is_none_or(|aggregate_peer| aggregate_peer.announced.as_ref() != Some(have));
         let metadata_bytes = if is_news {
-            self.update_metadata(peer_id, sender, have, None, "chunk")
+            self.update_metadata(peer_id, sender, have, None, None, "chunk")
                 .unwrap_or_default()
         } else {
             0
@@ -2708,7 +2776,7 @@ impl<E: EthSpec> Aggregate<E> {
             };
             let _ = candidate.skip.set(index, true);
             // If the chunk can't be sent to the peer, it is pushed to another one instead.
-            if self.send_chunk(index, candidate.peer_id, candidate.sender, have) {
+            if self.send_chunk(index, candidate.peer_id, candidate.sender, have, None) {
                 metrics::inc_counter_vec(
                     &metrics::AGGREGATE_DISSEMINATION_CHUNKS_SENT,
                     &["pushed"],
@@ -2833,7 +2901,7 @@ impl<E: EthSpec> Aggregate<E> {
         // If the subscription of the peer ended, the peer is cleaned up. An announcement that
         // replaces one waggle did not send yet is no further message.
         let Some(metadata_bytes) =
-            self.update_metadata(peer_id, sender, have, None, "announcement")
+            self.update_metadata(peer_id, sender, have, None, None, "announcement")
         else {
             return false;
         };
@@ -3045,29 +3113,19 @@ impl<E: EthSpec> Aggregate<E> {
             if request.is_zero() {
                 continue;
             }
-            let Some(metadata_bytes) =
-                self.update_metadata(peer_id, candidate.sender, &have, Some(request), "request")
-            else {
+            let Some(metadata_bytes) = self.update_metadata(
+                peer_id,
+                candidate.sender,
+                &have,
+                Some(request),
+                providers.as_ref(),
+                "request",
+            ) else {
                 // The subscription of the peer ended. Nothing tells us to ask another peer, so
                 // try again in a while.
                 self.request_retry_at = now.checked_add(REQUEST_RETRY_DELAY);
                 continue;
             };
-            if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests())
-                && let Some(providers) = &providers
-            {
-                requests.admitted(
-                    request
-                        .iter()
-                        .zip(&self.chunks)
-                        .zip(providers)
-                        .enumerate()
-                        .filter_map(|(index, ((requested, chunk), &count))| {
-                            (requested && matches!(chunk, Chunk::Unknown { .. }))
-                                .then_some((index, count))
-                        }),
-                );
-            }
             self.observe_sent(0, metadata_bytes);
             for (requested, chunk) in request.iter().zip(&mut self.chunks) {
                 if requested
@@ -3152,6 +3210,7 @@ struct Message<E: EthSpec> {
     id: AggregateId,
     metadata: Option<ProofChunkMetadata<E>>,
     piece: Option<Piece<E>>,
+    service: Option<ProviderRequest>,
 }
 
 /// An `AggregatePiece`, decoded: a chunk, and the header if the sender included it.
@@ -3225,15 +3284,74 @@ impl<E: EthSpec> TryFrom<ObjectPieces> for Message<E> {
     type Error = Error;
 
     fn try_from(value: ObjectPieces) -> Result<Self, Self::Error> {
+        Self::decode(value, |_, _, _| None)
+    }
+}
+
+impl<E: EthSpec> Message<E> {
+    fn decode(
+        value: ObjectPieces,
+        observe: impl FnOnce(AggregateId, &[u8], &ProofChunkBitmap<E>) -> Option<ProviderRequest>,
+    ) -> Result<Self, Error> {
+        let id = AggregateId::from_ssz_bytes(&value.object_id).map_err(Error::SszDecodeError)?;
+        let metadata = value
+            .metadata
+            .map(|metadata| ProofChunkMetadata::from_ssz_bytes(&metadata))
+            .transpose()
+            .map_err(Error::SszDecodeError)?;
+        let service = metadata
+            .as_ref()
+            .and_then(|metadata| observe(id, &value.object_id, &metadata.request));
         Ok(Self {
-            id: AggregateId::from_ssz_bytes(&value.object_id).map_err(Error::SszDecodeError)?,
-            metadata: value
-                .metadata
-                .map(|metadata| ProofChunkMetadata::from_ssz_bytes(&metadata))
-                .transpose()
-                .map_err(Error::SszDecodeError)?,
+            id,
+            metadata,
             piece: value.pieces.map(|piece| decode_piece(&piece)).transpose()?,
+            service,
         })
+    }
+}
+
+fn piece_bits(bitmap: impl Iterator<Item = bool>) -> u64 {
+    bitmap
+        .take(wap::PIECES)
+        .enumerate()
+        .fold(0_u64, |bits, (index, set)| bits | (u64::from(set) << index))
+}
+
+enum WapFlush {
+    Request(RequestFrame),
+    Response(ResponseFrame),
+}
+
+impl WapFlush {
+    fn boxed(self) -> Box<dyn FlushObserver> {
+        Box::new(self)
+    }
+}
+
+impl FlushObserver for WapFlush {
+    fn poll_started(&mut self) {
+        match self {
+            Self::Request(frame) => frame.poll_started(),
+            Self::Response(frame) => frame.poll_started(),
+        }
+    }
+
+    fn poll_finished(&mut self, outcome: FlushOutcome) {
+        let flushed = match outcome {
+            FlushOutcome::Flushed {
+                poll_started,
+                flushed_at,
+            } => Some(FlushTimes {
+                poll_started,
+                flushed_at,
+            }),
+            FlushOutcome::Pending | FlushOutcome::Failed => None,
+        };
+        match self {
+            Self::Request(frame) => frame.poll_finished(flushed),
+            Self::Response(frame) => frame.poll_finished(flushed),
+        }
     }
 }
 
@@ -3972,7 +4090,7 @@ mod tests {
         // Once we sent it the chunk it lacked, it has every chunk as well, so our next chunk is
         // no news to either.
         let sender = peers[&lacking].sender().unwrap();
-        assert!(aggregate.send_chunk(0, lacking, sender, &aggregate.have()));
+        assert!(aggregate.send_chunk(0, lacking, sender, &aggregate.have(), None));
         assert_eq!(sent_chunks(&lacking_receiver), vec![0]);
         aggregate.chunks[2] = aggregate.chunks[1].clone();
         aggregate.announce(&peers, now);
@@ -4437,7 +4555,7 @@ mod tests {
                 .unwrap()
                 .requests()
                 .unwrap()
-                .data("duty")
+                .data("duty", &pq_measurement::point().unwrap())
                 .unwrap()
         };
 
@@ -4508,6 +4626,129 @@ mod tests {
             "none",
         );
         assert_eq!(pq_measurement::duty::get(&key), Some((stale, 0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wap_provider_captures_malformed_and_only_serves_causal_chunks() {
+        let mut config = pq_measurement::Config::new(
+            "http://127.0.0.1:1",
+            "wap-native-provider",
+            "wap-native-provider",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        config.wap_enabled = true;
+        let recorder = pq_measurement::Recorder::start(config).unwrap();
+        assert!(pq_measurement::install_global(recorder.clone()).is_ok());
+
+        let mut rig = Rig::with_timing(WAP);
+        let (peer, receiver) = rig.add_peer();
+        let send = |rig: &mut Rig, peer, id, requested: &[usize], piece| {
+            rig.service.handle_waggle_event(TopicEvent::Pieces {
+                peer_id: peer,
+                connection_id: connection(0),
+                pieces: object_pieces(
+                    id,
+                    Some(metadata(&[], requested).as_ssz_bytes().into()),
+                    piece,
+                ),
+            });
+        };
+
+        // Decode selection is independent of the later rejection of the broken chunk.
+        let held = (0..256)
+            .map(|aggregator| TestAggregate::new(SLOT, aggregator, &[0, 1, 2]))
+            .find(|aggregate| {
+                send(&mut rig, peer, aggregate.id, &[7, 8, 9], Some(Bytes::new()));
+                !rig.service.service_observations.is_empty()
+            })
+            .expect("the test identities include an ordinary sample");
+        assert!(!rig.tracks(held.id));
+        assert_eq!(
+            rig.service.service_observations.next().now_or_never(),
+            Some(Some(()))
+        );
+
+        rig.hold(&held, &[7, 8, 10, 11]);
+        let sender = rig.service.peers[&peer].sender().unwrap().clone();
+        let aggregate = rig.aggregate(held.id);
+        assert!(aggregate.send_chunk(7, peer, &sender, &aggregate.have(), None));
+        send(&mut rig, peer, held.id, &[7, 8, 9], None);
+        // The push is already queued. Only 8 is a causal reply, and we lack 9.
+        assert_eq!(rig.service.service_observations.next().now_or_never(), None);
+        let take = || {
+            Message::<E>::try_from(receiver.try_recv().unwrap())
+                .unwrap()
+                .piece
+                .unwrap()
+                .chunk
+                .index
+        };
+        assert_eq!(take(), 7);
+        assert_eq!(rig.service.service_observations.next().now_or_never(), None);
+        assert_eq!(take(), 8);
+        // A test receiver discards the frame observation without a transport flush.
+        assert_eq!(
+            rig.service.service_observations.next().now_or_never(),
+            Some(Some(()))
+        );
+
+        send(&mut rig, peer, held.id, &[7, 8, 9], None);
+        assert_eq!(
+            rig.service.service_observations.next().now_or_never(),
+            Some(Some(()))
+        );
+        assert!(receiver.try_recv().is_none());
+
+        // A queued but unflushed response does not keep the observation open indefinitely.
+        send(&mut rig, peer, held.id, &[10], None);
+        assert_eq!(rig.service.service_observations.next().now_or_never(), None);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(rig.service.service_observations.next().await, Some(()));
+        assert_eq!(take(), 10);
+
+        // The subscription's close settles the response even while sender
+        // clones keep the native send queue alive.
+        send(&mut rig, peer, held.id, &[11], None);
+        assert_eq!(rig.service.service_observations.next().now_or_never(), None);
+        drop(receiver);
+        assert_eq!(sender.len(), 1);
+        assert_eq!(
+            rig.service.service_observations.next().now_or_never(),
+            Some(Some(()))
+        );
+        // A decoded request keeps its own observation through native header deferral.
+        let mut deferred = Rig::with_timing(WAP);
+        let (header_sender, _header_receiver) = deferred.add_peer();
+        let (requester, responses) = deferred.add_peer();
+        deferred.receive(header_sender, held.id, None, Some(held.piece(11, true)));
+        assert_eq!(deferred.headers_to_verify(), 1);
+        send(&mut deferred, requester, held.id, &[11], None);
+        assert_eq!(
+            deferred.service.service_observations.next().now_or_never(),
+            None
+        );
+        assert!(responses.try_recv().is_none());
+        deferred.verdict(Some(AggregateHeaderVerdict::Valid)).await;
+        assert_eq!(
+            deferred.service.service_observations.next().now_or_never(),
+            None
+        );
+        assert_eq!(sent(&responses)[0].piece.as_ref().unwrap().chunk.index, 11);
+        assert_eq!(
+            deferred.service.service_observations.next().now_or_never(),
+            Some(Some(()))
+        );
+
+        let generated = recorder
+            .snapshot()
+            .families
+            .into_iter()
+            .find(|(name, _)| *name == "pq.wap_service")
+            .unwrap()
+            .1
+            .generated;
+        assert_eq!(generated, 6);
     }
 
     #[test]
@@ -5016,7 +5257,7 @@ mod tests {
             // We send a peer a chunk, and our metadata goes along with it.
             let have = aggregate.have();
             let sender = peers[served].sender().unwrap();
-            assert!(aggregate.send_chunk(0, *served, sender, &have));
+            assert!(aggregate.send_chunk(0, *served, sender, &have, None));
             let messages = sent(served_receiver);
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].piece.as_ref().unwrap().chunk.index, 0);
@@ -5251,7 +5492,7 @@ mod tests {
         sender.try_send(other_object.clone(), Bytes::new()).unwrap();
         peers.get_mut(&full).unwrap().sender = Some(sender);
         let sender = peers[&full].sender().unwrap();
-        assert!(!aggregate.send_chunk(0, full, sender, &have));
+        assert!(!aggregate.send_chunk(0, full, sender, &have, None));
         assert!(
             aggregate
                 .peers
@@ -5435,6 +5676,7 @@ mod tests {
                 aggregators: HashMap::new(),
                 header_verdicts: FuturesUnordered::new(),
                 aggregate_outcomes: FuturesUnordered::new(),
+                service_observations: FuturesUnordered::new(),
             };
             let controls = Controls {
                 _messages: messages,
@@ -5501,6 +5743,7 @@ mod tests {
                 id,
                 metadata,
                 piece,
+                service: None,
             };
             self.service.handle_message(peer_id, message);
         }

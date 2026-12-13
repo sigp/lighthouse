@@ -1195,7 +1195,7 @@ async fn global_hook_lifecycles_export_real_canonical_records() {
     let captured_received = crate::gossip::exercise_test_unlocked_emission();
     crate::gossip::exercise_test_eviction_and_full_export_queue();
     let (handoff_owner, handoff_operation) = crate::handoff::exercise_test_ownership();
-    crate::waggle::exercise_export();
+    crate::waggle::exercise_export().await;
     crate::wap::exercise_duties();
 
     let proposal_key = duty::proposal_key(100);

@@ -5,9 +5,8 @@ use crate::{
     wap::{self, Cohort, Requests},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::sync::{
-    LazyLock, OnceLock,
+    LazyLock,
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
@@ -15,7 +14,6 @@ const PIECES: usize = 64;
 const NEVER_RETAINED: u32 = u32::MAX;
 const SAMPLE_CAPACITY: usize = 256;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static SAMPLE_NODE_OFFSET: OnceLock<u8> = OnceLock::new();
 static PROGRESS: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
     metrics::try_create_int_counter_vec(
         "pq_measurement_waggle_progress_total",
@@ -112,15 +110,13 @@ impl Reception {
             .wap_enabled
             .then(|| wap::CachePoint::capture(recorder));
         progress("tracker");
-        let node_offset =
-            *SAMPLE_NODE_OFFSET.get_or_init(|| Sha256::digest(recorder.node_id())[0] & 0x0f);
-        let ordinary = chunks == PIECES && Sha256::digest(object_id)[0] & 0x0f == node_offset;
+        let ordinary = chunks == PIECES && wap::ordinary(recorder, object_id);
         let cohort = if recorder.wap_enabled
             && let Some(slot) = message.waggle_slot()
         {
             wap::tracker("all", "candidate");
             if chunks == PIECES {
-                Cohort::at_creation(slot, ordinary, committee)
+                Some(Cohort::at_creation(slot, ordinary, committee))
             } else {
                 wap::loss("requests", "unsupported_piece_count");
                 None
@@ -185,12 +181,12 @@ impl Reception {
         }
     }
 
-    fn add_samples(&self, data: &mut Value, sample: &PieceProgress) -> bool {
+    fn add_samples(&self, data: &mut Value, sample: &PieceProgress, terminal: &Point) -> bool {
         let wap_sample = self.cohort.as_ref().and_then(Cohort::sample);
         if let Some(value) = sample.data() {
             data["waggle_progress"] = value;
             if let (Some(cohort), Some(requests)) = (wap_sample, &sample.requests) {
-                if let Some(value) = requests.data(cohort) {
+                if let Some(value) = requests.data(cohort, terminal) {
                     data["wap_requests"] = value;
                     return true;
                 }
@@ -232,7 +228,7 @@ impl Reception {
         });
         let attached = sample
             .as_ref()
-            .is_some_and(|sample| self.add_samples(&mut data, sample));
+            .is_some_and(|sample| self.add_samples(&mut data, sample, &received));
         let receipt =
             crate::gossip::waggle_received(self.message.clone(), received, metadata, data);
         if let Some(sample) = sample {
@@ -266,7 +262,7 @@ impl Reception {
             cohort.close();
         }
         if let Some(sample) = self.progress.take() {
-            if self.add_samples(&mut data, &sample)
+            if self.add_samples(&mut data, &sample, terminal)
                 && let Some(cohort) = self.cohort.as_ref().and_then(Cohort::sample)
             {
                 wap::tracker(cohort, "attached");
@@ -337,8 +333,9 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(crate) fn exercise_export() {
+pub(crate) async fn exercise_export() {
     use crate::gossip;
+    use sha2::{Digest, Sha256};
 
     let recorder = global().unwrap();
     let node_offset = Sha256::digest(recorder.node_id())[0] & 0x0f;
@@ -363,19 +360,19 @@ pub(crate) fn exercise_export() {
                     root,
                 );
                 let tracker = Reception::new(message.clone(), &object_id, 64, || None).unwrap();
-                return (message, tracker);
+                return (message, tracker, object_id);
             }
         }
         panic!("test identity selection failed");
     };
 
-    let (_, empty) = new(3100, true);
+    let (_, empty, _) = new(3100, true);
     // An actual later duty does not promote an ordinary tracker.
     wap::note_duty(3100, 3);
     empty.incomplete(&recorder.point(), "expired", "timeout");
 
     wap::note_duty(3101, 3);
-    let (_, mut failed) = new(3101, false);
+    let (_, mut failed, _) = new(3101, false);
     failed.header(|| Some(3));
     for index in (0..PIECES).rev() {
         failed.retain(index, index == 0);
@@ -395,18 +392,48 @@ pub(crate) fn exercise_export() {
         )
     };
     wap::note_duty(3102, 3);
-    let (message, mut received) = new(3102, true);
+    let (message, mut received, object_id) = new(3102, true);
     let requests = received.requests().unwrap();
     requests.advertised((0..PIECES).map(|index| [0, 1, 63].contains(&index)));
     requests.admitted([(0, 1), (63, 2)]);
     requests.expired(0);
     requests.expired(0);
     requests.admitted([(0, 3)]);
+    let mut failed_write = requests.frame(1).unwrap();
+    failed_write.poll_started();
+    failed_write.poll_finished(None);
+    let mut flushed_write = requests.frame(1 << 63).unwrap();
+    flushed_write.poll_started();
+    let at = std::time::Instant::now();
+    flushed_write.poll_finished(Some(wap::FlushTimes {
+        poll_started: at,
+        flushed_at: at,
+    }));
     received.header(|| Some(3));
     for index in (0..PIECES).rev() {
         received.retain(index, index == 0);
     }
     let receipt = received.complete(recorder.point(), metadata(3102)).unwrap();
+    // A response is attributed solely to the specific request that queued it.
+    let bitmap = (1 << 0) | (1 << 2) | (1 << 63);
+    let (mut request, observation) =
+        wap::ProviderRequest::decoded(&object_id, || bitmap, || message.clone()).unwrap();
+    let failed = request.response(2).unwrap();
+    let mut response = request.response(63).unwrap();
+    drop(request);
+    drop(failed);
+    response.poll_started();
+    let at = std::time::Instant::now();
+    response.poll_finished(Some(wap::FlushTimes {
+        poll_started: at,
+        flushed_at: at,
+    }));
+    observation.emit().await;
+
+    let (repeated, observation) =
+        wap::ProviderRequest::decoded(&object_id, || bitmap, || message.clone()).unwrap();
+    drop(repeated);
+    observation.emit().await;
     let retry_observation = receipt.submitted().unwrap();
     retry_observation.executing();
     let scope = gossip::started_waggle(receipt.key()).unwrap();
@@ -425,7 +452,7 @@ pub(crate) fn exercise_export() {
     // another committee drops a duty-only candidate's progress and request attachment.
     for (slot, committee) in [(3103, None), (3104, Some(4))] {
         wap::note_duty(slot, 3);
-        let (_, mut tracker) = new(slot, false);
+        let (_, mut tracker, _) = new(slot, false);
         tracker.header(|| committee);
         tracker.incomplete(&recorder.point(), "expired", "timeout");
     }
@@ -445,7 +472,7 @@ pub(crate) fn exercise_export() {
     }
 
     for (slot, correlated) in [(3106, false), (3107, true)] {
-        let (_, mut tracker) = new(slot, false);
+        let (_, mut tracker, _) = new(slot, false);
         tracker.retain(PIECES - 1, true);
         let receipt = tracker.complete(recorder.point(), metadata(slot)).unwrap();
         receipt.submitted().unwrap().executing();
@@ -526,7 +553,13 @@ pub(crate) fn check_export(records: &[Value]) {
     let receipt = waggle("pq.aggregate_received", 3102).next().unwrap();
     let requests = &receipt["wap_requests"];
     assert_eq!(requests["sample"], "both");
-    assert!(requests.get("first_write_us").is_none());
+    assert_eq!(requests["first_write_us"][0], NEVER_RETAINED);
+    assert_eq!(requests["first_write_us"][1], NEVER_RETAINED);
+    assert_ne!(requests["first_write_us"][63], NEVER_RETAINED);
+    assert!(
+        requests["first_write_us"][63].as_u64().unwrap()
+            >= requests["first_request_us"][63].as_u64().unwrap()
+    );
     assert!(requests.get("first_write_tags").is_none());
     assert_eq!(requests["providers_at_request"][0], 1);
     assert_eq!(requests["providers_at_request"][63], 2);
@@ -538,6 +571,17 @@ pub(crate) fn check_export(records: &[Value]) {
     assert_eq!(requests["timeouts"][0], 1);
     assert_eq!(requests["first_available_us"][2], NEVER_RETAINED);
     assert_eq!(requests["first_request_us"][1], NEVER_RETAINED);
+    let service = waggle("pq.wap_service", 3102).collect::<Vec<_>>();
+    assert_eq!(service.len(), 2);
+    assert_eq!(service[0]["requested_indices"], json!([0, 2, 63]));
+    assert_eq!(service[0]["response_offsets_us"][0], NEVER_RETAINED);
+    assert_eq!(service[0]["response_offsets_us"][1], NEVER_RETAINED);
+    assert_ne!(service[0]["response_offsets_us"][2], NEVER_RETAINED);
+    assert!(service[0].get("request_tag").is_none());
+    assert_eq!(
+        service[1]["response_offsets_us"],
+        json!(vec![NEVER_RETAINED; 3])
+    );
     let attempts = waggle("pq.aggregate_processed", 3102).collect::<Vec<_>>();
     assert_eq!(attempts.len(), 2);
     assert!(

@@ -1,14 +1,19 @@
-//! Opt-in native Waggle requester and publication-suppression observations.
+//! Opt-in native Waggle requester, provider and publication-suppression observations.
 use crate::{Point, Recorder, global};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+mod flush;
+pub use flush::{FlushTimes, ProviderRequest, RequestFrame, ResponseFrame, ServiceObservation};
+
 use std::{
     collections::BTreeMap,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 pub const PIECES: usize = 64;
 const NEVER: u32 = u32::MAX;
 const DUTY_SLOTS: usize = 256;
+static SAMPLE_NODE_OFFSET: OnceLock<u8> = OnceLock::new();
 static DUTIES: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static COHORTS: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLock::new(|| {
     metrics::try_create_int_counter_vec(
@@ -36,11 +41,11 @@ pub(crate) fn context(observed: bool) -> Value {
     json!({
         "requests": {
             "coverage": coverage,
-            "description": if observed {format!("{SAMPLING_POLICY} Duty discovery uses the BN's validated local aggregation duties (256 slots retained). Accepted metadata, provider count at scheduler reservation with remaining per-peer capacity, and successful native metadata admission. Timeouts are observed in native expiry scans and the overdue other-peer retention path, once per outstanding attempt. A reply/cancellation that clears an attempt before an expiry observation contributes no timeout. Health counts candidates, cohort selection, capacity, attachment, late discovery and loss. No retrospective promotion or request tags.")} else {"No native Waggle requester in this process.".into()}
+            "description": if observed {format!("{SAMPLING_POLICY} Duty discovery uses the BN's validated local aggregation duties (256 slots retained). A contended duty snapshot counts as a duty-selection loss and preserves the ordinary sample. Accepted metadata, provider count at scheduler reservation with remaining per-peer capacity, and successful native metadata admission. Timeouts are observed in native expiry scans and the overdue other-peer retention path, once per outstanding attempt. A reply/cancellation that clears an attempt before an expiry observation contributes no timeout. Health counts candidates, cohort selection, capacity, attachment, late discovery and loss. No retrospective promotion or request tags.")} else {"No native Waggle requester in this process.".into()}
         },
         "request_writes": {
-            "coverage": "disabled",
-            "description": "Outbound frame flushes are outside this profile. No request tags."
+            "coverage": coverage,
+            "description": if observed {"Waggle stream writer after successful flush of the complete frame, using the final outgoing SSZ request bitmap after replacement and coalescing. Uses the request tracker cohort and closure. The writer commits successful flushes synchronously. A flush with unresolved ordering at closure or invalid timing counts as capture loss. Correlation stays local to the tracker."} else {"No native Waggle requester in this process."}
         },
         "suppression_ready": {
             "coverage": coverage,
@@ -51,10 +56,16 @@ pub(crate) fn context(observed: bool) -> Value {
             "description": if observed {"Local PQ publication verifier, at the positive early observed-attestations cache lookup or at the final cache observe decision under the same cache guard. Bound to a unique local duty or the exact revision in the current validated HTTP handoff. Each revision closes once in this process. A boolean coverage check exposes no covering message identity."} else {"No native Waggle publication verifier in this process."}
         },
         "service": {
-            "coverage": "disabled",
-            "description": "No provider response timing or cross-peer tags."
+            "coverage": coverage,
+            "description": if observed {"At native AggregateID and SSZ metadata decode, sample nonempty 64-piece bitmaps using the ordinary AggregateID rule (one sixteenth). This includes metadata with a malformed accompanying piece and decodes rejected by native handling. Only exact response pieces queued by this request are counted at successful complete Waggle frame flush. Close on final local disposition, when the response subscription ends, or at the first observed two-second timer expiry. Writes are limited to the first two seconds from decode. Each process tracks up to 256 active requests. Unresolved flush polls and observations still pending at topic shutdown count as loss. Correlation stays local to the decoded request."} else {"No native Waggle provider in this process."}
         }
     })
+}
+
+pub(crate) fn ordinary(recorder: &Recorder, object_id: &[u8]) -> bool {
+    let node_offset =
+        *SAMPLE_NODE_OFFSET.get_or_init(|| Sha256::digest(recorder.node_id())[0] & 0x0f);
+    Sha256::digest(object_id)[0] & 0x0f == node_offset
 }
 
 pub fn enabled() -> bool {
@@ -118,7 +129,7 @@ fn duties_at(slot: u64) -> Option<u64> {
 pub(crate) struct Cohort {
     pub(crate) ordinary: bool,
     slot: u64,
-    known_duties: u64,
+    known_duties: Option<u64>,
     committee: Option<u64>,
     duty_candidate: bool,
 }
@@ -128,17 +139,19 @@ impl Cohort {
         slot: u64,
         ordinary: bool,
         committee: impl FnOnce() -> Option<u64>,
-    ) -> Option<Self> {
-        let known_duties = duties_at(slot)?;
+    ) -> Self {
+        let known_duties = duties_at(slot);
         let mut cohort = Self {
             ordinary,
             slot,
             known_duties,
-            committee: (known_duties != 0).then(committee).flatten(),
+            committee: known_duties
+                .filter(|&duties| duties != 0)
+                .and_then(|_| committee()),
             duty_candidate: false,
         };
-        cohort.duty_candidate = cohort.duty_matches(known_duties);
-        Some(cohort)
+        cohort.duty_candidate = cohort.matches_creation_duty();
+        cohort
     }
 
     fn duty_matches(&self, duties: u64) -> bool {
@@ -148,10 +161,15 @@ impl Cohort {
         }
     }
 
+    fn matches_creation_duty(&self) -> bool {
+        self.known_duties
+            .is_some_and(|duties| self.duty_matches(duties))
+    }
+
     pub(crate) fn sample(&self) -> Option<&'static str> {
         match (
             self.ordinary,
-            self.duty_candidate && self.duty_matches(self.known_duties),
+            self.duty_candidate && self.matches_creation_duty(),
         ) {
             (true, true) => Some("both"),
             (true, false) => Some("ordinary"),
@@ -162,13 +180,14 @@ impl Cohort {
 
     pub(crate) fn verified_committee(&mut self, committee: u64) {
         self.committee = Some(committee);
-        if !self.duty_candidate && self.duty_matches(self.known_duties) {
+        if !self.duty_candidate && self.matches_creation_duty() {
             loss("duty_selection", "committee_changed");
         }
     }
 
     pub(crate) fn close(&self) {
-        if !self.duty_matches(self.known_duties)
+        if self.known_duties.is_some()
+            && !self.matches_creation_duty()
             && duties_at(self.slot).is_some_and(|duties| self.duty_matches(duties))
         {
             tracker(self.sample().unwrap_or("unselected"), "late_duty");
@@ -183,6 +202,7 @@ pub struct Requests {
     started_ns: u64,
     first_available_us: [u32; PIECES],
     first_request_us: [u32; PIECES],
+    writes: flush::SharedCapture<flush::FrameStamps>,
     providers_at_request: [u16; PIECES],
     retries: [u16; PIECES],
     timeouts: [u16; PIECES],
@@ -197,6 +217,7 @@ impl Requests {
             started_ns: started.mono_ns,
             first_available_us: [NEVER; PIECES],
             first_request_us: [NEVER; PIECES],
+            writes: Arc::new(Box::new(flush::FrameStamps::default())),
             providers_at_request: [0; PIECES],
             retries: [0; PIECES],
             timeouts: [0; PIECES],
@@ -274,25 +295,45 @@ impl Requests {
         }
     }
 
-    fn offset(&self, now: u64) -> Option<u32> {
-        u32::try_from(now.checked_sub(self.started_ns)? / 1000)
-            .ok()
-            .filter(|&elapsed| elapsed != NEVER)
+    pub fn frame(&self, bitmap: u64) -> Option<RequestFrame> {
+        (bitmap != 0).then(|| RequestFrame::new(&self.writes, bitmap))
     }
 
-    pub fn data(&self, sample: &str) -> Option<Value> {
+    fn offset(&self, now: u64) -> Option<u32> {
+        offset_us(self.started_ns, now)
+    }
+
+    pub fn data(&self, sample: &str, terminal: &Point) -> Option<Value> {
+        let first_write_us = self
+            .writes
+            .offsets(self.started_ns, terminal.mono_ns.parse().ok()?, u64::MAX)
+            .map_err(|reason| loss("request_writes", reason))
+            .ok()?;
+        for (&write, &request) in first_write_us.iter().zip(&self.first_request_us) {
+            if write != NEVER && (request == NEVER || write < request) {
+                loss("request_writes", "write_without_admission");
+                return None;
+            }
+        }
         self.valid.then(|| {
             json!({
                 "started": self.started,
                 "sample": sample,
                 "first_available_us": self.first_available_us.as_slice(),
                 "first_request_us": self.first_request_us.as_slice(),
+                "first_write_us": first_write_us.as_slice(),
                 "providers_at_request": self.providers_at_request.as_slice(),
                 "retries": self.retries.as_slice(),
                 "timeouts": self.timeouts.as_slice()
             })
         })
     }
+}
+
+fn offset_us(started: u64, now: u64) -> Option<u32> {
+    u32::try_from(now.checked_sub(started)? / 1000)
+        .ok()
+        .filter(|&elapsed| elapsed != NEVER)
 }
 
 fn increment(counts: &mut [u16; PIECES], index: usize) -> bool {
@@ -460,11 +501,20 @@ mod tests {
             started_ns: 100,
             first_available_us: [NEVER; PIECES],
             first_request_us: [NEVER; PIECES],
+            writes: Arc::new(Box::new(flush::FrameStamps::default())),
             providers_at_request: [0; PIECES],
             retries: [0; PIECES],
             timeouts: [0; PIECES],
             timed_out: 0,
             valid: true,
+        }
+    }
+
+    fn terminal() -> Point {
+        Point {
+            process_id: "p".into(),
+            unix_ns: "2400".into(),
+            mono_ns: "2400".into(),
         }
     }
 
@@ -479,15 +529,25 @@ mod tests {
             let mut cohort = Cohort {
                 ordinary,
                 slot: 0,
-                known_duties: 1 << 3,
+                known_duties: Some(1 << 3),
                 committee,
                 duty_candidate: false,
             };
-            cohort.duty_candidate = cohort.duty_matches(cohort.known_duties);
+            cohort.duty_candidate = cohort.matches_creation_duty();
             assert_eq!(cohort.sample(), initially);
             cohort.verified_committee(verified);
             assert_eq!(cohort.sample(), finally);
         }
+    }
+
+    #[test]
+    fn duty_lookup_contention_keeps_ordinary_selection() {
+        let _guard = DUTIES.lock().unwrap();
+        let cohort = Cohort::at_creation(42, true, || panic!("no duty lookup"));
+        assert_eq!(cohort.sample(), Some("ordinary"));
+        assert_eq!(cohort.known_duties, None);
+        let outside = Cohort::at_creation(42, false, || panic!("no duty lookup"));
+        assert_eq!(outside.sample(), None);
     }
 
     #[test]
@@ -510,7 +570,7 @@ mod tests {
         assert_eq!(requests.providers_at_request[63], 2);
         assert_eq!(requests.retries[63], 2);
         assert_eq!(requests.timeouts[63], 2);
-        assert!(requests.data("ordinary").is_some());
+        assert!(requests.data("ordinary", &terminal()).is_some());
         assert_eq!(requests.providers_at_request[62], 0);
         assert_eq!(requests.timeouts[62], 0);
     }
@@ -519,28 +579,34 @@ mod tests {
     fn requester_drops_invalid_and_overflowed_vectors() {
         let mut overflow = requests();
         overflow.admitted_at(100, 0, usize::from(u16::MAX) + 1);
-        assert!(overflow.data("ordinary").is_none());
+        assert!(overflow.data("ordinary", &terminal()).is_none());
 
         let mut overflow = requests();
         overflow.admitted_at(100, 0, 1);
         overflow.retries[0] = u16::MAX;
         overflow.admitted_at(100, 0, 1);
-        assert!(overflow.data("ordinary").is_none());
+        assert!(overflow.data("ordinary", &terminal()).is_none());
 
         let mut overflow = requests();
         overflow.advertised_at(100 + 1_000 * u64::from(NEVER), std::iter::once(true));
-        assert!(overflow.data("ordinary").is_none());
+        assert!(overflow.data("ordinary", &terminal()).is_none());
 
         let mut missed_admission = requests();
         missed_admission.expired(0);
-        assert!(missed_admission.data("ordinary").is_none());
+        assert!(missed_admission.data("ordinary", &terminal()).is_none());
     }
 
     #[test]
-    fn immutable_coverage_is_independent_and_optional_paths_are_disabled() {
+    fn immutable_coverage_identifies_all_native_hooks() {
         for observed in [false, true] {
             let context = context(observed);
-            for field in ["requests", "suppression_ready", "suppression"] {
+            for field in [
+                "requests",
+                "request_writes",
+                "suppression_ready",
+                "suppression",
+                "service",
+            ] {
                 assert_eq!(
                     context[field]["coverage"],
                     if observed {
@@ -549,9 +615,6 @@ mod tests {
                         "not_applicable"
                     }
                 );
-            }
-            for field in ["request_writes", "service"] {
-                assert_eq!(context[field]["coverage"], "disabled");
             }
         }
     }

@@ -283,7 +283,7 @@ validator_metrics = { path = "validator_client/validator_metrics" }
 validator_services = { path = "validator_client/validator_services" }
 validator_store = { path = "validator_client/validator_store" }
 validator_test_rig = { path = "testing/validator_test_rig" }
-waggle = { git = "https://github.com/dknopik/waggle", rev = "ebff8e8fbd5be980d02ed6be82ecf95cc6ebb0d8" }
+waggle = { git = "https://github.com/ethDreamer/waggle", rev = "cc398a26241efe82f070346218343b2f2348dc2d" }
 warp = { version = "0.4", default-features = false, features = ["server"] }
 warp_utils = { path = "common/warp_utils" }
 webpki-roots = "1"
