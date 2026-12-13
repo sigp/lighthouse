@@ -41,9 +41,13 @@ const MAX_MISSING_PAYLOADS: usize = 2;
 /// be lost: a node joins the attestation subnets with the first subscription of its validator
 /// client.
 const MIN_ATTESTER_INCLUSION_PERCENT: usize = 90;
-/// The share of the validators that are in the core of the attesting set. There is no orbit,
-/// so the others propose and do not attest.
-const ATTESTING_SET_PERCENT: usize = 80;
+/// The share of the validators that are in the core of the attesting set, whose votes justify
+/// and count in fork choice.
+const CORE_PERCENT: usize = 80;
+/// The share of the validators that the orbit of the attesting set has a seat for: half of
+/// the validators outside the core, drawn anew for each epoch. They attest too. The rest
+/// propose and do not attest.
+const ORBIT_PERCENT: usize = 10;
 
 const SUGGESTED_FEE_RECIPIENT: [u8; 20] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -81,7 +85,8 @@ pub fn run_pq_sim(matches: &ArgMatches) -> Result<(), String> {
     println!("PQ Simulator:");
     println!(" nodes: {}", node_count);
     println!(" validators-per-node: {}", validators_per_node);
-    println!(" attesting-set-percent: {}", ATTESTING_SET_PERCENT);
+    println!(" core-percent: {}", CORE_PERCENT);
+    println!(" orbit-percent: {}", ORBIT_PERCENT);
     println!(" speed-up-factor: {}", speed_up_factor);
     println!(" continue-after-checks: {}", continue_after_checks);
     println!(" log-dir: {:?}", log_dir);
@@ -186,9 +191,9 @@ pub fn run_pq_sim(matches: &ArgMatches) -> Result<(), String> {
     spec.genesis_delay = genesis_delay;
     spec.min_genesis_time = 0;
     spec.min_genesis_active_validator_count = total_validator_count as u64;
-    let attesting_validator_count = total_validator_count * ATTESTING_SET_PERCENT / 100;
-    spec.core_size = attesting_validator_count as u64;
-    spec.orbit_size = 0;
+    spec.core_size = (total_validator_count * CORE_PERCENT / 100) as u64;
+    spec.orbit_size = (total_validator_count * ORBIT_PERCENT / 100) as u64;
+    let attesting_validator_count = (spec.core_size + spec.orbit_size) as usize;
     let spec = Arc::new(spec);
     env.eth2_config.spec = spec.clone();
 

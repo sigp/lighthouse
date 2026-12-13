@@ -93,6 +93,24 @@ pub trait ValidatorStore: Send + Sync {
     /// - Known, but with an unknown index.
     fn validator_index(&self, pubkey: &PublicKeyBytes) -> Option<u64>;
 
+    /// The public key that names the validator with the voting public key `validator_pubkey`
+    /// in the validator registry of the beacon chain, and so in the beacon API.
+    ///
+    /// Before Pq it is the voting public key. From Pq on the registry names a validator by
+    /// `XMSS_DEPOSIT_PREFIX` followed by its XMSS public key, while this store keeps naming it
+    /// by its voting public key.
+    fn registry_pubkey(&self, validator_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+        *validator_pubkey
+    }
+
+    /// The voting public key of the validator that `registry_pubkey` names in the validator
+    /// registry of the beacon chain: the inverse of [`Self::registry_pubkey`].
+    ///
+    /// A public key that names no validator of this store is returned as it is.
+    fn voting_pubkey_of_registry_pubkey(&self, registry_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+        *registry_pubkey
+    }
+
     /// Returns all voting pubkeys for all enabled validators.
     ///
     /// The `filter_func` allows for filtering pubkeys based upon their `DoppelgangerStatus`. There

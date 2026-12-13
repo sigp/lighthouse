@@ -89,6 +89,9 @@ pub(super) struct Keys {
     workers: usize,
     /// The state of each signer, by the XMSS public key that the signer claims.
     states: Mutex<HashMap<XmssPublicKey, Arc<KeyState>>>,
+    /// The voting public key of each validator with a signer, by the public key that names it
+    /// in the validator registry from Pq on, and the number of signers the map was built for.
+    registry_names: Mutex<(usize, HashMap<PublicKeyBytes, PublicKeyBytes>)>,
 }
 
 impl Keys {
@@ -98,6 +101,7 @@ impl Keys {
             work: Work::new(workers),
             workers,
             states: Mutex::default(),
+            registry_names: Mutex::default(),
         }
     }
 
@@ -116,6 +120,54 @@ impl Keys {
 }
 
 impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
+    /// Whether the Pq fork is active now, or at genesis if it is yet to come.
+    fn is_pq_now(&self) -> bool {
+        self.slot_clock
+            .now_or_genesis()
+            .is_some_and(|slot| self.spec.fork_name_at_slot::<E>(slot).pq_enabled())
+    }
+
+    /// The public key that names the validator with the voting public key `validator_pubkey`
+    /// in the validator registry: from Pq on, for a validator with a post-quantum signer,
+    /// `XMSS_DEPOSIT_PREFIX` followed by its XMSS public key.
+    pub(super) fn pq_registry_pubkey(&self, validator_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+        if !self.is_pq_now() {
+            return *validator_pubkey;
+        }
+        self.validators
+            .read()
+            .pq_signer(validator_pubkey)
+            .map_or(*validator_pubkey, |signer| {
+                signer.identity().deposit_pubkey()
+            })
+    }
+
+    /// The voting public key of the validator that `registry_pubkey` names in the validator
+    /// registry, if it is the name of the XMSS public key of a signer of this store.
+    pub(super) fn pq_voting_pubkey(&self, registry_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+        if types::is_legacy_pubkey(registry_pubkey) {
+            return *registry_pubkey;
+        }
+        let signers = self.validators.read().pq_signers();
+        let mut registry_names = self.pq_keys.registry_names.lock();
+        if registry_names.0 != signers.len() {
+            *registry_names = (
+                signers.len(),
+                signers
+                    .iter()
+                    .map(|(validator_pubkey, signer)| {
+                        (signer.identity().deposit_pubkey(), *validator_pubkey)
+                    })
+                    .collect(),
+            );
+        }
+        registry_names
+            .1
+            .get(registry_pubkey)
+            .copied()
+            .unwrap_or(*registry_pubkey)
+    }
+
     /// The post-quantum signer of `validator_pubkey`, if doppelganger protection lets the
     /// validator sign.
     fn doppelganger_checked_pq_signer(

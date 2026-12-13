@@ -844,6 +844,8 @@ pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
             }
 
             // Query the remote BN to resolve a pubkey to a validator index.
+            // [Modified in Pq] The BN knows the validator by its name in the registry.
+            let registry_pubkey = duties_service.validator_store.registry_pubkey(&pubkey);
             let download_result = duties_service
                 .beacon_nodes
                 .first_success(|beacon_node| async move {
@@ -854,7 +856,7 @@ pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
                     beacon_node
                         .get_beacon_states_validator_id(
                             StateId::Head,
-                            &ValidatorId::PublicKey(pubkey),
+                            &ValidatorId::PublicKey(registry_pubkey),
                         )
                         .await
                 })
@@ -1361,6 +1363,15 @@ async fn post_validator_duties_attester<S: ValidatorStore, T: SlotClock + 'stati
                 .await
         })
         .await
+        .map(|mut response| {
+            // [Modified in Pq] The BN names a validator as the registry does.
+            for duty in &mut response.data {
+                duty.pubkey = duties_service
+                    .validator_store
+                    .voting_pubkey_of_registry_pubkey(&duty.pubkey);
+            }
+            response
+        })
         .map_err(|e| Error::FailedToDownloadAttesters(e.to_string()))
 }
 
@@ -1450,6 +1461,15 @@ async fn post_validator_duties_ptc<S: ValidatorStore, T: SlotClock + 'static>(
                 .await
         })
         .await
+        .map(|mut response| {
+            // [Modified in Pq] The BN names a validator as the registry does.
+            for duty in &mut response.data {
+                duty.pubkey = duties_service
+                    .validator_store
+                    .voting_pubkey_of_registry_pubkey(&duty.pubkey);
+            }
+            response
+        })
         .map_err(|e| Error::FailedToDownloadPtc(e.to_string()))
 }
 
@@ -1830,9 +1850,16 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
         Ok(response) => {
             let dependent_root = response.dependent_root;
 
+            // [Modified in Pq] The BN names a validator as the registry does.
             let relevant_duties = response
                 .data
                 .into_iter()
+                .map(|mut proposer_duty| {
+                    proposer_duty.pubkey = duties_service
+                        .validator_store
+                        .voting_pubkey_of_registry_pubkey(&proposer_duty.pubkey);
+                    proposer_duty
+                })
                 .filter(|proposer_duty| local_pubkeys.contains(&proposer_duty.pubkey))
                 .collect::<Vec<_>>();
 

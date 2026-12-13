@@ -583,6 +583,51 @@ async fn the_randao_reveal_is_the_vrf_proof_of_the_slot() {
     assert!(harness.no_leaf_is_recorded());
 }
 
+/// From Pq on the validator registry, and so the beacon node, names a validator by
+/// `XMSS_DEPOSIT_PREFIX` followed by its XMSS public key. The store translates between that
+/// name and the public key that it knows the validator by, in both directions.
+#[tokio::test]
+async fn validators_are_named_by_their_xmss_keys_in_the_registry_from_pq_on() {
+    // One validator that the store knows by another public key, and one that it knows by its
+    // name in the registry, as a validator with an ERC-8519 keystore is.
+    let (validator_1, signer_1) = (registered_validator(1), new_signer(1));
+    let signer_2 = new_signer(2);
+    let validator_2 = signer_2.identity().deposit_pubkey();
+    let validators = vec![(validator_1, signer_1.clone()), (validator_2, signer_2)];
+    let registry_name_1 = signer_1.identity().deposit_pubkey();
+    assert_eq!(
+        registry_name_1,
+        types::xmss_deposit_pubkey(&xmss_public_key(1))
+    );
+    let stranger = types::xmss_deposit_pubkey(&xmss_public_key(3));
+
+    let harness = pq_harness(validators.clone()).await;
+    let store = &harness.store;
+    assert_eq!(store.registry_pubkey(&validator_1), registry_name_1);
+    assert_eq!(store.registry_pubkey(&validator_2), validator_2);
+    assert_eq!(
+        store.voting_pubkey_of_registry_pubkey(&registry_name_1),
+        validator_1
+    );
+    assert_eq!(
+        store.voting_pubkey_of_registry_pubkey(&validator_2),
+        validator_2
+    );
+    // A name that is not of this store, and a BLS public key, are left as they are.
+    assert_eq!(store.voting_pubkey_of_registry_pubkey(&stranger), stranger);
+    assert_eq!(
+        store.voting_pubkey_of_registry_pubkey(&validator_1),
+        validator_1
+    );
+    assert_eq!(store.registry_pubkey(&stranger), stranger);
+
+    // Before the Pq fork the registry names a validator by its BLS public key.
+    let mut spec = pq_spec();
+    spec.pq_fork_epoch = Some(current_epoch() + 1);
+    let harness = harness_with(spec, validators, None).await;
+    assert_eq!(harness.store.registry_pubkey(&validator_1), validator_1);
+}
+
 #[tokio::test]
 async fn xmss_keys_do_not_sign_before_the_pq_fork() {
     let mut spec = pq_spec();

@@ -882,6 +882,14 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         self.validators.read().get_index(pubkey)
     }
 
+    fn registry_pubkey(&self, validator_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+        self.pq_registry_pubkey(validator_pubkey)
+    }
+
+    fn voting_pubkey_of_registry_pubkey(&self, registry_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+        self.pq_voting_pubkey(registry_pubkey)
+    }
+
     /// Returns all voting pubkeys for all enabled validators.
     ///
     /// The `filter_func` allows for filtering pubkeys based upon their `DoppelgangerStatus`. There
