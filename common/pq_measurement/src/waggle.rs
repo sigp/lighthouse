@@ -108,6 +108,9 @@ impl Reception {
         committee: impl FnOnce() -> Option<u64>,
     ) -> Option<Box<Self>> {
         let recorder = global()?;
+        let started = recorder
+            .wap_enabled
+            .then(|| wap::CachePoint::capture(recorder));
         progress("tracker");
         let node_offset =
             *SAMPLE_NODE_OFFSET.get_or_init(|| Sha256::digest(recorder.node_id())[0] & 0x0f);
@@ -134,13 +137,12 @@ impl Reception {
                 progress("capacity");
             }
         }
-        if let Some(cohort) = wap_sample {
+        if let Some(cohort) = wap_sample
+            && let Some(started) = started
+        {
             wap::tracker(cohort, "selected");
             if let Some(sample) = &mut sample {
-                sample.requests = Requests::new(recorder);
-                if sample.requests.is_none() {
-                    wap::loss("requests", "clock");
-                }
+                sample.requests = Some(Requests::new(recorder, started));
             } else {
                 wap::tracker(cohort, "capacity");
                 wap::loss("requests", "capacity");
@@ -380,9 +382,9 @@ pub(crate) fn exercise_export() {
     }
     failed.incomplete(&recorder.point(), "failed", "assembly_error");
 
-    let metadata = || {
+    let metadata = |slot| {
         AggregateMetadata::decoded(
-            3102,
+            slot,
             Some(3),
             format!("0x{:064x}", 4),
             2,
@@ -396,26 +398,25 @@ pub(crate) fn exercise_export() {
     let (message, mut received) = new(3102, true);
     let requests = received.requests().unwrap();
     requests.advertised((0..PIECES).map(|index| [0, 1, 63].contains(&index)));
-    requests.admitted(0, 1);
-    requests.admitted(63, 2);
+    requests.admitted([(0, 1), (63, 2)]);
     requests.expired(0);
     requests.expired(0);
-    requests.admitted(0, 3);
+    requests.admitted([(0, 3)]);
     received.header(|| Some(3));
     for index in (0..PIECES).rev() {
         received.retain(index, index == 0);
     }
-    let receipt = received.complete(recorder.point(), metadata()).unwrap();
+    let receipt = received.complete(recorder.point(), metadata(3102)).unwrap();
     let retry_observation = receipt.submitted().unwrap();
     retry_observation.executing();
-    let scope = gossip::started(receipt.key()).unwrap();
+    let scope = gossip::started_waggle(receipt.key()).unwrap();
     scope.finish_waggle(None);
     drop(scope);
     let mut deferred = gossip::Deferred::new(receipt.key().into()).unwrap();
     deferred.resolve(crate::DeferralOutcome::Retained);
     let retry = deferred.submit_retry().unwrap();
     retry.executing();
-    let scope = gossip::started(receipt.key()).unwrap();
+    let scope = gossip::started_waggle(receipt.key()).unwrap();
     scope.finish_waggle(wap::CachePoint::now());
     drop(scope);
     gossip::pool_result(receipt.key(), "capacity");
@@ -443,6 +444,25 @@ pub(crate) fn exercise_export() {
         drop(tracker);
     }
 
+    for (slot, correlated) in [(3106, false), (3107, true)] {
+        let (_, mut tracker) = new(slot, false);
+        tracker.retain(PIECES - 1, true);
+        let receipt = tracker.complete(recorder.point(), metadata(slot)).unwrap();
+        receipt.submitted().unwrap().executing();
+        if correlated {
+            let scope = gossip::started_waggle(receipt.key()).unwrap();
+            scope.finish_waggle(None);
+            drop(scope);
+        }
+        // An uncorrelated validation is unknown. An unrelated loss cannot erase
+        // the other attempt's confirmed lack of new coverage.
+        gossip::with_test_state_locked(|| {
+            let id = if correlated { "other" } else { receipt.key() };
+            assert!(gossip::started_waggle(id).is_none());
+        });
+        gossip::pool_result(receipt.key(), "capacity");
+    }
+
     let handoff = recorder.point();
     let invoked = recorder.point();
     gossip::published(
@@ -457,7 +477,7 @@ pub(crate) fn exercise_export() {
             outcome: "accepted",
             reason: "none",
         },
-        metadata(),
+        metadata(3102),
         json!({}),
     );
 }
@@ -510,6 +530,10 @@ pub(crate) fn check_export(records: &[Value]) {
     assert!(requests.get("first_write_tags").is_none());
     assert_eq!(requests["providers_at_request"][0], 1);
     assert_eq!(requests["providers_at_request"][63], 2);
+    assert_eq!(
+        requests["first_request_us"][0],
+        requests["first_request_us"][63]
+    );
     assert_eq!(requests["retries"][0], 1);
     assert_eq!(requests["timeouts"][0], 1);
     assert_eq!(requests["first_available_us"][2], NEVER_RETAINED);
@@ -551,6 +575,10 @@ pub(crate) fn check_export(records: &[Value]) {
             .unwrap();
         assert!(unsampled.get("wap_requests").is_none());
         assert!(unsampled.get("waggle_progress").is_none());
+    }
+    for (slot, missing) in [(3106, "not_exposed"), (3107, "not_reached")] {
+        let attempt = waggle("pq.aggregate_processed", slot).next().unwrap();
+        assert_eq!(attempt["wap_suppression_ready"]["missing"], missing);
     }
     let publication = waggle("pq.aggregate_publication", 3102).next().unwrap();
     assert_eq!(publication["result"]["outcome"], "accepted");

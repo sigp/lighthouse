@@ -69,6 +69,10 @@ pub(crate) fn loss(hook: &'static str, reason: &'static str) {
     metrics::inc_counter_vec(&LOSSES, &[hook, reason]);
 }
 
+pub fn record_unbound_decision() {
+    loss("suppression", "duty_unavailable");
+}
+
 fn committee_bit(committee: u64) -> Option<u64> {
     1_u64.checked_shl(committee.try_into().ok()?)
 }
@@ -116,6 +120,7 @@ pub(crate) struct Cohort {
     slot: u64,
     known_duties: u64,
     committee: Option<u64>,
+    duty_candidate: bool,
 }
 
 impl Cohort {
@@ -125,12 +130,15 @@ impl Cohort {
         committee: impl FnOnce() -> Option<u64>,
     ) -> Option<Self> {
         let known_duties = duties_at(slot)?;
-        Some(Self {
+        let mut cohort = Self {
             ordinary,
             slot,
             known_duties,
             committee: (known_duties != 0).then(committee).flatten(),
-        })
+            duty_candidate: false,
+        };
+        cohort.duty_candidate = cohort.duty_matches(known_duties);
+        Some(cohort)
     }
 
     fn duty_matches(&self, duties: u64) -> bool {
@@ -141,7 +149,10 @@ impl Cohort {
     }
 
     pub(crate) fn sample(&self) -> Option<&'static str> {
-        match (self.ordinary, self.duty_matches(self.known_duties)) {
+        match (
+            self.ordinary,
+            self.duty_candidate && self.duty_matches(self.known_duties),
+        ) {
             (true, true) => Some("both"),
             (true, false) => Some("ordinary"),
             (false, true) => Some("duty"),
@@ -150,7 +161,10 @@ impl Cohort {
     }
 
     pub(crate) fn verified_committee(&mut self, committee: u64) {
-        self.committee.get_or_insert(committee);
+        self.committee = Some(committee);
+        if !self.duty_candidate && self.duty_matches(self.known_duties) {
+            loss("duty_selection", "committee_changed");
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -177,12 +191,10 @@ pub struct Requests {
 }
 
 impl Requests {
-    pub(crate) fn new(recorder: &Recorder) -> Option<Box<Self>> {
-        let started = recorder.point();
-        let started_ns = started.mono_ns.parse().ok()?;
-        Some(Box::new(Self {
-            started,
-            started_ns,
+    pub(crate) fn new(recorder: &Recorder, started: CachePoint) -> Box<Self> {
+        Box::new(Self {
+            started: started.point(recorder),
+            started_ns: started.mono_ns,
             first_available_us: [NEVER; PIECES],
             first_request_us: [NEVER; PIECES],
             providers_at_request: [0; PIECES],
@@ -190,7 +202,7 @@ impl Requests {
             timeouts: [0; PIECES],
             timed_out: 0,
             valid: true,
-        }))
+        })
     }
 
     pub fn advertised(&mut self, have: impl Iterator<Item = bool>) {
@@ -216,9 +228,13 @@ impl Requests {
         self.first_request_us.get(index) == Some(&NEVER)
     }
 
-    pub fn admitted(&mut self, index: usize, providers: usize) {
+    /// All pieces from one successfully admitted metadata update share its local timestamp.
+    pub fn admitted(&mut self, pieces: impl IntoIterator<Item = (usize, usize)>) {
         if let Some(recorder) = global() {
-            self.admitted_at(recorder.monotonic_ns(), index, providers);
+            let now = recorder.monotonic_ns();
+            for (index, providers) in pieces {
+                self.admitted_at(now, index, providers);
+            }
         }
     }
 
@@ -299,9 +315,12 @@ pub struct CachePoint {
 
 impl CachePoint {
     pub fn now() -> Option<Self> {
-        let recorder = global()?;
+        Some(Self::capture(global()?))
+    }
+
+    pub(crate) fn capture(recorder: &Recorder) -> Self {
         let (mono_ns, unix_ns) = recorder.source_times();
-        Some(Self { mono_ns, unix_ns })
+        Self { mono_ns, unix_ns }
     }
 
     pub(crate) fn point(self, recorder: &Recorder) -> Point {
@@ -446,6 +465,28 @@ mod tests {
             timeouts: [0; PIECES],
             timed_out: 0,
             valid: true,
+        }
+    }
+
+    #[test]
+    fn verified_header_can_narrow_but_never_add_duty_selection() {
+        for (committee, ordinary, initially, verified, finally) in [
+            (Some(3), true, Some("both"), 4, Some("ordinary")),
+            (Some(3), false, Some("duty"), 4, None),
+            (Some(4), true, Some("ordinary"), 3, Some("ordinary")),
+            (None, false, Some("duty"), 3, Some("duty")),
+        ] {
+            let mut cohort = Cohort {
+                ordinary,
+                slot: 0,
+                known_duties: 1 << 3,
+                committee,
+                duty_candidate: false,
+            };
+            cohort.duty_candidate = cohort.duty_matches(cohort.known_duties);
+            assert_eq!(cohort.sample(), initially);
+            cohort.verified_committee(verified);
+            assert_eq!(cohort.sample(), finally);
         }
     }
 

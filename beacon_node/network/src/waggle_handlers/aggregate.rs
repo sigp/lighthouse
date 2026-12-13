@@ -3021,7 +3021,12 @@ impl<E: EthSpec> Aggregate<E> {
             {
                 // Count the same candidates we may reserve below, after prior
                 // reservations consumed some of their outstanding request capacity.
-                eligible.inspect(|_| *count += 1).min_by_key(preference)
+                eligible
+                    .inspect(|candidate| {
+                        // A subscription can close concurrently after candidate discovery.
+                        *count += usize::from(!candidate.sender.is_closed());
+                    })
+                    .min_by_key(preference)
             } else {
                 eligible.min_by_key(preference)
             };
@@ -3048,8 +3053,23 @@ impl<E: EthSpec> Aggregate<E> {
                 self.request_retry_at = now.checked_add(REQUEST_RETRY_DELAY);
                 continue;
             };
+            if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests())
+                && let Some(providers) = &providers
+            {
+                requests.admitted(
+                    request
+                        .iter()
+                        .zip(&self.chunks)
+                        .zip(providers)
+                        .enumerate()
+                        .filter_map(|(index, ((requested, chunk), &count))| {
+                            (requested && matches!(chunk, Chunk::Unknown { .. }))
+                                .then_some((index, count))
+                        }),
+                );
+            }
             self.observe_sent(0, metadata_bytes);
-            for (index, (requested, chunk)) in request.iter().zip(&mut self.chunks).enumerate() {
+            for (requested, chunk) in request.iter().zip(&mut self.chunks) {
                 if requested
                     && let Chunk::Unknown {
                         requested: previous_request,
@@ -3064,14 +3084,6 @@ impl<E: EthSpec> Aggregate<E> {
                         unanswered_by.push(*previous_peer);
                     }
                     *previous_request = Some((peer_id, now));
-                    if let Some(requests) = self.reception.as_mut().and_then(|r| r.requests()) {
-                        let count = providers
-                            .as_ref()
-                            .and_then(|p| p.get(index))
-                            .copied()
-                            .unwrap_or_default();
-                        requests.admitted(index, count);
-                    }
                 }
             }
         }
@@ -4466,6 +4478,36 @@ mod tests {
         let final_state = snapshot(&mut rig);
         assert_eq!(final_state["timeouts"][0], 1);
         assert_eq!(final_state["retries"][0], 1);
+
+        // Publication without an exact handoff must not close even a foreign duty with
+        // the right slot, committee and validator from an earlier request.
+        let key = pq_measurement::duty::committee_key(id.slot.as_u64(), 0, 0);
+        let stale = pq_measurement::global().unwrap().reference();
+        pq_measurement::duty::import_reference(
+            key.clone(),
+            stale.clone(),
+            0,
+            serde_json::json!({"kind":"committee","slot":id.slot.as_u64(),"committee_index":0}),
+            Some(id.aggregator_index),
+        );
+        assert!(
+            pq_measurement::duty::committee_for_wap(&[], id.slot.as_u64(), 0, id.aggregator_index)
+                .is_none()
+        );
+        let candidate = TestAggregate::default();
+        let mut origin = NewAggregate::new(&candidate.signed_aggregate).unwrap();
+        let observed_at = pq_measurement::point().unwrap();
+        let mut publication = origin
+            .observe_publication(rig.service.fork_digest, observed_at.clone())
+            .unwrap();
+        publication.finish(
+            Some(pq_measurement::gossip::HandoffAdmission::Accepted),
+            Some(&observed_at),
+            None,
+            "accepted",
+            "none",
+        );
+        assert_eq!(pq_measurement::duty::get(&key), Some((stale, 0)));
     }
 
     #[test]

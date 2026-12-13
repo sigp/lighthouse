@@ -1381,11 +1381,19 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                             None
                         };
                         let mut checked_at = None;
+                        let mut unbound_decision = false;
                         let mut capture_check = |decision| {
-                            checked_at = pq_measurement::wap::Suppression::observe(decision);
+                            if duty.is_some() {
+                                checked_at = pq_measurement::wap::Suppression::observe(decision);
+                            } else {
+                                unbound_decision = true;
+                            }
                         };
-                        let observation = duty.as_ref().map(|_| WapVerification::LocalPublication(&mut capture_check));
+                        let observation = observe_wap.then_some(WapVerification::LocalPublication(&mut capture_check));
                         let verified = chain.verify_aggregated_attestation_observed(aggregate, observation);
+                        if unbound_decision {
+                            pq_measurement::wap::record_unbound_decision();
+                        }
                         let mut checked = duty.zip(checked_at).map(|(duty, check)| duty.checked(check));
                         match verified {
                             Ok(verified_aggregate) => {

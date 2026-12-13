@@ -148,10 +148,16 @@ struct Attempt {
     submitted: Option<Point>,
     started: Option<Point>,
     finished: Option<Point>,
-    wap_ready: Option<crate::wap::CachePoint>,
+    wap_ready: Option<WapReadiness>,
     closed: bool,
     loss_epoch: u64,
     committee: Value,
+}
+
+#[derive(Clone, Copy)]
+enum WapReadiness {
+    Reached(crate::wap::CachePoint),
+    NotReached,
 }
 #[derive(Clone)]
 struct Receipt {
@@ -415,6 +421,14 @@ pub fn started(id: &str) -> Option<ValidationScope> {
     Some(ValidationScope::enter(id, reference))
 }
 
+pub fn started_waggle(id: &str) -> Option<ValidationScope> {
+    let scope = started(id);
+    if scope.is_none() {
+        crate::wap::loss("suppression_ready", "attempt_state");
+    }
+    scope
+}
+
 thread_local! {
     static VALIDATION: std::cell::RefCell<Option<(String, Reference)>> = const { std::cell::RefCell::new(None) };
 }
@@ -447,7 +461,8 @@ impl ValidationScope {
                     && !receipt.current.closed
                 {
                     receipt.current.finished = Some(finished);
-                    receipt.current.wap_ready = ready;
+                    receipt.current.wap_ready =
+                        Some(ready.map_or(WapReadiness::NotReached, WapReadiness::Reached));
                     return true;
                 }
                 false
@@ -629,8 +644,15 @@ fn complete_if(id: &str, close: Close, expected: Option<&Reference>) {
     });
     if recorder.wap_enabled && receipt.message.waggle_slot().is_some() {
         data["wap_suppression_ready"] = match attempt.wap_ready {
-            Some(ready) => json!(ready.point(recorder)),
-            None => json!({"missing": if refused { "not_reached" } else { missing }}),
+            Some(WapReadiness::Reached(ready)) => json!(ready.point(recorder)),
+            Some(WapReadiness::NotReached) => unreached.clone(),
+            None if refused || matches!(close.decision_stage, Some("queue" | "decode")) => {
+                unreached.clone()
+            }
+            None if attempt.started.is_some() || close.decision_stage == Some("validation") => {
+                unexposed.clone()
+            }
+            None => json!({"missing":missing}),
         };
     }
     if let Some(stage) = close.decision_stage {
@@ -1027,6 +1049,12 @@ pub fn abandoned(id: &str, expected: &Reference) {
         Close::decision("cancelled", "queue", "other", Admission::Accepted),
         Some(expected),
     );
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_state_locked(f: impl FnOnce()) {
+    let _locked = STATE.get().unwrap().lock().unwrap();
+    f();
 }
 
 #[cfg(test)]

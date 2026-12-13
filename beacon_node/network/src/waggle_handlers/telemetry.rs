@@ -5,6 +5,7 @@ use lighthouse_network::{
 use pq_measurement::{
     Point, duty,
     gossip::{self, AggregateMessage, AggregateMetadata, HandoffAdmission},
+    wap,
 };
 use serde_json::Value;
 use types::{AggregateId, EthSpec, SignedAggregateAndProofPq};
@@ -32,11 +33,16 @@ impl OriginMetadata {
         let signed = &aggregate.message;
         Some(Box::new(Self {
             aggregate: pq_metadata::decoded(aggregate, None),
-            duty: duty::publication_metadata(
-                signed.aggregate.data.slot.as_u64(),
-                Some(signed.aggregator_index),
-                signed.proof.as_ref(),
-            ),
+            duty: if wap::enabled() {
+                // Only attach a revision identified by this submission's cache check.
+                duty::publication_proof_metadata(signed.proof.as_ref())
+            } else {
+                duty::publication_metadata(
+                    signed.aggregate.data.slot.as_u64(),
+                    Some(signed.aggregator_index),
+                    signed.proof.as_ref(),
+                )
+            },
             wap: None,
         }))
     }
@@ -124,7 +130,8 @@ impl OriginPublication {
                 publication.as_ref(),
                 (duty_outcome == "published").then_some(invoked).flatten(),
             );
-        } else if let Some(publication) = publication
+        } else if !wap::enabled()
+            && let Some(publication) = publication
             && outcome == "accepted"
         {
             duty::published(

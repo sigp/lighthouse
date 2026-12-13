@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ops::Bound::{Included, Unbounded},
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -223,17 +224,22 @@ pub fn committee_for_wap(
 }
 
 fn local_committee_for_wap(slot: u64, committee: u64, validator: u64) -> Option<CommitteeDuty> {
+    let prefix = format!("committee:{slot}:{committee}:");
     let Some(registry) = lock() else {
         crate::wap::loss("duty_lookup", "contention");
         return None;
     };
-    let mut candidates = registry.duties.iter().filter(|(_, duty)| {
-        !duty.foreign
-            && duty.schedule["kind"] == "committee"
-            && duty.schedule["slot"] == slot
-            && duty.schedule["committee_index"] == committee
-            && duty.validator == Some(validator)
-    });
+    let mut candidates = registry
+        .duties
+        .range::<str, _>((Included(prefix.as_str()), Unbounded))
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .filter(|(_, duty)| {
+            !duty.foreign
+                && duty.schedule["kind"] == "committee"
+                && duty.schedule["slot"] == slot
+                && duty.schedule["committee_index"] == committee
+                && duty.validator == Some(validator)
+        });
     let (key, duty) = candidates.next()?;
     if candidates.next().is_some() {
         crate::wap::loss("suppression", "ambiguous_local_revision");
@@ -464,10 +470,7 @@ pub fn publication_metadata(slot: u64, aggregator_index: Option<u64>, proof: &[u
     if global().is_none() {
         return json!({});
     }
-    let mut data = json!({});
-    if let Some(operation) = result(proof) {
-        data["operation"] = json!(operation);
-    }
+    let mut data = publication_proof_metadata(proof);
     if let Some(registry) = lock()
         && let Some(duty) = registry.duties.values().find(|d| {
             !d.terminal
@@ -481,6 +484,15 @@ pub fn publication_metadata(slot: u64, aggregator_index: Option<u64>, proof: &[u
     {
         data["duty"] = json!(duty.reference);
         data["duty_revision"] = json!(duty.revision);
+    }
+    data
+}
+
+/// Retain proof correlation when there is no exact committee duty for the publication.
+pub fn publication_proof_metadata(proof: &[u8]) -> Value {
+    let mut data = json!({});
+    if let Some(operation) = result(proof) {
+        data["operation"] = json!(operation);
     }
     data
 }

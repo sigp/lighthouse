@@ -993,8 +993,12 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let beacon_block_root = aggregate.message().aggregate().data().beacon_block_root;
 
         let measurement_id = measurement.as_ref().map(|receipt| receipt.key());
-        let scope = measurement_id.and_then(pq_measurement::gossip::started);
         let observe_wap = measurement_id.is_some() && pq_measurement::wap::enabled();
+        let scope = if observe_wap {
+            measurement_id.and_then(pq_measurement::gossip::started_waggle)
+        } else {
+            measurement_id.and_then(pq_measurement::gossip::started)
+        };
         let mut ready = None;
         let mut capture_ready = || ready = pq_measurement::wap::CachePoint::now();
         let wap = (observe_wap && scope.is_some()).then_some(
