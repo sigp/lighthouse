@@ -691,6 +691,16 @@ pub(crate) fn check_export(records: &[Value]) {
     assert!(active["duty"].get("missing").is_none());
     assert_eq!(active["duty_revision"], 0);
     assert_eq!(active["strategy"], "parallel");
+    assert_eq!(active["max_outstanding_per_peer"], 4);
+    assert!(active["activated_at"]["mono_ns"].is_string());
+    // This is the loopback export, after runtime record admission. Both
+    // attachments and their complete vectors must survive the default bounds.
+    assert_eq!(global().unwrap().max_record_bytes, 65_536);
+    assert_eq!(requests["first_write_us"].as_array().unwrap().len(), PIECES);
+    assert_eq!(
+        active["advertising_providers"].as_array().unwrap().len(),
+        PIECES
+    );
     assert_eq!(active["accelerated_requests"], "0x0100000000000080");
     assert_eq!(active["distinct_providers_used"], 1);
     assert_eq!(active["first_request_batch_size"][0], 2);
