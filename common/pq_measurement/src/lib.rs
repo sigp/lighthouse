@@ -678,9 +678,9 @@ impl Recorder {
             }
         }
         let arm = data.get("wap_acceleration").and_then(|a| {
-            wap::Strategy::ALL
-                .into_iter()
-                .find(|arm| a["max_outstanding_per_peer"] == arm.limit())
+            wap::Strategy::ALL.into_iter().find(|arm| {
+                a["max_outstanding_per_peer"] == arm.limit() && a["strategy"] == arm.label()
+            })
         });
         let admitted = transport::emit(
             &self.logger,

@@ -1,7 +1,7 @@
 //! Optional covering-proof experiment. The native task owns every request and
-//! expiry, with no second queue, duplicate attempts, or trust in an unverified proof.
+//! expiry. A signed header alone never suppresses publication.
 use super::{Aggregate, EthSpec, Hash256, Header, Instant, TopicPeers, wap};
-use super::{PeerId, PieceSender, ProofChunkBitmap, ProofChunkMetadata, WapFlush, piece_bits};
+use super::{PeerId, PieceSender, ProofChunkBitmap, ProofChunkMetadata, hedging, piece_bits};
 use beacon_chain::{WapDuties, WapDuty};
 use ssz::{Decode, Encode};
 use std::{
@@ -78,6 +78,7 @@ impl<E: EthSpec> Aggregate<E> {
         missing: &ProofChunkBitmap<E>,
     ) {
         let chunks = &self.chunks;
+        let hedges = &mut self.hedges;
         let requests = self.reception.as_mut().and_then(|r| r.requests());
         let _ = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
             let Some(mut metadata) = unsent
@@ -88,12 +89,15 @@ impl<E: EthSpec> Aggregate<E> {
             };
             metadata.request = metadata
                 .request
-                .intersection(&Self::requested_from(chunks, peer))
+                .intersection(&Self::live_requests(chunks, hedges.as_deref(), peer))
                 .difference(missing);
             *unsent = Some(metadata.as_ssz_bytes().into());
-            let observation = requests
-                .and_then(|requests| requests.frame(piece_bits(metadata.request.iter())))
-                .map(|frame| WapFlush::Request(frame).boxed());
+            let observation = hedging::request_observer(
+                hedges.as_deref_mut(),
+                requests.as_deref(),
+                peer,
+                piece_bits(metadata.request.iter()),
+            );
             ((), observation)
         });
     }
@@ -138,7 +142,7 @@ impl<E: EthSpec> Aggregate<E> {
         already_covered: impl FnOnce(&types::AttestationPq<E>) -> bool,
     ) -> bool {
         let now = Instant::now();
-        self.expire_cover(now);
+        self.expire_cover(now, peers);
         let (
             Some(strategy),
             Some(Cover::Verified(assignment)),
@@ -163,6 +167,7 @@ impl<E: EthSpec> Aggregate<E> {
             .filter_map(Weak::upgrade)
             .filter(|duty| {
                 duty.deadline > wall_time
+                    && duty.stopped.get().is_none()
                     && duty.validator != self.id.aggregator_index
                     && duty.covered_by(remote, *assignment)
             })
@@ -194,9 +199,7 @@ impl<E: EthSpec> Aggregate<E> {
         // A valid local superset may cover the prepared input without covering
         // every additional signer advertised by this particular remote header.
         let superseded = self.superseded || already_covered(&duty.input);
-        let selected = !superseded
-            && strategy != wap::Strategy::Baseline
-            && !duty.claimed.swap(true, Ordering::Relaxed);
+        let selected = !superseded && !duty.claimed.swap(true, Ordering::Relaxed);
         self.cover = Some(Cover::Eligible {
             duty: Arc::downgrade(&duty),
             stopped: Arc::clone(&duty.stopped),
@@ -205,7 +208,14 @@ impl<E: EthSpec> Aggregate<E> {
             activated: false,
         });
         if superseded {
-            self.end_cover(wap::End::Superseded);
+            self.end_cover(wap::End::Superseded, peers);
+        }
+        if selected && strategy.hedged() {
+            self.hedges
+                .get_or_insert_with(Default::default)
+                .start(deadline);
+        } else {
+            self.hedges = None;
         }
         if selected {
             self.requests_pending = true;
@@ -220,19 +230,25 @@ impl<E: EthSpec> Aggregate<E> {
         }
     }
 
-    pub(super) fn expire_cover(&mut self, now: Instant) {
+    pub(super) fn expire_cover(&mut self, now: Instant, peers: &TopicPeers) {
         if let Some(reason) = self.cover.as_ref().and_then(|cover| cover.expired(now)) {
-            self.end_cover(reason);
+            self.end_cover(reason, peers);
         }
     }
 
-    pub(super) fn end_cover(&mut self, reason: wap::End) {
+    pub(super) fn end_cover(&mut self, reason: wap::End, peers: &TopicPeers) {
         if matches!(self.cover, Some(Cover::Eligible { .. })) {
             if let Some(capture) = self.reception.as_mut().and_then(|r| r.acceleration())
                 && let Some(at) = pq_measurement::point()
             {
                 capture.end(&at, reason);
             }
+            // A new unique piece may have been advertised while every credit
+            // to its provider was occupied by an alternate. Revisit that
+            // tracker promptly without advancing unrelated download timers.
+            self.requests_pending |= self.hedges.as_ref().is_some_and(|h| h.has_pending());
+            self.cancel_hedges(peers, |_, _| true);
+            self.hedges = None;
             self.cover = Some(Cover::Ended);
         }
     }

@@ -501,6 +501,7 @@ pub(crate) async fn exercise_export() {
     requests.expired(0);
     requests.expired(0);
     requests.admitted_batch(1, &[3; PIECES], &[3; PIECES], false);
+    requests.admitted_hedge(1 << 63, true);
     let mut failed_write = requests.frame(1).unwrap();
     failed_write.poll_started();
     failed_write.poll_finished(None);
@@ -690,8 +691,8 @@ pub(crate) fn check_export(records: &[Value]) {
     let active = &receipt["wap_acceleration"];
     assert!(active["duty"].get("missing").is_none());
     assert_eq!(active["duty_revision"], 0);
-    assert_eq!(active["strategy"], "parallel");
-    assert_eq!(active["max_outstanding_per_peer"], 4);
+    assert_eq!(active["strategy"], "hedged");
+    assert_eq!(active["max_outstanding_per_peer"], 8);
     assert!(active["activated_at"]["mono_ns"].is_string());
     // This is the loopback export, after runtime record admission. Both
     // attachments and their complete vectors must survive the default bounds.
@@ -702,7 +703,11 @@ pub(crate) fn check_export(records: &[Value]) {
         PIECES
     );
     assert_eq!(active["accelerated_requests"], "0x0100000000000080");
-    assert_eq!(active["distinct_providers_used"], 1);
+    assert_eq!(active["distinct_providers_used"], 2);
+    assert_eq!(active["redundant_requests"], "0x0000000000000080");
+    assert_eq!(active["max_concurrent_requests"][63], 2);
+    assert_eq!(requests["retries"][63], 1);
+    assert_eq!(requests["timeouts"][63], 0);
     assert_eq!(active["first_request_batch_size"][0], 2);
     assert_eq!(active["first_request_batch_size"][63], 2);
     assert_eq!(active["advertising_providers"][0], 3);
@@ -764,15 +769,17 @@ pub(crate) fn check_export(records: &[Value]) {
     let mono = |value: &Value| value["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
     assert!(mono(&cached["started"]) <= mono(&cached["wap_suppression_ready"]));
     assert!(mono(&cached["wap_suppression_ready"]) <= mono(&cached["finished"]));
-    for (slot, cap) in [(3109, 4), (3112, 2), (3120, 1), (3128, 8)] {
+    for (slot, strategy, cap) in [
+        (3109, "hedged", 8),
+        (3112, "parallel", 16),
+        (3120, "parallel", 8),
+        (3128, "hedged", 16),
+    ] {
         let record = waggle("pq.aggregate_receive_incomplete", slot)
             .next()
             .unwrap();
         let observed = &record["wap_acceleration"];
-        assert_eq!(
-            observed["strategy"],
-            if cap == 1 { "baseline" } else { "parallel" }
-        );
+        assert_eq!(observed["strategy"], strategy);
         assert_eq!(observed["max_outstanding_per_peer"], cap);
         assert!(observed.get("activated_at").is_none());
         assert_eq!(observed["distinct_providers_used"], 0);

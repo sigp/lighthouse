@@ -9,26 +9,34 @@ use std::sync::LazyLock;
 /// Shared deterministic assignment. This computation requires no recorder, wall
 /// clock, peer identity, secret seed, or mutable RNG. It can also be replayed by
 /// sorting [1,2,4,8] by (sha256(b"lighthouse/wap/v1" + epoch.to_bytes(8,
-/// "little") + bytes([cap])).digest(), cap) and taking (vote_slot % 32) // 8.
+/// "little") + bytes([key])).digest(), key) and taking (vote_slot % 32) // 8.
+/// The keys retain the previous permutation. They no longer encode the cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Strategy {
-    Baseline = 1,
-    Parallel2 = 2,
-    Parallel4 = 4,
-    Parallel8 = 8,
+    Parallel8 = 1,
+    Parallel16 = 2,
+    Hedged8 = 4,
+    Hedged16 = 8,
 }
 
 impl Strategy {
     pub const ALL: [Self; 4] = [
-        Self::Baseline,
-        Self::Parallel2,
-        Self::Parallel4,
         Self::Parallel8,
+        Self::Parallel16,
+        Self::Hedged8,
+        Self::Hedged16,
     ];
 
     pub fn limit(self) -> usize {
-        self as usize
+        match self {
+            Self::Parallel8 | Self::Hedged8 => 8,
+            Self::Parallel16 | Self::Hedged16 => 16,
+        }
+    }
+
+    pub fn hedged(self) -> bool {
+        matches!(self, Self::Hedged8 | Self::Hedged16)
     }
 
     pub fn for_vote_slot(slot: u64) -> Self {
@@ -52,19 +60,15 @@ impl Strategy {
         }
     }
 
-    fn label(self) -> &'static str {
-        if self == Self::Baseline {
-            "baseline"
-        } else {
-            "parallel"
-        }
+    pub(crate) fn label(self) -> &'static str {
+        if self.hedged() { "hedged" } else { "parallel" }
     }
 
     pub(crate) fn context() -> Value {
         json!({
             "coverage": "observed",
-            "strategies": ["baseline", "parallel"],
-            "description": "Vote slot: four 8-slot blocks per 32. Sort per-peer/tracker caps 1,2,4,8 by SHA256(ASCII lighthouse/wap/v1 + LE64(epoch) + U8(cap)), then cap. 1 baseline. Duty/both: verified header matching pending prepared data, ordered committee and signer superset. Tie by due, position, validator. First tracker per duty (oldest on late prep) activates at request pass. Admission before coalescing. End at due, revocation, supersession, final piece or closure. Duty ref pinned at prep if known.",
+            "strategies": ["parallel", "hedged"],
+            "description": "Vote slot: four 8-slot blocks/32. Sort keys 1,2,4,8 (parallel 8,16; hedged 8,16) by SHA256(ASCII lighthouse/wap/v1 + LE64(epoch) + U8(key)), then key. Hedged adds <=8 alternate pieces in final 150ms. Duty/both: verified header covers pending data, committee and signers. Tie by due, position, validator. First tracker activates at request pass. Admission before coalescing. End at due, revocation, supersession, final piece or closure. Duty ref if known.",
         })
     }
 }
@@ -79,12 +83,7 @@ static ACCELERATION: LazyLock<metrics::Result<metrics::IntCounterVec>> = LazyLoc
 
 impl Strategy {
     pub(crate) fn count(self, outcome: &'static str) {
-        let cap = match self {
-            Self::Baseline => "1",
-            Self::Parallel2 => "2",
-            Self::Parallel4 => "4",
-            Self::Parallel8 => "8",
-        };
+        let cap = if self.limit() == 8 { "8" } else { "16" };
         metrics::inc_counter_vec(&ACCELERATION, &[self.label(), cap, outcome]);
     }
 }
@@ -115,6 +114,7 @@ struct Episode {
     activated: Option<(Point, Snapshot)>,
     ended: Option<(Point, End)>,
     accelerated: u64,
+    redundant: u64,
     providers: u16,
 }
 
@@ -154,14 +154,14 @@ impl Acceleration {
                 activated: None,
                 ended: None,
                 accelerated: 0,
+                redundant: 0,
                 providers: 0,
             });
         }
     }
 
     pub fn activate(&mut self, point: Point, snapshot: Snapshot) {
-        if self.strategy != Strategy::Baseline
-            && let Some(episode) = self.episode.as_mut()
+        if let Some(episode) = self.episode.as_mut()
             && episode.activated.is_none()
             && episode.ended.is_none()
         {
@@ -196,11 +196,18 @@ impl Acceleration {
                 }
             }
         }
+        self.accelerated_batch(mask, first_peer, false);
+    }
+
+    fn accelerated_batch(&mut self, mask: u64, first_peer: bool, redundant: bool) {
         if let Some(episode) = self.episode.as_mut()
             && episode.activated.is_some()
             && episode.ended.is_none()
         {
             episode.accelerated |= mask;
+            if redundant {
+                episode.redundant |= mask;
+            }
             if first_peer {
                 if let Some(count) = episode.providers.checked_add(1) {
                     episode.providers = count;
@@ -221,9 +228,10 @@ impl Acceleration {
             .ended
             .as_ref()
             .map_or((terminal, End::TrackerClosed), |(at, reason)| (at, *reason));
-        // Native Chunk::Unknown records one peer. An expiry retires the old
-        // attempt before a retry, so an admitted index has a lifetime peak of one.
-        let concurrent = self.first_batch.map(|count| u8::from(count > 0));
+        // At most one alternate per index, admitted only alongside a live primary.
+        let concurrent: [u8; PIECES] = std::array::from_fn(|i| {
+            u8::from(self.first_batch[i] > 0) + u8::from(episode.redundant & (1u64 << i) != 0)
+        });
         let (eligible, snapshot) = &episode.eligible;
         let mut data = json!({
             "strategy": self.strategy.label(),
@@ -236,7 +244,7 @@ impl Acceleration {
             "max_outstanding_per_peer": self.strategy.limit(),
             "distinct_providers_used": episode.providers,
             "accelerated_requests": format!("0x{:016x}", episode.accelerated.swap_bytes()),
-            "redundant_requests": "0x0000000000000000",
+            "redundant_requests": format!("0x{:016x}", episode.redundant.swap_bytes()),
             "first_request_batch_size": self.first_batch.as_slice(),
             "advertising_providers": self.advertisers.as_slice(),
             "max_concurrent_requests": concurrent.as_slice(),
@@ -257,6 +265,20 @@ impl Acceleration {
 }
 
 impl Requests {
+    /// An alternate is another admission in the wire retries vector. It never
+    /// changes the primary's timeout or its first-admission observations.
+    pub fn admitted_hedge(&mut self, mask: u64, first_accelerated_peer: bool) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(capture) = self.acceleration.as_mut() {
+            capture.accelerated_batch(mask, first_accelerated_peer, true);
+        }
+        for i in indices(mask) {
+            self.valid &= !self.needs_providers(i) && super::increment(&mut self.retries, i);
+        }
+    }
+
     /// Exactly one new reservation batch, excluding older bits retained on replacement.
     pub fn admitted_batch(
         &mut self,

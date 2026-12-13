@@ -535,26 +535,26 @@ mod tests {
             (u64::MAX / 32, [2, 4, 1, 8]),
         ] {
             for offset in 0..32 {
-                let cap = Strategy::for_vote_slot(epoch * 32 + offset).limit();
-                assert_eq!(cap, expected[(offset / 8) as usize]);
+                let key = Strategy::for_vote_slot(epoch * 32 + offset) as u8;
+                assert_eq!(key, expected[(offset / 8) as usize]);
             }
         }
         for epoch in 0..128 {
-            let mut caps = [0, 8, 16, 24].map(|offset| {
+            let mut arms = [0, 8, 16, 24].map(|offset| {
                 let first = epoch * 32 + offset;
                 let arm = Strategy::for_vote_slot(first);
                 assert!((first..first + 8).all(|slot| Strategy::for_vote_slot(slot) == arm));
-                arm.limit()
+                (arm.hedged(), arm.limit())
             });
-            caps.sort_unstable();
-            assert_eq!(caps, [1, 2, 4, 8]);
+            arms.sort_unstable();
+            assert_eq!(arms, [(false, 8), (false, 16), (true, 8), (true, 16)]);
         }
     }
 
     #[test]
-    fn covering_baseline_never_activates_and_tracks_pre_header_requests() {
+    fn unselected_covering_proof_never_activates_and_tracks_pre_header_requests() {
         let mut trace = requests();
-        trace.acceleration = Some(Acceleration::new(Strategy::Baseline));
+        trace.acceleration = Some(Acceleration::new(Strategy::Parallel8));
         trace.admitted_batch(1, &[1; PIECES], &[3; PIECES], true);
         let capture = trace.acceleration.as_mut().unwrap();
         let snapshot = Snapshot {
@@ -562,14 +562,14 @@ mod tests {
             best_provider: 42,
         };
         capture.eligible(1, None, terminal(), snapshot);
-        capture.activate(terminal(), snapshot);
         capture.end(&terminal(), End::Superseded);
+        capture.activate(terminal(), snapshot);
         capture.end(&terminal(), End::Complete);
         let data = capture.data(&terminal()).unwrap();
         assert!(data.get("activated_at").is_none());
         assert_eq!(data["termination"], "superseded");
-        assert_eq!(data["strategy"], "baseline");
-        assert_eq!(data["max_outstanding_per_peer"], 1);
+        assert_eq!(data["strategy"], "parallel");
+        assert_eq!(data["max_outstanding_per_peer"], 8);
         assert_eq!(data["first_request_batch_size"][0], 1);
         assert_eq!(data["advertising_providers"][0], 3);
         assert_eq!(data["distinct_providers_used"], 0);
