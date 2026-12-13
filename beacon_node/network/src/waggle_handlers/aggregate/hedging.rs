@@ -15,7 +15,6 @@ use std::{
 };
 
 const WINDOW: Duration = Duration::from_millis(150);
-const BUDGET: usize = 8;
 // A flush callback or an alternate becoming free need not produce a topic event.
 // Only the selected tracker wakes and only until the budget or window is spent.
 const RECHECK: Duration = Duration::from_millis(10);
@@ -27,6 +26,7 @@ pub(super) struct Hedges {
     /// Replacement or retry detaches the previous stamp from the piece, so late
     /// callbacks cannot turn a newer admission into a successful write.
     writes: [Option<WriteStamp>; wap::PIECES],
+    budget: usize,
     used: u64,
     pending: Vec<(usize, PeerId)>,
     next: Option<Instant>,
@@ -36,6 +36,7 @@ impl Default for Hedges {
     fn default() -> Self {
         Self {
             writes: std::array::from_fn(|_| None),
+            budget: 0,
             used: 0,
             pending: Vec::new(),
             next: None,
@@ -44,8 +45,13 @@ impl Default for Hedges {
 }
 
 impl Hedges {
-    pub(super) fn start(&mut self, deadline: Instant) {
+    pub(super) fn start(&mut self, deadline: Instant, strategy: wap::Strategy) {
+        self.budget = strategy.hedge_budget();
         self.next = deadline.checked_sub(WINDOW);
+    }
+
+    fn remaining(&self) -> usize {
+        self.budget.saturating_sub(self.used.count_ones() as usize)
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -69,7 +75,7 @@ impl Hedges {
                 self.pending.push((index, peer));
             }
         }
-        if self.used.count_ones() as usize >= BUDGET {
+        if self.remaining() == 0 {
             self.next = None;
         }
     }
@@ -181,7 +187,7 @@ impl<E: EthSpec> Aggregate<E> {
             return;
         }
         h.next = now.checked_add(RECHECK).filter(|t| *t < deadline);
-        let left = BUDGET.saturating_sub(h.used.count_ones() as usize);
+        let left = h.remaining();
         let Some(strategy) = self.covering_strategy else {
             return;
         };

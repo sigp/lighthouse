@@ -213,7 +213,7 @@ impl<E: EthSpec> Aggregate<E> {
         if selected && strategy.hedged() {
             self.hedges
                 .get_or_insert_with(Default::default)
-                .start(deadline);
+                .start(deadline, strategy);
         } else {
             self.hedges = None;
         }

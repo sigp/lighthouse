@@ -692,7 +692,11 @@ pub(crate) fn check_export(records: &[Value]) {
     assert!(active["duty"].get("missing").is_none());
     assert_eq!(active["duty_revision"], 0);
     assert_eq!(active["strategy"], "hedged");
-    assert_eq!(active["max_outstanding_per_peer"], 8);
+    assert_eq!(active["max_outstanding_per_peer"], 16);
+    assert_eq!(
+        wap::Strategy::for_attachment(receipt),
+        Some(wap::Strategy::Hedged16Budget8)
+    );
     assert!(active["activated_at"]["mono_ns"].is_string());
     // This is the loopback export, after runtime record admission. Both
     // attachments and their complete vectors must survive the default bounds.
@@ -769,16 +773,18 @@ pub(crate) fn check_export(records: &[Value]) {
     let mono = |value: &Value| value["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
     assert!(mono(&cached["started"]) <= mono(&cached["wap_suppression_ready"]));
     assert!(mono(&cached["wap_suppression_ready"]) <= mono(&cached["finished"]));
-    for (slot, strategy, cap) in [
-        (3109, "hedged", 8),
-        (3112, "parallel", 16),
-        (3120, "parallel", 8),
-        (3128, "hedged", 16),
+    for (slot, strategy, cap, arm) in [
+        (3109, "hedged", 16, wap::Strategy::Hedged16Budget8),
+        (3112, "parallel", 16, wap::Strategy::Parallel16),
+        (3120, "parallel", 8, wap::Strategy::Parallel8),
+        (3128, "hedged", 16, wap::Strategy::Hedged16Budget32),
     ] {
         let record = waggle("pq.aggregate_receive_incomplete", slot)
             .next()
             .unwrap();
         let observed = &record["wap_acceleration"];
+        assert_eq!(wap::Strategy::for_attachment(record), Some(arm));
+        assert_eq!(observed["redundant_requests"], "0x0000000000000000");
         assert_eq!(observed["strategy"], strategy);
         assert_eq!(observed["max_outstanding_per_peer"], cap);
         assert!(observed.get("activated_at").is_none());

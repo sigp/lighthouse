@@ -5067,7 +5067,7 @@ mod tests {
         let (a, a_rx) = add_peer(&mut peers);
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
         let first = (9..=16).collect::<Vec<_>>();
         let second = (1..=8).collect::<Vec<_>>();
         announced(&mut ag, a, &first);
@@ -5101,23 +5101,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn covering_32_alternates_are_a_lifetime_budget_with_a_16_piece_peer_cap() {
+        let mut peers = TopicPeers::new();
+        let mut ag = TestAggregate::default().held(&[0]);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget32);
+        // Three different flush times make the ordering independent of peer selection.
+        let primaries = add_peers(&mut peers, 3);
+        for (start, (primary, rx)) in [1, 17, 33].into_iter().zip(&primaries) {
+            let batch = (start..start + 16).collect::<Vec<_>>();
+            announced(&mut ag, *primary, &batch);
+            ag.request_missing_chunks(&mut peers, Instant::now());
+            assert_eq!(requested_chunks(rx), batch);
+            primary_observer(&ag, start).poll_finished(flushed());
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let (alternate, rx) = add_peer(&mut peers);
+        announced(&mut ag, alternate, &(1..=48).collect::<Vec<_>>());
+        tokio::time::advance(Duration::from_millis(47)).await;
+        ag.closing.insert(alternate);
+        ag.request_hedges(&peers, Instant::now());
+        assert!(rx.try_recv().is_none());
+        ag.closing.remove(&alternate);
+        for start in [1, 17] {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            ag.request_hedges(&peers, Instant::now());
+            assert_eq!(
+                requested_chunks(&rx),
+                (start..start + 16).collect::<Vec<_>>()
+            );
+            // Releasing provider credit must not replenish the proof budget or
+            // allow a second alternate for an already hedged piece.
+            ag.cancel_hedges(&peers, |_, _| true);
+        }
+        assert!(ag.next_hedge_at().is_none());
+        tokio::time::advance(Duration::from_millis(10)).await;
+        ag.request_hedges(&peers, Instant::now());
+        assert!(rx.try_recv().is_none());
+        assert!(ag.accelerating());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn covering_only_hedges_written_pieces_to_spare_advertised_credit() {
         let mut peers = TopicPeers::new();
         let (a, a_rx) = add_peer(&mut peers);
         let (b, b_rx) = add_peer(&mut peers);
         let (c, c_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged8);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
         announced(&mut ag, a, &[1, 2, 3]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), [1, 2, 3]);
         let mut observer = primary_observer(&ag, 1);
         observer.poll_finished(FlushOutcome::Pending);
-        announced(&mut ag, b, &[2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        announced(&mut ag, b, &(2..=18).collect::<Vec<_>>());
         tokio::time::advance(Duration::from_millis(50)).await;
         ag.request_missing_chunks(&mut peers, Instant::now());
         ag.request_hedges(&peers, Instant::now());
-        assert_eq!(requested_chunks(&b_rx), [4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(requested_chunks(&b_rx), (4..=18).collect::<Vec<_>>());
         assert!(ag.next_hedge_at().unwrap() > Instant::now());
         observer.poll_finished(flushed());
         ag.closing.insert(b);
@@ -5144,16 +5184,16 @@ mod tests {
         let (a, a_rx) = add_peer(&mut peers);
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged8);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
         announced(&mut ag, a, &[1]);
-        announced(&mut ag, b, &[2, 3, 4, 5, 6, 7, 8]);
+        announced(&mut ag, b, &(2..=16).collect::<Vec<_>>());
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), [1]);
-        assert_eq!(requested_chunks(&b_rx), [2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(requested_chunks(&b_rx), (2..=16).collect::<Vec<_>>());
         primary_observer(&ag, 1).poll_finished(flushed());
         // Native state still remembers a request on B's previous connection.
-        // B currently advertises no copy of piece 9, but can serve piece 1.
-        ag.chunks[9] = Chunk::Unknown {
+        // B currently advertises no copy of piece 17, but can serve piece 1.
+        ag.chunks[17] = Chunk::Unknown {
             requested: Some((b, Instant::now() - ag.request_timeout())),
         };
         announced(&mut ag, b, &[1]);
@@ -5170,7 +5210,7 @@ mod tests {
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
         ag.timing = WAP;
-        ag.covering_strategy = Some(wap::Strategy::Hedged8);
+        ag.covering_strategy = Some(wap::Strategy::Hedged16Budget8);
         announced(&mut ag, a, &[1]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), [1]);
@@ -5178,7 +5218,7 @@ mod tests {
         assert!(ag.next_hedge_at().is_none());
         tokio::time::advance(ag.request_timeout()).await;
         announced(&mut ag, b, &[1]);
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged8);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&b_rx), [1]);
         stale.poll_finished(flushed());
@@ -5198,13 +5238,13 @@ mod tests {
         let (b, b_rx) = add_peer(&mut peers);
         let mut ag = TestAggregate::default().held(&[0]);
         ag.timing = WAP;
-        ag.covering_strategy = Some(wap::Strategy::Hedged16);
+        ag.covering_strategy = Some(wap::Strategy::Hedged16Budget8);
         announced(&mut ag, a, &[1]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), [1]);
         primary_observer(&ag, 1).poll_finished(flushed());
         tokio::time::advance(ag.request_timeout() - Duration::from_millis(60)).await;
-        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16);
+        let _duty = select_cover(&mut ag, &peers, wap::Strategy::Hedged16Budget8);
         announced(&mut ag, b, &[1]);
         ag.request_missing_chunks(&mut peers, Instant::now());
         tokio::time::advance(Duration::from_millis(50)).await;
@@ -5237,7 +5277,7 @@ mod tests {
             let (b, b_rx) = rig.add_peer();
             let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
             let peers = &mut rig.service.peers;
-            let duty = select_cover(ag, peers, wap::Strategy::Hedged8);
+            let duty = select_cover(ag, peers, wap::Strategy::Hedged16Budget8);
             announced(ag, a, &[1, 2]);
             ag.request_missing_chunks(peers, Instant::now());
             assert_eq!(requested_chunks(&a_rx), [1, 2]);
@@ -5287,8 +5327,8 @@ mod tests {
         let (b, b_rx) = rig.add_peer();
         let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
         let peers = &mut rig.service.peers;
-        let _duty = select_cover(ag, peers, wap::Strategy::Hedged8);
-        let pieces = (1..=8).collect::<Vec<_>>();
+        let _duty = select_cover(ag, peers, wap::Strategy::Hedged16Budget32);
+        let pieces = (1..=16).collect::<Vec<_>>();
         announced(ag, a, &pieces);
         ag.request_missing_chunks(peers, Instant::now());
         assert_eq!(requested_chunks(&a_rx), pieces);
@@ -5298,13 +5338,13 @@ mod tests {
         rig.service.on_wake();
         assert_eq!(requested_chunks(&b_rx), pieces);
         let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
-        announced(ag, b, &[9]);
+        announced(ag, b, &[17]);
         ag.request_missing_chunks(&mut rig.service.peers, Instant::now());
         assert!(b_rx.try_recv().is_none());
         tokio::time::advance(Duration::from_millis(150)).await;
         rig.service.on_wake();
         rig.service.request_and_announce();
-        assert_eq!(requested_chunks(&b_rx), [9]);
+        assert_eq!(requested_chunks(&b_rx), [17]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5317,7 +5357,7 @@ mod tests {
             let (b, b_rx) = rig.add_peer();
             let ag = rig.service.aggregates.get_mut(&test.id).unwrap();
             let peers = &mut rig.service.peers;
-            let _duty = select_cover(ag, peers, wap::Strategy::Hedged8);
+            let _duty = select_cover(ag, peers, wap::Strategy::Hedged16Budget8);
             announced(ag, a, &[1]);
             ag.request_missing_chunks(peers, Instant::now());
             assert_eq!(requested_chunks(&a_rx), [1]);
@@ -5532,7 +5572,7 @@ mod tests {
         rig.hold(&test, &[0]);
         let ag = rig.service.aggregates.get_mut(&id).unwrap();
         let peers = &mut rig.service.peers;
-        let arm = wap::Strategy::Hedged8;
+        let arm = wap::Strategy::Hedged16Budget8;
         let mut reception = Reception::new(
             telemetry::message(rig.service.fork_digest, id),
             &ag.object_id,

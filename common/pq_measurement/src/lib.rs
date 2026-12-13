@@ -677,11 +677,7 @@ impl Recorder {
                 return false;
             }
         }
-        let arm = data.get("wap_acceleration").and_then(|a| {
-            wap::Strategy::ALL.into_iter().find(|arm| {
-                a["max_outstanding_per_peer"] == arm.limit() && a["strategy"] == arm.label()
-            })
-        });
+        let arm = wap::Strategy::for_attachment(&data);
         let admitted = transport::emit(
             &self.logger,
             &self.record_with_context(event_name, sequence, at, mode, data, context_id),

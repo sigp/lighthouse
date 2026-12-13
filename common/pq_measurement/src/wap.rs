@@ -544,10 +544,10 @@ mod tests {
                 let first = epoch * 32 + offset;
                 let arm = Strategy::for_vote_slot(first);
                 assert!((first..first + 8).all(|slot| Strategy::for_vote_slot(slot) == arm));
-                (arm.hedged(), arm.limit())
+                (arm.limit(), arm.hedge_budget())
             });
             arms.sort_unstable();
-            assert_eq!(arms, [(false, 8), (false, 16), (true, 8), (true, 16)]);
+            assert_eq!(arms, [(8, 0), (16, 0), (16, 8), (16, 32)]);
         }
     }
 
