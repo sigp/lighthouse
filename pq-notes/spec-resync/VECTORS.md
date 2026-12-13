@@ -1,5 +1,10 @@
 # `minimal/pq` reference vectors from consensus-specs `fc4c91a`
 
+> The installed vectors are now those of `db79612`, generated with `regen.sh`:
+> `DELTA-db79612.md`, section "Vectors", has their counts and what changed. This file
+> describes the `fc4c91a` generation in detail (commands, failing tests, determinism, slow
+> tests); its outputs are kept as `target/pq-spec/out.fc4c91a` and `logs.fc4c91a`.
+
 - Spec: `ethereum/consensus-specs`, branch `pq-orbit`, commit
   `fc4c91add1d417ef6850d603e69fd7fadcd334a1` (2026-12-11T01:47:19Z).
 - Generated 2026-12-11, fork `pq`, preset `minimal`: 8808 cases in 11 runners, 351 MB.

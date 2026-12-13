@@ -3,23 +3,27 @@
 Working notes for the experimental `Pq` fork. Not for merging.
 
 - **Spec:** `ethereum/consensus-specs` branch `pq-orbit`, commit
-  `fc4c91add1d417ef6850d603e69fd7fadcd334a1` (its head on 2026-12-11), `specs/_features/pq`:
+  `db79612ac83480ac57630f7dd2828418689a12c7` (its head on 2026-12-14), `specs/_features/pq`:
   XMSS signatures, no aggregation, a capped attesting set made of a "core" and an "orbit".
   The stack was first written against `c3bc148065df6c489758438de8de2c1a50321fed`, an earlier
-  state of that branch from before it was squashed; the re-sync to the new commit is half done
-  (see "Where things stand").
+  state of that branch from before it was squashed, then re-synced to `fc4c91a` (2026-12-11)
+  and from there to `db79612`. The branch moves fast (46 commits in those three days): check
+  it again before the next piece of work (`git fetch origin pq-orbit` in
+  `target/pq-spec/consensus-specs`).
 - **Base:** `unstable` at `b1a5f6cb` ("Remove FOCIL (#10751)"), since 2026-12-14. The stack was
   written on the head of that PR (`a596f52f`) before it merged.
 - **Scope decisions:** PQ starts at genesis only (no live Heze→PQ transition). Heze stays an
   inert, never-activated fork; the Heze EIPs that PQ builds on are folded into the `Pq`
   variants. Measurement/telemetry from `pq-devnet-2` is left out. Exits and preregistrations
   need system contracts and are not needed for a devnet.
-- **Working documents** (in this change, next to this file):
-  `pq-notes/spec-resync/CHANGES.md` (old → new spec inventory with Rust locations and a work
-  breakdown), `pq-notes/spec-resync/HANDOVER.md` (what re-sync tasks 1 and 2 left for tasks 3
-  and 4, with the helper APIs they added), `pq-notes/spec-resync/VECTORS.md` with `gen.sh` and
-  `install.sh` (how the test vectors were generated), `pq-notes/devnet/` (ethpandaops
-  pq-devnet-2 facts, the plan and gap list for a 4-node local devnet, untested config files).
+- **Working documents** (next to this file):
+  `pq-notes/spec-resync/CHANGES.md` (`c3bc148` → `fc4c91a` spec inventory with Rust locations
+  and a work breakdown), `pq-notes/spec-resync/DELTA-db79612.md` (`fc4c91a` → `db79612`: what
+  changed, where it went, the new vectors), `pq-notes/spec-resync/HANDOVER.md` (what re-sync
+  tasks 1 and 2 left for tasks 3 and 4, with the helper APIs they added),
+  `pq-notes/spec-resync/VECTORS.md` with `gen.sh`, `regen.sh` and `install.sh` (how the test
+  vectors are generated), `pq-notes/devnet/` (ethpandaops pq-devnet-2 facts, the plan and gap
+  list for a 4-node local devnet, untested config files).
 
 ## Where things stand
 
@@ -31,26 +35,60 @@ and the three lint targets were clean.
 The re-sync to `pq-orbit` is split into four tasks (`CHANGES.md` section 9):
 
 1. **Crypto, types, constants, state layout: done** (`ukukulrp`).
-2. **State transition: done** (`rvzxrtzt`). Every PQ vector under `ssz_static`, `operations`,
-   `epoch_processing`, `sanity`, `rewards` and `finality` of the new commit passes, with
-   `fake_crypto` and with real XMSS, and the Gloas vectors of the same runners still pass.
-3. **Fork choice, fast confirmation, networking, beacon node: not started.**
-4. **Validator client, genesis tooling, simulation: not started.**
+2. **State transition: done** (`rvzxrtzt`).
+3. **Fork choice, fast confirmation, networking, beacon node: done** but for the items under
+   "Resume here", A (`onrwnptt`). The spec delta `fc4c91a` → `db79612` came first
+   (`tvnpqqpq`), and redid parts of tasks 1 and 2.
+4. **Validator client, genesis tooling, simulation: started** (`lkuyuzyo`). The validator
+   client finds its validators and their duties again, and `pq-sim` passes, with an orbit.
+   The rest waits for the decisions of section F, see "Resume here", B.
 
-Until task 3 lands, **a PQ beacon chain does not start**: `beacon_chain::ValidatorPubkeyCache`
-decompresses every registry key as a BLS key, and a PQ validator is now named by 12 zero bytes
-followed by its XMSS key. So `store_tests::pq_*`, the PQ HTTP API test and `pq-sim` are
-expected to fail now, and the PQ `fork_choice`, `fast_confirmation` and `networking` vectors
-of the new commit have not been run. The validator client compiles but still follows the old
-key model.
+A PQ beacon chain starts, finalizes, slashes, backfills and restarts again, and a simulated
+PQ network of beacon nodes and validator clients runs to finality. What passes on
+the vectors of `db79612` (minimal, commands under "Spec test vectors"):
 
-Not run since the re-sync began: `make lint` (any target), `cargo check --release --workspace
---all-targets` (task 1 ran release checks of `beacon_chain`, `http_api`, `network` and
-`ef_tests` only), `make test-release`, and every beacon-node or simulator test.
+- `ssz_static` (with `fake_crypto`, which its runners need) and `operations`,
+  `epoch_processing`, `sanity`, `rewards`, `finality` (with `fake_crypto` and with real
+  XMSS): every PQ handler.
+- `fast_confirmation` (10 handlers) and the gossip runners with `fake_crypto`; `fork_choice`
+  (14 handlers; `upgrade` needs a real Heze) and the gossip runners with real XMSS.
+- The Gloas vectors of the state-transition runners, as a regression.
+
+And of the tests:
+
+- `store_tests::pq_*` (9 tests, one new: `pq_fast_confirmation_runs_and_restarts`) and
+  `pq_validator_endpoints`.
+- `cargo nextest run --release -p types -p operation_pool -p state_processing -p genesis
+  -p fast_confirmation -p proto_array -p fork_choice -p lighthouse_network -p store` (827
+  tests), and the `network` sync and service tests as `make test-network-gloas` runs them
+  (122, `spec-minimal`).
+- The validator client crates (`lighthouse_validator_store`, `validator_services`,
+  `slashing_protection`, `initialized_validators`, `signing_method`, `validator_store`: 171
+  tests; build them together with `lighthouse_network`, see "Things to know").
+- `simulator pq-sim` (`./target/release/simulator pq-sim -d info --log-dir <dir>`, about 5
+  minutes): 2 beacon nodes with 20 validators each and a late node; 80% of the validators in
+  the core, an orbit with a seat for half of the others. 64 blocks in 64 slots, every payload
+  built on, the votes of all attesters included (284 of 283 expected), finality, the late
+  node synced, no ERROR or CRIT line. It logs "Head is optimistic" and "Received unknown
+  head / safe / finalized block hash" warnings from the mock execution layer; whether the
+  simulations of the other forks log them too was not checked.
+- `cargo check --workspace --all-targets`, the same with `--release`, the `spec-minimal`
+  release targets of `beacon_chain`, `http_api` and `network`, `make lint`, `make lint-full`,
+  `make lint-spec-minimal`, `cargo sort --workspace --check` (the last three before
+  `lkuyuzyo`, `make lint` after it too).
+
+- `make test-release` (2026-12-14, at `lkuyuzyo`): 1,902 of 1,924 tests passed. The 5 that
+  failed are `web3signer_tests`, which could not download the Web3Signer release from GitHub
+  (DNS error, connection timed out), and the run stopped there with 17 tests of that crate
+  not run. They need a rerun with network access: `cargo nextest run --release -p
+  web3signer_tests`.
+
+Not run: the beacon-node suites of the other forks (`beacon_chain`, `http_api`, `network`
+beyond the tests named above, `fork_choice` is run), `basic-sim`.
 
 ## The stack
 
-Rows up to `rtqokuom` describe the implementation against the old spec commit; the two re-sync
+Rows up to `rtqokuom` describe the implementation against the old spec commit; the re-sync
 changes rewrote parts of it (registrations, attester records, seat updates, reserve rewards,
 the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 
@@ -85,63 +123,76 @@ the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 | `rtqokuom` | Backfill signature checks at PQ, block rewards, attestation rewards on the attesting set; two clippy fixes |
 | `ukukulrp` | Re-sync task 1: leanXMSS 144-bit (leanVM bindings v0.23.0-beta.3), keys and VRF roots in the registry (`ValidatorPq` / `BuilderPq` encodings), SHAKE256 VRF tree, `attesting_sets`, new presets and configs; everything else adapted to compile; `ssz_static` with `ssz_limit` |
 | `rvzxrtzt` | Re-sync task 2: state transition of the new spec (core and orbit, orbit reward scaling, core-only justification, new deposit and request rules, builder preregistrations, weak subjectivity period), PQ genesis attesting sets, spec-test harness |
+| `kplvwxzr` | Notes of 2026-12-11 (the notes change that was at the top then) |
+| `tvnpqqpq` | Spec delta `fc4c91a` → `db79612` (`DELTA-db79612.md`): attestation signatures as a list, weights 15 / 26 / 15, the attester slashing caps and `MaxAttesterSlashingsPq`, slashings first in block production, the core in rank order with `compute_core_indices_and_update_churn`, `operations/builder_preregistration_request` runner |
+| `onrwnptt` | Re-sync task 3: `ValidatorPubkeyCache` with XMSS-named validators; core-only fork choice and fast confirmation balances, shuffling source for old committees, no whole-epoch shortcut; block and attestation rewards with orbit scaling and PQ weights; one attestation subnet; `GetMetaData v4`, ENR without `syncnets`; attestation gossip order; envelope signature last; VRF roots in the store's validator diffs (`HDiff::V1`) |
+| `lkuyuzyo` | Re-sync task 4, first part: `ValidatorStore::{registry_pubkey, voting_pubkey_of_registry_pubkey}`, with which the duties service asks the beacon node for a validator by its name in the registry and maps the duties it gets back to the public key the client knows the validator by; `pq-sim` with an orbit |
 
 ## Resume here
 
-### A. Re-sync task 3: fork choice, fast confirmation, networking, beacon node
+### A. What is left of re-sync task 3
 
-Work list: `HANDOVER.md`, table "Task 3" and section "After task 2"; spec changes:
-`CHANGES.md` 5.3, 5.4, 5.7. In short:
+Done, see the row of `onrwnptt` above and `HANDOVER.md`, table "Task 3". Left:
 
-- [ ] `beacon_chain::ValidatorPubkeyCache` at PQ (the blocker above).
-- [ ] Fork-choice weights and fast confirmation count the core only (today: core + orbit);
-      `get_slot_committee` reads committees from the head's ancestor at the slot; the
-      whole-epoch shortcut is removed.
-- [ ] Attestation packing with `MAX_ATTESTATIONS_PQ`; attestation rewards, block rewards and
-      the operation pool's max cover with the orbit scaling and the new weights;
-      `validator_inclusion` and metrics report the whole-set target balance.
-- [ ] `store` hdiff: validator diffs use the pre-PQ encoding and drop `vrf_root` for
-      validators added since the snapshot.
-- [ ] Networking: one attestation subnet for every node (`ATTESTATION_SUBNET_COUNT_PQ`,
-      `SUBNETS_PER_NODE_PQ`), `MetaData` without `syncnets` and `GetMetaData v4`, the reordered
-      attestation gossip rules with the new IGNORE, attester slashing structure checked before
-      signatures, envelope signature after the consistency checks, Gloas backfill verification
-      of envelopes.
-- [ ] Harness signing with pruned keys (interop keys cover 4,096 slots).
-- Acceptance: the PQ `fork_choice`, `fast_confirmation` and `networking` vectors (commands
-  under "Spec test vectors"), `store_tests::pq_*` and `pq_validator_endpoints`:
-
-```sh
-cargo nextest run --release --features spec-minimal -p beacon_chain \
-    --test beacon_chain_spec_minimal_tests --no-fail-fast -E 'test(/store_tests::pq_/)'
-cargo nextest run --release --features spec-minimal -p http_api \
-    --test bn_http_api_spec_minimal_tests --no-fail-fast -E 'test(/pq_validator_endpoints/)'
-```
+- [ ] Harness and interop keys cover 4,096 slots (`genesis::INTEROP_XMSS_SLOTS`); signing
+      past them fails with `LeafOutOfRange`. The range is a decision of task 4 (section F).
+- [ ] The gossipsub scoring parameters still count 64 attestation subnets at PQ
+      (`gossipsub_scoring_parameters.rs`): the one subnet gets a 64th of the weight, and its
+      expected message rate is that of a 64th of the attesters. Nothing is penalized for
+      it; it has not been tuned.
+- [ ] The subnet service takes the attestation subnets of the fork at its start. A fork that
+      changes them while the node runs (a live Heze → PQ upgrade) is not followed, and
+      neither is the ENR, which has a `syncnets` field or not as of the fork at start.
+- [ ] `validator_inclusion` and the progressive-balances metrics report the target balance
+      and the total of the whole attesting set (core and orbit), which is participation, not
+      what justifies (`*_core_target_attesting_balance()` against `get_total_core_balance`).
+      Left as it is; decide whether the API should report the core.
+- [ ] Attestation gossip reads committees from the chain of the target (the shuffling cache),
+      not from the head state as the spec does. The two agree for the epochs that pass the
+      epoch checks, so the spec's `[IGNORE]` for a target before the previous epoch of the
+      head state cannot be reached; noted in `attestation_verification/pq.rs`.
+- [ ] `GetMetaData v3` is still served and requested as a fallback after the fork; the spec
+      does not say (`CHANGES.md`, open question 10).
+- Not followed because Heze is inert: everything the delta changed in `fork.md` and in the
+  fork choice of the upgrade (`DELTA-db79612.md`).
 
 ### B. Re-sync task 4: validator client, genesis tooling, simulation
 
-Work list: `HANDOVER.md`, table "Task 4"; spec changes: `CHANGES.md` 5.5. In short:
+Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec changes:
+`CHANGES.md` 5.5 and `DELTA-db79612.md`. In short:
 
-- [ ] Signers are still keyed by the BLS pubkey, which no PQ state contains: key them by the
-      registry name (prefix + XMSS key).
-- [ ] Leaf use: the spec now suggests a plain leaf counter. The tree has a compacted schedule
-      (`types::pq::leaf_schedule`: from leaf 2^15, 8 leaves per slot or epoch number) so that a
-      pruned key can cover it; decide between the two. `signed_leaves` has no migration.
+- [x] The beacon node knows a PQ validator by its name in the registry (prefix + XMSS key)
+      only. The validator client keeps the public key it has for the validator (the BLS key
+      of an interop validator, the registry name itself for an ERC-8519 keystore) and
+      translates at the beacon API: `ValidatorStore::registry_pubkey` for the index lookup,
+      `voting_pubkey_of_registry_pubkey` for the attester, PTC and proposer duties
+      (`duties_service.rs`). Before the PQ fork the names are the BLS keys, unchanged.
+- [x] `pq-sim` with an orbit (`CORE_PERCENT` 80, `ORBIT_PERCENT` 10).
+- [ ] Leaf use: the spec suggests a plain leaf counter (`get_next_xmss_leaf_index`). The tree
+      has a compacted schedule (`types::pq::leaf_schedule`: from leaf 2^15, 8 leaves per slot
+      or epoch number) so that a pruned key can cover it; decide between the two (section F).
+      `signed_leaves` has no migration.
 - [ ] Key ranges: an XMSS key is pruned to a leaf range and the public key depends on it.
       Key generation takes 20 ms for 2^10 leaves, 1.8 s for 2^16, 19.5 s for 2^20. Interop
       keys cover 4,096 slots (`genesis::INTEROP_XMSS_SLOTS`); keystore definitions need
-      `xmss_leaves: { first, last }`. The range must match whatever builds the genesis.
-- [ ] The keystore public key is 36 bytes, which departs from ERC-8519's schema. No key cache
-      on disk (the tree cache of the old binding is gone).
-- [ ] `pq-sim` with an orbit (it runs `core_size = n, orbit_size = 0` since task 1).
+      `xmss_leaves: { first, last }`. The range must match whatever builds the genesis
+      (section F).
+- [ ] The keystore public key is 36 bytes, which departs from ERC-8519's schema (section F).
+      No key cache on disk (the tree cache of the old binding is gone).
+- [ ] The delta's validator guide says the VRF seed is generated independently of the XMSS
+      key: check the ERC-8517 derivation and the interop seeds against it.
+- [ ] `beacon_committee_subscriptions` changes nothing at PQ (one subnet); the validator
+      client still sends it.
 - [ ] The devnet gaps of section D.
 
 ### C. Then: checks and release tests
 
-- [ ] `cargo check --release --workspace --all-targets`, `make lint`, `make lint-full`,
-      `make lint-spec-minimal`, `cargo sort --workspace --check`.
-- [ ] `make test-release` (the release tests of the workspace; requested, not run yet), the PQ
-      suites above, `simulator pq-sim`, and one `basic-sim` run as a regression.
+- [x] `cargo check --release --workspace --all-targets`, `make lint`, `make lint-full`,
+      `make lint-spec-minimal`, `cargo sort --workspace --check` (2026-12-14, after task 3;
+      run them again after task 4).
+- [x] `make test-release`: 1,902 passed; `web3signer_tests` could not download Web3Signer
+      and need a rerun (see "Where things stand"). `simulator pq-sim` passes.
+- [ ] One `basic-sim` run as a regression.
 - [ ] Full suites of the other forks have never been run on this stack: only targeted Gloas
       regressions, the whole `fork_choice` crate and one `basic-sim` run (which logged 5 ERROR
       lines with no baseline).
@@ -176,14 +227,12 @@ Facts, plan, gap list and untested files: `pq-notes/devnet/README.md`. Summary:
       on gossip, 501 on the API; production is self-build only), persistence of PQ proposer
       slashings (needs a database schema bump), keystore-based validators end to end, the
       keymanager API for PQ keys, exit and preregistration tooling.
-- [ ] Block production lets slashings use at most half of the attestation-signature cap
-      (`ATTESTER_SLASHING_SIGNATURES_DIVISOR`); the spec text reads as slashings first.
 - [ ] `upgrade_to_pq` is structural only and leaves empty attesting sets
       (`initialize_attesting_sets` is ready to call). Real Heze is needed for the `fork`,
       `transition` and `fork_choice/upgrade` vectors.
 - [ ] Two Gloas-inherited types decode over-limit encodings (`ProgressiveBitList`, milhouse
-      `ProgressiveList`): 2 `ssz_limit` cases are skipped; 31 `ssz_static` handler directories
-      have no runner (22 bare list types and 9 others).
+      `ProgressiveList`): 2 `ssz_limit` cases are skipped; 32 `ssz_static` handler directories
+      have no runner (23 bare list types, `XMSSSignatures` among them, and 9 others).
 - [ ] `check_all_files_accessed.py` still excludes `tests/.*/pq/.*`.
 
 ### F. To decide
@@ -194,33 +243,37 @@ Facts, plan, gap list and untested files: `pq-notes/devnet/README.md`. Summary:
   only revision whose known-answer file matches the spec; re-pin at the 0.23.0 release.
 - Keystore format (36-byte public key versus ERC-8519).
 - PQ keys on a network without a PQ fork load with a warning (`pq-devnet-2` failed startup).
-- Spec-side findings worth raising upstream: 78 pyspec tests fail on `pq` at this commit (71
-  on `assert attesting_set.epoch == epoch` in `get_attesting_set`, which leaves most
-  consolidation-request and withdrawal-request tests without a vector); the minimal preset
-  breaks the stated `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` invariant; others in the "Open
-  questions" of `CHANGES.md`.
+- Spec-side findings worth raising upstream: 4 pyspec tests of `phase0/fast_confirmation` fail
+  on `pq` at this commit (named in `DELTA-db79612.md`; the 71 failures of `fc4c91a` on
+  `assert attesting_set.epoch == epoch` are fixed); the minimal preset breaks the stated
+  `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` invariant; others in the "Open questions" of
+  `CHANGES.md`.
 
 ## Spec test vectors
 
-Generated locally from the spec commit (minimal preset): 8,808 cases in 11 runners, about 50
-minutes. `testing/ef_tests/consensus-spec-tests` is a real, git-ignored directory in this
-worktree: `tests/minimal/pq` holds the new vectors (with a `SPEC_COMMIT` file), every other
-entry is a symlink into the `lighthouse` checkout, which still holds the vectors of the other
-forks and the old PQ ones. `make` in `testing/ef_tests` wipes the directory: never run it
-here. To regenerate, see `pq-notes/spec-resync/VECTORS.md` (`gen.sh` runs one runner at a
-time with a time limit; `fast_confirmation` is the slow one).
+Generated locally from the spec commit (minimal preset): 8,891 cases in 11 runners, about 45
+minutes with 6 workers. `testing/ef_tests/consensus-spec-tests` is a real, git-ignored
+directory in this worktree: `tests/minimal/pq` holds the vectors (with a `SPEC_COMMIT`
+file), every other entry is a symlink into the `lighthouse` checkout, which still holds the
+vectors of the other forks and the oldest PQ ones. `make` in `testing/ef_tests` wipes the
+directory: never run it here. To regenerate at another commit: `target/pq-spec/regen.sh
+<commit>` (a copy is in `pq-notes/spec-resync/`), then `install.sh`. `regen.sh` runs one
+runner at a time through `gen.sh`, each with a time limit and a per-test limit;
+`fast_confirmation` takes 41 of the 45 minutes. Watch it: runs have hung before. Its log is
+`target/pq-spec/logs/<runner>.log`, and `logs/SUMMARY.txt` gets a line for each finished
+runner. Detail: `pq-notes/spec-resync/VECTORS.md` and `DELTA-db79612.md`.
 
 `EF_TESTS_FORK=<fork>` restricts a run to one fork. `fake_crypto` runs the `bls_setting: 2`
 cases, real crypto the `bls_setting: 1` cases; each mode is its own release build.
 
 ```sh
-# Containers and state transition (pass on the new commit, both modes):
+# Containers and state transition (both modes):
 EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
     --features "ef_tests,spec-minimal,fake_crypto" --no-fail-fast \
     -E 'test(/ssz_static::/) | test(/^(operations_|epoch_processing_|sanity_|rewards|finality)/)'
 
 # Fast confirmation and gossip validation (fake_crypto), fork choice and gossip validation
-# (real crypto): passed on the old commit, not run on the new one (task 3):
+# (real crypto):
 EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
     --features "ef_tests,spec-minimal,fake_crypto" --no-fail-fast \
     -E 'test(/^(fast_confirmation|gossip_|get_custody_groups|compute_columns_for_custody_group)/)'
@@ -235,15 +288,21 @@ side). `light_client`, `genesis` and `random` have no PQ vectors at this commit.
 
 ## Things to know
 
-- Four upstream spec tests fail on the PR base without any of this work (`fork_upgrade`,
-  `transition`, `gossip_execution_payload_bid`, `gossip_execution_payload_envelope`, all Gloas
-  mainnet vectors, 95 cases).
+- Four upstream spec tests failed on the old base, PR 10751, without any of this work
+  (`fork_upgrade`, `transition`, `gossip_execution_payload_bid`,
+  `gossip_execution_payload_envelope`, all Gloas mainnet vectors, 95 cases). Not checked
+  again on `unstable`.
 - `eth2_network_config` does not compile on its own (`enr::CombinedKey` needs the `ed25519`
   feature); build it together with `lighthouse_network`. Pre-existing.
 - The built-in mainnet and gnosis configs gained `PQ_FORK_VERSION` / `PQ_FORK_EPOCH`, because
   two config-equality tests require them.
 - Many test files only compile in release (`cfg(not(debug_assertions))`); use
-  `cargo check --release --workspace --all-targets` as well as the debug check.
+  `cargo check --release --workspace --all-targets` as well as the debug check. The
+  `spec-minimal` test targets are not part of either: check them with
+  `cargo check --release --features spec-minimal -p beacon_chain -p http_api -p network
+  --all-targets` (the rebase onto `unstable` left one of them broken unnoticed).
+- The `network` sync and service tests need `spec-minimal` and `FORK_NAME`, as in `make
+  test-network-<fork>`; on the mainnet preset they fail at genesis with `InvalidIndicesCount`.
 - Lint with `make lint`; plain `cargo clippy -D warnings` trips on lints the Makefile allows.
 - `types` dev-depends on `beacon_chain`, so building its unit tests builds the beacon chain.
   SHAKE256 is slow in debug builds (the VRF tree tests are sized for it).

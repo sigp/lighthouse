@@ -307,3 +307,61 @@ without `spec-minimal`: 3 of 3 pass each (`pq_interop_state`, new `pq_interop_st
 Not covered by any vector or unit test: `process_builder_preregistration_request` (its three pyspec
 tests emit no data), the cap of the frozen entry budget at `MAX_EFFECTIVE_BALANCE_PQ`, the
 `MIN_VALIDATOR_WITHDRAWABILITY_DELAY = 0` branch of a second deposit for a new legacy-key validator.
+
+## After task 3
+
+Task 3 did fork choice, fast confirmation, networking and the beacon node, against the spec at
+`db79612` (`DELTA-db79612.md` lists what changed since the commit this file was written for,
+and what of tasks 1 and 2 was done again for it).
+
+### Task 3 table: status
+
+| # | Status |
+|---|---|
+| 3.0 | Done. `ValidatorPubkeyCache` holds no decompressed key for a validator that an XMSS public key names (`is_legacy_pubkey` tells), knows it by name and index, and stores the 48-byte name in the database where a BLS validator has its uncompressed key (the length tells the two apart, no schema change). `get_database_pubkey` feeds the database invariant check |
+| 3.1 | Done. `JustifiedBalances::from_justified_state` gives a balance to the unslashed core only, which also gives `is_head_weak` its voter filter: the equivocating score is built from these balances |
+| 3.2 | Done. `BalanceSourceData` counts the core only and says so (`counts_core_only`), which switches the whole-epoch shortcut of `compute_committee_weight_between_slots` off |
+| 3.3 | Done. `HDiff::V1` is the diff to a Pq state: each entry of its validators diff is followed by the 36-byte VRF root (zero for an unchanged one). `V0` and its bytes are unchanged for the forks before |
+| 3.4 | Done. `attestation_rewards.rs`: the participating balance of a flag is weighed against the stake of the previous epoch's attesting set, and the flag rewards and penalties of its orbit are scaled |
+| 3.5 | Done for `beacon_block_reward.rs` (Pq weights, `pq::get_attesters` base rewards) and block packing (`MaxAttestationsPq`, slashings first within their two caps). The max cover of `operation_pool/src/attestation.rs` does not apply: Pq attestations are not in the operation pool |
+| 3.6 | Done: `ChainSpec::{attestation_subnet_count_at_fork, subnets_per_node_at_fork, attestation_subnet_prefix_bits_at_fork}`; `SubnetId::compute_subnet` takes the count of the fork at the slot, `compute_attestation_subnets` takes the fork; the subnet service is on subnet 0 for good at Pq and ignores duty subscriptions; `MetaDataV4` is the wire form of `GetMetaData v4` (a peer's answer is kept as a `MetaDataV3` without `syncnets` bits); `build_enr` takes the fork and leaves `syncnets` out at Pq. Attestation gossip: seen check first, `[IGNORE]` before the fork. Not done: scoring parameters, a fork that changes the subnets while the node runs |
+| 3.7 | NOT done: the key range is a decision of task 4 |
+| 3.8 | Done. The rewards test has a core, an orbit of 4 of 8 candidates, and validators outside the set; the slashing tests follow the two caps; new `pq_fast_confirmation_runs_and_restarts` |
+| 3.9 | Done |
+| 3.10 | Done. Fast confirmation takes the committees of the epoch before the previous one from the window it built before, or from a shuffling source that the beacon chain loads (`FastConfirmationRule::{shuffling_source_needed, initial_shuffling_source_needed}`, `canonical_head.rs::load_fcr_shuffling_source`): the state of the last block of that epoch. The envelope signature is verified after the consistency checks (Gloas too). Backfill already checked the bid binding and the block hash (`verify_envelope_payload_hash`) and skips builders it cannot identify |
+
+### New and changed API (task 3 and the delta)
+
+- `AttestingSet`: `new(epoch, core, orbit, orbit_candidate_count)`, `core()`, `orbit()`,
+  `sorted_core()`; the fields `core` and `orbit` are private. `core()` is in rank order.
+- `BeaconState::compute_attesting_set(epoch, core, spec)` reads the candidates itself;
+  `compute_orbit` is `compute_orbit_indices`.
+- `per_epoch_processing::pq::compute_core_indices_and_update_churn(state, epoch, spec)` replaces
+  `update_core`, `get_core_entrants` and the other helpers.
+- `per_block_processing::pq::{verify_signature_counts, get_attester_slashing_signature_count}`.
+- `OperationPool::get_slashings_pq(state, spec)` (no signature budget argument).
+- `SubnetId::compute_attestation_subnets(node_id, fork_name, spec)`.
+- `FastConfirmationRule::new(head_root, head_state, shuffling_source, ..)` and
+  `on_fast_confirmation(.., head_state, shuffling_source, checkpoint_state, spec)`.
+- `lighthouse_network::discovery::build_enr(.., next_fork_digest, fork_name, spec)`.
+- `ValidatorsDiff::{compute, apply}` take `with_vrf_roots`.
+
+### What task 4 must follow
+
+- A validator is known to the beacon node by `xmss_deposit_pubkey(&xmss_key)` only, in the
+  pubkey cache too: `ValidatorId::PublicKey` and every index lookup take that name.
+- One attestation subnet: `compute_subnet` gives 0 for every Pq attestation, and a
+  `beacon_committee_subscriptions` call changes nothing at Pq. The validator client can skip it.
+- Attestations of the orbit count for rewards and not for fork choice. A simulation with
+  `orbit_size > 0` (4.7) has validators that attest in one epoch and not in the next.
+- Block production takes attester slashings first; with a pool full of them a block has
+  `MAX_ATTESTATION_SIGNATURES_PER_BLOCK - MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`
+  signatures left for attestations.
+
+## After the first part of task 4
+
+| # | Status |
+|---|---|
+| 4.7 | Done. `pq_sim.rs`: `CORE_PERCENT` 80, `ORBIT_PERCENT` 10; the inclusion check counts core and orbit |
+| 4.9 | Done by translating at the beacon API, not by re-keying the client: `ValidatorStore::registry_pubkey(voting_pubkey)` (from Pq on, for a validator with a PQ signer, `PqValidatorIdentity::deposit_pubkey()`) and its inverse `voting_pubkey_of_registry_pubkey`, which `LighthouseValidatorStore` answers from a map of its signers (`pq::Keys::registry_names`). `duties_service.rs` uses the first for `get_beacon_states_validator_id` and the second on the attester, PTC and proposer duties it downloads. Everything inside the client (slashing protection, doppelganger, definitions) keeps its key |
+| 4.1 to 4.6, 4.8, 4.10, 4.11 | Not done: they wait for the decisions on leaf use, key ranges and the keystore format (`PQ_TODO.md`, section F) |
