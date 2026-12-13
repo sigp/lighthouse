@@ -2,6 +2,8 @@
 use crate::{Point, Recorder, global};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+mod acceleration;
+pub use acceleration::{Acceleration, End, Snapshot, Strategy};
 mod flush;
 pub use flush::{FlushTimes, ProviderRequest, RequestFrame, ResponseFrame, ServiceObservation};
 
@@ -198,6 +200,7 @@ impl Cohort {
 /// Fixed-size storage for a sampled native tracker; no peer identifiers are retained.
 #[derive(Debug)]
 pub struct Requests {
+    pub(crate) acceleration: Option<Box<Acceleration>>,
     started: Point,
     started_ns: u64,
     first_available_us: [u32; PIECES],
@@ -213,6 +216,7 @@ pub struct Requests {
 impl Requests {
     pub(crate) fn new(recorder: &Recorder, started: CachePoint) -> Box<Self> {
         Box::new(Self {
+            acceleration: None,
             started: started.point(recorder),
             started_ns: started.mono_ns,
             first_available_us: [NEVER; PIECES],
@@ -493,6 +497,7 @@ mod tests {
 
     fn requests() -> Requests {
         Requests {
+            acceleration: None,
             started: Point {
                 process_id: "p".into(),
                 unix_ns: "100".into(),
@@ -516,6 +521,31 @@ mod tests {
             unix_ns: "2400".into(),
             mono_ns: "2400".into(),
         }
+    }
+
+    #[test]
+    fn covering_baseline_never_activates_and_tracks_pre_header_requests() {
+        let mut trace = requests();
+        trace.acceleration = Some(Acceleration::new(Strategy::Baseline));
+        trace.admitted_batch(1, &[1; PIECES], &[3; PIECES], true);
+        let capture = trace.acceleration.as_mut().unwrap();
+        let snapshot = Snapshot {
+            remaining: 63,
+            best_provider: 42,
+        };
+        capture.eligible(1, None, terminal(), snapshot);
+        capture.activate(terminal(), snapshot);
+        capture.end(&terminal(), End::Superseded);
+        capture.end(&terminal(), End::Complete);
+        let data = capture.data(&terminal()).unwrap();
+        assert!(data.get("activated_at").is_none());
+        assert_eq!(data["termination"], "superseded");
+        assert_eq!(data["strategy"], "baseline");
+        assert_eq!(data["max_outstanding_per_peer"], 1);
+        assert_eq!(data["first_request_batch_size"][0], 1);
+        assert_eq!(data["advertising_providers"][0], 3);
+        assert_eq!(data["distinct_providers_used"], 0);
+        assert_eq!(data["accelerated_requests"], "0x0000000000000000");
     }
 
     #[test]

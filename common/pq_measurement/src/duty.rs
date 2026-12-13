@@ -345,6 +345,33 @@ pub fn import_reference(
     );
 }
 
+/// Called on the actual scheduler assignment. Only an exact owner (including a
+/// validated subscription handoff) can supply the revision. Never guess from timing.
+pub fn prepared_committee_reference(
+    slot: u64,
+    committee: u64,
+    position: u64,
+    validator: u64,
+) -> Option<(Reference, u64)> {
+    if !crate::wap::enabled() {
+        return None;
+    }
+    let Some(registry) = lock() else {
+        crate::wap::loss("acceleration", "duty_contention");
+        return None;
+    };
+    let duty = registry
+        .duties
+        .get(&committee_key(slot, committee, position))?;
+    (duty.validator == Some(validator)
+        && !duty.terminal
+        && duty.schedule["kind"] == "committee"
+        && duty.schedule["slot"] == slot
+        && duty.schedule["committee_index"] == committee
+        && duty.schedule["aggregator_position"] == position)
+        .then(|| (duty.reference.clone(), duty.revision))
+}
+
 pub fn get(key: &str) -> Option<(Reference, u64)> {
     global()?;
     let registry = lock()?;

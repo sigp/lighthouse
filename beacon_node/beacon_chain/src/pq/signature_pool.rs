@@ -308,6 +308,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Several local aggregators may have identical cutoff inputs. Reuse our own
         // completed proof, while keeping each position's independent broadcast time.
         let data_root = key.map(|(_, root, _)| root);
+        // Only advertise accepted scheduler inputs. The immutable ordered committee
+        // and signer mask come from exactly the state used by prepare() above.
+        let prepared_for_wap = || {
+            if self.config.wap_covering_proof.is_some()
+                && data_root.is_some()
+                && let Ok(members) = state.get_beacon_committee(slot, committee)
+            {
+                provers.scheduler.prepared_for_wap(
+                    job,
+                    &attestation,
+                    super::assignment_hash(members.committee),
+                );
+            }
+        };
         if let Some(data_root) = data_root
             && provers.scheduler.reuse_committee_result(
                 now,
@@ -317,6 +331,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 &statement,
             )
         {
+            prepared_for_wap();
             trace.emit(
                 "candidate_ready",
                 "reused",
@@ -332,6 +347,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         else {
             return Ok(());
         };
+        prepared_for_wap();
         trace.emit("experiment_selected", "selected", now, || {
             use tree_hash::TreeHash;
             json!({

@@ -1047,6 +1047,7 @@ where
                 self.chain_config.telemetry_votes,
                 pq_measurement::client::AggregateTransports {
                     wap: self.chain_config.telemetry_wap,
+                    covering_proof: self.chain_config.wap_covering_proof,
                     gossipsub: self
                         .spec
                         .all_digest_epochs()

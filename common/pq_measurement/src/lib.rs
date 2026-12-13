@@ -651,7 +651,19 @@ impl Recorder {
             self.health.dropped(index, 1);
             return false;
         }
-        if !self.valid_record_body(event_name, &data) {
+        // Strip the dependent observation first. A complete request trace remains
+        // useful even when the larger experiment record exceeds the export bound.
+        let mut valid = self.valid_record_body(event_name, &data);
+        if !valid
+            && is_wap_request_record(event_name, &data)
+            && data.get("wap_acceleration").is_some()
+            && let Some(fields) = data.as_object_mut()
+        {
+            fields.remove("wap_acceleration");
+            wap::loss("acceleration", "record_size");
+            valid = self.valid_record_body(event_name, &data);
+        }
+        if !valid {
             let dropped_attachment = is_wap_request_record(event_name, &data)
                 && data
                     .as_object_mut()
@@ -664,6 +676,21 @@ impl Recorder {
                 self.health.dropped(index, 1);
                 return false;
             }
+        }
+        if let Some(strategy) = data
+            .get("wap_acceleration")
+            .and_then(|a| a["strategy"].as_str())
+        {
+            let strategy = if strategy == "parallel" {
+                wap::Strategy::Parallel
+            } else {
+                wap::Strategy::Baseline
+            };
+            strategy.count(if event_name == "pq.aggregate_received" {
+                "attached_complete"
+            } else {
+                "attached_incomplete"
+            });
         }
         transport::emit(
             &self.logger,

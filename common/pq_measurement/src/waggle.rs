@@ -153,6 +153,29 @@ impl Reception {
         }))
     }
 
+    /// Select before the first request, including those made before header validation.
+    pub fn observe_acceleration(&mut self, strategy: wap::Strategy) {
+        if matches!(
+            self.cohort.as_ref().and_then(Cohort::sample),
+            Some("duty" | "both")
+        ) && let Some(requests) = self.requests()
+        {
+            requests.acceleration = Some(wap::Acceleration::new(strategy));
+        }
+    }
+
+    pub fn acceleration(&mut self) -> Option<&mut wap::Acceleration> {
+        self.requests()?.acceleration.as_deref_mut()
+    }
+
+    pub fn observes_acceleration(&self) -> bool {
+        self.progress.as_ref().is_some_and(|p| {
+            p.requests
+                .as_ref()
+                .is_some_and(|r| r.acceleration.is_some())
+        })
+    }
+
     pub fn requests(&mut self) -> Option<&mut Requests> {
         self.progress.as_mut()?.requests.as_deref_mut()
     }
@@ -174,6 +197,9 @@ impl Reception {
                 && previous_sample != cohort.sample()
             {
                 wap::tracker(previous, "resolved_other_committee");
+                if let Some(requests) = self.progress.as_mut().and_then(|p| p.requests.as_mut()) {
+                    requests.acceleration = None;
+                }
                 if !cohort.ordinary {
                     self.progress = None;
                 }
@@ -188,12 +214,25 @@ impl Reception {
             if let (Some(cohort), Some(requests)) = (wap_sample, &sample.requests) {
                 if let Some(value) = requests.data(cohort, terminal) {
                     data["wap_requests"] = value;
+                    if let Some(capture) = &requests.acceleration
+                        && let Some(value) = capture.data(terminal)
+                    {
+                        data["wap_acceleration"] = value;
+                    }
                     return true;
                 }
                 wap::loss("requests", "invalid_capture");
             }
         } else if sample.requests.is_some() {
             wap::loss("requests", "invalid_progress");
+        }
+        if sample
+            .requests
+            .as_ref()
+            .and_then(|r| r.acceleration.as_ref())
+            .is_some_and(|a| a.eligible_observed())
+        {
+            wap::loss("acceleration", "request_observation");
         }
         false
     }
@@ -208,6 +247,9 @@ impl Reception {
                 sample.retain(index, &at);
             }
             if completes {
+                if let Some(capture) = self.acceleration() {
+                    capture.end(&at, wap::End::Complete);
+                }
                 self.ready = Some(at);
             }
         }
@@ -291,6 +333,9 @@ impl Drop for Reception {
             if self.progress.is_some() {
                 progress("state_lost");
             }
+            if self.observes_acceleration() {
+                wap::loss("acceleration", "tracker_dropped");
+            }
             if self.observes_requests() {
                 wap::loss("requests", "tracker_dropped");
             }
@@ -373,7 +418,16 @@ pub(crate) async fn exercise_export() {
 
     wap::note_duty(3101, 3);
     let (_, mut failed, _) = new(3101, false);
+    let full = wap::Snapshot {
+        remaining: 64,
+        best_provider: 3,
+    };
+    failed.observe_acceleration(wap::Strategy::Parallel);
     failed.header(|| Some(3));
+    failed
+        .acceleration()
+        .unwrap()
+        .eligible(3, None, recorder.point(), full);
     for index in (0..PIECES).rev() {
         failed.retain(index, index == 0);
     }
@@ -391,14 +445,36 @@ pub(crate) async fn exercise_export() {
             85,
         )
     };
+    let key = crate::duty::committee_key(3102, 3, 0);
+    let owner = crate::duty::schedule(
+        key.clone(),
+        json!({
+            "kind": "committee", "slot": 3102, "committee_index": 3, "committee_members": 64,
+            "committees_per_slot": 16, "aggregator_position": 0, "collection_unix_ns": "100",
+            "scheduled_publish_unix_ns": "200"
+        }),
+        Some(22),
+    )
+    .unwrap();
+    assert!(crate::duty::prepared_committee_reference(3102, 3, 0, 21).is_none());
+    assert!(crate::duty::prepared_committee_reference(3102, 3, 1, 22).is_none());
+    let reference = crate::duty::prepared_committee_reference(3102, 3, 0, 22);
+    assert_eq!(reference, Some(owner));
     wap::note_duty(3102, 3);
     let (message, mut received, object_id) = new(3102, true);
+    received.observe_acceleration(wap::Strategy::Parallel);
+    received.header(|| Some(3));
+    let capture = received.acceleration().unwrap();
+    capture.eligible(3, reference, recorder.point(), full);
+    capture.activate(recorder.point(), full);
     let requests = received.requests().unwrap();
     requests.advertised((0..PIECES).map(|index| [0, 1, 63].contains(&index)));
-    requests.admitted([(0, 1), (63, 2)]);
+    let mut available = [1; PIECES];
+    available[63] = 2;
+    requests.admitted_batch(1 | (1 << 63), &available, &[3; PIECES], true);
     requests.expired(0);
     requests.expired(0);
-    requests.admitted([(0, 3)]);
+    requests.admitted_batch(1, &[3; PIECES], &[3; PIECES], false);
     let mut failed_write = requests.frame(1).unwrap();
     failed_write.poll_started();
     failed_write.poll_finished(None);
@@ -409,7 +485,6 @@ pub(crate) async fn exercise_export() {
         poll_started: at,
         flushed_at: at,
     }));
-    received.header(|| Some(3));
     for index in (0..PIECES).rev() {
         received.retain(index, index == 0);
     }
@@ -456,6 +531,20 @@ pub(crate) async fn exercise_export() {
         tracker.header(|| committee);
         tracker.incomplete(&recorder.point(), "expired", "timeout");
     }
+
+    wap::note_duty(3108, 3);
+    let (_, mut partial, _) = new(3108, false);
+    partial.observe_acceleration(wap::Strategy::Parallel);
+    partial.header(|| Some(3));
+    let capture = partial.acceleration().unwrap();
+    capture.eligible(3, None, recorder.point(), full);
+    capture.activate(recorder.point(), full);
+    capture.end(&recorder.point(), wap::End::Deadline);
+    partial
+        .requests()
+        .unwrap()
+        .admitted_batch(1, &[1; PIECES], &[1; PIECES], false);
+    partial.incomplete(&recorder.point(), "expired", "timeout");
 
     // Duty-only and ordinary trackers use the same bounded progress allocation.
     wap::note_duty(3105, 3);
@@ -543,6 +632,11 @@ pub(crate) fn check_export(records: &[Value]) {
         .unwrap();
     assert!(failure["reconstruction_ready"]["mono_ns"].is_string());
     assert_eq!(failure["wap_requests"]["sample"], "duty");
+    let pending = &failure["wap_acceleration"];
+    assert_eq!(pending["termination"], "complete");
+    assert_eq!(pending["ended_at"], failure["reconstruction_ready"]);
+    assert!(pending.get("activated_at").is_none());
+    assert_eq!(pending["accelerated_requests"], "0x0000000000000000");
     assert!(
         failure["waggle_progress"]["piece_offsets_us"]
             .as_array()
@@ -553,6 +647,17 @@ pub(crate) fn check_export(records: &[Value]) {
     let receipt = waggle("pq.aggregate_received", 3102).next().unwrap();
     let requests = &receipt["wap_requests"];
     assert_eq!(requests["sample"], "both");
+    let active = &receipt["wap_acceleration"];
+    assert!(active["duty"].get("missing").is_none());
+    assert_eq!(active["duty_revision"], 0);
+    assert_eq!(active["strategy"], "parallel");
+    assert_eq!(active["accelerated_requests"], "0x0100000000000080");
+    assert_eq!(active["distinct_providers_used"], 1);
+    assert_eq!(active["first_request_batch_size"][0], 2);
+    assert_eq!(active["first_request_batch_size"][63], 2);
+    assert_eq!(active["advertising_providers"][0], 3);
+    assert_eq!(active["max_concurrent_requests"][0], 1);
+    assert_eq!(active["ended_at"], receipt["reconstruction_ready"]);
     assert_eq!(requests["first_write_us"][0], NEVER_RETAINED);
     assert_eq!(requests["first_write_us"][1], NEVER_RETAINED);
     assert_ne!(requests["first_write_us"][63], NEVER_RETAINED);
@@ -609,6 +714,14 @@ pub(crate) fn check_export(records: &[Value]) {
     let mono = |value: &Value| value["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
     assert!(mono(&cached["started"]) <= mono(&cached["wap_suppression_ready"]));
     assert!(mono(&cached["wap_suppression_ready"]) <= mono(&cached["finished"]));
+    let partial = waggle("pq.aggregate_receive_incomplete", 3108)
+        .next()
+        .unwrap();
+    let closed = &partial["wap_acceleration"];
+    assert_eq!(closed["termination"], "deadline");
+    assert_eq!(closed["distinct_providers_used"], 0);
+    assert_eq!(closed["first_request_batch_size"][0], 1);
+    assert_eq!(closed["accelerated_requests"], "0x0000000000000000");
     let unresolved = waggle("pq.aggregate_receive_incomplete", 3103)
         .next()
         .unwrap();

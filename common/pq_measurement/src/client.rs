@@ -7,6 +7,7 @@ pub struct AggregateTransports {
     pub gossipsub: bool,
     pub waggle: Option<(Duration, Duration)>,
     pub wap: bool,
+    pub covering_proof: Option<crate::wap::Strategy>,
 }
 
 impl Default for AggregateTransports {
@@ -15,6 +16,7 @@ impl Default for AggregateTransports {
             gossipsub: true,
             waggle: None,
             wap: false,
+            covering_proof: None,
         }
     }
 }
@@ -139,6 +141,7 @@ pub fn start_with_votes(
         }
     }
     let node_id = &settings.node_id;
+    let covering_proof = transports.covering_proof;
     let wap_selected = transports.wap;
     let observes_wap = wap_selected && bn && transports.waggle.is_some();
     let aggregate_transports = aggregate_context(bn, transports);
@@ -191,9 +194,15 @@ pub fn start_with_votes(
     });
     if wap_selected {
         data["wap"] = crate::wap::context(observes_wap);
+        let version = if observes_wap && let Some(strategy) = covering_proof {
+            data["wap"]["acceleration"] = strategy.context();
+            "14783f8"
+        } else {
+            "d3bbf2f"
+        };
         if let Some(revision) = data["instrumentation_revision"].as_str() {
             data["instrumentation_revision"] =
-                json!(format!("{revision}. Native WAP spec d3bbf2f."));
+                json!(format!("{revision}. Native WAP spec {version}."));
         }
     }
     let producer = settings.resources.get("eth.cl.producer.ref").cloned();

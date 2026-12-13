@@ -12,7 +12,7 @@ use serde_json::json;
 use slot_clock::SlotClock;
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use task_executor::ShutdownReason;
@@ -131,7 +131,39 @@ impl Attempt {
     }
 }
 
+/// Only a real, accepted local prover assignment owns a strong reference. Observers
+/// retain weak references so they cannot extend its lifetime across a reorg or failure.
+pub struct WapDuty<E: EthSpec> {
+    pub input: AttestationPq<E>,
+    pub assignment: Hash256,
+    pub position: u64,
+    pub validator: u64,
+    pub deadline: Duration,
+    /// At most one tracker may use additional credits for this prepared duty.
+    pub claimed: std::sync::atomic::AtomicBool,
+}
+
+impl<E: EthSpec> WapDuty<E> {
+    pub fn covered_by(&self, remote: &AttestationPq<E>, assignment: Hash256) -> bool {
+        self.assignment == assignment
+            && self.input.data == remote.data
+            && self.input.committee_bits == remote.committee_bits
+            && self.input.aggregation_bits.len() == remote.aggregation_bits.len()
+            && !self.input.aggregation_bits.is_zero()
+            && self
+                .input
+                .aggregation_bits
+                .iter()
+                .zip(remote.aggregation_bits.iter())
+                .all(|(local, claimed)| !local || claimed)
+    }
+}
+
+type WapSnapshot<E> = Arc<[Weak<WapDuty<E>>]>;
+pub type WapDuties<E> = watch::Receiver<WapSnapshot<E>>;
+
 struct Committee<E: EthSpec> {
+    wap: Option<Arc<WapDuty<E>>>,
     window: Window,
     // The admission window ends at the nominal due time. Only pending or completed work
     // can outlive it and remain eligible until this wall-clock cutoff.
@@ -289,6 +321,7 @@ impl<E: EthSpec> Schedule<E> {
                         generation: self.generation,
                         invalidated_at: self.head_revision,
                         validator: Some(validator),
+                        wap: None,
                         pending: None,
                         ready: None,
                         experiment: None,
@@ -516,10 +549,69 @@ impl<E: EthSpec> Schedule<E> {
 #[derive(Default)]
 pub(crate) struct ProverScheduler<E: EthSpec> {
     schedule: Mutex<Schedule<E>>,
+    wap: OnceLock<watch::Sender<WapSnapshot<E>>>,
     changed: Notify,
 }
 
 impl<E: EthSpec> ProverScheduler<E> {
+    fn wap_sender(&self) -> &watch::Sender<WapSnapshot<E>> {
+        self.wap.get_or_init(|| watch::channel(Arc::default()).0)
+    }
+
+    pub(super) fn subscribe_wap(&self) -> WapDuties<E> {
+        self.wap_sender().subscribe()
+    }
+
+    // Scheduler lock precedes the watch write. The network only clones the Arc
+    // under its watch read guard and never enters the scheduler.
+    fn notify_wap(&self, schedule: &Schedule<E>) {
+        if let Some(sender) = self.wap.get() {
+            let duties = schedule
+                .committees
+                .values()
+                .filter_map(|entry| entry.wap.as_ref().map(Arc::downgrade))
+                .collect();
+            sender.send_replace(duties);
+        }
+    }
+
+    pub(super) fn prepared_for_wap(
+        &self,
+        job: Attempt,
+        input: &AttestationPq<E>,
+        assignment: Hash256,
+    ) {
+        let Work::Committee(slot, committee, position) = job.work else {
+            return;
+        };
+        let mut schedule = self.schedule.lock();
+        if schedule.stopped || job.experiment.is_some() {
+            return;
+        }
+        let Some(entry) = schedule.committees.get_mut(&(slot, committee, position)) else {
+            return;
+        };
+        let Some(validator) = entry.validator else {
+            return;
+        };
+        if entry.attempted != Some(job)
+            || entry.invalidated_at > job.head_revision
+            || (entry.pending.is_none() && entry.ready.is_none())
+        {
+            return;
+        }
+        entry.wap = Some(Arc::new(WapDuty {
+            input: input.clone(),
+            assignment,
+            position,
+            validator,
+            deadline: entry.window.end,
+            claimed: Default::default(),
+        }));
+        self.wap_sender();
+        self.notify_wap(&schedule);
+    }
+
     pub(super) fn replace(
         &self,
         now: Duration,
@@ -530,6 +622,7 @@ impl<E: EthSpec> ProverScheduler<E> {
         let mut schedule = self.schedule.lock();
         if schedule.head_revision == head_revision {
             schedule.replace(now, committees, proposals);
+            self.notify_wap(&schedule);
             schedule.duties_head_revision = head_revision;
             self.changed.notify_one();
         }
@@ -555,11 +648,13 @@ impl<E: EthSpec> ProverScheduler<E> {
         let revision = schedule.head_revision;
         for (&(slot, _, _), duty) in &mut schedule.committees {
             if unchanged_before.is_none_or(|new_slot| slot >= new_slot) {
+                duty.wap = None;
                 duty.invalidated_at = revision;
                 duty.pending = None;
                 duty.ready = None;
             }
         }
+        self.notify_wap(&schedule);
         self.changed.notify_one();
     }
 
@@ -596,6 +691,7 @@ impl<E: EthSpec> ProverScheduler<E> {
                     publish_until,
                     generation,
                     invalidated_at,
+                    wap: None,
                     validator: None,
                     pending: None,
                     ready: None,
@@ -667,6 +763,9 @@ impl<E: EthSpec> ProverScheduler<E> {
                     && duty.attempted == Some(job)
                 {
                     duty.pending = None;
+                    if duty.ready.is_none() && duty.wap.take().is_some() {
+                        self.notify_wap(&schedule);
+                    }
                 }
             }
             Work::Initial(_) | Work::Improvement(_) => schedule.preparing_proposal = false,
@@ -818,6 +917,7 @@ impl<E: EthSpec> ProverScheduler<E> {
                     publish_until: window.end,
                     generation,
                     invalidated_at: 0,
+                    wap: None,
                     validator: None,
                     pending: None,
                     ready: None,
@@ -1208,7 +1308,12 @@ struct Driver<E: EthSpec>(Arc<ProverScheduler<E>>);
 
 impl<E: EthSpec> Drop for Driver<E> {
     fn drop(&mut self) {
-        self.0.schedule.lock().stopped = true;
+        let mut schedule = self.0.schedule.lock();
+        schedule.stopped = true;
+        for duty in schedule.committees.values_mut() {
+            duty.wap = None;
+        }
+        self.0.notify_wap(&schedule);
     }
 }
 
@@ -1428,6 +1533,30 @@ mod tests {
             },
             proof: Default::default(),
         })
+    }
+
+    #[test]
+    fn wap_preparation_is_live_only_for_the_current_local_attempt() {
+        let scheduler = Arc::new(Scheduler::default());
+        let duties = scheduler.subscribe_wap();
+        let slot = Slot::new(1);
+        let cutoff = Duration::from_millis(16_500);
+        scheduler.replace(seconds(12), committee(0), BTreeMap::new(), 0);
+        let job = scheduler.next(cutoff).unwrap();
+        let _active = scheduler
+            .start_committee(|| Some(cutoff), job, Some(Hash256::ZERO))
+            .unwrap();
+        assert!(duties.borrow().is_empty());
+        let local = committee_candidate(slot);
+        scheduler.prepared_for_wap(job, &local.attestation, Hash256::ZERO);
+        let weak = duties.borrow()[0].clone();
+        assert_eq!(weak.upgrade().unwrap().deadline, seconds(18));
+        scheduler.head_changed(Some(Slot::new(2)));
+        assert!(weak.upgrade().is_some());
+        scheduler.head_changed(None);
+        assert!(weak.upgrade().is_none());
+        scheduler.prepared_for_wap(job, &local.attestation, Hash256::ZERO);
+        assert!(duties.borrow().is_empty());
     }
 
     #[tokio::test]

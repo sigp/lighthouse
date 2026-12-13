@@ -5,6 +5,9 @@
 //! before the proof is complete. Once every chunk is valid, the aggregate is handed to the beacon
 //! processor, which verifies the proof and imports the aggregate.
 
+mod covering;
+use covering::{Cover, Experiment};
+
 use super::telemetry::{self, OriginMetadata, OriginPublication};
 use crate::NetworkBeaconProcessor;
 use crate::metrics;
@@ -394,6 +397,7 @@ pub struct AggregateDisseminationService<E: EthSpec, S: SlotClock, P: AggregateP
     aggregate_outcomes:
         FuturesUnordered<BoxFuture<'static, (AggregateId, Option<WaggleAggregateOutcome>)>>,
     service_observations: FuturesUnordered<BoxFuture<'static, ()>>,
+    experiment: Option<Experiment<E>>,
 }
 
 /// What we know about the aggregates of an aggregator at a slot.
@@ -560,6 +564,7 @@ fn remove_peer_on_connection(peers: &mut TopicPeers, peer_id: PeerId, connection
 struct Aggregate<E: EthSpec> {
     id: AggregateId,
     reception: Option<Box<Reception>>,
+    cover: Option<Cover<E>>,
     bandwidth: Option<&'static WaggleIo>,
     observe_origin_dispatch: bool,
     origin_dispatch: Option<Point>,
@@ -621,6 +626,12 @@ struct Aggregate<E: EthSpec> {
     /// When we last looked for chunks to request, see `request_missing_chunks`. What became
     /// requestable by then is no longer woken up for, see `next_request_at`.
     last_request_check: Option<Instant>,
+}
+
+/// Per-pass scratch retained only on a successful local reservation.
+struct ProviderCounts {
+    eligible: [usize; wap::PIECES],
+    advertisers: [usize; wap::PIECES],
 }
 
 /// What we have of the header of an aggregate.
@@ -711,6 +722,8 @@ struct AggregatePeer<E: EthSpec> {
     /// A peer sends the header once, so its chunks are of no use to us until another peer brings
     /// the header. None are requested from it until then.
     assumes_header: bool,
+    /// Retained across reconnects, like the other per-object peer state.
+    acceleration_counted: bool,
 }
 
 impl<E: EthSpec> AggregatePeer<E> {
@@ -876,6 +889,11 @@ impl<T: BeaconChainTypes>
             slot_clock: chain.slot_clock.clone(),
             clock_disparity: chain.spec.maximum_gossip_clock_disparity(),
             tracked_slots_after_own: chain.spec.min_attestation_inclusion_delay_pq,
+            experiment: chain
+                .config
+                .wap_covering_proof
+                .zip(chain.wap_duties())
+                .map(|(strategy, duties)| Experiment { strategy, duties }),
             processor: network_beacon_processor,
             // Due right away, which sets the time of the next one.
             next_clean_up: Instant::now(),
@@ -928,6 +946,18 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     };
                     handled_in_a_row = handled_in_a_row.saturating_add(1);
                     self.handle_application_message(message)
+                },
+                alive = Experiment::changed(&mut self.experiment) => {
+                    handled_in_a_row = handled_in_a_row.saturating_add(1);
+                    if alive {
+                        self.refresh_covering_duties();
+                    } else {
+                        self.experiment = None;
+                        for aggregate in self.aggregates.values_mut() {
+                            aggregate.end_cover(wap::End::Cancelled);
+                        }
+                    }
+                    Ok(())
                 },
                 // The verdicts before the events: the messages about an aggregate are held back
                 // until the verdict on its header is in.
@@ -986,6 +1016,23 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
         debug!(fork_digest, "Aggregate dissemination service shutting down");
     }
 
+    fn refresh_covering_duties(&mut self) {
+        let Some(experiment) = &self.experiment else {
+            return;
+        };
+        let duties = experiment.snapshot();
+        let wall_time = self.slot_clock.now_duration();
+        for aggregate in self.aggregates.values_mut() {
+            self.requests_pending |= aggregate.consider_cover(
+                &self.peers,
+                experiment.strategy,
+                &duties,
+                wall_time,
+                |input| self.processor.is_superset_known(input),
+            );
+        }
+    }
+
     /// Returns when there is next something to do that no message or event makes us do, see
     /// `on_wake`: clean up, request chunks, or announce news that is held back.
     ///
@@ -1003,6 +1050,20 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     /// `flush_announcements`, once there is nothing else to do.
     fn on_wake(&mut self) {
         let now = Instant::now();
+        if self.experiment.is_some() {
+            // An experiment-only cutoff must not cause ordinary trackers to
+            // request earlier than the native timer would have allowed.
+            let mut expired = false;
+            for aggregate in self.aggregates.values_mut() {
+                if aggregate.cover_deadline().is_some_and(|at| at <= now) {
+                    aggregate.expire_cover(now);
+                    expired = true;
+                }
+            }
+            if expired && self.next_wake(now) > now {
+                return;
+            }
+        }
         if now >= self.next_clean_up {
             self.clean_up();
             let wait = time_to_next_tracking_window(&self.slot_clock, self.clock_disparity);
@@ -1464,6 +1525,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
                     },
                 );
             }
+            if let (Some(exp), Some(reception)) = (&self.experiment, &mut aggregate.reception) {
+                reception.observe_acceleration(exp.strategy);
+            }
             self.aggregates.insert(id, aggregate);
             metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED);
         }
@@ -1602,16 +1666,31 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             .is_some_and(|peer| peer.banned);
 
         match verdict {
-            AggregateHeaderVerdict::Valid if sender_banned => {
+            AggregateHeaderVerdict::Valid | AggregateHeaderVerdict::ValidWithAssignment(_)
+                if sender_banned =>
+            {
                 // Nothing the peer told us about the aggregate is used anymore, so neither the
                 // header nor its chunk is kept. We get them from another peer.
                 debug!(%peer_id, ?id, "Dropping aggregate header of banned peer");
                 count_received_header("ignored");
                 count_received_chunk("ignored");
             }
-            AggregateHeaderVerdict::Valid => {
+            AggregateHeaderVerdict::Valid | AggregateHeaderVerdict::ValidWithAssignment(_) => {
                 count_received_header("valid");
                 self.hold_header(id, signed_header);
+                if let AggregateHeaderVerdict::ValidWithAssignment(assignment) = verdict
+                    && let Some(exp) = &self.experiment
+                    && let Some(aggregate) = self.aggregates.get_mut(&id)
+                {
+                    aggregate.cover = Some(Cover::Verified(assignment));
+                    self.requests_pending |= aggregate.consider_cover(
+                        &self.peers,
+                        exp.strategy,
+                        &exp.snapshot(),
+                        self.slot_clock.now_duration(),
+                        |input| self.processor.is_superset_known(input),
+                    );
+                }
                 // The chunk the header arrived with fits it, so the header is kept.
                 self.handle_message(peer_id, *message);
             }
@@ -1726,6 +1805,9 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             peer.sent_new_chunk();
         }
 
+        if aggregate.cover.is_some() {
+            aggregate.expire_cover(Instant::now());
+        }
         if let Some(local_chunk) = aggregate.chunks.get_mut(index) {
             *local_chunk = Chunk::valid(chunk);
         }
@@ -1823,6 +1905,14 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
     fn update_superseded(&mut self, slot: Slot) {
         for aggregate in self.aggregates.values_mut() {
             if aggregate.id.slot == slot
+                && let Some(Cover::Eligible { duty, .. }) = &aggregate.cover
+                && let Some(duty) = duty.upgrade()
+                && self.processor.is_superset_known(&duty.input)
+            {
+                aggregate.expire_cover(Instant::now());
+                aggregate.end_cover(wap::End::Superseded);
+            }
+            if aggregate.id.slot == slot
                 && !aggregate.complete
                 && !aggregate.superseded
                 && let Header::Held(signed_header) = &aggregate.header
@@ -1832,6 +1922,7 @@ impl<E: EthSpec, S: SlotClock, P: AggregateProcessor<E>> AggregateDisseminationS
             {
                 debug!(id = ?aggregate.id, "Aggregate is superseded");
                 metrics::inc_counter(&metrics::AGGREGATE_DISSEMINATION_AGGREGATES_SUPERSEDED);
+                aggregate.end_cover(wap::End::Superseded);
                 aggregate.superseded = true;
             }
         }
@@ -2158,6 +2249,7 @@ impl<E: EthSpec> Aggregate<E> {
         Aggregate {
             id,
             reception: None,
+            cover: None,
             bandwidth: WaggleIo::active(),
             observe_origin_dispatch: false,
             origin_dispatch: None,
@@ -2185,6 +2277,13 @@ impl<E: EthSpec> Aggregate<E> {
     }
 
     fn close_reception(&mut self, outcome: &'static str, reason: &'static str) {
+        if self.cover.is_some() {
+            self.expire_cover(Instant::now());
+            if outcome == "cancelled" {
+                self.end_cover(wap::End::Cancelled);
+            }
+            self.cover = Some(Cover::Ended);
+        }
         if let Some(reception) = self.reception.take()
             && let Some(terminal) = pq_measurement::point()
         {
@@ -2208,7 +2307,7 @@ impl<E: EthSpec> Aggregate<E> {
             .last_announced
             .filter(|_| self.announcement_pending && !self.announcement_due(now))
             .and_then(|last| last.checked_add(ANNOUNCE_INTERVAL));
-        [announce_at, self.next_request_at()]
+        [announce_at, self.next_request_at(), self.cover_deadline()]
             .into_iter()
             .flatten()
             .min()
@@ -2304,6 +2403,7 @@ impl<E: EthSpec> Aggregate<E> {
 
         if completes {
             self.complete = true;
+            self.cover = None;
         }
         completes
     }
@@ -2484,7 +2584,7 @@ impl<E: EthSpec> Aggregate<E> {
         sender: &PieceSender,
         have: &ProofChunkBitmap<E>,
         request: Option<&ProofChunkBitmap<E>>,
-        providers: Option<&[usize; wap::PIECES]>,
+        providers: Option<&ProviderCounts>,
         kind: &'static str,
     ) -> Option<usize> {
         #[cfg(test)]
@@ -2493,6 +2593,12 @@ impl<E: EthSpec> Aggregate<E> {
         }
         let announcement = self.announcement(have);
         let chunks = &self.chunks;
+        let first_accelerated_peer = request.is_some()
+            && self.accelerating()
+            && self
+                .peers
+                .get(&peer_id)
+                .is_some_and(|peer| !peer.acceleration_counted);
         let requests = self.reception.as_mut().and_then(|r| r.requests());
         let update = sender.update_metadata_observed(self.object_id.clone(), |unsent| {
             let (metadata, final_request) = Self::replacing_metadata(
@@ -2510,16 +2616,11 @@ impl<E: EthSpec> Aggregate<E> {
                 // The update closure runs only on native admission, before the
                 // writer can take the metadata. Replacements can carry older bits.
                 if let (Some(request), Some(providers)) = (request, providers) {
-                    requests.admitted(
-                        request
-                            .iter()
-                            .zip(chunks)
-                            .zip(providers)
-                            .enumerate()
-                            .filter_map(|(index, ((requested, chunk), &count))| {
-                                (requested && matches!(chunk, Chunk::Unknown { .. }))
-                                    .then_some((index, count))
-                            }),
+                    requests.admitted_batch(
+                        piece_bits(request.iter()),
+                        &providers.eligible,
+                        &providers.advertisers,
+                        first_accelerated_peer,
                     );
                 }
                 requests
@@ -2531,7 +2632,9 @@ impl<E: EthSpec> Aggregate<E> {
 
         match update {
             Ok(added_bytes) => {
-                self.peers.entry(peer_id).or_default().announced = Some(have.clone());
+                let peer = self.peers.entry(peer_id).or_default();
+                peer.announced = Some(have.clone());
+                peer.acceleration_counted |= first_accelerated_peer;
                 Some(added_bytes)
             }
             Err(err) => {
@@ -2958,7 +3061,8 @@ impl<E: EthSpec> Aggregate<E> {
     /// timeout, see `request_timeout`, from another peer if one has it. The request then counts
     /// as left unanswered by the peer it was made to.
     ///
-    /// No peer is asked beyond `MAX_REQUESTS_PER_PEER` outstanding requests. Among the peers
+    /// The normal `MAX_REQUESTS_PER_PEER` cap rises only for the selected covering
+    /// tracker while its duty is pending. All earlier credits still count. Among the peers
     /// that have a chunk, the one that left the fewest requests unanswered is asked, and of
     /// those the one with the fewest outstanding requests, which spreads the requests. The
     /// chunks that the fewest peers have are requested first.
@@ -2968,9 +3072,18 @@ impl<E: EthSpec> Aggregate<E> {
     /// It needs no room in the send queue of the peer, see `update_metadata`. If the subscription
     /// of the peer ended, the chunks are requested again after `REQUEST_RETRY_DELAY`.
     fn request_missing_chunks(&mut self, peers: &mut TopicPeers, now: Instant) {
+        if self.cover.is_some() {
+            self.expire_cover(Instant::now());
+        }
         if !self.start_request_check(now) {
             return;
         }
+        let parallel = self.parallel_pass(peers);
+        let limit = if parallel {
+            wap::Strategy::Parallel.limit()
+        } else {
+            MAX_REQUESTS_PER_PEER
+        };
         // The chunk we get is to bring the header, see `AggregatePeer::assumes_header`.
         let lacks_header = self.lacks_header();
 
@@ -3037,7 +3150,7 @@ impl<E: EthSpec> Aggregate<E> {
         // whenever a peer told us anything.
         if candidates
             .iter()
-            .all(|candidate| candidate.outstanding >= MAX_REQUESTS_PER_PEER)
+            .all(|candidate| candidate.outstanding >= limit)
         {
             return;
         }
@@ -3058,7 +3171,10 @@ impl<E: EthSpec> Aggregate<E> {
             .as_ref()
             .is_some_and(|r| r.observes_requests())
         {
-            Some([0; pq_measurement::wap::PIECES])
+            Some(ProviderCounts {
+                eligible: [0; wap::PIECES],
+                advertisers: [0; wap::PIECES],
+            })
         } else {
             None
         };
@@ -3070,9 +3186,9 @@ impl<E: EthSpec> Aggregate<E> {
                 }) => Some(*peer_id),
                 _ => None,
             };
-            let eligible = candidates.iter_mut().filter(|candidate| {
-                candidate.outstanding < MAX_REQUESTS_PER_PEER && candidate.has_chunk(index)
-            });
+            let eligible = |candidate: &&mut RequestCandidate<'_, E>| {
+                candidate.outstanding < limit && candidate.has_chunk(index)
+            };
             let preference = |candidate: &&mut RequestCandidate<'_, E>| {
                 (
                     Some(candidate.peer_id) == timed_out,
@@ -3080,7 +3196,9 @@ impl<E: EthSpec> Aggregate<E> {
                     candidate.outstanding,
                 )
             };
-            let chosen = if let Some(count) = providers.as_mut().and_then(|p| p.get_mut(index))
+            let chosen = if let Some((count, advertising)) = providers
+                .as_mut()
+                .and_then(|p| p.eligible.get_mut(index).zip(p.advertisers.get_mut(index)))
                 && self
                     .reception
                     .as_mut()
@@ -3089,14 +3207,24 @@ impl<E: EthSpec> Aggregate<E> {
             {
                 // Count the same candidates we may reserve below, after prior
                 // reservations consumed some of their outstanding request capacity.
-                eligible
+                candidates
+                    .iter_mut()
+                    .filter(|candidate| candidate.has_chunk(index))
                     .inspect(|candidate| {
-                        // A subscription can close concurrently after candidate discovery.
-                        *count += usize::from(!candidate.sender.is_closed());
+                        // Use the same sender snapshot for both observations. A sender
+                        // can close between candidate discovery and this reservation.
+                        if !candidate.sender.is_closed() {
+                            *advertising += 1;
+                            *count += usize::from(candidate.outstanding < limit);
+                        }
                     })
+                    .filter(|candidate| candidate.outstanding < limit)
                     .min_by_key(preference)
             } else {
-                eligible.min_by_key(preference)
+                candidates
+                    .iter_mut()
+                    .filter(eligible)
+                    .min_by_key(preference)
             };
             let Some(candidate) = chosen else {
                 continue;
@@ -3112,6 +3240,14 @@ impl<E: EthSpec> Aggregate<E> {
             let (peer_id, request) = (candidate.peer_id, &candidate.request);
             if request.is_zero() {
                 continue;
+            }
+            if parallel {
+                self.expire_cover(Instant::now());
+                if !self.accelerating() {
+                    // Re-evaluate the unsent reservations under native credits.
+                    self.request_retry_at = now.checked_add(REQUEST_RETRY_DELAY);
+                    break;
+                }
             }
             let Some(metadata_bytes) = self.update_metadata(
                 peer_id,
@@ -4496,6 +4632,150 @@ mod tests {
         assert!(receiver_b.try_recv().is_none());
     }
 
+    fn covering_duty() -> beacon_chain::WapDuty<E> {
+        beacon_chain::WapDuty {
+            input: TestAggregate::new(SLOT, 8, &[0, 2])
+                .signed_header
+                .message
+                .aggregate
+                .clone(),
+            assignment: Hash256::ZERO,
+            position: 1,
+            validator: 8,
+            deadline: Duration::from_secs(2),
+            claimed: Default::default(),
+        }
+    }
+
+    #[test]
+    fn covering_requires_a_verified_matching_superset_and_live_duty() {
+        let peers = TopicPeers::new();
+        let test = TestAggregate::default();
+        let mut ag = test.held(&[0]);
+        let mut duty = covering_duty();
+        let remote = &test.signed_header.message.aggregate;
+        assert!(duty.covered_by(remote, Hash256::ZERO));
+        assert!(!duty.covered_by(remote, Hash256::repeat_byte(1)));
+        duty.input.data.beacon_block_root = Hash256::ZERO;
+        assert!(!duty.covered_by(remote, Hash256::ZERO));
+        duty.input.data = remote.data.clone();
+        duty.input.aggregation_bits.set(3, true).unwrap();
+        assert!(!duty.covered_by(remote, Hash256::ZERO));
+        duty.input.aggregation_bits = ssz::ProgressiveBitList::with_capacity(1);
+        duty.input.aggregation_bits.set(0, true).unwrap();
+        assert!(!duty.covered_by(remote, Hash256::ZERO));
+        let duty = Arc::new(covering_duty());
+        let duties = [Arc::downgrade(&duty)];
+        let arm = wap::Strategy::Parallel;
+        assert!(!ag.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false));
+        ag.cover = Some(Cover::Verified(Hash256::ZERO));
+        assert!(!ag.consider_cover(&peers, arm, &duties, Some(duty.deadline), |_| false));
+        assert!(!ag.consider_cover(&peers, arm, &duties, None, |_| false));
+        let mut stale = test.held(&[0]);
+        stale.cover = Some(Cover::Verified(Hash256::ZERO));
+        assert!(!stale.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| true));
+        assert!(matches!(stale.cover, Some(Cover::Ended)));
+        assert!(ag.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false));
+        drop(duty);
+        ag.expire_cover(Instant::now());
+        assert!(matches!(ag.cover, Some(Cover::Ended)));
+        assert!(!ag.parallel_pass(&peers));
+    }
+
+    #[test]
+    fn covering_parallel_reuses_native_credits_and_bounds_the_number_of_candidates() {
+        for arm in [wap::Strategy::Baseline, wap::Strategy::Parallel] {
+            let test = TestAggregate::default();
+            let mut ag = test.held(&[0]);
+            ag.timing = WAP;
+            let mut peers = TopicPeers::new();
+            let (peer, receiver) = add_peer(&mut peers);
+            announced(&mut ag, peer, &[1, 2, 3, 4, 5, 6]);
+            let now = ag.tracked_since;
+            ag.cover = Some(Cover::Verified(Hash256::ZERO));
+            // Header before preparation. A native admission is already outstanding.
+            assert!(!ag.consider_cover(&peers, arm, &[], Some(Duration::ZERO), |_| false));
+            ag.request_missing_chunks(&mut peers, now);
+            let first = requested_chunks(&receiver);
+            assert_eq!(first.len(), 1);
+            let duty = Arc::new(covering_duty());
+            let duties = [Arc::downgrade(&duty)];
+            let treatment = arm == wap::Strategy::Parallel;
+            assert_eq!(
+                ag.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false),
+                treatment
+            );
+            assert!(ag.cover_deadline().is_some());
+            ag.request_missing_chunks(&mut peers, now);
+            if treatment {
+                let next = requested_chunks(&receiver);
+                assert_eq!(next.len(), 3);
+                assert!(!next.contains(&first[0]));
+            }
+            ag.request_missing_chunks(&mut peers, now);
+            assert!(receiver.try_recv().is_none());
+            // Other matching trackers stay eligible for diagnostics but do not
+            // multiply the extra credits available for this one duty.
+            let mut second = TestAggregate::new(SLOT, 9, &[0, 2]).held(&[0]);
+            second.cover = Some(Cover::Verified(Hash256::ZERO));
+            assert!(!second.consider_cover(&peers, arm, &duties, Some(Duration::ZERO), |_| false));
+            assert!(second.cover_deadline().is_some());
+            assert!(!second.parallel_pass(&peers));
+            let timeout = ag.request_timeout();
+            ag.request_missing_chunks(&mut peers, now + timeout);
+            assert_eq!(requested_chunks(&receiver).len(), arm.limit());
+            ag.expire_cover(ag.cover_deadline().unwrap());
+            ag.request_missing_chunks(&mut peers, now + timeout + timeout);
+            assert_eq!(requested_chunks(&receiver).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn covering_late_preparation_wakes_requests_without_suppressing_a_proof() {
+        let mut rig = Rig::with_timing(WAP);
+        let (tx, duties) = tokio::sync::watch::channel(Arc::default());
+        rig.service.experiment = Some(Experiment {
+            strategy: wap::Strategy::Parallel,
+            duties,
+        });
+        let (peer, receiver) = rig.add_peer();
+        let test = TestAggregate::default();
+        let id = test.id;
+        rig.receive(
+            peer,
+            id,
+            Some(metadata(&[0, 1, 2, 3, 4, 5], &[])),
+            Some(test.piece(0, true)),
+        );
+        assert!(!rig.aggregate(id).accelerating());
+        rig.verdict(Some(AggregateHeaderVerdict::ValidWithAssignment(
+            Hash256::ZERO,
+        )))
+        .await;
+        assert!(rig.holds_chunk(id, 0));
+        rig.service.request_and_announce();
+        assert_eq!(requested_chunks(&receiver).len(), 1);
+        let mut local = covering_duty();
+        local.deadline = rig.service.slot_clock.now_duration().unwrap() + Duration::from_secs(2);
+        let duty = Arc::new(local);
+        tx.send_replace(Arc::from([Arc::downgrade(&duty)]));
+        assert!(Experiment::changed(&mut rig.service.experiment).await);
+        rig.service.refresh_covering_duties();
+        rig.service.request_and_announce();
+        assert_eq!(requested_chunks(&receiver).len(), 3);
+        assert!(rig.aggregate(id).accelerating());
+        assert!(rig.processor.valid_aggregates.lock().is_empty());
+        // A different, fully validated proof covers the local input but not the
+        // larger remote aggregate. Keep the tracker and restore native credits.
+        rig.processor
+            .valid_aggregates
+            .lock()
+            .push(duty.input.clone());
+        rig.service.update_superseded(SLOT);
+        assert!(!rig.aggregate(id).accelerating());
+        assert!(!rig.aggregate(id).superseded);
+    }
+
     #[tokio::test]
     async fn wap_requester_counts_native_reservations_admissions_and_expiry() {
         use pq_measurement::wap;
@@ -5664,6 +5944,7 @@ mod tests {
                 message_recv,
                 topic_events,
                 unsubscribe,
+                experiment: None,
                 processor: processor.clone(),
                 slot_clock,
                 clock_disparity: Duration::from_millis(500),

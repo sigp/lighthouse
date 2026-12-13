@@ -12,6 +12,23 @@ pub(crate) mod observer_merge;
 pub(crate) mod prover_scheduler;
 pub(crate) mod signature_pool;
 
+/// Fingerprint exactly the ordered assignment used for preparation or signature
+/// validation. Same slot, committee number and bit length alone cannot prove this.
+pub(crate) fn assignment_hash(members: &[usize]) -> types::Hash256 {
+    let bytes: Vec<u8> = members
+        .iter()
+        .flat_map(|index| (*index as u64).to_le_bytes())
+        .collect();
+    types::Hash256::from_slice(&ethereum_hashing::hash(&bytes))
+}
+
+impl<T: crate::BeaconChainTypes> crate::BeaconChain<T> {
+    pub fn wap_duties(&self) -> Option<prover_scheduler::WapDuties<T::EthSpec>> {
+        self.config.wap_covering_proof?;
+        Some(self.pq_provers.as_ref()?.scheduler.subscribe_wap())
+    }
+}
+
 pub(crate) struct Provers<E: EthSpec> {
     pub(crate) aggregate: Arc<dyn ProverBackend>,
     pub(crate) block: Arc<dyn ProverBackend>,

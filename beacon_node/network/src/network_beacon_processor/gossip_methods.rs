@@ -135,6 +135,8 @@ impl ReprocessAllowance {
 pub enum AggregateHeaderVerdict {
     /// The header is valid: the chunks of the proof can be verified against it.
     Valid,
+    /// The same verification, with the native ordered committee for the WAP experiment.
+    ValidWithAssignment(types::Hash256),
     /// A [REJECT] check failed: the header is dropped, and its sender is to be penalized.
     Rejected,
     /// The header could not be verified: it is dropped, and its sender is not penalized.
@@ -938,8 +940,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self: &Arc<Self>,
         signed_header: &SignedAggregateHeader<T::EthSpec>,
     ) -> AggregateHeaderVerdict {
-        let Err(error) = self.chain.verify_aggregate_header_for_gossip(signed_header) else {
-            return AggregateHeaderVerdict::Valid;
+        let error = match self
+            .chain
+            .verify_aggregate_header_with_assignment(signed_header)
+        {
+            Ok(Some(assignment)) => return AggregateHeaderVerdict::ValidWithAssignment(assignment),
+            Ok(None) => return AggregateHeaderVerdict::Valid,
+            Err(error) => error,
         };
         let verdict = match &error {
             // What the header is checked for, each of which is a [REJECT] check.

@@ -348,6 +348,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         signed_header: &SignedAggregateHeader<T::EthSpec>,
     ) -> Result<(), Error> {
+        self.verify_aggregate_header_with_assignment(signed_header)
+            .map(|_| ())
+    }
+
+    /// Carry the committee fingerprint from the actual verifying state. A head
+    /// snapshot taken later by the network service could have another ordering.
+    pub fn verify_aggregate_header_with_assignment(
+        &self,
+        signed_header: &SignedAggregateHeader<T::EthSpec>,
+    ) -> Result<Option<Hash256>, Error> {
         let header = &signed_header.message;
         let attestation = &header.aggregate;
         let data = &attestation.data;
@@ -373,7 +383,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             header.tree_hash_root(),
             &signed_header.signature,
         )?;
-        Ok(())
+        Ok(self.config.wap_covering_proof.and_then(|_| {
+            let committee = state
+                .get_beacon_committee(data.slot, attestation.committee_index()?)
+                .ok()?;
+            Some(crate::pq::assignment_hash(committee.committee))
+        }))
     }
 }
 

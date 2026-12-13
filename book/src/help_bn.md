@@ -456,6 +456,12 @@ Options:
       --validator-monitor-pubkeys <PUBKEYS>
           A comma-separated list of 0x-prefixed validator public keys. These
           validators will receive special monitoring and additional logging.
+      --wap-covering-proof <MODE>
+          Experiment on verified WAP headers covering a pending local PQ proof.
+          Baseline keeps one outstanding piece per peer and aggregate. Parallel
+          allows four until the scheduled broadcast. Use
+          --telemetry-events=pq,wap to observe either arm. [default: off]
+          [possible values: off, baseline, parallel]
       --wss-checkpoint <WSS_CHECKPOINT>
           Specify a weak subjectivity checkpoint in `block_root:epoch` format to
           verify the node's sync against. The block root should be 0x-prefixed.

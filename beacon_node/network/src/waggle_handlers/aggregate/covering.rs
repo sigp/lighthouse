@@ -1,0 +1,219 @@
+//! Optional covering-proof experiment. The native task owns every request and
+//! expiry, with no second queue, duplicate attempts, or trust in an unverified proof.
+use super::{Aggregate, EthSpec, Hash256, Header, Instant, TopicPeers, wap};
+use beacon_chain::{WapDuties, WapDuty};
+use std::{
+    sync::{Arc, Weak, atomic::Ordering},
+    time::Duration,
+};
+
+pub(super) struct Experiment<E: EthSpec> {
+    pub strategy: wap::Strategy,
+    pub duties: WapDuties<E>,
+}
+
+impl<E: EthSpec> Experiment<E> {
+    /// Clone the snapshot and release the watch guard before any network work.
+    pub fn snapshot(&self) -> Arc<[Weak<WapDuty<E>>]> {
+        Arc::clone(&self.duties.borrow())
+    }
+
+    pub async fn changed(experiment: &mut Option<Self>) -> bool {
+        match experiment {
+            Some(exp) => exp.duties.changed().await.is_ok(),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+pub(super) enum Cover<E: EthSpec> {
+    /// Only a valid remote signature and its actual committee can enter this state.
+    Verified(Hash256),
+    Eligible {
+        duty: Weak<WapDuty<E>>,
+        deadline: Instant,
+        selected: bool,
+        activated: bool,
+    },
+    Ended,
+}
+
+impl<E: EthSpec> Aggregate<E> {
+    fn snapshot(&self, peers: &TopicPeers) -> wap::Snapshot {
+        let have = self.have();
+        let remaining = have.iter().filter(|held| !held).count();
+        // A held header means assumes_header no longer excludes a provider.
+        let best_provider = self
+            .peers
+            .iter()
+            .filter_map(|(id, provider)| {
+                if provider.banned {
+                    return None;
+                }
+                peers.get(id)?.sender()?;
+                Some(
+                    provider
+                        .has
+                        .as_ref()?
+                        .iter()
+                        .zip(have.iter())
+                        .filter(|(has, held)| *has && !*held)
+                        .count(),
+                )
+            })
+            .max()
+            .unwrap_or_default();
+        wap::Snapshot {
+            remaining,
+            best_provider,
+        }
+    }
+
+    /// Check on verified header arrival and on preparation, whichever comes last.
+    /// The scheduler retains the only long-lived strong reference to each duty.
+    pub(super) fn consider_cover(
+        &mut self,
+        peers: &TopicPeers,
+        strategy: wap::Strategy,
+        duties: &[Weak<WapDuty<E>>],
+        wall_time: Option<Duration>,
+        already_covered: impl FnOnce(&types::AttestationPq<E>) -> bool,
+    ) -> bool {
+        let now = Instant::now();
+        self.expire_cover(now);
+        let (Some(Cover::Verified(assignment)), Header::Held(header), Some(wall_time)) =
+            (&self.cover, &self.header, wall_time)
+        else {
+            return false;
+        };
+        if self.invalid
+            || self.complete
+            || self
+                .chunks
+                .iter()
+                .all(|chunk| matches!(chunk, super::Chunk::Valid { .. }))
+        {
+            return false;
+        }
+        let remote = &header.message.aggregate;
+        let Some(duty) = duties
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|duty| {
+                duty.deadline > wall_time
+                    && duty.validator != self.id.aggregator_index
+                    && duty.covered_by(remote, *assignment)
+            })
+            .min_by_key(|duty| (duty.deadline, duty.position, duty.validator))
+        else {
+            return false;
+        };
+        let Some(deadline) = now.checked_add(duty.deadline.saturating_sub(wall_time)) else {
+            return false;
+        };
+        let Some(committee) = remote.committee_index() else {
+            return false;
+        };
+        // The first matching tracker takes the one available priority slot. Every
+        // other tracker remains eligible for measurement but gets ordinary credits.
+        // A valid local superset may cover the prepared input without covering
+        // every additional signer advertised by this particular remote header.
+        let superseded = self.superseded || already_covered(&duty.input);
+        let selected = !superseded
+            && strategy == wap::Strategy::Parallel
+            && !duty.claimed.swap(true, Ordering::Relaxed);
+        self.cover = Some(Cover::Eligible {
+            duty: Arc::downgrade(&duty),
+            deadline,
+            selected,
+            activated: false,
+        });
+        if self
+            .reception
+            .as_ref()
+            .is_some_and(|r| r.observes_acceleration())
+            && let Some(point) = pq_measurement::point()
+        {
+            let snapshot = self.snapshot(peers);
+            let reference = pq_measurement::duty::prepared_committee_reference(
+                self.id.slot.as_u64(),
+                committee,
+                duty.position,
+                duty.validator,
+            );
+            if let Some(capture) = self.reception.as_mut().and_then(|r| r.acceleration()) {
+                capture.eligible(committee, reference, point, snapshot);
+            }
+        }
+        if superseded {
+            self.end_cover(wap::End::Superseded);
+        }
+        if selected {
+            self.requests_pending = true;
+        }
+        selected
+    }
+
+    pub(super) fn cover_deadline(&self) -> Option<Instant> {
+        match &self.cover {
+            Some(Cover::Eligible { deadline, .. }) => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    pub(super) fn expire_cover(&mut self, now: Instant) {
+        if let Some(Cover::Eligible { deadline, duty, .. }) = &self.cover {
+            if now >= *deadline {
+                self.end_cover(wap::End::Deadline);
+            } else if duty.strong_count() == 0 {
+                self.end_cover(wap::End::Superseded);
+            }
+        }
+    }
+
+    pub(super) fn end_cover(&mut self, reason: wap::End) {
+        if matches!(self.cover, Some(Cover::Eligible { .. })) {
+            if let Some(capture) = self.reception.as_mut().and_then(|r| r.acceleration())
+                && let Some(at) = pq_measurement::point()
+            {
+                capture.end(&at, reason);
+            }
+            self.cover = Some(Cover::Ended);
+        }
+    }
+
+    pub(super) fn parallel_pass(&mut self, peers: &TopicPeers) -> bool {
+        let Some(Cover::Eligible {
+            selected: true,
+            activated,
+            ..
+        }) = &mut self.cover
+        else {
+            return false;
+        };
+        let first = !std::mem::replace(activated, true);
+        if first
+            && self
+                .reception
+                .as_ref()
+                .is_some_and(|r| r.observes_acceleration())
+            && let Some(point) = pq_measurement::point()
+        {
+            let snapshot = self.snapshot(peers);
+            if let Some(capture) = self.reception.as_mut().and_then(|r| r.acceleration()) {
+                capture.activate(point, snapshot);
+            }
+        }
+        true
+    }
+
+    pub(super) fn accelerating(&self) -> bool {
+        matches!(
+            self.cover,
+            Some(Cover::Eligible {
+                activated: true,
+                ..
+            })
+        )
+    }
+}
