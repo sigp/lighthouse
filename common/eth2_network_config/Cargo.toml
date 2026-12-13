@@ -13,7 +13,6 @@ spec-minimal = ["types/spec-minimal"]
 bytes = { workspace = true }
 enr = { workspace = true }
 eth2_config = { workspace = true }
-fixed_bytes = { workspace = true }
 kzg = { workspace = true }
 pretty_reqwest_error = { workspace = true }
 reqwest = { workspace = true }
@@ -29,6 +28,5 @@ eth2_config = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
-ethereum_ssz = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
