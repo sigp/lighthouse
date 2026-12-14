@@ -128,7 +128,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         metrics::inc_counter(&metrics::BLOCK_PRODUCTION_REQUESTS);
         let _complete_timer = metrics::start_timer(&metrics::BLOCK_PRODUCTION_TIMES);
-        if let Some(wait) = self.block_delay_wait(slot)? {
+        if let Some(wait) = self.block_delay_wait(slot) {
             tokio::time::sleep(wait).await;
         }
         // Part 1/2 (blocking)
@@ -1238,27 +1238,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     }
 
     /// How long block production for `slot` waits to reach `block_delay` into the slot. `None`
-    /// when there is no delay or that point has passed. The wait is capped at `block_delay`, so a
-    /// request for a future slot doesn't hold a worker until that slot, and a request that arrives
-    /// before the slot starts begins before that point.
-    pub fn block_delay_wait(&self, slot: Slot) -> Result<Option<Duration>, BlockProductionError> {
+    /// when there is no delay, that point has passed, or the slot clock can't compute it. The wait
+    /// is capped at `block_delay`, so a request made before the slot starts doesn't hold a worker
+    /// until that point, and starts production early instead.
+    pub fn block_delay_wait(&self, slot: Slot) -> Option<Duration> {
         let block_delay = self.config.block_delay;
         if block_delay.is_zero() {
-            return Ok(None);
+            return None;
         }
-        let start = self
-            .slot_clock
-            .start_of(slot)
-            .and_then(|start| start.checked_add(block_delay))
-            .ok_or(BlockProductionError::UnableToReadSlot)?;
-        let now = self
-            .slot_clock
-            .now_duration()
-            .ok_or(BlockProductionError::UnableToReadSlot)?;
-        Ok(start
+        let start = self.slot_clock.start_of(slot)?.checked_add(block_delay)?;
+        let now = self.slot_clock.now_duration()?;
+        start
             .checked_sub(now)
             .map(|wait| wait.min(block_delay))
-            .filter(|wait| !wait.is_zero()))
+            .filter(|wait| !wait.is_zero())
     }
 
     /// The instant by which every builder bid request for `slot` must have ended: the bid deadline

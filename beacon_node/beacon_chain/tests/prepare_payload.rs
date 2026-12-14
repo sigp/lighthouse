@@ -1669,7 +1669,7 @@ async fn gloas_block_production_waits_for_block_delay() {
             .chain
             .slot_clock
             .set_current_time(slot_start + into_slot);
-        harness.chain.block_delay_wait(slot).unwrap()
+        harness.chain.block_delay_wait(slot)
     };
     assert_eq!(
         wait_at(Duration::from_millis(100)),
@@ -1682,10 +1682,7 @@ async fn gloas_block_production_waits_for_block_delay() {
         .chain
         .slot_clock
         .set_current_time(slot_start - Duration::from_millis(500));
-    assert_eq!(
-        harness.chain.block_delay_wait(slot).unwrap(),
-        Some(block_delay)
-    );
+    assert_eq!(harness.chain.block_delay_wait(slot), Some(block_delay));
 
     // A request at the start of the slot waits for the delay.
     harness.chain.slot_clock.set_current_time(slot_start);
