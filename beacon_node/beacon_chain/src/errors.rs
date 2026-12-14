@@ -2,7 +2,6 @@ use crate::beacon_block_streamer::Error as BlockStreamerError;
 use crate::beacon_chain::ForkChoiceError;
 use crate::beacon_fork_choice_store::Error as ForkChoiceStoreError;
 use crate::data_availability_checker::AvailabilityCheckError;
-use crate::inclusion_list_store::Error as InclusionListStoreError;
 use crate::migrate::PruningError;
 use crate::naive_aggregation_pool::Error as NaiveAggregationError;
 use crate::observed_aggregates::Error as ObservedAttestationsError;
@@ -106,7 +105,6 @@ pub enum BeaconChainError {
     ObservedAttestersError(ObservedAttestersError),
     ObservedBlockProducersError(ObservedBlockProducersError),
     ObservedDataSidecarsError(ObservedDataSidecarsError),
-    InclusionListStoreError(InclusionListStoreError),
     EarlyAttesterCacheError,
     PruningError(PruningError),
     ArithError(ArithError),
@@ -265,6 +263,18 @@ pub enum BeaconChainError {
     },
     SkipProposerPreparation,
     FailedColumnCustodyInfoUpdate,
+    /// The named handling of a Pq container is not implemented.
+    PqNotImplemented(String),
+    /// An attester slashing of the Pq fork carries more signatures than a block may, which
+    /// its topic rejects.
+    AttesterSlashingSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
+    /// A slashing carries the signatures of the other scheme than that of the named fork,
+    /// which is the fork at the current slot: BLS signatures from Pq on, or XMSS signatures
+    /// before Pq.
+    SlashingInconsistentWithFork(ForkName),
 }
 
 easy_from_to!(SlotProcessingError, BeaconChainError);
@@ -283,7 +293,6 @@ easy_from_to!(ObservedAttestationsError, BeaconChainError);
 easy_from_to!(ObservedAttestersError, BeaconChainError);
 easy_from_to!(ObservedBlockProducersError, BeaconChainError);
 easy_from_to!(ObservedDataSidecarsError, BeaconChainError);
-easy_from_to!(InclusionListStoreError, BeaconChainError);
 easy_from_to!(BlockSignatureVerifierError, BeaconChainError);
 easy_from_to!(PruningError, BeaconChainError);
 easy_from_to!(ArithError, BeaconChainError);
@@ -337,6 +346,7 @@ pub enum BlockProductionError {
     FailedToBuildBlobSidecars(String),
     MissingExecutionRequests,
     SszTypesError(ssz_types::Error),
+    AttestationError(AttestationError),
     EnvelopeProcessingError(EnvelopeProcessingError),
     BlsError(bls::Error),
     MissingParentExecutionPayload,
@@ -345,6 +355,10 @@ pub enum BlockProductionError {
     GloasNotImplemented(String),
     // TODO(heze): Remove this once Heze is implemented
     HezeNotImplemented(String),
+    /// The RANDAO reveal supplied for a block is not of the kind of the named fork of the
+    /// block: a BLS signature before Pq, a VRF proof from Pq on.
+    IncorrectRandaoReveal(ForkName),
+    PqNotImplemented(String),
 }
 
 easy_from_to!(BlockProcessingError, BlockProductionError);
@@ -354,3 +368,4 @@ easy_from_to!(SlotProcessingError, BlockProductionError);
 easy_from_to!(StateAdvanceError, BlockProductionError);
 easy_from_to!(ForkChoiceError, BlockProductionError);
 easy_from_to!(EpochCacheError, BlockProductionError);
+easy_from_to!(AttestationError, BlockProductionError);

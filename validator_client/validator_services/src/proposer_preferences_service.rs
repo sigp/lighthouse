@@ -135,6 +135,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
                 continue;
             }
 
+            // A Pq proposer builds its own payload, and the beacon node does not accept
+            // proposer preferences at Pq, so none are signed: each would spend a leaf of the
+            // proposer's XMSS key.
+            if fork_name.pq_enabled() {
+                continue;
+            }
+
             let (dependent_root, duties) = {
                 let proposers = self.duties_service.proposers.read();
                 match proposers.get(&epoch) {
@@ -328,9 +335,7 @@ mod tests {
     use futures::FutureExt;
     use slot_clock::ManualSlotClock;
     use std::time::Duration;
-    use types::{
-        Address, ForkName, GasLimitSchedule, GasLimitScheduleEntry, Hash256, MainnetEthSpec, Slot,
-    };
+    use types::{Address, ForkName, GasLimitSchedule, GasLimitScheduleEntry, Hash256, Slot, Spec};
     use validator_test_rig::validator_client_harness::{
         S, ValidatorClientHarness, ValidatorStoreConfig,
     };
@@ -398,7 +403,7 @@ mod tests {
 
     impl TestHarness {
         async fn new_with_validators(num_validators: usize) -> Self {
-            let mut spec = MainnetEthSpec::default_spec();
+            let mut spec = Spec::default_spec();
             spec.gloas_fork_epoch = Some(Epoch::new(0));
             Self::new_with_spec(num_validators, spec).await
         }
@@ -458,7 +463,7 @@ mod tests {
                 .map(|(i, pubkey)| ProposerData {
                     pubkey: *pubkey,
                     validator_index: i as u64,
-                    slot: epoch.start_slot(MainnetEthSpec::slots_per_epoch()),
+                    slot: epoch.start_slot(Spec::slots_per_epoch()),
                 })
                 .collect();
             self.service
@@ -757,7 +762,7 @@ mod tests {
     async fn preferences_use_the_gas_limit_scheduled_for_the_proposal_epoch() {
         let scheduled_gas_limit = 70_000_000;
         let next_epoch = Epoch::new(1);
-        let mut spec = MainnetEthSpec::default_spec();
+        let mut spec = Spec::default_spec();
         spec.gloas_fork_epoch = Some(Epoch::new(0));
         spec.gas_limit_schedule = GasLimitSchedule::new(vec![GasLimitScheduleEntry {
             epoch: next_epoch,
@@ -784,7 +789,7 @@ mod tests {
         let scheduled_gas_limit = 60_000_000;
         let configured_gas_limit = 70_000_000;
         let current_epoch = Epoch::new(0);
-        let mut spec = MainnetEthSpec::default_spec();
+        let mut spec = Spec::default_spec();
         spec.gloas_fork_epoch = Some(current_epoch);
         spec.gas_limit_schedule = GasLimitSchedule::new(vec![GasLimitScheduleEntry {
             epoch: current_epoch,

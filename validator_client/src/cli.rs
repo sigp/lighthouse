@@ -420,9 +420,10 @@ pub struct ValidatorClient {
     #[clap(
         long,
         value_name = "INTEGER",
-        requires = "builder_proposals",
-        help = "The gas limit to be used in all builder proposals for all validators managed \
-                by this validator client. If this value is not set, the gas limit schedule from \
+        help = "The gas limit for all validators managed by this validator client. \
+                pre-Gloas, it is sent to builders in the validator registration. \
+                post-Gloas, it is the target_gas_limit in proposer preferences. \
+                If this value is not set, the gas limit schedule from \
                 the network config is used, falling back to a default of 60,000,000. Note this \
                 will not necessarily be used if the gas limit set here moves too far from the \
                 previous block's gas limit.",
@@ -554,4 +555,41 @@ pub struct ValidatorClient {
         display_order = 0
     )]
     pub web3_signer_max_idle_connections: Option<usize>,
+
+    #[clap(
+        long,
+        value_name = "LEAF",
+        help = "Start the leaf counter of every XMSS key of this client at no less than LEAF. \
+                An XMSS key must never sign two messages at one leaf, and the slashing \
+                protection database is the only record of the leaves that a key has signed at. \
+                A client that starts after the Pq fork has begun does not sign with a key that \
+                its database has no record of, unless this flag states where the counter of \
+                the key starts: LEAF must be above every leaf that the keys of this client \
+                have signed at. Use 1 only for keys that have never signed. A counter that is \
+                above LEAF is left as it is.",
+        display_order = 0
+    )]
+    pub xmss_leaf_counter_start: Option<u32>,
+
+    #[clap(
+        long,
+        help = "INSECURE, for interop testing only. From the Pq fork on, every validator with \
+                a local BLS keystore signs with the post-quantum keys of an interop validator, \
+                which are derived from its BLS secret key. These are the keys that an interop \
+                genesis state registers for the validator (see `lcli pq-testnet`).",
+        display_order = 0,
+        help_heading = FLAG_HEADER
+    )]
+    pub insecure_interop_pq_signers: bool,
+
+    #[clap(
+        long,
+        value_name = "DEPTH",
+        requires = "insecure_interop_pq_signers",
+        help = "The depth of the populated part of the VRF trees of the interop post-quantum \
+                keys: a validator can propose in the first 2^DEPTH slots. It must be the depth \
+                that the genesis state was built with. [default: 14]",
+        display_order = 0
+    )]
+    pub interop_pq_vrf_tree_depth: Option<usize>,
 }

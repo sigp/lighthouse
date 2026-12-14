@@ -98,6 +98,25 @@ pub struct Config {
     pub disable_attesting: bool,
     /// Fetch proposer duties using the v1 endpoint instead of v2.
     pub disable_proposer_duties_v2: bool,
+    /// INSECURE, for interop testing only: never enable this for a validator with value at
+    /// stake.
+    ///
+    /// If true, every validator with a local BLS keystore and no post-quantum keys of its own
+    /// signs from the Pq fork on with the post-quantum keys of an interop validator: an XMSS key
+    /// and a VRF tree whose seeds are hashes of its BLS secret key
+    /// (`genesis::interop_xmss_seed`, `genesis::interop_vrf_seed`). These are the keys that an
+    /// interop genesis state registers for the validator, so anyone who knows the BLS secret
+    /// key, which for an interop validator is everyone, can sign for it.
+    ///
+    /// Set by `--insecure-interop-pq-signers`.
+    pub insecure_interop_pq_signers: bool,
+    /// Where the leaf counters of the XMSS keys of the validators start, if stated: see
+    /// `LighthouseValidatorStore::start_pq_leaf_counters`. Set by `--xmss-leaf-counter-start`.
+    pub xmss_leaf_counter_start: Option<u32>,
+    /// The depth of the populated part of the VRF trees of `insecure_interop_pq_signers`. It
+    /// must be the depth that the genesis state was built with, or the VRF roots differ from
+    /// the registered ones and the blocks of the validators are invalid.
+    pub interop_pq_vrf_tree_depth: usize,
 }
 
 impl Default for Config {
@@ -148,6 +167,9 @@ impl Default for Config {
             initialized_validators: <_>::default(),
             disable_attesting: false,
             disable_proposer_duties_v2: false,
+            xmss_leaf_counter_start: None,
+            insecure_interop_pq_signers: false,
+            interop_pq_vrf_tree_depth: genesis::INTEROP_VRF_TREE_DEPTH,
         }
     }
 }
@@ -286,6 +308,20 @@ impl Config {
             config.initialized_validators.web3_signer_keep_alive_timeout = Some(
                 Duration::from_millis(validator_client_config.web3_signer_keep_alive_timeout),
             );
+        }
+
+        config.xmss_leaf_counter_start = validator_client_config.xmss_leaf_counter_start;
+        if validator_client_config.insecure_interop_pq_signers {
+            config.insecure_interop_pq_signers = true;
+        }
+        if let Some(depth) = validator_client_config.interop_pq_vrf_tree_depth {
+            if depth > types::consts::pq::VRF_TREE_DEPTH {
+                return Err(format!(
+                    "--interop-pq-vrf-tree-depth must be at most {}",
+                    types::consts::pq::VRF_TREE_DEPTH
+                ));
+            }
+            config.interop_pq_vrf_tree_depth = depth;
         }
 
         if let Some(n) = validator_client_config.web3_signer_max_idle_connections {

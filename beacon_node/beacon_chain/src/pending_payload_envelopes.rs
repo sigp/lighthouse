@@ -44,7 +44,8 @@ impl<E: EthSpec> PendingPayloadEnvelopes<E> {
 
     /// Insert a pending envelope into the cache, keyed by the beacon block root it commits to.
     pub fn insert(&mut self, data: PendingEnvelopeData<E>) {
-        self.envelopes.insert(data.envelope.beacon_block_root, data);
+        self.envelopes
+            .insert(data.envelope.beacon_block_root(), data);
     }
 
     /// Get a pending envelope by the beacon block root it commits to.
@@ -55,6 +56,13 @@ impl<E: EthSpec> PendingPayloadEnvelopes<E> {
         self.envelopes
             .get(&beacon_block_root)
             .map(|data| &data.envelope)
+    }
+
+    /// Returns true if the blobs for a beacon block root are cached and have not been taken yet.
+    pub fn has_blobs(&self, beacon_block_root: Hash256) -> bool {
+        self.envelopes
+            .get(&beacon_block_root)
+            .is_some_and(|data| data.blobs.is_some())
     }
 
     /// Remove and return the blobs for a beacon block root, leaving the envelope in place.
@@ -97,22 +105,26 @@ impl<E: EthSpec> PendingPayloadEnvelopes<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{ExecutionPayloadGloas, ExecutionRequestsGloas, Hash256, Spec};
+    use types::{
+        ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas, ExecutionRequestsGloas, Hash256, Spec,
+    };
 
     type E = Spec;
 
     fn make_envelope(slot: Slot, beacon_block_root: Hash256) -> PendingEnvelopeData<E> {
         PendingEnvelopeData {
-            envelope: Arc::new(ExecutionPayloadEnvelope {
-                payload: ExecutionPayloadGloas {
-                    slot_number: slot,
-                    ..ExecutionPayloadGloas::default()
+            envelope: Arc::new(ExecutionPayloadEnvelope::Gloas(
+                ExecutionPayloadEnvelopeGloas {
+                    payload: ExecutionPayloadGloas {
+                        slot_number: slot,
+                        ..ExecutionPayloadGloas::default()
+                    },
+                    execution_requests: ExecutionRequestsGloas::default(),
+                    builder_index: 0,
+                    beacon_block_root,
+                    parent_beacon_block_root: Hash256::ZERO,
                 },
-                execution_requests: ExecutionRequestsGloas::default(),
-                builder_index: 0,
-                beacon_block_root,
-                parent_beacon_block_root: Hash256::ZERO,
-            }),
+            )),
             blobs: None,
         }
     }
@@ -181,10 +193,12 @@ mod tests {
             blobs: Some(blobs),
         };
         cache.insert(data);
+        assert!(cache.has_blobs(block_root));
 
         // First take returns the blobs
         let taken = cache.take_blobs(block_root);
         assert!(taken.is_some());
+        assert!(!cache.has_blobs(block_root));
 
         // Second take returns None — blobs are consumed
         let taken_again = cache.take_blobs(block_root);
@@ -202,9 +216,11 @@ mod tests {
 
         // Insert with no blobs
         cache.insert(make_envelope(slot, block_root));
+        assert!(!cache.has_blobs(block_root));
         assert!(cache.take_blobs(block_root).is_none());
 
         // Non-existent block root
+        assert!(!cache.has_blobs(Hash256::repeat_byte(99)));
         assert!(cache.take_blobs(Hash256::repeat_byte(99)).is_none());
     }
 

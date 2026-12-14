@@ -13,10 +13,10 @@ use proto_array::PayloadStatus;
 use ssz::Encode;
 use std::sync::Arc;
 use types::{
-    Address, BeaconBlock, BeaconState, Checkpoint, Epoch, ExecutionBlockHash,
-    ExecutionPayloadBidGloas, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu,
-    ExecutionRequests, ExecutionRequestsGloas, Hash256, SignedExecutionPayloadBid, Slot, Spec,
-    WithdrawalRequest, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    Address, BeaconBlock, BeaconState, Checkpoint, Epoch, ExecutionBlockHash, ExecutionPayloadBid,
+    ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests, ExecutionRequestsGloas,
+    Hash256, SignedExecutionPayloadBid, Slot, Spec, WithdrawalRequest,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 type E = Spec;
@@ -110,6 +110,7 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
     assert_eq!(body.parent_execution_requests().unwrap(), &requests);
     let included_exits: Vec<_> = body
         .voluntary_exits()
+        .unwrap()
         .iter()
         .map(|exit| exit.message.validator_index)
         .collect();
@@ -229,7 +230,7 @@ impl BuilderOnlyProposer {
     }
 
     fn signed_builder_bid(&self) -> Arc<SignedExecutionPayloadBid<E>> {
-        let bid = ExecutionPayloadBidGloas::<E> {
+        let bid = ExecutionPayloadBid::<E> {
             slot: Slot::new(1),
             builder_index: BUILDER_INDEX,
             value: BID_VALUE,
@@ -278,7 +279,8 @@ impl BuilderOnlyProposer {
                 None,
                 slot,
                 self.harness
-                    .sign_randao_reveal(&self.state, proposer_index, slot),
+                    .sign_randao_reveal(&self.state, proposer_index, slot)
+                    .into(),
                 GraffitiSettings::new(None, Some(GraffitiPolicy::PreserveUserGraffiti)),
                 ProduceBlockVerification::VerifyRandao,
                 BuilderConfig::empty(),
@@ -308,7 +310,7 @@ async fn gloas_block_production_without_an_execution_layer_uses_a_builder_bid() 
             .body()
             .signed_execution_payload_bid()
             .expect("a Gloas block carries a bid")
-            .clone_as_signed_execution_payload_bid(),
+            .clone(),
         bid.as_ref(),
         "the proposal must carry the builder's bid, not a local build"
     );

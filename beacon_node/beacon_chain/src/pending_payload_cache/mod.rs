@@ -12,6 +12,7 @@
 //! the block are rejected with `BlockRootUnknown`.
 
 use crate::data_availability_checker::{AvailabilityCheckError, MissingCellsError};
+use crate::kzg_utils::min_columns_for_reconstruction;
 use crate::payload_envelope_verification::{
     AvailabilityPendingExecutedEnvelope, AvailableExecutedEnvelope,
 };
@@ -33,7 +34,7 @@ mod pending_column;
 mod pending_components;
 
 use crate::data_column_verification::{
-    GossipVerifiedDataColumn, KzgVerifiedCustodyDataColumn,
+    ColumnBid, GossipVerifiedDataColumn, KzgVerifiedCustodyDataColumn,
     KzgVerifiedCustodyPartialDataColumnGloas, KzgVerifiedDataColumn,
 };
 use crate::metrics::{
@@ -43,7 +44,7 @@ use crate::observed_data_sidecars::ObservationStrategy;
 use crate::partial_data_column_assembler::PartialMergeResult;
 use pending_components::{PendingComponents, ReconstructColumnsDecision};
 use types::{
-    BlockImportSource, SignedBeaconBlock, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    BlockImportSource, ExecutionPayloadBid, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 
 /// The LRU Cache stores `PendingComponents`, which store the block root, the execution payload bid, and its associated column data.
@@ -162,10 +163,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
     }
 
     /// Return the cached Gloas payload bid for `block_root`, if present.
-    pub fn get_bid(
-        &self,
-        block_root: &Hash256,
-    ) -> Option<Arc<SignedExecutionPayloadBid<T::EthSpec>>> {
+    pub fn get_bid(&self, block_root: &Hash256) -> Option<Arc<ExecutionPayloadBid<T::EthSpec>>> {
         self.peek_pending_components(block_root, |components| {
             components.map(|components| components.bid.clone())
         })
@@ -255,7 +253,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
     pub(crate) fn put_executed_payload_envelope(
         &self,
         executed_envelope: AvailabilityPendingExecutedEnvelope<T::EthSpec>,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<Availability<T::EthSpec>, AvailabilityCheckError> {
         let beacon_block_root = executed_envelope.envelope.beacon_block_root();
 
@@ -275,15 +273,6 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         self.check_availability(beacon_block_root, pending_components)
     }
 
-    /// Inserts a bid into the pending payload cache.
-    /// This will silently drop the bid if a bid for this block root already exists in the cache.
-    pub fn insert_bid(&self, block_root: Hash256, bid: Arc<SignedExecutionPayloadBid<T::EthSpec>>) {
-        let mut write_lock = self.availability_cache.write();
-        write_lock
-            .entry(block_root)
-            .or_insert_with(|| PendingComponents::new(block_root, bid));
-    }
-
     /// Inserts a beacon block (and its bid) into the pending payload cache.
     /// This will silently drop the block if one for this block root already exists in the cache.
     /// No-ops if the block has no execution payload bid.
@@ -293,10 +282,10 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         source: BlockImportSource,
     ) {
-        let Ok(bid) = block.message().body().signed_execution_payload_bid() else {
+        let Ok(bid) = block.message().body().execution_payload_bid() else {
             return;
         };
-        let bid = Arc::new(bid.clone_as_signed_execution_payload_bid());
+        let bid = Arc::new(bid.clone());
 
         let mut write_lock = self.availability_cache.write();
         let entry = write_lock
@@ -307,6 +296,14 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         }
     }
 
+    /// Removes the beacon block cached for `block_root`, keeping its bid and data. Used for a block
+    /// that failed verification, so that it is no longer served to peers.
+    pub fn remove_block(&self, block_root: &Hash256) {
+        if let Some(pending_components) = self.availability_cache.write().get_mut(block_root) {
+            pending_components.block = None;
+        }
+    }
+
     /// Perform KZG verification on RPC custody columns and insert them into the cache.
     /// After insertion check if the envelope becomes available.
     #[instrument(skip_all, level = "trace")]
@@ -314,16 +311,16 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         &self,
         block_root: Hash256,
         custody_columns: DataColumnSidecarList<T::EthSpec>,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<Availability<T::EthSpec>, AvailabilityCheckError> {
         let kzg_verified_columns = KzgVerifiedDataColumn::from_batch_with_scoring_and_commitments(
             custody_columns,
-            bid.message().blob_kzg_commitments(),
+            &bid.blob_kzg_commitments,
             &self.kzg,
         )
         .map_err(AvailabilityCheckError::InvalidColumn)?;
 
-        let epoch = bid.message().slot().epoch(T::EthSpec::slots_per_epoch());
+        let epoch = bid.slot.epoch(T::EthSpec::slots_per_epoch());
         let sampling_columns = self.custody_context.sampling_columns_for_epoch(epoch);
         let verified_custody_columns = kzg_verified_columns
             .into_iter()
@@ -346,10 +343,15 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         block_root: Hash256,
         data_columns: Vec<GossipVerifiedDataColumn<T, O>>,
     ) -> Result<Availability<T::EthSpec>, AvailabilityCheckError> {
-        let bid = self
-            .get_bid(&block_root)
-            .ok_or(AvailabilityCheckError::MissingBid(block_root))?;
-        let epoch = bid.message().slot().epoch(T::EthSpec::slots_per_epoch());
+        // Take the bid from the columns, not a cache lookup: a bid is cached only together with the
+        // columns it was validated against.
+        let bid = match data_columns.first().map(|column| column.bid()) {
+            Some(ColumnBid::Bid(bid)) => bid.clone(),
+            Some(ColumnBid::PreGloas) | None => {
+                return Err(AvailabilityCheckError::MissingBid(block_root));
+            }
+        };
+        let epoch = bid.slot.epoch(T::EthSpec::slots_per_epoch());
         let sampling_columns = self.custody_context.sampling_columns_for_epoch(epoch);
         let custody_columns = data_columns
             .into_iter()
@@ -371,7 +373,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         kzg_verified_partial_data_columns: &[KzgVerifiedCustodyPartialDataColumnGloas<
             T::EthSpec,
         >],
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<AvailabilityAndPartialMergeResult<T::EthSpec>, AvailabilityCheckError> {
         let (outcome, pending_components) =
             self.update_pending_components(block_root, bid, |pending_components| {
@@ -393,7 +395,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
     pub fn get_partials_and_mark_as_local_fetched(
         &self,
         block_root: Hash256,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Vec<KzgVerifiedCustodyPartialDataColumnGloas<T::EthSpec>> {
         let Ok((_, pending_components)) =
             self.update_pending_components(block_root, bid, |components| {
@@ -438,7 +440,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         &self,
         block_root: Hash256,
         kzg_verified_data_columns: &[KzgVerifiedCustodyDataColumn<T::EthSpec>],
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<Availability<T::EthSpec>, AvailabilityCheckError> {
         let (_, pending_components) =
             self.update_pending_components(block_root, bid, |pending_components| {
@@ -482,7 +484,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         let all_data_columns = KzgVerifiedCustodyDataColumn::reconstruct_columns(
             &self.kzg,
             verified_data_columns,
-            bid.message().blob_kzg_commitments(),
+            &bid.blob_kzg_commitments,
             &self.spec,
         )
         .map_err(|e| {
@@ -496,7 +498,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
             AvailabilityCheckError::ReconstructColumnsError(e)
         })?;
 
-        let slot = bid.message().slot();
+        let slot = bid.slot;
         let columns_to_sample = self
             .custody_context()
             .sampling_columns_for_epoch(slot.epoch(T::EthSpec::slots_per_epoch()));
@@ -575,7 +577,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
     fn update_pending_components<R, F>(
         &self,
         block_root: Hash256,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
         update_fn: F,
     ) -> Result<UpdatedComponents<'_, T::EthSpec, R>, AvailabilityCheckError>
     where
@@ -622,7 +624,6 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
 
         let epoch = pending_components.bid.epoch();
 
-        let total_column_count = T::EthSpec::number_of_columns();
         let sampling_column_count = self.custody_context.num_of_data_columns_to_sample(epoch);
 
         if pending_components.reconstruction_started {
@@ -632,7 +633,7 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         if received_column_count >= sampling_column_count {
             return ReconstructColumnsDecision::No("all sampling columns received");
         }
-        if received_column_count < total_column_count / 2 {
+        if received_column_count < min_columns_for_reconstruction::<T::EthSpec>() {
             return ReconstructColumnsDecision::No("not enough columns");
         }
 
@@ -684,9 +685,10 @@ mod data_availability_checker_tests {
     use ssz_types::ProgressiveVariableList;
     use std::time::Duration;
     use types::{
-        Cell, CellBitmap, ExecutionPayloadEnvelope, ExecutionPayloadGloas, ExecutionRequestsGloas,
-        ForkName, PartialDataColumnGloas, PartialDataColumnSidecarGloas,
-        SignedExecutionPayloadEnvelope, Slot, Spec, test_utils::test_unstructured,
+        Cell, CellBitmap, ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas,
+        ExecutionRequestsGloas, ForkName, PartialDataColumnGloas, PartialDataColumnSidecarGloas,
+        SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas, Slot, Spec,
+        test_utils::test_unstructured,
     };
 
     type E = Spec;
@@ -735,13 +737,12 @@ mod data_availability_checker_tests {
             block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .expect("Gloas block has bid")
-                .clone_as_signed_execution_payload_bid(),
+                .clone(),
         );
-        cache.insert_bid(block_root, bid.clone());
-
-        let epoch = bid.message().slot().epoch(E::slots_per_epoch());
+        let epoch = bid.slot.epoch(E::slots_per_epoch());
+        cache.insert_block(block_root, Arc::new(block), BlockImportSource::Gossip);
         let sampling = cache.custody_context().sampling_columns_for_epoch(epoch);
         let custody = columns
             .into_iter()
@@ -791,16 +792,18 @@ mod data_availability_checker_tests {
     /// `beacon_block_root` and the verification outcome, never the signature or payload.
     fn executed_envelope(block_root: Hash256) -> AvailabilityPendingExecutedEnvelope<E> {
         AvailabilityPendingExecutedEnvelope {
-            envelope: Arc::new(SignedExecutionPayloadEnvelope {
-                message: ExecutionPayloadEnvelope {
-                    payload: ExecutionPayloadGloas::default(),
-                    execution_requests: ExecutionRequestsGloas::default(),
-                    builder_index: 0,
-                    beacon_block_root: block_root,
-                    parent_beacon_block_root: Hash256::random(),
+            envelope: Arc::new(SignedExecutionPayloadEnvelope::Gloas(
+                SignedExecutionPayloadEnvelopeGloas {
+                    message: ExecutionPayloadEnvelopeGloas {
+                        payload: ExecutionPayloadGloas::default(),
+                        execution_requests: ExecutionRequestsGloas::default(),
+                        builder_index: 0,
+                        beacon_block_root: block_root,
+                        parent_beacon_block_root: Hash256::random(),
+                    },
+                    signature: bls::Signature::infinity().expect("infinity sig"),
                 },
-                signature: bls::Signature::infinity().expect("infinity sig"),
-            }),
+            )),
             block_root,
             payload_verification_outcome: PayloadVerificationOutcome {
                 payload_verification_status: PayloadVerificationStatus::Verified,
@@ -890,12 +893,13 @@ mod data_availability_checker_tests {
     // Reconstruction only triggers when `total/2 ≤ received < sampling_count`. Fullnode's small
     // sampling count never satisfies this, so these tests use `Supernode`.
 
-    /// Fewer than `number_of_columns / 2` columns received → reconstruction is `NotStarted`.
+    /// Fewer than `min_columns_for_reconstruction` columns received → reconstruction is
+    /// `NotStarted`.
     #[tokio::test]
     async fn reconstruction_below_threshold_is_not_started() {
         let s = setup(NodeCustodyType::Supernode);
-        let half = E::number_of_columns() / 2;
-        s.put_columns(s.custody.iter().take(half - 1).cloned().collect());
+        let min_columns = min_columns_for_reconstruction::<E>();
+        s.put_columns(s.custody.iter().take(min_columns - 1).cloned().collect());
         assert!(matches!(
             s.reconstruct().expect("reconstruct call"),
             DataColumnReconstructionResult::NotStarted("not enough columns")
@@ -998,7 +1002,7 @@ mod data_availability_checker_tests {
     async fn merge_partial_columns_completes_column_across_arrivals() {
         let s = setup_with(NodeCustodyType::Fullnode, NumBlobs::Number(2));
         let bid = s.cache.get_bid(&s.block_root).expect("bid");
-        let slot = bid.message().slot();
+        let slot = bid.slot;
         s.cache.availability_cache.write().remove(&s.block_root);
         assert!(s.cache.get_bid(&s.block_root).is_none());
 

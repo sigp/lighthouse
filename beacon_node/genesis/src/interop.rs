@@ -1,9 +1,10 @@
 use crate::common::genesis_deposits;
+use crate::pq::{INTEROP_VRF_TREE_DEPTH, interop_pq_keys};
 use bls::{Keypair, PublicKey, Signature};
 use ethereum_hashing::hash;
 use rayon::prelude::*;
 use ssz::Encode;
-use state_processing::initialize_beacon_state_from_eth1;
+use state_processing::initialize_beacon_state_from_eth1_with_pq_data;
 use types::{BeaconState, ChainSpec, DepositData, EthSpec, ExecutionPayloadHeader, Hash256};
 
 pub const DEFAULT_ETH1_BLOCK_HASH: &[u8] = &[0x42; 32];
@@ -43,6 +44,12 @@ pub struct InteropGenesisBuilder<E: EthSpec> {
 
     /// The execution payload header to embed in the genesis state.
     execution_payload_header: Option<ExecutionPayloadHeader<E>>,
+
+    /// The depth of the populated part of the VRF trees of the validators, if Pq is active
+    /// from genesis.
+    ///
+    /// If `None`, then `INTEROP_VRF_TREE_DEPTH` will be used.
+    vrf_tree_depth: Option<usize>,
 }
 
 impl<E: EthSpec> InteropGenesisBuilder<E> {
@@ -82,6 +89,11 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
         self
     }
 
+    pub fn set_vrf_tree_depth(mut self, vrf_tree_depth: usize) -> Self {
+        self.vrf_tree_depth = Some(vrf_tree_depth);
+        self
+    }
+
     pub fn build_genesis_state(
         self,
         keypairs: &[Keypair],
@@ -89,10 +101,34 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
         eth1_block_hash: Hash256,
         spec: &ChainSpec,
     ) -> Result<BeaconState<E>, String> {
+        let pq_at_genesis = spec.pq_fork_epoch == Some(E::genesis_epoch());
+
         // Generate withdrawal credentials using provided function, or default BLS.
+        //
+        // From Pq on nothing changes BLS withdrawal credentials, so the default is an execution
+        // address if Pq is active from genesis.
         let withdrawal_credentials_fn = self.withdrawal_credentials_fn.unwrap_or_else(|| {
-            Box::new(|_, pubkey, spec| bls_withdrawal_credentials(pubkey, spec))
+            if pq_at_genesis {
+                Box::new(|_, pubkey, spec| eth1_withdrawal_credentials(pubkey, spec))
+            } else {
+                Box::new(|_, pubkey, spec| bls_withdrawal_credentials(pubkey, spec))
+            }
         });
+
+        // If Pq is active from genesis, each validator has the XMSS public key and the VRF root
+        // derived from its BLS secret key.
+        let pq_data = if pq_at_genesis {
+            interop_pq_keys(
+                keypairs,
+                self.vrf_tree_depth.unwrap_or(INTEROP_VRF_TREE_DEPTH),
+            )
+            .map_err(|e| format!("Unable to expand interop PQ keys: {e}"))?
+            .iter()
+            .map(|keys| keys.pq_data())
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
 
         let withdrawal_credentials = keypairs
             .iter()
@@ -130,11 +166,12 @@ impl<E: EthSpec> InteropGenesisBuilder<E> {
             })
             .collect::<Vec<_>>();
 
-        let mut state = initialize_beacon_state_from_eth1(
+        let mut state = initialize_beacon_state_from_eth1_with_pq_data(
             eth1_block_hash,
             eth1_timestamp,
             genesis_deposits(datas, spec)?,
             self.execution_payload_header,
+            &pq_data,
             spec,
         )
         .map_err(|e| format!("Unable to initialize genesis state: {:?}", e))?;
@@ -192,9 +229,9 @@ pub fn interop_genesis_state_with_eth1<E: EthSpec>(
 #[cfg(test)]
 mod test {
     use super::*;
-    use types::{MinimalEthSpec, test_utils::generate_deterministic_keypairs};
+    use types::{Spec, test_utils::generate_deterministic_keypairs};
 
-    type TestEthSpec = MinimalEthSpec;
+    type TestEthSpec = Spec;
 
     #[test]
     fn interop_state() {
@@ -214,7 +251,7 @@ mod test {
         .expect("should build state");
 
         assert_eq!(
-            state.eth1_data().block_hash,
+            state.eth1_data().unwrap().block_hash,
             Hash256::from_slice(&[0x42; 32]),
             "eth1 block hash should be co-ordinated junk"
         );
@@ -355,6 +392,237 @@ mod test {
     }
 
     #[test]
+    fn pq_interop_state() {
+        use state_processing::{GloasVerificationContext, per_slot_processing};
+        use types::{Epoch, Slot};
+
+        // Enough validators for a committee at every slot, of which the PTC is drawn.
+        let validator_count = 2 * TestEthSpec::slots_per_epoch() as usize;
+        let spec = &types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
+        let keypairs = generate_deterministic_keypairs(validator_count);
+
+        let mut state = InteropGenesisBuilder::<TestEthSpec>::new()
+            .set_vrf_tree_depth(6)
+            .build_genesis_state(
+                &keypairs,
+                42,
+                Hash256::from_slice(DEFAULT_ETH1_BLOCK_HASH),
+                spec,
+            )
+            .expect("should build state");
+        assert!(state.as_pq().is_ok());
+
+        // Every validator has its keys and is in the core of the attesting set, with an
+        // execution withdrawal address.
+        let keys = interop_pq_keys(&keypairs, 6).unwrap();
+        state.build_caches(spec).unwrap();
+        let attesting_set = state.get_attesting_set(Epoch::new(0)).unwrap();
+        assert_eq!(attesting_set.core().len(), validator_count);
+        assert!(attesting_set.orbit().is_empty());
+        for (index, keys) in keys.iter().enumerate() {
+            assert_eq!(
+                state.get_validator_xmss_pubkey(index).unwrap(),
+                keys.xmss_pubkey()
+            );
+            assert_eq!(
+                state.get_validator_vrf_root(index).unwrap(),
+                keys.vrf_root()
+            );
+            assert!(
+                state
+                    .get_validator(index)
+                    .unwrap()
+                    .has_execution_withdrawal_credential(spec)
+            );
+        }
+        assert_eq!(
+            state
+                .get_active_validator_indices(Epoch::new(0), spec)
+                .unwrap(),
+            (0..validator_count).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            state.get_total_active_balance().unwrap(),
+            validator_count as u64 * spec.max_effective_balance
+        );
+
+        // Proposers and payload timeliness committees are drawn from the validators.
+        let slots_per_epoch = TestEthSpec::slots_per_epoch();
+        for slot in (0..slots_per_epoch).map(Slot::new) {
+            assert!(state.get_beacon_proposer_index(slot, spec).unwrap() < validator_count);
+            let ptc = state.get_ptc(slot, spec).unwrap();
+            assert_eq!(ptc.0.len(), TestEthSpec::ptc_size_pq());
+            assert!(ptc.0.iter().all(|&index| index < validator_count));
+        }
+
+        // The state advances through empty epochs, and the attesting set stays.
+        for _ in 0..3 * slots_per_epoch {
+            per_slot_processing(
+                &mut state,
+                None,
+                GloasVerificationContext::FullVerification,
+                spec,
+            )
+            .unwrap();
+        }
+        assert_eq!(state.current_epoch(), Epoch::new(3));
+        assert_eq!(
+            state.get_attesting_set(Epoch::new(3)).unwrap().core().len(),
+            validator_count
+        );
+        assert_eq!(
+            state
+                .get_active_validator_indices(Epoch::new(3), spec)
+                .unwrap()
+                .len(),
+            validator_count
+        );
+        let proposer = state.get_beacon_proposer_index(state.slot(), spec).unwrap();
+        assert!(proposer < validator_count);
+    }
+
+    /// A Pq genesis state that is read back from its SSZ encoding, as a node that starts from a
+    /// `genesis.ssz` reads it, is the state that was written.
+    #[test]
+    fn pq_interop_state_is_read_back_from_ssz() {
+        use types::Epoch;
+
+        let slots_per_epoch = TestEthSpec::slots_per_epoch();
+        let validator_count = 2 * slots_per_epoch as usize;
+        let mut spec = types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
+        spec.core_size = slots_per_epoch;
+        spec.orbit_size = slots_per_epoch / 2;
+        let spec = &spec;
+        let keypairs = generate_deterministic_keypairs(validator_count);
+
+        let mut state = InteropGenesisBuilder::<TestEthSpec>::new()
+            .set_vrf_tree_depth(6)
+            .build_genesis_state(
+                &keypairs,
+                42,
+                Hash256::from_slice(DEFAULT_ETH1_BLOCK_HASH),
+                spec,
+            )
+            .expect("should build state");
+        let bytes = state.as_ssz_bytes();
+
+        let mut decoded =
+            BeaconState::<TestEthSpec>::from_ssz_bytes(&bytes, spec).expect("should decode");
+        assert!(decoded.as_pq().is_ok());
+        assert_eq!(decoded.as_ssz_bytes(), bytes);
+        assert_eq!(
+            decoded.update_tree_hash_cache().unwrap(),
+            state.update_tree_hash_cache().unwrap()
+        );
+        assert_eq!(
+            decoded.genesis_validators_root(),
+            state.genesis_validators_root()
+        );
+
+        // The caches that a node builds on the state it starts from.
+        state.build_caches(spec).unwrap();
+        decoded.build_caches(spec).unwrap();
+        for epoch in [0, 1].map(Epoch::new) {
+            assert_eq!(
+                decoded.get_attesting_set(epoch).unwrap(),
+                state.get_attesting_set(epoch).unwrap()
+            );
+            assert_eq!(
+                decoded.get_active_validator_indices(epoch, spec).unwrap(),
+                state.get_active_validator_indices(epoch, spec).unwrap()
+            );
+        }
+        assert_eq!(
+            decoded.get_validator_xmss_pubkey(0).unwrap(),
+            state.get_validator_xmss_pubkey(0).unwrap()
+        );
+        assert_eq!(
+            decoded.get_validator_vrf_root(0).unwrap(),
+            state.get_validator_vrf_root(0).unwrap()
+        );
+    }
+
+    /// With more validators than `CORE_SIZE`, the genesis attesting sets have a core of that
+    /// size and an orbit drawn from the others, and so do the sets of the epochs after.
+    #[test]
+    fn pq_interop_state_with_orbit() {
+        use state_processing::{GloasVerificationContext, per_slot_processing};
+        use types::Epoch;
+
+        let slots_per_epoch = TestEthSpec::slots_per_epoch();
+        let validator_count = 2 * slots_per_epoch as usize;
+        let mut spec = types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
+        // A committee at every slot, of which the PTC is drawn.
+        spec.core_size = slots_per_epoch;
+        spec.orbit_size = slots_per_epoch / 2;
+        let spec = &spec;
+        let keypairs = generate_deterministic_keypairs(validator_count);
+
+        let mut state = InteropGenesisBuilder::<TestEthSpec>::new()
+            .set_vrf_tree_depth(6)
+            .build_genesis_state(
+                &keypairs,
+                42,
+                Hash256::from_slice(DEFAULT_ETH1_BLOCK_HASH),
+                spec,
+            )
+            .expect("should build state");
+        state.build_caches(spec).unwrap();
+
+        let check_attesting_set = |state: &BeaconState<TestEthSpec>, epoch: u64| {
+            let attesting_set = state.get_attesting_set(Epoch::new(epoch)).unwrap();
+            assert_eq!(attesting_set.core().len() as u64, spec.core_size);
+            assert_eq!(attesting_set.orbit().len() as u64, spec.orbit_size);
+            assert_eq!(
+                attesting_set.orbit_candidate_count,
+                validator_count as u64 - spec.core_size
+            );
+            assert!(
+                attesting_set
+                    .orbit()
+                    .iter()
+                    .all(|validator_index| !attesting_set.is_core(*validator_index))
+            );
+            // The orbit is in the order of the validator indices, the core in rank order.
+            assert!(attesting_set.orbit().is_sorted());
+        };
+        check_attesting_set(&state, 0);
+        check_attesting_set(&state, 1);
+        assert_eq!(
+            state.get_attesting_set(Epoch::new(0)).unwrap().core(),
+            state.get_attesting_set(Epoch::new(1)).unwrap().core()
+        );
+        assert_eq!(
+            state.get_total_active_balance().unwrap(),
+            (spec.core_size + spec.orbit_size) * spec.max_effective_balance
+        );
+        assert_eq!(state.core_entry_balance().unwrap(), 0);
+
+        // The state advances through empty epochs with an attesting set for each.
+        for _ in 0..3 * slots_per_epoch {
+            per_slot_processing(
+                &mut state,
+                None,
+                GloasVerificationContext::FullVerification,
+                spec,
+            )
+            .unwrap();
+        }
+        assert_eq!(state.current_epoch(), Epoch::new(3));
+        for epoch in 2..=4 {
+            check_attesting_set(&state, epoch);
+        }
+        assert!(state.get_attesting_set(Epoch::new(1)).is_err());
+        assert_eq!(
+            state
+                .get_active_validator_indices(Epoch::new(3), spec)
+                .unwrap()
+                .len() as u64,
+            spec.core_size + spec.orbit_size
+        );
+    }
+
+    #[test]
     fn interop_state_with_eth1() {
         let validator_count = 16;
         let genesis_time = 42;
@@ -372,7 +640,7 @@ mod test {
         .expect("should build state");
 
         assert_eq!(
-            state.eth1_data().block_hash,
+            state.eth1_data().unwrap().block_hash,
             Hash256::from_slice(&[0x42; 32]),
             "eth1 block hash should be co-ordinated junk"
         );

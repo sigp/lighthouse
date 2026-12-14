@@ -33,6 +33,7 @@
 #![allow(clippy::result_large_err)]
 
 mod batch;
+mod pq;
 
 use crate::{
     BeaconChain, BeaconChainError, BeaconChainTypes, metrics,
@@ -42,13 +43,13 @@ use crate::{
 };
 use bls::verify_signature_sets;
 use itertools::Itertools;
-use proto_array::Block as ProtoBlock;
+use proto_array::{Block as ProtoBlock, ExecutionStatus};
 use slot_clock::SlotClock;
 use state_processing::{
     common::{
         attesting_indices_base,
         attesting_indices_electra::{self, get_committee_indices},
-        attesting_indices_gloas,
+        attesting_indices_gloas, attesting_indices_pq,
     },
     per_block_processing::errors::{AttestationValidationError, BlockOperationError},
     signature_sets::{
@@ -56,7 +57,6 @@ use state_processing::{
         signed_aggregate_selection_proof_signature_set, signed_aggregate_signature_set,
     },
 };
-use std::borrow::Cow;
 use strum::AsRefStr;
 use tracing::{debug, error};
 use tree_hash::TreeHash;
@@ -68,6 +68,7 @@ use types::{
 };
 
 pub use batch::{batch_verify_aggregated_attestations, batch_verify_unaggregated_attestations};
+pub use pq::VerifiedSingleAttestationPq;
 
 /// Returned when an attestation was not successfully verified. It might not have been verified for
 /// two reasons:
@@ -183,6 +184,20 @@ pub enum Error {
     /// The attestation may be valid once the payload envelope is retrieved; it's unclear if the
     /// attestation is valid or not, so it is ignored (not penalized) pending the envelope.
     UnknownPayloadEnvelope { beacon_block_root: Hash256 },
+    /// An attestation indicating the presence of a payload (`index == 1`) references a block whose
+    /// execution payload has not yet been verified by the execution layer.
+    ///
+    /// ## Peer scoring
+    ///
+    /// The payload may still be found valid, so the attestation is ignored (not penalized).
+    OptimisticPayload { beacon_block_root: Hash256 },
+    /// An attestation indicating the presence of a payload (`index == 1`) references a block whose
+    /// execution payload has been found invalid by the execution layer.
+    ///
+    /// ## Peer scoring
+    ///
+    /// The attestation is invalid and the peer is faulty.
+    InvalidPayload { beacon_block_root: Hash256 },
     /// The `attestation.data.beacon_block_root` block is from before the finalized checkpoint.
     ///
     /// ## Peer scoring
@@ -501,7 +516,12 @@ fn process_slash_info<T: BeaconChainTypes>(
         }
 
         // Supply to slasher.
-        slasher.accept_attestation(indexed_attestation);
+        if let Err(e) = slasher.accept_attestation(indexed_attestation) {
+            error!(
+                error = ?e,
+                "Slasher did not accept attestation"
+            );
+        }
 
         err
     } else {
@@ -532,6 +552,16 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
         chain: &BeaconChain<T>,
     ) -> Result<Hash256, Error> {
         let attestation = signed_aggregate.message().aggregate();
+
+        // From Pq on attestations are not aggregated, and an aggregate with a BLS signature is
+        // signed by nothing the chain accepts.
+        if chain
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(attestation.data().slot)
+            .pq_enabled()
+        {
+            return Err(Error::InvalidSignature);
+        }
 
         // Ensure attestation is within the last ATTESTATION_PROPAGATION_SLOT_RANGE slots (within a
         // MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance).
@@ -631,6 +661,20 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
             return Err(Error::UnknownPayloadEnvelope {
                 beacon_block_root: attestation.data().beacon_block_root,
             });
+        }
+
+        // [New in Gloas]: `index == 1` requires the block's execution payload to be valid.
+        if fork_name.gloas_enabled() && attestation.data().index == 1 {
+            let beacon_block_root = attestation.data().beacon_block_root;
+            match head_block.execution_status {
+                ExecutionStatus::Optimistic(_) => {
+                    return Err(Error::OptimisticPayload { beacon_block_root });
+                }
+                ExecutionStatus::Invalid(_) => {
+                    return Err(Error::InvalidPayload { beacon_block_root });
+                }
+                _ => {}
+            }
         }
 
         // Check the attestation target root is consistent with the head root.
@@ -833,8 +877,13 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
     }
 
     fn apply_to_slasher(self, chain: &BeaconChain<T>) -> Self {
-        if let Some(slasher) = chain.slasher.as_ref() {
-            slasher.accept_attestation(self.indexed_attestation.clone());
+        if let Some(slasher) = chain.slasher.as_ref()
+            && let Err(e) = slasher.accept_attestation(self.indexed_attestation.clone())
+        {
+            error!(
+                error = ?e,
+                "Slasher did not accept attestation"
+            );
         }
         self
     }
@@ -903,78 +952,17 @@ impl<'a, T: BeaconChainTypes> IndexedUnaggregatedAttestation<'a, T> {
         attestation: &'a SingleAttestation,
         chain: &BeaconChain<T>,
     ) -> Result<(), Error> {
-        let attestation_epoch = attestation.data.slot.epoch(T::EthSpec::slots_per_epoch());
-
-        // Check the attestation's epoch matches its target.
-        if attestation_epoch != attestation.data.target.epoch {
-            return Err(Error::InvalidTargetEpoch {
-                slot: attestation.data.slot,
-                epoch: attestation.data.target.epoch,
-            });
-        }
-
-        // Ensure attestation is within the last ATTESTATION_PROPAGATION_SLOT_RANGE slots (within a
-        // MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance).
-        //
-        // We do not queue future attestations for later processing.
-        verify_propagation_slot_range::<_, T::EthSpec>(
-            &chain.slot_clock,
-            &attestation.data,
-            &chain.spec,
-        )?;
-
-        let fork_name = chain
+        // From Pq on an attestation carries an XMSS signature, see `VerifiedSingleAttestationPq`.
+        // One with a BLS signature is signed by nothing the chain accepts.
+        if chain
             .spec
-            .fork_name_at_slot::<T::EthSpec>(attestation.data.slot);
-        if fork_name.gloas_enabled() {
-            // [New in Gloas]
-            if attestation.data.index >= 2 {
-                return Err(Error::CommitteeIndexInvalid);
-            }
-        } else if fork_name.electra_enabled() {
-            // [New in Electra:EIP7549]
-            if attestation.data.index != 0 {
-                return Err(Error::CommitteeIndexNonZero(
-                    attestation.data.index as usize,
-                ));
-            }
-        }
-
-        // Attestations must be for a known block. If the block is unknown, we simply drop the
-        // attestation and do not delay consideration for later.
-        //
-        // Enforce a maximum skip distance for unaggregated attestations.
-        let head_block = verify_head_block_is_known(
-            chain,
-            &attestation.data,
-            chain.config.import_max_skip_slots,
-        )?;
-
-        // [New in Gloas]: If the attested block is from the same slot as the attestation,
-        // index must be 0.
-        if fork_name.gloas_enabled()
-            && head_block.slot == attestation.data.slot
-            && attestation.data.index != 0
+            .fork_name_at_slot::<T::EthSpec>(attestation.data.slot)
+            .pq_enabled()
         {
-            return Err(Error::CommitteeIndexNonZero(
-                attestation.data.index as usize,
-            ));
+            return Err(Error::InvalidSignature);
         }
 
-        // [New in Gloas]: `index == 1` claims the block's execution payload is present. Ignore the
-        // attestation until we have seen the block's payload envelope, so it can be re-processed
-        // (and the envelope retrieved) once the payload is received.
-        if fork_name.gloas_enabled() && attestation.data.index == 1 && !head_block.payload_received
-        {
-            return Err(Error::UnknownPayloadEnvelope {
-                beacon_block_root: attestation.data.beacon_block_root,
-            });
-        }
-
-        // Check the attestation target root is consistent with the head root.
-        verify_attestation_target_root::<T::EthSpec>(&head_block, &attestation.data)?;
-
-        Ok(())
+        verify_unaggregated_attestation_data(&attestation.data, chain)
     }
 
     /// Run the checks that apply to the indexed attestation before the signature is checked.
@@ -984,8 +972,11 @@ impl<'a, T: BeaconChainTypes> IndexedUnaggregatedAttestation<'a, T> {
     ) -> Result<u64, Error> {
         let validator_index = attestation.attester_index;
 
-        // If the attester_index at or above the pubkey cache length, reject it
-        if validator_index as usize >= chain.validator_pubkey_cache.read().len() {
+        // If the attester_index is not the index of a known validator, reject it
+        if !chain
+            .head_pubkeys()
+            .contains_index(validator_index as usize)
+        {
             return Err(Error::ValidatorIndexTooHigh(validator_index as usize));
         }
 
@@ -1168,8 +1159,13 @@ impl<'a, T: BeaconChainTypes> VerifiedUnaggregatedAttestation<'a, T> {
     }
 
     fn apply_to_slasher(self, chain: &BeaconChain<T>) -> Self {
-        if let Some(slasher) = chain.slasher.as_ref() {
-            slasher.accept_attestation(self.indexed_attestation.clone());
+        if let Some(slasher) = chain.slasher.as_ref()
+            && let Err(e) = slasher.accept_attestation(self.indexed_attestation.clone())
+        {
+            error!(
+                error = ?e,
+                "Slasher did not accept attestation"
+            );
         }
         self
     }
@@ -1229,6 +1225,84 @@ impl<'a, T: BeaconChainTypes> VerifiedUnaggregatedAttestation<'a, T> {
     pub fn __indexed_attestation_mut(&mut self) -> &mut IndexedAttestation<T::EthSpec> {
         &mut self.indexed_attestation
     }
+}
+
+/// The checks on the data of an unaggregated attestation that happen before its attester is
+/// looked at: its slot and target epoch, its payload status index, and the block it votes for.
+///
+/// These are the same for the single attestations of every fork.
+pub(crate) fn verify_unaggregated_attestation_data<T: BeaconChainTypes>(
+    data: &AttestationData,
+    chain: &BeaconChain<T>,
+) -> Result<(), Error> {
+    let attestation_epoch = data.slot.epoch(T::EthSpec::slots_per_epoch());
+
+    // Check the attestation's epoch matches its target.
+    if attestation_epoch != data.target.epoch {
+        return Err(Error::InvalidTargetEpoch {
+            slot: data.slot,
+            epoch: data.target.epoch,
+        });
+    }
+
+    // Ensure attestation is within the last ATTESTATION_PROPAGATION_SLOT_RANGE slots (within a
+    // MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance).
+    //
+    // We do not queue future attestations for later processing.
+    verify_propagation_slot_range::<_, T::EthSpec>(&chain.slot_clock, data, &chain.spec)?;
+
+    let fork_name = chain.spec.fork_name_at_slot::<T::EthSpec>(data.slot);
+    if fork_name.gloas_enabled() {
+        // [New in Gloas]
+        if data.index >= 2 {
+            return Err(Error::CommitteeIndexInvalid);
+        }
+    } else if fork_name.electra_enabled() {
+        // [New in Electra:EIP7549]
+        if data.index != 0 {
+            return Err(Error::CommitteeIndexNonZero(data.index as usize));
+        }
+    }
+
+    // Attestations must be for a known block. If the block is unknown, we simply drop the
+    // attestation and do not delay consideration for later.
+    //
+    // Enforce a maximum skip distance for unaggregated attestations.
+    let head_block = verify_head_block_is_known(chain, data, chain.config.import_max_skip_slots)?;
+
+    // [New in Gloas]: If the attested block is from the same slot as the attestation,
+    // index must be 0.
+    if fork_name.gloas_enabled() && head_block.slot == data.slot && data.index != 0 {
+        return Err(Error::CommitteeIndexNonZero(data.index as usize));
+    }
+
+    // [New in Gloas]: `index == 1` claims the block's execution payload is present. Ignore the
+    // attestation until we have seen the block's payload envelope, so it can be re-processed
+    // (and the envelope retrieved) once the payload is received.
+    if fork_name.gloas_enabled() && data.index == 1 && !head_block.payload_received {
+        return Err(Error::UnknownPayloadEnvelope {
+            beacon_block_root: data.beacon_block_root,
+        });
+    }
+
+    // [New in Gloas]: `index == 1` requires the block's execution payload to be valid.
+    if fork_name.gloas_enabled() && data.index == 1 {
+        let beacon_block_root = data.beacon_block_root;
+        match head_block.execution_status {
+            ExecutionStatus::Optimistic(_) => {
+                return Err(Error::OptimisticPayload { beacon_block_root });
+            }
+            ExecutionStatus::Invalid(_) => {
+                return Err(Error::InvalidPayload { beacon_block_root });
+            }
+            _ => {}
+        }
+    }
+
+    // Check the attestation target root is consistent with the head root.
+    verify_attestation_target_root::<T::EthSpec>(&head_block, data)?;
+
+    Ok(())
 }
 
 /// Returns `Ok(())` if the `attestation.data.beacon_block_root` is known to this chain.
@@ -1347,15 +1421,17 @@ pub fn verify_attestation_signature<T: BeaconChainTypes>(
     let signature_setup_timer =
         metrics::start_timer(&metrics::ATTESTATION_PROCESSING_SIGNATURE_SETUP_TIMES);
 
-    let pubkey_cache = chain.validator_pubkey_cache.read();
+    let pubkeys = chain.head_pubkeys();
 
     let fork = chain
         .spec
         .fork_at_epoch(indexed_attestation.data().target.epoch);
 
     let signature_set = indexed_attestation_signature_set_from_pubkeys(
-        |validator_index| pubkey_cache.get(validator_index).map(Cow::Borrowed),
-        indexed_attestation.signature(),
+        |validator_index| pubkeys.get(validator_index),
+        indexed_attestation
+            .signature()
+            .map_err(BeaconChainError::from)?,
         indexed_attestation,
         &fork,
         chain.genesis_validators_root,
@@ -1442,10 +1518,10 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
     signed_aggregate: &SignedAggregateAndProof<T::EthSpec>,
     indexed_attestation: &IndexedAttestation<T::EthSpec>,
 ) -> Result<bool, Error> {
-    let pubkey_cache = chain.validator_pubkey_cache.read();
+    let pubkeys = chain.head_pubkeys();
 
     let aggregator_index = signed_aggregate.message().aggregator_index();
-    if aggregator_index >= pubkey_cache.len() as u64 {
+    if !pubkeys.contains_index(aggregator_index as usize) {
         return Err(Error::AggregatorPubkeyUnknown(aggregator_index));
     }
 
@@ -1455,7 +1531,7 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
 
     let signature_sets = [
         signed_aggregate_selection_proof_signature_set(
-            |validator_index| pubkey_cache.get(validator_index).map(Cow::Borrowed),
+            |validator_index| pubkeys.get(validator_index),
             signed_aggregate,
             &fork,
             chain.genesis_validators_root,
@@ -1463,7 +1539,7 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
         )
         .map_err(BeaconChainError::SignatureSetError)?,
         signed_aggregate_signature_set(
-            |validator_index| pubkey_cache.get(validator_index).map(Cow::Borrowed),
+            |validator_index| pubkeys.get(validator_index),
             signed_aggregate,
             &fork,
             chain.genesis_validators_root,
@@ -1471,8 +1547,10 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
         )
         .map_err(BeaconChainError::SignatureSetError)?,
         indexed_attestation_signature_set_from_pubkeys(
-            |validator_index| pubkey_cache.get(validator_index).map(Cow::Borrowed),
-            indexed_attestation.signature(),
+            |validator_index| pubkeys.get(validator_index),
+            indexed_attestation
+                .signature()
+                .map_err(BeaconChainError::from)?,
             indexed_attestation,
             &fork,
             chain.genesis_validators_root,
@@ -1587,6 +1665,20 @@ pub fn obtain_indexed_attestation_and_committees_per_slot<T: BeaconChainTypes>(
             }
             AttestationRef::Gloas(att) => {
                 attesting_indices_gloas::get_indexed_attestation(&committees, att)
+                    .map(|attestation| (attestation, committees_per_slot))
+                    .map_err(|e| {
+                        if let BlockOperationError::BeaconStateError(NoCommitteeFound(index)) = e {
+                            Error::NoCommitteeForSlotAndIndex {
+                                slot: att.data.slot,
+                                index,
+                            }
+                        } else {
+                            Error::Invalid(e)
+                        }
+                    })
+            }
+            AttestationRef::Pq(att) => {
+                attesting_indices_pq::get_indexed_attestation(&committees, att)
                     .map(|attestation| (attestation, committees_per_slot))
                     .map_err(|e| {
                         if let BlockOperationError::BeaconStateError(NoCommitteeFound(index)) = e {

@@ -3,26 +3,35 @@ use crate::{
         decrease_balance, increase_balance,
         update_progressive_balances_cache::initialize_progressive_balances_cache,
     },
-    epoch_cache::{PreEpochCache, initialize_epoch_cache},
+    epoch_cache::{EpochStake, PreEpochCache, initialize_epoch_cache},
     per_block_processing::is_valid_deposit_signature,
-    per_epoch_processing::{Delta, Error, ParticipationEpochSummary},
+    per_epoch_processing::{
+        Delta, Error, ParticipationEpochSummary,
+        pq::{
+            apply_pending_deposit_pq, process_attesting_set_update, process_preregistration_expiry,
+        },
+    },
 };
+use bls::PublicKeyBytes;
 use itertools::izip;
 use milhouse::{Cow, List, Vector};
 use safe_arith::{SafeArith, SafeArithIter};
+use ssz_types::FixedVector;
 use std::cmp::{max, min};
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Debug;
 use std::sync::Arc;
 use tracing::instrument;
 use typenum::Unsigned;
 use types::{
-    ActivationQueue, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec, Checkpoint,
-    CommitteeCache, DepositData, Epoch, EthSpec, ExitCache, ForkName, ParticipationFlags,
-    PendingDeposit, ProgressiveBalancesCache, RelativeEpoch, Validator,
+    ActivationQueue, AttestingSet, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec,
+    Checkpoint, CommitteeCache, CountedParticipation, DepositData, Epoch, EthSpec, ExitCache,
+    ForkName, ParticipationFlags, PendingDeposit, ProgressiveBalancesCache, RelativeEpoch,
+    Validator, ValidatorCow, compute_deposit_pubkey,
     consts::altair::{
-        NUM_FLAG_INDICES, PARTICIPATION_FLAG_WEIGHTS, TIMELY_HEAD_FLAG_INDEX,
-        TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
+        NUM_FLAG_INDICES, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
     },
+    is_legacy_pubkey, xmss_deposit_pubkey,
 };
 
 pub struct SinglePassConfig {
@@ -36,6 +45,10 @@ pub struct SinglePassConfig {
     pub proposer_lookahead: bool,
     pub builder_pending_payments: bool,
     pub ptc_window: bool,
+    /// [New in Pq] `process_attesting_set_update`.
+    pub attesting_set_update: bool,
+    /// [New in Pq:EIP8205] `process_preregistration_expiry`.
+    pub preregistration_expiry: bool,
 }
 
 impl Default for SinglePassConfig {
@@ -57,6 +70,8 @@ impl SinglePassConfig {
             proposer_lookahead: true,
             builder_pending_payments: true,
             ptc_window: true,
+            attesting_set_update: true,
+            preregistration_expiry: true,
         }
     }
 
@@ -72,6 +87,8 @@ impl SinglePassConfig {
             proposer_lookahead: false,
             builder_pending_payments: false,
             ptc_window: false,
+            attesting_set_update: false,
+            preregistration_expiry: false,
         }
     }
 }
@@ -85,6 +102,68 @@ struct StateContext {
     total_active_balance: u64,
     churn_limit: u64,
     fork_name: ForkName,
+    /// [New in Pq] The validators of the attesting set of the next epoch, in the order of
+    /// their indices. `None` before Pq.
+    next_epoch_attesting_indices: Option<Vec<usize>>,
+    /// [New in Pq] What the flag rewards of the validators of the previous epoch's attesting
+    /// set are computed with. `None` before Pq.
+    previous_epoch_attesting: Option<PreviousEpochAttesting>,
+}
+
+/// [New in Pq] The values of the attesting set of the previous epoch that the flag rewards
+/// are computed with (the spec's `get_flag_index_deltas`).
+struct PreviousEpochAttesting {
+    /// The combined effective balance of the set, which the participating balance of a flag
+    /// is weighed against. At least `EFFECTIVE_BALANCE_INCREMENT`.
+    total_balance: u64,
+    /// The number of validators that the orbit was drawn from.
+    orbit_candidate_count: u64,
+    /// The number of validators of the orbit.
+    orbit_len: u64,
+}
+
+impl PreviousEpochAttesting {
+    fn new<E: EthSpec>(state: &BeaconState<E>, spec: &ChainSpec) -> Result<Self, Error> {
+        let attesting_set = state.get_attesting_set(state.previous_epoch())?;
+        let mut total_balance = 0u64;
+        for validator_index in attesting_set
+            .core()
+            .iter()
+            .chain(attesting_set.orbit().iter())
+        {
+            total_balance
+                .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
+        }
+        Ok(Self {
+            total_balance: max(total_balance, spec.effective_balance_increment),
+            orbit_candidate_count: attesting_set.orbit_candidate_count,
+            orbit_len: attesting_set.orbit().len() as u64,
+        })
+    }
+
+    /// Multiplies a flag reward or penalty of a validator of the orbit by the number of orbit
+    /// candidates for each validator of the orbit, rounding down.
+    fn scale_orbit_amount(&self, amount: u64) -> Result<u64, Error> {
+        Ok(amount
+            .safe_mul(self.orbit_candidate_count)?
+            .safe_div(self.orbit_len)?)
+    }
+}
+
+impl StateContext {
+    /// How the effective balance of `validator`, the validator at `validator_index`, counts
+    /// in the totals of the next epoch.
+    fn next_epoch_stake(&self, validator_index: usize, validator: &Validator) -> EpochStake {
+        let is_active = validator.is_active_at(self.next_epoch);
+        let is_attesting = match &self.next_epoch_attesting_indices {
+            None => is_active,
+            Some(attesting_indices) => attesting_indices.binary_search(&validator_index).is_ok(),
+        };
+        EpochStake {
+            is_attesting,
+            is_active,
+        }
+    }
 }
 
 struct RewardsAndPenaltiesContext {
@@ -111,6 +190,16 @@ struct PendingDepositsContext {
     new_validator_deposits: Vec<PendingDeposit>,
 }
 
+/// [New in Pq:EIP8530] A validator that a pending deposit of the epoch being processed
+/// creates, as the later deposits of the epoch find it.
+#[derive(Debug, Clone, Copy)]
+struct NewValidator {
+    /// The validator is exited at once: a BLS public key names it.
+    is_exited: bool,
+    /// The validator is withdrawable before the next epoch.
+    is_withdrawn: bool,
+}
+
 struct EffectiveBalancesContext {
     downward_threshold: u64,
     upward_threshold: u64,
@@ -125,6 +214,9 @@ pub struct ValidatorInfo {
     pub is_slashed: bool,
     pub is_active_current_epoch: bool,
     pub is_active_previous_epoch: bool,
+    /// [New in Pq] Whether the validator is in the orbit of the previous epoch, whose flag
+    /// rewards and penalties are multiplied. Always `false` before Pq.
+    pub is_orbit_previous_epoch: bool,
     // Used for determining rewards.
     pub previous_epoch_participation: ParticipationFlags,
     // Used for updating the progressive balances cache for next epoch.
@@ -174,6 +266,28 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     let finalized_checkpoint = state.finalized_checkpoint();
     let fork_name = state.fork_name_unchecked();
 
+    // [New in Pq] The validators that votes and rewards count at an epoch are those of its
+    // attesting set. A validator can be active outside of it.
+    let pq_enabled = fork_name.pq_enabled();
+    let attesting_sets = if pq_enabled {
+        Some((
+            state.get_attesting_set(previous_epoch)?.clone(),
+            state.get_attesting_set(current_epoch)?.clone(),
+        ))
+    } else {
+        None
+    };
+    let next_epoch_attesting_indices = if pq_enabled {
+        Some(state.get_attesting_set(next_epoch)?.validator_indices())
+    } else {
+        None
+    };
+    let previous_epoch_attesting = if pq_enabled {
+        Some(PreviousEpochAttesting::new(state, spec)?)
+    } else {
+        None
+    };
+
     let state_ctxt = &StateContext {
         current_epoch,
         next_epoch,
@@ -182,6 +296,8 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         total_active_balance,
         churn_limit,
         fork_name,
+        next_epoch_attesting_indices,
+        previous_epoch_attesting,
     };
 
     // Contexts that require immutable access to `state`.
@@ -259,8 +375,35 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             .next_cow()
             .ok_or(BeaconStateError::UnknownValidator(index))?;
 
-        let is_active_current_epoch = validator.is_active_at(current_epoch);
-        let is_active_previous_epoch = validator.is_active_at(previous_epoch);
+        // [Modified in Pq] The validators that attest at an epoch are those of its attesting
+        // set, and the totals of the epoch count the participation of those only.
+        let (
+            is_active_current_epoch,
+            is_active_previous_epoch,
+            is_orbit_previous_epoch,
+            counted_current_epoch_participation,
+        ) = match &attesting_sets {
+            Some((previous_attesting_set, current_attesting_set)) => {
+                let is_orbit_previous_epoch = previous_attesting_set.is_orbit(index as u64);
+                let counted_participation = current_attesting_set
+                    .counted_participation(index as u64, current_epoch_participation);
+                (
+                    current_attesting_set.contains(index as u64),
+                    is_orbit_previous_epoch || previous_attesting_set.is_core(index as u64),
+                    is_orbit_previous_epoch,
+                    counted_participation,
+                )
+            }
+            None => (
+                validator.is_active_at(current_epoch),
+                validator.is_active_at(previous_epoch),
+                false,
+                CountedParticipation {
+                    flags: current_epoch_participation,
+                    is_core: true,
+                },
+            ),
+        };
         let is_eligible = is_active_previous_epoch
             || (validator.slashed && previous_epoch.safe_add(1)? < validator.withdrawable_epoch);
 
@@ -278,6 +421,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             is_slashed: validator.slashed,
             is_active_current_epoch,
             is_active_previous_epoch,
+            is_orbit_previous_epoch,
             previous_epoch_participation,
             current_epoch_participation,
         };
@@ -351,7 +495,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     validator_info.index,
                     *balance,
                     &mut validator,
-                    validator_info.current_epoch_participation,
+                    counted_current_epoch_participation,
                     &mut next_epoch_cache,
                     progressive_balances,
                     effective_balances_ctxt,
@@ -395,6 +539,16 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         // Each item in the vec is a (pubkey, validator_index)
         let mut added_validators = Vec::new();
         for deposit in ctxt.new_validator_deposits {
+            if pq_enabled {
+                // [Modified in Pq:EIP8530] A deposit names its validator by an XMSS public
+                // key, no deposit signature is verified, and no validator with BLS withdrawal
+                // credentials is created.
+                if let Some(validator_index) = apply_pending_deposit_pq(state, &deposit, spec)? {
+                    added_validators.push((deposit.pubkey, validator_index));
+                }
+                continue;
+            }
+
             let deposit_data = DepositData {
                 pubkey: deposit.pubkey,
                 withdrawal_credentials: deposit.withdrawal_credentials,
@@ -444,7 +598,11 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     *validator_index,
                     balance,
                     &mut validator,
-                    validator_current_epoch_participation,
+                    counted_participation(
+                        attesting_sets.as_ref().map(|(_, current)| current),
+                        *validator_index,
+                        validator_current_epoch_participation,
+                    ),
                     &mut next_epoch_cache,
                     progressive_balances,
                     effective_balances_ctxt,
@@ -461,6 +619,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         process_pending_consolidations(
             state,
             &validators_in_consolidations,
+            attesting_sets.as_ref().map(|(_, current)| current),
             &mut next_epoch_cache,
             effective_balances_ctxt,
             conf.effective_balance_updates,
@@ -490,11 +649,22 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         process_proposer_lookahead(state, spec)?;
     }
 
+    // [New in Pq] The attesting set of the epoch after the next one, whose committees the PTC
+    // window reads.
+    if conf.attesting_set_update && pq_enabled {
+        process_attesting_set_update(state, spec)?;
+    }
+
     let lookahead_committee_cache = if conf.ptc_window && fork_name.gloas_enabled() {
         Some(process_ptc_window(state, spec)?)
     } else {
         None
     };
+
+    // [New in Pq:EIP8205]
+    if conf.preregistration_expiry && pq_enabled {
+        process_preregistration_expiry(state)?;
+    }
 
     Ok(SinglePassEpochResult {
         summary,
@@ -542,15 +712,6 @@ pub fn process_ptc_window<E: EthSpec>(
 ) -> Result<Arc<CommitteeCache>, Error> {
     let slots_per_epoch = E::slots_per_epoch() as usize;
 
-    // Convert Vector -> List to use tree-efficient pop_front.
-    let ptc_window = state.ptc_window()?.clone();
-    let mut window: List<_, E::PtcWindowLength> = List::from(ptc_window);
-
-    // Drop the oldest epoch from the front (reuses shared tree nodes).
-    window
-        .pop_front(slots_per_epoch)
-        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
-
     // Compute PTC for the new lookahead epoch
     let next_epoch = state
         .current_epoch()
@@ -561,11 +722,45 @@ pub fn process_ptc_window<E: EthSpec>(
     // Build a committee cache for the lookahead epoch (beyond the normal Next bound)
     let committee_cache = state.initialize_committee_cache_for_lookahead(next_epoch, spec)?;
 
+    let mut lookahead_ptcs = Vec::with_capacity(slots_per_epoch);
     for i in 0..slots_per_epoch {
         let slot = start_slot.safe_add(i as u64)?;
         let ptc = state.compute_ptc_with_cache(slot, &committee_cache, spec)?;
-        let ptc_u64: Vec<u64> = ptc.into_iter().map(|v| v as u64).collect();
-        let entry = ssz_types::FixedVector::new(ptc_u64)
+        lookahead_ptcs.push(ptc.into_iter().map(|v| v as u64).collect::<Vec<u64>>());
+    }
+
+    // The committees have `PTC_SIZE_PQ` members from Pq on, so the window has another type.
+    match state {
+        BeaconState::Pq(state) => {
+            state.ptc_window =
+                rotate_ptc_window::<E, _>(&state.ptc_window, slots_per_epoch, lookahead_ptcs)?;
+        }
+        _ => {
+            let ptc_window = state.ptc_window_gloas_mut()?;
+            *ptc_window = rotate_ptc_window::<E, _>(ptc_window, slots_per_epoch, lookahead_ptcs)?;
+        }
+    }
+
+    Ok(committee_cache)
+}
+
+/// Drop the oldest epoch of `ptc_window` and append `lookahead_ptcs`, the committees of the new
+/// lookahead epoch.
+fn rotate_ptc_window<E: EthSpec, N: Unsigned + Clone + Sync + Send + Debug + PartialEq>(
+    ptc_window: &Vector<FixedVector<u64, N>, E::PtcWindowLength>,
+    slots_per_epoch: usize,
+    lookahead_ptcs: Vec<Vec<u64>>,
+) -> Result<Vector<FixedVector<u64, N>, E::PtcWindowLength>, Error> {
+    // Convert Vector -> List to use tree-efficient pop_front.
+    let mut window: List<_, E::PtcWindowLength> = List::from(ptc_window.clone());
+
+    // Drop the oldest epoch from the front (reuses shared tree nodes).
+    window
+        .pop_front(slots_per_epoch)
+        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
+
+    for ptc in lookahead_ptcs {
+        let entry = FixedVector::new(ptc)
             .map_err(|e| Error::BeaconStateError(BeaconStateError::SszTypesError(e)))?;
         window
             .push(entry)
@@ -573,10 +768,8 @@ pub fn process_ptc_window<E: EthSpec>(
     }
 
     // Convert List back to Vector.
-    *state.ptc_window_mut()? = Vector::try_from(window)
-        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
-
-    Ok(committee_cache)
+    Vector::try_from(window)
+        .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))
 }
 
 /// Calculate the quorum threshold for builder payments based on total active balance.
@@ -678,13 +871,30 @@ fn process_single_reward_and_penalty(
 
     let mut delta = Delta::default();
     for flag_index in 0..NUM_FLAG_INDICES {
-        get_flag_index_delta(
-            &mut delta,
-            validator_info,
-            flag_index,
-            rewards_ctxt,
-            state_ctxt,
-        )?;
+        match &state_ctxt.previous_epoch_attesting {
+            // [New in Pq] The reward and the penalty of each flag are multiplied for a
+            // validator of the orbit.
+            Some(previous_epoch_attesting) if validator_info.is_orbit_previous_epoch => {
+                let mut flag_delta = Delta::default();
+                get_flag_index_delta(
+                    &mut flag_delta,
+                    validator_info,
+                    flag_index,
+                    rewards_ctxt,
+                    state_ctxt,
+                )?;
+                delta.reward(previous_epoch_attesting.scale_orbit_amount(flag_delta.rewards)?)?;
+                delta
+                    .penalize(previous_epoch_attesting.scale_orbit_amount(flag_delta.penalties)?)?;
+            }
+            _ => get_flag_index_delta(
+                &mut delta,
+                validator_info,
+                flag_index,
+                rewards_ctxt,
+                state_ctxt,
+            )?,
+        }
     }
     get_inactivity_penalty_delta(
         &mut delta,
@@ -711,7 +921,7 @@ fn get_flag_index_delta(
     state_ctxt: &StateContext,
 ) -> Result<(), Error> {
     let base_reward = validator_info.base_reward;
-    let weight = get_flag_weight(flag_index)?;
+    let weight = get_flag_weight(flag_index, state_ctxt.fork_name)?;
     let unslashed_participating_increments =
         rewards_ctxt.get_unslashed_participating_increments(flag_index)?;
 
@@ -734,9 +944,10 @@ fn get_flag_index_delta(
     Ok(())
 }
 
-/// Get the weight for a `flag_index` from the constant list of all weights.
-fn get_flag_weight(flag_index: usize) -> Result<u64, Error> {
-    PARTICIPATION_FLAG_WEIGHTS
+/// Get the weight for a `flag_index` from the constant list of all weights of the fork.
+fn get_flag_weight(flag_index: usize, fork_name: ForkName) -> Result<u64, Error> {
+    fork_name
+        .participation_flag_weights()
         .get(flag_index)
         .copied()
         .ok_or(Error::InvalidFlagIndex(flag_index))
@@ -778,9 +989,13 @@ impl RewardsAndPenaltiesContext {
                 .get_mut(flag_index)
                 .ok_or(Error::InvalidFlagIndex(flag_index))? = unslashed_participating_increments;
         }
-        let active_increments = state_ctxt
-            .total_active_balance
-            .safe_div(spec.effective_balance_increment)?;
+        // [Modified in Pq] The participating balance of the previous epoch is weighed against
+        // the stake of the attesting set of that epoch.
+        let active_balance = state_ctxt.previous_epoch_attesting.as_ref().map_or(
+            state_ctxt.total_active_balance,
+            |previous_epoch_attesting| previous_epoch_attesting.total_balance,
+        );
+        let active_increments = active_balance.safe_div(spec.effective_balance_increment)?;
 
         Ok(Self {
             unslashed_participating_increments_array,
@@ -798,7 +1013,7 @@ impl RewardsAndPenaltiesContext {
 
 #[allow(clippy::too_many_arguments)]
 fn process_single_registry_update(
-    validator: &mut Cow<Validator>,
+    validator: &mut ValidatorCow,
     validator_info: &ValidatorInfo,
     exit_cache: &mut ExitCache,
     activation_queues: Option<(&BTreeSet<usize>, &mut ActivationQueue)>,
@@ -832,7 +1047,7 @@ fn process_single_registry_update(
 }
 
 fn process_single_registry_update_pre_electra(
-    validator: &mut Cow<Validator>,
+    validator: &mut ValidatorCow,
     validator_info: &ValidatorInfo,
     exit_cache: &mut ExitCache,
     activation_queue: &BTreeSet<usize>,
@@ -868,7 +1083,7 @@ fn process_single_registry_update_pre_electra(
 }
 
 fn process_single_registry_update_post_electra(
-    validator: &mut Cow<Validator>,
+    validator: &mut ValidatorCow,
     exit_cache: &mut ExitCache,
     state_ctxt: &StateContext,
     earliest_exit_epoch: &mut Epoch,
@@ -905,7 +1120,7 @@ fn process_single_registry_update_post_electra(
 }
 
 fn initiate_validator_exit(
-    validator: &mut Cow<Validator>,
+    validator: &mut ValidatorCow,
     exit_cache: &mut ExitCache,
     state_ctxt: &StateContext,
     earliest_exit_epoch: Option<&mut Epoch>,
@@ -949,7 +1164,7 @@ fn initiate_validator_exit(
 }
 
 fn compute_exit_epoch_and_update_churn(
-    validator: &mut Cow<Validator>,
+    validator: &mut ValidatorCow,
     state_ctxt: &StateContext,
     earliest_exit_epoch_state: &mut Epoch,
     exit_balance_to_consume_state: &mut u64,
@@ -1103,12 +1318,19 @@ impl PendingDepositsContext {
 
         let pending_deposits = state.pending_deposits()?;
 
+        // [Modified in Pq:EIP8530] A deposit names its validator by an XMSS public key, and a
+        // validator that an earlier deposit of this epoch creates is known to the later ones.
+        // That matters for a validator that a BLS public key names: it is exited at once, so a
+        // second deposit for it is postponed.
+        let pq_enabled = state.fork_name_unchecked().pq_enabled();
+        let mut new_validators: HashMap<PublicKeyBytes, NewValidator> = HashMap::new();
+
         for deposit in pending_deposits.iter() {
             // Do not process deposit requests if pre-Fulu and the Eth1 bridge deposits are not yet applied.
             // Support for the former Eth1 bridge deposit mechanism was removed in Fulu.
             if !state.fork_name_unchecked().fulu_enabled()
                 && deposit.slot > spec.genesis_slot
-                && state.eth1_deposit_index() < state.deposit_requests_start_index()?
+                && state.eth1_deposit_index()? < state.deposit_requests_start_index()?
             {
                 break;
             }
@@ -1133,8 +1355,17 @@ impl PendingDepositsContext {
             // `true` both for the actual value & the default placeholder value (`FAR_FUTURE_EPOCH`).
             let mut is_validator_exited = false;
             let mut is_validator_withdrawn = false;
-            let opt_validator_index = state.pubkey_cache().get(&deposit.pubkey);
-            if let Some(validator_index) = opt_validator_index {
+            let validator_pubkey = if pq_enabled {
+                xmss_deposit_pubkey(&compute_deposit_pubkey(&deposit.pubkey))
+            } else {
+                deposit.pubkey
+            };
+            let opt_validator_index = state.pubkey_cache().get(&validator_pubkey);
+            let opt_new_validator = new_validators.get(&validator_pubkey).copied();
+            if let Some(new_validator) = opt_new_validator {
+                is_validator_exited = new_validator.is_exited;
+                is_validator_withdrawn = new_validator.is_withdrawn;
+            } else if let Some(validator_index) = opt_validator_index {
                 let validator = state.get_validator(validator_index)?;
                 let already_exited = validator.exit_epoch < spec.far_future_epoch;
                 // In the spec process_registry_updates is called before process_pending_deposits
@@ -1155,13 +1386,18 @@ impl PendingDepositsContext {
             if is_validator_withdrawn {
                 // Deposited balance will never become active. Queue a balance increase but do not
                 // consume churn. Validator index must be known if the validator is known to be
-                // withdrawn (see calculation of `is_validator_withdrawn` above).
-                let validator_index =
-                    opt_validator_index.ok_or(Error::PendingDepositsLogicError)?;
-                validator_deposits_to_process
-                    .entry(validator_index)
-                    .or_insert(0)
-                    .safe_add_assign(deposit.amount)?;
+                // withdrawn (see calculation of `is_validator_withdrawn` above), unless an
+                // earlier deposit of this epoch creates the validator.
+                if opt_new_validator.is_some() {
+                    new_validator_deposits.push(deposit.clone());
+                } else {
+                    let validator_index =
+                        opt_validator_index.ok_or(Error::PendingDepositsLogicError)?;
+                    validator_deposits_to_process
+                        .entry(validator_index)
+                        .or_insert(0)
+                        .safe_add_assign(deposit.amount)?;
+                }
             } else if is_validator_exited {
                 // Validator is exiting, postpone the deposit until after withdrawable epoch
                 deposits_to_postpone.push(deposit.clone());
@@ -1175,7 +1411,7 @@ impl PendingDepositsContext {
                 processed_amount.safe_add_assign(deposit.amount)?;
 
                 // Deposit fits in the churn, process it. Increase balance and consume churn.
-                if let Some(validator_index) = state.pubkey_cache().get(&deposit.pubkey) {
+                if let Some(validator_index) = opt_validator_index {
                     validator_deposits_to_process
                         .entry(validator_index)
                         .or_insert(0)
@@ -1183,6 +1419,26 @@ impl PendingDepositsContext {
                 } else {
                     // The `PendingDeposit` is for a new validator
                     new_validator_deposits.push(deposit.clone());
+
+                    // [New in Pq:EIP8530] The first deposit for an XMSS key creates its
+                    // validator, unless it has BLS withdrawal credentials.
+                    if pq_enabled
+                        && opt_new_validator.is_none()
+                        && deposit.withdrawal_credentials.as_slice().first()
+                            != Some(&spec.bls_withdrawal_prefix_byte)
+                    {
+                        let is_exited = is_legacy_pubkey(&deposit.pubkey);
+                        let is_withdrawn = is_exited
+                            && current_epoch.safe_add(spec.min_validator_withdrawability_delay)?
+                                < next_epoch;
+                        new_validators.insert(
+                            validator_pubkey,
+                            NewValidator {
+                                is_exited,
+                                is_withdrawn,
+                            },
+                        );
+                    }
                 }
             }
 
@@ -1250,9 +1506,11 @@ fn get_validators_in_consolidations<E: EthSpec>(state: &BeaconState<E>) -> BTree
 /// the effective balances for affected validators.
 ///
 /// This is safe because processing consolidations does not depend on the `effective_balance`.
+#[allow(clippy::too_many_arguments)]
 fn process_pending_consolidations<E: EthSpec>(
     state: &mut BeaconState<E>,
     validators_in_consolidations: &BTreeSet<usize>,
+    current_attesting_set: Option<&AttestingSet<E>>,
     next_epoch_cache: &mut PreEpochCache,
     effective_balances_ctxt: &EffectiveBalancesContext,
     perform_effective_balance_updates: bool,
@@ -1318,7 +1576,11 @@ fn process_pending_consolidations<E: EthSpec>(
             validator_index,
             balance,
             &mut validator,
-            validator_current_epoch_participation,
+            counted_participation(
+                current_attesting_set,
+                validator_index,
+                validator_current_epoch_participation,
+            ),
             next_epoch_cache,
             progressive_balances,
             effective_balances_ctxt,
@@ -1351,29 +1613,49 @@ impl EffectiveBalancesContext {
 /// `PreEpochCache` we must register _some_ effective balance for them immediately.
 fn process_single_dummy_effective_balance_update(
     validator_index: usize,
-    validator: &Cow<Validator>,
+    validator: &ValidatorCow,
     next_epoch_cache: &mut PreEpochCache,
     state_ctxt: &StateContext,
 ) -> Result<(), Error> {
     // Populate the effective balance cache with the current effective balance. This will be
     // overriden when `process_single_effective_balance_update` is called.
-    let is_active_next_epoch = validator.is_active_at(state_ctxt.next_epoch);
+    let next_epoch_stake = state_ctxt.next_epoch_stake(validator_index, validator);
     let temporary_effective_balance = validator.effective_balance;
     next_epoch_cache.update_effective_balance(
         validator_index,
         temporary_effective_balance,
-        is_active_next_epoch,
+        next_epoch_stake,
     )?;
     Ok(())
 }
 
+/// The participation `flags` of the validator at `validator_index` at the current epoch, as
+/// the progressive balances count them: those of a validator of `current_attesting_set` from
+/// Pq on, those of any validator before (`None`).
+fn counted_participation<E: EthSpec>(
+    current_attesting_set: Option<&AttestingSet<E>>,
+    validator_index: usize,
+    flags: ParticipationFlags,
+) -> CountedParticipation {
+    match current_attesting_set {
+        Some(attesting_set) => attesting_set.counted_participation(validator_index as u64, flags),
+        None => CountedParticipation {
+            flags,
+            is_core: true,
+        },
+    }
+}
+
 /// This function abstracts over phase0 and Electra effective balance processing.
+///
+/// `validator_current_epoch_participation` is the participation of the validator that the
+/// progressive balances of the current epoch count.
 #[allow(clippy::too_many_arguments)]
 fn process_single_effective_balance_update(
     validator_index: usize,
     balance: u64,
-    validator: &mut Cow<Validator>,
-    validator_current_epoch_participation: ParticipationFlags,
+    validator: &mut ValidatorCow,
+    validator_current_epoch_participation: CountedParticipation,
     next_epoch_cache: &mut PreEpochCache,
     progressive_balances: &mut ProgressiveBalancesCache,
     eb_ctxt: &EffectiveBalancesContext,
@@ -1400,7 +1682,7 @@ fn process_single_effective_balance_update(
         validator.effective_balance
     };
 
-    let is_active_next_epoch = validator.is_active_at(state_ctxt.next_epoch);
+    let next_epoch_stake = state_ctxt.next_epoch_stake(validator_index, validator);
 
     if new_effective_balance != old_effective_balance {
         validator.make_mut()?.effective_balance = new_effective_balance;
@@ -1419,7 +1701,7 @@ fn process_single_effective_balance_update(
     next_epoch_cache.update_effective_balance(
         validator_index,
         new_effective_balance,
-        is_active_next_epoch,
+        next_epoch_stake,
     )?;
 
     Ok(())

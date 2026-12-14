@@ -44,6 +44,7 @@ fn operations_exit() {
 #[test]
 fn operations_proposer_slashing() {
     OperationsHandler::<Spec, ProposerSlashing>::default().run();
+    OperationsHandler::<Spec, ProposerSlashingPq>::default().run();
 }
 
 #[test]
@@ -84,6 +85,12 @@ fn operations_execution_payload_envelope() {
 #[test]
 fn operations_execution_payload_bid() {
     OperationsHandler::<Spec, ExecutionPayloadBidBlock<_>>::default().run();
+    OperationsHandler::<Spec, ExecutionPayloadBidBlockPq<_>>::default().run();
+}
+
+#[test]
+fn operations_randao() {
+    OperationsHandler::<Spec, RandaoBodyPq<_>>::default().run();
 }
 
 #[test]
@@ -113,6 +120,26 @@ fn operations_deposit_requests() {
 }
 
 #[test]
+fn operations_deposit_requests_pq() {
+    OperationsHandler::<Spec, DepositRequestPq>::default().run();
+}
+
+#[test]
+fn operations_validator_preregistration_requests() {
+    OperationsHandler::<Spec, ValidatorPreregistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_builder_preregistration_requests() {
+    OperationsHandler::<Spec, BuilderPreregistrationRequest>::default().run();
+}
+
+#[test]
+fn operations_voluntary_exit_requests() {
+    OperationsHandler::<Spec, VoluntaryExitRequest>::default().run();
+}
+
+#[test]
 fn operations_consolidations() {
     OperationsHandler::<Spec, ConsolidationRequest>::default().run();
 }
@@ -121,6 +148,11 @@ fn operations_consolidations() {
 #[cfg(not(feature = "fake_crypto"))]
 fn operations_builder_deposit_requests() {
     OperationsHandler::<Spec, BuilderDepositRequest>::default().run();
+}
+
+#[test]
+fn operations_builder_deposit_requests_pq() {
+    OperationsHandler::<Spec, BuilderDepositRequestPq>::default().run();
 }
 
 #[test]
@@ -257,10 +289,10 @@ mod ssz_static {
     use types::state::HistoricalSummary;
     use types::{
         AttesterSlashingBase, AttesterSlashingElectra, Builder, BuilderPendingPayment,
-        BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadEnvelope,
+        BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
         IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
         PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadEnvelope, WithdrawalRequest, *,
+        PendingPartialWithdrawal, SignedExecutionPayloadBid, WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -286,42 +318,61 @@ mod ssz_static {
     fn pending_attestation() {
         SszStaticHandler::<PendingAttestation<Spec>, Spec>::base_only().run();
     }
-    ssz_static_test!(proposer_slashing, ProposerSlashing);
+    // From Pq on, block headers carry an XMSS signature.
+    #[test]
+    fn proposer_slashing() {
+        SszStaticHandler::<ProposerSlashing, Spec>::pre_pq().run();
+        SszStaticHandler::<ProposerSlashingPq, Spec>::pq_only().run();
+    }
     ssz_static_test!(
         signed_beacon_block,
         SszStaticWithSpecHandler,
         SignedBeaconBlock<_>
     );
-    ssz_static_test!(signed_beacon_block_header, SignedBeaconBlockHeader);
+    #[test]
+    fn signed_beacon_block_header() {
+        SszStaticHandler::<SignedBeaconBlockHeader, Spec>::pre_pq().run();
+        SszStaticHandler::<SignedBeaconBlockHeaderPq, Spec>::pq_only().run();
+    }
     ssz_static_test!(signed_voluntary_exit, SignedVoluntaryExit);
     ssz_static_test!(signing_data, SigningData);
-    ssz_static_test!(validator, Validator);
+    // The validator container of Pq has an XMSS public key and a VRF root.
+    #[test]
+    fn validator() {
+        SszStaticHandler::<Validator, Spec>::pre_pq().run();
+        SszStaticHandler::<ValidatorPq, Spec>::pq_only().run();
+    }
     ssz_static_test!(voluntary_exit, VoluntaryExit);
 
+    // From Pq on, attestations carry the XMSS signatures of their attesters.
     #[test]
     fn attestation() {
         SszStaticHandler::<AttestationBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<AttestationElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<AttestationGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<AttestationGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<AttestationPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
     fn single_attestation() {
-        SszStaticHandler::<SingleAttestation, Spec>::electra_and_later().run();
+        SszStaticHandler::<SingleAttestation, Spec>::electra_through_heze().run();
+        SszStaticHandler::<SingleAttestationPq, Spec>::pq_only().run();
     }
 
     #[test]
     fn attester_slashing() {
         SszStaticHandler::<AttesterSlashingBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<AttesterSlashingElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<AttesterSlashingGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<AttesterSlashingGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<AttesterSlashingPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
     fn indexed_attestation() {
         SszStaticHandler::<IndexedAttestationBase<Spec>, Spec>::pre_electra().run();
         SszStaticHandler::<IndexedAttestationElectra<Spec>, Spec>::electra_through_fulu().run();
-        SszStaticHandler::<IndexedAttestationGloas<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<IndexedAttestationGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<IndexedAttestationPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
@@ -351,6 +402,7 @@ mod ssz_static {
         SszStaticHandler::<BeaconBlockBodyFulu<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<BeaconBlockBodyGloas<Spec>, Spec>::gloas_only().run();
         SszStaticHandler::<BeaconBlockBodyHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<BeaconBlockBodyPq<Spec>, Spec>::pq_only().run();
     }
 
     // Altair and later
@@ -368,6 +420,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientBootstrapDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientBootstrapElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientBootstrapFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientBootstrapGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientHeader has no internal indicator of which fork it is for, so we test it separately.
@@ -381,6 +434,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientHeaderDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientHeaderElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientHeaderFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientHeaderGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientOptimisticUpdate has no internal indicator of which fork it is for, so we test it separately.
@@ -392,6 +446,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientOptimisticUpdateDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientOptimisticUpdateElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientOptimisticUpdateFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientOptimisticUpdateGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientFinalityUpdate has no internal indicator of which fork it is for, so we test it separately.
@@ -403,6 +458,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientFinalityUpdateDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientFinalityUpdateElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientFinalityUpdateFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientFinalityUpdateGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientUpdate has no internal indicator of which fork it is for, so we test it separately.
@@ -414,6 +470,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientUpdateDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientUpdateElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientUpdateFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientUpdateGloas<Spec>, Spec>::gloas_only().run();
     }
 
     #[test]
@@ -469,14 +526,13 @@ mod ssz_static {
 
     #[test]
     fn execution_payload_bid() {
-        SszStaticHandler::<ExecutionPayloadBidGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<ExecutionPayloadBidHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<ExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
     }
 
     #[test]
     fn signed_execution_payload_bid() {
-        SszStaticHandler::<SignedExecutionPayloadBidGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<SignedExecutionPayloadBidHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<SignedExecutionPayloadBidPq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
@@ -558,12 +614,14 @@ mod ssz_static {
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<ExecutionRequestsElectra<Spec>, Spec>::fulu_only().run();
         SszStaticHandler::<ExecutionRequestsGloas<Spec>, Spec>::gloas_only().run();
+        SszStaticHandler::<ExecutionRequestsPq<Spec>, Spec>::pq_only().run();
     }
 
     // Gloas and later
     #[test]
     fn builder() {
-        SszStaticHandler::<Builder, Spec>::gloas_and_later().run();
+        SszStaticHandler::<Builder, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<BuilderPq, Spec>::pq_only().run();
     }
 
     #[test]
@@ -598,7 +656,8 @@ mod ssz_static {
 
     #[test]
     fn payload_attestation_message() {
-        SszStaticHandler::<PayloadAttestationMessage, Spec>::gloas_and_later().run();
+        SszStaticHandler::<PayloadAttestationMessage, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<PayloadAttestationMessagePq, Spec>::pq_only().run();
     }
 
     #[test]
@@ -606,14 +665,19 @@ mod ssz_static {
         SszStaticHandler::<IndexedPayloadAttestation<Spec>, Spec>::gloas_and_later().run();
     }
 
+    // From Pq on, the envelope carries the Pq execution requests.
     #[test]
     fn execution_payload_envelope() {
-        SszStaticHandler::<ExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<ExecutionPayloadEnvelopePq<Spec>, Spec>::pq_only().run();
     }
 
+    // From Pq on, the envelope carries an XMSS signature.
     #[test]
     fn signed_execution_payload_envelope() {
-        SszStaticHandler::<SignedExecutionPayloadEnvelope<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_through_heze()
+            .run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopePq<Spec>, Spec>::pq_only().run();
     }
 
     #[test]
@@ -623,7 +687,49 @@ mod ssz_static {
 
     #[test]
     fn signed_proposer_preferences() {
-        SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedProposerPreferences, Spec>::gloas_through_heze().run();
+        SszStaticHandler::<SignedProposerPreferencesPq, Spec>::pq_only().run();
+    }
+
+    // New in Pq, with the EIP-8483 registration requests of Heze.
+    #[test]
+    fn attesting_set() {
+        SszStaticHandler::<AttestingSet<Spec>, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_pq_registration_request() {
+        SszStaticHandler::<ValidatorPqRegistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_pq_registration_request() {
+        SszStaticHandler::<BuilderPqRegistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_preregistration() {
+        SszStaticHandler::<ValidatorPreregistration, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn validator_preregistration_request() {
+        SszStaticHandler::<ValidatorPreregistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_preregistration() {
+        SszStaticHandler::<BuilderPreregistration, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn builder_preregistration_request() {
+        SszStaticHandler::<BuilderPreregistrationRequest, Spec>::pq_only().run();
+    }
+
+    #[test]
+    fn voluntary_exit_request() {
+        SszStaticHandler::<VoluntaryExitRequest, Spec>::pq_only().run();
     }
 }
 
@@ -728,6 +834,16 @@ fn epoch_processing_ptc_window() {
 #[test]
 fn epoch_processing_builder_pending_payments() {
     EpochProcessingHandler::<Spec, BuilderPendingPayments>::default().run();
+}
+
+#[test]
+fn epoch_processing_attesting_set_update() {
+    EpochProcessingHandler::<Spec, AttestingSetUpdate>::default().run();
+}
+
+#[test]
+fn epoch_processing_preregistration_expiry() {
+    EpochProcessingHandler::<Spec, PreregistrationExpiry>::default().run();
 }
 
 #[test]
@@ -850,6 +966,13 @@ fn fork_choice_should_apply_proposer_boost() {
 
 #[test]
 #[cfg(feature = "spec-minimal")]
+fn fork_choice_payload_boost() {
+    ForkChoiceHandler::<Spec>::new("payload_boost").run();
+    // There is no mainnet variant for this test.
+}
+
+#[test]
+#[cfg(feature = "spec-minimal")]
 fn fork_choice_filter_node_tree_variants() {
     ForkChoiceHandler::<Spec>::new("filter_node_tree_variants").run();
     // There is no mainnet variant for this test.
@@ -960,31 +1083,71 @@ fn gossip_attester_slashing() {
 
 #[test]
 fn gossip_voluntary_exit() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_voluntary_exit").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_voluntary_exit").run();
 }
 
 #[test]
 fn gossip_beacon_attestation() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_beacon_attestation").run();
+    GossipValidationHandler::<Spec>::latest_stable_gloas_and_pq("gossip_beacon_attestation").run();
 }
 
 #[test]
 fn gossip_beacon_aggregate_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_beacon_aggregate_and_proof").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_aggregate_and_proof")
+        .run();
 }
 
 #[test]
 fn gossip_bls_to_execution_change() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_bls_to_execution_change").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_bls_to_execution_change")
+        .run();
 }
 
 #[test]
 fn gossip_sync_committee_message() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_sync_committee_message").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_sync_committee_message").run();
 }
 
 #[test]
 fn gossip_sync_committee_contribution_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_sync_committee_contribution_and_proof")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas(
+        "gossip_sync_committee_contribution_and_proof",
+    )
+    .run();
+}
+
+#[test]
+fn gossip_data_column_sidecar() {
+    GossipValidationHandler::<Spec>::latest_stable_gloas_and_pq("gossip_data_column_sidecar").run();
+}
+
+#[test]
+fn gossip_partial_data_column_sidecar() {
+    GossipValidationHandler::<Spec>::latest_stable_gloas_and_pq(
+        "gossip_partial_data_column_sidecar",
+    )
+    .run();
+}
+
+// Builder bids are decoded and ignored on gossip at Pq: their verification does not exist yet.
+#[test]
+fn gossip_execution_payload_bid() {
+    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_bid").run();
+}
+
+#[test]
+fn gossip_execution_payload_envelope() {
+    GossipValidationHandler::<Spec>::gloas_and_pq("gossip_execution_payload_envelope").run();
+}
+
+#[test]
+fn gossip_payload_attestation_message() {
+    GossipValidationHandler::<Spec>::gloas_and_pq("gossip_payload_attestation_message").run();
+}
+
+// Proposer preferences are decoded and ignored on gossip at Pq: their verification does not exist
+// yet.
+#[test]
+fn gossip_proposer_preferences() {
+    GossipValidationHandler::<Spec>::gloas_only("gossip_proposer_preferences").run();
 }

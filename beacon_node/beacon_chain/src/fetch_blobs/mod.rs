@@ -41,8 +41,8 @@ use types::data::{
     PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
 };
 use types::{
-    AbstractExecPayload, BeaconStateError, EthSpec, Hash256, KzgCommitment, ListRef,
-    SignedBeaconBlock, SignedExecutionPayloadBid, Slot, VersionedHash,
+    AbstractExecPayload, BeaconStateError, EthSpec, ExecutionPayloadBid, Hash256, KzgCommitment,
+    ListRef, SignedBeaconBlock, Slot, VersionedHash,
 };
 
 /// The source of the KZG commitments for a block's partial data columns.
@@ -54,7 +54,7 @@ use types::{
 #[derive(Debug, Clone)]
 pub enum PartialHeaderOrBid<E: EthSpec> {
     PartialHeader(Arc<PartialDataColumnHeader<E>>),
-    Bid(Arc<SignedExecutionPayloadBid<E>>),
+    Bid(Arc<ExecutionPayloadBid<E>>),
 }
 
 impl<E: EthSpec> PartialHeaderOrBid<E> {
@@ -64,10 +64,8 @@ impl<E: EthSpec> PartialHeaderOrBid<E> {
     pub fn try_from_block<P: AbstractExecPayload<E>>(
         block: &SignedBeaconBlock<E, P>,
     ) -> Option<Self> {
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
-            Some(PartialHeaderOrBid::Bid(Arc::new(
-                bid.clone_as_signed_execution_payload_bid(),
-            )))
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
+            Some(PartialHeaderOrBid::Bid(Arc::new(bid.clone())))
         } else {
             PartialDataColumnHeader::try_from(block)
                 .ok()
@@ -78,16 +76,14 @@ impl<E: EthSpec> PartialHeaderOrBid<E> {
     pub fn kzg_commitments(&self) -> ListRef<'_, KzgCommitment, E::MaxBlobCommitmentsPerBlock> {
         match self {
             PartialHeaderOrBid::PartialHeader(header) => ListRef::Basic(&header.kzg_commitments),
-            PartialHeaderOrBid::Bid(bid) => {
-                ListRef::Progressive(bid.message().blob_kzg_commitments())
-            }
+            PartialHeaderOrBid::Bid(bid) => ListRef::Progressive(&bid.blob_kzg_commitments),
         }
     }
 
     pub fn slot(&self) -> Slot {
         match self {
             PartialHeaderOrBid::PartialHeader(header) => header.slot(),
-            PartialHeaderOrBid::Bid(bid) => bid.slot(),
+            PartialHeaderOrBid::Bid(bid) => bid.slot,
         }
     }
 }
@@ -269,10 +265,10 @@ async fn fetch_and_process_blobs_v2_or_v3<T: BeaconChainTypes>(
         }
     }
 
-    if chain_adapter.fork_choice_contains_block(&block_root) {
-        // Avoid computing columns if the block has already been imported.
+    if chain_adapter.is_block_data_imported(block_root) {
+        // Avoid computing columns if they have already been imported.
         debug!(
-            info = "block has already been imported",
+            info = "columns have already been imported",
             "Ignoring EL blobs response"
         );
         return Ok(None);
@@ -482,9 +478,9 @@ async fn fetch_and_process_blobs_v4<T: BeaconChainTypes>(
         inc_counter(&metrics::BEACON_ENGINE_GET_BLOBS_V4_PARTIAL_RESPONSES_TOTAL);
     }
 
-    if chain_adapter.fork_choice_contains_block(&block_root) {
+    if chain_adapter.is_block_data_imported(block_root) {
         debug!(
-            info = "block has already been imported",
+            info = "columns have already been imported",
             "Ignoring EL blobs response"
         );
         return Ok(None);
@@ -635,9 +631,7 @@ async fn build_partial_columns_from_v4_response<T: BeaconChainTypes>(
             header.signed_block_header.message.proposer_index,
             header.slot(),
         ),
-        PartialHeaderOrBid::Bid(bid) => {
-            ObservationKey::new_block_root_key(block_root, bid.message().slot())
-        }
+        PartialHeaderOrBid::Bid(bid) => ObservationKey::new_block_root_key(block_root, bid.slot),
     };
     if let Some(observed_columns) =
         chain_adapter.data_column_known_for_observation_key(observation_key)
@@ -713,7 +707,7 @@ async fn compute_custody_columns_to_import<T: BeaconChainTypes>(
                         header.slot(),
                     ),
                     PartialHeaderOrBid::Bid(bid) => {
-                        ObservationKey::new_block_root_key(block_root, bid.slot())
+                        ObservationKey::new_block_root_key(block_root, bid.slot)
                     }
                 };
 

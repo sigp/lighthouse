@@ -1,5 +1,6 @@
 use crate::PeerId;
 use crate::rpc::config::InboundRateLimiterConfig;
+use crate::rpc::handler::RESP_TIMEOUT;
 use crate::rpc::rate_limiter::{RPCRateLimiter, RateLimitedErr, RateLimiterItem};
 use crate::rpc::{InboundRequestId, MAX_CONCURRENT_REQUESTS, Protocol, RequestType};
 use futures::FutureExt;
@@ -15,9 +16,9 @@ use types::{EthSpec, ForkContext};
 
 /// The maximum time the execution of a request may be delayed to comply with the rate limit
 /// quota. Requests that cannot be executed within this deadline are rejected with a rate limited
-/// error instead, since the requester will likely have given up on the request by then.
-/// This matches [`lighthouse_network::rpc::protocol::REQUEST_TIMEOUT`].
-const MAX_REQUEST_DELAY: Duration = Duration::from_secs(15);
+/// error instead, since the connection handler times out the inbound substream after
+/// [`RESP_TIMEOUT`] and the requester will likely have given up on the request by then.
+const MAX_REQUEST_DELAY: Duration = RESP_TIMEOUT;
 
 /// A request that was rate limited or waiting on other rate limited requests for the same peer
 /// and protocol.
@@ -352,20 +353,18 @@ mod tests {
     use crate::rpc::rate_limiter::Quota;
     use logging::create_test_tracing_subscriber;
     use std::num::NonZeroU64;
-    use types::{Epoch, Hash256, MainnetEthSpec, Slot};
+    use types::{Epoch, Hash256, Slot, Spec};
 
-    fn limiter(config: RateLimiterConfig) -> InboundRateLimiter<MainnetEthSpec> {
+    fn limiter(config: RateLimiterConfig) -> InboundRateLimiter<Spec> {
         limiter_with_optional_config(Some(config))
     }
 
-    fn limiter_with_optional_config(
-        config: Option<RateLimiterConfig>,
-    ) -> InboundRateLimiter<MainnetEthSpec> {
+    fn limiter_with_optional_config(config: Option<RateLimiterConfig>) -> InboundRateLimiter<Spec> {
         create_test_tracing_subscriber();
-        let fork_context = Arc::new(ForkContext::new::<MainnetEthSpec>(
+        let fork_context = Arc::new(ForkContext::new::<Spec>(
             Slot::new(0),
             Hash256::ZERO,
-            &MainnetEthSpec::default_spec(),
+            &Spec::default_spec(),
         ));
         InboundRateLimiter::new(config.map(InboundRateLimiterConfig), fork_context).unwrap()
     }
@@ -374,7 +373,7 @@ mod tests {
         InboundRequestId::new_unchecked(0, id)
     }
 
-    fn status_request() -> RequestType<MainnetEthSpec> {
+    fn status_request() -> RequestType<Spec> {
         RequestType::Status(StatusMessage::V1(StatusMessageV1 {
             fork_digest: [0; 4],
             finalized_root: Hash256::ZERO,

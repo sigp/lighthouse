@@ -27,7 +27,7 @@ pub use chain_spec::{
 };
 pub use config_and_preset::{
     ConfigAndPreset, ConfigAndPresetDeneb, ConfigAndPresetElectra, ConfigAndPresetFulu,
-    ConfigAndPresetGloas, ConfigAndPresetHeze, get_extra_fields,
+    ConfigAndPresetGloas, ConfigAndPresetHeze, ConfigAndPresetPq, get_extra_fields,
 };
 pub use enr_fork_id::EnrForkId;
 pub use eth_spec::{EthSpec, EthSpecId, GNOSIS, GnosisEthSpec, MainnetEthSpec, MinimalEthSpec};
@@ -37,7 +37,7 @@ pub use list_ref::ListRef;
 pub use non_zero_usize::new_non_zero_usize;
 pub use preset::{
     AltairPreset, BasePreset, BellatrixPreset, CapellaPreset, DenebPreset, ElectraPreset,
-    FuluPreset, GloasPreset, HezePreset,
+    FuluPreset, GloasPreset, HezePreset, PqPreset,
 };
 pub use relative_epoch::{Error as RelativeEpochError, RelativeEpoch};
 pub use signing_data::{SignedRoot, SigningData};
@@ -51,6 +51,8 @@ pub(crate) use chain_spec::{
 };
 
 pub type Hash256 = alloy_primitives::B256;
+/// A vector of 36 bytes (the spec's `Bytes36`), the size of the nodes of a VRF tree.
+pub type Bytes36 = alloy_primitives::FixedBytes<36>;
 pub type Uint256 = alloy_primitives::U256;
 pub type Hash64 = alloy_primitives::B64;
 pub type Address = alloy_primitives::Address;

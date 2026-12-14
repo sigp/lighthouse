@@ -347,17 +347,23 @@ async fn produces_attestations() {
                 Attestation::Gloas(att) => {
                     (att.aggregation_bits.len(), att.aggregation_bits.is_zero())
                 }
+                Attestation::Pq(att) => {
+                    (att.aggregation_bits.len(), att.aggregation_bits.is_zero())
+                }
             };
             assert_eq!(aggregation_bits_len, committee_len, "bad committee len");
             assert!(aggregation_bits_zero, "some committee bits are set");
 
             let data = attestation.data();
 
-            assert_eq!(
-                attestation.signature(),
-                &AggregateSignature::infinity(),
-                "bad signature"
-            );
+            match &attestation {
+                Attestation::Pq(att) => assert!(att.signature.is_empty(), "bad signature"),
+                _ => assert_eq!(
+                    attestation.signature().unwrap(),
+                    &AggregateSignature::infinity(),
+                    "bad signature"
+                ),
+            }
             if harness
                 .spec
                 .fork_name_at_slot::<Spec>(data.slot)

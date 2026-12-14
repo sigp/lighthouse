@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::marker::PhantomData;
 use types::{
     AttesterSlashing, BeaconState, ChainSpec, Epoch, EthSpec, ForkName, ProposerSlashing,
-    SignedBlsToExecutionChange, SignedVoluntaryExit, Slot,
+    ProposerSlashingPq, SignedBlsToExecutionChange, SignedVoluntaryExit, Slot,
 };
 
 /// Number of validator indices to store on the stack in `observed_validators`.
@@ -53,6 +53,12 @@ impl<E: EthSpec> ObservableOperation<E> for SignedVoluntaryExit {
 }
 
 impl<E: EthSpec> ObservableOperation<E> for ProposerSlashing {
+    fn observed_validators(&self) -> SmallVec<[u64; SMALL_VEC_SIZE]> {
+        smallvec![self.signed_header_1.message.proposer_index]
+    }
+}
+
+impl<E: EthSpec> ObservableOperation<E> for ProposerSlashingPq {
     fn observed_validators(&self) -> SmallVec<[u64; SMALL_VEC_SIZE]> {
         smallvec![self.signed_header_1.message.proposer_index]
     }

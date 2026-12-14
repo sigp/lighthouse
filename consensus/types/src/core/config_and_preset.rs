@@ -6,14 +6,14 @@ use superstruct::superstruct;
 
 use crate::core::{
     AltairPreset, BasePreset, BellatrixPreset, CapellaPreset, ChainSpec, Config, DenebPreset,
-    ElectraPreset, EthSpec, FuluPreset, GloasPreset, HezePreset, consts,
+    ElectraPreset, EthSpec, FuluPreset, GloasPreset, HezePreset, PqPreset, consts,
 };
 
 /// Fusion of a runtime-config with the compile-time preset values.
 ///
 /// Mostly useful for the API.
 #[superstruct(
-    variants(Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Deneb, Electra, Fulu, Gloas, Heze, Pq),
     variant_attributes(derive(Serialize, Deserialize, Debug, PartialEq, Clone))
 )]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -32,18 +32,21 @@ pub struct ConfigAndPreset {
     pub capella_preset: CapellaPreset,
     #[serde(flatten)]
     pub deneb_preset: DenebPreset,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Pq))]
     #[serde(flatten)]
     pub electra_preset: ElectraPreset,
-    #[superstruct(only(Fulu, Gloas, Heze))]
+    #[superstruct(only(Fulu, Gloas, Heze, Pq))]
     #[serde(flatten)]
     pub fulu_preset: FuluPreset,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Pq))]
     #[serde(flatten)]
     pub gloas_preset: GloasPreset,
-    #[superstruct(only(Heze))]
+    #[superstruct(only(Heze, Pq))]
     #[serde(flatten)]
     pub heze_preset: HezePreset,
+    #[superstruct(only(Pq))]
+    #[serde(flatten)]
+    pub pq_preset: PqPreset,
     /// The `extra_fields` map allows us to gracefully decode fields intended for future hard forks.
     #[serde(flatten)]
     pub extra_fields: HashMap<String, Value>,
@@ -64,7 +67,28 @@ impl ConfigAndPreset {
             config.gas_limit_schedule.set_skip_serializing();
         }
 
-        if spec.is_heze_scheduled() {
+        if spec.is_pq_scheduled() {
+            let electra_preset = ElectraPreset::from_chain_spec::<E>(spec);
+            let fulu_preset = FuluPreset::from_chain_spec::<E>(spec);
+            let gloas_preset = GloasPreset::from_chain_spec::<E>(spec);
+            let heze_preset = HezePreset::from_chain_spec::<E>(spec);
+            let pq_preset = PqPreset::from_chain_spec::<E>(spec);
+
+            ConfigAndPreset::Pq(ConfigAndPresetPq {
+                config,
+                base_preset,
+                altair_preset,
+                bellatrix_preset,
+                capella_preset,
+                deneb_preset,
+                electra_preset,
+                fulu_preset,
+                gloas_preset,
+                heze_preset,
+                pq_preset,
+                extra_fields,
+            })
+        } else if spec.is_heze_scheduled() {
             let electra_preset = ElectraPreset::from_chain_spec::<E>(spec);
             let fulu_preset = FuluPreset::from_chain_spec::<E>(spec);
             let gloas_preset = GloasPreset::from_chain_spec::<E>(spec);
@@ -156,8 +180,6 @@ pub fn get_extra_fields(spec: &ChainSpec) -> HashMap<String, Value> {
             spec.target_aggregators_per_committee.to_string().into(),
         "domain_contribution_and_proof".to_uppercase() =>
             u32_hex(spec.domain_contribution_and_proof),
-        "domain_inclusion_list_committee".to_uppercase() =>
-            u32_hex(spec.domain_inclusion_list_committee),
         "domain_sync_committee".to_uppercase() => u32_hex(spec.domain_sync_committee),
         "domain_sync_committee_selection_proof".to_uppercase() =>
             u32_hex(spec.domain_sync_committee_selection_proof),
@@ -176,6 +198,12 @@ pub fn get_extra_fields(spec: &ChainSpec) -> HashMap<String, Value> {
         "compounding_withdrawal_prefix".to_uppercase() => u8_hex(spec.compounding_withdrawal_prefix_byte),
         "unset_deposit_requests_start_index".to_uppercase() => spec.unset_deposit_requests_start_index.to_string().into(),
         "full_exit_request_amount".to_uppercase() => spec.full_exit_request_amount.to_string().into(),
+        // Gloas
+        "builder_payment_threshold_numerator".to_uppercase() => spec.builder_payment_threshold_numerator.to_string().into(),
+        "builder_payment_threshold_denominator".to_uppercase() => spec.builder_payment_threshold_denominator.to_string().into(),
+        "builder_withdrawal_prefix".to_uppercase() => u8_hex(spec.builder_withdrawal_prefix_byte),
+        "builder_index_self_build".to_uppercase() => consts::gloas::BUILDER_INDEX_SELF_BUILD.to_string().into(),
+        "builder_index_flag".to_uppercase() => consts::gloas::BUILDER_INDEX_FLAG.to_string().into(),
     }
 }
 

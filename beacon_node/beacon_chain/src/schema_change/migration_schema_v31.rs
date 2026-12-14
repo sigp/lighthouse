@@ -2,7 +2,10 @@ use crate::beacon_chain::BeaconChainTypes;
 use ssz::{Decode, Encode};
 use store::hot_cold_store::HotColdDB;
 use store::{DBColumn, Error as StoreError, KeyValueStore, KeyValueStoreOp};
-use types::{Hash256, SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary};
+use types::{
+    Hash256, SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeGloas,
+    SignedExecutionPayloadEnvelopeSummary,
+};
 
 /// Upgrade from schema v30 to v31.
 ///
@@ -18,9 +21,11 @@ pub fn upgrade_to_v31<T: BeaconChainTypes>(
 
     for result in db.hot_db.iter_column::<Hash256>(DBColumn::PayloadBody) {
         let (block_root, envelope_bytes) = result?;
-        let envelope = SignedExecutionPayloadEnvelope::<T::EthSpec>::from_ssz_bytes(
+        // A v30 database predates the Pq variant, so every envelope in it is a Gloas envelope.
+        let envelope = SignedExecutionPayloadEnvelopeGloas::<T::EthSpec>::from_ssz_bytes(
             &envelope_bytes,
         )
+        .map(SignedExecutionPayloadEnvelope::Gloas)
         .map_err(|error| {
             StoreError::MigrationError(format!(
                 "cannot upgrade from v30 to v31: invalid payload envelope at {block_root:?}: \
@@ -47,7 +52,7 @@ pub fn upgrade_to_v31<T: BeaconChainTypes>(
                 block_root.as_slice().to_vec(),
             ));
         } else {
-            let payload = &envelope.message.payload;
+            let payload = envelope.payload();
             ops.push(KeyValueStoreOp::PutKeyValue(
                 DBColumn::PayloadBody,
                 block_root.as_slice().to_vec(),
@@ -113,8 +118,7 @@ fn child_selects_empty<T: BeaconChainTypes>(
     let Some(child) = db.get_blinded_block(&child_root)? else {
         return Ok(false);
     };
-    Ok(child.parent_root() == block_root
-        && !child.is_parent_block_full(envelope.message.payload.block_hash))
+    Ok(child.parent_root() == block_root && !child.is_parent_block_full(envelope.block_hash()))
 }
 
 /// Downgrade from schema v31 to v30.

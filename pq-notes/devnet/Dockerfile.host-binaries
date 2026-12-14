@@ -1,0 +1,10 @@
+# The Lighthouse image of the local Pq devnet, from binaries built on the host:
+# `start_pq_devnet.sh image` copies `target/release/{lighthouse,lcli}` into the build context.
+#
+# This is for iterating on a devnet: a rebuild takes seconds once cargo has built the
+# binaries. The base image must have a C library at least as new as the host's, which is why
+# it is the distribution of the host and not the Ubuntu of the root Dockerfile.
+ARG BASE=archlinux:latest
+FROM ${BASE}
+# Readable and executable by the user that the containers run as.
+COPY --chmod=0755 lighthouse lcli /usr/local/bin/

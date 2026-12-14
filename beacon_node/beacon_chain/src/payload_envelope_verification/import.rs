@@ -9,7 +9,7 @@ use state_processing::{VerifySignatures, envelope_processing::verify_execution_p
 use store::StoreOp;
 use tracing::{debug, error, info, info_span, instrument, warn};
 use types::{
-    BlockImportSource, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
+    BlockImportSource, ExecutionPayloadBid, Hash256, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope,
 };
 
@@ -62,10 +62,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .block
                 .message()
                 .body()
-                .signed_execution_payload_bid()?
-                .clone_as_signed_execution_payload_bid(),
+                .execution_payload_bid()?
+                .clone(),
         );
-        let builder_index = bid.message().builder_index();
+        let builder_index = bid.builder_index;
 
         // Set observed time if not already set. Usually this should be set by gossip or RPC,
         // but just in case we set it again here (useful for tests).
@@ -173,7 +173,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     async fn check_envelope_availability_and_import(
         self: &Arc<Self>,
         envelope: AvailabilityPendingExecutedEnvelope<T::EthSpec>,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         let slot = envelope.envelope.slot();
         let availability = self
@@ -275,7 +275,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .on_payload_envelope_received(
                 block_root,
                 payload_verification_status,
-                signed_envelope.message().payload.block_hash,
+                signed_envelope.message().block_hash(),
             )
             .map_err(|e| EnvelopeError::InternalError(format!("{e:?}")))?;
 
@@ -285,8 +285,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // corrupt the node's database permanently.
 
         // Store the envelope, its post-state, and any data columns.
-        // If the write fails, revert fork choice to the version from disk, else we can
-        // end up with envelopes in fork choice that are missing from disk.
+        // If the write fails, poison fork choice and shut down, else we can end up with envelopes
+        // in fork choice that are missing from disk.
         // See https://github.com/sigp/lighthouse/issues/2028
         let (signed_envelope, columns) = signed_envelope.deconstruct();
 
@@ -311,16 +311,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         if let Err(e) = self.store.do_atomically_with_block_and_blobs_cache(ops) {
             error!(
-                msg = "Restoring fork choice from disk",
                 error = ?e,
                 "Database write failed!"
             );
+            self.handle_import_block_db_write_error(fork_choice, block_root);
             return Err(e.into());
-            // TODO(gloas) handle db write failure
-            // return Err(self
-            //    .handle_import_block_db_write_error(fork_choice)
-            //    .err()
-            //    .unwrap_or(e.into()));
         }
 
         drop(db_span);
@@ -330,8 +325,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         drop(fork_choice);
 
         self.observed_execution_payloads.insert(
-            signed_envelope.message.payload.block_hash,
-            signed_envelope.message.payload.gas_limit,
+            signed_envelope.payload().block_hash,
+            signed_envelope.payload().gas_limit,
         );
 
         // We're declaring the envelope "imported" at this point, since fork choice and the DB know
@@ -392,7 +387,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             event_handler.register(EventKind::ExecutionPayload(SseExecutionPayload {
                 slot: envelope_slot,
-                builder_index: signed_envelope.message.builder_index,
+                builder_index: signed_envelope.builder_index(),
                 block_hash: signed_envelope.block_hash(),
                 block_root,
                 execution_optimistic,
@@ -438,8 +433,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             &self.spec,
         )?;
 
-        // EIP-8025: execution layer verifications must be done on the CL.
-        if self.execution_proofs_enabled() && self.config.verify_envelope_payload_hash_on_cl {
+        // No execution layer to check the payload hash, so check it here.
+        if self.execution_layer.is_none() {
             verify_envelope_payload_hash(&signed_envelope, &block)?;
         }
 

@@ -365,7 +365,7 @@ impl<E: EthSpec> CachedHead<E> {
             self.snapshot
                 .beacon_state
                 .latest_execution_payload_bid()
-                .map(|bid| bid.prev_randao())
+                .map(|bid| bid.prev_randao)
         } else {
             block.body().execution_payload().map(|p| p.prev_randao())
         }
@@ -628,6 +628,18 @@ impl<T: BeaconChainTypes> CanonicalHead<T> {
         self.cached_head_read_lock().clone()
     }
 
+    /// Apply a synthetic finalized checkpoint to the cached head state for EF test fixtures.
+    ///
+    /// Some gossip fixtures override finalization after producing their block and state files, so
+    /// replaying those files cannot reproduce the state used by the reference implementation.
+    #[cfg(feature = "ef_tests")]
+    pub fn testing_set_cached_head_state_finalized_checkpoint(&self, checkpoint: Checkpoint) {
+        let mut cached_head = self.cached_head_write_lock();
+        *Arc::make_mut(&mut cached_head.snapshot)
+            .beacon_state
+            .finalized_checkpoint_mut() = checkpoint;
+    }
+
     /// Access a read-lock for the cached head.
     ///
     /// This function is **not safe** to be public. See the module-level documentation for more
@@ -754,7 +766,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Execute the fork choice algorithm and enthrone the result as the canonical head.
     ///
     /// This method replaces the old `BeaconChain::fork_choice` method.
-    #[instrument(skip_all, level = "debug")]
+    #[instrument(name = "lh_recompute_head_at_current_slot", skip_all, level = "debug")]
     pub async fn recompute_head_at_current_slot(self: &Arc<Self>) {
         match self.slot() {
             Ok(current_slot) => self.recompute_head_at_slot(current_slot).await,
@@ -1364,6 +1376,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             ))
         })?;
 
+        // [New in Pq] Load the state that the committees of the epoch before the previous one
+        // are read from, if it will be required.
+        let shuffling_source = fcr
+            .shuffling_source_needed(&head_state)?
+            .map(|epoch| {
+                Self::load_fcr_shuffling_source(store, builder_onboarding_cache, &head_state, epoch)
+            })
+            .transpose()?;
+
         // Load the checkpoint state if it will be required.
         let checkpoint_state = fcr
             .checkpoint_state_needed::<T::EthSpec>(current_slot)
@@ -1382,6 +1403,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             votes,
             equivocating_indices,
             &head_state,
+            shuffling_source.as_ref(),
             checkpoint_state.as_ref(),
             &store.spec,
         )?;
@@ -1439,9 +1461,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 finalized_checkpoint,
             )?)
         };
+        let shuffling_source =
+            FastConfirmationRule::initial_shuffling_source_needed(&snapshot.beacon_state)?
+                .map(|epoch| {
+                    Self::load_fcr_shuffling_source(store, None, &snapshot.beacon_state, epoch)
+                })
+                .transpose()?;
         FastConfirmationRule::new(
             snapshot.beacon_block_root,
             &snapshot.beacon_state,
+            shuffling_source.as_ref(),
             finalized_checkpoint,
             loaded_checkpoint_state
                 .as_ref()
@@ -1451,6 +1480,27 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             spec.proposer_score_boost,
             spec,
         )
+    }
+
+    /// [New in Pq] Load a state of the chain of `head_state` that holds the attesting set of
+    /// `epoch`, which `head_state` itself no longer holds (spec: `get_slot_committee`, which
+    /// reads the committees of a slot from the state of the head's ancestor at that slot).
+    ///
+    /// It is the state of the last block of `epoch`, or that of the last block before `epoch`
+    /// advanced to the first slot of `epoch`.
+    fn load_fcr_shuffling_source(
+        store: &BeaconStore<T>,
+        builder_onboarding_cache: Option<&OnboardBuildersCache>,
+        head_state: &BeaconState<T::EthSpec>,
+        epoch: Epoch,
+    ) -> Result<BeaconState<T::EthSpec>, FastConfirmationError> {
+        let last_slot = epoch.end_slot(T::EthSpec::slots_per_epoch());
+        let root = *head_state.get_block_root(last_slot).map_err(|e| {
+            FastConfirmationError::UnableToObtainCheckpointState(format!(
+                "No block root at slot {last_slot} for the committees of epoch {epoch}: {e:?}"
+            ))
+        })?;
+        Self::load_fcr_checkpoint_state(store, builder_onboarding_cache, Checkpoint { epoch, root })
     }
 
     /// Load the state for `checkpoint` (spec: `store.checkpoint_states[checkpoint]`) — the
@@ -1746,6 +1796,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub fn persist_fork_choice(&self) -> Result<(), Error> {
         let _fork_choice_timer = metrics::start_timer(&metrics::PERSIST_FORK_CHOICE);
 
+        // Check the flag while holding the lock. A failed import write poisons fork choice before
+        // releasing its write lock, so fork choice that is not poisoned here matches the store.
+        let fork_choice = self.canonical_head.fork_choice_read_lock();
         if self.canonical_head.fork_choice_poisoned() {
             crit!(
                 advice = "restarting the node will recover the last consistent fork choice \
@@ -1754,8 +1807,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
             return Err(Error::ForkChoicePoisoned);
         }
+        let fork_choice_op =
+            Self::persist_fork_choice_in_batch_standalone(&fork_choice, self.store.get_config())?;
+        drop(fork_choice);
 
-        let mut batch = vec![self.persist_fork_choice_in_batch()?];
+        let mut batch = vec![fork_choice_op];
         // Written in the same batch as the fork choice that holds the block.
         batch.extend(self.persist_fast_confirmation_roots_in_batch());
         self.store.hot_db.do_atomically(batch)?;

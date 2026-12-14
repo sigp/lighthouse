@@ -1,5 +1,7 @@
 use crate::VerifySignatures;
 use crate::per_block_processing::compute_timestamp_at_slot;
+use crate::per_block_processing::signature_sets::Error as SignatureSetError;
+use crate::per_block_processing::xmss_signature_sets::execution_payload_envelope_xmss_signature_set;
 use safe_arith::ArithError;
 use tree_hash::TreeHash;
 use types::{
@@ -102,6 +104,9 @@ impl From<ArithError> for EnvelopeProcessingError {
 /// `block_state_root` should be the post-block state root (used to fill in the block header
 /// for beacon_block_root verification). If `None`, the latest_block_header must already have
 /// its state_root filled in.
+///
+/// The signature is verified last. That of a Pq envelope is an XMSS signature, verified
+/// against the key of its builder, or of the proposer for a self-build.
 pub fn verify_execution_payload_envelope<E: EthSpec>(
     state: &BeaconState<E>,
     signed_envelope: &SignedExecutionPayloadEnvelope<E>,
@@ -109,12 +114,8 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     block_state_root: Hash256,
     spec: &ChainSpec,
 ) -> Result<(), EnvelopeProcessingError> {
-    if verify_signatures.is_true() && !signed_envelope.verify_signature_with_state(state, spec)? {
-        return Err(EnvelopeProcessingError::BadSignature);
-    }
-
-    let envelope = &signed_envelope.message;
-    let payload = &envelope.payload;
+    let envelope = signed_envelope.message();
+    let payload = envelope.payload();
 
     // Verify consistency with the beacon block.
     // Use a copy of the header with state_root filled in, matching the spec's approach.
@@ -126,16 +127,16 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     }
     let latest_block_header_root = header.tree_hash_root();
     envelope_verify!(
-        envelope.beacon_block_root == latest_block_header_root,
+        envelope.beacon_block_root() == latest_block_header_root,
         EnvelopeProcessingError::LatestBlockHeaderMismatch {
-            envelope_root: envelope.beacon_block_root,
+            envelope_root: envelope.beacon_block_root(),
             block_header_root: latest_block_header_root,
         }
     );
     envelope_verify!(
-        envelope.parent_beacon_block_root == state.latest_block_header().parent_root,
+        envelope.parent_beacon_block_root() == state.latest_block_header().parent_root,
         EnvelopeProcessingError::ParentBeaconBlockRootMismatch {
-            envelope: envelope.parent_beacon_block_root,
+            envelope: envelope.parent_beacon_block_root(),
             state: state.latest_block_header().parent_root,
         }
     );
@@ -150,16 +151,16 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     // Verify consistency with the committed bid
     let committed_bid = state.latest_execution_payload_bid()?;
     envelope_verify!(
-        envelope.builder_index == committed_bid.builder_index(),
+        envelope.builder_index() == committed_bid.builder_index,
         EnvelopeProcessingError::BuilderIndexMismatch {
-            committed_bid: committed_bid.builder_index(),
-            envelope: envelope.builder_index,
+            committed_bid: committed_bid.builder_index,
+            envelope: envelope.builder_index(),
         }
     );
     envelope_verify!(
-        committed_bid.prev_randao() == payload.prev_randao,
+        committed_bid.prev_randao == payload.prev_randao,
         EnvelopeProcessingError::PrevRandaoMismatch {
-            committed_bid: committed_bid.prev_randao(),
+            committed_bid: committed_bid.prev_randao,
             envelope: payload.prev_randao,
         }
     );
@@ -183,18 +184,18 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
 
     // Verify the gas limit
     envelope_verify!(
-        committed_bid.gas_limit() == payload.gas_limit,
+        committed_bid.gas_limit == payload.gas_limit,
         EnvelopeProcessingError::GasLimitMismatch {
-            committed_bid: committed_bid.gas_limit(),
+            committed_bid: committed_bid.gas_limit,
             envelope: payload.gas_limit,
         }
     );
 
     // Verify the block hash
     envelope_verify!(
-        committed_bid.block_hash() == payload.block_hash,
+        committed_bid.block_hash == payload.block_hash,
         EnvelopeProcessingError::BlockHashMismatch {
-            committed_bid: committed_bid.block_hash(),
+            committed_bid: committed_bid.block_hash,
             envelope: payload.block_hash,
         }
     );
@@ -219,14 +220,37 @@ pub fn verify_execution_payload_envelope<E: EthSpec>(
     );
 
     // Verify execution requests root matches committed bid
-    let execution_requests_root = envelope.execution_requests.tree_hash_root();
+    let execution_requests_root = envelope.execution_requests_root();
     envelope_verify!(
-        execution_requests_root == committed_bid.execution_requests_root(),
+        execution_requests_root == committed_bid.execution_requests_root,
         EnvelopeProcessingError::ExecutionRequestsRootMismatch {
-            committed_bid: committed_bid.execution_requests_root(),
+            committed_bid: committed_bid.execution_requests_root,
             envelope: execution_requests_root,
         }
     );
+
+    // Verify the signature, once the envelope is known to be that of the block: this is the
+    // order of the spec's `verify_execution_payload_envelope`.
+    if verify_signatures.is_true() {
+        let is_signature_valid = match signed_envelope {
+            SignedExecutionPayloadEnvelope::Gloas(signed_envelope) => {
+                signed_envelope.verify_signature_with_state(state, spec)?
+            }
+            SignedExecutionPayloadEnvelope::Pq(signed_envelope) => {
+                execution_payload_envelope_xmss_signature_set(state, signed_envelope, spec)
+                    .map_err(|e| match e {
+                        SignatureSetError::BeaconStateError(e) => {
+                            EnvelopeProcessingError::BeaconStateError(e)
+                        }
+                        _ => EnvelopeProcessingError::BadSignature,
+                    })?
+                    .verify()
+            }
+        };
+        if !is_signature_valid {
+            return Err(EnvelopeProcessingError::BadSignature);
+        }
+    }
 
     // TODO(gloas): newPayload happens here in the spec, ensure we wire that up correctly
 
@@ -241,9 +265,9 @@ mod tests {
     use fixed_bytes::FixedBytesExtended;
     use std::sync::LazyLock;
     use types::test_utils::generate_deterministic_keypairs;
-    use types::{ForkName, MainnetEthSpec};
+    use types::{ForkName, Spec};
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     const VALIDATOR_COUNT: usize = 32;
 
@@ -272,7 +296,7 @@ mod tests {
         let mut envelope = envelope.unwrap();
 
         // Manually modify the beacon_block_root to make it invalid.
-        envelope.message.beacon_block_root = Hash256::zero();
+        *envelope.message_mut().beacon_block_root_mut() = Hash256::zero();
 
         let block_state_root = block.state_root();
 
@@ -306,7 +330,7 @@ mod tests {
         let mut envelope = envelope.unwrap();
 
         // Manually modify the parent beacon_block_root to make it invalid.
-        envelope.message.parent_beacon_block_root = Hash256::zero();
+        *envelope.message_mut().parent_beacon_block_root_mut() = Hash256::zero();
 
         let block_state_root = block.state_root();
 

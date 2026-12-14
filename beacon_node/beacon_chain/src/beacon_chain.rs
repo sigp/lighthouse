@@ -1,7 +1,7 @@
 use crate::attestation_verification::{
     Error as AttestationError, VerifiedAggregatedAttestation, VerifiedAttestation,
-    VerifiedUnaggregatedAttestation, batch_verify_aggregated_attestations,
-    batch_verify_unaggregated_attestations,
+    VerifiedSingleAttestationPq, VerifiedUnaggregatedAttestation,
+    batch_verify_aggregated_attestations, batch_verify_unaggregated_attestations,
 };
 use crate::beacon_block_streamer::{BeaconBlockStreamer, CheckCaches};
 use crate::beacon_proposer_cache::{BeaconProposerCache, EpochBlockProposers};
@@ -41,7 +41,6 @@ use crate::execution_payload::{NotifyExecutionLayer, PreparePayloadHandle, get_e
 use crate::execution_proof_verification::ObservedExecutionProofs;
 use crate::fork_choice_signal::{ForkChoiceSignalRx, ForkChoiceSignalTx};
 use crate::graffiti_calculator::{GraffitiCalculator, GraffitiSettings};
-use crate::inclusion_list_store::{DependentRoot, InclusionListStore};
 use crate::light_client_finality_update_verification::{
     Error as LightClientFinalityUpdateError, VerifiedLightClientFinalityUpdate,
 };
@@ -67,7 +66,10 @@ use crate::observed_execution_payloads::ObservedExecutionPayloads;
 use crate::observed_operations::{ObservationOutcome, ObservedOperations};
 use crate::observed_slashable::ObservedSlashable;
 use crate::partial_data_column_assembler::PartialMergeResult;
-use crate::payload_attestation_verification::VerifiedPayloadAttestationMessage;
+use crate::payload_attestation_verification::{
+    Error as PayloadAttestationError, VerifiedPayloadAttestationMessage,
+    VerifiedPayloadAttestationMessagePq,
+};
 use crate::payload_bid_verification::payload_bid_cache::GossipVerifiedPayloadBidCache;
 #[cfg(not(test))]
 use crate::payload_envelope_streamer::{EnvelopeRequestSource, launch_payload_envelope_stream};
@@ -83,22 +85,21 @@ use crate::persisted_custody::persist_custody_context;
 use crate::persisted_fork_choice::PersistedForkChoice;
 use crate::pre_finalization_cache::PreFinalizationBlockCache;
 use crate::proposer_preferences_verification::proposer_preference_cache::GossipVerifiedProposerPreferenceCache;
-use crate::shuffling_cache::{
-    BlockShufflingIds, CachedPTCs, CachedShuffling, ShufflingCache, with_cached_shuffling,
-};
+use crate::shuffling_cache::{CachedPTCs, CachedShuffling, ShufflingCache, with_cached_shuffling};
+use crate::single_attestation_pool::SingleAttestationPool;
 use crate::sync_committee_verification::{
     Error as SyncCommitteeError, VerifiedSyncCommitteeMessage, VerifiedSyncContribution,
 };
 use crate::validator_monitor::{
     HISTORIC_EPOCHS as VALIDATOR_MONITOR_HISTORIC_EPOCHS, ValidatorMonitor, get_slot_delay_ms,
 };
-use crate::validator_pubkey_cache::ValidatorPubkeyCache;
+use crate::validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache};
 use crate::{
     AvailabilityPendingExecutedBlock, BeaconChainError, BeaconForkChoiceStore, BeaconSnapshot,
     CachedHead, ChainDumpSnapshot, metrics,
 };
 use bls::{PublicKey, PublicKeyBytes, Signature};
-use builder_client::Builders;
+use builder_client::{BidRequestContext, BidStreams, Builders};
 use eth2::beacon_response::ForkVersionedResponse;
 use eth2::types::{
     EventKind, PtcDuty, SseBlobSidecar, SseBlock, SseDataColumnSidecar,
@@ -131,7 +132,6 @@ use serde_utils::quoted_u64::Quoted;
 use slasher::Slasher;
 use slot_clock::SlotClock;
 use ssz::Encode;
-use ssz_types::{BitVector, FixedVector, ProgressiveVariableList};
 use state_processing::per_block_processing::errors::{ExitInvalid, ExitValidationError};
 use state_processing::{
     BlockSignatureStrategy, ConsensusContext, GloasVerificationContext, SigVerifiedOp,
@@ -141,7 +141,7 @@ use state_processing::{
     epoch_cache::initialize_epoch_cache,
     per_block_processing,
     per_block_processing::{
-        VerifySignatures, apply_parent_execution_payload, errors::AttestationValidationError,
+        VerifySignatures, apply_parent_execution_requests, errors::AttestationValidationError,
         get_expected_withdrawals, verify_attestation_for_block_inclusion,
     },
     per_slot_processing,
@@ -420,6 +420,9 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     /// This pool accepts `Attestation` objects that only have one aggregation bit set and provides
     /// a method to get an aggregated `Attestation` for some `AttestationData`.
     pub naive_aggregation_pool: RwLock<NaiveAggregationPool<AggregatedAttestationMap<T::EthSpec>>>,
+    /// The verified single attestations of the Pq fork, which are not aggregated. A proposer
+    /// builds the attestations of its block from this pool.
+    pub single_attestation_pool: RwLock<SingleAttestationPool>,
     /// A pool of `SyncCommitteeContribution` dedicated to the "naive aggregation strategy" defined in the eth2
     /// specs.
     ///
@@ -462,12 +465,12 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     /// Cache of pending execution payload envelopes for local block building.
     /// Envelopes are stored here during block production and eventually published.
     pub pending_payload_envelopes: RwLock<PendingPayloadEnvelopes<T::EthSpec>>,
-    /// Inclusion lists received over gossip for recent slots.
-    pub inclusion_list_store: RwLock<InclusionListStore<T::EthSpec>>,
     /// Maintains a record of which validators have submitted voluntary exits.
     pub observed_voluntary_exits: Mutex<ObservedOperations<SignedVoluntaryExit, T::EthSpec>>,
     /// Maintains a record of which validators we've seen proposer slashings for.
     pub observed_proposer_slashings: Mutex<ObservedOperations<ProposerSlashing, T::EthSpec>>,
+    /// Maintains a record of which validators we've seen proposer slashings of the Pq fork for.
+    pub observed_proposer_slashings_pq: Mutex<ObservedOperations<ProposerSlashingPq, T::EthSpec>>,
     /// Maintains a record of which validators we've seen attester slashings for.
     pub observed_attester_slashings:
         Mutex<ObservedOperations<AttesterSlashing<T::EthSpec>, T::EthSpec>>,
@@ -478,9 +481,9 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     pub execution_layer: Option<ExecutionLayer<T::EthSpec>>,
     /// Client for the EIP-8025 proof engine, if one is configured.
     pub proof_engine: Option<Arc<ProofEngine>>,
-    /// Orchestrates direct builder bid requests and preference submissions over the Gloas Builder
-    /// API. Present only when the Gloas fork is scheduled.
-    pub builders: Option<Arc<Builders>>,
+    /// Orchestrates direct builder bid requests, preference submissions and, when enabled, bid
+    /// streams over the Gloas Builder API. Present only when the Gloas fork is scheduled.
+    pub builders: Option<Arc<Builders<T::EthSpec>>>,
     /// Stores information about the canonical head and finalized/justified checkpoints of the
     /// chain. Also contains the fork choice struct, for computing the canonical head.
     pub canonical_head: CanonicalHead<T>,
@@ -534,8 +537,6 @@ pub struct BeaconChain<T: BeaconChainTypes> {
     pub slasher: Option<Arc<Slasher<T::EthSpec>>>,
     /// Provides monitoring of a set of explicitly defined validators.
     pub validator_monitor: RwLock<ValidatorMonitor<T::EthSpec>>,
-    /// The slot at which blocks are downloaded back to.
-    pub genesis_backfill_slot: Slot,
     /// Contains all the information the node requires to calculate which columns to custody
     pub custody_context: Arc<CustodyContext<T>>,
     /// Provides KZG verification and temporary storage for pre-Gloas blocks and blobs.
@@ -599,6 +600,22 @@ fn gloas_parent_payload_status(
             fork_choice::PayloadStatus::Empty
         }
     })
+}
+
+/// Checks that a slashing carries the signatures of the scheme that the fork of `state` uses:
+/// XMSS signatures (`is_pq_slashing`) from Pq on, BLS signatures before.
+///
+/// A slashing of the other scheme is not valid in a block of the fork, and its encoding is not
+/// that of the fork's gossip topic.
+fn verify_slashing_signature_scheme<E: EthSpec>(
+    state: &BeaconState<E>,
+    is_pq_slashing: bool,
+) -> Result<(), Error> {
+    let fork_name = state.fork_name_unchecked();
+    if fork_name.pq_enabled() != is_pq_slashing {
+        return Err(Error::SlashingInconsistentWithFork(fork_name));
+    }
+    Ok(())
 }
 
 /// The components produced when the local beacon node creates a new block to extend the chain
@@ -1617,10 +1634,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ///
     /// ## Notes
     ///
-    /// This query uses the `validator_pubkey_cache` which contains _all_ validators ever seen,
-    /// even if those validators aren't included in the head state. It is important to remember
-    /// that just because a validator exists here, it doesn't necessarily exist in all
-    /// `BeaconStates`.
+    /// This query uses the `validator_pubkey_cache` which only contains finalized validators.
+    /// Validators that are not finalized yet will not be found, use
+    /// `Self::validator_index_for_state` to look them up. It is important to remember that just
+    /// because a validator exists here, it doesn't necessarily exist in all `BeaconStates`.
     ///
     /// ## Errors
     ///
@@ -1629,6 +1646,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let pubkey_cache = self.validator_pubkey_cache.read();
 
         Ok(pubkey_cache.get_index(pubkey))
+    }
+
+    /// Returns the index (if any) of the validator with the given public key in `state`.
+    ///
+    /// Unlike `Self::validator_index`, this also finds validators that are in `state` but not yet
+    /// in the `validator_pubkey_cache`, which only holds finalized validators.
+    pub fn validator_index_for_state(
+        &self,
+        state: &BeaconState<T::EthSpec>,
+        pubkey: &PublicKeyBytes,
+    ) -> Option<usize> {
+        self.validator_pubkey_cache
+            .read()
+            .get_index_for_state(state, pubkey)
     }
 
     /// Return the validator indices of all public keys fetched from an iterator.
@@ -1651,22 +1682,31 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .collect()
     }
 
+    /// Returns the `validator_pubkey_cache` paired with the head state, for looking up the public
+    /// keys of validators that sign messages received from the network.
+    ///
+    /// See `HeadPubkeys` for details.
+    pub fn head_pubkeys(&self) -> HeadPubkeys<'_, T> {
+        HeadPubkeys::new(&self.canonical_head, &self.validator_pubkey_cache)
+    }
+
     /// Returns the validator pubkey (if any) for the given validator index.
     ///
     /// ## Notes
     ///
-    /// This query uses the `validator_pubkey_cache` which contains _all_ validators ever seen,
-    /// even if those validators aren't included in the head state. It is important to remember
-    /// that just because a validator exists here, it doesn't necessarily exist in all
-    /// `BeaconStates`.
+    /// This query returns the validators of the head state, see `Self::head_pubkeys`. The
+    /// `validator_pubkey_cache` only contains finalized validators, so validators that are missing
+    /// from it are read from the head state. It is important to remember that just because a
+    /// validator exists here, it doesn't necessarily exist in all `BeaconStates`.
     ///
     /// ## Errors
     ///
     /// May return an error if acquiring a read-lock on the `validator_pubkey_cache` times out.
     pub fn validator_pubkey(&self, validator_index: usize) -> Result<Option<PublicKey>, Error> {
-        let pubkey_cache = self.validator_pubkey_cache.read();
-
-        Ok(pubkey_cache.get(validator_index).cloned())
+        Ok(self
+            .head_pubkeys()
+            .get(validator_index)
+            .map(Cow::into_owned))
     }
 
     /// As per `Self::validator_pubkey`, but returns `PublicKeyBytes`.
@@ -1674,9 +1714,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         validator_index: usize,
     ) -> Result<Option<PublicKeyBytes>, Error> {
-        let pubkey_cache = self.validator_pubkey_cache.read();
-
-        Ok(pubkey_cache.get_pubkey_bytes(validator_index).copied())
+        Ok(self.head_pubkeys().get_pubkey_bytes(validator_index))
     }
 
     /// As per `Self::validator_pubkey_bytes` but will resolve multiple indices at once to avoid
@@ -1688,12 +1726,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         validator_indices: &[usize],
     ) -> Result<HashMap<usize, PublicKeyBytes>, Error> {
-        let pubkey_cache = self.validator_pubkey_cache.read();
+        let pubkeys = self.head_pubkeys();
 
         let mut map = HashMap::with_capacity(validator_indices.len());
         for &validator_index in validator_indices {
-            if let Some(pubkey) = pubkey_cache.get_pubkey_bytes(validator_index) {
-                map.insert(validator_index, *pubkey);
+            if let Some(pubkey) = pubkeys.get_pubkey_bytes(validator_index) {
+                map.insert(validator_index, pubkey);
             }
         }
         Ok(map)
@@ -1792,12 +1830,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             state.attester_shuffling_decision_root(dependent_block_root, relative_epoch)?
         };
 
-        let pubkey_cache = self.validator_pubkey_cache.read();
+        let pubkeys = self.head_pubkeys();
 
         let duties = validator_indices
             .iter()
             .map(|&validator_index| -> Result<Option<PtcDuty>, Error> {
-                let Some(&pubkey) = pubkey_cache.get_pubkey_bytes(validator_index as usize) else {
+                let Some(pubkey) = pubkeys.get_pubkey_bytes(validator_index as usize) else {
                     return Ok(None);
                 };
                 let slot_opt =
@@ -1827,6 +1865,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         .committee_index()
                         .ok_or(Error::AttestationCommitteeIndexNotSet)?,
                 ),
+            // The naive aggregation pool holds no Pq attestations.
+            AttestationRef::Pq(_) => Err(Error::NaiveAggregationError(
+                NaiveAggregationError::PqNotImplemented,
+            )),
         }
     }
 
@@ -2322,6 +2364,45 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         )
     }
 
+    /// Accepts a `SingleAttestationPq` from the network and attempts to verify it, returning
+    /// `Ok(_)` if it is valid to be (re)broadcast on the gossip network.
+    ///
+    /// This verifies an XMSS signature: do not call it on an async executor thread.
+    pub fn verify_single_attestation_pq_for_gossip(
+        &self,
+        single_attestation: &SingleAttestationPq,
+        subnet_id: Option<SubnetId>,
+    ) -> Result<VerifiedSingleAttestationPq<T>, AttestationError> {
+        metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer =
+            metrics::start_timer(&metrics::UNAGGREGATED_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        VerifiedSingleAttestationPq::verify(single_attestation, subnet_id, self).inspect(|_| {
+            metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_SUCCESSES);
+        })
+    }
+
+    /// Adds a verified attestation of the Pq fork to the pool that block production builds the
+    /// attestations of a block from.
+    ///
+    /// An attestation that is too old for the pool, or already in it, is dropped.
+    pub fn add_to_single_attestation_pool(&self, verified: &VerifiedSingleAttestationPq<T>) {
+        let _timer = metrics::start_timer(&metrics::ATTESTATION_PROCESSING_APPLY_TO_AGG_POOL);
+
+        let single_attestation = verified.single_attestation();
+        let outcome = self.single_attestation_pool.write().insert::<T::EthSpec>(
+            single_attestation,
+            verified.xmss_pubkey(),
+            verified.signing_root(),
+        );
+        trace!(
+            ?outcome,
+            attester_index = single_attestation.attester_index,
+            slot = single_attestation.data.slot.as_u64(),
+            "Stored single attestation"
+        );
+    }
+
     /// Performs the same validation as `Self::verify_aggregated_attestation_for_gossip`, but for
     /// multiple attestations using batch BLS verification. Batch verification can provide
     /// significant CPU-time savings compared to individual verification.
@@ -2374,15 +2455,63 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         indexed_payload_attestation: &IndexedPayloadAttestation<T::EthSpec>,
         ptc: &PTC<T::EthSpec>,
     ) -> Result<(), Error> {
+        self.apply_payload_votes_to_fork_choice(
+            &indexed_payload_attestation.data,
+            &indexed_payload_attestation.attesting_indices,
+            ptc,
+        )
+    }
+
+    /// Applies the payload timeliness vote `data` of the validators at `attesting_indices`,
+    /// which were received on the wire and verified, to fork choice. `ptc` is the payload
+    /// timeliness committee of the slot of the vote.
+    pub fn apply_payload_votes_to_fork_choice(
+        &self,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
+        ptc: &PTC<T::EthSpec>,
+    ) -> Result<(), Error> {
         self.canonical_head
             .fork_choice_write_lock()
             .on_payload_attestation(
                 self.slot()?,
-                indexed_payload_attestation,
+                data,
+                attesting_indices,
                 AttestationFromBlock::False,
                 &ptc.0,
             )
             .map_err(Into::into)
+    }
+
+    /// Accepts a `PayloadAttestationMessagePq` from the network and attempts to verify it,
+    /// returning `Ok(_)` if it is valid to be (re)broadcast on the gossip network.
+    ///
+    /// This verifies an XMSS signature: do not call it on an async executor thread.
+    pub fn verify_payload_attestation_message_pq_for_gossip(
+        &self,
+        payload_attestation_message: PayloadAttestationMessagePq,
+    ) -> Result<VerifiedPayloadAttestationMessagePq<T>, PayloadAttestationError> {
+        metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer = metrics::start_timer(&metrics::PAYLOAD_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        let ctx = self.payload_attestation_gossip_context();
+        VerifiedPayloadAttestationMessagePq::new(payload_attestation_message, &ctx).inspect(|_| {
+            metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_SUCCESSES);
+        })
+    }
+
+    /// Applies a verified payload timeliness vote of the Pq fork to fork choice. From Pq on
+    /// blocks carry no payload attestations, so the votes reach fork choice only this way.
+    pub fn apply_payload_attestation_message_pq_to_fork_choice(
+        &self,
+        verified: &VerifiedPayloadAttestationMessagePq<T>,
+    ) -> Result<(), Error> {
+        let message = verified.payload_attestation_message();
+        self.apply_payload_votes_to_fork_choice(
+            &message.data,
+            &[message.validator_index],
+            verified.ptc(),
+        )
     }
 
     /// Add a verified payload attestation message to the operation pool for block inclusion.
@@ -2391,7 +2520,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         verified: &VerifiedPayloadAttestationMessage<T>,
     ) -> Result<(), Error> {
         self.op_pool
-            .insert_payload_attestation_message(verified.payload_attestation_message().clone())
+            .insert_payload_attestation(verified.payload_attestation_message(), verified.ptc())
             .map_err(Error::OpPoolError)?;
         Ok(())
     }
@@ -2892,12 +3021,31 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         proposer_slashing: ProposerSlashing,
     ) -> Result<ObservationOutcome<ProposerSlashing, T::EthSpec>, Error> {
         let wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(&wall_clock_state, false)?;
 
         Ok(self.observed_proposer_slashings.lock().verify_and_observe(
             proposer_slashing,
             &wall_clock_state,
             &self.spec,
         )?)
+    }
+
+    /// Verify a proposer slashing of the Pq fork before allowing it to propagate on the gossip
+    /// network (consensus-specs `specs/_features/pq/p2p-interface.md`, `proposer_slashing`).
+    ///
+    /// The XMSS signatures of the two headers are verified on the calling thread, against the
+    /// key that the proposer registered in the head state advanced to the current slot.
+    pub fn verify_proposer_slashing_pq_for_gossip(
+        &self,
+        proposer_slashing: ProposerSlashingPq,
+    ) -> Result<ObservationOutcome<ProposerSlashingPq, T::EthSpec>, Error> {
+        let wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(&wall_clock_state, true)?;
+
+        Ok(self
+            .observed_proposer_slashings_pq
+            .lock()
+            .verify_and_observe(proposer_slashing, &wall_clock_state, &self.spec)?)
     }
 
     /// Accept some proposer slashing and queue it for inclusion in an appropriate block.
@@ -2916,13 +3064,48 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.op_pool.insert_proposer_slashing(proposer_slashing)
     }
 
+    /// Accept a proposer slashing of the Pq fork and queue it for inclusion in an appropriate
+    /// block.
+    ///
+    /// No event is sent to the subscribers of proposer slashings: the event carries the type
+    /// with BLS signatures.
+    pub fn import_proposer_slashing_pq(
+        &self,
+        proposer_slashing: SigVerifiedOp<ProposerSlashingPq, T::EthSpec>,
+    ) {
+        self.op_pool.insert_proposer_slashing_pq(proposer_slashing)
+    }
+
     /// Verify an attester slashing before allowing it to propagate on the gossip network.
+    ///
+    /// For a slashing of the Pq fork (consensus-specs `specs/_features/pq/p2p-interface.md`,
+    /// `attester_slashing`), one XMSS signature for each attesting index of each attestation is
+    /// verified on the calling thread, up to `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` in
+    /// all, against the keys registered in the head state advanced to the current slot. The caller
+    /// must be on a blocking thread.
     pub fn verify_attester_slashing_for_gossip(
         &self,
         attester_slashing: AttesterSlashing<T::EthSpec>,
     ) -> Result<ObservationOutcome<AttesterSlashing<T::EthSpec>, T::EthSpec>, Error> {
-        let wall_clock_state = self.wall_clock_state()?;
+        // [New in Pq] [REJECT] The attester slashing carries no more signatures than a block
+        // can. No SSZ type bounds them, so this comes before any other work on the slashing.
+        if let AttesterSlashing::Pq(pq_slashing) = &attester_slashing {
+            let count = pq_slashing
+                .attestation_1
+                .attesting_indices
+                .len()
+                .saturating_add(pq_slashing.attestation_2.attesting_indices.len());
+            let max = self.spec.max_attester_slashing_signatures_per_block;
+            if count as u64 > max {
+                return Err(Error::AttesterSlashingSignaturesLimitExceeded { count, max });
+            }
+        }
 
+        let wall_clock_state = self.wall_clock_state()?;
+        verify_slashing_signature_scheme(
+            &wall_clock_state,
+            matches!(attester_slashing, AttesterSlashing::Pq(_)),
+        )?;
         Ok(self.observed_attester_slashings.lock().verify_and_observe(
             attester_slashing,
             &wall_clock_state,
@@ -3727,7 +3910,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .any(|c| matches!(c.as_ref(), DataColumnSidecar::Gloas(_)))
         {
             let bid = self.get_or_load_gloas_payload_bid(block_root).await?;
-            let block_slot = bid.message().slot();
+            let block_slot = bid.slot;
             if let Some(column) = custody_columns.iter().find(|c| c.slot() != block_slot) {
                 return Err(BlockError::DataColumnSlotMismatch {
                     column_index: *column.index(),
@@ -3970,11 +4153,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // A small closure to group the verification and import errors.
         let chain = self.clone();
         let import_block = async move {
-            let execution_pending = unverified_block.into_execution_pending_block(
-                block_root,
-                &chain,
-                notify_execution_layer,
-            )?;
+            let execution_pending = unverified_block
+                .into_execution_pending_block(block_root, &chain, notify_execution_layer)
+                .inspect_err(|e| {
+                    // Gossip and the HTTP API cache Gloas blocks before this verification, so
+                    // that peers can fetch them by root. Stop serving a block that failed it.
+                    if !matches!(
+                        e,
+                        BlockError::DuplicateFullyImported(_)
+                            | BlockError::DuplicateImportStatusUnknown(_)
+                    ) {
+                        chain.pending_payload_cache.remove_block(&block_root);
+                    }
+                })?;
 
             let block = execution_pending.block.block_cloned();
             if block.fork_name_unchecked().gloas_enabled() {
@@ -4258,7 +4449,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         slot: Slot,
         block_root: Hash256,
         custody_columns: DataColumnSidecarList<T::EthSpec>,
-        bid: Option<Arc<SignedExecutionPayloadBid<T::EthSpec>>>,
+        bid: Option<Arc<ExecutionPayloadBid<T::EthSpec>>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         // TODO(gloas) ensure that this check is no longer relevant post gloas
         self.check_data_column_sidecar_header_signature_and_slashability(
@@ -4300,7 +4491,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub(crate) async fn get_or_load_gloas_payload_bid(
         self: &Arc<Self>,
         block_root: Hash256,
-    ) -> Result<Arc<SignedExecutionPayloadBid<T::EthSpec>>, BlockError> {
+    ) -> Result<Arc<ExecutionPayloadBid<T::EthSpec>>, BlockError> {
         if let Some(bid) = self.pending_payload_cache.get_bid(&block_root) {
             return Ok(bid);
         }
@@ -4465,20 +4656,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Check against weak subjectivity checkpoint.
         self.check_block_against_weak_subjectivity_checkpoint(block, block_root, &state)?;
 
-        // If there are new validators in this block, update our pubkey cache.
+        // If there are newly finalized validators in this block's state, update our pubkey cache.
         //
-        // The only keys imported here will be ones for validators deposited in this block, because
-        // the cache *must* already have been updated for the parent block when it was imported.
-        // Newly deposited validators are not active and their keys are not required by other parts
-        // of block processing. The reason we do this here and not after making the block attestable
-        // is so we don't have to think about lock ordering with respect to the fork choice lock.
-        // There are a bunch of places where we lock both fork choice and the pubkey cache and it
-        // would be difficult to check that they all lock fork choice first.
+        // The only keys imported here will be ones for validators that are finalized according to
+        // `state`, see `ValidatorPubkeyCache::import_new_pubkeys`. Validators that are not
+        // finalized are not active, and block signature verification reads their keys from the
+        // state if they are required. The reason we do this here and not after making the block
+        // attestable is so we don't have to think about lock ordering with respect to the fork
+        // choice lock. There are a bunch of places where we lock both fork choice and the pubkey
+        // cache and it would be difficult to check that they all lock fork choice first.
         let mut ops = {
             let _timer = metrics::start_timer(&metrics::BLOCK_PROCESSING_PUBKEY_CACHE_LOCK);
             let pubkey_cache = self.validator_pubkey_cache.upgradable_read();
 
-            // Only take a write lock if there are new keys to import.
+            // Only take a write lock if there might be new keys to import.
             if state.validators().len() > pubkey_cache.len() {
                 let _pubkey_span = debug_span!(
                     "pubkey_cache_update",
@@ -4518,7 +4709,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         {
             let block_delay = self
                 .slot_clock
-                .seconds_from_current_slot_start()
+                .millis_from_current_slot_start()
                 .ok_or(Error::UnableToComputeTimeAtSlot)?;
 
             fork_choice
@@ -4652,12 +4843,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                     Ok(current_epoch_dependent_root),
                                     Ok(next_epoch_dependent_root),
                                 ) => {
+                                    let fork_name =
+                                        self.spec.fork_name_at_slot::<T::EthSpec>(head_slot);
                                     let head_v2 = SseHeadV2 {
                                         slot: head_slot,
                                         block: block_root,
                                         state: state_root,
-                                        // In the first emission of a new head_v2, the PayloadStatus is always Empty
-                                        payload_status: fork_choice::PayloadStatus::Empty,
+                                        // Pre-Gloas: Full for the API. Post-Gloas: use head_node.payload_status.
+                                        payload_status: if fork_name.gloas_enabled() {
+                                            head_node.payload_status()
+                                        } else {
+                                            fork_choice::PayloadStatus::Full
+                                        },
                                         epoch_transition: is_epoch_transition,
                                         current_epoch_dependent_root,
                                         next_epoch_dependent_root,
@@ -4665,9 +4862,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                     };
                                     event_handler.register(EventKind::HeadV2(Box::new(
                                         ForkVersionedResponse {
-                                            version: self
-                                                .spec
-                                                .fork_name_at_slot::<T::EthSpec>(head_v2.slot),
+                                            version: fork_name,
                                             metadata: Default::default(),
                                             data: head_v2,
                                         },
@@ -4723,8 +4918,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // Store the block and its state, and execute the confirmation batch for the intermediate
         // states, which will delete their temporary flags.
-        // If the write fails, revert fork choice to the version from disk, else we can
-        // end up with blocks in fork choice that are missing from disk.
+        // If the write fails, poison fork choice and shut down, else we can end up with blocks
+        // in fork choice that are missing from disk.
         // See https://github.com/sigp/lighthouse/issues/2028
         let (_, signed_block, block_data) = signed_block.deconstruct();
 
@@ -4820,13 +5015,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         Ok(block_root)
     }
 
-    /// Handle a database write failure during block import, which causes fork choice
-    /// to contain a block that the store does not.
+    /// Handle a database write failure during block or payload envelope import, which causes fork
+    /// choice to contain a block or payload that the store does not.
     ///
     /// Poison fork choice so the diverged version is never persisted, and shut down the
     /// node. On restart, the normal startup procedure loads the last consistent fork
     /// choice from disk.
-    fn handle_import_block_db_write_error(
+    pub(crate) fn handle_import_block_db_write_error(
         &self,
         // We don't actually need this value, however it's always present when we call this function
         // and it needs to be dropped to prevent a dead-lock. Requiring it to be passed here is
@@ -4834,20 +5029,22 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         fork_choice_write_lock: ForkChoiceWriteGuard<T>,
         block_root: Hash256,
     ) {
+        // Poison before releasing the lock, so anything waiting on it to persist fork choice sees
+        // the flag.
+        self.canonical_head.poison_fork_choice();
         drop(fork_choice_write_lock);
 
         // Clear the early attester cache to prevent attestations which we would later be unable
         // to verify due to the failure.
         self.early_attester_cache.clear();
 
-        self.canonical_head.poison_fork_choice();
         crit!(
             ?block_root,
             advice = "restart the node to recover the last consistent fork choice from disk",
             "Shutting down due to database write failure"
         );
         if let Err(e) = self.shutdown_sender().try_send(ShutdownReason::Failure(
-            "Database write failure during block import",
+            "Database write failure during block or payload envelope import",
         )) {
             crit!(error = ?e, "Failed to send shutdown signal");
         }
@@ -4991,16 +5188,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
-        for exit in block.body().voluntary_exits() {
-            validator_monitor.register_block_voluntary_exit(&exit.message)
+        // A Pq block has no voluntary exits: they are execution requests.
+        if let Ok(voluntary_exits) = block.body().voluntary_exits() {
+            for exit in voluntary_exits {
+                validator_monitor.register_block_voluntary_exit(&exit.message)
+            }
         }
 
         for slashing in block.body().attester_slashings() {
             validator_monitor.register_block_attester_slashing(slashing)
         }
 
-        for slashing in block.body().proposer_slashings() {
-            validator_monitor.register_block_proposer_slashing(slashing)
+        // The slashings of a Pq block are of XMSS-signed headers.
+        if let Ok(proposer_slashings) = block.body().proposer_slashings_pq() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing_pq(slashing)
+            }
+        } else if let Ok(proposer_slashings) = block.body().proposer_slashings() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing(slashing)
+            }
         }
     }
 
@@ -5091,7 +5298,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         continue;
                     }
                 };
-                slasher.accept_attestation(indexed_attestation.clone_as_indexed_attestation());
+                if let Err(e) =
+                    slasher.accept_attestation(indexed_attestation.clone_as_indexed_attestation())
+                {
+                    error!(
+                        purpose = "slasher",
+                        attestation_slot = %attestation.data().slot,
+                        error = ?e,
+                        "Slasher did not accept attestation"
+                    );
+                }
             }
         }
     }
@@ -5149,15 +5365,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             };
 
             // The bid is present on Gloas and later blocks, but not on earlier forks.
-            let bid = block.body().signed_execution_payload_bid().ok();
+            let bid = block.body().execution_payload_bid().ok();
             event_handler.register(EventKind::Block(SseBlock {
                 slot: block.slot(),
                 block: block_root,
                 execution_optimistic,
-                builder_index: bid.as_ref().map(|bid| Quoted {
-                    value: bid.message().builder_index(),
+                builder_index: bid.map(|bid| Quoted {
+                    value: bid.builder_index,
                 }),
-                block_hash: bid.map(|bid| bid.message().block_hash()),
+                block_hash: bid.map(|bid| bid.block_hash),
             }));
         }
 
@@ -5450,26 +5666,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // For Gloas, when the head payload is Full, we need to apply the parent's
         // execution requests to the state to get the correct withdrawals.
         if parent_payload_status == Some(fork_choice::PayloadStatus::Full) {
-            let cached_execution_requests = if parent_block_root == head_block_root {
-                cached_head
-                    .snapshot
-                    .execution_envelope
-                    .as_ref()
-                    .map(|summary| summary.execution_requests.clone())
+            let cached_envelope = if parent_block_root == head_block_root {
+                cached_head.snapshot.execution_envelope.clone()
             } else {
                 None
             };
-            let execution_requests = match cached_execution_requests {
-                Some(requests) => requests,
-                None => self
-                    .store
-                    .get_payload_envelope_summary(&parent_block_root)?
-                    .map(|summary| summary.execution_requests)
-                    .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
+            let envelope = match cached_envelope {
+                Some(envelope) => envelope,
+                None => Arc::new(
+                    self.store
+                        .get_payload_envelope_summary(&parent_block_root)?
+                        .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
+                ),
             };
 
-            apply_parent_execution_payload(&mut advanced_state, &execution_requests, &self.spec)
-                .map_err(Error::PrepareProposerFailed)?;
+            apply_parent_execution_requests(
+                &mut advanced_state,
+                envelope.execution_requests(),
+                &self.spec,
+            )
+            .map_err(Error::PrepareProposerFailed)?;
         }
 
         get_expected_withdrawals(&advanced_state, &self.spec)
@@ -5916,7 +6132,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             self.op_pool.get_slashings_and_exits(&state, &self.spec);
         drop(slashings_and_exits_span);
 
-        let eth1_data = state.eth1_data().clone();
+        let eth1_data = state.eth1_data()?.clone();
 
         let deposits = vec![];
 
@@ -5933,11 +6149,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let _unagg_import_timer =
                 metrics::start_timer(&metrics::BLOCK_PRODUCTION_UNAGGREGATED_TIMES);
             for attestation in self.naive_aggregation_pool.read().iter() {
-                let import = |attestation: &Attestation<T::EthSpec>| {
+                let import = |attestation: &Attestation<T::EthSpec>| -> Result<(), Error> {
                     let attesting_indices =
                         get_attesting_indices_from_state(&state, attestation.to_ref())?;
                     self.op_pool
-                        .insert_attestation(attestation.clone(), attesting_indices)
+                        .insert_attestation(attestation.clone(), attesting_indices)?;
+                    Ok(())
                 };
                 if let Err(e) = import(attestation) {
                     // Don't stop block production if there's an error, just create a log.
@@ -6132,6 +6349,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         IndexedAttestation::Gloas(slashing.attestation_1),
                         IndexedAttestation::Gloas(slashing.attestation_2),
                     ),
+                    // Pq slashings hold XMSS signatures, which no earlier slashing can.
+                    AttesterSlashing::Pq(_) => {
+                        warn!(
+                            block_slot = %slot,
+                            "Dropping Pq attester slashing in pre-Gloas block production"
+                        );
+                        continue;
+                    }
                 };
                 match (attestation_1.to_electra(), attestation_2.to_electra()) {
                     (Ok(attestation_1), Ok(attestation_2)) => {
@@ -6149,7 +6374,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 match slashing {
                     AttesterSlashing::Base(slashing) => attester_slashings_base.push(slashing),
                     // Post-Electra slashings cannot be included in pre-Electra blocks.
-                    AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => warn!(
+                    AttesterSlashing::Electra(_)
+                    | AttesterSlashing::Gloas(_)
+                    | AttesterSlashing::Pq(_) => warn!(
                         block_slot = %slot,
                         "Dropping post-Electra attester slashing in pre-Electra block production"
                     ),
@@ -6167,6 +6394,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Attestation::Gloas(_) => {
                     return Err(BlockProductionError::InvalidBlockVariant(
                         "Gloas attestation in pre-Gloas block production".to_owned(),
+                    ));
+                }
+                Attestation::Pq(_) => {
+                    return Err(BlockProductionError::InvalidBlockVariant(
+                        "Pq attestation in pre-Gloas block production".to_owned(),
                     ));
                 }
             }
@@ -6496,13 +6728,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     "Attempting to produce heze beacon block via non heze code path".to_owned(),
                 ));
             }
+            BeaconState::Pq(_) => {
+                return Err(BlockProductionError::PqNotImplemented(
+                    "Attempting to produce pq beacon block via non pq code path".to_owned(),
+                ));
+            }
         };
 
         let block = SignedBeaconBlock::from_block(
             inner_block,
             // The block is not signed here, that is the task of a validator client.
             Signature::empty(),
-        );
+        )?;
 
         let block_size = block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
@@ -6541,7 +6778,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let state_root = state.update_tree_hash_cache()?;
         drop(state_root_timer);
 
-        let (mut block, _) = block.deconstruct();
+        let mut block = block.into_message();
         *block.state_root_mut() = state_root;
 
         let blob_items = match maybe_blobs_and_proofs {
@@ -6764,6 +7001,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         fcu_params.head_root,
                         &cached_head,
                     )?;
+                    let bid_stream_proposer = pre_payload_attributes
+                        .as_ref()
+                        .filter(|_| chain.builder_bid_streams().is_some())
+                        .and_then(|attributes| {
+                            let pubkey = cached_head
+                                .snapshot
+                                .beacon_state
+                                .validators()
+                                .get(attributes.proposer_index as usize)
+                                .map(|validator| validator.pubkey);
+                            if pubkey.is_none() {
+                                debug!(
+                                    proposer_index = attributes.proposer_index,
+                                    "Unknown proposer pubkey; not opening builder bid streams"
+                                );
+                            }
+                            pubkey
+                        });
                     let proposer_shuffling_decision_root = cached_head
                         .snapshot
                         .beacon_state
@@ -6790,6 +7045,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 &fcu_params.head_root,
                                 head_payload_status,
                                 prepare_slot,
+                                &chain.spec,
                             ) {
                                 Ok(should_build_on_full) => {
                                     build_payload_status = if should_build_on_full {
@@ -6840,6 +7096,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         pre_payload_attributes,
                         build_payload_status,
                         proposer_shuffling_decision_root,
+                        bid_stream_proposer,
                     )))
                 },
                 "prepare_beacon_proposer_head_read",
@@ -6851,6 +7108,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             Some(pre_payload_attributes),
             build_payload_status,
             proposer_shuffling_decision_root,
+            bid_stream_proposer,
         )) = maybe_prep_data
         else {
             // Appropriate log messages have already been logged above and in
@@ -6867,6 +7125,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .await
         {
             return Ok(None);
+        }
+
+        // The parent this node builds the proposal on is now known, so builder bid streams for it
+        // can open.
+        if let (Some(bid_streams), Some(proposer_pubkey)) =
+            (self.builder_bid_streams(), bid_stream_proposer)
+        {
+            self.open_builder_bid_streams(
+                bid_streams,
+                current_slot,
+                prepare_slot,
+                forkchoice_update_params.head_root,
+                forkchoice_update_params.head_hash,
+                proposer_pubkey,
+            );
         }
 
         // Fetch payload attributes from the execution layer's cache, or compute them from scratch
@@ -6928,13 +7201,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None
             };
 
-            let inclusion_list_transactions = if prepare_slot_fork.heze_enabled() {
-                // TODO(heze): populate from the inclusion list store
-                Some(ProgressiveTransactions::empty())
-            } else {
-                None
-            };
-
             let payload_attributes = PayloadAttributes::new(
                 self.slot_clock
                     .start_of(prepare_slot)
@@ -6946,7 +7212,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 parent_beacon_block_root,
                 slot_number,
                 target_gas_limit,
-                inclusion_list_transactions,
             );
 
             execution_layer
@@ -7047,6 +7312,39 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         Ok(Some(head_root))
     }
 
+    /// The builder bid streams, when enabled.
+    pub fn builder_bid_streams(&self) -> Option<&BidStreams<T::EthSpec>> {
+        self.builders
+            .as_ref()
+            .and_then(|builders| builders.bid_streams())
+    }
+
+    /// Open builder bid streams for the `builder_preferences` entries stored for the proposer of
+    /// `prepare_slot`, building on `parent_root` and the execution payload `parent_hash`.
+    ///
+    /// Each call for a new parent replaces that proposal's streams for the previous parent.
+    fn open_builder_bid_streams(
+        &self,
+        bid_streams: &BidStreams<T::EthSpec>,
+        current_slot: Slot,
+        prepare_slot: Slot,
+        parent_root: Hash256,
+        parent_hash: Option<ExecutionBlockHash>,
+        proposer_pubkey: PublicKeyBytes,
+    ) {
+        let Some(parent_hash) = parent_hash else {
+            return;
+        };
+        let ctx = BidRequestContext {
+            slot: prepare_slot,
+            executed_ancestor_hash: parent_hash,
+            parent_root,
+            proposer_pubkey,
+            fork_name: self.spec.fork_name_at_slot::<T::EthSpec>(prepare_slot),
+        };
+        bid_streams.open_streams(&ctx, current_slot, &self.slot_clock);
+    }
+
     pub async fn update_execution_engine_forkchoice(
         self: &Arc<Self>,
         current_slot: Slot,
@@ -7131,11 +7429,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         match forkchoice_updated_response {
             Ok(status) => match status {
                 PayloadStatus::Valid => {
-                    // EIP-8025: only the proofs promote a payload to valid.
-                    if self.execution_proofs_enabled() {
-                        return Ok(());
-                    }
-
                     // Ensure that fork choice knows that the payload is no longer optimistic. The
                     // EL judged `head_hash`, which for a Gloas head on its `EMPTY` node is an
                     // ancestor's payload, not the head block's.
@@ -7345,12 +7638,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // Always run the light-weight pruning tasks (these structures should be empty during
             // sync anyway).
             self.naive_aggregation_pool.write().prune(slot);
+            self.single_attestation_pool
+                .write()
+                .prune::<T::EthSpec>(slot);
             self.block_times_cache.write().prune(slot);
             self.envelope_times_cache.write().prune(slot);
             self.gossip_verified_payload_bid_cache.prune(slot);
             self.gossip_verified_proposer_preferences_cache.prune(slot);
             self.pending_payload_envelopes.write().prune(slot);
-            self.inclusion_list_store.write().prune(slot);
             self.circuit_breaker.prune(slot);
             metrics::set_gauge(
                 &metrics::BUILDER_CIRCUIT_BREAKER_BAN_ENTRIES,
@@ -7479,112 +7774,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             shuffling_epoch,
             map_fn,
         )
-    }
-
-    /// The ordered inclusion list committee for `slot`, and the dependent root that keys it.
-    ///
-    /// `parent_block_root` must not be from a later epoch than `slot`, since `with_committee_cache`
-    /// cannot resolve a shuffling earlier than its own block's epoch.
-    ///
-    /// Takes a fork choice read lock (via `with_committee_cache`).
-    pub fn inclusion_list_committee(
-        &self,
-        parent_block_root: Hash256,
-        slot: Slot,
-    ) -> Result<(InclusionListCommittee<T::EthSpec>, DependentRoot), Error> {
-        let shuffling_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
-        let committee_size = T::EthSpec::inclusion_list_committee_size();
-
-        self.with_committee_cache(
-            parent_block_root,
-            shuffling_epoch,
-            |cached_shuffling, dependent_root| {
-                let committee = cached_shuffling
-                    .committee_cache
-                    .get_inclusion_list_committee_at_slot(slot, committee_size)?
-                    .into_iter()
-                    .map(|index| index as u64)
-                    .collect::<Vec<_>>();
-
-                Ok((FixedVector::new(committee)?, dependent_root))
-            },
-        )
-    }
-
-    /// The deduplicated transactions from the inclusion lists stored for `slot`.
-    ///
-    /// Resolves the dependent root directly, since the committee cache is not needed here.
-    ///
-    /// Takes a fork choice read lock.
-    pub fn get_inclusion_list_transactions(
-        &self,
-        parent_block_root: Hash256,
-        slot: Slot,
-        only_timely: bool,
-    ) -> Result<Vec<ProgressiveVariableList<u8>>, Error> {
-        let shuffling_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
-        let parent_block = self
-            .canonical_head
-            .fork_choice_read_lock()
-            .get_block(&parent_block_root)
-            .ok_or(Error::MissingBeaconBlock(parent_block_root))?;
-
-        let dependent_root = BlockShufflingIds {
-            current: parent_block.current_epoch_shuffling_id.clone(),
-            next: parent_block.next_epoch_shuffling_id.clone(),
-            previous: None,
-            block_root: parent_block.root,
-        }
-        .id_for_epoch(shuffling_epoch)
-        .map(|id| id.shuffling_decision_block)
-        .ok_or(Error::InvalidShufflingId {
-            shuffling_epoch,
-            head_block_epoch: parent_block.slot.epoch(T::EthSpec::slots_per_epoch()),
-        })?;
-
-        Ok(self
-            .inclusion_list_store
-            .read()
-            .get_inclusion_list_transactions(slot, dependent_root, only_timely))
-    }
-
-    /// The inclusion list committee bits for `slot` as observed by this node.
-    pub fn get_inclusion_list_bits(
-        &self,
-        parent_block_root: Hash256,
-        slot: Slot,
-        only_timely: bool,
-    ) -> Result<BitVector<<T::EthSpec as EthSpec>::InclusionListCommitteeSize>, Error> {
-        let (il_committee, dependent_root) =
-            self.inclusion_list_committee(parent_block_root, slot)?;
-
-        self.inclusion_list_store
-            .read()
-            .get_inclusion_list_bits(slot, dependent_root, &il_committee, only_timely)
-            .map_err(Into::into)
-    }
-
-    /// Whether `bits` covers every inclusion list this node observed for `slot`.
-    pub fn is_inclusion_list_bits_inclusive(
-        &self,
-        parent_block_root: Hash256,
-        slot: Slot,
-        bits: &BitVector<<T::EthSpec as EthSpec>::InclusionListCommitteeSize>,
-        only_timely: bool,
-    ) -> Result<bool, Error> {
-        let (il_committee, dependent_root) =
-            self.inclusion_list_committee(parent_block_root, slot)?;
-
-        self.inclusion_list_store
-            .read()
-            .is_inclusion_list_bits_inclusive(
-                slot,
-                dependent_root,
-                &il_committee,
-                bits,
-                only_timely,
-            )
-            .map_err(Into::into)
     }
 
     /// Dumps the entire canonical chain, from the head to genesis to a vector for analysis.
@@ -7745,6 +7934,34 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Get the earliest epoch in which the node has met its custody requirements.
     /// A `None` response indicates that we've met our custody requirements up to the
     /// column data availability window
+    /// The slot at which blocks are downloaded back to.
+    ///
+    /// Computed from the current fork, so the range shrinks once Gloas activates.
+    pub fn genesis_backfill_slot(&self) -> Slot {
+        if self.config.genesis_backfill {
+            return Slot::new(0);
+        }
+        // Before genesis, backfill all the way to genesis.
+        let Some(current_slot) = self.slot_clock.now() else {
+            return Slot::new(0);
+        };
+        let current_epoch = current_slot.epoch(T::EthSpec::slots_per_epoch());
+        let backfill_epoch_range = if cfg!(feature = "test_backfill") {
+            3
+        } else {
+            match self
+                .spec
+                .compute_min_epochs_for_block_requests(current_epoch)
+            {
+                Ok(range) => range,
+                Err(_) => return Slot::new(0),
+            }
+        };
+        current_epoch
+            .saturating_sub(backfill_epoch_range)
+            .start_slot(T::EthSpec::slots_per_epoch())
+    }
+
     pub fn earliest_custodied_data_column_epoch(&self) -> Option<Epoch> {
         self.store
             .get_data_column_custody_info()
@@ -7956,7 +8173,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             return Ok(());
         }
         let bid = state.latest_execution_payload_bid()?;
-        if bid.builder_index() == BUILDER_INDEX_SELF_BUILD {
+        if bid.builder_index == BUILDER_INDEX_SELF_BUILD {
             return Ok(());
         }
         let block_root = head.head_block_root();
@@ -7979,8 +8196,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let (ptc_votes_timely, ptc_votes_data_available, block_weight, total_effective_balance) = {
             let fork_choice = self.canonical_head.fork_choice_read_lock();
             (
-                fork_choice.ptc_votes_payload_timely(&block_root),
-                fork_choice.ptc_votes_data_available(&block_root),
+                fork_choice.ptc_votes_payload_timely(&block_root, &self.spec),
+                fork_choice.ptc_votes_data_available(&block_root, &self.spec),
                 fork_choice.get_block_weight(&block_root),
                 fork_choice
                     .fc_store()
@@ -7996,7 +8213,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .ok_or(Error::ArithError(safe_arith::ArithError::Overflow))?;
 
         if !should_ban_for_missed_reveal(
-            bid.builder_index(),
+            bid.builder_index,
             envelope_observed_timely,
             ptc_votes_timely,
             ptc_votes_data_available,
@@ -8006,14 +8223,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             return Ok(());
         }
 
-        let pubkey = state.get_builder(bid.builder_index())?.pubkey;
+        let pubkey = state.get_builder(bid.builder_index)?.pubkey;
         if self
             .circuit_breaker
             .ban_builder(pubkey, block_root, block_slot, current_slot)
             == BanOutcome::New
         {
             warn!(
-                builder_index = bid.builder_index(),
+                builder_index = bid.builder_index,
                 %pubkey,
                 %block_slot,
                 ?block_root,

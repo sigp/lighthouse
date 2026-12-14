@@ -44,12 +44,10 @@ pub const DEFAULT_ENGINE_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     new_payload_v3: true,
     new_payload_v4: true,
     new_payload_v5: true,
-    new_payload_v6: true,
     forkchoice_updated_v1: true,
     forkchoice_updated_v2: true,
     forkchoice_updated_v3: true,
     forkchoice_updated_v4: true,
-    forkchoice_updated_v5: true,
     get_payload_bodies_by_hash_v1: true,
     get_payload_bodies_by_hash_v2: true,
     get_payload_v1: true,
@@ -64,7 +62,6 @@ pub const DEFAULT_ENGINE_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     // prefer the advertised version and get method-not-found errors instead of blobs.
     get_blobs_v3: false,
     get_blobs_v4: true,
-    get_inclusion_list_v1: true,
 };
 
 pub static DEFAULT_CLIENT_VERSION: LazyLock<JsonClientVersionV1> =
@@ -92,6 +89,7 @@ pub struct MockExecutionConfig {
     pub osaka_time: Option<u64>,
     pub amsterdam_time: Option<u64>,
     pub heze_time: Option<u64>,
+    pub pq_time: Option<u64>,
 }
 
 impl Default for MockExecutionConfig {
@@ -105,6 +103,7 @@ impl Default for MockExecutionConfig {
             osaka_time: None,
             amsterdam_time: None,
             heze_time: None,
+            pq_time: None,
         }
     }
 }
@@ -127,6 +126,7 @@ impl<E: EthSpec> MockServer<E> {
             None, // FIXME(fulu): should this be the default?
             None, // FIXME(gloas): should this be the default?
             None, // FIXME(heze): should this be the default?
+            None, // pq
             None,
         )
     }
@@ -146,6 +146,7 @@ impl<E: EthSpec> MockServer<E> {
             osaka_time,
             amsterdam_time,
             heze_time,
+            pq_time,
         } = config;
         let last_echo_request = Arc::new(RwLock::new(None));
         let preloaded_responses = Arc::new(Mutex::new(vec![]));
@@ -156,6 +157,7 @@ impl<E: EthSpec> MockServer<E> {
             osaka_time,
             amsterdam_time,
             heze_time,
+            pq_time,
             kzg,
         );
 
@@ -217,6 +219,7 @@ impl<E: EthSpec> MockServer<E> {
         osaka_time: Option<u64>,
         amsterdam_time: Option<u64>,
         heze_time: Option<u64>,
+        pq_time: Option<u64>,
         kzg: Option<Arc<Kzg>>,
     ) -> Self {
         Self::new_with_config(
@@ -230,6 +233,7 @@ impl<E: EthSpec> MockServer<E> {
                 osaka_time,
                 amsterdam_time,
                 heze_time,
+                pq_time,
             },
             kzg,
         )
@@ -275,7 +279,6 @@ impl<E: EthSpec> MockServer<E> {
             status: PayloadStatusV1Status::Valid,
             latest_valid_hash: None,
             validation_error: None,
-            inclusion_list_satisfied: None,
         }
     }
 
@@ -291,7 +294,6 @@ impl<E: EthSpec> MockServer<E> {
             status: PayloadStatusV1Status::Syncing,
             latest_valid_hash: None,
             validation_error: None,
-            inclusion_list_satisfied: None,
         }
     }
 
@@ -307,7 +309,6 @@ impl<E: EthSpec> MockServer<E> {
             status: PayloadStatusV1Status::Invalid,
             latest_valid_hash: Some(latest_valid_hash),
             validation_error: Some("static response".into()),
-            inclusion_list_satisfied: None,
         }
     }
 
@@ -325,7 +326,6 @@ impl<E: EthSpec> MockServer<E> {
             status: PayloadStatusV1Status::InvalidBlockHash,
             latest_valid_hash: None,
             validation_error: Some("static response".into()),
-            inclusion_list_satisfied: None,
         }
     }
 
@@ -341,7 +341,6 @@ impl<E: EthSpec> MockServer<E> {
             status: PayloadStatusV1Status::Invalid,
             latest_valid_hash: Some(ExecutionBlockHash::zero()),
             validation_error: Some("static response".into()),
-            inclusion_list_satisfied: None,
         }
     }
 

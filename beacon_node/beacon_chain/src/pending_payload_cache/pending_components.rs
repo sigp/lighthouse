@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::{Span, debug, debug_span};
 use types::DataColumnSidecar;
 use types::{
-    BlockImportSource, ColumnIndex, EthSpec, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
+    BlockImportSource, ColumnIndex, EthSpec, ExecutionPayloadBid, Hash256, SignedBeaconBlock,
 };
 
 /// This represents the components of a payload pending data availability.
@@ -24,7 +24,7 @@ use types::{
 /// The payload is considered "available" when all required columns are received.
 pub struct PendingComponents<E: EthSpec> {
     pub block_root: Hash256,
-    pub bid: Arc<SignedExecutionPayloadBid<E>>,
+    pub bid: Arc<ExecutionPayloadBid<E>>,
     /// cached beacon block for serving over RPC while importing
     pub block: Option<(Arc<SignedBeaconBlock<E>>, BlockImportSource)>,
     /// a cached post executed payload envelope
@@ -44,7 +44,7 @@ impl<E: EthSpec> PendingComponents<E> {
     where
         T: BeaconChainTypes<EthSpec = E>,
     {
-        if custody_context.data_columns_required_for_bid(self.bid.to_ref()) {
+        if custody_context.data_columns_required_for_bid(&self.bid) {
             custody_context.num_of_data_columns_to_sample(self.bid.epoch())
         } else {
             0
@@ -53,7 +53,7 @@ impl<E: EthSpec> PendingComponents<E> {
 
     /// Returns columns that have all cells present.
     pub fn get_cached_data_columns(&self) -> Vec<Arc<DataColumnSidecar<E>>> {
-        let slot = self.bid.message().slot();
+        let slot = self.bid.slot;
         let block_root = self.block_root;
         self.verified_data_columns
             .iter()
@@ -62,15 +62,13 @@ impl<E: EthSpec> PendingComponents<E> {
     }
 
     /// Returns the indices of columns that have all cells present.
+    ///
+    /// Like `num_completed_columns`, this does not build the sidecars.
     pub fn get_cached_data_columns_indices(&self) -> Vec<ColumnIndex> {
-        let slot = self.bid.message().slot();
-        let block_root = self.block_root;
         self.verified_data_columns
             .iter()
-            .filter_map(|(col_idx, col)| {
-                col.to_full_sidecar(*col_idx, slot, block_root)
-                    .map(|_| *col_idx)
-            })
+            .filter(|(_, column)| column.is_complete())
+            .map(|(column_index, _)| *column_index)
             .collect()
     }
 
@@ -80,7 +78,7 @@ impl<E: EthSpec> PendingComponents<E> {
         &self,
     ) -> Vec<KzgVerifiedCustodyPartialDataColumnGloas<E>> {
         let block_root = self.block_root;
-        let slot = self.bid.slot();
+        let slot = self.bid.slot;
         self.verified_data_columns
             .iter()
             .filter_map(|(idx, col)| {
@@ -166,7 +164,7 @@ impl<E: EthSpec> PendingComponents<E> {
         outcome: PartialColumnsMergeOutcome,
         disable_get_blobs: bool,
     ) -> PartialMergeResult<E> {
-        let slot = self.bid.slot();
+        let slot = self.bid.slot;
 
         let full_columns = outcome
             .newly_complete
@@ -209,8 +207,16 @@ impl<E: EthSpec> PendingComponents<E> {
         self.envelope = Some(envelope);
     }
 
+    /// Returns the number of columns that have all cells present.
+    ///
+    /// This counts without building the sidecars. A column's cells are sized from the bid's
+    /// commitments, which share the sidecar's list bound, so every complete column is also
+    /// returned by `get_cached_data_columns`.
     pub fn num_completed_columns(&self) -> usize {
-        self.get_cached_data_columns().len()
+        self.verified_data_columns
+            .values()
+            .filter(|column| column.is_complete())
+            .count()
     }
 
     /// Returns whether our custody requirement for this block's data columns has been
@@ -272,12 +278,8 @@ impl<E: EthSpec> PendingComponents<E> {
             }
         };
 
-        let available_envelope = AvailableEnvelope::new(
-            envelope.clone(),
-            columns,
-            self.bid.to_ref(),
-            custody_context,
-        )?;
+        let available_envelope =
+            AvailableEnvelope::new(envelope.clone(), columns, &self.bid, custody_context)?;
 
         Ok(Some(AvailableExecutedEnvelope {
             envelope: available_envelope,
@@ -287,7 +289,7 @@ impl<E: EthSpec> PendingComponents<E> {
     }
 
     /// Constructs a fresh `PendingComponents` with no envelope and no columns yet.
-    pub fn new(block_root: Hash256, bid: Arc<SignedExecutionPayloadBid<E>>) -> Self {
+    pub fn new(block_root: Hash256, bid: Arc<ExecutionPayloadBid<E>>) -> Self {
         let span = debug_span!(parent: None, "lh_pending_components", %block_root);
         let _guard = span.clone().entered();
         Self {

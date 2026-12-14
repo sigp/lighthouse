@@ -67,7 +67,8 @@ use directory::DEFAULT_ROOT_DIR;
 use eth2::lighthouse::sync_state::SyncState;
 use eth2::types::{
     self as api_types, BroadcastValidation, EndpointVersion, ForkChoice, ForkChoiceExtraData,
-    ForkChoiceNode, LightClientUpdatesQuery, PublishBlockRequest, ValidatorId,
+    ForkChoiceNode, JsonClientVersion, LightClientUpdatesQuery, PublishBlockRequest, ValidatorId,
+    version_with_commit,
 };
 use eth2::{
     BUILDER_URL_HEADER, CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER,
@@ -186,6 +187,26 @@ impl From<String> for Error {
     fn from(e: String) -> Self {
         Error::Other(e)
     }
+}
+
+/// The header of `block` with the signature of the block, as the `beacon/headers` endpoints
+/// serve it: a BLS signature before Pq, an XMSS signature from Pq on.
+fn block_header_and_signature<E: EthSpec>(
+    block: &SignedBlindedBeaconBlock<E>,
+) -> Result<api_types::BlockHeaderAndSignature, Rejection> {
+    let signature = match (block.signature_pq(), block.signature()) {
+        (Ok(signature), _) => api_types::BlockSignatureBytes::Xmss(Box::new(signature.clone())),
+        (_, Ok(signature)) => api_types::BlockSignatureBytes::from(signature.clone()),
+        (Err(_), Err(e)) => {
+            return Err(warp_utils::reject::custom_server_error(format!(
+                "block has no signature: {e:?}"
+            )));
+        }
+    };
+    Ok(api_types::BlockHeaderAndSignature {
+        message: block.message().block_header(),
+        signature,
+    })
 }
 
 /// Creates a `warp` logging wrapper which we use for Prometheus metrics (not necessarily logging,
@@ -323,8 +344,8 @@ pub fn tracing_logging() -> warp::filters::log::Log<impl Fn(warp::filters::log::
 async fn is_el_offline<T: BeaconChainTypes>(chain: &BeaconChain<T>) -> bool {
     match &chain.execution_layer {
         Some(execution_layer) => execution_layer.is_offline_or_erroring().await,
-        // Running with no execution layer is deliberate when EIP-8025 proofs decide validity.
-        None => !chain.execution_proofs_enabled(),
+        // If there's a proof_engine assume EL is never offline
+        None => false,
     }
 }
 
@@ -780,10 +801,7 @@ pub async fn serve<T: BeaconChainTypes>(
                     let data = api_types::BlockHeaderData {
                         root,
                         canonical: true,
-                        header: api_types::BlockHeaderAndSignature {
-                            message: block.message().block_header(),
-                            signature: block.signature().clone().into(),
-                        },
+                        header: block_header_and_signature(&block)?,
                     };
 
                     Ok(api_types::GenericResponse::from(vec![data])
@@ -824,10 +842,7 @@ pub async fn serve<T: BeaconChainTypes>(
                     let data = api_types::BlockHeaderData {
                         root,
                         canonical,
-                        header: api_types::BlockHeaderAndSignature {
-                            message: block.message().block_header(),
-                            signature: block.signature().clone().into(),
-                        },
+                        header: block_header_and_signature(&block)?,
                     };
 
                     Ok(api_types::ExecutionOptimisticFinalizedResponse {
@@ -1583,6 +1598,10 @@ pub async fn serve<T: BeaconChainTypes>(
     let post_beacon_pool_sync_committees =
         post_beacon_pool_sync_committees(&network_tx_filter, &beacon_pool_path);
 
+    // GET beacon/pool/payload_attestations
+    let get_beacon_pool_payload_attestations =
+        get_beacon_pool_payload_attestations(&beacon_pool_path);
+
     // POST beacon/pool/payload_attestations
     let post_beacon_pool_payload_attestations = post_beacon_pool_payload_attestations(
         &network_tx_filter,
@@ -1787,6 +1806,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     get_light_client_bootstrap::<T>(chain, &block_root, accept_header)
                 })
             },
@@ -1806,6 +1826,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_optimistic_update()
@@ -1854,6 +1875,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_finality_update()
@@ -1904,6 +1926,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_pq_now(&chain, "light client data")?;
                     get_light_client_updates::<T>(chain, query, accept_header)
                 })
             },
@@ -1992,6 +2015,7 @@ pub async fn serve<T: BeaconChainTypes>(
              block_id: BlockId,
              validators: Vec<ValidatorId>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
+                    utils::reject_if_removed_in_pq_now(&chain, "sync committee rewards")?;
                     let (rewards, execution_optimistic, finalized) =
                         sync_committee_rewards::compute_sync_committee_rewards(
                             chain, block_id, validators,
@@ -2365,6 +2389,43 @@ pub async fn serve<T: BeaconChainTypes>(
             warp::reply::json(&api_types::GenericResponse::from(api_types::VersionData {
                 version: version_with_platform(),
             }))
+            .into_response()
+        });
+
+    // GET /v2/node/version
+    let get_node_version_v2 = eth_v2
+        .clone()
+        .and(warp::path("node"))
+        .and(warp::path("version"))
+        .and(warp::path::end())
+        .and(chain_filter.clone())
+        .then(|chain: Arc<BeaconChain<T>>| async move {
+            let execution_client = if let Some(execution_layer) = &chain.execution_layer {
+                match execution_layer.get_engine_version(None).await {
+                    Ok(versions) => versions.into_iter().next(),
+                    Err(e) => {
+                        warn!(
+                            error = ?e,
+                            "Unable to fetch execution client info for /v2/node/version"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            warp::reply::json(&api_types::GenericResponse::from(
+                api_types::VersionDataV2 {
+                    beacon_node: version_with_commit(),
+                    execution_client: execution_client.map(|ec| JsonClientVersion {
+                        code: ec.code.to_string(),
+                        name: ec.name,
+                        version: ec.version,
+                        commit: format!("0x{}", ec.commit),
+                    }),
+                },
+            ))
             .into_response()
         });
 
@@ -3379,9 +3440,6 @@ pub async fn serve<T: BeaconChainTypes>(
                                 api_types::EventTopic::FastConfirmation => {
                                     event_handler.subscribe_fast_confirmation()
                                 }
-                                api_types::EventTopic::InclusionList => {
-                                    event_handler.subscribe_inclusion_list()
-                                }
                             };
 
                             receivers.push(
@@ -3517,6 +3575,7 @@ pub async fn serve<T: BeaconChainTypes>(
                 .uor(get_beacon_pool_proposer_slashings)
                 .uor(get_beacon_pool_voluntary_exits)
                 .uor(get_beacon_pool_bls_to_execution_changes)
+                .uor(get_beacon_pool_payload_attestations)
                 .uor(get_beacon_rewards_blocks)
                 .uor(get_config_fork_schedule)
                 .uor(get_config_spec)
@@ -3527,6 +3586,7 @@ pub async fn serve<T: BeaconChainTypes>(
                 .uor(get_debug_fork_choice)
                 .uor(get_node_identity)
                 .uor(get_node_version)
+                .uor(get_node_version_v2)
                 .uor(get_node_syncing)
                 .uor(get_node_health)
                 .uor(get_node_peers_by_id)

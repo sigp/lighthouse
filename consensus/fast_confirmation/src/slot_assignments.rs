@@ -1,5 +1,13 @@
 //! Committee slot assignments for the Fast Confirmation Rule, resolved on demand from the
 //! committee-cache shufflings covering the `[current-2, current]` epoch window.
+//!
+//! [Modified in Pq] A Pq state holds the attesting sets of its previous, current and next epochs
+//! only, so it cannot give the committees of the epoch before its previous one. The spec's
+//! `get_slot_committee` reads the committees of a slot from the state of the head's ancestor at
+//! that slot. Here the committees of that epoch are those of an earlier window whenever the
+//! shuffling is unchanged, and otherwise come from a shuffling source: a state of the head's
+//! chain that still holds the attesting set of the epoch, see
+//! [`SlotAssignments::shuffling_source_needed`].
 
 use crate::Error;
 use safe_arith::SafeArith;
@@ -59,10 +67,12 @@ impl WindowEpoch {
     }
 
     /// The committee cache for this window position. `Current`/`Previous` are read from the state's
-    /// caches; `PrevPrev` has no cached slot in the state, so its shuffling is recomputed.
+    /// caches; `PrevPrev` has no cached slot in the state, so its shuffling is recomputed, from
+    /// `shuffling_source` if the state no longer holds the attesting set of that epoch.
     fn committee_cache<E: EthSpec>(
         self,
         state: &BeaconState<E>,
+        shuffling_source: Option<&BeaconState<E>>,
         spec: &ChainSpec,
     ) -> Result<Arc<CommitteeCache>, Error> {
         match self {
@@ -74,11 +84,28 @@ impl WindowEpoch {
                 .committee_cache(RelativeEpoch::Previous)
                 .map_err(Error::CommitteeCacheError)?
                 .clone()),
-            Self::PrevPrev => state
-                .initialize_committee_cache(self.epoch(state), spec)
-                .map_err(Error::CommitteeCacheError),
+            Self::PrevPrev => {
+                let epoch = self.epoch(state);
+                let source = if holds_committees_of(state, epoch) {
+                    state
+                } else {
+                    shuffling_source.ok_or(Error::MissingShufflingSource(epoch))?
+                };
+                source
+                    .initialize_committee_cache(epoch, spec)
+                    .map_err(Error::CommitteeCacheError)
+            }
         }
     }
+}
+
+/// Whether the committees of `epoch`, which is not after the current epoch of `state`, can be
+/// computed from `state`.
+///
+/// A Pq state holds the attesting sets of its previous, current and next epochs only. Before Pq
+/// the committees of any epoch follow from the validator registry.
+fn holds_committees_of<E: EthSpec>(state: &BeaconState<E>, epoch: Epoch) -> bool {
+    !state.fork_name_unchecked().pq_enabled() || epoch >= state.previous_epoch()
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +132,7 @@ impl SlotAssignment {
     fn new<E: EthSpec>(
         state: &BeaconState<E>,
         window_epoch: WindowEpoch,
+        shuffling_source: Option<&BeaconState<E>>,
         spec: &ChainSpec,
         prev: Option<&SlotAssignments>,
     ) -> Result<Self, Error> {
@@ -117,7 +145,7 @@ impl SlotAssignment {
         let epoch = window_epoch.epoch(state);
         Ok(Self {
             key,
-            committee_cache: window_epoch.committee_cache(state, spec)?,
+            committee_cache: window_epoch.committee_cache(state, shuffling_source, spec)?,
             epoch_start_slot: epoch.start_slot(E::slots_per_epoch()),
             epoch_end_slot: epoch.end_slot(E::slots_per_epoch()),
         })
@@ -134,18 +162,46 @@ impl SlotAssignments {
     /// Build the `[current-2, current]` committee caches for `state`. When `prev` is supplied (a
     /// rebuild triggered by a head change), any cache whose shuffling is unchanged is re-used from
     /// it rather than rebuilt — the common case where we just rotate the window down an epoch.
+    ///
+    /// `shuffling_source` must be supplied if [`Self::shuffling_source_needed`] asks for it.
     pub(crate) fn new<E: EthSpec>(
         state: &BeaconState<E>,
+        shuffling_source: Option<&BeaconState<E>>,
         spec: &ChainSpec,
         prev: Option<&Self>,
     ) -> Result<Self, Error> {
         Ok(Self {
             assignments: [
-                SlotAssignment::new(state, WindowEpoch::PrevPrev, spec, prev)?,
-                SlotAssignment::new(state, WindowEpoch::Previous, spec, prev)?,
-                SlotAssignment::new(state, WindowEpoch::Current, spec, prev)?,
+                SlotAssignment::new(state, WindowEpoch::PrevPrev, shuffling_source, spec, prev)?,
+                SlotAssignment::new(state, WindowEpoch::Previous, None, spec, prev)?,
+                SlotAssignment::new(state, WindowEpoch::Current, None, spec, prev)?,
             ],
         })
+    }
+
+    /// [New in Pq] The epoch whose committees [`Self::new`] cannot compute from `state` nor take
+    /// from `prev`, if any: the epoch before the previous epoch of a Pq `state`, whose attesting
+    /// set the state no longer holds.
+    ///
+    /// The caller must then supply a shuffling source: a state of the chain of `state` that
+    /// holds the attesting set of that epoch, such as the state of the last block of the epoch,
+    /// or of the last block before it advanced to the epoch.
+    pub(crate) fn shuffling_source_needed<E: EthSpec>(
+        state: &BeaconState<E>,
+        prev: Option<&Self>,
+    ) -> Result<Option<Epoch>, Error> {
+        let window_epoch = WindowEpoch::PrevPrev;
+        let epoch = window_epoch.epoch(state);
+        if holds_committees_of(state, epoch) {
+            return Ok(None);
+        }
+        let key = window_epoch.shuffling_id(state)?;
+        let is_known = prev.is_some_and(|prev| {
+            prev.assignments
+                .iter()
+                .any(|assignment| assignment.key == key)
+        });
+        Ok((!is_known).then_some(epoch))
     }
 
     pub(crate) fn key(&self) -> &AttestationShufflingId {
@@ -202,9 +258,9 @@ fn assigned_slot(
 mod tests {
     use super::*;
     use state_processing::{GloasVerificationContext, per_slot_processing};
-    use types::{MinimalEthSpec, Validator};
+    use types::{Spec, Validator};
 
-    type E = MinimalEthSpec;
+    type E = Spec;
 
     fn genesis_state(n: usize) -> (BeaconState<E>, types::ChainSpec) {
         let spec = E::default_spec();
@@ -249,7 +305,7 @@ mod tests {
     #[test]
     fn builds_from_genesis_state() {
         let (state, spec) = genesis_state(64);
-        SlotAssignments::new::<E>(&state, &spec, None).expect("builds from genesis state");
+        SlotAssignments::new::<E>(&state, None, &spec, None).expect("builds from genesis state");
     }
 
     #[test]
@@ -258,7 +314,7 @@ mod tests {
         let spe = E::slots_per_epoch();
         let start = Slot::new(spe * 2);
         advance_state(&mut state, start, &spec);
-        let sa = SlotAssignments::new::<E>(&state, &spec, None).expect("build");
+        let sa = SlotAssignments::new::<E>(&state, None, &spec, None).expect("build");
 
         let end = Slot::new(spe * 2 + spe - 1);
         for val_idx in 0..state.validators().len() {
@@ -272,7 +328,7 @@ mod tests {
     #[test]
     fn is_in_range_returns_false_for_uncovered_epochs() {
         let (state, spec) = genesis_state(64);
-        let sa = SlotAssignments::new::<E>(&state, &spec, None).expect("build");
+        let sa = SlotAssignments::new::<E>(&state, None, &spec, None).expect("build");
         let far = Slot::new(E::slots_per_epoch() * 5);
         for val_idx in 0..state.validators().len() {
             assert!(!sa.is_in_range(val_idx, far, far).unwrap());

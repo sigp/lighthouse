@@ -6,7 +6,7 @@ use crate::execution_proof_verification::observed_execution_proofs::{
     ObservedExecutionProofs, ProofObservation,
 };
 use crate::shuffling_cache::{ShufflingCache, with_cached_shuffling};
-use crate::validator_pubkey_cache::ValidatorPubkeyCache;
+use crate::validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache};
 use crate::{BeaconChain, BeaconChainError, BeaconChainTypes};
 use parking_lot::RwLock;
 use proof_engine::{ProofEngine, ProofVerificationOutcome};
@@ -18,7 +18,9 @@ use types::execution::{
     ExecutionProof, ExecutionProofEnvelope, NewPayloadRequest, PublicInput,
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
-use types::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+};
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub chain: &'a Arc<BeaconChain<T>>,
@@ -129,11 +131,11 @@ impl GossipVerifiedExecutionProof {
         );
         let signing_root = proof.message.signing_root(domain);
         {
-            let pubkey_cache = ctx.validator_pubkey_cache.read();
-            let pubkey = pubkey_cache
+            let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
+            let pubkey = pubkeys
                 .get(validator_index as usize)
                 .ok_or(Error::UnknownValidatorIndex(validator_index))?;
-            if !proof.signature.verify(pubkey, signing_root) {
+            if !proof.signature.verify(&pubkey, signing_root) {
                 return Err(Error::InvalidSignature);
             }
         }
@@ -242,8 +244,17 @@ fn get_execution_proof<T: BeaconChainTypes>(
         .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,
-        })?
-        .message;
+        })?;
+    // The `NewPayloadRequest` container holds Gloas execution requests, which are not those of
+    // a Pq envelope.
+    let SignedExecutionPayloadEnvelope::Gloas(payload_envelope) = payload_envelope else {
+        return Err(Error::BeaconChainError(Box::new(
+            BeaconChainError::PqNotImplemented(
+                "execution proof of the payload of a Pq envelope".to_owned(),
+            ),
+        )));
+    };
+    let payload_envelope = payload_envelope.message;
 
     // Commitments live on the bid, not the envelope.
     let bid = load_gloas_payload_bid(block_root, chain)
@@ -253,8 +264,7 @@ fn get_execution_proof<T: BeaconChainTypes>(
         })?;
 
     let versioned_hashes = VersionedHashes::<T::EthSpec>::new(
-        bid.message()
-            .blob_kzg_commitments()
+        bid.blob_kzg_commitments
             .iter()
             .map(kzg_commitment_to_versioned_hash)
             .collect(),

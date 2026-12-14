@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use task_executor::TaskExecutor;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tracing::{debug, error, instrument, trace, warn};
+use tracing::{Instrument, Span, debug, error, instrument, trace, warn};
 use types::*;
 use {
     beacon_chain::builder::Witness, beacon_processor::BeaconProcessorChannels,
@@ -45,7 +45,7 @@ use {
 
 pub use sync_methods::{BlockProcessingResult, ChainSegmentProcessId};
 
-pub use gossip_methods::ReprocessAllowance;
+pub use gossip_methods::{PartialGossipOutcome, ReprocessAllowance};
 
 pub type Error<T> = Box<TrySendError<BeaconWorkEvent<T>>>;
 
@@ -127,6 +127,34 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 process_individual: Box::new(process_individual),
                 process_batch: Box::new(process_batch),
             },
+        })
+    }
+
+    /// Create a new `Work` event for an attestation of the Pq fork, which carries the XMSS
+    /// signature of its one attester.
+    pub fn send_unaggregated_attestation_pq(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: SingleAttestationPq,
+        subnet_id: SubnetId,
+        seen_timestamp: Duration,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_attestation_pq(
+                message_id,
+                peer_id,
+                Box::new(attestation),
+                subnet_id,
+                ReprocessAllowance::BlockAndPayload,
+                seen_timestamp,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipAttestationPq(Box::new(process_fn)),
         })
     }
 
@@ -257,7 +285,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     seen_timestamp,
                     topic,
                 )
-                .await
+                .await;
         };
 
         self.try_send(BeaconWorkEvent {
@@ -343,6 +371,24 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let processor = self.clone();
         let process_fn = move || {
             processor.process_gossip_proposer_slashing(message_id, peer_id, *proposer_slashing);
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: false,
+            work: Work::GossipProposerSlashing(Box::new(process_fn)),
+        })
+    }
+
+    /// Create a new `Work` event for some proposer slashing of the Pq fork.
+    pub fn send_gossip_proposer_slashing_pq(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        proposer_slashing: Box<ProposerSlashingPq>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_proposer_slashing_pq(message_id, peer_id, *proposer_slashing);
         };
 
         self.try_send(BeaconWorkEvent {
@@ -531,6 +577,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    /// Create a new `Work` event for a payload attestation message of the Pq fork.
+    pub fn send_gossip_payload_attestation_pq(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        payload_attestation_message: Box<PayloadAttestationMessagePq>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_payload_attestation_pq(
+                message_id,
+                peer_id,
+                payload_attestation_message,
+                ReprocessAllowance::BlockOnly,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipPayloadAttestation(Box::new(process_fn)),
+        })
+    }
+
     /// Create a new `Work` event for some proposer preferences
     pub fn send_gossip_proposer_preferences(
         self: &Arc<Self>,
@@ -546,30 +615,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self.try_send(BeaconWorkEvent {
             drop_during_sync: true,
             work: Work::GossipProposerPreferences(Box::new(process_fn)),
-        })
-    }
-
-    /// Create a new `Work` event for some inclusion list
-    pub fn send_gossip_inclusion_list(
-        self: &Arc<Self>,
-        message_id: MessageId,
-        peer_id: PeerId,
-        inclusion_list: Box<SignedInclusionList>,
-        seen_timestamp: Duration,
-    ) -> Result<(), Error<T::EthSpec>> {
-        let processor = self.clone();
-        let process_fn = move || {
-            processor.process_gossip_inclusion_list(
-                message_id,
-                peer_id,
-                inclusion_list,
-                seen_timestamp,
-            )
-        };
-
-        self.try_send(BeaconWorkEvent {
-            drop_during_sync: true,
-            work: Work::GossipInclusionList(Box::new(process_fn)),
         })
     }
 
@@ -954,6 +999,47 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         });
     }
 
+    /// Starts retrieving the custody columns of a block whose blob data we do not hold yet:
+    /// attempts to fetch the blobs from the EL, then requests the missing cells from peers via
+    /// partial columns. The retrieval is traced within `span`.
+    pub(crate) fn spawn_fetch_block_columns(
+        self: &Arc<Self>,
+        block_root: Hash256,
+        block: Arc<SignedBeaconBlock<T::EthSpec>>,
+        source: EnvelopeSource,
+        span: Span,
+    ) {
+        let task_name = match source {
+            EnvelopeSource::Gossip => "fetch_blobs_gossip",
+            EnvelopeSource::Rpc => "fetch_blobs_rpc",
+            EnvelopeSource::Http => "fetch_blobs_http",
+        };
+        let publish_blobs = true;
+        let self_clone = self.clone();
+        self.executor.spawn(
+            async move {
+                // Building the Fulu header hashes the block body, so keep it off the caller's path.
+                let Some(header_or_bid) = PartialHeaderOrBid::try_from_block(block.as_ref()) else {
+                    debug!("Pre-Fulu block passed to spawn_fetch_block_columns");
+                    return;
+                };
+                self_clone
+                    .fetch_engine_blobs_and_publish_full(
+                        header_or_bid.clone(),
+                        block_root,
+                        publish_blobs,
+                        source,
+                    )
+                    .await;
+                self_clone
+                    .publish_partial_data_columns(header_or_bid, block_root)
+                    .await
+            }
+            .instrument(span),
+            task_name,
+        );
+    }
+
     pub async fn fetch_engine_blobs_and_publish_full(
         self: &Arc<Self>,
         header_or_bid: PartialHeaderOrBid<T::EthSpec>,
@@ -1176,13 +1262,18 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             Ok(Some((availability_processing_status, data_columns_to_publish))) => {
                 self.publish_data_columns_gradually(data_columns_to_publish, block_root);
                 match &availability_processing_status {
-                    AvailabilityProcessingStatus::Imported(_, hash) => {
+                    AvailabilityProcessingStatus::Imported(imported_slot, imported_root) => {
                         debug!(
                             result = "imported block and custody columns",
-                            block_hash = %hash,
+                            block_root = %imported_root,
                             "Block components available via reconstruction"
                         );
                         self.chain.recompute_head_at_current_slot().await;
+                        self.notify_import_after_column(
+                            *imported_slot,
+                            *imported_root,
+                            EnvelopeSource::Gossip,
+                        );
                     }
                     AvailabilityProcessingStatus::MissingComponents(_, _) => {
                         debug!(

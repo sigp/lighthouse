@@ -16,6 +16,7 @@ use enr::{CombinedKey, Enr};
 use fork_choice::PayloadStatus;
 #[cfg(feature = "network")]
 use libp2p::multiaddr::Multiaddr;
+use lighthouse_version::{COMMIT_PREFIX, client_name};
 use mediatype::{MediaType, MediaTypeList, names};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -359,7 +360,7 @@ pub struct ValidatorData {
     pub validator: Validator,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ValidatorBalanceData {
     #[serde(with = "serde_utils::quoted_u64")]
     pub index: u64,
@@ -566,6 +567,11 @@ pub struct ProposerPreferencesQuery {
     pub dependent_root: Option<Hash256>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct PayloadAttestationPoolQuery {
+    pub slot: Option<Slot>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidatorsQuery {
@@ -635,10 +641,55 @@ pub struct HeadersQuery {
     pub parent_root: Option<Hash256>,
 }
 
+/// The signature of a block as the API serves it with the block's header: a BLS signature
+/// before Pq, an XMSS signature from Pq on. Both are 0x-prefixed hex, of different lengths.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BlockSignatureBytes {
+    Bls(SignatureBytes),
+    Xmss(Box<XmssSignature>),
+}
+
+impl From<SignatureBytes> for BlockSignatureBytes {
+    fn from(signature: SignatureBytes) -> Self {
+        Self::Bls(signature)
+    }
+}
+
+impl From<Signature> for BlockSignatureBytes {
+    fn from(signature: Signature) -> Self {
+        Self::Bls(signature.into())
+    }
+}
+
+impl From<XmssSignature> for BlockSignatureBytes {
+    fn from(signature: XmssSignature) -> Self {
+        Self::Xmss(Box::new(signature))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockHeaderAndSignature {
     pub message: BeaconBlockHeader,
-    pub signature: SignatureBytes,
+    pub signature: BlockSignatureBytes,
+}
+
+/// The body of `POST beacon/pool/attestations`: single attestations with BLS signatures before
+/// Pq, with XMSS signatures from Pq on. The two are told apart by the length of the signatures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SingleAttestations {
+    Bls(Vec<SingleAttestation>),
+    Pq(Vec<SingleAttestationPq>),
+}
+
+/// The body of `POST beacon/pool/payload_attestations`: payload attestation messages with BLS
+/// signatures before Pq, with XMSS signatures from Pq on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PayloadAttestationMessages {
+    Bls(Vec<PayloadAttestationMessage>),
+    Pq(Vec<PayloadAttestationMessagePq>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -693,6 +744,33 @@ pub struct MetaData {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VersionData {
     pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionDataV2 {
+    pub beacon_node: JsonClientVersion,
+    // The execution_client field will not be shown if it is offline, to conform to the spec
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_client: Option<JsonClientVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonClientVersion {
+    pub code: String,
+    #[serde(default)]
+    pub name: String,
+    pub version: String,
+    pub commit: String,
+}
+
+/// Returns Lighthouse client version information
+pub fn version_with_commit() -> JsonClientVersion {
+    JsonClientVersion {
+        code: "LH".to_string(),
+        name: client_name().to_string(),
+        version: format!("v{}", lighthouse_version::version()),
+        commit: format!("0x{}", COMMIT_PREFIX),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -882,17 +960,82 @@ pub struct PtcDuty {
     pub slot: Slot,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InclusionListDuty {
-    pub pubkey: PublicKeyBytes,
-    #[serde(with = "serde_utils::quoted_u64")]
-    pub validator_index: u64,
-    pub slot: Slot,
+/// The `randao_reveal` query parameter of a block production request, as 0x-prefixed hex: the
+/// BLS signature of the proposer before Pq, the SSZ encoding of the proposer's `VrfProof` for
+/// the slot from Pq on.
+///
+/// The two have different lengths, 96 and 1,024 bytes, which is how the parameter is told
+/// apart when it is parsed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RandaoRevealQuery {
+    Signature(SignatureBytes),
+    VrfProof(VrfProof),
+}
+
+impl fmt::Display for RandaoRevealQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signature(signature) => write!(f, "{signature}"),
+            Self::VrfProof(proof) => {
+                write!(f, "{}", serde_utils::hex::encode(proof.as_ssz_bytes()))
+            }
+        }
+    }
+}
+
+impl FromStr for RandaoRevealQuery {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bytes = serde_utils::hex::decode(s)
+            .map_err(|e| format!("randao_reveal is not 0x-prefixed hex: {e:?}"))?;
+        if bytes.len() == <VrfProof as Decode>::ssz_fixed_len() {
+            VrfProof::from_ssz_bytes(&bytes)
+                .map(Self::VrfProof)
+                .map_err(|e| format!("randao_reveal is not a VRF proof: {e:?}"))
+        } else {
+            SignatureBytes::deserialize(&bytes)
+                .map(Self::Signature)
+                .map_err(|e| format!("randao_reveal is not a BLS signature: {e:?}"))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RandaoRevealQuery {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<SignatureBytes> for RandaoRevealQuery {
+    fn from(signature: SignatureBytes) -> Self {
+        Self::Signature(signature)
+    }
+}
+
+impl From<&SignatureBytes> for RandaoRevealQuery {
+    fn from(signature: &SignatureBytes) -> Self {
+        Self::Signature(signature.clone())
+    }
+}
+
+impl From<VrfProof> for RandaoRevealQuery {
+    fn from(proof: VrfProof) -> Self {
+        Self::VrfProof(proof)
+    }
+}
+
+impl From<&VrfProof> for RandaoRevealQuery {
+    fn from(proof: &VrfProof) -> Self {
+        Self::VrfProof(proof.clone())
+    }
 }
 
 #[derive(Clone, Deserialize)]
 pub struct ValidatorBlocksQuery {
-    pub randao_reveal: SignatureBytes,
+    pub randao_reveal: RandaoRevealQuery,
     pub graffiti: Option<Graffiti>,
     pub skip_randao_verification: SkipRandaoVerification,
     pub include_payload: Option<bool>,
@@ -948,9 +1091,23 @@ pub struct LightClientUpdatesQuery {
     pub count: u64,
 }
 
+/// A chunk of the SSZ response to `GET /eth/v1/beacon/light_client/updates`:
+/// `response_chunk_len (u64 LE) ++ context ++ payload`, where `response_chunk_len` covers
+/// `context ++ payload`.
+///
+/// `Encode` is manual.
+/// A derived container would add offsets, and it panics on
+/// `LightClientUpdate` because some variants are fixed-size.
 pub struct LightClientUpdateResponseChunk<E: EthSpec> {
-    pub response_chunk_len: u64,
-    pub response_chunk: LightClientUpdateResponseChunkInner<E>,
+    pub context: [u8; 4],
+    pub payload: LightClientUpdate<E>,
+}
+
+impl<E: EthSpec> LightClientUpdateResponseChunk<E> {
+    /// The byte length of `context ++ payload`.
+    fn response_chunk_len(&self) -> usize {
+        self.context.len() + self.payload.ssz_bytes_len()
+    }
 }
 
 impl<E: EthSpec> Encode for LightClientUpdateResponseChunk<E> {
@@ -959,21 +1116,14 @@ impl<E: EthSpec> Encode for LightClientUpdateResponseChunk<E> {
     }
 
     fn ssz_bytes_len(&self) -> usize {
-        0_u64.ssz_bytes_len()
-            + self.response_chunk.context.len()
-            + self.response_chunk.payload.ssz_bytes_len()
+        size_of::<u64>() + self.response_chunk_len()
     }
 
     fn ssz_append(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(&self.response_chunk_len.to_le_bytes());
-        buf.extend_from_slice(&self.response_chunk.context);
-        self.response_chunk.payload.ssz_append(buf);
+        buf.extend_from_slice(&(self.response_chunk_len() as u64).to_le_bytes());
+        buf.extend_from_slice(&self.context);
+        self.payload.ssz_append(buf);
     }
-}
-
-pub struct LightClientUpdateResponseChunkInner<E: EthSpec> {
-    pub context: [u8; 4],
-    pub payload: LightClientUpdate<E>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -1289,7 +1439,6 @@ pub type VersionedSseExecutionPayloadBid<E> = ForkVersionedResponse<SignedExecut
 pub type VersionedSseProposerPreferences = ForkVersionedResponse<SignedProposerPreferences>;
 pub type VersionedSsePayloadAttestationMessage = ForkVersionedResponse<PayloadAttestationMessage>;
 pub type VersionedSseHeadV2 = ForkVersionedResponse<SseHeadV2>;
-pub type VersionedSseInclusionList = ForkVersionedResponse<SignedInclusionList>;
 
 impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
     fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
@@ -1319,7 +1468,8 @@ impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Heze => {
+            | ForkName::Heze
+            | ForkName::Pq => {
                 Self::V3(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
@@ -1379,7 +1529,6 @@ pub enum EventKind<E: EthSpec> {
     ProposerPreferences(Box<VersionedSseProposerPreferences>),
     PayloadAttestationMessage(Box<VersionedSsePayloadAttestationMessage>),
     FastConfirmation(SseFastConfirmation),
-    InclusionList(Box<VersionedSseInclusionList>),
 }
 
 impl<E: EthSpec> EventKind<E> {
@@ -1410,7 +1559,6 @@ impl<E: EthSpec> EventKind<E> {
             EventKind::ProposerPreferences(_) => "proposer_preferences",
             EventKind::PayloadAttestationMessage(_) => "payload_attestation_message",
             EventKind::FastConfirmation(_) => "fast_confirmation",
-            EventKind::InclusionList(_) => "inclusion_list",
         }
     }
 
@@ -1545,11 +1693,6 @@ impl<E: EthSpec> EventKind<E> {
                     ServerError::InvalidServerSentEvent(format!("Fast Confirmation: {:?}", e))
                 })?,
             )),
-            "inclusion_list" => Ok(EventKind::InclusionList(Box::new(
-                serde_json::from_str(data).map_err(|e| {
-                    ServerError::InvalidServerSentEvent(format!("Inclusion List: {:?}", e))
-                })?,
-            ))),
             _ => Err(ServerError::InvalidServerSentEvent(
                 "Could not parse event tag".to_string(),
             )),
@@ -1592,7 +1735,6 @@ pub enum EventTopic {
     ProposerPreferences,
     PayloadAttestationMessage,
     FastConfirmation,
-    InclusionList,
 }
 
 impl FromStr for EventTopic {
@@ -1625,7 +1767,6 @@ impl FromStr for EventTopic {
             "proposer_preferences" => Ok(EventTopic::ProposerPreferences),
             "payload_attestation_message" => Ok(EventTopic::PayloadAttestationMessage),
             "fast_confirmation" => Ok(EventTopic::FastConfirmation),
-            "inclusion_list" => Ok(EventTopic::InclusionList),
             _ => Err("event topic cannot be parsed.".to_string()),
         }
     }
@@ -1663,7 +1804,6 @@ impl fmt::Display for EventTopic {
                 write!(f, "payload_attestation_message")
             }
             EventTopic::FastConfirmation => write!(f, "fast_confirmation"),
-            EventTopic::InclusionList => write!(f, "inclusion_list"),
         }
     }
 }
@@ -1912,13 +2052,16 @@ mod tests {
 
     #[test]
     fn ssz_signed_block_contents_pre_deneb() {
-        type E = MainnetEthSpec;
+        type E = Spec;
         let spec = ForkName::Capella.make_genesis_spec(E::default_spec());
 
-        let block: PublishBlockRequest<E> = Arc::new(SignedBeaconBlock::from_block(
-            BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
-            Signature::empty(),
-        ))
+        let block: PublishBlockRequest<E> = Arc::new(
+            SignedBeaconBlock::from_block(
+                BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
+                Signature::empty(),
+            )
+            .unwrap(),
+        )
         .try_into()
         .expect("should convert into signed block contents");
 
@@ -1930,13 +2073,14 @@ mod tests {
 
     #[test]
     fn ssz_signed_block_contents_with_blobs() {
-        type E = MainnetEthSpec;
+        type E = Spec;
         let spec = ForkName::Deneb.make_genesis_spec(E::default_spec());
 
         let block = SignedBeaconBlock::from_block(
             BeaconBlock::<E>::Deneb(BeaconBlockDeneb::empty(&spec)),
             Signature::empty(),
-        );
+        )
+        .unwrap();
         let blobs = BlobsList::<E>::try_from(vec![Blob::<E>::default()]).unwrap();
         let kzg_proofs = KzgProofs::<E>::try_from(vec![KzgProof::empty()]).unwrap();
         let signed_block_contents =
@@ -2040,7 +2184,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
         #[serde(bound = "E: EthSpec")]
         struct Helper<E: EthSpec> {
             block: serde_json::Value,
-            execution_payload_envelope: ExecutionPayloadEnvelope<E>,
+            execution_payload_envelope: serde_json::Value,
             kzg_proofs: KzgProofs<E>,
             #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
             blobs: BlobsList<E>,
@@ -2049,10 +2193,15 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
 
         let block = BeaconBlock::context_deserialize(helper.block, context)
             .map_err(serde::de::Error::custom)?;
+        let execution_payload_envelope = ExecutionPayloadEnvelope::context_deserialize(
+            helper.execution_payload_envelope,
+            context,
+        )
+        .map_err(serde::de::Error::custom)?;
 
         Ok(Self {
             block,
-            execution_payload_envelope: helper.execution_payload_envelope,
+            execution_payload_envelope,
             kzg_proofs: helper.kzg_proofs,
             blobs: helper.blobs,
         })
@@ -2060,19 +2209,22 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for BlockAndEnvelope<E> 
 }
 
 impl<E: EthSpec> BlockAndEnvelope<E> {
-    /// SSZ decode with fork variant passed in explicitly (the `block` field is fork-versioned).
+    /// SSZ decode with fork variant passed in explicitly (the `block` and
+    /// `execution_payload_envelope` fields are fork-versioned).
     pub fn from_ssz_bytes_for_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, DecodeError> {
         let mut builder = ssz::SszDecoderBuilder::new(bytes);
 
         builder.register_anonymous_variable_length_item()?;
-        builder.register_type::<ExecutionPayloadEnvelope<E>>()?;
+        builder.register_anonymous_variable_length_item()?;
         builder.register_type::<KzgProofs<E>>()?;
         builder.register_type::<BlobsList<E>>()?;
 
         let mut decoder = builder.build()?;
         let block = decoder
             .decode_next_with(|bytes| BeaconBlock::from_ssz_bytes_for_fork(bytes, fork_name))?;
-        let execution_payload_envelope = decoder.decode_next()?;
+        let execution_payload_envelope = decoder.decode_next_with(|bytes| {
+            ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+        })?;
         let kzg_proofs = decoder.decode_next()?;
         let blobs = decoder.decode_next()?;
 
@@ -2114,13 +2266,70 @@ impl<E: EthSpec> ProduceBlockV4Response<E> {
 /// A signed execution payload envelope bundled with blobs and KZG proofs for stateless
 /// publishing via `POST beacon/execution_payload_envelopes`, used when the receiving beacon node
 /// does not have the blobs cached.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Encode)]
 #[serde(bound = "E: EthSpec")]
 pub struct SignedExecutionPayloadEnvelopeContents<E: EthSpec> {
     pub signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<E>,
     pub kzg_proofs: KzgProofs<E>,
     #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
     pub blobs: BlobsList<E>,
+}
+
+impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName>
+    for SignedExecutionPayloadEnvelopeContents<E>
+{
+    fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(bound = "E: EthSpec")]
+        struct Helper<E: EthSpec> {
+            signed_execution_payload_envelope: serde_json::Value,
+            kzg_proofs: KzgProofs<E>,
+            #[serde(with = "ssz_types::serde_utils::list_of_hex_fixed_vec")]
+            blobs: BlobsList<E>,
+        }
+        let helper = Helper::<E>::deserialize(deserializer).map_err(serde::de::Error::custom)?;
+
+        let signed_execution_payload_envelope =
+            SignedExecutionPayloadEnvelope::context_deserialize(
+                helper.signed_execution_payload_envelope,
+                context,
+            )
+            .map_err(serde::de::Error::custom)?;
+
+        Ok(Self {
+            signed_execution_payload_envelope,
+            kzg_proofs: helper.kzg_proofs,
+            blobs: helper.blobs,
+        })
+    }
+}
+
+impl<E: EthSpec> SignedExecutionPayloadEnvelopeContents<E> {
+    /// SSZ decode with fork variant passed in explicitly (the
+    /// `signed_execution_payload_envelope` field is fork-versioned).
+    pub fn from_ssz_bytes_for_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, DecodeError> {
+        let mut builder = ssz::SszDecoderBuilder::new(bytes);
+
+        builder.register_anonymous_variable_length_item()?;
+        builder.register_type::<KzgProofs<E>>()?;
+        builder.register_type::<BlobsList<E>>()?;
+
+        let mut decoder = builder.build()?;
+        let signed_execution_payload_envelope = decoder.decode_next_with(|bytes| {
+            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+        })?;
+        let kzg_proofs = decoder.decode_next()?;
+        let blobs = decoder.decode_next()?;
+
+        Ok(Self {
+            signed_execution_payload_envelope,
+            kzg_proofs,
+            blobs,
+        })
+    }
 }
 
 impl<E: EthSpec> FullBlockContents<E> {
@@ -2190,17 +2399,22 @@ impl<E: EthSpec> FullBlockContents<E> {
         }
     }
 
-    /// Signs `self`, producing a `SignedBlockContents`.
+    /// Signs `self` with a BLS key, producing a `SignedBlockContents`.
+    ///
+    /// Returns an error for a Pq block, which carries an XMSS signature.
     pub fn sign(
         self,
         secret_key: &SecretKey,
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> PublishBlockRequest<E> {
+    ) -> Result<PublishBlockRequest<E>, BeaconStateError> {
         let (block, maybe_blobs) = self.deconstruct();
-        let signed_block = block.sign(secret_key, fork, genesis_validators_root, spec);
-        PublishBlockRequest::new(Arc::new(signed_block), maybe_blobs)
+        let signed_block = block.sign(secret_key, fork, genesis_validators_root, spec)?;
+        Ok(PublishBlockRequest::new(
+            Arc::new(signed_block),
+            maybe_blobs,
+        ))
     }
 }
 
@@ -2762,6 +2976,102 @@ mod test {
     use super::*;
 
     #[test]
+    fn light_client_update_response_chunk_encoding() {
+        let mut u = types::test_utils::test_unstructured();
+        let updates: [LightClientUpdate<MainnetEthSpec>; 2] = [
+            LightClientUpdate::Altair(<_>::arbitrary(&mut u).unwrap()),
+            LightClientUpdate::Fulu(<_>::arbitrary(&mut u).unwrap()),
+        ];
+        for update in updates {
+            let context = [1, 2, 3, 4];
+            let payload = update.as_ssz_bytes();
+            let chunk = LightClientUpdateResponseChunk {
+                context,
+                payload: update,
+            };
+
+            let response_chunk_len = (context.len() + payload.len()) as u64;
+            let expected = [&response_chunk_len.to_le_bytes()[..], &context, &payload].concat();
+            assert_eq!(chunk.as_ssz_bytes(), expected);
+            assert_eq!(chunk.ssz_bytes_len(), expected.len());
+        }
+    }
+
+    #[test]
+    fn envelope_containers_decode_by_fork() {
+        let mut u = types::test_utils::test_unstructured();
+        let gloas_envelope =
+            SignedExecutionPayloadEnvelope::<Spec>::Gloas(<_>::arbitrary(&mut u).unwrap());
+        let pq_envelope =
+            SignedExecutionPayloadEnvelope::<Spec>::Pq(<_>::arbitrary(&mut u).unwrap());
+
+        for (fork_name, envelope, other_fork_name) in [
+            (ForkName::Gloas, gloas_envelope, ForkName::Pq),
+            (ForkName::Pq, pq_envelope, ForkName::Gloas),
+        ] {
+            let signed_contents = SignedExecutionPayloadEnvelopeContents {
+                signed_execution_payload_envelope: envelope.clone(),
+                kzg_proofs: KzgProofs::<Spec>::default(),
+                blobs: BlobsList::<Spec>::default(),
+            };
+            let ssz_bytes = signed_contents.as_ssz_bytes();
+            let json = serde_json::to_value(&signed_contents).unwrap();
+            assert_eq!(
+                SignedExecutionPayloadEnvelopeContents::from_ssz_bytes_for_fork(
+                    &ssz_bytes, fork_name
+                ),
+                Ok(signed_contents.clone())
+            );
+            assert_eq!(
+                SignedExecutionPayloadEnvelopeContents::<Spec>::context_deserialize(
+                    json.clone(),
+                    fork_name
+                )
+                .unwrap(),
+                signed_contents
+            );
+            // The envelope of another fork is another container.
+            assert!(
+                SignedExecutionPayloadEnvelopeContents::<Spec>::from_ssz_bytes_for_fork(
+                    &ssz_bytes,
+                    other_fork_name
+                )
+                .is_err()
+            );
+            assert!(
+                SignedExecutionPayloadEnvelopeContents::<Spec>::context_deserialize(
+                    json,
+                    other_fork_name
+                )
+                .is_err()
+            );
+
+            let spec = fork_name.make_genesis_spec(Spec::default_spec());
+            let block_and_envelope = BlockAndEnvelope {
+                block: BeaconBlock::<Spec>::empty(&spec),
+                execution_payload_envelope: envelope.into_message(),
+                kzg_proofs: KzgProofs::<Spec>::default(),
+                blobs: BlobsList::<Spec>::default(),
+            };
+            assert_eq!(
+                BlockAndEnvelope::from_ssz_bytes_for_fork(
+                    &block_and_envelope.as_ssz_bytes(),
+                    fork_name
+                ),
+                Ok(block_and_envelope.clone())
+            );
+            assert_eq!(
+                BlockAndEnvelope::<Spec>::context_deserialize(
+                    serde_json::to_value(&block_and_envelope).unwrap(),
+                    fork_name
+                )
+                .unwrap(),
+                block_and_envelope
+            );
+        }
+    }
+
+    #[test]
     fn sse_block_json_fields() {
         let block_hash = ExecutionBlockHash::repeat_byte(0x22);
         let block_event = SseBlock {
@@ -2805,13 +3115,12 @@ mod test {
 
     #[test]
     fn test_publish_block_request_context_deserialize() {
-        let round_trip_test = |request: PublishBlockRequest<MainnetEthSpec>| {
+        let round_trip_test = |request: PublishBlockRequest<Spec>| {
             let fork_name = request.signed_block().fork_name_unchecked();
             let json_str = serde_json::to_string(&request).unwrap();
             let mut de = serde_json::Deserializer::from_str(&json_str);
             let deserialized_request =
-                PublishBlockRequest::<MainnetEthSpec>::context_deserialize(&mut de, fork_name)
-                    .unwrap();
+                PublishBlockRequest::<Spec>::context_deserialize(&mut de, fork_name).unwrap();
             assert_eq!(request, deserialized_request);
         };
 
@@ -2823,8 +3132,8 @@ mod test {
                 <_>::arbitrary(&mut u).unwrap()
             );
             let request = if fork_name.deneb_enabled() && !fork_name.gloas_enabled() {
-                let kzg_proofs = KzgProofs::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
-                let blobs = BlobsList::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let kzg_proofs = KzgProofs::<Spec>::arbitrary(&mut u).unwrap();
+                let blobs = BlobsList::<Spec>::arbitrary(&mut u).unwrap();
                 let block_contents = SignedBlockContents {
                     signed_block: Arc::new(signed_beacon_block),
                     kzg_proofs,
@@ -2841,13 +3150,12 @@ mod test {
 
     #[test]
     fn test_signed_block_contents_context_deserialize() {
-        let round_trip_test = |contents: SignedBlockContents<MainnetEthSpec>| {
+        let round_trip_test = |contents: SignedBlockContents<Spec>| {
             let fork_name = contents.signed_block.fork_name_unchecked();
             let json_str = serde_json::to_string(&contents).unwrap();
             let mut de = serde_json::Deserializer::from_str(&json_str);
             let deserialized_contents =
-                SignedBlockContents::<MainnetEthSpec>::context_deserialize(&mut de, fork_name)
-                    .unwrap();
+                SignedBlockContents::<Spec>::context_deserialize(&mut de, fork_name).unwrap();
             assert_eq!(contents, deserialized_contents);
         };
 
@@ -2859,8 +3167,8 @@ mod test {
                 SignedBeaconBlock,
                 <_>::arbitrary(&mut u).unwrap()
             );
-            let kzg_proofs = KzgProofs::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
-            let blobs = BlobsList::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+            let kzg_proofs = KzgProofs::<Spec>::arbitrary(&mut u).unwrap();
+            let blobs = BlobsList::<Spec>::arbitrary(&mut u).unwrap();
             let block_contents = SignedBlockContents {
                 signed_block: Arc::new(signed_beacon_block),
                 kzg_proofs,
@@ -2882,26 +3190,15 @@ mod test {
 
         let payloads = [
             ExecutionPayload::Bellatrix(
-                ExecutionPayloadBellatrix::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                ExecutionPayloadBellatrix::<Spec>::arbitrary(&mut u).unwrap(),
             ),
-            ExecutionPayload::Capella(
-                ExecutionPayloadCapella::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Deneb(
-                ExecutionPayloadDeneb::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Electra(
-                ExecutionPayloadElectra::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Fulu(
-                ExecutionPayloadFulu::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Gloas(
-                ExecutionPayloadGloas::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
-            ExecutionPayload::Heze(
-                ExecutionPayloadHeze::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
-            ),
+            ExecutionPayload::Capella(ExecutionPayloadCapella::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Deneb(ExecutionPayloadDeneb::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Electra(ExecutionPayloadElectra::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Fulu(ExecutionPayloadFulu::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Gloas(ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Heze(ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap()),
+            ExecutionPayload::Pq(ExecutionPayloadPq::<Spec>::arbitrary(&mut u).unwrap()),
         ];
         let merged_forks = &ForkName::list_all()[2..];
         assert_eq!(
@@ -2925,9 +3222,9 @@ mod test {
         let payloads = [
             {
                 let execution_payload = ExecutionPayload::Deneb(
-                    ExecutionPayloadDeneb::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadDeneb::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2935,9 +3232,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Electra(
-                    ExecutionPayloadElectra::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadElectra::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2945,9 +3242,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Fulu(
-                    ExecutionPayloadFulu::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadFulu::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2955,9 +3252,9 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Gloas(
-                    ExecutionPayloadGloas::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadGloas::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,
@@ -2965,9 +3262,18 @@ mod test {
             },
             {
                 let execution_payload = ExecutionPayload::Heze(
-                    ExecutionPayloadHeze::<MainnetEthSpec>::arbitrary(&mut u).unwrap(),
+                    ExecutionPayloadHeze::<Spec>::arbitrary(&mut u).unwrap(),
                 );
-                let blobs_bundle = BlobsBundle::<MainnetEthSpec>::arbitrary(&mut u).unwrap();
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
+                ExecutionPayloadAndBlobs {
+                    execution_payload,
+                    blobs_bundle,
+                }
+            },
+            {
+                let execution_payload =
+                    ExecutionPayload::Pq(ExecutionPayloadPq::<Spec>::arbitrary(&mut u).unwrap());
+                let blobs_bundle = BlobsBundle::<Spec>::arbitrary(&mut u).unwrap();
                 ExecutionPayloadAndBlobs {
                     execution_payload,
                     blobs_bundle,

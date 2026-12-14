@@ -7,8 +7,8 @@ use tree_hash_derive::TreeHash;
 
 use crate::{
     attestation::{
-        Attestation, AttestationBase, AttestationElectra, AttestationGloas, AttestationRef,
-        SelectionProof,
+        Attestation, AttestationBase, AttestationElectra, AttestationError, AttestationGloas,
+        AttestationRef, SelectionProof,
     },
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot},
     fork::{Fork, ForkName},
@@ -87,6 +87,9 @@ impl<E: EthSpec> AggregateAndProof<E> {
     /// `aggregate.data.slot` with `secret_key`.
     ///
     /// If `selection_proof.is_none()` it will be computed locally.
+    ///
+    /// Returns an `IncorrectStateVariant` error for a Pq attestation, see
+    /// [`Self::from_attestation`].
     pub fn from_aggregate(
         aggregator_index: u64,
         aggregate: AttestationRef<'_, E>,
@@ -95,7 +98,7 @@ impl<E: EthSpec> AggregateAndProof<E> {
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> Self {
+    ) -> Result<Self, AttestationError> {
         let selection_proof = selection_proof.unwrap_or_else(|| {
             SelectionProof::new::<E>(
                 aggregate.data().slot,
@@ -114,27 +117,31 @@ impl<E: EthSpec> AggregateAndProof<E> {
     }
 
     /// Produces a new `AggregateAndProof` given a `selection_proof`
+    ///
+    /// Returns an `IncorrectStateVariant` error for a Pq attestation: there are no aggregators
+    /// from Pq on, so no variant holds one.
     pub fn from_attestation(
         aggregator_index: u64,
         aggregate: Attestation<E>,
         selection_proof: SelectionProof,
-    ) -> Self {
+    ) -> Result<Self, AttestationError> {
         match aggregate {
-            Attestation::Base(aggregate) => Self::Base(AggregateAndProofBase {
+            Attestation::Base(aggregate) => Ok(Self::Base(AggregateAndProofBase {
                 aggregator_index,
                 aggregate,
                 selection_proof: selection_proof.into(),
-            }),
-            Attestation::Electra(aggregate) => Self::Electra(AggregateAndProofElectra {
+            })),
+            Attestation::Electra(aggregate) => Ok(Self::Electra(AggregateAndProofElectra {
                 aggregator_index,
                 aggregate,
                 selection_proof: selection_proof.into(),
-            }),
-            Attestation::Gloas(aggregate) => Self::Gloas(AggregateAndProofGloas {
+            })),
+            Attestation::Gloas(aggregate) => Ok(Self::Gloas(AggregateAndProofGloas {
                 aggregator_index,
                 aggregate,
                 selection_proof: selection_proof.into(),
-            }),
+            })),
+            Attestation::Pq(_) => Err(AttestationError::IncorrectStateVariant),
         }
     }
 

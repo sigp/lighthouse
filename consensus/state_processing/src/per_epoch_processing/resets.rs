@@ -8,13 +8,17 @@ use types::state::BeaconState;
 pub fn process_eth1_data_reset<E: EthSpec>(
     state: &mut BeaconState<E>,
 ) -> Result<(), EpochProcessingError> {
+    // The eth1 data votes are removed in Pq (EIP-8015).
+    if state.fork_name_unchecked().pq_enabled() {
+        return Ok(());
+    }
     if state
         .slot()
         .safe_add(1)?
         .safe_rem(E::SlotsPerEth1VotingPeriod::to_u64())?
         == 0
     {
-        *state.eth1_data_votes_mut() = List::empty();
+        *state.eth1_data_votes_mut()? = List::empty();
     }
     Ok(())
 }

@@ -7,6 +7,72 @@ use crate::test_utils::*;
 use crate::*;
 use rayon::prelude::*;
 use tempfile::tempdir;
+use types::XmssPublicKey;
+
+#[test]
+fn xmss_leaf_counter_survives_races_and_restarts() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("slashing_protection.sqlite");
+    let db = SlashingDatabase::create(&path).unwrap();
+    let pubkey = pubkey(0);
+    let xmss_key = XmssPublicKey::from([7; 36]);
+    let leaves = 1..=u32::MAX;
+    db.register_validator(pubkey).unwrap();
+    db.with_transaction(|txn| db.start_xmss_leaf_counter(txn, &xmss_key, 1))
+        .unwrap();
+
+    // Messages that are signed at the same time, each of them twice.
+    let roots = (0..16).map(Hash256::with_last_byte).collect::<Vec<_>>();
+    let requests = roots.iter().chain(&roots).copied().collect::<Vec<_>>();
+    let barrier = std::sync::Barrier::new(requests.len());
+    let leaf_of_root = std::thread::scope(|scope| {
+        let (db, barrier, xmss_key, leaves) = (&db, &barrier, &xmss_key, &leaves);
+        let workers = requests
+            .iter()
+            .map(|&root| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    let leaf = db
+                        .with_transaction(|txn| {
+                            db.next_xmss_leaf(txn, &pubkey, xmss_key, leaves.clone(), root)
+                        })
+                        .unwrap();
+                    (root, leaf)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut leaf_of_root = std::collections::HashMap::new();
+        for worker in workers {
+            let (root, leaf) = worker.join().unwrap();
+            // Both requests for a message get the same leaf.
+            assert_eq!(*leaf_of_root.entry(root).or_insert(leaf), leaf);
+        }
+        leaf_of_root
+    });
+
+    // No two messages share a leaf, and no leaf was skipped.
+    let mut used = leaf_of_root.values().copied().collect::<Vec<_>>();
+    used.sort_unstable();
+    assert_eq!(used, (1..=roots.len() as u32).collect::<Vec<_>>());
+
+    drop(db);
+    let db = SlashingDatabase::open(&path).unwrap();
+    assert!(matches!(
+        db.export_all_interchange_info(Hash256::ZERO),
+        Err(InterchangeError::XmssLeavesNotRepresentable(key)) if key == pubkey
+    ));
+    let next_leaf = |root| {
+        db.with_transaction(|txn| db.next_xmss_leaf(txn, &pubkey, &xmss_key, leaves.clone(), root))
+    };
+    for root in &roots {
+        assert_eq!(next_leaf(*root), Ok(leaf_of_root[root]));
+    }
+    // The counter goes on after the last leaf used before the restart.
+    assert_eq!(
+        next_leaf(Hash256::repeat_byte(0xff)),
+        Ok(roots.len() as u32 + 1)
+    );
+}
 
 #[test]
 fn block_same_slot() {

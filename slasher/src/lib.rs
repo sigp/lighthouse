@@ -1,6 +1,6 @@
 #![deny(missing_debug_implementations)]
 #![cfg_attr(
-    not(any(feature = "mdbx", feature = "lmdb", feature = "redb")),
+    not(any(feature = "lmdb", feature = "redb")),
     allow(unused, clippy::drop_non_drop)
 )]
 
@@ -21,7 +21,7 @@ pub use crate::slasher::Slasher;
 pub use attestation_queue::{AttestationBatch, AttestationQueue, SimpleBatch};
 pub use attester_record::{AttesterRecord, CompactAttesterRecord, IndexedAttesterRecord};
 pub use block_queue::BlockQueue;
-pub use config::{Config, DatabaseBackend, DatabaseBackendOverride};
+pub use config::{Config, DatabaseBackend};
 pub use database::{
     IndexedAttestationId, SlasherDB,
     interface::{Database, Environment, RwTransaction},
@@ -65,6 +65,11 @@ impl<E: EthSpec> AttesterSlashingStatus<E> {
             AlreadyDoubleVoted => None,
             DoubleVote(existing) | SurroundedByExisting(existing) => {
                 match (&*existing, new_attestation) {
+                    // The slasher does not ingest Pq attestations, so it has no slashing to
+                    // build from one.
+                    (IndexedAttestation::Pq(_), _) | (_, IndexedAttestation::Pq(_)) => {
+                        return Err(Error::PqNotImplemented);
+                    }
                     (IndexedAttestation::Base(existing_att), IndexedAttestation::Base(new)) => {
                         Some(AttesterSlashing::Base(AttesterSlashingBase {
                             attestation_1: existing_att.clone(),
@@ -84,6 +89,9 @@ impl<E: EthSpec> AttesterSlashingStatus<E> {
                 }
             }
             SurroundsExisting(existing) => match (&*existing, new_attestation) {
+                (IndexedAttestation::Pq(_), _) | (_, IndexedAttestation::Pq(_)) => {
+                    return Err(Error::PqNotImplemented);
+                }
                 (IndexedAttestation::Base(existing_att), IndexedAttestation::Base(new)) => {
                     Some(AttesterSlashing::Base(AttesterSlashingBase {
                         attestation_1: new.clone(),

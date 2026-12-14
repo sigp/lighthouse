@@ -137,7 +137,7 @@ pub struct Ping {
 
 /// The METADATA request structure.
 #[superstruct(
-    variants(V1, V2, V3),
+    variants(V1, V2, V3, V4),
     variant_attributes(derive(Clone, Debug, PartialEq, Serialize),)
 )]
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +160,13 @@ impl<E: EthSpec> MetadataRequest<E> {
 
     pub fn new_v3() -> Self {
         Self::V3(MetadataRequestV3 {
+            _phantom_data: PhantomData,
+        })
+    }
+
+    /// [New in Pq] The request of `GetMetaData v4`.
+    pub fn new_v4() -> Self {
+        Self::V4(MetadataRequestV4 {
             _phantom_data: PhantomData,
         })
     }
@@ -245,6 +252,45 @@ impl<E: EthSpec> MetaData<E> {
             MetaData::V2(md) => md.as_ssz_bytes(),
             MetaData::V3(md) => md.as_ssz_bytes(),
         }
+    }
+
+    /// [New in Pq] The response of `GetMetaData v4` for self: without the `syncnets` field,
+    /// and with unavailable fields filled with default.
+    pub fn metadata_v4(&self, spec: &ChainSpec) -> MetaDataV4<E> {
+        MetaDataV4 {
+            seq_number: *self.seq_number(),
+            attnets: self.attnets().clone(),
+            custody_group_count: self
+                .custody_group_count()
+                .copied()
+                .unwrap_or(spec.custody_requirement),
+        }
+    }
+}
+
+/// [New in Pq] The METADATA response of `GetMetaData v4`: the `MetaData` from Pq on, which has
+/// no `syncnets` field, because sync committees are removed.
+///
+/// It is the form of the `MetaData` on the wire only. A node keeps the `MetaData` of a peer
+/// that answers with it as a `MetaDataV3` in which no bit of `syncnets` is set.
+#[derive(Encode, Decode, Clone, Debug, PartialEq)]
+pub struct MetaDataV4<E: EthSpec> {
+    /// A sequential counter indicating when data gets modified.
+    pub seq_number: u64,
+    /// The persistent attestation subnet bitfield. It keeps its length, and a node sets bit 0
+    /// only.
+    pub attnets: EnrAttestationBitfield<E>,
+    pub custody_group_count: u64,
+}
+
+impl<E: EthSpec> From<MetaDataV4<E>> for MetaData<E> {
+    fn from(metadata: MetaDataV4<E>) -> Self {
+        MetaData::V3(MetaDataV3 {
+            seq_number: metadata.seq_number,
+            attnets: metadata.attnets,
+            syncnets: Default::default(),
+            custody_group_count: metadata.custody_group_count,
+        })
     }
 }
 

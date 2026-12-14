@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 const PASSWORD_BYTES: &[u8] = &[42, 50, 37];
 pub const TEST_DEFAULT_FEE_RECIPIENT: Address = Address::repeat_byte(42);
 
-type E = MainnetEthSpec;
+type E = Spec;
 
 struct ApiTester {
     client: ValidatorClientHttpClient,
@@ -219,7 +219,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_lighthouse_spec(self) -> Self {
-        let result = if self.spec.is_heze_scheduled() {
+        let result = if self.spec.is_pq_scheduled() {
+            self.client
+                .get_lighthouse_spec::<ConfigAndPresetPq>()
+                .await
+                .map(|res| ConfigAndPreset::Pq(res.data))
+        } else if self.spec.is_heze_scheduled() {
             self.client
                 .get_lighthouse_spec::<ConfigAndPresetHeze>()
                 .await

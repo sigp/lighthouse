@@ -260,9 +260,9 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                 block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .ok()
-                    .map(|bid| bid.message().block_hash())
+                    .map(|bid| bid.block_hash)
             })
     }
 
@@ -425,8 +425,7 @@ impl<T: BeaconChainTypes> SingleBlockLookup<T> {
                                 lookup_id: self.id,
                                 req_id,
                             }),
-                            &[self.block_root],
-                            slot.epoch(<T as BeaconChainTypes>::EthSpec::slots_per_epoch()),
+                            &[(self.block_root, *slot)],
                             // single lookups consult the DA cache to skip gossip-imported columns
                             false,
                             peers.clone(),

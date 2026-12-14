@@ -8,6 +8,21 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use types::{BeaconState, EthSpec, ForkName};
 
+/// The environment variable that restricts a run to the tests of one fork, see `Handler::run`.
+const ONLY_FORK_ENV_VAR: &str = "EF_TESTS_FORK";
+
+/// Whether the directory of a test case holds test data.
+///
+/// A pyspec test that yields nothing leaves a directory with only its config and its manifest.
+fn has_test_data(test_case_dir: &DirEntry) -> bool {
+    fs::read_dir(test_case_dir.path()).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let file_name = entry.file_name();
+            file_name != "config.yaml" && file_name != "manifest.yaml"
+        })
+    })
+}
+
 pub trait Handler {
     type Case: Case + LoadCase;
 
@@ -44,15 +59,35 @@ pub trait Handler {
     }
 
     fn run(&self) {
+        // Setting `EF_TESTS_FORK` to the name of a fork runs the tests of that fork only, and no
+        // feature tests. Useful while working on a single fork, e.g. `EF_TESTS_FORK=pq`.
+        let only_fork = std::env::var(ONLY_FORK_ENV_VAR).ok();
+
         for fork_name in ForkName::list_all() {
+            if only_fork
+                .as_ref()
+                .is_some_and(|only_fork| *only_fork != fork_name.to_string())
+            {
+                continue;
+            }
             // TODO(heze): remove this skip once Heze spec test vectors are published in
             // consensus-spec-tests.
             if fork_name == ForkName::Heze {
                 continue;
             }
+            // The Pq vectors are not part of a consensus-spec-tests release: they are generated
+            // from the consensus-specs branch of `specs/_features/pq` and placed under
+            // `tests/<config>/pq` by hand. Run the handlers that those vectors have, if present.
+            if fork_name == ForkName::Pq && !self.handler_path(&fork_name.to_string()).exists() {
+                continue;
+            }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
                 self.run_for_fork(fork_name);
             }
+        }
+
+        if only_fork.is_some() {
+            return;
         }
 
         // Run feature tests for future forks that are not yet added to `ForkName`.
@@ -99,6 +134,7 @@ pub trait Handler {
             .filter_map(as_directory)
             .flat_map(|suite| fs::read_dir(suite.path()).expect("suite dir exists"))
             .filter_map(as_directory)
+            .filter(has_test_data)
             .map(|test_case_dir| {
                 let path = test_case_dir.path();
                 let case = Self::Case::load_from_dir(&path, fork_name).expect("test should load");
@@ -134,6 +170,7 @@ pub trait Handler {
             .filter_map(as_directory)
             .flat_map(|suite| fs::read_dir(suite.path()).expect("suite dir exists"))
             .filter_map(as_directory)
+            .filter(has_test_data)
             .map(|test_case_dir| {
                 let path = test_case_dir.path();
                 let case = Self::Case::load_from_dir(&path, fork_name).expect("test should load");
@@ -314,6 +351,10 @@ impl<T, E> SszStaticHandler<T, E> {
         Self::for_forks(vec![ForkName::Heze])
     }
 
+    pub fn pq_only() -> Self {
+        Self::for_forks(vec![ForkName::Pq])
+    }
+
     pub fn altair_and_later() -> Self {
         Self::for_forks(ForkName::list_all()[1..].to_vec())
     }
@@ -356,6 +397,19 @@ impl<T, E> SszStaticHandler<T, E> {
 
     pub fn pre_capella() -> Self {
         Self::for_forks(ForkName::list_all()[0..3].to_vec())
+    }
+
+    /// The forks before Pq, whose containers carry BLS signatures.
+    pub fn pre_pq() -> Self {
+        Self::for_forks(ForkName::list_all()[0..9].to_vec())
+    }
+
+    pub fn electra_through_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[5..9].to_vec())
+    }
+
+    pub fn gloas_through_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[7..9].to_vec())
     }
 }
 
@@ -504,10 +558,12 @@ impl<E: EthSpec + TypeName> Handler for SanityBlocksHandler<E> {
         "blocks".into()
     }
 
-    fn is_enabled_for_fork(&self, _fork_name: ForkName) -> bool {
+    fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
         // NOTE: v1.1.0-beta.4 doesn't mark the historical blocks test as requiring real crypto, so
         // only run these tests with real crypto for now.
-        cfg!(not(feature = "fake_crypto"))
+        //
+        // The Pq vectors mark the tests that need real signatures.
+        cfg!(not(feature = "fake_crypto")) || fork_name.pq_enabled()
     }
 }
 
@@ -531,8 +587,9 @@ impl<E: EthSpec + TypeName> Handler for SanitySlotsHandler<E> {
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
-        // Some sanity tests compute sync committees, which requires real crypto.
-        fork_name == ForkName::Base || cfg!(not(feature = "fake_crypto"))
+        // Some sanity tests compute sync committees, which requires real crypto. There are no
+        // sync committees from Pq on.
+        fork_name == ForkName::Base || cfg!(not(feature = "fake_crypto")) || fork_name.pq_enabled()
     }
 }
 
@@ -748,6 +805,11 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceHandler<E> {
             return false;
         }
 
+        // The payload vote margin of `should_extend_payload` is new in Pq, and so are its tests.
+        if self.handler_name == "payload_boost" && !fork_name.pq_enabled() {
+            return false;
+        }
+
         // These tests check block validity (which may include signatures) and there is no need to
         // run them with fake crypto.
         cfg!(not(feature = "fake_crypto"))
@@ -873,7 +935,7 @@ impl<E: EthSpec + TypeName> Handler for OptimisticSyncHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas optimistic sync tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1099,6 +1161,28 @@ impl<E> GossipValidationHandler<E> {
     pub fn latest_stable(handler_name: &'static str) -> Self {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
+
+    pub fn latest_stable_and_gloas(handler_name: &'static str) -> Self {
+        Self::for_forks(
+            handler_name,
+            vec![ForkName::latest_stable(), ForkName::Gloas],
+        )
+    }
+
+    pub fn gloas_only(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas])
+    }
+
+    pub fn latest_stable_gloas_and_pq(handler_name: &'static str) -> Self {
+        Self::for_forks(
+            handler_name,
+            vec![ForkName::latest_stable(), ForkName::Gloas, ForkName::Pq],
+        )
+    }
+
+    pub fn gloas_and_pq(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas, ForkName::Pq])
+    }
 }
 
 impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
@@ -1125,10 +1209,6 @@ impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
         let fork_name_str = fork_name.to_string();
         self.supported_forks.contains(&fork_name) && self.handler_path(&fork_name_str).exists()
     }
-
-    fn disabled_forks(&self) -> Vec<ForkName> {
-        vec![ForkName::Gloas]
-    }
 }
 
 #[derive(Educe)]
@@ -1152,7 +1232,7 @@ impl<E: EthSpec> Handler for KZGComputeCellsHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1177,7 +1257,7 @@ impl<E: EthSpec> Handler for KZGComputeCellsAndKZGProofHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1202,7 +1282,7 @@ impl<E: EthSpec> Handler for KZGVerifyCellKZGProofBatchHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1227,7 +1307,7 @@ impl<E: EthSpec> Handler for KZGRecoverCellsAndKZGProofHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1256,7 +1336,7 @@ impl<E: EthSpec + TypeName> Handler for KzgInclusionMerkleProofValidityHandler<E
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG merkle proof tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1285,7 +1365,7 @@ impl<E: EthSpec + TypeName> Handler for MerkleProofValidityHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Heze light client tests
-        vec![ForkName::Heze]
+        vec![ForkName::Heze, ForkName::Pq]
     }
 }
 
@@ -1314,8 +1394,7 @@ impl<E: EthSpec + TypeName> Handler for LightClientUpdateHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        // TODO(gloas): remove once we have Gloas light client tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Heze, ForkName::Pq]
     }
 }
 

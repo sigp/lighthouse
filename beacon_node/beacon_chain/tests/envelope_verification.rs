@@ -98,8 +98,8 @@ async fn startup_seeds_gloas_genesis_parent_payload() {
         harness
             .chain
             .observed_execution_payloads
-            .get_gas_limit(genesis_bid.parent_block_hash()),
-        Some(genesis_bid.gas_limit())
+            .get_gas_limit(genesis_bid.parent_block_hash),
+        Some(genesis_bid.gas_limit)
     );
 }
 
@@ -223,9 +223,10 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
         .expect("block should be processed");
 
     let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
-    let block_hash = signed_envelope.message.payload.block_hash;
+    let block_hash = signed_envelope.block_hash();
     signed_envelope
-        .message
+        .message_gloas_mut()
+        .unwrap()
         .execution_requests
         .withdrawals
         .push(WithdrawalRequest {
@@ -280,8 +281,8 @@ async fn gossip_verified_envelope_records_payload_gas_limit() {
         .expect("block should be processed");
 
     let signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
-    let block_hash = signed_envelope.message.payload.block_hash;
-    let gas_limit = signed_envelope.message.payload.gas_limit;
+    let block_hash = signed_envelope.block_hash();
+    let gas_limit = signed_envelope.payload().gas_limit;
     assert_eq!(
         harness
             .chain
@@ -388,7 +389,7 @@ async fn gossip_ignores_subsequent_envelope_with_modified_slot() {
         .expect("first envelope should pass gossip verification");
 
     let mut replayed_envelope = (*envelope).clone();
-    replayed_envelope.message.payload.slot_number += 1;
+    replayed_envelope.message_mut().payload_mut().slot_number += 1;
 
     let second_result = harness
         .chain

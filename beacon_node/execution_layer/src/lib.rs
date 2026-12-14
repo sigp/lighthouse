@@ -50,7 +50,7 @@ use types::execution::BlockProductionVersion;
 use types::kzg_ext::{KzgCommitments, ProgressiveKzgCommitments};
 use types::{
     AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, KzgProofs, ProgressiveTransactions, SignedBlindedBeaconBlock,
+    ExecutionRequestsGloas, KzgProofs, SignedBlindedBeaconBlock,
 };
 use types::{
     BeaconStateError, BlindedPayload, ChainSpec, ColumnIndex, Epoch, ExecutionPayloadGloas,
@@ -157,7 +157,6 @@ pub enum Error {
     PayloadBodiesByHashV2NotSupported,
     PayloadBodiesByHashNotSupported,
     GetBlobsNotSupported,
-    GetInclusionListNotSupported,
     InvalidJWTSecret(String),
     InvalidForkForPayload,
     InvalidPayloadBody(String),
@@ -294,7 +293,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> TryFrom<GetPayloadResponse<E>>
                 // Gloas payloads are handled via `BlockProposalContentsGloas`, not this path.
                 requests: match maybe_requests {
                     Some(ExecutionRequests::Electra(requests)) => Some(requests),
-                    Some(ExecutionRequests::Gloas(_)) => {
+                    Some(ExecutionRequests::Gloas(_) | ExecutionRequests::Pq(_)) => {
                         return Err(Error::InvalidPayloadConversion);
                     }
                     None => None,
@@ -576,7 +575,8 @@ impl<E: EthSpec> ExecutionLayer<E> {
         }?;
 
         let engine: Engine = {
-            let auth = Auth::new(jwt_key, jwt_id, jwt_version);
+            let auth = Auth::new(jwt_key, jwt_id, jwt_version)
+                .map_err(|e| Error::InvalidJWTSecret(format!("{:?}", e)))?;
             debug!(endpoint = %execution_url, jwt_path = ?secret_file.as_path(),"Loaded execution endpoint");
             let api = HttpJsonRpc::new_with_auth(execution_url, auth, execution_timeout_multiplier)
                 .map_err(Error::ApiError)?;
@@ -1799,20 +1799,6 @@ impl<E: EthSpec> ExecutionLayer<E> {
         }
     }
 
-    pub async fn get_inclusion_list_v1(&self) -> Result<ProgressiveTransactions, Error> {
-        let capabilities = self.get_engine_capabilities(None).await?;
-
-        if capabilities.get_inclusion_list_v1 {
-            self.engine()
-                .request(|engine| async move { engine.api.get_inclusion_list_v1().await })
-                .await
-                .map_err(Box::new)
-                .map_err(Error::EngineError)
-        } else {
-            Err(Error::GetInclusionListNotSupported)
-        }
-    }
-
     pub async fn get_block_by_number(
         &self,
         query: BlockByNumberQuery<'_>,
@@ -2108,9 +2094,9 @@ mod test {
     use super::*;
     use crate::test_utils::{Block, MockExecutionLayer as GenericMockExecutionLayer};
     use task_executor::test_utils::TestRuntime;
-    use types::MainnetEthSpec;
+    use types::{ProgressiveTransactions, Spec};
 
-    type MockExecutionLayer = GenericMockExecutionLayer<MainnetEthSpec>;
+    type MockExecutionLayer = GenericMockExecutionLayer<Spec>;
 
     #[tokio::test]
     async fn produce_three_valid_pos_execution_blocks() {
@@ -2138,7 +2124,7 @@ mod test {
                 ssz_types::ProgressiveVariableList::new(vec![0x01, 0x02, 0x03]).unwrap(),
             ])
             .unwrap(),
-            withdrawals: types::ProgressiveWithdrawals::<MainnetEthSpec>::new(vec![Withdrawal {
+            withdrawals: types::ProgressiveWithdrawals::<Spec>::new(vec![Withdrawal {
                 index: 1,
                 validator_index: 2,
                 address: Address::from([0x33; 20]),
@@ -2177,7 +2163,7 @@ mod test {
 
     #[tokio::test]
     async fn test_expected_gas_limit() {
-        let spec = MainnetEthSpec::default_spec();
+        let spec = Spec::default_spec();
         assert_eq!(
             expected_gas_limit(30_000_000, 30_000_000, &spec),
             Some(30_000_000)

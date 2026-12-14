@@ -33,7 +33,6 @@ pub const EXECUTION_PAYLOAD_BID: &str = "execution_payload_bid";
 pub const PAYLOAD_ATTESTATION: &str = "payload_attestation_message";
 pub const PROPOSER_PREFERENCES: &str = "proposer_preferences";
 pub const EXECUTION_PROOF: &str = "execution_proof";
-pub const INCLUSION_LIST: &str = "inclusion_list";
 pub const LIGHT_CLIENT_FINALITY_UPDATE: &str = "light_client_finality_update";
 pub const LIGHT_CLIENT_OPTIMISTIC_UPDATE: &str = "light_client_optimistic_update";
 
@@ -59,8 +58,9 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
         GossipKind::AttesterSlashing,
     ];
 
+    // [Modified in Pq] The attestation subnets are those of the fork: one from Pq on.
     if opts.subscribe_all_subnets {
-        for i in 0..spec.attestation_subnet_count {
+        for i in 0..spec.attestation_subnet_count_at_fork(fork_name) {
             topics.push(GossipKind::Attestation(i.into()));
         }
     }
@@ -100,11 +100,37 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
         }
     }
 
-    if fork_name.heze_enabled() {
-        topics.push(GossipKind::InclusionList);
+    // [Modified in Pq] The topics of the messages that only BLS can sign are removed.
+    if fork_name.pq_enabled() {
+        topics.retain(|kind| !is_removed_in_pq(kind));
     }
 
     topics
+}
+
+/// Whether the topic of `kind` is removed in Pq: there is no aggregation, voluntary exits are
+/// execution requests, and sync committees, the light client protocol and `BLSToExecutionChange`
+/// are removed.
+pub fn is_removed_in_pq(kind: &GossipKind) -> bool {
+    match kind {
+        GossipKind::BeaconAggregateAndProof
+        | GossipKind::VoluntaryExit
+        | GossipKind::SignedContributionAndProof
+        | GossipKind::SyncCommitteeMessage(_)
+        | GossipKind::BlsToExecutionChange
+        | GossipKind::LightClientFinalityUpdate
+        | GossipKind::LightClientOptimisticUpdate => true,
+        GossipKind::BeaconBlock
+        | GossipKind::DataColumnSidecar(_)
+        | GossipKind::Attestation(_)
+        | GossipKind::ProposerSlashing
+        | GossipKind::AttesterSlashing
+        | GossipKind::ExecutionPayload
+        | GossipKind::PayloadAttestation
+        | GossipKind::ExecutionPayloadBid
+        | GossipKind::ProposerPreferences
+        | GossipKind::ExecutionProof => false,
+    }
 }
 
 /// Returns true if a given non-core `GossipTopic` MAY be subscribe at this fork.
@@ -112,11 +138,12 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
 /// For example: the `Attestation` topic is not subscribed as a core topic if
 /// subscribe_all_subnets = false` but we may subscribe to it outside of a fork
 /// boundary if the node is an aggregator.
-pub fn is_fork_non_core_topic(topic: &GossipTopic, _fork_name: ForkName) -> bool {
+pub fn is_fork_non_core_topic(topic: &GossipTopic, fork_name: ForkName) -> bool {
     match topic.kind() {
         // Node may be aggregator of attestation and sync_committee_message topics for all known
-        // forks
-        GossipKind::Attestation(_) | GossipKind::SyncCommitteeMessage(_) => true,
+        // forks before Pq. From Pq on there are no sync committees.
+        GossipKind::Attestation(_) => true,
+        GossipKind::SyncCommitteeMessage(_) => !fork_name.pq_enabled(),
         // All these topics are core-only
         GossipKind::BeaconBlock
         | GossipKind::BeaconAggregateAndProof
@@ -131,7 +158,6 @@ pub fn is_fork_non_core_topic(topic: &GossipTopic, _fork_name: ForkName) -> bool
         | GossipKind::PayloadAttestation
         | GossipKind::ProposerPreferences
         | GossipKind::ExecutionProof
-        | GossipKind::InclusionList
         | GossipKind::LightClientFinalityUpdate
         | GossipKind::LightClientOptimisticUpdate => false,
     }
@@ -198,8 +224,6 @@ pub enum GossipKind {
     ProposerPreferences,
     /// Topic for EIP-8025 execution proofs.
     ExecutionProof,
-    /// Topic for signed inclusion lists.
-    InclusionList,
     /// Topic for publishing finality updates for light clients.
     LightClientFinalityUpdate,
     /// Topic for publishing optimistic updates for light clients.
@@ -295,7 +319,6 @@ impl GossipTopic {
                 PAYLOAD_ATTESTATION => GossipKind::PayloadAttestation,
                 PROPOSER_PREFERENCES => GossipKind::ProposerPreferences,
                 EXECUTION_PROOF => GossipKind::ExecutionProof,
-                INCLUSION_LIST => GossipKind::InclusionList,
                 LIGHT_CLIENT_FINALITY_UPDATE => GossipKind::LightClientFinalityUpdate,
                 LIGHT_CLIENT_OPTIMISTIC_UPDATE => GossipKind::LightClientOptimisticUpdate,
                 topic => match subnet_topic_index(topic) {
@@ -363,7 +386,6 @@ impl std::fmt::Display for GossipTopic {
             GossipKind::ExecutionPayloadBid => EXECUTION_PAYLOAD_BID.into(),
             GossipKind::ProposerPreferences => PROPOSER_PREFERENCES.into(),
             GossipKind::ExecutionProof => EXECUTION_PROOF.into(),
-            GossipKind::InclusionList => INCLUSION_LIST.into(),
             GossipKind::LightClientFinalityUpdate => LIGHT_CLIENT_FINALITY_UPDATE.into(),
             GossipKind::LightClientOptimisticUpdate => LIGHT_CLIENT_OPTIMISTIC_UPDATE.into(),
         };
@@ -438,7 +460,6 @@ mod tests {
                 VoluntaryExit,
                 ProposerSlashing,
                 AttesterSlashing,
-                InclusionList,
             ]
             .iter()
             {
@@ -581,6 +602,69 @@ mod tests {
     }
 
     #[test]
+    fn pq_removes_the_topics_of_bls_only_messages() {
+        let spec = get_spec();
+        let s = HashSet::from_iter([1, 2].map(DataColumnSubnetId::new));
+        let mut topic_config = get_topic_config(&s);
+        topic_config.enable_light_client_server = true;
+        topic_config.subscribe_all_subnets = true;
+        let topics = core_topics_to_subscribe::<E>(ForkName::Pq, &topic_config, &spec);
+
+        for removed in [
+            GossipKind::BeaconAggregateAndProof,
+            GossipKind::VoluntaryExit,
+            GossipKind::SignedContributionAndProof,
+            GossipKind::SyncCommitteeMessage(0.into()),
+            GossipKind::BlsToExecutionChange,
+            GossipKind::LightClientFinalityUpdate,
+            GossipKind::LightClientOptimisticUpdate,
+        ] {
+            assert!(!topics.contains(&removed), "Should not contain {removed:?}");
+            assert!(is_removed_in_pq(&removed));
+        }
+        for kept in [
+            GossipKind::BeaconBlock,
+            GossipKind::ProposerSlashing,
+            GossipKind::AttesterSlashing,
+            GossipKind::Attestation(0.into()),
+            GossipKind::DataColumnSidecar(1.into()),
+            GossipKind::ExecutionPayload,
+            GossipKind::ExecutionPayloadBid,
+            GossipKind::PayloadAttestation,
+            GossipKind::ProposerPreferences,
+        ] {
+            assert!(topics.contains(&kept), "Should contain {kept:?}");
+            assert!(!is_removed_in_pq(&kept));
+        }
+
+        // There is one attestation subnet from Pq on.
+        assert_eq!(spec.attestation_subnet_count_at_fork(ForkName::Pq), 1);
+        assert_eq!(
+            topics
+                .iter()
+                .filter(|kind| matches!(kind, GossipKind::Attestation(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            core_topics_to_subscribe::<E>(ForkName::Heze, &topic_config, &spec)
+                .iter()
+                .filter(|kind| matches!(kind, GossipKind::Attestation(_)))
+                .count() as u64,
+            spec.attestation_subnet_count
+        );
+
+        // A sync committee subnet is not subscribed to outside of the core topics either.
+        let sync_topic = GossipTopic::new(
+            GossipKind::SyncCommitteeMessage(0.into()),
+            GossipEncoding::SSZSnappy,
+            [0; 4],
+        );
+        assert!(is_fork_non_core_topic(&sync_topic, ForkName::Heze));
+        assert!(!is_fork_non_core_topic(&sync_topic, ForkName::Pq));
+    }
+
+    #[test]
     fn columns_are_subscribed_in_peerdas() {
         let spec = get_spec();
         let s = HashSet::from_iter([0.into()]);
@@ -597,7 +681,8 @@ mod tests {
         let s = HashSet::from_iter([1, 2].map(DataColumnSubnetId::new));
         let mut topic_config = get_topic_config(&s);
         topic_config.enable_light_client_server = true;
-        let latest_fork = *ForkName::list_all().last().unwrap();
+        // The last fork before Pq, which removes several of these topics.
+        let latest_fork = ForkName::Heze;
         let topics = core_topics_to_subscribe::<E>(latest_fork, &topic_config, &spec);
 
         let mut expected_topics = vec![

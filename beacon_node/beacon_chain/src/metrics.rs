@@ -22,8 +22,8 @@ pub const VALIDATOR_MONITOR_ATTESTATION_SIMULATOR_SOURCE_ATTESTER_MISS_TOTAL: &s
     "validator_monitor_attestation_simulator_source_attester_miss_total";
 
 /*
-* Builder circuit breaker
-*/
+ * Builder circuit breaker
+ */
 
 pub static BUILDER_CIRCUIT_BREAKER_TRIPS: LazyLock<Result<IntCounterVec>> = LazyLock::new(|| {
     try_create_int_counter_vec(
@@ -57,8 +57,8 @@ pub static BUILDER_CIRCUIT_BREAKER_FILTERED_BIDS: LazyLock<Result<IntCounter>> =
     });
 
 /*
-* Execution Payload Envelope Processing
-*/
+ * Execution Payload Envelope Processing
+ */
 
 pub static ENVELOPE_PROCESSING_REQUESTS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
     try_create_int_counter(
@@ -1561,25 +1561,6 @@ pub static PAYLOAD_ATTESTATION_GOSSIP_VERIFICATION_TIMES: LazyLock<Result<Histog
             "Full runtime of payload attestation gossip verification",
         )
     });
-pub static INCLUSION_LIST_PROCESSING_REQUESTS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
-    try_create_int_counter(
-        "beacon_inclusion_list_processing_requests_total",
-        "Count of all inclusion lists submitted for processing",
-    )
-});
-pub static INCLUSION_LIST_PROCESSING_SUCCESSES: LazyLock<Result<IntCounter>> =
-    LazyLock::new(|| {
-        try_create_int_counter(
-            "beacon_inclusion_list_processing_successes_total",
-            "Number of inclusion lists verified for gossip",
-        )
-    });
-pub static INCLUSION_LIST_EQUIVOCATIONS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
-    try_create_int_counter(
-        "beacon_inclusion_list_equivocations_total",
-        "Number of validators flagged for sending two different inclusion lists",
-    )
-});
 pub static SYNC_MESSAGE_EQUIVOCATIONS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
     try_create_int_counter(
         "sync_message_equivocations_total",
@@ -2381,16 +2362,13 @@ fn scrape_head_state<E: EthSpec>(state: &BeaconState<E>, state_root: Hash256) {
         &HEAD_STATE_VALIDATOR_BALANCES,
         state.balances().iter().sum(),
     );
-    set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSIT_INDEX, state.eth1_deposit_index());
-    set_gauge_by_u64(
-        &HEAD_STATE_ETH1_DEPOSITS_INTEROP,
-        state.eth1_data().deposit_count,
-    );
-    set_gauge_by_usize(&HEAD_STATE_TOTAL_VALIDATORS, state.validators().len());
-    set_gauge_by_u64(
-        &HEAD_STATE_VALIDATOR_BALANCES,
-        state.balances().iter().sum(),
-    );
+    // The eth1 fields are removed in Pq (EIP-8015).
+    if let Ok(eth1_deposit_index) = state.eth1_deposit_index() {
+        set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSIT_INDEX, eth1_deposit_index);
+    }
+    if let Ok(eth1_data) = state.eth1_data() {
+        set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSITS_INTEROP, eth1_data.deposit_count);
+    }
 
     let mut num_active: usize = 0;
     let mut num_slashed: usize = 0;

@@ -36,8 +36,7 @@ async fn get_harness<E: EthSpec>(
     num_validators: usize,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
     // Set the state and block to be in the last slot of the `epoch_offset`th epoch.
-    let last_slot_of_epoch =
-        (MainnetEthSpec::genesis_epoch() + epoch_offset).end_slot(E::slots_per_epoch());
+    let last_slot_of_epoch = (E::genesis_epoch() + epoch_offset).end_slot(E::slots_per_epoch());
     // Use Electra spec to ensure blocks are created at the same fork as the state
     let spec = Arc::new(ForkName::Electra.make_genesis_spec(E::default_spec()));
     let harness = BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
@@ -64,7 +63,7 @@ async fn get_harness<E: EthSpec>(
 
 #[tokio::test]
 async fn valid_block_ok() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let state = harness.get_current_state();
 
@@ -88,20 +87,20 @@ async fn valid_block_ok() {
 
 #[tokio::test]
 async fn invalid_block_header_state_slot() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let state = harness.get_current_state();
     let slot = state.slot() + Slot::new(1);
 
     let ((signed_block, _), mut state) = harness.make_block_return_pre_state(state, slot).await;
-    let (mut block, signature) = (*signed_block).clone().deconstruct();
+    let (mut block, signature) = (*signed_block).clone().deconstruct().unwrap();
     *block.slot_mut() = slot + Slot::new(1);
 
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -118,7 +117,7 @@ async fn invalid_block_header_state_slot() {
 
 #[tokio::test]
 async fn invalid_parent_block_root() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let state = harness.get_current_state();
@@ -127,13 +126,13 @@ async fn invalid_parent_block_root() {
     let ((signed_block, _), mut state) = harness
         .make_block_return_pre_state(state, slot + Slot::new(1))
         .await;
-    let (mut block, signature) = (*signed_block).clone().deconstruct();
+    let (mut block, signature) = (*signed_block).clone().deconstruct().unwrap();
     *block.parent_root_mut() = Hash256::from([0xAA; 32]);
 
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -150,7 +149,7 @@ async fn invalid_parent_block_root() {
 
 #[tokio::test]
 async fn invalid_block_signature() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let state = harness.get_current_state();
@@ -158,12 +157,12 @@ async fn invalid_block_signature() {
     let ((signed_block, _), mut state) = harness
         .make_block_return_pre_state(state, slot + Slot::new(1))
         .await;
-    let (block, _) = (*signed_block).clone().deconstruct();
+    let block = (*signed_block).clone().into_message();
 
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, Signature::empty()),
+        &SignedBeaconBlock::from_block(block, Signature::empty()).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -180,7 +179,7 @@ async fn invalid_block_signature() {
 
 #[tokio::test]
 async fn invalid_randao_reveal_signature() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let state = harness.get_current_state();
@@ -188,7 +187,7 @@ async fn invalid_randao_reveal_signature() {
 
     let ((signed_block, _), mut state) = harness
         .make_block_with_modifier(state, slot + 1, |block| {
-            *block.body_mut().randao_reveal_mut() = Signature::empty();
+            *block.body_mut().randao_reveal_mut().unwrap() = Signature::empty();
         })
         .await;
 
@@ -208,7 +207,7 @@ async fn invalid_randao_reveal_signature() {
 
 #[tokio::test]
 async fn valid_4_deposits() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut state = harness.get_current_state();
 
@@ -219,19 +218,14 @@ async fn valid_4_deposits() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
 
-    let result = process_operations::process_deposits(
-        state,
-        &head_block.body().deposits().to_cow_slice(),
-        &spec,
-    );
+    let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting Ok because these are valid deposits.
     assert_eq!(result, Ok(()));
@@ -239,7 +233,7 @@ async fn valid_4_deposits() {
 
 #[tokio::test]
 async fn invalid_deposit_deposit_count_too_big() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut state = harness.get_current_state();
 
@@ -250,8 +244,7 @@ async fn invalid_deposit_deposit_count_too_big() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -259,12 +252,8 @@ async fn invalid_deposit_deposit_count_too_big() {
         .unwrap();
 
     let big_deposit_count = NUM_DEPOSITS + 1;
-    state.eth1_data_mut().deposit_count = big_deposit_count;
-    let result = process_operations::process_deposits(
-        state,
-        &head_block.body().deposits().to_cow_slice(),
-        &spec,
-    );
+    state.eth1_data_mut().unwrap().deposit_count = big_deposit_count;
+    let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we incremented the deposit_count
     assert_eq!(
@@ -278,7 +267,7 @@ async fn invalid_deposit_deposit_count_too_big() {
 
 #[tokio::test]
 async fn invalid_deposit_count_too_small() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut state = harness.get_current_state();
 
@@ -289,8 +278,7 @@ async fn invalid_deposit_count_too_small() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -298,12 +286,8 @@ async fn invalid_deposit_count_too_small() {
         .unwrap();
 
     let small_deposit_count = NUM_DEPOSITS - 1;
-    state.eth1_data_mut().deposit_count = small_deposit_count;
-    let result = process_operations::process_deposits(
-        state,
-        &head_block.body().deposits().to_cow_slice(),
-        &spec,
-    );
+    state.eth1_data_mut().unwrap().deposit_count = small_deposit_count;
+    let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we decremented the deposit_count
     assert_eq!(
@@ -317,7 +301,7 @@ async fn invalid_deposit_count_too_small() {
 
 #[tokio::test]
 async fn invalid_deposit_bad_merkle_proof() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut state = harness.get_current_state();
 
@@ -328,23 +312,18 @@ async fn invalid_deposit_bad_merkle_proof() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
-    let bad_index = state.eth1_deposit_index() as usize;
+    let bad_index = state.eth1_deposit_index().unwrap() as usize;
 
     // Manually offsetting deposit count and index to trigger bad merkle proof
-    state.eth1_data_mut().deposit_count += 1;
-    *state.eth1_deposit_index_mut() += 1;
-    let result = process_operations::process_deposits(
-        state,
-        &head_block.body().deposits().to_cow_slice(),
-        &spec,
-    );
+    state.eth1_data_mut().unwrap().deposit_count += 1;
+    *state.eth1_deposit_index_mut().unwrap() += 1;
+    let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting BadMerkleProof because the proofs were created with different indices
     assert_eq!(
@@ -358,7 +337,7 @@ async fn invalid_deposit_bad_merkle_proof() {
 
 #[tokio::test]
 async fn invalid_deposit_wrong_sig() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut state = harness.get_current_state();
 
@@ -370,26 +349,21 @@ async fn invalid_deposit_wrong_sig() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
 
-    let result = process_operations::process_deposits(
-        state,
-        &head_block.body().deposits().to_cow_slice(),
-        &spec,
-    );
+    let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
     // Expecting Ok(()) even though the block signature does not correspond to the correct public key
     assert_eq!(result, Ok(()));
 }
 
 #[tokio::test]
 async fn invalid_deposit_invalid_pub_key() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut state = harness.get_current_state();
 
@@ -401,19 +375,14 @@ async fn invalid_deposit_invalid_pub_key() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
 
-    let result = process_operations::process_deposits(
-        state,
-        &head_block.body().deposits().to_cow_slice(),
-        &spec,
-    );
+    let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting Ok(()) even though we passed in invalid publickeybytes in the public key field of the deposit data.
     assert_eq!(result, Ok(()));
@@ -421,7 +390,7 @@ async fn invalid_deposit_invalid_pub_key() {
 
 #[tokio::test]
 async fn invalid_attestation_no_committee_for_index() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut state = harness.get_current_state();
@@ -430,8 +399,7 @@ async fn invalid_attestation_no_committee_for_index() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -444,7 +412,7 @@ async fn invalid_attestation_no_committee_for_index() {
     let parent_slot = state
         .latest_execution_payload_bid()
         .ok()
-        .map(|bid| bid.slot());
+        .map(|bid| bid.slot);
     let result = process_operations::process_attestations(
         &mut state,
         head_block.body(),
@@ -466,7 +434,7 @@ async fn invalid_attestation_no_committee_for_index() {
 
 #[tokio::test]
 async fn invalid_attestation_wrong_justified_checkpoint() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut state = harness.get_current_state();
@@ -475,8 +443,7 @@ async fn invalid_attestation_wrong_justified_checkpoint() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     let old_justified_checkpoint = head_block
         .body()
         .attestations()
@@ -499,7 +466,7 @@ async fn invalid_attestation_wrong_justified_checkpoint() {
     let parent_slot = state
         .latest_execution_payload_bid()
         .ok()
-        .map(|bid| bid.slot());
+        .map(|bid| bid.slot);
     let result = process_operations::process_attestations(
         &mut state,
         head_block.body(),
@@ -526,7 +493,7 @@ async fn invalid_attestation_wrong_justified_checkpoint() {
 
 #[tokio::test]
 async fn invalid_attestation_bad_aggregation_bitfield_len() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut state = harness.get_current_state();
@@ -535,8 +502,7 @@ async fn invalid_attestation_bad_aggregation_bitfield_len() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     // Use Electra method since harness runs at Electra fork
     if let AttestationRefMut::Electra(att) = head_block
         .to_mut()
@@ -545,11 +511,10 @@ async fn invalid_attestation_bad_aggregation_bitfield_len() {
         .next()
         .unwrap()
     {
-        att.aggregation_bits =
-            BitList::<<MainnetEthSpec as EthSpec>::MaxValidatorsPerSlot>::with_capacity(
-                spec.target_committee_size,
-            )
-            .unwrap();
+        att.aggregation_bits = BitList::<<Spec as EthSpec>::MaxValidatorsPerSlot>::with_capacity(
+            spec.target_committee_size,
+        )
+        .unwrap();
     } else {
         panic!("harness should produce Electra attestations");
     }
@@ -558,7 +523,7 @@ async fn invalid_attestation_bad_aggregation_bitfield_len() {
     let parent_slot = state
         .latest_execution_payload_bid()
         .ok()
-        .map(|bid| bid.slot());
+        .map(|bid| bid.slot);
     let result = process_operations::process_attestations(
         &mut state,
         head_block.body(),
@@ -580,7 +545,7 @@ async fn invalid_attestation_bad_aggregation_bitfield_len() {
 
 #[tokio::test]
 async fn invalid_attestation_bad_signature() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, 97).await; // minimal number of required validators for this test
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, 97).await; // minimal number of required validators for this test
     let spec = harness.spec.clone();
 
     let mut state = harness.get_current_state();
@@ -589,21 +554,21 @@ async fn invalid_attestation_bad_signature() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     *head_block
         .to_mut()
         .body_mut()
         .attestations_mut()
         .next()
         .unwrap()
-        .into_signature_mut() = AggregateSignature::empty();
+        .into_signature_mut()
+        .unwrap() = AggregateSignature::empty();
 
     let mut ctxt = ConsensusContext::new(state.slot());
     let parent_slot = state
         .latest_execution_payload_bid()
         .ok()
-        .map(|bid| bid.slot());
+        .map(|bid| bid.slot);
     let result = process_operations::process_attestations(
         &mut state,
         head_block.body(),
@@ -626,7 +591,7 @@ async fn invalid_attestation_bad_signature() {
 
 #[tokio::test]
 async fn invalid_attestation_included_too_early() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut state = harness.get_current_state();
@@ -635,10 +600,9 @@ async fn invalid_attestation_included_too_early() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     let new_attesation_slot = head_block.body().attestations().next().unwrap().data().slot
-        + Slot::new(MainnetEthSpec::slots_per_epoch());
+        + Slot::new(Spec::slots_per_epoch());
     head_block
         .to_mut()
         .body_mut()
@@ -652,7 +616,7 @@ async fn invalid_attestation_included_too_early() {
     let parent_slot = state
         .latest_execution_payload_bid()
         .ok()
-        .map(|bid| bid.slot());
+        .map(|bid| bid.slot);
     let result = process_operations::process_attestations(
         &mut state,
         head_block.body(),
@@ -683,7 +647,7 @@ async fn invalid_attestation_included_too_early() {
 #[tokio::test]
 async fn invalid_attestation_target_epoch_slot_mismatch() {
     // note to maintainer: might need to increase validator count if we get NoCommittee
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut state = harness.get_current_state();
@@ -692,8 +656,7 @@ async fn invalid_attestation_target_epoch_slot_mismatch() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -708,7 +671,7 @@ async fn invalid_attestation_target_epoch_slot_mismatch() {
     let parent_slot = state
         .latest_execution_payload_bid()
         .ok()
-        .map(|bid| bid.slot());
+        .map(|bid| bid.slot);
     let result = process_operations::process_attestations(
         &mut state,
         head_block.body(),
@@ -731,7 +694,7 @@ async fn invalid_attestation_target_epoch_slot_mismatch() {
 
 #[tokio::test]
 async fn valid_insert_attester_slashing() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let attester_slashing = harness.make_attester_slashing(vec![1, 2]);
@@ -752,7 +715,7 @@ async fn valid_insert_attester_slashing() {
 
 #[tokio::test]
 async fn invalid_attester_slashing_not_slashable() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut attester_slashing = harness.make_attester_slashing(vec![1, 2]);
@@ -764,6 +727,9 @@ async fn invalid_attester_slashing_not_slashable() {
             attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
+        }
+        AttesterSlashing::Pq(attester_slashing) => {
             attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
         }
     }
@@ -790,7 +756,7 @@ async fn invalid_attester_slashing_not_slashable() {
 
 #[tokio::test]
 async fn invalid_attester_slashing_1_invalid() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut attester_slashing = harness.make_attester_slashing(vec![1, 2]);
@@ -804,6 +770,10 @@ async fn invalid_attester_slashing_1_invalid() {
                 VariableList::try_from(vec![2, 1]).unwrap();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_1.attesting_indices =
+                ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
+        }
+        AttesterSlashing::Pq(attester_slashing) => {
             attester_slashing.attestation_1.attesting_indices =
                 ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
         }
@@ -834,7 +804,7 @@ async fn invalid_attester_slashing_1_invalid() {
 
 #[tokio::test]
 async fn invalid_attester_slashing_2_invalid() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut attester_slashing = harness.make_attester_slashing(vec![1, 2]);
@@ -848,6 +818,10 @@ async fn invalid_attester_slashing_2_invalid() {
                 VariableList::try_from(vec![2, 1]).unwrap();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_2.attesting_indices =
+                ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
+        }
+        AttesterSlashing::Pq(attester_slashing) => {
             attester_slashing.attestation_2.attesting_indices =
                 ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
         }
@@ -878,7 +852,7 @@ async fn invalid_attester_slashing_2_invalid() {
 
 #[tokio::test]
 async fn valid_insert_proposer_slashing() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let proposer_slashing = harness.make_proposer_slashing(1);
     let mut state = harness.get_current_state();
@@ -896,7 +870,7 @@ async fn valid_insert_proposer_slashing() {
 
 #[tokio::test]
 async fn invalid_proposer_slashing_proposals_identical() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut proposer_slashing = harness.make_proposer_slashing(1);
@@ -924,7 +898,7 @@ async fn invalid_proposer_slashing_proposals_identical() {
 
 #[tokio::test]
 async fn invalid_proposer_slashing_proposer_unknown() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let mut proposer_slashing = harness.make_proposer_slashing(1);
@@ -953,7 +927,7 @@ async fn invalid_proposer_slashing_proposer_unknown() {
 
 #[tokio::test]
 async fn invalid_proposer_slashing_duplicate_slashing() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
 
     let proposer_slashing = harness.make_proposer_slashing(1);
@@ -987,7 +961,7 @@ async fn invalid_proposer_slashing_duplicate_slashing() {
 
 #[tokio::test]
 async fn invalid_bad_proposal_1_signature() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut proposer_slashing = harness.make_proposer_slashing(1);
     proposer_slashing.signed_header_1.signature = Signature::empty();
@@ -1013,7 +987,7 @@ async fn invalid_bad_proposal_1_signature() {
 
 #[tokio::test]
 async fn invalid_bad_proposal_2_signature() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut proposer_slashing = harness.make_proposer_slashing(1);
     proposer_slashing.signed_header_2.signature = Signature::empty();
@@ -1039,7 +1013,7 @@ async fn invalid_bad_proposal_2_signature() {
 
 #[tokio::test]
 async fn invalid_proposer_slashing_proposal_epoch_mismatch() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
     let spec = harness.spec.clone();
     let mut proposer_slashing = harness.make_proposer_slashing(1);
     proposer_slashing.signed_header_1.message.slot = Slot::new(0);
@@ -1070,7 +1044,7 @@ async fn invalid_proposer_slashing_proposal_epoch_mismatch() {
 /// Check that the block replayer does not consume state roots unnecessarily.
 #[tokio::test]
 async fn block_replayer_peeking_state_roots() {
-    let harness = get_harness::<MainnetEthSpec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
+    let harness = get_harness::<Spec>(EPOCH_OFFSET, VALIDATOR_COUNT).await;
 
     let target_state = harness.get_current_state();
     let target_block_root = harness.head_block_root();

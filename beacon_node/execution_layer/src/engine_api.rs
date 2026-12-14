@@ -1,13 +1,12 @@
 use crate::engines::ForkchoiceState;
 use crate::http::{
     ENGINE_FORKCHOICE_UPDATED_V1, ENGINE_FORKCHOICE_UPDATED_V2, ENGINE_FORKCHOICE_UPDATED_V3,
-    ENGINE_FORKCHOICE_UPDATED_V4, ENGINE_FORKCHOICE_UPDATED_V5, ENGINE_GET_BLOBS_V2,
-    ENGINE_GET_BLOBS_V3, ENGINE_GET_BLOBS_V4, ENGINE_GET_CLIENT_VERSION_V1,
-    ENGINE_GET_INCLUSION_LIST_V1, ENGINE_GET_PAYLOAD_BODIES_BY_HASH_V1,
+    ENGINE_FORKCHOICE_UPDATED_V4, ENGINE_GET_BLOBS_V2, ENGINE_GET_BLOBS_V3, ENGINE_GET_BLOBS_V4,
+    ENGINE_GET_CLIENT_VERSION_V1, ENGINE_GET_PAYLOAD_BODIES_BY_HASH_V1,
     ENGINE_GET_PAYLOAD_BODIES_BY_HASH_V2, ENGINE_GET_PAYLOAD_V1, ENGINE_GET_PAYLOAD_V2,
     ENGINE_GET_PAYLOAD_V3, ENGINE_GET_PAYLOAD_V4, ENGINE_GET_PAYLOAD_V5, ENGINE_GET_PAYLOAD_V6,
     ENGINE_NEW_PAYLOAD_V1, ENGINE_NEW_PAYLOAD_V2, ENGINE_NEW_PAYLOAD_V3, ENGINE_NEW_PAYLOAD_V4,
-    ENGINE_NEW_PAYLOAD_V5, ENGINE_NEW_PAYLOAD_V6,
+    ENGINE_NEW_PAYLOAD_V5,
 };
 use eth2::types::{
     BlobsBundle, SsePayloadAttributes, SsePayloadAttributesV1, SsePayloadAttributesV2,
@@ -28,7 +27,8 @@ pub use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionRequests, KzgProofs, ProgressiveTransactions, ProgressiveWithdrawals,
+    ExecutionPayloadPq, ExecutionRequests, KzgProofs, ProgressiveTransactions,
+    ProgressiveWithdrawals,
 };
 use types::{GRAFFITI_BYTES_LEN, Graffiti};
 
@@ -40,7 +40,7 @@ mod new_payload_request;
 pub use new_payload_request::{
     NewPayloadRequest, NewPayloadRequestBellatrix, NewPayloadRequestCapella,
     NewPayloadRequestDeneb, NewPayloadRequestElectra, NewPayloadRequestFulu,
-    NewPayloadRequestGloas, NewPayloadRequestHeze,
+    NewPayloadRequestGloas, NewPayloadRequestHeze, NewPayloadRequestPq,
 };
 
 pub const LATEST_TAG: &str = "latest";
@@ -120,13 +120,7 @@ pub struct PayloadStatusV1 {
     pub status: PayloadStatusV1Status,
     pub latest_valid_hash: Option<ExecutionBlockHash>,
     pub validation_error: Option<String>,
-    /// [New in Heze:EIP-7805] Populated by `engine_forkchoiceUpdatedV5` and `engine_newPayloadV6`.
-    pub inclusion_list_satisfied: Option<bool>,
 }
-
-/// A `PayloadStatusV2` is a `PayloadStatusV1` that may carry a value
-/// for the `inclusion_list_satisfied` field
-pub type PayloadStatusV2 = PayloadStatusV1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -159,7 +153,7 @@ impl ExecutionBlock {
 }
 
 #[superstruct(
-    variants(V1, V2, V3, V4, V5),
+    variants(V1, V2, V3, V4),
     variant_attributes(derive(Clone, Debug, Eq, Hash, PartialEq),),
     cast_error(ty = "Error", expr = "Error::IncorrectStateVariant"),
     partial_getter_error(ty = "Error", expr = "Error::IncorrectStateVariant")
@@ -172,20 +166,17 @@ pub struct PayloadAttributes {
     pub prev_randao: Hash256,
     #[superstruct(getter(copy))]
     pub suggested_fee_recipient: Address,
-    #[superstruct(only(V2, V3, V4, V5))]
+    #[superstruct(only(V2, V3, V4))]
     pub withdrawals: Vec<Withdrawal>,
-    #[superstruct(only(V3, V4, V5), partial_getter(copy))]
+    #[superstruct(only(V3, V4), partial_getter(copy))]
     pub parent_beacon_block_root: Hash256,
-    #[superstruct(only(V4, V5), partial_getter(copy))]
+    #[superstruct(only(V4), partial_getter(copy))]
     pub slot_number: u64,
-    #[superstruct(only(V4, V5), partial_getter(copy))]
+    #[superstruct(only(V4), partial_getter(copy))]
     pub target_gas_limit: u64,
-    #[superstruct(only(V5))]
-    pub inclusion_list_transactions: ProgressiveTransactions,
 }
 
 impl PayloadAttributes {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         timestamp: u64,
         prev_randao: Hash256,
@@ -194,37 +185,18 @@ impl PayloadAttributes {
         parent_beacon_block_root: Option<Hash256>,
         slot_number: Option<u64>,
         target_gas_limit: Option<u64>,
-        inclusion_list_transactions: Option<ProgressiveTransactions>,
     ) -> Self {
         match (
             withdrawals,
             parent_beacon_block_root,
             slot_number,
             target_gas_limit,
-            inclusion_list_transactions,
         ) {
             (
                 Some(withdrawals),
                 Some(parent_beacon_block_root),
                 Some(slot_number),
                 Some(target_gas_limit),
-                Some(inclusion_list_transactions),
-            ) => PayloadAttributes::V5(PayloadAttributesV5 {
-                timestamp,
-                prev_randao,
-                suggested_fee_recipient,
-                withdrawals,
-                parent_beacon_block_root,
-                slot_number,
-                target_gas_limit,
-                inclusion_list_transactions,
-            }),
-            (
-                Some(withdrawals),
-                Some(parent_beacon_block_root),
-                Some(slot_number),
-                Some(target_gas_limit),
-                _,
             ) => PayloadAttributes::V4(PayloadAttributesV4 {
                 timestamp,
                 prev_randao,
@@ -234,7 +206,7 @@ impl PayloadAttributes {
                 slot_number,
                 target_gas_limit,
             }),
-            (Some(withdrawals), Some(parent_beacon_block_root), _, _, _) => {
+            (Some(withdrawals), Some(parent_beacon_block_root), _, _) => {
                 PayloadAttributes::V3(PayloadAttributesV3 {
                     timestamp,
                     prev_randao,
@@ -243,13 +215,13 @@ impl PayloadAttributes {
                     parent_beacon_block_root,
                 })
             }
-            (Some(withdrawals), None, _, _, _) => PayloadAttributes::V2(PayloadAttributesV2 {
+            (Some(withdrawals), None, _, _) => PayloadAttributes::V2(PayloadAttributesV2 {
                 timestamp,
                 prev_randao,
                 suggested_fee_recipient,
                 withdrawals,
             }),
-            (None, _, _, _, _) => PayloadAttributes::V1(PayloadAttributesV1 {
+            (None, _, _, _) => PayloadAttributes::V1(PayloadAttributesV1 {
                 timestamp,
                 prev_randao,
                 suggested_fee_recipient,
@@ -310,22 +282,6 @@ impl From<PayloadAttributes> for SsePayloadAttributes {
                 withdrawals,
                 parent_beacon_block_root,
             }),
-            PayloadAttributes::V5(PayloadAttributesV5 {
-                timestamp,
-                prev_randao,
-                suggested_fee_recipient,
-                withdrawals,
-                parent_beacon_block_root,
-                slot_number: _,
-                target_gas_limit: _,
-                inclusion_list_transactions: _,
-            }) => Self::V3(SsePayloadAttributesV3 {
-                timestamp,
-                prev_randao,
-                suggested_fee_recipient,
-                withdrawals,
-                parent_beacon_block_root,
-            }),
         }
     }
 }
@@ -351,7 +307,7 @@ pub struct ProposeBlindedBlockResponse {
 }
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq),
     variant_attributes(derive(Clone, Debug, PartialEq),),
     map_into(ExecutionPayload),
     map_ref_into(ExecutionPayloadRef),
@@ -377,17 +333,22 @@ pub struct GetPayloadResponse<E: EthSpec> {
     pub execution_payload: ExecutionPayloadGloas<E>,
     #[superstruct(only(Heze), partial_getter(rename = "execution_payload_heze"))]
     pub execution_payload: ExecutionPayloadHeze<E>,
+    #[superstruct(only(Pq), partial_getter(rename = "execution_payload_pq"))]
+    pub execution_payload: ExecutionPayloadPq<E>,
     pub block_value: Uint256,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     pub blobs_bundle: BlobsBundle<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze), partial_getter(copy))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq), partial_getter(copy))]
     pub should_override_builder: bool,
     #[superstruct(
         only(Electra, Fulu),
         partial_getter(rename = "execution_requests_electra")
     )]
     pub requests: types::ExecutionRequestsElectra<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
+    #[superstruct(
+        only(Gloas, Heze, Pq),
+        partial_getter(rename = "execution_requests_gloas")
+    )]
     pub requests: types::ExecutionRequestsGloas<E>,
 }
 
@@ -469,6 +430,12 @@ impl<E: EthSpec> From<GetPayloadResponse<E>>
             ),
             GetPayloadResponse::Heze(inner) => (
                 ExecutionPayload::Heze(inner.execution_payload),
+                inner.block_value,
+                Some(inner.blobs_bundle),
+                Some(ExecutionRequests::Gloas(inner.requests)),
+            ),
+            GetPayloadResponse::Pq(inner) => (
+                ExecutionPayload::Pq(inner.execution_payload),
                 inner.block_value,
                 Some(inner.blobs_bundle),
                 Some(ExecutionRequests::Gloas(inner.requests)),
@@ -653,12 +620,10 @@ pub struct EngineCapabilities {
     pub new_payload_v3: bool,
     pub new_payload_v4: bool,
     pub new_payload_v5: bool,
-    pub new_payload_v6: bool,
     pub forkchoice_updated_v1: bool,
     pub forkchoice_updated_v2: bool,
     pub forkchoice_updated_v3: bool,
     pub forkchoice_updated_v4: bool,
-    pub forkchoice_updated_v5: bool,
     pub get_payload_bodies_by_hash_v1: bool,
     pub get_payload_bodies_by_hash_v2: bool,
     pub get_payload_v1: bool,
@@ -671,7 +636,6 @@ pub struct EngineCapabilities {
     pub get_blobs_v2: bool,
     pub get_blobs_v3: bool,
     pub get_blobs_v4: bool,
-    pub get_inclusion_list_v1: bool,
 }
 
 impl EngineCapabilities {
@@ -692,9 +656,6 @@ impl EngineCapabilities {
         if self.new_payload_v5 {
             response.push(ENGINE_NEW_PAYLOAD_V5);
         }
-        if self.new_payload_v6 {
-            response.push(ENGINE_NEW_PAYLOAD_V6);
-        }
         if self.forkchoice_updated_v1 {
             response.push(ENGINE_FORKCHOICE_UPDATED_V1);
         }
@@ -706,9 +667,6 @@ impl EngineCapabilities {
         }
         if self.forkchoice_updated_v4 {
             response.push(ENGINE_FORKCHOICE_UPDATED_V4);
-        }
-        if self.forkchoice_updated_v5 {
-            response.push(ENGINE_FORKCHOICE_UPDATED_V5);
         }
         if self.get_payload_bodies_by_hash_v1 {
             response.push(ENGINE_GET_PAYLOAD_BODIES_BY_HASH_V1);
@@ -745,9 +703,6 @@ impl EngineCapabilities {
         }
         if self.get_blobs_v4 {
             response.push(ENGINE_GET_BLOBS_V4);
-        }
-        if self.get_inclusion_list_v1 {
-            response.push(ENGINE_GET_INCLUSION_LIST_V1);
         }
 
         response
