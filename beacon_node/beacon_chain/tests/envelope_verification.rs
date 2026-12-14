@@ -1,9 +1,9 @@
 use beacon_chain::AvailabilityProcessingStatus::{Imported, MissingComponents};
-use beacon_chain::NotifyExecutionLayer;
 use beacon_chain::payload_envelope_verification::{EnvelopeError, EnvelopeSource};
 use beacon_chain::test_utils::{
     BeaconChainHarness, fork_name_from_env, generate_data_column_sidecars_from_block, test_spec,
 };
+use beacon_chain::{ChainConfig, NotifyExecutionLayer};
 use bls::PublicKeyBytes;
 use eth2::types::EventKind;
 use proto_array::ExecutionStatus;
@@ -260,7 +260,16 @@ async fn rpc_and_http_reject_payload_block_hash_mismatch() {
     }
 
     for source in [EnvelopeSource::Rpc, EnvelopeSource::Http] {
-        let harness = gloas_harness();
+        let harness = BeaconChainHarness::builder(E::default())
+            .default_spec()
+            .deterministic_keypairs(64)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .chain_config(ChainConfig {
+                verify_envelope_payload_hash_on_cl: true,
+                ..ChainConfig::default()
+            })
+            .build();
         harness.extend_to_slot(Slot::new(1)).await;
 
         let state = harness.get_current_state();

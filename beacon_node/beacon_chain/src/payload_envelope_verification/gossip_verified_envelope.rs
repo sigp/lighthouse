@@ -42,6 +42,7 @@ pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub genesis_time: u64,
     pub event_handler: &'a Option<ServerSentEventHandler<T::EthSpec>>,
     pub observed_execution_payloads: &'a ObservedExecutionPayloads,
+    pub verify_payload_hash_on_cl: bool,
 }
 
 /// Verify that an execution payload envelope is consistent with its beacon block
@@ -386,9 +387,11 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         verify_envelope_consistency(envelope, &block, execution_bid, latest_finalized_slot)?;
         verify_payload_timestamp(envelope, block_slot, ctx)?;
         verify_payload_transaction_count(envelope, &block, execution_bid, ctx)?;
-        build_new_payload_request(&signed_envelope, &block)?
-            .verify_payload_block_hash()
-            .map_err(|e| EnvelopeError::InvalidPayloadHash(format!("{e:?}")))?;
+        if ctx.source == EnvelopeSource::Gossip || ctx.verify_payload_hash_on_cl {
+            build_new_payload_request(&signed_envelope, &block)?
+                .verify_payload_block_hash()
+                .map_err(|e| EnvelopeError::InvalidPayloadHash(format!("{e:?}")))?;
+        }
 
         // Verify the envelope signature.
         //
@@ -546,6 +549,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             genesis_time: self.genesis_time,
             event_handler: &self.event_handler,
             observed_execution_payloads: &self.observed_execution_payloads,
+            verify_payload_hash_on_cl: self.config.verify_envelope_payload_hash_on_cl,
         }
     }
 
