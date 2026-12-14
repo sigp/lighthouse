@@ -67,6 +67,7 @@ pub struct Config {
 /// This acts as a maximum safe-guard against clock drift.
 const SLASHING_PROTECTION_HISTORY_EPOCHS: u64 = 1;
 
+pub use pq::PqLeafCounters;
 pub use types::DEFAULT_GAS_LIMIT;
 
 pub struct LighthouseValidatorStore<T, E> {

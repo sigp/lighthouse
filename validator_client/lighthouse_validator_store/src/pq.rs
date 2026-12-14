@@ -13,6 +13,10 @@
 //! Leaf 0 of a key signs the proof of possession of its registration (EIP-8483), so the
 //! counter of a key starts at leaf 1.
 //!
+//! A key signs only once its counter is started, see
+//! [`LighthouseValidatorStore::start_pq_leaf_counters`]: a client whose database has no record
+//! of a key cannot know that the key never signed.
+//!
 //! All work on the keys runs on blocking threads that the work pool of `pq_work` admits.
 //!
 //! ## Lock ordering
@@ -53,6 +57,15 @@ use xmss::{LeafIndex, XmssSecretKey};
 /// The leaf of an XMSS key that signs the proof of possession of the key's registration. The
 /// leaf counter of a key hands out the leaves after it.
 const XMSS_REGISTRATION_LEAF: LeafIndex = 0;
+
+/// What [`LighthouseValidatorStore::start_pq_leaf_counters`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PqLeafCounters {
+    /// The keys that have a leaf counter and sign.
+    pub started: usize,
+    /// The keys that have no leaf counter and do not sign.
+    pub not_started: usize,
+}
 
 /// What a message that a validator signs with its XMSS key adds to the slashing protection
 /// database, next to its leaf.
@@ -284,13 +297,79 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .map_err(|_| Error::ExecutorError)
     }
 
+    /// Start the leaf counters of the XMSS keys of the validators, so that the keys sign.
+    ///
+    /// The slashing protection database is the only record of the leaves that a key has signed
+    /// at. A key that it has no record of may still have signed, with a database that was lost
+    /// or with another client, and the counter of such a key must not start at its first leaf.
+    /// So:
+    ///
+    /// - A key that the database has a counter for keeps it.
+    /// - With `counter_start`, every key gets a counter that hands out no leaf before it, and
+    ///   the counters below it are raised to it. Whoever gives it states that no key of this
+    ///   client has signed at that leaf or a later one.
+    /// - Without it, a key without a counter gets one from its first leaf if the Pq fork has
+    ///   not begun, since no key has signed a message of the fork then. Once the fork has
+    ///   begun, such a key gets no counter and does not sign.
+    ///
+    /// Call this when the validators are loaded, before any of them signs.
+    pub fn start_pq_leaf_counters(
+        &self,
+        counter_start: Option<LeafIndex>,
+    ) -> Result<PqLeafCounters, Error> {
+        let signers = self.validators.read().pq_signers();
+        let fork_has_begun = self
+            .slot_clock
+            .now()
+            .is_some_and(|slot| self.spec.fork_name_at_slot::<E>(slot).pq_enabled());
+        let slashing_protection = &self.slashing_protection;
+        let counters = slashing_protection
+            .with_transaction(|txn| {
+                let mut counters = PqLeafCounters::default();
+                for (_, signer) in &signers {
+                    let xmss_public_key = signer.xmss_public_key();
+                    if let Some(counter_start) = counter_start {
+                        slashing_protection.start_xmss_leaf_counter(
+                            txn,
+                            &xmss_public_key,
+                            counter_start,
+                        )?;
+                    } else if !slashing_protection.has_xmss_leaf_counter(txn, &xmss_public_key)? {
+                        if fork_has_begun {
+                            counters.not_started = counters.not_started.saturating_add(1);
+                            continue;
+                        }
+                        slashing_protection.start_xmss_leaf_counter(
+                            txn,
+                            &xmss_public_key,
+                            XMSS_REGISTRATION_LEAF.saturating_add(1),
+                        )?;
+                    }
+                    counters.started = counters.started.saturating_add(1);
+                }
+                Ok::<_, NotSafe>(counters)
+            })
+            .map_err(Error::Slashable)?;
+        if counters.not_started > 0 {
+            crit!(
+                keys = counters.not_started,
+                "XMSS keys without a leaf counter will not sign. The slashing protection \
+                 database has no record of them, and they may have signed before: a key that \
+                 signs twice at one leaf is exposed. If you know a leaf that is above every \
+                 leaf the keys have signed at, start the client with \
+                 --xmss-leaf-counter-start"
+            );
+        }
+        Ok(counters)
+    }
+
     /// Sign `signing_root` with the XMSS key of `validator_pubkey`, at the next unused leaf of
     /// the key.
     ///
     /// Before the signature is made, one transaction of the slashing protection database
     /// records what `slashable` describes, takes the next leaf of the key and records that it
-    /// signs `signing_root`. If the message is slashable, or the key has no leaf left, nothing
-    /// is recorded or signed. A message that the key signed before is signed again at the leaf
+    /// signs `signing_root`. If the message is slashable, or the key has no leaf left or no
+    /// leaf counter, nothing is recorded or signed. A message that the key signed before is signed again at the leaf
     /// it has, which gives the same signature: a leaf whose signature was never released is
     /// not lost, and signing a message again uses no leaf.
     pub(super) async fn sign_pq(
@@ -617,6 +696,14 @@ pub(super) fn record_pq_signing_result<R>(
                 ?validator_pubkey,
                 last_leaf,
                 "Not signing: the XMSS key has signed at all of its leaves"
+            );
+            return;
+        }
+        Err(Error::Slashable(NotSafe::XmssLeafCounterNotStarted)) => {
+            crit!(
+                kind,
+                ?validator_pubkey,
+                "Not signing: the XMSS key has no leaf counter (see --xmss-leaf-counter-start)"
             );
             return;
         }

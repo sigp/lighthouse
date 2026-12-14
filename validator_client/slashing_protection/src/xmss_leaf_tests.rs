@@ -19,6 +19,16 @@ fn root(byte: u8) -> Hash256 {
     Hash256::repeat_byte(byte)
 }
 
+fn start_counter(db: &SlashingDatabase, key: &XmssPublicKey, first_leaf: u32) {
+    db.with_transaction(|txn| db.start_xmss_leaf_counter(txn, key, first_leaf))
+        .unwrap();
+}
+
+fn has_counter(db: &SlashingDatabase, key: &XmssPublicKey) -> bool {
+    db.with_transaction(|txn| db.has_xmss_leaf_counter(txn, key))
+        .unwrap()
+}
+
 fn next_leaf(
     db: &SlashingDatabase,
     validator: &PublicKeyBytes,
@@ -36,6 +46,8 @@ fn every_message_takes_the_next_leaf_and_keeps_it() {
     let validator = pubkey(0);
     let key = xmss_key(1);
     db.register_validator(validator).unwrap();
+    start_counter(&db, &key, 1);
+    start_counter(&db, &xmss_key(2), 1);
 
     assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(1)), Ok(1));
     // The same message again, as after a signature that was never released.
@@ -65,6 +77,8 @@ fn the_counter_stays_inside_the_leaves_of_the_key() {
     let validator = pubkey(0);
     let key = xmss_key(1);
     db.register_validator(validator).unwrap();
+    start_counter(&db, &key, 1);
+    start_counter(&db, &xmss_key(2), 1);
 
     // The first leaf is the first of the key, and the leaf after the last is never handed out.
     let leaves = 1 << 15..=(1 << 15) + 1;
@@ -106,12 +120,87 @@ fn the_counter_stays_inside_the_leaves_of_the_key() {
 }
 
 #[test]
+fn a_key_signs_only_once_its_counter_is_started() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("slashing_protection.sqlite");
+    let db = SlashingDatabase::create(&path).unwrap();
+    let validator = pubkey(0);
+    let key = xmss_key(1);
+    db.register_validator(validator).unwrap();
+
+    // A database that has no record of the key hands out no leaf, however often it is asked.
+    assert!(!has_counter(&db, &key));
+    for _ in 0..2 {
+        assert_eq!(
+            next_leaf(&db, &validator, &key, LEAVES, root(1)),
+            Err(NotSafe::XmssLeafCounterNotStarted)
+        );
+    }
+    assert!(!has_counter(&db, &key));
+
+    // The counter starts where it is told to, also above the first leaf of the key.
+    start_counter(&db, &key, 100);
+    assert!(has_counter(&db, &key));
+    assert!(!has_counter(&db, &xmss_key(2)));
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(1)), Ok(100));
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(2)), Ok(101));
+
+    // Starting it again raises it, and never lowers it.
+    start_counter(&db, &key, 5);
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(3)), Ok(102));
+    start_counter(&db, &key, 200);
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(4)), Ok(200));
+    start_counter(&db, &key, 150);
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(5)), Ok(201));
+    // The messages that were signed keep their leaves.
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(2)), Ok(101));
+
+    // The counter is kept when the database is opened again.
+    drop(db);
+    let db = SlashingDatabase::open(&path).unwrap();
+    assert!(has_counter(&db, &key));
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(5)), Ok(201));
+
+    // A start beyond the leaves of the key leaves it without a leaf.
+    start_counter(&db, &key, 1 << 15);
+    assert_eq!(
+        next_leaf(&db, &validator, &key, LEAVES, root(6)),
+        Err(NotSafe::XmssLeavesExhausted {
+            last_leaf: (1 << 15) - 1
+        })
+    );
+}
+
+// A key that signed with a database from before counters were started goes on signing.
+#[test]
+fn a_key_with_recorded_leaves_has_a_counter() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("slashing_protection.sqlite");
+    let db = SlashingDatabase::create(&path).unwrap();
+    let validator = pubkey(0);
+    let key = xmss_key(1);
+    db.register_validator(validator).unwrap();
+    start_counter(&db, &key, 1);
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(1)), Ok(1));
+
+    // As such a database is: the record of the leaf, and no row for the counter.
+    db.with_transaction(|txn| {
+        txn.execute("DELETE FROM xmss_leaf_counters", [])?;
+        Ok::<_, NotSafe>(())
+    })
+    .unwrap();
+    assert!(has_counter(&db, &key));
+    assert_eq!(next_leaf(&db, &validator, &key, LEAVES, root(2)), Ok(2));
+}
+
+#[test]
 fn the_counter_belongs_to_its_key_whichever_validator_it_signs_for() {
     let dir = tempdir().unwrap();
     let db = SlashingDatabase::create(&dir.path().join("slashing_protection.sqlite")).unwrap();
     let (first, second) = (pubkey(0), pubkey(1));
     let key = xmss_key(1);
     db.register_validators([first, second].iter()).unwrap();
+    start_counter(&db, &key, 1);
 
     assert_eq!(next_leaf(&db, &first, &key, LEAVES, root(1)), Ok(1));
     assert_eq!(next_leaf(&db, &second, &key, LEAVES, root(2)), Ok(2));
@@ -124,6 +213,7 @@ fn unregistered_and_disabled_validators_take_no_leaf() {
     let db = SlashingDatabase::create(&dir.path().join("slashing_protection.sqlite")).unwrap();
     let validator = pubkey(0);
     let key = xmss_key(1);
+    start_counter(&db, &key, 1);
 
     assert_eq!(
         next_leaf(&db, &validator, &key, LEAVES, root(1)),
@@ -153,6 +243,7 @@ fn a_leaf_taken_in_a_transaction_that_fails_is_not_used() {
     let validator = pubkey(0);
     let key = xmss_key(1);
     db.register_validator(validator).unwrap();
+    start_counter(&db, &key, 1);
 
     let result: Result<u32, NotSafe> = db.with_transaction(|txn| {
         assert_eq!(
@@ -181,6 +272,7 @@ fn validators_with_leaves_are_not_exported() {
         2
     );
 
+    start_counter(&db, &xmss_key(1), 1);
     next_leaf(&db, &with_leaves, &xmss_key(1), LEAVES, root(1)).unwrap();
 
     assert!(matches!(

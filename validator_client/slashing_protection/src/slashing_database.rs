@@ -174,6 +174,15 @@ impl SlashingDatabase {
              ON signed_leaves (xmss_public_key, signing_root)",
             params![],
         )?;
+        // The XMSS keys whose leaf counter was started, each with the first leaf that its
+        // counter may hand out. See `Self::start_xmss_leaf_counter`.
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS xmss_leaf_counters (
+                xmss_public_key BLOB PRIMARY KEY CHECK(length(xmss_public_key) = 36),
+                first_leaf INTEGER NOT NULL
+            )",
+            params![],
+        )?;
 
         Ok(())
     }
@@ -359,6 +368,47 @@ impl SlashingDatabase {
             .optional()?)
     }
 
+    /// Start the leaf counter of the XMSS key `xmss_public_key`: from now on the key may sign,
+    /// at leaves from `first_leaf` on. If the counter was started before, it is raised to
+    /// `first_leaf` and never lowered.
+    ///
+    /// This database cannot know which leaves a key signed at before it had a record of the
+    /// key, so the caller states it: `first_leaf` must be above every leaf that the key has
+    /// signed at. A key that has never signed starts at its first leaf. Without a counter,
+    /// [`Self::next_xmss_leaf`] hands out no leaf: a database that was lost and created again
+    /// does not start the keys it once knew from their first leaf by itself.
+    pub fn start_xmss_leaf_counter(
+        &self,
+        txn: &Transaction,
+        xmss_public_key: &XmssPublicKey,
+        first_leaf: u32,
+    ) -> Result<(), NotSafe> {
+        txn.execute(
+            "INSERT INTO xmss_leaf_counters (xmss_public_key, first_leaf) VALUES (?1, ?2)
+             ON CONFLICT (xmss_public_key)
+             DO UPDATE SET first_leaf = MAX(first_leaf, excluded.first_leaf)",
+            params![xmss_public_key.as_bytes().as_slice(), first_leaf],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the XMSS key `xmss_public_key` has a leaf counter: it was started with
+    /// [`Self::start_xmss_leaf_counter`], or the key has signed, as recorded by a database
+    /// from before counters were started.
+    pub fn has_xmss_leaf_counter(
+        &self,
+        txn: &Transaction,
+        xmss_public_key: &XmssPublicKey,
+    ) -> Result<bool, NotSafe> {
+        let xmss_public_key = xmss_public_key.as_bytes().as_slice();
+        Ok(txn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM xmss_leaf_counters WHERE xmss_public_key = ?1)
+                 OR EXISTS(SELECT 1 FROM signed_leaves WHERE xmss_public_key = ?1)",
+            params![xmss_public_key],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The leaf at which the XMSS key `xmss_public_key` signs `signing_root` for the validator
     /// `validator_pubkey`: the leaf counter of the key (the spec's `get_next_xmss_leaf_index`).
     ///
@@ -371,8 +421,11 @@ impl SlashingDatabase {
     ///   never released. Signing it again gives the same signature and uses no leaf.
     /// - `Err(NotSafe::XmssLeavesExhausted)`: every leaf up to the last of `leaves` is used. The
     ///   key signs nothing new any more.
+    /// - `Err(NotSafe::XmssLeafCounterNotStarted)`: the key has no leaf counter, see
+    ///   [`Self::start_xmss_leaf_counter`]. Nothing is recorded.
     ///
     /// `leaves` are the leaves that the counter may hand out, which must be leaves of the key.
+    /// The counter hands out none before the leaf that it was started at.
     ///
     /// The caller must commit `txn` before it signs, so that no signature exists for a leaf that
     /// is not recorded. A leaf that is recorded stays with its message even if the signature is
@@ -409,7 +462,18 @@ impl SlashingDatabase {
             params![xmss_public_key],
             |row| row.get::<_, Option<u32>>(0),
         )?;
+        let started_at = txn
+            .query_row(
+                "SELECT first_leaf FROM xmss_leaf_counters WHERE xmss_public_key = ?1",
+                params![xmss_public_key],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()?;
+        if started_at.is_none() && last_used.is_none() {
+            return Err(NotSafe::XmssLeafCounterNotStarted);
+        }
         let (first_leaf, last_leaf) = leaves.into_inner();
+        let first_leaf = first_leaf.max(started_at.unwrap_or(first_leaf));
         let exhausted = NotSafe::XmssLeavesExhausted { last_leaf };
         let leaf_index = match last_used {
             Some(last_used) => last_used
@@ -1519,6 +1583,8 @@ mod tests {
                 db.next_xmss_leaf(txn, &validator, &xmss_key, 1..=u32::MAX, signing_root)
             })
         };
+        db.with_transaction(|txn| db.start_xmss_leaf_counter(txn, &xmss_key, 1))
+            .unwrap();
         assert_eq!(next_leaf(&db, Hash256::ZERO), Ok(1));
 
         // Opening again keeps the table and its records.

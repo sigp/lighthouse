@@ -163,6 +163,16 @@ Options:
       --web3-signer-max-idle-connections <COUNT>
           Maximum number of idle connections to maintain per web3signer host.
           Default is unlimited.
+      --xmss-leaf-counter-start <LEAF>
+          Start the leaf counter of every XMSS key of this client at no less
+          than LEAF. An XMSS key must never sign two messages at one leaf, and
+          the slashing protection database is the only record of the leaves that
+          a key has signed at. A client that starts after the Pq fork has begun
+          does not sign with a key that its database has no record of, unless
+          this flag states where the counter of the key starts: LEAF must be
+          above every leaf that the keys of this client have signed at. Use 1
+          only for keys that have never signed. A counter that is above LEAF is
+          left as it is.
 
 Flags:
       --beacon-nodes-sync-tolerances <SYNC_TOLERANCES>

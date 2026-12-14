@@ -558,6 +558,21 @@ pub struct ValidatorClient {
 
     #[clap(
         long,
+        value_name = "LEAF",
+        help = "Start the leaf counter of every XMSS key of this client at no less than LEAF. \
+                An XMSS key must never sign two messages at one leaf, and the slashing \
+                protection database is the only record of the leaves that a key has signed at. \
+                A client that starts after the Pq fork has begun does not sign with a key that \
+                its database has no record of, unless this flag states where the counter of \
+                the key starts: LEAF must be above every leaf that the keys of this client \
+                have signed at. Use 1 only for keys that have never signed. A counter that is \
+                above LEAF is left as it is.",
+        display_order = 0
+    )]
+    pub xmss_leaf_counter_start: Option<u32>,
+
+    #[clap(
+        long,
         help = "INSECURE, for interop testing only. From the Pq fork on, every validator with \
                 a local BLS keystore signs with the post-quantum keys of an interop validator, \
                 which are derived from its BLS secret key. These are the keys that an interop \

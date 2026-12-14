@@ -88,7 +88,24 @@ fn slot_clock_at(slot: u64) -> TestingSlotClock {
     slot_clock
 }
 
+/// A store whose XMSS keys have leaf counters, as those of a client that was started before
+/// its keys signed.
 async fn harness_with(
+    spec: ChainSpec,
+    validators: Vec<(PublicKeyBytes, Arc<PqSigner>)>,
+    doppelganger_service: Option<Arc<DoppelgangerService>>,
+) -> Harness {
+    let harness = harness_without_leaf_counters(spec, validators, doppelganger_service).await;
+    let counters = harness
+        .store
+        .start_pq_leaf_counters(Some(FIRST_LEAF))
+        .unwrap();
+    assert_eq!(counters.not_started, 0);
+    harness
+}
+
+/// A store whose slashing protection database has no record of the XMSS keys.
+async fn harness_without_leaf_counters(
     spec: ChainSpec,
     validators: Vec<(PublicKeyBytes, Arc<PqSigner>)>,
     doppelganger_service: Option<Arc<DoppelgangerService>>,
@@ -523,6 +540,112 @@ async fn every_message_of_a_key_takes_a_leaf_of_its_own() {
             .await,
         Ok(signed_preferences)
     );
+}
+
+#[tokio::test]
+async fn a_key_without_a_leaf_counter_does_not_sign() {
+    let (validator, signer) = (registered_validator(1), new_signer(1));
+    let slot = Slot::new(CURRENT_SLOT);
+    let vote = payload_attestation_data(slot);
+
+    // The Pq fork has begun, and the database has no record of the key: it may have signed.
+    let harness =
+        harness_without_leaf_counters(pq_spec(), vec![(validator, signer.clone())], None).await;
+    let store = &harness.store;
+    assert_eq!(
+        store.start_pq_leaf_counters(None),
+        Ok(PqLeafCounters {
+            started: 0,
+            not_started: 1
+        })
+    );
+    assert_eq!(
+        store
+            .sign_pq_payload_attestation(validator, vote.clone())
+            .await,
+        Err(Error::Slashable(NotSafe::XmssLeafCounterNotStarted))
+    );
+    // A block that is not signed is not recorded as proposed either.
+    assert_eq!(
+        harness
+            .sign_block(validator, block(&harness.spec, CURRENT_SLOT, 1))
+            .await,
+        Err(Error::Slashable(NotSafe::XmssLeafCounterNotStarted))
+    );
+    assert!(
+        harness
+            .store
+            .slashing_protection
+            .check_and_insert_block_proposal(
+                &validator,
+                &block(&harness.spec, CURRENT_SLOT, 2).block_header(),
+                harness.domain(Domain::BeaconProposer, current_epoch()),
+            )
+            .is_ok()
+    );
+
+    // Whoever knows the leaves that the key has signed at states where its counter starts.
+    assert_eq!(
+        store.start_pq_leaf_counters(Some(40)),
+        Ok(PqLeafCounters {
+            started: 1,
+            not_started: 0
+        })
+    );
+    let message = store
+        .sign_pq_payload_attestation(validator, vote.clone())
+        .await
+        .unwrap();
+    assert_eq!(message.signature.leaf_index(), 40);
+    // The key keeps its counter: a later start without a leaf, or with a lower one, changes
+    // nothing.
+    for counter_start in [None, Some(FIRST_LEAF)] {
+        assert_eq!(
+            store.start_pq_leaf_counters(counter_start),
+            Ok(PqLeafCounters {
+                started: 1,
+                not_started: 0
+            })
+        );
+    }
+    let other_vote = PayloadAttestationData {
+        payload_present: false,
+        ..vote
+    };
+    let message = store
+        .sign_pq_payload_attestation(validator, other_vote)
+        .await
+        .unwrap();
+    assert_eq!(message.signature.leaf_index(), 41);
+
+    // Before the fork begins no key has signed a message of it: the counters start by
+    // themselves, at the first leaf after that of the registration.
+    let mut spec = pq_spec();
+    spec.pq_fork_epoch = Some(current_epoch() + 1);
+    let harness = harness_without_leaf_counters(spec, vec![(validator, signer)], None).await;
+    assert_eq!(
+        harness.store.start_pq_leaf_counters(None),
+        Ok(PqLeafCounters {
+            started: 1,
+            not_started: 0
+        })
+    );
+    let proposal_slot = (current_epoch() + 1).start_slot(E::slots_per_epoch());
+    let signed_preferences = harness
+        .store
+        .sign_pq_proposer_preferences(
+            validator,
+            ProposerPreferences {
+                dependent_root: Hash256::ZERO,
+                proposal_slot,
+                validator_index: 0,
+                fee_recipient: Address::ZERO,
+                target_gas_limit: 60_000_000,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_preferences.signature.leaf_index(), FIRST_LEAF);
 }
 
 #[tokio::test]

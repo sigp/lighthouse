@@ -482,6 +482,19 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         // Ensure all validators are registered in doppelganger protection.
         validator_store.register_all_in_doppelganger_protection_if_enabled()?;
 
+        // The XMSS keys of the validators sign once their leaf counters are started.
+        let leaf_counters = validator_store
+            .start_pq_leaf_counters(config.xmss_leaf_counter_start)
+            .map_err(|e| format!("Unable to start the XMSS leaf counters: {e:?}"))?;
+        if leaf_counters.started > 0 || leaf_counters.not_started > 0 {
+            info!(
+                started = leaf_counters.started,
+                not_started = leaf_counters.not_started,
+                counter_start = ?config.xmss_leaf_counter_start,
+                "Started XMSS leaf counters"
+            );
+        }
+
         info!(
             voting_validators = validator_store.num_voting_validators(),
             "Loaded validator keypair store"

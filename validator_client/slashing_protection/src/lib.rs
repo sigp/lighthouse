@@ -43,6 +43,9 @@ pub enum NotSafe {
     XmssLeavesExhausted {
         last_leaf: u32,
     },
+    /// The XMSS key has no leaf counter: this database has no record of the key, and was not
+    /// told where its counter starts. The key may have signed before, so it does not sign.
+    XmssLeafCounterNotStarted,
     PermissionsError,
     IOError(ErrorKind),
     SQLError(String),

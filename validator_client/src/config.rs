@@ -110,6 +110,9 @@ pub struct Config {
     ///
     /// Set by `--insecure-interop-pq-signers`.
     pub insecure_interop_pq_signers: bool,
+    /// Where the leaf counters of the XMSS keys of the validators start, if stated: see
+    /// `LighthouseValidatorStore::start_pq_leaf_counters`. Set by `--xmss-leaf-counter-start`.
+    pub xmss_leaf_counter_start: Option<u32>,
     /// The depth of the populated part of the VRF trees of `insecure_interop_pq_signers`. It
     /// must be the depth that the genesis state was built with, or the VRF roots differ from
     /// the registered ones and the blocks of the validators are invalid.
@@ -164,6 +167,7 @@ impl Default for Config {
             initialized_validators: <_>::default(),
             disable_attesting: false,
             disable_proposer_duties_v2: false,
+            xmss_leaf_counter_start: None,
             insecure_interop_pq_signers: false,
             interop_pq_vrf_tree_depth: genesis::INTEROP_VRF_TREE_DEPTH,
         }
@@ -306,6 +310,7 @@ impl Config {
             );
         }
 
+        config.xmss_leaf_counter_start = validator_client_config.xmss_leaf_counter_start;
         if validator_client_config.insecure_interop_pq_signers {
             config.insecure_interop_pq_signers = true;
         }

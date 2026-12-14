@@ -18,6 +18,8 @@ fn xmss_leaf_counter_survives_races_and_restarts() {
     let xmss_key = XmssPublicKey::from([7; 36]);
     let leaves = 1..=u32::MAX;
     db.register_validator(pubkey).unwrap();
+    db.with_transaction(|txn| db.start_xmss_leaf_counter(txn, &xmss_key, 1))
+        .unwrap();
 
     // Messages that are signed at the same time, each of them twice.
     let roots = (0..16).map(Hash256::with_last_byte).collect::<Vec<_>>();
