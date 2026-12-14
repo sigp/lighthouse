@@ -46,7 +46,8 @@ what it does now, what the spec requires, which task should do it.
   preregistrations_limit}`, `Domain::Orbit`, `EthSpec::{AttestingSetEpochs, AttestingSetLimit,
   MaxAttestationsPq, MaxBuilderPreregistrationRequestsPerPayload}`,
   `ForkName::{participation_flag_weights, sync_reward_weight}`, `consts::pq::*`.
-- `types::xmss_schedule_leaves(slots)`, `genesis::{INTEROP_XMSS_SLOTS, interop_xmss_leaves}`.
+- `types::xmss_schedule_leaves(slots)`, `genesis::{INTEROP_XMSS_SLOTS, interop_xmss_leaves}`
+  (both replaced since, see "After the second part of task 4").
 
 ## Task 2 (state transition)
 
@@ -365,3 +366,23 @@ and what of tasks 1 and 2 was done again for it).
 | 4.7 | Done. `pq_sim.rs`: `CORE_PERCENT` 80, `ORBIT_PERCENT` 10; the inclusion check counts core and orbit |
 | 4.9 | Done by translating at the beacon API, not by re-keying the client: `ValidatorStore::registry_pubkey(voting_pubkey)` (from Pq on, for a validator with a PQ signer, `PqValidatorIdentity::deposit_pubkey()`) and its inverse `voting_pubkey_of_registry_pubkey`, which `LighthouseValidatorStore` answers from a map of its signers (`pq::Keys::registry_names`). `duties_service.rs` uses the first for `get_beacon_states_validator_id` and the second on the attester, PTC and proposer duties it downloads. Everything inside the client (slashing protection, doppelganger, definitions) keeps its key |
 | 4.1 to 4.6, 4.8, 4.10, 4.11 | Not done: they wait for the decisions on leaf use, key ranges and the keystore format (`PQ_TODO.md`, section F) |
+
+## After the second part of task 4 (the leaf counter)
+
+Decided on 2026-12-14: a leaf counter as the spec suggests; interop keys stay at 2^15 leaves
+while interop is local; the keystore keeps the 36-byte public key, provisionally.
+
+| # | Status |
+|---|---|
+| 3.7 | Done. The harness has a leaf counter for each validator (`BeaconChainHarness::sign_xmss(validator_index, signing_root)`, in memory, from leaf 1; a message signed before keeps its leaf). `sign_xmss_at_slot`, `sign_xmss_attestation` and `sign_xmss_at_unscheduled_leaf` are gone. An interop key signs 2^15 - 1 messages; one more panics in the harness |
+| 4.1 | Done. `consensus/types/src/pq/leaf_schedule.rs` is deleted (`XmssSlotLeaf`, `xmss_slot_leaf_index`, `xmss_attestation_leaf_index`, `xmss_schedule_leaves`, `XmssLeafIndexError`). The counter is `SlashingDatabase::next_xmss_leaf(txn, validator_pubkey, xmss_public_key, leaves, signing_root) -> Result<u32, NotSafe>`: the leaf that the key signed the message at, or else the leaf after the last row of the key in `signed_leaves` (not before the first of `leaves`), which it records; `NotSafe::XmssLeavesExhausted { last_leaf }` past the last of `leaves`. `NotSafe::ConflictingXmssLeaf` and `reserve_xmss_leaf` are gone. `LighthouseValidatorStore::sign_pq(validator_pubkey, signing_root, slashable)` takes the leaf in the transaction of the slashing check, from leaf 1 of the key or its first leaf if that is later (leaf 0 is the registration's) |
+| 4.3 | Nothing to do: the counter state is in the slashing protection database, `PqSigner` is unchanged |
+| 4.6, 4.8 | Done as decided. `genesis::INTEROP_XMSS_LEAVES = 2^15` (was `INTEROP_XMSS_SLOTS`); `interop_xmss_leaves()` is `0..=2^15 - 1` and no longer a `Result`. The interop public keys changed with the range (it was `2^15..=2^16 - 1`), and a key now has leaf 0 |
+| 4.10 | The counter needs no migration: the table is as it was, with a new index `signed_leaves_signing_root (xmss_public_key, signing_root)` that is created if missing. A database with the 32-byte check of before the re-sync is still not migrated. Rows of a key from the time of the schedule are safe: the counter goes on after the last of them |
+| 4.5, 4.11 | Kept as they are, as decided. To do: raise the 36-byte key and the leaf range of a key on ERC-8519 |
+| 4.2, 4.4 | Open: a key cache on disk if startup gets slow with larger ranges; where the leaf range of a keystore validator lives (today `xmss_leaves` in the definition) |
+
+What the counter changes in behaviour: a second, different message for a duty that cannot be
+slashed (payload timeliness vote, proposer preferences, payload envelope) was refused when the
+schedule gave both the same leaf; now it is another message at another leaf and is signed, as
+the BLS path signs it. Blocks and attestations are still held back by slashing protection.

@@ -39,9 +39,10 @@ The re-sync to `pq-orbit` is split into four tasks (`CHANGES.md` section 9):
 3. **Fork choice, fast confirmation, networking, beacon node: done** but for the items under
    "Resume here", A (`onrwnptt`). The spec delta `fc4c91a` → `db79612` came first
    (`tvnpqqpq`), and redid parts of tasks 1 and 2.
-4. **Validator client, genesis tooling, simulation: started** (`lkuyuzyo`). The validator
-   client finds its validators and their duties again, and `pq-sim` passes, with an orbit.
-   The rest waits for the decisions of section F, see "Resume here", B.
+4. **Validator client, genesis tooling, simulation: started** (`lkuyuzyo`, `pqzvwvxk`). The
+   validator client finds its validators and their duties again, signs at the leaves of a
+   leaf counter, and `pq-sim` passes, with an orbit. The decisions of section F were made on
+   2026-12-14; what is left is under "Resume here", B.
 
 A PQ beacon chain starts, finalizes, slashes, backfills and restarts again, and a simulated
 PQ network of beacon nodes and validator clients runs to finality. What passes on
@@ -59,12 +60,12 @@ And of the tests:
 - `store_tests::pq_*` (9 tests, one new: `pq_fast_confirmation_runs_and_restarts`) and
   `pq_validator_endpoints`.
 - `cargo nextest run --release -p types -p operation_pool -p state_processing -p genesis
-  -p fast_confirmation -p proto_array -p fork_choice -p lighthouse_network -p store` (827
-  tests), and the `network` sync and service tests as `make test-network-gloas` runs them
+  -p fast_confirmation -p proto_array -p fork_choice -p lighthouse_network -p store` (822
+  tests since the 5 of the leaf schedule went with it), and the `network` sync and service tests as `make test-network-gloas` runs them
   (122, `spec-minimal`).
 - The validator client crates (`lighthouse_validator_store`, `validator_services`,
-  `slashing_protection`, `initialized_validators`, `signing_method`, `validator_store`: 171
-  tests; build them together with `lighthouse_network`, see "Things to know").
+  `slashing_protection`, `initialized_validators`, `signing_method`, `validator_store`: 179
+  tests together with `genesis`, after the leaf counter; build them together with `lighthouse_network`, see "Things to know").
 - `simulator pq-sim` (`./target/release/simulator pq-sim -d info --log-dir <dir>`, about 5
   minutes): 2 beacon nodes with 20 validators each and a late node; 80% of the validators in
   the core, an orbit with a seat for half of the others. 64 blocks in 64 slots, every payload
@@ -127,6 +128,9 @@ the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 | `tvnpqqpq` | Spec delta `fc4c91a` → `db79612` (`DELTA-db79612.md`): attestation signatures as a list, weights 15 / 26 / 15, the attester slashing caps and `MaxAttesterSlashingsPq`, slashings first in block production, the core in rank order with `compute_core_indices_and_update_churn`, `operations/builder_preregistration_request` runner |
 | `onrwnptt` | Re-sync task 3: `ValidatorPubkeyCache` with XMSS-named validators; core-only fork choice and fast confirmation balances, shuffling source for old committees, no whole-epoch shortcut; block and attestation rewards with orbit scaling and PQ weights; one attestation subnet; `GetMetaData v4`, ENR without `syncnets`; attestation gossip order; envelope signature last; VRF roots in the store's validator diffs (`HDiff::V1`) |
 | `lkuyuzyo` | Re-sync task 4, first part: `ValidatorStore::{registry_pubkey, voting_pubkey_of_registry_pubkey}`, with which the duties service asks the beacon node for a validator by its name in the registry and maps the duties it gets back to the public key the client knows the validator by; `pq-sim` with an orbit |
+| `vzprtqzt` | Notes of 2026-12-14 (the notes change that was at the top then) |
+| `pqzvwvxk` | Re-sync task 4, second part: a leaf counter in place of the leaf schedule (`SlashingDatabase::next_xmss_leaf`, `sign_pq` without a leaf, `types::pq::leaf_schedule` deleted, `BeaconChainHarness::sign_xmss`); interop keys over leaves `0..=2^15 - 1` (`genesis::INTEROP_XMSS_LEAVES`) |
+| `knkkrron` | Notes of 2026-12-14 after the leaf counter (the notes change that was at the top then) |
 
 ## Resume here
 
@@ -134,8 +138,11 @@ the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 
 Done, see the row of `onrwnptt` above and `HANDOVER.md`, table "Task 3". Left:
 
-- [ ] Harness and interop keys cover 4,096 slots (`genesis::INTEROP_XMSS_SLOTS`); signing
-      past them fails with `LeafOutOfRange`. The range is a decision of task 4 (section F).
+- [ ] Harness and interop keys have 2^15 leaves (`genesis::INTEROP_XMSS_LEAVES`): leaf 0 and
+      32,767 messages for each validator. One more fails: `XmssLeavesExhausted` in the
+      validator client, a panic in the harness. Kept on purpose while interop is local
+      (section F); a validator of a large network signs about one message an epoch, one of a
+      small devnet proposes and sits on the payload timeliness committee far more often.
 - [ ] The gossipsub scoring parameters still count 64 attestation subnets at PQ
       (`gossipsub_scoring_parameters.rs`): the one subnet gets a 64th of the weight, and its
       expected message rate is that of a 64th of the attesters. Nothing is penalized for
@@ -168,17 +175,31 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
       `voting_pubkey_of_registry_pubkey` for the attester, PTC and proposer duties
       (`duties_service.rs`). Before the PQ fork the names are the BLS keys, unchanged.
 - [x] `pq-sim` with an orbit (`CORE_PERCENT` 80, `ORBIT_PERCENT` 10).
-- [ ] Leaf use: the spec suggests a plain leaf counter (`get_next_xmss_leaf_index`). The tree
-      has a compacted schedule (`types::pq::leaf_schedule`: from leaf 2^15, 8 leaves per slot
-      or epoch number) so that a pruned key can cover it; decide between the two (section F).
-      `signed_leaves` has no migration.
-- [ ] Key ranges: an XMSS key is pruned to a leaf range and the public key depends on it.
-      Key generation takes 20 ms for 2^10 leaves, 1.8 s for 2^16, 19.5 s for 2^20. Interop
-      keys cover 4,096 slots (`genesis::INTEROP_XMSS_SLOTS`); keystore definitions need
-      `xmss_leaves: { first, last }`. The range must match whatever builds the genesis
-      (section F).
-- [ ] The keystore public key is 36 bytes, which departs from ERC-8519's schema (section F).
-      No key cache on disk (the tree cache of the old binding is gone).
+- [x] Leaf use: a leaf counter, as the spec suggests (`get_next_xmss_leaf_index`). The
+      slashing protection database is the counter (`SlashingDatabase::next_xmss_leaf`): a
+      new message takes the leaf after the last row of its key in `signed_leaves`, in the
+      transaction of its slashing check, and a message signed before keeps its leaf. The
+      counter starts at leaf 1, or at the first leaf of the key if that is later; leaf 0 is
+      for the registration. `types::pq::leaf_schedule` is deleted. Detail and the change in
+      behaviour for messages that cannot be slashed: `HANDOVER.md`, "After the second part
+      of task 4".
+- [ ] The counter is as good as the database: a lost database or an older copy of it hands
+      out leaves that the key already signed at, and nothing in the protocol notices. Not
+      done: refusing to start when a key that is known to have signed has no rows, a way to
+      set a counter by hand, the counter in the interchange format (an export of a validator
+      with leaves is still refused), pruning of `signed_leaves` (one row per signature).
+- [ ] `signed_leaves` of a database from before the re-sync (32-byte key check) is still not
+      migrated; the counter itself needed no migration.
+- [x] Key ranges, for now: interop keys keep 2^15 leaves, `0..=2^15 - 1`, while interop is
+      local (it was `2^15..=2^16 - 1`, so the interop public keys changed). Key generation
+      takes 20 ms for 2^10 leaves, 1.8 s for 2^16, 19.5 s for 2^20.
+- [ ] Key ranges, later: the range for a network with other clients or another genesis
+      generator (it must match whatever builds the genesis), and where the range of a
+      keystore validator lives (today `xmss_leaves: { first, last }` in its definition).
+- [x] The keystore keeps the 36-byte public key, which departs from ERC-8519's schema, as
+      provisional.
+- [ ] Raise on ERC-8519: the 36-byte key, and how the leaf range of a key is recorded.
+- [ ] No key cache on disk (the tree cache of the old binding is gone).
 - [ ] The delta's validator guide says the VRF seed is generated independently of the XMSS
       key: check the ERC-8517 derivation and the interop seeds against it.
 - [ ] `beacon_committee_subscriptions` changes nothing at PQ (one subnet); the validator
@@ -190,6 +211,12 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
 - [x] `cargo check --release --workspace --all-targets`, `make lint`, `make lint-full`,
       `make lint-spec-minimal`, `cargo sort --workspace --check` (2026-12-14, after task 3;
       run them again after task 4).
+- [x] After the leaf counter (`pqzvwvxk`, 2026-12-14): `cargo check --workspace
+      --all-targets` in debug and release, the `spec-minimal` release targets, `make lint`,
+      the two crate sets of "Where things stand" (822 and 179 tests), `store_tests::pq_*`
+      (9), `pq_validator_endpoints`, and `simulator pq-sim` (64 blocks in 64 slots, votes of
+      284 of 283 attesters, finalized epoch 6 at slot 64, no ERROR or CRIT line). Not run
+      again: `make lint-full`, `make lint-spec-minimal`, `make test-release`.
 - [x] `make test-release`: 1,902 passed; `web3signer_tests` could not download Web3Signer
       and need a rerun (see "Where things stand"). `simulator pq-sim` passes.
 - [ ] One `basic-sim` run as a regression.
@@ -237,11 +264,13 @@ Facts, plan, gap list and untested files: `pq-notes/devnet/README.md`. Summary:
 
 ### F. To decide
 
-- Which leaf range XMSS keys use (it fixes each public key; other clients and any genesis
-  generator must agree), and schedule versus counter.
+- Decided 2026-12-14: a leaf counter, not the schedule (done). Interop keys stay at 2^15
+  leaves while interop is local. The keystore keeps the 36-byte public key as provisional,
+  and the point is to be raised on the ERC.
+- Still open: which leaf range XMSS keys use on a network with other clients (it fixes each
+  public key; other clients and any genesis generator must agree).
 - The leanVM pin is a prerelease tag on an unmerged branch (`bindings-v0.23.0-beta.3`), the
   only revision whose known-answer file matches the spec; re-pin at the 0.23.0 release.
-- Keystore format (36-byte public key versus ERC-8519).
 - PQ keys on a network without a PQ fork load with a warning (`pq-devnet-2` failed startup).
 - Spec-side findings worth raising upstream: 4 pyspec tests of `phase0/fast_confirmation` fail
   on `pq` at this commit (named in `DELTA-db79612.md`; the 71 failures of `fc4c91a` on
