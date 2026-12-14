@@ -57,6 +57,9 @@ pub struct ChainConfig {
     /// Post-Gloas: open builder bid streams for the stored `builder_preferences` entries of this
     /// node's upcoming proposals, and use a stream's latest bid at block production.
     pub builder_bid_streaming: bool,
+    /// Post-Gloas: timeout of a bid request to a builder, also sent to the builder as
+    /// `X-Timeout-Ms`. Bid streams do not use it.
+    pub builder_bid_timeout: Duration,
     /// When set to `true`, forget any valid/invalid/optimistic statuses in fork choice during start
     /// up.
     pub always_reset_payload_statuses: bool,
@@ -160,6 +163,9 @@ impl Default for ChainConfig {
             builder_fallback_disable_checks: false,
             builder_fallback_ban_slots: 32,
             builder_bid_streaming: false,
+            builder_bid_timeout: Duration::from_millis(
+                builder_client::builder_http_client::DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS,
+            ),
             always_reset_payload_statuses: false,
             paranoid_block_proposal: false,
             checkpoint_sync_url_timeout: 60,

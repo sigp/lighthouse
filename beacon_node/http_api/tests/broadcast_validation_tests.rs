@@ -8,6 +8,7 @@ use eth2::types::{BroadcastValidation, PublishBlockRequest};
 use fixed_bytes::FixedBytesExtended;
 use http_api::test_utils::InteractiveTester;
 use http_api::{Config, ProvenancedBlock, publish_block};
+use network::NetworkMessage;
 use reqwest::{Response, StatusCode};
 use std::collections::HashSet;
 use types::{ColumnIndex, Epoch, EthSpec, ForkName, Hash256, Slot, Spec};
@@ -103,6 +104,79 @@ pub async fn gossip_invalid() {
     };
 
     assert_server_message_error(error_response, expected_error_msg);
+}
+
+/// This test checks that the data columns of a block that is **invalid** from a gossip perspective
+/// are not published when using `broadcast_validation=gossip`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+pub async fn gossip_invalid_columns_not_published() {
+    let validation_level: Option<BroadcastValidation> = Some(BroadcastValidation::Gossip);
+
+    // Validator count needs to be at least 32 or proposer boost gets set to 0 when computing
+    // `validator_count // 32`.
+    let validator_count = 64;
+    let num_initial: u64 = 31;
+    let mut tester = InteractiveTester::<E>::new(None, validator_count).await;
+    let state = tester.harness.get_current_state();
+    let fork_name = state.fork_name(&tester.harness.spec).unwrap();
+    // Gloas blocks don't carry blobs (execution data comes via envelopes).
+    if !fork_name.fulu_enabled() || fork_name.gloas_enabled() {
+        return;
+    }
+
+    // Create some chain depth.
+    tester.harness.advance_slot();
+    tester
+        .harness
+        .extend_chain(
+            num_initial as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let chain_state_before = tester.harness.get_current_state();
+    let slot = chain_state_before.slot() + 1;
+
+    tester.harness.advance_slot();
+
+    let ((block, blobs), _) = tester
+        .harness
+        .make_block_with_modifier(chain_state_before, slot, |b| {
+            *b.state_root_mut() = Hash256::zero();
+            *b.parent_root_mut() = Hash256::zero();
+        })
+        .await;
+    let blobs = blobs.expect("should have some blobs");
+    assert_ne!(blobs.0.len(), 0);
+
+    while tester.network_rx.network_recv.try_recv().is_ok() {}
+
+    let response: Result<Response, eth2::Error> = tester
+        .client
+        .post_beacon_blocks_v2_ssz(
+            &PublishBlockRequest::new(block, Some(blobs)),
+            validation_level,
+            None,
+        )
+        .await;
+
+    let error_response: eth2::Error = response.unwrap_err();
+    assert_eq!(error_response.status(), Some(StatusCode::BAD_REQUEST));
+
+    // Neither the block nor its columns reach the network.
+    while let Ok(message) = tester.network_rx.network_recv.try_recv() {
+        match message {
+            NetworkMessage::Publish { messages } => assert!(
+                messages.is_empty(),
+                "published {messages:?} for a gossip-invalid block"
+            ),
+            NetworkMessage::PublishPartialColumns { .. } => {
+                panic!("published partial columns for a gossip-invalid block")
+            }
+            _ => {}
+        }
+    }
 }
 
 /// This test checks that a block that is valid from a gossip perspective is accepted when using `broadcast_validation=gossip`.
