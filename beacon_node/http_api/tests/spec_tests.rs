@@ -57,6 +57,8 @@ struct ObjectSchemaByEndpoint {
     get_response: HashMap<String, ObjectSchema>,
     post_response: HashMap<String, ObjectSchema>,
     post_request: HashMap<String, ObjectSchema>,
+    get_response_headers: HashMap<String, Vec<String>>,
+    post_response_headers: HashMap<String, Vec<String>>,
 }
 
 struct ChainData {
@@ -411,6 +413,8 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
     let mut get_response = HashMap::new();
     let mut post_response = HashMap::new();
     let mut post_request = HashMap::new();
+    let mut get_response_headers = HashMap::new();
+    let mut post_response_headers = HashMap::new();
 
     // spec.paths is Option<IndexMap<String, PathItem>>
     // spec.paths looks like this (for 1 endpoint):
@@ -427,6 +431,10 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
             {
                 // This will collect all GET endpoints responses in a HashMap
                 get_response.insert(endpoint.to_string(), get_response_object_schema);
+                get_response_headers.insert(
+                    endpoint.to_string(),
+                    required_headers_from_operation(get_operation),
+                );
             };
 
             // For POST endpoints, it will always have a request body, but not necessarily a response body
@@ -456,6 +464,10 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
                     object_schema_from_operation(post_operation, endpoint)
                 {
                     post_response.insert(endpoint.to_string(), post_response_object_schema);
+                    post_response_headers.insert(
+                        endpoint.to_string(),
+                        required_headers_from_operation(post_operation),
+                    );
                 }
             };
         }
@@ -465,6 +477,8 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
         get_response,
         post_response,
         post_request,
+        get_response_headers,
+        post_response_headers,
     }
 }
 
@@ -716,6 +730,24 @@ fn check_type(
                     endpoint, result_json
                 ));
             }
+        }
+    }
+
+    Ok(())
+}
+
+// Check that the response contains the required headers (e.g. Eth-Consensus-Version) in the spec
+fn check_headers(
+    response: &reqwest::Response,
+    required_headers: &[String],
+    endpoint: &str,
+) -> Result<(), String> {
+    for name in required_headers {
+        if !response.headers().contains_key(name.as_str()) {
+            return Err(format!(
+                "Endpoint {} missing required header `{}`",
+                endpoint, name
+            ));
         }
     }
 
@@ -1053,6 +1085,12 @@ async fn http_api_spec_test() -> Result<(), String> {
             ));
         }
 
+        let get_response_headers = object_schema_by_endpoint
+            .get_response_headers
+            .get(endpoint)
+            .unwrap();
+        check_headers(&response, get_response_headers, endpoint)?;
+
         let get_result_json: serde_json::Value = response.json().await.unwrap();
 
         check_field(&get_result_json, get_response_object_schema, endpoint)?;
@@ -1155,6 +1193,12 @@ async fn http_api_spec_test() -> Result<(), String> {
                 ));
             }
 
+            let post_response_headers = object_schema_by_endpoint
+                .post_response_headers
+                .get(endpoint)
+                .unwrap();
+            check_headers(&response, post_response_headers, endpoint)?;
+
             let post_result_json = response.json().await.unwrap();
 
             let post_response_object_schema = object_schema_by_endpoint
@@ -1223,4 +1267,24 @@ fn object_schema_from_operation(operation: &Operation, endpoint: &str) -> Option
     };
 
     Some(object_schema)
+}
+
+// Helper function to extract the required headers in the spec
+fn required_headers_from_operation(operation: &Operation) -> Vec<String> {
+    let responses = operation.responses.clone().unwrap();
+    let response = match responses.get("200").unwrap() {
+        ObjectOrReference::Object(object) => object,
+        ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
+    };
+
+    response
+        .headers
+        .iter()
+        .filter_map(|(name, header)| match header {
+            ObjectOrReference::Object(header) if header.required == Some(true) => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
