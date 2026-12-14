@@ -15,17 +15,55 @@ process logged a WARN, ERROR or CRIT line after genesis. The lines before genesi
 validator clients that start before their beacon node answers, and "Unable to determine slot
 in state advance timer" once on each beacon node.
 
+A third run was a soak of two hours with disruptions, see "The soak run" below.
+
 What this used, and what is still open, is in section 5. Sections 1 to 4 and 8 are the
 research of 2026-12-11 and are not updated; where they call a file untested or a command a
 proposal, section 5 says what became of it. The Kurtosis route is still untested.
+
+### The soak run (2026-12-14, 17:56 to 19:56)
+
+256 validators, `CORE_SIZE=192 ORBIT_SIZE=32`, 1,200 slots (150 epochs). `start_pq_devnet.sh
+watch` wrote a line after each epoch (kept as `target/pq-devnet/soak-2026-12-14.log`): 140
+epochs had all 8 blocks with all 224 votes, the other 10 are the ones below. At the end the
+five beacon nodes were at slot 1,200 with epoch 148 finalized, and the five geth nodes agreed
+on block 1,191. From epoch 53 on the checks and tests of the tree ran next to it at low
+priority on 4 of 16 threads (`nice -n 19`, `CARGO_BUILD_JOBS=4`), with no effect on it.
+
+| Epoch | Disruption | What happened |
+|---|---|---|
+| 0 | none | the votes of slot 0 are in no block (168 of 196), as in the short runs |
+| 10 | validator client 2 stopped for 15 s and started again | 1 block and 10 votes missed, the next epoch was full. Its 64 keys had used 768 leaves before and went on after them, without a gap |
+| 13, 14 | beacon node 3 restarted | 2 blocks missed (it proposed one while it had no peer); then the bug below |
+| 27 to 30 | beacon node 4 and validator client 4 stopped for 3 epochs | 5 to 7 blocks and 165 to 175 votes an epoch; finality went on, 2 to 3 epochs behind. Node 4 was synced 4 s after its start, and epoch 31 was full with epoch 30 finalized |
+| 32 | node 5 (no validators) started for the first time (`start_pq_devnet.sh late`) | synced the 262 slots from genesis in 17 s (range sync, its geth executing the payloads), no warning |
+| 34, 35 | validator client 1: slashing protection database moved away, started on an image with the leaf counter guard | it signed nothing ("XMSS keys without a leaf counter will not sign", keys: 64). Started again with `VC_EXTRA_FLAGS="--xmss-leaf-counter-start 4096"` it signed from leaf 4,096 on (its keys had been at leaf 51 at most), which the signatures in the blocks show |
+
+**A bug this found:** after the restart of beacon node 3 a re-org changed the attester duties
+of epoch 15, and four validators of validator client 3 that had a duty before had none after
+it (they were no longer in the orbit). The validator client kept their old duties, signed
+attestations for committees they were not in, and the beacon node refused them
+(`AttesterNotInCommittee`, 4 ERROR lines in the client and 8 in the node). Before Pq every
+active validator has a duty in every epoch, so a duty was always replaced and never taken
+away. Fixed in `validator_services::duties_service::remove_stale_attester_duties`, with a
+test; the network of the soak still ran the code without the fix, so the fix has not been
+seen at work on a network.
+
+Leaves used in the two hours, from the databases of the validator clients: 95 to 220 for
+each key (at most 1.5 an epoch), no key with a gap, no message at two leaves. At that rate
+an interop key of 2^15 leaves lasts about 12 days of 6 s slots. Every ERROR line of the run
+is one of: the refused attestations above, a validator client that started before its beacon
+node answered, and the guard test. Resources at the end: a beacon node about 5 % of a thread
+and 200 MiB, a validator client 5 to 25 % and 200 MiB, geth 1 to 3 % and 190 MiB; the data
+directory was 8.7 GB (per node: geth 1.4 GB, beacon node 0.4 GB).
 
 Files in this directory:
 
 | File | What it is |
 |---|---|
 | `README.md` | this document |
-| `start_pq_devnet.sh` | modes `image`, `compose`, `stop` (run), and `kurtosis` (untested) |
-| `docker-compose.yaml` | 4 x (geth + beacon node + validator client) from a Lighthouse-built testnet directory |
+| `start_pq_devnet.sh` | modes `image`, `compose`, `late`, `watch`, `stop` (run), and `kurtosis` (untested) |
+| `docker-compose.yaml` | 4 x (geth + beacon node + validator client) from a Lighthouse-built testnet directory, and a fifth node without validators in the profile `late` |
 | `Dockerfile.host-binaries` | the Lighthouse image of `start_pq_devnet.sh image`: `lighthouse` and `lcli` as built on the host, on a base image of the host's distribution |
 | `network_params_pq.yaml` | Kurtosis args for the upstream `ethereum-package@pq`, every placeholder marked; untested |
 
@@ -277,7 +315,7 @@ the least is `docker-compose.yaml` with `start_pq_devnet.sh compose`.
 | G3 | Done: a beacon node starts from the `genesis.ssz` that the command writes (both runs), and `genesis::interop::test::pq_interop_state_is_read_back_from_ssz` reads a state back from its encoding |
 | G4 | As planned: the command writes Heze at epoch 0 next to Pq, and the execution genesis has no Bogota. Interop with a config that has Heze "never" is still open |
 | G5 | Worked around, not closed: `start_pq_devnet.sh image` packages the binaries that cargo built on the host (`Dockerfile.host-binaries`, base `archlinux:latest`), which rebuilds in seconds. A build of the root `Dockerfile` with `spec-minimal`, with `lcli` added, has still not been tried |
-| G6 | Done for what a devnet does: stock `ethereum/client-go:stable` takes the engine calls of this tree, the first payload builds on the genesis block, and 42 payloads in a row were built on. Not exercised: deposits, withdrawal and consolidation requests, blobs, a reorg, a restart of a node |
+| G6 | Done for what a devnet does: stock `ethereum/client-go:stable` takes the engine calls of this tree, the first payload builds on the genesis block, and in the soak 1,191 payloads were built on, through restarts of a beacon node and of validator clients, a node that was down for 3 epochs, and a node that synced from genesis. Not exercised: deposits, withdrawal and consolidation requests, blobs, a re-org deeper than a block, checkpoint sync, a restart of geth |
 | G7 | Works as the script does it (node 1's ENR into `bootstrap_nodes.yaml`); every node had its 3 peers |
 | G8, G9, G10 | Unchanged |
 | G11 | The script switches the BPOs off in the execution genesis; no blob was sent |
@@ -351,8 +389,17 @@ Compose route (genesis, start, inspect, stop):
 dc() { docker compose --env-file target/pq-devnet/data/.env -f pq-notes/devnet/docker-compose.yaml "$@"; }
 dc ps
 dc logs -f bn-1 vc-1
+./pq-notes/devnet/start_pq_devnet.sh watch        # a line about the network after each epoch
+./pq-notes/devnet/start_pq_devnet.sh late         # start node 5, which syncs from genesis
 ./pq-notes/devnet/start_pq_devnet.sh stop
 rm -rf target/pq-devnet/data                      # before the next start
+```
+
+A validator client that lost its slashing protection database does not sign after the fork has
+begun. Start it with the leaf that its counters start at, above every leaf its keys signed at:
+
+```sh
+VC_EXTRA_FLAGS="--xmss-leaf-counter-start 4096" dc up -d vc-1
 ```
 
 The script, in order: creates the data directory, a JWT secret and `.env`; runs the generator

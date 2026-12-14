@@ -4,6 +4,8 @@
 #
 #   start_pq_devnet.sh image      build the Lighthouse image from the binaries built on this host
 #   start_pq_devnet.sh compose    docker compose, interop genesis built by Lighthouse (option A)
+#   start_pq_devnet.sh late       start node 5, which has no validators, on the running network
+#   start_pq_devnet.sh watch      print a line about the health of the network after each epoch
 #   start_pq_devnet.sh stop       stop the compose network (keeps the data directory)
 #   start_pq_devnet.sh kurtosis   ethereum-package@pq with network_params_pq.yaml (UNTESTED)
 #
@@ -144,7 +146,7 @@ start_compose() {
         die "$devnet_dir exists. Stop the network and remove it first."
     fi
     mkdir -p "$devnet_dir"/{testnet,jwt,generator}
-    for node in 1 2 3 4; do
+    for node in 1 2 3 4 5; do
         mkdir -p "$devnet_dir/node_$node"/{geth,beacon}
     done
     openssl rand -hex 32 | tr -d '\n' > "$devnet_dir/jwt/jwtsecret"
@@ -234,19 +236,91 @@ EOF
     echo "Stop:        $0 stop"
 }
 
+# Node 5 syncs the beacon chain from genesis, and its geth executes the payloads it is given.
+start_late_node() {
+    require_tools docker curl jq
+    dc --profile late up -d geth-5 bn-5
+    local enode
+    enode=$(rpc 18545 admin_nodeInfo '[]' | jq -er '.result.enode')
+    wait_for "the JSON-RPC on port 58545" rpc 58545 eth_blockNumber '[]'
+    rpc 58545 admin_addPeer "[\"$enode\"]" > /dev/null
+    echo "Started node 5. Beacon API: http://127.0.0.1:55052"
+}
+
+# One line after each epoch: the head slot, the finalized epoch and the peers of each node
+# (`-` for a node that does not answer), and of the epoch that ended, as the first node that
+# answers has it: its blocks, the votes in them, and the blocks that do not build on the
+# payload of the block before.
+watch_network() {
+    require_tools curl jq
+    local ports=(15052 25052 35052 45052 55052)
+    local slots_per_epoch last_epoch=-1
+    get() { curl -sf -m 5 "http://127.0.0.1:$1$2"; }
+    slots_per_epoch=$(get 15052 /eth/v1/config/spec | jq -er '.data.SLOTS_PER_EPOCH') \
+        || die "the beacon API of node 1 does not answer"
+    while true; do
+        local source="" head="" port
+        for port in "${ports[@]}"; do
+            if head=$(get "$port" /eth/v1/node/syncing | jq -er '.data.head_slot'); then
+                source=$port
+                break
+            fi
+        done
+        if [ -z "$source" ]; then
+            echo "$(date +%T) no node answers"
+            sleep 10
+            continue
+        fi
+        local epoch=$(( head / slots_per_epoch ))
+        if [ "$epoch" -le "$last_epoch" ] || [ "$epoch" -eq 0 ]; then
+            sleep 3
+            continue
+        fi
+        last_epoch=$epoch
+
+        local nodes=""
+        for port in "${ports[@]}"; do
+            local slot finalized peers
+            slot=$(get "$port" /eth/v1/node/syncing | jq -er '.data.head_slot') || slot="-"
+            finalized=$(get "$port" /eth/v1/beacon/states/head/finality_checkpoints \
+                | jq -er '.data.finalized.epoch') || finalized="-"
+            peers=$(get "$port" /eth/v1/node/peer_count | jq -er '.data.connected') || peers="-"
+            nodes+=" $slot/$finalized/$peers"
+        done
+
+        local ended=$(( epoch - 1 ))
+        local blocks=0 votes=0 not_built_on=0 previous_hash="" slot block
+        for slot in $(seq $(( ended * slots_per_epoch )) $(( epoch * slots_per_epoch - 1 ))); do
+            block=$(get "$source" "/eth/v2/beacon/blocks/$slot") || continue
+            blocks=$(( blocks + 1 ))
+            votes=$(( votes + $(jq '[.data.message.body.attestations[] | (.signature | length)] | add // 0' <<< "$block") ))
+            local parent_hash
+            parent_hash=$(jq -r '.data.message.body.signed_execution_payload_bid.message.parent_block_hash' <<< "$block")
+            # The bid of the genesis block has no block hash to build on.
+            if [ -n "$previous_hash" ] && [ "$slot" -gt 1 ] && [ "$parent_hash" != "$previous_hash" ]; then
+                not_built_on=$(( not_built_on + 1 ))
+            fi
+            previous_hash=$(jq -r '.data.message.body.signed_execution_payload_bid.message.block_hash' <<< "$block")
+        done
+        echo "$(date +%T) epoch $ended: blocks $blocks/$slots_per_epoch votes $votes not_built_on $not_built_on | head/finalized/peers:$nodes"
+    done
+}
+
 stop_compose() {
     require_tools docker
-    dc down
+    dc --profile late down
     echo "Stopped. The data directory $DEVNET_DIR is kept."
 }
 
 case "$MODE" in
     image) build_image ;;
     compose) start_compose ;;
+    late) start_late_node ;;
+    watch) watch_network ;;
     kurtosis) start_kurtosis ;;
     stop) stop_compose ;;
     *)
-        echo "usage: $0 image|compose|stop|kurtosis"
+        echo "usage: $0 image|compose|late|watch|stop|kurtosis"
         exit 1
         ;;
 esac

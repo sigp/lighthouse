@@ -20,8 +20,9 @@
 #   CHAIN_ID     execution chain id, also DEPOSIT_CHAIN_ID in config.yaml
 #   NET_PREFIX   first three octets of the /24 the containers get static addresses in
 #
-# Host ports, node n = 1..4:  n8545 geth JSON-RPC, n5052 beacon HTTP API, n5054 beacon metrics,
+# Host ports, node n = 1..5:  n8545 geth JSON-RPC, n5052 beacon HTTP API, n5054 beacon metrics,
 #                             n5064 validator client metrics. All bound to 127.0.0.1.
+# Node 5 has no validators and is in the profile `late`, see the end of the file.
 
 name: lh-pq-devnet
 
@@ -92,9 +93,13 @@ x-vc: &vc
         --suggested-fee-recipient "$$FEE_RECIPIENT" \
         --insecure-interop-pq-signers \
         --interop-pq-vrf-tree-depth "$$VRF_TREE_DEPTH" \
-        --metrics --metrics-address 0.0.0.0 --metrics-port 5064 --metrics-allow-origin '*'
+        --metrics --metrics-address 0.0.0.0 --metrics-port 5064 --metrics-allow-origin '*' \
+        $$VC_EXTRA_FLAGS
 
 x-lh-env: &lh-env
+  # More flags for the validator clients, e.g. VC_EXTRA_FLAGS="--xmss-leaf-counter-start 4096"
+  # for a client whose slashing protection database was lost.
+  VC_EXTRA_FLAGS: ${VC_EXTRA_FLAGS:-}
   LH_DEBUG_LEVEL: ${LH_DEBUG_LEVEL:-info}
   FEE_RECIPIENT: ${FEE_RECIPIENT:-0x8943545177806ED17B9F23F0a21ee5948eCaa776}
   VRF_TREE_DEPTH: ${VRF_TREE_DEPTH:-14}
@@ -215,3 +220,27 @@ services:
       - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
       - ${DEVNET_DIR:?set DEVNET_DIR}/node_4/validators:/validators
       - ${DEVNET_DIR:?set DEVNET_DIR}/node_4/secrets:/secrets:ro
+
+  # ------------------------------------------------------------------ node 5
+  # A node without validators that is not started with the others: start it later, to see a
+  # node sync from genesis, with `docker compose --profile late up -d geth-5 bn-5`.
+  geth-5:
+    <<: *geth
+    profiles: ["late"]
+    environment: { CHAIN_ID: "${CHAIN_ID:-3151977}", NODE_IP: "${NET_PREFIX:-10.77.0}.15" }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.15" } }
+    ports: ["127.0.0.1:58545:8545"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_5/geth:/data
+  bn-5:
+    <<: *bn
+    profiles: ["late"]
+    environment: { <<: *lh-env, NODE_IP: "${NET_PREFIX:-10.77.0}.25", EL_HOST: geth-5 }
+    networks: { devnet: { ipv4_address: "${NET_PREFIX:-10.77.0}.25" } }
+    ports: ["127.0.0.1:55052:5052", "127.0.0.1:55054:5054"]
+    volumes:
+      - ${DEVNET_DIR:?set DEVNET_DIR}/testnet:/testnet:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/jwt:/jwt:ro
+      - ${DEVNET_DIR:?set DEVNET_DIR}/node_5/beacon:/data
