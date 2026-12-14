@@ -233,30 +233,28 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
             return Ok(());
         };
 
-        // Collect the data-bearing block roots that need custody columns. All blocks in a range
-        // batch share an epoch (EPOCHS_PER_BATCH == 1).
-        let block_roots = blocks
+        // Collect the data-bearing block roots and slots that need custody columns. All blocks in a
+        // range batch share an epoch (EPOCHS_PER_BATCH == 1).
+        let blocks = blocks
             .iter()
             .filter(|(_, block)| block.num_expected_blobs() > 0)
-            .map(|(block_root, _)| *block_root)
-            .filter(|root| {
+            .map(|(block_root, block)| (*block_root, block.slot()))
+            .filter(|(root, _)| {
                 revealed_block_roots
                     .as_ref()
                     .is_none_or(|revealed| revealed.contains(root))
             })
             .collect::<Vec<_>>();
 
-        if block_roots.is_empty() {
+        if blocks.is_empty() {
             // No block in this batch has data; nothing to fetch.
             *state = DataColumnsRequest::Complete(vec![], PeerGroup::from_set(Default::default()));
             return Ok(());
         }
-        let block_epoch = blocks[0].1.slot().epoch(E::slots_per_epoch());
 
         match cx.custody_lookup_request(
             CustodyRequester::RangeSync(id),
-            &block_roots,
-            block_epoch,
+            &blocks,
             // ignore_cache: range blocks are historical and won't have gossip-imported columns
             true,
             // The peer that provided the blocks is a signal that some peer has the block's data.
@@ -264,7 +262,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
         ) {
             Ok(LookupRequestResult::RequestSent(_)) => {
                 *state = DataColumnsRequest::Requesting;
-                debug!(%id, blocks = block_roots.len(), "Initiated custody-by-root for range batch");
+                debug!(%id, blocks = blocks.len(), "Initiated custody-by-root for range batch");
                 Ok(())
             }
             Ok(LookupRequestResult::NoRequestNeeded(..)) => {
@@ -616,24 +614,24 @@ mod tests {
     }
 
     fn matching_envelope(block: &SignedBeaconBlock<E>) -> Arc<SignedExecutionPayloadEnvelope<E>> {
-        let bid = block
+        let bid = &block
             .message()
             .body()
             .signed_execution_payload_bid()
             .expect("Gloas block should have payload bid")
-            .message();
+            .message;
         let mut envelope = SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope::empty(),
             signature: Signature::empty(),
         };
         envelope.message.beacon_block_root = block.canonical_root();
         envelope.message.parent_beacon_block_root = block.parent_root();
-        envelope.message.builder_index = bid.builder_index();
+        envelope.message.builder_index = bid.builder_index;
         envelope.message.payload.slot_number = block.slot();
-        envelope.message.payload.parent_hash = bid.parent_block_hash();
-        envelope.message.payload.block_hash = bid.block_hash();
-        envelope.message.payload.prev_randao = bid.prev_randao();
-        envelope.message.payload.gas_limit = bid.gas_limit();
+        envelope.message.payload.parent_hash = bid.parent_block_hash;
+        envelope.message.payload.block_hash = bid.block_hash;
+        envelope.message.payload.prev_randao = bid.prev_randao;
+        envelope.message.payload.gas_limit = bid.gas_limit;
         Arc::new(envelope)
     }
 
@@ -661,7 +659,7 @@ mod tests {
                 if let Ok(bid) = block
                     .message_mut()
                     .body_mut()
-                    .signed_execution_payload_bid_gloas_mut()
+                    .signed_execution_payload_bid_mut()
                 {
                     bid.message.execution_requests_root =
                         ExecutionRequestsGloas::<E>::default().tree_hash_root();
