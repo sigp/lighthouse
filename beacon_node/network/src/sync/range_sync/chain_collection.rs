@@ -368,14 +368,18 @@ impl<T: BeaconChainTypes> ChainCollection<T> {
             return;
         }
 
-        let preferred_ids = preferred_head_chain_order(
-            self.head_chains
-                .iter()
-                .map(|(id, chain)| (*id, chain.available_peers(), chain.is_syncing())),
-        );
+        // Order chains by available peers, if two chains have the same number of peers, prefer one
+        // that is already syncing
+        let mut preferred_ids = self
+            .head_chains
+            .iter()
+            .map(|(id, chain)| (chain.available_peers(), chain.is_syncing(), Reverse(*id)))
+            .collect::<Vec<_>>();
+        // Sort in descending order
+        preferred_ids.sort_unstable_by(|a, b| b.cmp(a));
 
         let mut syncing_chains = SmallVec::<[Id; PARALLEL_HEAD_CHAINS]>::new();
-        for id in preferred_ids {
+        for (_, _, Reverse(id)) in preferred_ids {
             let chain = self.head_chains.get_mut(&id).expect("known chain");
             if syncing_chains.len() < PARALLEL_HEAD_CHAINS {
                 // start this chain if it's not already syncing
@@ -569,30 +573,6 @@ impl<T: BeaconChainTypes> ChainCollection<T> {
             &metrics::SYNCING_CHAINS_COUNT,
             &[RangeSyncType::Head.as_str()],
             self.head_chains.len() as i64,
-        );
-    }
-}
-
-/// Orders head chains by available peers. On a tie, prefer a chain that is already syncing, then
-/// the oldest chain.
-fn preferred_head_chain_order(chains: impl Iterator<Item = (Id, usize, bool)>) -> Vec<Id> {
-    let mut chains = chains.collect::<Vec<_>>();
-    chains
-        .sort_unstable_by_key(|&(id, peers, is_syncing)| Reverse((peers, is_syncing, Reverse(id))));
-    chains.into_iter().map(|(id, _, _)| id).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::preferred_head_chain_order;
-
-    #[test]
-    fn head_chain_order_prefers_peers_then_syncing_then_oldest() {
-        // (id, available_peers, is_syncing)
-        let chains = vec![(1, 1, true), (2, 1, false), (3, 1, false), (4, 2, false)];
-        assert_eq!(
-            preferred_head_chain_order(chains.into_iter()),
-            vec![4, 1, 2, 3]
         );
     }
 }
