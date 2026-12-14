@@ -35,10 +35,9 @@ use types::{
 
 type E = MainnetEthSpec;
 
-const SLOTS_PER_EPOCH: u64 = 32;
-const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
-const CHAIN_LENGTH: u64 = SLOTS_PER_EPOCH * 5 - 1;
-
+// The version of the beacon API to test against
+// TODO: change to v5.0.0 when it is released officially
+const BEACON_API_VERSION: &str = "v5.0.0-beta.1";
 // Deprecated endpoints are not tested
 const DEPRECATED_ENDPOINTS: &[&str] = &[
     // TODO: delete the following endpoint when https://github.com/sigp/lighthouse/pull/10215 is merged
@@ -49,6 +48,10 @@ const DEPRECATED_ENDPOINTS: &[&str] = &[
     "/eth/v2/beacon/blinded_blocks",
     "/eth/v1/debug/fork_choice",
 ];
+
+const SLOTS_PER_EPOCH: u64 = 32;
+const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
+const CHAIN_LENGTH: u64 = SLOTS_PER_EPOCH * 5 - 1;
 
 struct ObjectSchemaByEndpoint {
     get_response: HashMap<String, ObjectSchema>,
@@ -368,9 +371,10 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
 
 // Extract the full ObjectSchema for each endpoint, the ObjectSchema contains all info that we need for the checks
 async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
-    // Use the latest release version (not the dev version)
-    // TODO:: change to official v5.0.0 release when available
-    let url = "https://github.com/ethereum/beacon-APIs/releases/download/v5.0.0-beta.1/beacon-node-oapi.yaml";
+    let url = format!(
+        "https://github.com/ethereum/beacon-APIs/releases/download/{}/beacon-node-oapi.yaml",
+        BEACON_API_VERSION
+    );
     let yaml = if std::env::var("CI").is_ok() {
         // In CI, download with Github token to avoid rate limiting
         let token = std::env::var("GITHUB_TOKEN").unwrap();
@@ -385,8 +389,10 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
             .unwrap()
     } else {
         // This branch is for running the test locally
-        let file =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/beacon-node-oapi.yaml");
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/beacon-node-oapi-{}.yaml",
+            BEACON_API_VERSION
+        ));
 
         if file.exists() {
             // If the file exists, read it directly
@@ -508,7 +514,12 @@ fn check_field(
     if !object_schema.required.is_empty() {
         // object_schema.required is a Vec<String>, containing the required fields
         let required_fields = object_schema.required.clone();
-        let result = result_json.as_object().unwrap();
+        let Some(result) = result_json.as_object() else {
+            return Err(format!(
+                "Type check failed for endpoint {}. Expected object, got {}.",
+                endpoint, result_json
+            ));
+        };
 
         // check the name of each required field
         // checking this way will guarantee that required_fields in the spec is a subset of result
@@ -553,7 +564,12 @@ fn check_field(
         && type_set.is_array_or_nullable_array()
     {
         // if the type is an array, then the result_json will also be an array
-        let result_array = result_json.as_array().unwrap();
+        let Some(result_array) = result_json.as_array() else {
+            return Err(format!(
+                "Type check failed for endpoint {}. Expected array, got {}.",
+                endpoint, result_json
+            ));
+        };
 
         // Check the number of items in the array against minItems and maxItems in the spec, example:
         // ptc_window in Gloas has exactly 96 items:
