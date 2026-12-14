@@ -252,6 +252,51 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
     );
 }
 
+/// Envelopes with a bad block hash are rejected from every source.
+#[tokio::test]
+async fn rpc_and_http_reject_payload_block_hash_mismatch() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    for source in [EnvelopeSource::Rpc, EnvelopeSource::Http] {
+        let harness = gloas_harness();
+        harness.extend_to_slot(Slot::new(1)).await;
+
+        let state = harness.get_current_state();
+        let target_slot = Slot::new(2);
+        harness.advance_slot();
+        let (block_contents, opt_envelope, _new_state) =
+            harness.make_block_with_envelope(state, target_slot).await;
+
+        let block_root = block_contents.0.canonical_root();
+        harness
+            .process_block(target_slot, block_root, block_contents)
+            .await
+            .expect("block should be processed");
+
+        let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
+        let block_hash = signed_envelope.message.payload.block_hash;
+        signed_envelope.message.payload.extra_data = vec![0xff].try_into().unwrap();
+
+        let result = harness
+            .chain
+            .verify_envelope_for_gossip(Arc::new(signed_envelope), source)
+            .await;
+        assert!(
+            matches!(result, Err(EnvelopeError::InvalidPayloadHash(_))),
+            "{source:?}: {result:?}"
+        );
+        assert_eq!(
+            harness
+                .chain
+                .observed_execution_payloads
+                .get_gas_limit(block_hash),
+            None
+        );
+    }
+}
+
 #[tokio::test]
 async fn gossip_verified_envelope_records_payload_gas_limit() {
     if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
