@@ -5,7 +5,8 @@ use types::{BeaconState, BeaconStateError as Error, EthSpec};
 
 /// Remove the PQ registration of the validator with the given `validator_index`, if any.
 ///
-/// The last registration is moved into the slot of the removed one, so the order is not preserved.
+/// The last registration is moved into the position of the removed one, so the order is not
+/// preserved.
 pub fn remove_validator_pq_registration<E: EthSpec>(
     state: &mut BeaconState<E>,
     validator_index: usize,
@@ -35,7 +36,8 @@ pub fn remove_validator_pq_registration<E: EthSpec>(
 
 /// Remove the PQ registration of the builder with the given `builder_pubkey`, if any.
 ///
-/// The last registration is moved into the slot of the removed one, so the order is not preserved.
+/// The last registration is moved into the position of the removed one, so the order is not
+/// preserved.
 pub fn remove_builder_pq_registration<E: EthSpec>(
     state: &mut BeaconState<E>,
     builder_pubkey: &PublicKeyBytes,

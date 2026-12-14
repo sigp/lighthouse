@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
-use crate::{core::Bytes72, fork::ForkName};
+use crate::{
+    core::{Bytes72, Slot},
+    fork::ForkName,
+};
 
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, Encode, Decode, TreeHash)]
@@ -12,6 +15,7 @@ pub struct ValidatorPqRegistration {
     #[serde(with = "serde_utils::quoted_u64")]
     pub validator_index: u64,
     pub pq_data: Bytes72,
+    pub slot: Slot,
 }
 
 #[cfg(test)]
