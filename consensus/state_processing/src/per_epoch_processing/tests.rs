@@ -48,6 +48,7 @@ async fn ejected_validator_pq_registration_is_removed() {
         .await;
 
     let mut state = harness.get_current_state();
+    let slot = state.slot();
     for validator_index in 0..2 {
         state
             .validator_pq_registrations_mut()
@@ -55,6 +56,7 @@ async fn ejected_validator_pq_registration_is_removed() {
             .push(ValidatorPqRegistration {
                 validator_index,
                 pq_data: Bytes72::repeat_byte(validator_index as u8),
+                slot,
             })
             .unwrap();
     }
@@ -70,6 +72,7 @@ async fn ejected_validator_pq_registration_is_removed() {
         vec![ValidatorPqRegistration {
             validator_index: 1,
             pq_data: Bytes72::repeat_byte(1),
+            slot,
         }]
     );
 }

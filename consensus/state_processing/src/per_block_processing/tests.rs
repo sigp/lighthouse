@@ -1193,16 +1193,19 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 0,
                 pq_data: pq_data(1, 1),
+                slot: Slot::new(0),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: pq_data(2, 2),
+                slot: Slot::new(0),
             },
         ]
     );
 
     // A validator can update the second half of its own registration, and the first 36 bytes it
-    // gives up can then be registered by another validator.
+    // gives up can then be registered by another validator. Each write records its slot.
+    *state.slot_mut() = Slot::new(1);
     let requests = [
         validator_pq_registration_request(&state, 0, address, pq_data(1, 3)),
         validator_pq_registration_request(&state, 1, address, pq_data(3, 3)),
@@ -1216,16 +1219,19 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 0,
                 pq_data: pq_data(2, 2),
+                slot: Slot::new(1),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: pq_data(3, 3),
+                slot: Slot::new(1),
             },
         ]
     );
 
     // PQ data that matches another registration in its first 32 bytes but not its first 36 is
-    // accepted.
+    // accepted. The registration that is not rewritten keeps its slot.
+    *state.slot_mut() = Slot::new(2);
     let mut matching_first_32_bytes = pq_data(2, 4);
     matching_first_32_bytes.as_mut_slice()[32..36].fill(4);
     let requests = [validator_pq_registration_request(
@@ -1242,15 +1248,17 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 0,
                 pq_data: pq_data(2, 2),
+                slot: Slot::new(1),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: matching_first_32_bytes,
+                slot: Slot::new(2),
             },
         ]
     );
 
-    // An exit moves the last registration into the slot of the removed one, and an exited
+    // An exit moves the last registration into the position of the removed one, and an exited
     // validator cannot register again.
     let requests = [validator_pq_registration_request(
         &state,
@@ -1267,10 +1275,12 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 3,
                 pq_data: pq_data(5, 5),
+                slot: Slot::new(2),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: matching_first_32_bytes,
+                slot: Slot::new(2),
             },
         ]
     );
@@ -1334,17 +1344,24 @@ async fn builder_pq_registration_requests() {
             BuilderPqRegistration {
                 builder_pubkey: builder_0,
                 pq_data: Bytes36::repeat_byte(3),
+                slot: Slot::new(0),
             },
             BuilderPqRegistration {
                 builder_pubkey: builder_1,
                 pq_data: Bytes36::repeat_byte(1),
+                slot: Slot::new(0),
             },
         ]
     );
 
-    // A builder exit moves the last registration into the slot of the removed one. The builders
-    // must be active to exit.
-    let requests = [request(builder_2, address, Bytes36::repeat_byte(4))];
+    // A builder overwriting its registration records the slot of the write, and a builder exit
+    // moves the last registration into the position of the removed one. The builders must be
+    // active to exit.
+    *state.slot_mut() = Slot::new(1);
+    let requests = [
+        request(builder_2, address, Bytes36::repeat_byte(4)),
+        request(builder_1, address, Bytes36::repeat_byte(5)),
+    ];
     process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
     *state.finalized_checkpoint_mut() = Checkpoint {
@@ -1362,10 +1379,12 @@ async fn builder_pq_registration_requests() {
             BuilderPqRegistration {
                 builder_pubkey: builder_2,
                 pq_data: Bytes36::repeat_byte(4),
+                slot: Slot::new(1),
             },
             BuilderPqRegistration {
                 builder_pubkey: builder_1,
-                pq_data: Bytes36::repeat_byte(1),
+                pq_data: Bytes36::repeat_byte(5),
+                slot: Slot::new(1),
             },
         ]
     );

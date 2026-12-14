@@ -1240,6 +1240,7 @@ fn process_validator_pq_registration_request<E: EthSpec>(
     }
 
     let validator_index = validator_index as u64;
+    let slot = state.slot();
     let registrations = state.validator_pq_registrations_mut()?;
 
     // Verify the first 36 bytes of the PQ data are not already registered by another validator,
@@ -1254,14 +1255,16 @@ fn process_validator_pq_registration_request<E: EthSpec>(
     }
 
     if let Some(i) = existing_registration {
-        registrations
+        let registration = registrations
             .get_mut(i)
-            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?
-            .pq_data = request.pq_data;
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?;
+        registration.pq_data = request.pq_data;
+        registration.slot = slot;
     } else {
         registrations.push(ValidatorPqRegistration {
             validator_index,
             pq_data: request.pq_data,
+            slot,
         })?;
     }
 
@@ -1301,6 +1304,7 @@ fn process_builder_pq_registration_request<E: EthSpec>(
         return Ok(());
     }
 
+    let slot = state.slot();
     let registrations = state.builder_pq_registrations_mut()?;
 
     // Verify the PQ data is not already registered, and find any existing registration for this
@@ -1316,14 +1320,16 @@ fn process_builder_pq_registration_request<E: EthSpec>(
     }
 
     if let Some(i) = existing_registration {
-        registrations
+        let registration = registrations
             .get_mut(i)
-            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?
-            .pq_data = request.pq_data;
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?;
+        registration.pq_data = request.pq_data;
+        registration.slot = slot;
     } else {
         registrations.push(BuilderPqRegistration {
             builder_pubkey: request.builder_pubkey,
             pq_data: request.pq_data,
+            slot,
         })?;
     }
 

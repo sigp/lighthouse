@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
-use crate::{core::Bytes36, fork::ForkName};
+use crate::{
+    core::{Bytes36, Slot},
+    fork::ForkName,
+};
 
 /// Keyed by public key rather than index, because a builder index is reused once its builder has
 /// withdrawn.
@@ -14,6 +17,7 @@ use crate::{core::Bytes36, fork::ForkName};
 pub struct BuilderPqRegistration {
     pub builder_pubkey: PublicKeyBytes,
     pub pq_data: Bytes36,
+    pub slot: Slot,
 }
 
 #[cfg(test)]
