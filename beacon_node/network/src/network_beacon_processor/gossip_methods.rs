@@ -11,8 +11,6 @@ use beacon_chain::data_column_verification::{
 };
 use beacon_chain::execution_proof_verification::{Error as ExecutionProofError, ProofSource};
 use beacon_chain::fetch_blobs::PartialHeaderOrBid;
-use beacon_chain::inclusion_list_store::InsertOutcome;
-use beacon_chain::inclusion_list_verification::InclusionListVerificationError;
 use beacon_chain::kzg_utils::min_columns_for_reconstruction;
 use beacon_chain::partial_data_column_assembler::UpdatedPartials;
 use beacon_chain::payload_bid_verification::PayloadBidError;
@@ -23,7 +21,8 @@ use beacon_chain::proposer_preferences_verification::ProposerPreferencesError;
 use beacon_chain::store::Error;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChainError, BeaconChainTypes, BlockError, ExitInvalid,
-    ExitValidationError, ForkChoiceError, GossipVerifiedBlock, NotifyExecutionLayer,
+    ExitValidationError, ForkChoiceError, GossipVerifiedBlock, InvalidPayloadAttestation,
+    NotifyExecutionLayer,
     attestation_verification::{self, Error as AttnError, VerifiedAttestation},
     data_availability_checker::AvailabilityCheckErrorCategory,
     light_client_finality_update_verification::Error as LightClientFinalityUpdateError,
@@ -57,8 +56,8 @@ use types::{
     LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessage, ProposerSlashing,
     SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedInclusionList, SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot,
-    SubnetId, SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
+    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, Slot, SubnetId,
+    SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
     execution::SignedExecutionProofEnvelope,
 };
 
@@ -1330,6 +1329,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 self.propagate_partial_validation_failure(peer_id, topic);
                 PartialGossipOutcome::Reject
             }
+            GossipPartialDataColumnError::SlashableHeader => {
+                debug!(
+                    %block_root,
+                    %index,
+                    "Received equivocating partial column header. Ignoring the partial column sidecar"
+                );
+                // Honest peers may forward the header they saw first, so do not penalize the peer.
+                PartialGossipOutcome::Ignore
+            }
             GossipPartialDataColumnError::EmptyMessage
             | GossipPartialDataColumnError::InconsistentPresentCount { .. }
             | GossipPartialDataColumnError::InconsistentCommitmentsLength { .. }
@@ -1825,13 +1833,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
                 return None;
             }
-            Err(e @ BlockError::ParentExecutionPayloadInvalid { .. }) => {
+            Err(e @ BlockError::ParentExecutionPayloadInvalid { .. })
+            | Err(e @ BlockError::StateRootMismatch { .. }) => {
                 debug!(error = %e, "Could not verify block for gossip. Ignoring the block");
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
                 return None;
             }
-            Err(e @ BlockError::StateRootMismatch { .. })
-            | Err(e @ BlockError::IncorrectBlockProposer { .. })
+            Err(e @ BlockError::IncorrectBlockProposer { .. })
             | Err(e @ BlockError::BlockSlotLimitReached)
             | Err(e @ BlockError::NonLinearSlots)
             | Err(e @ BlockError::UnknownValidator(_))
@@ -2062,6 +2070,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     "Failed to verify execution payload"
                 );
             }
+            // Gossip validation does not check the state root, so the sending peer may be an
+            // honest relay. Don't penalize them for the proposer's fault.
+            Err(e @ BlockError::StateRootMismatch { .. }) => {
+                debug!(
+                    error = ?e,
+                    ?block_root,
+                    block_slot = %block.slot(),
+                    "Gossip block has invalid state root"
+                );
+            }
             Err(BlockError::AvailabilityCheck(err)) => {
                 match err.category() {
                     AvailabilityCheckErrorCategory::Internal => {
@@ -2137,7 +2155,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 );
                 let validation_result = match e {
                     BeaconChainError::ExitValidationError(ExitValidationError::Invalid(
-                        ExitInvalid::FutureEpoch { .. } | ExitInvalid::AlreadyExited(_),
+                        ExitInvalid::FutureEpoch { .. }
+                        | ExitInvalid::AlreadyExited(_)
+                        | ExitInvalid::PendingWithdrawalInQueue(_),
                     )) => MessageAcceptance::Ignore,
                     BeaconChainError::ExitValidationError(ExitValidationError::Invalid(_)) => {
                         self.gossip_penalize_peer(
@@ -3959,6 +3979,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | EnvelopeError::SlotMismatch { .. }
                     | EnvelopeError::BlockHashMismatch { .. }
                     | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
+                    | EnvelopeError::PrevRandaoMismatch { .. }
+                    | EnvelopeError::GasLimitMismatch { .. }
+                    | EnvelopeError::ParentHashMismatch { .. }
+                    | EnvelopeError::IncorrectTimestamp { .. }
+                    | EnvelopeError::EmptyTransaction { .. }
+                    | EnvelopeError::TooManyTransactions { .. }
+                    | EnvelopeError::WithdrawalsMismatch { .. }
                     | EnvelopeError::InvalidPayloadHash(_)
                     | EnvelopeError::ExecutionRequestsRootMismatch { .. }
                     | EnvelopeError::UnknownValidator { .. }
@@ -4328,7 +4355,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         parent = None,
         level = "debug",
         skip_all,
-        fields(parent_block_hash = ?bid.message().parent_block_hash(), parent_block_root = ?bid.message().parent_block_root()),
+        fields(parent_block_hash = ?bid.message.parent_block_hash, parent_block_root = ?bid.message.parent_block_root),
     )]
     pub fn process_gossip_execution_payload_bid(
         self: &Arc<Self>,
@@ -4350,8 +4377,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 | PayloadBidError::BlockHashEqualsParentBlockHash { .. }
                 | PayloadBidError::InvalidBlobKzgCommitments { .. }
                 | PayloadBidError::BidNotDescendantOfParent { .. }
-                | PayloadBidError::InvalidPrevRandao { .. }
-                | PayloadBidError::InconsistentFork(_),
+                | PayloadBidError::InvalidPrevRandao { .. },
             ) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Reject);
                 self.gossip_penalize_peer(
@@ -4363,7 +4389,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             Err(
                 PayloadBidError::NoProposerPreferences { .. }
                 | PayloadBidError::InvalidFeeRecipient
-                | PayloadBidError::BuilderAlreadySeen { .. }
+                | PayloadBidError::BuilderBidLimitReached { .. }
+                | PayloadBidError::BeforePayloadAttestationDue { .. }
                 | PayloadBidError::BidValueBelowCached { .. }
                 | PayloadBidError::ParentBlockRootUnknown { .. }
                 | PayloadBidError::ParentExecutionPayloadUnknown { .. }
@@ -4446,73 +4473,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         skip_all,
         fields(
             peer_id = %peer_id,
-            slot = %inclusion_list.message.slot,
-            validator_index = inclusion_list.message.validator_index,
-        )
-    )]
-    pub fn process_gossip_inclusion_list(
-        self: &Arc<Self>,
-        message_id: MessageId,
-        peer_id: PeerId,
-        inclusion_list: Box<SignedInclusionList>,
-        seen_timestamp: Duration,
-    ) {
-        let verification_result = self
-            .chain
-            .verify_inclusion_list_for_gossip(*inclusion_list, seen_timestamp);
-        if let Err(error) = &verification_result {
-            metrics::register_inclusion_list_error(error);
-        }
-
-        match verification_result {
-            Ok(verified_inclusion_list) => {
-                // Concurrent workers can all pass the first-or-second check before any of them
-                // imports, so only propagate based on the import outcome.
-                let outcome = self.chain.import_inclusion_list(verified_inclusion_list);
-                debug!(?outcome, "Imported gossip inclusion list");
-                let acceptance = match outcome {
-                    InsertOutcome::New | InsertOutcome::Equivocating => MessageAcceptance::Accept,
-                    InsertOutcome::Seen
-                    | InsertOutcome::SubsequentEquivocation
-                    | InsertOutcome::Old => MessageAcceptance::Ignore,
-                };
-                self.propagate_validation_result(message_id, peer_id, acceptance);
-            }
-            Err(
-                InclusionListVerificationError::AlreadySeenTwice { .. }
-                | InclusionListVerificationError::FutureSlot { .. }
-                | InclusionListVerificationError::PastSlot { .. }
-                | InclusionListVerificationError::EmptyTransactions
-                | InclusionListVerificationError::DependentRootUnknown { .. }
-                | InclusionListVerificationError::InvalidDependentRoot { .. }
-                | InclusionListVerificationError::UnableToReadSlot
-                | InclusionListVerificationError::BeaconChainError(_)
-                | InclusionListVerificationError::BeaconStateError(_),
-            ) => {
-                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
-            }
-            Err(
-                InclusionListVerificationError::InvalidTransactions(_)
-                | InclusionListVerificationError::DependentRootTooRecent { .. }
-                | InclusionListVerificationError::NotInCommittee { .. }
-                | InclusionListVerificationError::UnknownValidatorIndex(_)
-                | InclusionListVerificationError::InvalidSignature,
-            ) => {
-                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Reject);
-                self.gossip_penalize_peer(
-                    peer_id,
-                    PeerAction::LowToleranceError,
-                    "invalid_gossip_inclusion_list",
-                );
-            }
-        }
-    }
-
-    #[instrument(
-        level = "trace",
-        skip_all,
-        fields(
-            peer_id = %peer_id,
             slot = %payload_attestation_message.data.slot,
             validator_index = payload_attestation_message.validator_index,
         )
@@ -4551,6 +4511,17 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             Ok(verified) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
 
+                if let Some(now) = self.chain.slot_clock.now_duration() {
+                    metrics::observe_duration(
+                        &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_FORK_CHOICE_SLOT_START_DELAY_TIME,
+                        get_slot_delay_ms(
+                            now,
+                            payload_attestation_message.data.slot,
+                            &self.chain.slot_clock,
+                        ),
+                    );
+                }
+
                 if let Err(e) = self.chain.apply_payload_attestation_to_fork_choice(
                     verified.indexed_payload_attestation(),
                     verified.ptc(),
@@ -4559,6 +4530,14 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         BeaconChainError::ForkChoiceError(
                             ForkChoiceError::InvalidPayloadAttestation(e),
                         ) => {
+                            if matches!(
+                                e,
+                                InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot { .. }
+                            ) {
+                                metrics::inc_counter(
+                                    &metrics::BEACON_PROCESSOR_PAYLOAD_ATTESTATION_NOT_CURRENT_SLOT_TOTAL,
+                                );
+                            }
                             debug!(
                                 reason = ?e,
                                 %peer_id,

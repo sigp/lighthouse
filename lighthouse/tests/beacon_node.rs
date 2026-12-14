@@ -163,6 +163,26 @@ fn wss_checkpoint_flag() {
         .with_config(|config| assert_eq!(config.chain.weak_subjectivity_checkpoint, state));
 }
 #[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_short_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbe:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_long_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefde:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
 fn max_skip_slots_flag() {
     CommandLineTest::new()
         .flag("max-skip-slots", Some("10"))
@@ -292,6 +312,58 @@ fn builder_bid_streaming_flag() {
         .flag("builder-bid-streaming", None)
         .run_with_zero_port()
         .with_config(|config| assert!(config.chain.builder_bid_streaming));
+}
+
+#[test]
+fn builder_bid_timeout_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.builder_bid_timeout,
+                Duration::from_millis(1000)
+            )
+        });
+}
+
+#[test]
+fn builder_bid_timeout_flag() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("750"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(750))
+        });
+}
+
+#[test]
+#[should_panic(expected = "builder-bid-timeout must be greater than 0")]
+fn builder_bid_timeout_zero() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("0"))
+        .run_with_zero_port();
+}
+
+/// The bid deadline of a 12 s slot is 2000 ms.
+#[test]
+fn builder_bid_timeout_at_deadline() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("2000"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.builder_bid_timeout,
+                Duration::from_millis(2000)
+            )
+        });
+}
+
+#[test]
+#[should_panic(expected = "builder-bid-timeout cannot exceed the bid deadline of 2000ms")]
+fn builder_bid_timeout_above_deadline() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("2001"))
+        .run_with_zero_port();
 }
 
 #[test]

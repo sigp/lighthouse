@@ -2,8 +2,8 @@
 //! gossip or via RPC. Useful in supporting `broadcast_validation` in the Beacon API.
 
 use crate::observed_block_producers::Error;
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use typenum::Unsigned;
 use types::{EthSpec, Hash256, Slot};
@@ -12,6 +12,26 @@ use types::{EthSpec, Hash256, Slot};
 pub struct ProposalKey {
     pub slot: Slot,
     pub proposer: u64,
+}
+
+/// The block roots observed for a proposal.
+#[derive(Eq, PartialEq, Debug)]
+enum ObservedBlockRoots {
+    /// A single block root was observed.
+    One(Hash256),
+    /// Conflicting block roots were observed. Every block root is slashable for the proposal, so
+    /// the roots are not stored and an equivocating proposer can not grow the cache.
+    More,
+}
+
+impl ObservedBlockRoots {
+    /// Returns `true` if a block root other than `block_root` was observed.
+    fn is_slashable(&self, block_root: Hash256) -> bool {
+        match self {
+            Self::One(observed_root) => *observed_root != block_root,
+            Self::More => true,
+        }
+    }
 }
 
 /// Maintains a cache of observed `(block.slot, block.proposer)`.
@@ -27,7 +47,7 @@ pub struct ProposalKey {
 /// known_distinct_shufflings` which is much smaller.
 pub struct ObservedSlashable<E: EthSpec> {
     finalized_slot: Slot,
-    items: HashMap<ProposalKey, HashSet<Hash256>>,
+    items: HashMap<ProposalKey, ObservedBlockRoots>,
     _phantom: PhantomData<E>,
 }
 
@@ -48,6 +68,9 @@ impl<E: EthSpec> ObservedSlashable<E> {
     ///
     /// The supplied `block` **MUST** be signature verified (see struct-level documentation).
     ///
+    /// Returns `Ok(true)` if the `block_root` is slashable, `Ok(false)` if not, as
+    /// `Self::is_slashable` does.
+    ///
     /// ## Errors
     ///
     /// - `header.proposer_index` is greater than `VALIDATOR_REGISTRY_LIMIT`.
@@ -57,7 +80,7 @@ impl<E: EthSpec> ObservedSlashable<E> {
         slot: Slot,
         proposer_index: u64,
         block_root: Hash256,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.sanitize_header(slot, proposer_index)?;
 
         let key = ProposalKey {
@@ -65,20 +88,32 @@ impl<E: EthSpec> ObservedSlashable<E> {
             proposer: proposer_index,
         };
 
-        let entry = self.items.entry(key);
-
-        match entry {
-            Entry::Occupied(mut occupied_entry) => {
-                let block_roots = occupied_entry.get_mut();
-                block_roots.insert(block_root);
+        match self.items.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert(ObservedBlockRoots::One(block_root));
             }
-            Entry::Vacant(vacant_entry) => {
-                let block_roots = HashSet::from([block_root]);
-                vacant_entry.insert(block_roots);
+            Entry::Occupied(mut e) => {
+                if e.get() != &ObservedBlockRoots::One(block_root) {
+                    e.insert(ObservedBlockRoots::More);
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
+    }
 
-        Ok(())
+    /// Returns `true` if conflicting block roots have been observed for the proposal, in which
+    /// case every block root is slashable for it.
+    ///
+    /// Unlike `Self::is_slashable`, this never fails, so it can be used on a header that has not
+    /// been verified yet.
+    pub fn has_equivocation(&self, slot: Slot, proposer_index: u64) -> bool {
+        let key = ProposalKey {
+            slot,
+            proposer: proposer_index,
+        };
+
+        matches!(self.items.get(&key), Some(ObservedBlockRoots::More))
     }
 
     /// Returns `Ok(true)` if the `block_root` is slashable, `Ok(false)` if not. Does not
@@ -102,14 +137,10 @@ impl<E: EthSpec> ObservedSlashable<E> {
             proposer: proposer_index,
         };
 
-        if let Some(block_roots) = self.items.get(&key) {
-            let no_prev_known_blocks =
-                block_roots.difference(&HashSet::from([block_root])).count() == 0;
-
-            Ok(!no_prev_known_blocks)
-        } else {
-            Ok(false)
-        }
+        Ok(self
+            .items
+            .get(&key)
+            .is_some_and(|block_roots| block_roots.is_slashable(block_root)))
     }
 
     /// Returns `Ok(())` if the given `header` is sane.
@@ -172,7 +203,7 @@ mod tests {
 
         assert_eq!(
             cache.observe_slashable(block_a.slot(), block_a.proposer_index(), block_root),
-            Ok(()),
+            Ok(false),
             "can observe proposer"
         );
 
@@ -182,15 +213,11 @@ mod tests {
         assert_eq!(cache.finalized_slot, 0, "finalized slot is zero");
         assert_eq!(cache.items.len(), 1, "only one slot should be present");
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(0),
-                    proposer: 0
-                })
-                .expect("slot zero should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(0),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root)),
             "only one proposer should be present"
         );
 
@@ -202,15 +229,11 @@ mod tests {
         assert_eq!(cache.finalized_slot, 0, "finalized slot is zero");
         assert_eq!(cache.items.len(), 1, "only one slot should be present");
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(0),
-                    proposer: 0
-                })
-                .expect("slot zero should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(0),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root)),
             "only one block root should be present"
         );
 
@@ -253,21 +276,17 @@ mod tests {
 
         assert_eq!(
             cache.observe_slashable(block_b.slot(), block_b.proposer_index(), block_root_b),
-            Ok(()),
+            Ok(false),
             "can insert non-finalized block"
         );
 
         assert_eq!(cache.items.len(), 1, "only one slot should be present");
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(three_epochs),
-                    proposer: 0
-                })
-                .expect("the three epochs slot should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(three_epochs),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root_b)),
             "only one proposer should be present"
         );
 
@@ -285,15 +304,11 @@ mod tests {
 
         assert_eq!(cache.items.len(), 1, "only one slot should be present");
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(three_epochs),
-                    proposer: 0
-                })
-                .expect("the three epochs slot should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(three_epochs),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root_b)),
             "only one block root should be present"
         );
     }
@@ -317,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_a.slot(), block_a.proposer_index(), block_root_a),
-            Ok(()),
+            Ok(false),
             "can observe proposer"
         );
         assert_eq!(
@@ -331,22 +346,18 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_a.slot(), block_a.proposer_index(), block_root_a),
-            Ok(()),
+            Ok(false),
             "observing again"
         );
 
         assert_eq!(cache.finalized_slot, 0, "finalized slot is zero");
         assert_eq!(cache.items.len(), 1, "only one slot should be present");
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(0),
-                    proposer: 0
-                })
-                .expect("slot zero should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(0),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root_a)),
             "only one block root should be present"
         );
 
@@ -365,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_b.slot(), block_b.proposer_index(), block_root_b),
-            Ok(()),
+            Ok(false),
             "can observe proposer for new slot"
         );
         assert_eq!(
@@ -379,34 +390,26 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_b.slot(), block_b.proposer_index(), block_root_b),
-            Ok(()),
+            Ok(false),
             "observing slot 1 again"
         );
 
         assert_eq!(cache.finalized_slot, 0, "finalized slot is zero");
         assert_eq!(cache.items.len(), 2, "two slots should be present");
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(0),
-                    proposer: 0
-                })
-                .expect("slot zero should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(0),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root_a)),
             "only one block root should be present in slot 0"
         );
         assert_eq!(
-            cache
-                .items
-                .get(&ProposalKey {
-                    slot: Slot::new(1),
-                    proposer: 0
-                })
-                .expect("slot zero should be present")
-                .len(),
-            1,
+            cache.items.get(&ProposalKey {
+                slot: Slot::new(1),
+                proposer: 0
+            }),
+            Some(&ObservedBlockRoots::One(block_root_b)),
             "only one block root should be present in slot 1"
         );
 
@@ -425,7 +428,7 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_c.slot(), block_c.proposer_index(), block_root_c),
-            Ok(()),
+            Ok(false),
             "can observe new proposer, indicates proposer unobserved"
         );
         assert_eq!(
@@ -439,7 +442,7 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_c.slot(), block_c.proposer_index(), block_root_c),
-            Ok(()),
+            Ok(false),
             "observing new proposer again"
         );
 
@@ -480,8 +483,53 @@ mod tests {
         );
         assert_eq!(
             cache.observe_slashable(block_d.slot(), block_d.proposer_index(), block_root_d),
-            Ok(()),
-            "can observe new proposer, indicates proposer unobserved"
+            Ok(true),
+            "can observe the conflicting block, indicates that it is slashable"
+        );
+    }
+
+    #[test]
+    fn equivocations_are_bounded() {
+        let mut cache = ObservedSlashable::<E>::default();
+        let slot = Slot::new(1);
+        let proposer = 0;
+        let key = ProposalKey { slot, proposer };
+
+        let first_root = Hash256::repeat_byte(1);
+        assert_eq!(
+            cache.observe_slashable(slot, proposer, first_root),
+            Ok(false)
+        );
+        assert_eq!(
+            cache.observe_slashable(slot, proposer, first_root),
+            Ok(false),
+            "observing the same block again is not slashable"
+        );
+        assert!(!cache.has_equivocation(slot, proposer));
+
+        for byte in 2..10 {
+            let block_root = Hash256::repeat_byte(byte);
+            assert_eq!(
+                cache.observe_slashable(slot, proposer, block_root),
+                Ok(true),
+                "every conflicting block is slashable"
+            );
+            assert_eq!(cache.is_slashable(slot, proposer, block_root), Ok(true));
+            assert!(cache.has_equivocation(slot, proposer));
+        }
+
+        assert!(!cache.has_equivocation(slot, proposer + 1));
+        assert_eq!(
+            cache.items.get(&key),
+            Some(&ObservedBlockRoots::More),
+            "conflicting block roots are not stored"
+        );
+
+        // The first block is slashable as well once a conflicting block is known.
+        assert_eq!(cache.is_slashable(slot, proposer, first_root), Ok(true));
+        assert_eq!(
+            cache.observe_slashable(slot, proposer, first_root),
+            Ok(true)
         );
     }
 }
