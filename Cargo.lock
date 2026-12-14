@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account_manager"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "bls",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "beacon_node"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "axum_utils",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "boot_node"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "beacon_node",
  "bytes",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "lcli"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "beacon_chain",
@@ -6009,7 +6009,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_manager",
  "account_utils",
@@ -6144,7 +6144,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse_version"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "regex",
 ]
@@ -8888,9 +8888,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -9365,7 +9365,7 @@ dependencies = [
 [[package]]
 name = "ssz_types"
 version = "0.14.1"
-source = "git+https://github.com/sigp/ssz_types?rev=043f8b94c381aba694ad645d34a04c1118d1c119#043f8b94c381aba694ad645d34a04c1118d1c119"
+source = "git+https://github.com/sigp/ssz_types?rev=b721193399d065fd863e9e05c06d39a9b9a9b105#b721193399d065fd863e9e05c06d39a9b9a9b105"
 dependencies = [
  "arbitrary",
  "context_deserialize",
@@ -10549,7 +10549,7 @@ dependencies = [
 
 [[package]]
 name = "validator_client"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "beacon_node_fallback",

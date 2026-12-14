@@ -50,7 +50,7 @@ use types::execution::BlockProductionVersion;
 use types::kzg_ext::{KzgCommitments, ProgressiveKzgCommitments};
 use types::{
     AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, KzgProofs, ProgressiveTransactions, SignedBlindedBeaconBlock,
+    ExecutionRequestsGloas, KzgProofs, SignedBlindedBeaconBlock,
 };
 use types::{
     BeaconStateError, BlindedPayload, ChainSpec, ColumnIndex, Epoch, ExecutionPayloadGloas,
@@ -157,7 +157,6 @@ pub enum Error {
     PayloadBodiesByHashV2NotSupported,
     PayloadBodiesByHashNotSupported,
     GetBlobsNotSupported,
-    GetInclusionListNotSupported,
     HasBlobsNotSupported,
     InvalidJWTSecret(String),
     InvalidForkForPayload,
@@ -1801,20 +1800,6 @@ impl<E: EthSpec> ExecutionLayer<E> {
         }
     }
 
-    pub async fn get_inclusion_list_v1(&self) -> Result<ProgressiveTransactions, Error> {
-        let capabilities = self.get_engine_capabilities(None).await?;
-
-        if capabilities.get_inclusion_list_v1 {
-            self.engine()
-                .request(|engine| async move { engine.api.get_inclusion_list_v1().await })
-                .await
-                .map_err(Box::new)
-                .map_err(Error::EngineError)
-        } else {
-            Err(Error::GetInclusionListNotSupported)
-        }
-    }
-
     pub async fn has_blobs(&self, query: Vec<Hash256>) -> Result<Option<Vec<bool>>, Error> {
         let capabilities = self.get_engine_capabilities(None).await?;
 
@@ -2124,7 +2109,7 @@ mod test {
     use super::*;
     use crate::test_utils::{Block, MockExecutionLayer as GenericMockExecutionLayer};
     use task_executor::test_utils::TestRuntime;
-    use types::Spec;
+    use types::{ProgressiveTransactions, Spec};
 
     type MockExecutionLayer = GenericMockExecutionLayer<Spec>;
 

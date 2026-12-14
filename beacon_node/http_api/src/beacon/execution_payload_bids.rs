@@ -99,7 +99,7 @@ pub fn publish_execution_payload_bid<T: BeaconChainTypes>(
     network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
 ) -> Result<Response, Rejection> {
     let slot = bid.slot();
-    let builder_index = bid.message().builder_index();
+    let builder_index = bid.message.builder_index;
 
     if !chain.spec.is_gloas_scheduled() {
         return Err(warp_utils::reject::custom_bad_request(
