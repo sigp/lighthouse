@@ -4,6 +4,7 @@ use beacon_chain::block_verification_types::{AsBlock, ExecutedBlock, LookupBlock
 use beacon_chain::custody_context::CustodyContext;
 use beacon_chain::data_availability_checker::{AvailabilityCheckError, AvailableBlockData};
 use beacon_chain::data_column_verification::CustodyDataColumn;
+use beacon_chain::observed_block_producers::SeenBlock;
 use beacon_chain::payload_envelope_verification::AvailableEnvelope;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainTypes, ExecutionPendingBlock,
@@ -1160,6 +1161,15 @@ async fn invalid_signature_deposit() {
             .as_ref()
             .clone()
             .deconstruct();
+        // Gloas removes legacy deposits. The list has a limit of zero, so there is no deposit
+        // signature to check.
+        if block.body().fork_name().gloas_enabled() {
+            assert!(
+                block.body_mut().deposits_push(deposit).is_err(),
+                "should not add a deposit to a gloas block"
+            );
+            return;
+        }
         block
             .body_mut()
             .deposits_push(deposit)
@@ -1491,31 +1501,33 @@ async fn block_gossip_verification() {
         harness.chain.genesis_validators_root,
         &harness.chain.spec,
     );
-    assert!(
-        matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
-            BlockError::IncorrectBlockProposer {
-                block,
-                local_shuffling,
-            }
-            if block == other_proposer && local_shuffling == expected_proposer
-        ),
-        "should not import a block with the wrong proposer index"
-    );
-    // Check to ensure that we registered this is a valid block from this proposer.
-    assert!(
-        matches!(
-            unwrap_err(
+    // The proposal is stored even though the block fails, so the same block is received twice to
+    // check that it fails with the same error instead of being reported as known.
+    for attempt in ["first", "second"] {
+        assert!(
+            matches!(
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
+                BlockError::IncorrectBlockProposer {
+                    block,
+                    local_shuffling,
+                }
+                if block == other_proposer && local_shuffling == expected_proposer
+            ),
+            "should not import a block with the wrong proposer index on the {attempt} attempt"
+        );
+        // Check to ensure that we registered this is a valid block from this proposer.
+        assert!(
+            matches!(
                 harness
                     .chain
-                    .verify_block_for_gossip(Arc::new(block.clone()))
-                    .await
-            )
-            .into_block_error(),
-            BlockError::DuplicateImportStatusUnknown(_),
-        ),
-        "should register any valid signature against the proposer, even if the block failed later verification"
-    );
+                    .observed_block_producers
+                    .read()
+                    .proposer_has_been_observed(block.message(), block.canonical_root()),
+                Ok(SeenBlock::Duplicate),
+            ),
+            "should register any valid signature against the proposer, even if the block failed later verification"
+        );
+    }
 
     let block = chain_segment[block_index].beacon_block.clone();
     assert!(
@@ -1577,49 +1589,6 @@ async fn block_gossip_verification() {
                 if max_blobs_at_epoch == kzg_commitments_len && block == kzg_commitments_len + 1
             ),
             "should not import a block with higher blob_kzg_commitment length than the max_blobs at epoch"
-        );
-    }
-
-    /*
-     * This test ensures that:
-     *
-     * We do not accept gloas blocks with a non-empty `deposits` list. Gloas removes legacy
-     * eth1 deposits, so the effective limit for this progressive list is zero.
-     */
-    let (mut block, signature) = chain_segment[block_index]
-        .beacon_block
-        .as_ref()
-        .clone()
-        .deconstruct();
-
-    if let BeaconBlock::Gloas(gloas_block) = &mut block {
-        let deposit = Deposit {
-            proof: ssz_types::FixedVector::default(),
-            data: DepositData {
-                pubkey: bls::PublicKeyBytes::empty(),
-                withdrawal_credentials: Hash256::ZERO,
-                amount: 0,
-                signature: bls::SignatureBytes::empty(),
-            },
-        };
-        gloas_block.body.deposits = ssz_types::ProgressiveVariableList::new(vec![deposit]).unwrap();
-        assert!(
-            matches!(
-                unwrap_err(
-                    harness
-                        .chain
-                        .verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(
-                            block, signature
-                        )))
-                        .await
-                )
-                .into_block_error(),
-                BlockError::PerBlockProcessingError(BlockProcessingError::OperationListTooLong {
-                    kind: "deposits",
-                    ..
-                })
-            ),
-            "should not accept a gloas block with a non-empty deposits list"
         );
     }
 }
@@ -2133,7 +2102,7 @@ async fn gloas_gossip_rejects_bid_not_building_on_parent(gloas_fork_epoch: Epoch
     let bad_hash = ExecutionBlockHash::repeat_byte(0xde);
     invalid_block
         .body_mut()
-        .signed_execution_payload_bid_gloas_mut()
+        .signed_execution_payload_bid_mut()
         .unwrap()
         .message
         .parent_block_hash = bad_hash;
