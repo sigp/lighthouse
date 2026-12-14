@@ -1532,8 +1532,8 @@ async fn envelope_publishes_retrieved_columns_awaiting_publication() {
         .body()
         .signed_execution_payload_bid()
         .expect("Gloas block should have a bid")
-        .message()
-        .blob_kzg_commitments()
+        .message
+        .blob_kzg_commitments
         .clone();
     let blobs_bundle = harness
         .execution_block_generator()
