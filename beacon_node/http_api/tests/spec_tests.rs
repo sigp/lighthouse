@@ -29,8 +29,8 @@ use types::{
     Address, BlobsList, BuilderPendingWithdrawal, Epoch, EthSpec, ForkName, Hash256,
     MainnetEthSpec, PayloadAttestationData, PendingConsolidation, PendingDeposit,
     PendingPartialWithdrawal, ProposerPreparationData, SignedContributionAndProof,
-    SignedExecutionPayloadBidGloas, SignedProposerPreferences, SignedValidatorRegistrationData,
-    Slot, SyncCommitteeContribution, SyncCommitteeSubscription, ValidatorRegistrationData,
+    SignedExecutionPayloadBid, SignedProposerPreferences, SignedValidatorRegistrationData, Slot,
+    SyncCommitteeContribution, SyncCommitteeSubscription, ValidatorRegistrationData,
 };
 
 type E = MainnetEthSpec;
@@ -877,7 +877,7 @@ fn create_request_body(
         selection_proof: Signature::infinity().unwrap(),
     };
 
-    let signed_execution_payload_bid = SignedExecutionPayloadBidGloas::<E>::empty();
+    let signed_execution_payload_bid = SignedExecutionPayloadBid::<E>::empty();
 
     let signed_proposer_preferences = SignedProposerPreferences::empty();
 
