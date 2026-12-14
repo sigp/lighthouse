@@ -139,6 +139,19 @@ async fn handler() {
 
 Wait on the slot clock for anything timed by slots: `slot_clock.sleep_until(slot_clock.start_of(slot)? + due)`, or `start_of_next_slot()` / `start_of_next_epoch()`. Don't sleep for a duration computed from the slot clock with `tokio::time::sleep`. The simulator runs every node on one `ManualSlotClock` that it moves forward, so a tokio sleep there fires at the wrong time. Keep `tokio::time` for retries and timeouts that aren't tied to slots.
 
+A few slot-timed waits still use tokio time. None of them can make the simulator miss a duty:
+
+- `validator_client/validator_services/src/latency_service.rs`: the latency measurement. It only feeds a debug log and metrics.
+- `beacon_node/client/src/notifier.rs`: the "Waiting for genesis" log loop. The simulator starts its clock one slot before genesis, so the loop exits straight away.
+- `beacon_node/network/src/subnet_service`: subscribe and unsubscribe times, queued in a `DelayQueue`. The simulator subscribes every node to all subnets, which skips them.
+- `beacon_node/beacon_processor/src/scheduler/work_reprocessing_queue.rs`: early blocks and envelopes held until their slot, queued in a `DelayQueue`, and the backfill schedule, a tokio `sleep`. Simulator nodes share one clock so nothing arrives early, and they start from genesis so there's no backfill.
+- `slasher/service`: the update interval, a tokio `interval`. The simulator doesn't run a slasher.
+- `beacon_node/builder_client/src/bid_streams.rs`: the bid stream connect and read windows around the auction end. They only run with `builder_bid_streaming`, which the simulator doesn't turn on.
+
+The subnet service and the early block and envelope queues would need a queue driven by the slot clock to move.
+
+Periodic checks and timeouts that last a slot or an epoch, such as the sync manager's epoch interval and the reprocessing queue's one-slot timeouts, start when they're set rather than at a slot boundary, so they stay on tokio time.
+
 ### Rayon Thread Pools
 
 Avoid using the rayon global thread pool - it causes CPU oversubscription when beacon processor has fully allocated all CPUs to workers. Use scoped rayon pools started by beacon processor for computationally intensive tasks.
