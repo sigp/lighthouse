@@ -555,4 +555,26 @@ pub struct ValidatorClient {
         display_order = 0
     )]
     pub web3_signer_max_idle_connections: Option<usize>,
+
+    #[clap(
+        long,
+        help = "INSECURE, for interop testing only. From the Pq fork on, every validator with \
+                a local BLS keystore signs with the post-quantum keys of an interop validator, \
+                which are derived from its BLS secret key. These are the keys that an interop \
+                genesis state registers for the validator (see `lcli pq-testnet`).",
+        display_order = 0,
+        help_heading = FLAG_HEADER
+    )]
+    pub insecure_interop_pq_signers: bool,
+
+    #[clap(
+        long,
+        value_name = "DEPTH",
+        requires = "insecure_interop_pq_signers",
+        help = "The depth of the populated part of the VRF trees of the interop post-quantum \
+                keys: a validator can propose in the first 2^DEPTH slots. It must be the depth \
+                that the genesis state was built with. [default: 14]",
+        display_order = 0
+    )]
+    pub interop_pq_vrf_tree_depth: Option<usize>,
 }

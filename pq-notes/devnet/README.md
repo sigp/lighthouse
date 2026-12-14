@@ -1,18 +1,33 @@
 # A 4-node local devnet for the Pq fork
 
-Status: research and configuration only. Nothing here has been run: no image was built, no
-network started, no tracked file changed. The devnet cannot start yet; section 5 lists what is
-missing. Written against the tree at `f48c2df0` ("Backfill and compute rewards at Pq"), spec
-commit `c3bc1480`.
+Status (2026-12-14): **the compose route runs.** `start_pq_devnet.sh compose` starts 4 x (geth
++ Lighthouse beacon node + Lighthouse validator client) from a genesis that Lighthouse builds,
+and the network finalizes. Two runs, each watched for 42 slots on the minimal preset with 6 s
+slots and stock `ethereum/client-go:stable`:
+
+| Run | Validators | Attesting set | Result at slot 42 |
+|---|---|---|---|
+| `VALIDATORS_PER_NODE=16` | 64 | all 64 in the core | justified epoch 4, finalized epoch 3 on all four nodes; no missed slot; every payload built on; 8 votes in every block; 64 validators with a target reward |
+| default, `LH_PQ_CONFIG_OVERRIDES="CORE_SIZE=192 ORBIT_SIZE=32"` | 256 | core 192, orbit 32 | the same finality; no missed slot; every payload built on; 28 votes in every block (1,148 in 41 blocks); 224 validators with a target reward |
+
+In both, the four geth nodes agreed on the head of the execution chain, and no Lighthouse
+process logged a WARN, ERROR or CRIT line after genesis. The lines before genesis are the
+validator clients that start before their beacon node answers, and "Unable to determine slot
+in state advance timer" once on each beacon node.
+
+What this used, and what is still open, is in section 5. Sections 1 to 4 and 8 are the
+research of 2026-12-11 and are not updated; where they call a file untested or a command a
+proposal, section 5 says what became of it. The Kurtosis route is still untested.
 
 Files in this directory:
 
 | File | What it is |
 |---|---|
 | `README.md` | this document |
-| `docker-compose.yaml` | the recommended route: 4 x (geth + beacon node + validator client) from a Lighthouse-built testnet directory. Checked with `docker compose config` only |
-| `start_pq_devnet.sh` | untested start script, modes `compose`, `kurtosis`, `stop`. It checks for the gaps and stops before starting anything |
-| `network_params_pq.yaml` | Kurtosis args for the upstream `ethereum-package@pq`, every placeholder marked |
+| `start_pq_devnet.sh` | modes `image`, `compose`, `stop` (run), and `kurtosis` (untested) |
+| `docker-compose.yaml` | 4 x (geth + beacon node + validator client) from a Lighthouse-built testnet directory |
+| `Dockerfile.host-binaries` | the Lighthouse image of `start_pq_devnet.sh image`: `lighthouse` and `lcli` as built on the host, on a base image of the host's distribution |
+| `network_params_pq.yaml` | Kurtosis args for the upstream `ethereum-package@pq`, every placeholder marked; untested |
 
 Short version:
 
@@ -20,11 +35,11 @@ Short version:
   stock geth, genesis from `ethpandaops/ethereum-genesis-generator:pq`, keys derived from one
   mnemonic with ERC-8517 and shipped as ERC-8519 keystores plus precomputed key files.
 - That tooling targets the older, aggregating spec. Its genesis state and its key files do not
-  fit this tree, and will fit it even less after the move to `pq-orbit`.
-- Recommended: build the genesis with Lighthouse itself (interop keys, option A), run it with
-  docker compose, and use the ethpandaops generator only for the execution genesis. Two pieces
-  of Lighthouse work block that: a command that writes the genesis and the validator
-  directories (G2), and a CLI flag for the interop signer (G1).
+  fit this tree.
+- What runs here: the genesis is built by Lighthouse itself (`lcli pq-testnet`, interop keys,
+  option A), the validator clients sign with the same interop keys
+  (`--insecure-interop-pq-signers`), and the ethpandaops generator is used only for the
+  execution genesis.
 - The local `ethereum-package` checkout cannot start it at all (section 4).
 
 ## 1. What pq-devnet-2 is
@@ -153,16 +168,13 @@ pinned by digest, `network_id: "3151930"`, `genesis_delay: 180`,
 | Preset | minimal: 8 slots per epoch, `PTC_SIZE_PQ: 8`, `MAX_ATTESTATION_SIGNATURES_PER_BLOCK: 128` | the Pq spec tests and `pq-sim` ran on minimal only; finality shows after about 3 minutes. Needs an image built with `spec-minimal` |
 | Slot time | 6 s (`SLOT_DURATION_MS: 6000`) | minimal default. XMSS signing is about 61 ms per signature, so a client with 64 validators signs about 8 votes per slot, about half a second |
 | Validators | 64 per node, 256 in total | as the old smoke config. 32 attesters per slot in 4 committees |
-| Attesting set | first run: defaults, so all 256 attest. Then `MAX_ACTIVE_VALIDATORS: 192` for a reserve of 64 | `pq-sim` runs with a reserve; the key is a config value, so it only needs a line in `config.yaml` |
+| Attesting set | defaults: all validators are in the core. With `LH_PQ_CONFIG_OVERRIDES="CORE_SIZE=192 ORBIT_SIZE=32"`: a core of 192 and an orbit of 32 of the other 64 (both were run) | `pq-sim` runs with an orbit; the keys are config values |
 | Fork epochs | everything at 0, **including Heze**, and `PQ_FORK_EPOCH: 0` | see G4: this tree builds a Pq genesis by upgrading a Heze state |
 | Genesis delay | 180 s (compose), 240 s (Kurtosis) | key expansion is about 0.6 CPU seconds per XMSS key, once for the genesis and once in each validator client. Not measured |
 | Flags | beacon node: `--subscribe-all-subnets --supernode --disable-light-client-server`; no checkpoint sync | as `pq-sim` and the old smoke config |
 
-A smaller first run is worth considering: 12 validators per node with
-`MAX_ACTIVE_VALIDATORS: 40` gives 40 attesters, one committee per slot and a reserve of 8,
-which is the shape `pq-sim` covers (2 nodes x 20 validators, 80 % seated). The work log lists
-"more than one committee per slot" as not exercised in the validator client; 256 validators
-means 4 committees per slot. Set `VALIDATORS_PER_NODE=12` for the script.
+A smaller run starts faster: `VALIDATORS_PER_NODE=16` gives 64 validators and 8 votes per
+slot, close to the shape `pq-sim` covers (2 nodes x 20 validators). Both sizes were run.
 
 ### How the genesis is produced
 
@@ -256,6 +268,33 @@ the least is `docker-compose.yaml` with `start_pq_devnet.sh compose`.
 
 ## 5. Gap list
 
+**Where the gaps stand (2026-12-14).** The tables below are the list as it was written.
+
+| Id | State |
+|---|---|
+| G1 | Done: `--insecure-interop-pq-signers` and `--interop-pq-vrf-tree-depth <DEPTH>` (`validator_client/src/{cli,config}.rs`, a test in `lighthouse/tests/validator_client.rs`, `book/src/help_vc.md`) |
+| G2 | Done: `lcli --spec minimal pq-testnet` (`lcli/src/pq_testnet.rs`), with the flags proposed below, `--force`, and `--config-override KEY=VALUE` for any key of `config.yaml`. Without `--execution-genesis-block` it builds on the genesis block of `lcli mock-el`. 256 validators take about 21 s on this machine |
+| G3 | Done: a beacon node starts from the `genesis.ssz` that the command writes (both runs), and `genesis::interop::test::pq_interop_state_is_read_back_from_ssz` reads a state back from its encoding |
+| G4 | As planned: the command writes Heze at epoch 0 next to Pq, and the execution genesis has no Bogota. Interop with a config that has Heze "never" is still open |
+| G5 | Worked around, not closed: `start_pq_devnet.sh image` packages the binaries that cargo built on the host (`Dockerfile.host-binaries`, base `archlinux:latest`), which rebuilds in seconds. A build of the root `Dockerfile` with `spec-minimal`, with `lcli` added, has still not been tried |
+| G6 | Done for what a devnet does: stock `ethereum/client-go:stable` takes the engine calls of this tree, the first payload builds on the genesis block, and 42 payloads in a row were built on. Not exercised: deposits, withdrawal and consolidation requests, blobs, a reorg, a restart of a node |
+| G7 | Works as the script does it (node 1's ENR into `bootstrap_nodes.yaml`); every node had its 3 peers |
+| G8, G9, G10 | Unchanged |
+| G11 | The script switches the BPOs off in the execution genesis; no blob was sent |
+| K1 to K4 | Unchanged: the Kurtosis route is untested |
+
+Found on the way:
+
+- The containers run as the user that starts the network (`user:` in the compose file), so
+  the data directory belongs to that user and `rm -rf` removes it. The binaries in the image
+  must then be executable by everyone (`COPY --chmod=0755`).
+- The data directory is `target/pq-devnet/data` (`DEVNET_DIR`), and the `.env` of compose is
+  written into it, not next to the compose file.
+- A block body of this fork has no `payload_attestations`: payload timeliness votes go to fork
+  choice only. The validator clients log "Successfully published payload attestations".
+- `POST /eth/v1/beacon/rewards/attestations/<epoch>` answers 404 for an epoch whose state the
+  node no longer has (epoch 1 once epoch 3 was finalized).
+
 Ordered. Sizes are rough: S under an hour to half a day, M up to a day, L more. "Lines" are
 new or changed lines of Rust unless noted.
 
@@ -289,15 +328,15 @@ new or changed lines of Rust unless noted.
 | K3 | Default VRF tree depth for discovered ERC-8519 keystores, e.g. `--pq-vrf-tree-depth`. Only for K2b | `validator_client/src/{cli,config,lib}.rs`, `common/account_utils/src/pq_validator_definitions.rs` | S, about 40 lines; and the keystore duty path gets its first real run |
 | K4 | Package settings that avoid flags this tree does not have: a non-default `network_id` (otherwise the validator client gets `--vrf-state-url` and `--xmss-cache-url`), no `telemetry_events`, no dora | already in `network_params_pq.yaml` | none |
 
-## 6. Commands, once the gaps are closed
+## 6. Commands
 
-Build (repository root). The image needs `lighthouse` and `lcli` (G5):
+Build the two binaries and the image (repository root):
 
 ```sh
 cd /home/daniel/CLionProjects/lighthouse_claude
-docker build --build-arg FEATURES=spec-minimal -t lighthouse:pq-local-minimal .
-docker run --rm lighthouse:pq-local-minimal lighthouse --version      # must list the minimal spec
-docker run --rm ethereum/client-go:stable version                     # the geth that will run
+cargo build --release --features spec-minimal -p lighthouse --bin lighthouse
+cargo build --release -p lcli
+./pq-notes/devnet/start_pq_devnet.sh image       # tags lighthouse:pq-local-minimal
 ```
 
 Do not reuse the local tags `lighthouse:pq-devnet-2-minimal` or `lighthouse:pq-devnet-2-waggle*`:
@@ -306,25 +345,31 @@ they are builds of the old branch.
 Compose route (genesis, start, inspect, stop):
 
 ```sh
-cd /home/daniel/CLionProjects/lighthouse_claude/target/pq-devnet
-./start_pq_devnet.sh compose          # VALIDATORS_PER_NODE=12 GENESIS_DELAY=240 ... to override
-docker compose ps
-docker compose logs -f bn-1 vc-1
-./start_pq_devnet.sh stop             # then remove ./data (its files belong to root)
+./pq-notes/devnet/start_pq_devnet.sh compose
+# Variables: VALIDATORS_PER_NODE (64), GENESIS_DELAY (180), VRF_TREE_DEPTH (14), CHAIN_ID,
+# DEVNET_DIR (target/pq-devnet/data), LH_PQ_CONFIG_OVERRIDES="CORE_SIZE=192 ORBIT_SIZE=32"
+dc() { docker compose --env-file target/pq-devnet/data/.env -f pq-notes/devnet/docker-compose.yaml "$@"; }
+dc ps
+dc logs -f bn-1 vc-1
+./pq-notes/devnet/start_pq_devnet.sh stop
+rm -rf target/pq-devnet/data                      # before the next start
 ```
 
-The script, in order: creates `data/`, a JWT secret and `.env`; runs the generator in `el` mode
-for `genesis.json`; starts the four geth nodes and saves the genesis block of geth-1; runs
-`lcli pq-testnet`; starts `bn-1`, writes its ENR to `bootstrap_nodes.yaml`; starts everything
-else; connects the geth nodes with `admin_addPeer`. The genesis step by hand:
+The script, in order: creates the data directory, a JWT secret and `.env`; runs the generator
+in `el` mode for `genesis.json`; starts the four geth nodes and saves the genesis block of
+geth-1; runs `lcli pq-testnet`; starts `bn-1`, writes its ENR to `bootstrap_nodes.yaml`; starts
+everything else; connects the geth nodes with `admin_addPeer`. With the default delay, genesis
+is about 140 s after the script returns. The genesis step by hand:
 
 ```sh
-docker run --rm -v "$PWD/data:/devnet" lighthouse:pq-local-minimal lcli --spec minimal pq-testnet \
-  --output-dir /devnet/testnet --validators-dir /devnet \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/target/pq-devnet/data:/devnet" \
+  lighthouse:pq-local-minimal lcli --spec minimal pq-testnet \
+  --output-dir /devnet/testnet --force --validators-dir /devnet \
   --node-count 4 --validators-per-node 64 \
   --genesis-time "$GENESIS_TIME" \
   --execution-genesis-block /devnet/testnet/el_genesis_block.json \
-  --deposit-chain-id 3151977 --vrf-tree-depth 14
+  --deposit-chain-id 3151977 --vrf-tree-depth 14 \
+  --config-override CORE_SIZE=192 --config-override ORBIT_SIZE=32
 ```
 
 Kurtosis route (after K1 to K3 as well):
@@ -350,26 +395,28 @@ spec update.
 # Up, peered, on the right fork
 curl -s $BN/eth/v1/node/syncing | jq .data             # is_syncing false, el_offline false, head_slot rising
 curl -s $BN/eth/v1/node/peer_count | jq -r .data.connected                    # 3
-curl -s $BN/eth/v1/config/spec | jq '.data | {PRESET_BASE, SLOT_DURATION_MS, HEZE_FORK_EPOCH, PQ_FORK_EPOCH, MAX_ACTIVE_VALIDATORS}'
+curl -s $BN/eth/v1/config/spec | jq '.data | {PRESET_BASE, SLOT_DURATION_MS, HEZE_FORK_EPOCH, PQ_FORK_EPOCH, CORE_SIZE, ORBIT_SIZE}'
 curl -s $BN/eth/v1/beacon/states/head/fork | jq .data  # current_version is PQ_FORK_VERSION
 
 # Finality: an epoch is 48 s. At the start of epoch 4 (192 s after genesis) finalized.epoch is 2,
 # which is what pq-sim's `verify_first_finalization` expects; after that it stays 2 behind the
-# current epoch. Compare all four nodes.
+# current epoch (both runs: justified 4 and finalized 3 at slot 42). Compare all four nodes.
 for p in 15052 25052 35052 45052; do
   curl -s http://127.0.0.1:$p/eth/v1/beacon/states/head/finality_checkpoints \
     | jq -c '.data | {justified: .current_justified.epoch, finalized: .finalized.epoch}'
 done
 
-# Blocks: one per slot, version "pq", votes and payload attestations inside.
+# Blocks: one per slot, version "pq", one attestation with the votes of the slot before
+# (8 slots per epoch: an eighth of the attesting set). The body has no payload attestations.
 curl -s $BN/eth/v2/beacon/blocks/head | jq '{version, slot: .data.message.slot,
   proposer: .data.message.proposer_index,
   attestations: (.data.message.body.attestations | length),
-  payload_attestations: (.data.message.body.payload_attestations | length),
+  votes: ([.data.message.body.attestations[] | (.signature | length)] | add),
   bid: .data.message.body.signed_execution_payload_bid.message | {parent_block_hash, block_hash}}'
 
 # Attestation inclusion: validators with a target reward in a finished epoch. Expect the size
-# of the attesting set (256, or MAX_ACTIVE_VALIDATORS if it is lower).
+# of the attesting set (all validators, or CORE_SIZE + ORBIT_SIZE if that is lower). A 404
+# means the node no longer has the state of the epoch: ask for a later one.
 curl -s -X POST -H 'content-type: application/json' -d '[]' \
   $BN/eth/v1/beacon/rewards/attestations/2 \
   | jq '[.data.total_rewards[] | select((.target | tonumber) > 0)] | length'

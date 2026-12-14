@@ -154,6 +154,29 @@ fn init_slashing_protections_flag() {
 }
 
 #[test]
+fn interop_pq_signers_flags() {
+    CommandLineTest::new().run().with_config(|config| {
+        assert!(!config.insecure_interop_pq_signers);
+        assert_eq!(config.interop_pq_vrf_tree_depth, 14);
+    });
+    CommandLineTest::new()
+        .flag("insecure-interop-pq-signers", None)
+        .run()
+        .with_config(|config| {
+            assert!(config.insecure_interop_pq_signers);
+            assert_eq!(config.interop_pq_vrf_tree_depth, 14);
+        });
+    CommandLineTest::new()
+        .flag("insecure-interop-pq-signers", None)
+        .flag("interop-pq-vrf-tree-depth", Some("10"))
+        .run()
+        .with_config(|config| {
+            assert!(config.insecure_interop_pq_signers);
+            assert_eq!(config.interop_pq_vrf_tree_depth, 10);
+        });
+}
+
+#[test]
 fn use_long_timeouts_flag() {
     CommandLineTest::new()
         .flag("use-long-timeouts", None)

@@ -2,23 +2,25 @@
 
 # Start the 4-node Lighthouse Pq devnet described in README.md.
 #
-# UNTESTED. Written from reading the code and the old `pq-devnet-2` scripts
-# (`scripts/local_testnet/pq-devnet-2/start_smoke.sh` at revision 343c977b); it has never been
-# run. It cannot work before the gaps in README.md section 5 are closed, and it checks for
-# them first and stops with the gap id instead of starting half a network.
-#
+#   start_pq_devnet.sh image      build the Lighthouse image from the binaries built on this host
 #   start_pq_devnet.sh compose    docker compose, interop genesis built by Lighthouse (option A)
-#   start_pq_devnet.sh kurtosis   ethereum-package@pq with network_params_pq.yaml
 #   start_pq_devnet.sh stop       stop the compose network (keeps the data directory)
+#   start_pq_devnet.sh kurtosis   ethereum-package@pq with network_params_pq.yaml (UNTESTED)
 #
-# Build the image first, from the repository root (README.md section 6):
-#   docker build --build-arg FEATURES=spec-minimal -t lighthouse:pq-local-minimal .
-# The image must also contain `lcli` (gap G5).
+# The image needs `lighthouse`, built with the `spec-minimal` feature, and `lcli`. `image`
+# packages the two from `target/release` (see Dockerfile.host-binaries):
+#   cargo build --release --features spec-minimal -p lighthouse --bin lighthouse
+#   cargo build --release -p lcli
+#
+# The data directory is `target/pq-devnet/data` unless DEVNET_DIR names another. The containers
+# run as the user that starts the network, so its files belong to that user.
 
 set -Eeuo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+REPO_DIR="$( cd "$SCRIPT_DIR/../.." && pwd )"
 MODE=${1:-}
+DEVNET_DIR=${DEVNET_DIR:-$REPO_DIR/target/pq-devnet/data}
 
 LH_IMAGE=${LH_IMAGE:-lighthouse:pq-local-minimal}
 GETH_IMAGE=${GETH_IMAGE:-ethereum/client-go:stable}
@@ -33,6 +35,27 @@ require_tools() {
 
 require_image() {
     docker image inspect "$1" &> /dev/null || die "image $1 not found. $2"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Image
+# ---------------------------------------------------------------------------------------------
+
+build_image() {
+    local release_dir=${RELEASE_DIR:-$REPO_DIR/target/release}
+    local context
+    require_tools docker
+    for binary in lighthouse lcli; do
+        [ -x "$release_dir/$binary" ] || die "$release_dir/$binary not found, build it first"
+    done
+    # Other builds of the same path replace the binary, e.g. the release tests of `lighthouse`.
+    "$release_dir/lighthouse" --version | grep -q 'minimal (true)' \
+        || die "$release_dir/lighthouse is built without the spec-minimal feature"
+    context=$(mktemp -d)
+    cp "$release_dir/lighthouse" "$release_dir/lcli" "$context/"
+    docker build -t "$LH_IMAGE" -f "$SCRIPT_DIR/Dockerfile.host-binaries" "$context"
+    rm -rf "$context"
+    docker run --rm "$LH_IMAGE" lighthouse --version
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -62,7 +85,9 @@ start_kurtosis() {
 # docker compose
 # ---------------------------------------------------------------------------------------------
 
-dc() { docker compose -f "$SCRIPT_DIR/docker-compose.yaml" "$@"; }
+dc() {
+    docker compose --env-file "$DEVNET_DIR/.env" -f "$SCRIPT_DIR/docker-compose.yaml" "$@"
+}
 
 # rpc <host port> <method> <params as JSON>
 rpc() {
@@ -85,19 +110,26 @@ wait_for() {
 }
 
 start_compose() {
-    local devnet_dir=${DEVNET_DIR:-$SCRIPT_DIR/data}
+    local devnet_dir=$DEVNET_DIR
+    local user
+    user="$(id -u):$(id -g)"
     local generator_image=${GENESIS_GENERATOR_IMAGE:-ethpandaops/ethereum-genesis-generator:pq}
     local chain_id=${CHAIN_ID:-3151977}
     local net_prefix=${NET_PREFIX:-10.77.0}
     local validators_per_node=${VALIDATORS_PER_NODE:-64}
     local vrf_tree_depth=${VRF_TREE_DEPTH:-14}
     # Must cover everything below up to the last `dc up`, plus each validator client expanding
-    # its XMSS keys (about 0.6 CPU seconds per key). Not measured.
+    # its keys (about 1.1 CPU seconds per validator for the XMSS key and the VRF tree).
     local genesis_delay=${GENESIS_DELAY:-180}
+    # Values of config.yaml, e.g. LH_PQ_CONFIG_OVERRIDES="CORE_SIZE=192 ORBIT_SIZE=32".
+    local config_overrides=()
+    for config_override in ${LH_PQ_CONFIG_OVERRIDES:-}; do
+        config_overrides+=(--config-override "$config_override")
+    done
     local far_future=18446744073709551615
 
     require_tools docker curl jq openssl
-    require_image "$LH_IMAGE" "Build it with: docker build --build-arg FEATURES=spec-minimal -t $LH_IMAGE ."
+    require_image "$LH_IMAGE" "Build it with: $0 image"
     require_image "$GETH_IMAGE" "Pull it with: docker pull $GETH_IMAGE"
     require_image "$generator_image" "Pull it with: docker pull $generator_image"
 
@@ -109,7 +141,7 @@ start_compose() {
         || die "the validator client has no --insecure-interop-pq-signers flag (gap G1 in README.md)"
 
     if [ -e "$devnet_dir" ]; then
-        die "$devnet_dir exists. Stop the network and remove it first (files in it belong to root)."
+        die "$devnet_dir exists. Stop the network and remove it first."
     fi
     mkdir -p "$devnet_dir"/{testnet,jwt,generator}
     for node in 1 2 3 4; do
@@ -117,8 +149,9 @@ start_compose() {
     done
     openssl rand -hex 32 | tr -d '\n' > "$devnet_dir/jwt/jwtsecret"
 
-    cat > "$SCRIPT_DIR/.env" <<EOF
+    cat > "$devnet_dir/.env" <<EOF
 DEVNET_DIR=$devnet_dir
+DEVNET_USER=$user
 LH_IMAGE=$LH_IMAGE
 GETH_IMAGE=$GETH_IMAGE
 CHAIN_ID=$chain_id
@@ -149,6 +182,9 @@ EOF
         -e DEPLOY_EIP8282_CONTRACTS=stub \
         -v "$devnet_dir/generator:/data" \
         "$generator_image" el
+    # The generator writes as root.
+    docker run --rm --entrypoint chown -v "$devnet_dir/generator:/data" "$generator_image" \
+        -R "$user" /data
     cp "$devnet_dir/generator/metadata/genesis.json" "$devnet_dir/testnet/genesis.json"
 
     # 2. The beacon genesis state commits to the execution genesis block, so ask geth for it.
@@ -158,16 +194,17 @@ EOF
         > "$devnet_dir/testnet/el_genesis_block.json"
 
     # 3. Beacon genesis, config.yaml and the validator directories.
-    #    PLACEHOLDER (gap G2): `lcli pq-testnet` and its flags are a proposal, see README.md.
-    docker run --rm -v "$devnet_dir:/devnet" "$LH_IMAGE" lcli --spec minimal pq-testnet \
-        --output-dir /devnet/testnet \
+    docker run --rm --user "$user" -v "$devnet_dir:/devnet" "$LH_IMAGE" \
+        lcli --spec minimal pq-testnet \
+        --output-dir /devnet/testnet --force \
         --validators-dir /devnet \
         --node-count 4 \
         --validators-per-node "$validators_per_node" \
         --genesis-time "$genesis_time" \
         --execution-genesis-block /devnet/testnet/el_genesis_block.json \
         --deposit-chain-id "$chain_id" \
-        --vrf-tree-depth "$vrf_tree_depth"
+        --vrf-tree-depth "$vrf_tree_depth" \
+        "${config_overrides[@]}"
 
     # 4. Node 1 first: its ENR is the boot node of the others, read from the testnet directory.
     dc up -d bn-1
@@ -193,22 +230,23 @@ EOF
         echo "Started. Genesis in $(( genesis_time - now )) s."
     fi
     echo "Beacon APIs: http://127.0.0.1:{15052,25052,35052,45052}"
-    echo "Logs:        docker compose -f $SCRIPT_DIR/docker-compose.yaml logs -f bn-1 vc-1"
+    echo "Logs:        docker compose --env-file $devnet_dir/.env -f $SCRIPT_DIR/docker-compose.yaml logs -f bn-1 vc-1"
     echo "Stop:        $0 stop"
 }
 
 stop_compose() {
     require_tools docker
     dc down
-    echo "Stopped. The data directory is kept; its files belong to root."
+    echo "Stopped. The data directory $DEVNET_DIR is kept."
 }
 
 case "$MODE" in
+    image) build_image ;;
     compose) start_compose ;;
     kurtosis) start_kurtosis ;;
     stop) stop_compose ;;
     *)
-        echo "usage: $0 compose|kurtosis|stop"
+        echo "usage: $0 image|compose|stop|kurtosis"
         exit 1
         ;;
 esac

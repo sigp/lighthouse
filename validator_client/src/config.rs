@@ -108,7 +108,7 @@ pub struct Config {
     /// interop genesis state registers for the validator, so anyone who knows the BLS secret
     /// key, which for an interop validator is everyone, can sign for it.
     ///
-    /// No CLI flag sets this.
+    /// Set by `--insecure-interop-pq-signers`.
     pub insecure_interop_pq_signers: bool,
     /// The depth of the populated part of the VRF trees of `insecure_interop_pq_signers`. It
     /// must be the depth that the genesis state was built with, or the VRF roots differ from
@@ -304,6 +304,19 @@ impl Config {
             config.initialized_validators.web3_signer_keep_alive_timeout = Some(
                 Duration::from_millis(validator_client_config.web3_signer_keep_alive_timeout),
             );
+        }
+
+        if validator_client_config.insecure_interop_pq_signers {
+            config.insecure_interop_pq_signers = true;
+        }
+        if let Some(depth) = validator_client_config.interop_pq_vrf_tree_depth {
+            if depth > types::consts::pq::VRF_TREE_DEPTH {
+                return Err(format!(
+                    "--interop-pq-vrf-tree-depth must be at most {}",
+                    types::consts::pq::VRF_TREE_DEPTH
+                ));
+            }
+            config.interop_pq_vrf_tree_depth = depth;
         }
 
         if let Some(n) = validator_client_config.web3_signer_max_idle_connections {

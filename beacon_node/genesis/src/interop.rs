@@ -481,6 +481,67 @@ mod test {
         assert!(proposer < validator_count);
     }
 
+    /// A Pq genesis state that is read back from its SSZ encoding, as a node that starts from a
+    /// `genesis.ssz` reads it, is the state that was written.
+    #[test]
+    fn pq_interop_state_is_read_back_from_ssz() {
+        use types::Epoch;
+
+        let slots_per_epoch = TestEthSpec::slots_per_epoch();
+        let validator_count = 2 * slots_per_epoch as usize;
+        let mut spec = types::ForkName::Pq.make_genesis_spec(TestEthSpec::default_spec());
+        spec.core_size = slots_per_epoch;
+        spec.orbit_size = slots_per_epoch / 2;
+        let spec = &spec;
+        let keypairs = generate_deterministic_keypairs(validator_count);
+
+        let mut state = InteropGenesisBuilder::<TestEthSpec>::new()
+            .set_vrf_tree_depth(6)
+            .build_genesis_state(
+                &keypairs,
+                42,
+                Hash256::from_slice(DEFAULT_ETH1_BLOCK_HASH),
+                spec,
+            )
+            .expect("should build state");
+        let bytes = state.as_ssz_bytes();
+
+        let mut decoded =
+            BeaconState::<TestEthSpec>::from_ssz_bytes(&bytes, spec).expect("should decode");
+        assert!(decoded.as_pq().is_ok());
+        assert_eq!(decoded.as_ssz_bytes(), bytes);
+        assert_eq!(
+            decoded.update_tree_hash_cache().unwrap(),
+            state.update_tree_hash_cache().unwrap()
+        );
+        assert_eq!(
+            decoded.genesis_validators_root(),
+            state.genesis_validators_root()
+        );
+
+        // The caches that a node builds on the state it starts from.
+        state.build_caches(spec).unwrap();
+        decoded.build_caches(spec).unwrap();
+        for epoch in [0, 1].map(Epoch::new) {
+            assert_eq!(
+                decoded.get_attesting_set(epoch).unwrap(),
+                state.get_attesting_set(epoch).unwrap()
+            );
+            assert_eq!(
+                decoded.get_active_validator_indices(epoch, spec).unwrap(),
+                state.get_active_validator_indices(epoch, spec).unwrap()
+            );
+        }
+        assert_eq!(
+            decoded.get_validator_xmss_pubkey(0).unwrap(),
+            state.get_validator_xmss_pubkey(0).unwrap()
+        );
+        assert_eq!(
+            decoded.get_validator_vrf_root(0).unwrap(),
+            state.get_validator_vrf_root(0).unwrap()
+        );
+    }
+
     /// With more validators than `CORE_SIZE`, the genesis attesting sets have a core of that
     /// size and an orbit drawn from the others, and so do the sets of the epochs after.
     #[test]
