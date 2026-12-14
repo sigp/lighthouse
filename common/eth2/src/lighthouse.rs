@@ -148,8 +148,9 @@ pub struct ProcessHealth {
     pub pid_process_seconds_total: u64,
 }
 
-/// The justified effective balance of verified votes per block for the previous, current and next
-/// slot.
+/// The justified effective balance of the votes fork choice has queued, per block for the current
+/// and next slot. A slot drops out once fork choice ticks past it, about 500 ms before the slot ends
+/// on mainnet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttestationWeights {
     /// The justified total effective balance divided by slots per epoch, which spec thresholds such
@@ -163,7 +164,7 @@ pub struct AttestationWeights {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotAttestationWeight {
     pub slot: Slot,
-    /// Distinct validators counted for this slot.
+    /// Distinct validators counted for this slot, including any with no justified balance.
     #[serde(with = "serde_utils::quoted_u64")]
     pub voters: u64,
     pub weights: Vec<BlockAttestationWeight>,

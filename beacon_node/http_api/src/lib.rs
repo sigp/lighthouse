@@ -3144,7 +3144,8 @@ pub async fn serve<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 // P0 is served before attestations, so a read during the attestation burst
-                // isn't held up.
+                // isn't held up. Each call holds the fork choice read lock for a few
+                // milliseconds, so polling it in a tight loop delays attestation import.
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     chain
                         .attestation_weights()
