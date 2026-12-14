@@ -17,7 +17,7 @@ use tracing::error;
 
 /// Process-wide defaults for the global builder configuration, supplied by the CLI.
 ///
-/// These are never persisted and only apply when the corresponding file setting is omitted.
+/// These are never persisted. They fill a global file setting that still has its built-in default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     /// Fallback global minimum total payment in gwei.
@@ -31,7 +31,7 @@ pub struct Config {
 impl Config {
     pub fn validate(&self) -> Result<(), Error> {
         BuilderConfigFile {
-            builders: self.builders.clone(),
+            builders: self.builders.clone().unwrap_or_default(),
             ..Default::default()
         }
         .validate()
@@ -296,9 +296,9 @@ mod tests {
         file_builder.auth_data = Some(RequestAuthData::new(b"file-auth".to_vec()).unwrap());
         file_builder.builder_pubkeys = vec![Keypair::random().pk.compress()];
         let file = BuilderConfigFile {
-            min_bid: Some(5),
-            builder_boost_factor: Some(90),
-            builders: Some(vec![file_builder]),
+            min_bid: 5,
+            builder_boost_factor: 90,
+            builders: vec![file_builder],
             ..Default::default()
         };
         file.save(directory.path()).unwrap();
@@ -317,18 +317,12 @@ mod tests {
         assert_eq!(inherited.min_bid, 5);
         assert_eq!(inherited.builder_boost_factor, 90);
         assert_eq!(inherited.builders.len(), 1);
-        assert_eq!(
-            inherited.builders[0].url,
-            file.builders.as_ref().unwrap()[0].url
-        );
+        assert_eq!(inherited.builders[0].url, file.builders[0].url);
         assert_eq!(inherited.builders[0].max_execution_payment, 7);
-        assert_eq!(
-            inherited.builders[0].auth_data,
-            file.builders.as_ref().unwrap()[0].auth_data
-        );
+        assert_eq!(inherited.builders[0].auth_data, file.builders[0].auth_data);
         assert_eq!(
             inherited.builders[0].builder_pubkeys,
-            file.builders.as_ref().unwrap()[0].builder_pubkeys
+            file.builders[0].builder_pubkeys
         );
 
         let signed =
@@ -371,20 +365,14 @@ mod tests {
 
         let without_flags = BuilderStore::open_or_create(directory.path()).unwrap();
         let restored = without_flags.get_validator_config(&validator);
-        assert_eq!(restored.min_bid, file.min_bid.unwrap());
-        assert_eq!(
-            restored.builder_boost_factor,
-            file.builder_boost_factor.unwrap()
-        );
-        assert_eq!(
-            restored.builders[0].url,
-            file.builders.as_ref().unwrap()[0].url
-        );
+        assert_eq!(restored.min_bid, file.min_bid);
+        assert_eq!(restored.builder_boost_factor, file.builder_boost_factor);
+        assert_eq!(restored.builders[0].url, file.builders[0].url);
         assert_eq!(restored.builders[0].max_execution_payment, 7);
     }
 
     #[test]
-    fn cli_defaults_fill_only_omitted_file_globals() {
+    fn cli_defaults_fill_builtin_file_globals() {
         let validator = Keypair::random().pk.compress();
         let cli_config = Config {
             min_bid: Some(10),
@@ -394,12 +382,12 @@ mod tests {
 
         for (yaml, min_bid, builder_boost_factor, uses_cli_builders) in [
             ("{}", 10, 125, true),
-            ("min_bid: 0\n", 0, 125, true),
-            ("builder_boost_factor: 100\n", 10, 100, true),
-            ("min_bid: 0\nbuilder_boost_factor: 0\n", 0, 0, true),
+            ("min_bid: 0\n", 10, 125, true),
+            ("builder_boost_factor: 100\n", 10, 125, true),
+            ("min_bid: 0\nbuilder_boost_factor: 0\n", 10, 0, true),
             ("min_bid: 7\n", 7, 125, true),
             ("builder_boost_factor: 90\n", 10, 90, true),
-            ("builders: []\n", 10, 125, false),
+            ("builders: []\n", 10, 125, true),
             (
                 "builders:\n  - enabled: false\n    url: https://disabled-builder.example\n    max_execution_payment: 7\n",
                 10,
@@ -408,9 +396,9 @@ mod tests {
             ),
             (
                 "min_bid: 0\nbuilder_boost_factor: 100\nbuilders: []\n",
-                0,
-                100,
-                false,
+                10,
+                125,
+                true,
             ),
         ] {
             let directory = tempdir().unwrap();
@@ -449,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_defaults_are_not_persisted_when_file_globals_are_omitted() {
+    fn cli_defaults_are_not_persisted() {
         let directory = tempdir().unwrap();
         let validator = Keypair::random().pk.compress();
         let cli_config = Config {
@@ -475,9 +463,9 @@ mod tests {
             )
             .unwrap();
         let saved = BuilderConfigFile::open(directory.path()).unwrap();
-        assert!(saved.min_bid.is_none());
-        assert!(saved.builder_boost_factor.is_none());
-        assert!(saved.builders.is_none());
+        assert_eq!(saved.min_bid, 0);
+        assert_eq!(saved.builder_boost_factor, 100);
+        assert!(saved.builders.is_empty());
 
         let restarted =
             BuilderStore::open_or_create_with_config(directory.path(), cli_config).unwrap();
@@ -489,9 +477,9 @@ mod tests {
         assert_eq!(restarted.get_validator_config(&validator), inherited);
 
         let saved = BuilderConfigFile::open(directory.path()).unwrap();
-        assert!(saved.min_bid.is_none());
-        assert!(saved.builder_boost_factor.is_none());
-        assert!(saved.builders.is_none());
+        assert_eq!(saved.min_bid, 0);
+        assert_eq!(saved.builder_boost_factor, 100);
+        assert!(saved.builders.is_empty());
         let without_flags = BuilderStore::open_or_create(directory.path()).unwrap();
         let restored = without_flags.get_validator_config(&validator);
         assert_eq!(restored.min_bid, 0);
@@ -505,7 +493,7 @@ mod tests {
         let validator = Keypair::random().pk.compress();
         let url = "https://builder.example";
         BuilderConfigFile {
-            builders: Some(vec![global_builder(url, 7)]),
+            builders: vec![global_builder(url, 7)],
             ..Default::default()
         }
         .save(directory.path())
@@ -618,7 +606,7 @@ mod tests {
         builder.min_bid = Some(15);
         builder.builder_boost_factor = Some(150);
         let file = BuilderConfigFile {
-            builders: Some(vec![builder]),
+            builders: vec![builder],
             ..Default::default()
         };
         file.save(directory.path()).unwrap();
@@ -635,7 +623,7 @@ mod tests {
         let config = store.get_validator_config(&validator);
         assert_eq!(config.min_bid, 0);
         assert_eq!(config.builder_boost_factor, 0);
-        assert_eq!(config.builders, file.builders.unwrap());
+        assert_eq!(config.builders, file.builders);
     }
 
     #[test]

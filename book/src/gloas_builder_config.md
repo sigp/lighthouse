@@ -19,8 +19,8 @@ configuration in use. `POST` replaces the stored configuration. `DELETE` restore
 
 ## CLI parameters
 
-To supply defaults for settings omitted from the configuration file, pass the builder URLs and bid
-policy on the validator client command line:
+To supply builder URLs and a bid policy without editing the configuration file, pass them on the
+validator client command line:
 
 ```sh
 lighthouse vc \
@@ -35,20 +35,19 @@ without builder URLs. `--builder-max-execution-payment` requires `--builder-urls
 cap to each supplied URL, and defaults to `0`. Authentication data defaults to the hostname of each
 URL, and no builder public keys are pinned.
 
-Explicit settings in `builder_definitions.yml` take precedence over these CLI defaults. Each omitted
-global field uses its corresponding CLI value, then its built-in default if the flag is also omitted.
-`--builder-urls` is used only when the file's global `builders` field is omitted; the two lists are
-not combined. An explicit global `builders: []` disables direct builders for validators that inherit
-the global list. Explicit per-validator configurations and per-builder bid policies keep their
-existing precedence.
+A global value in `builder_definitions.yml` takes precedence over the CLI when it differs from the
+built-in default (`min_bid: 0`, `builder_boost_factor: 100`, or an empty `builders` list). Otherwise
+the CLI value is used, then the built-in default. `--builder-urls` replaces an empty global
+`builders` list; the two lists are not combined. A non-empty global list keeps its entries, including
+one that disables every builder. Per-validator configurations and per-builder bid policies keep their
+existing precedence. An empty per-validator `builders` list still disables direct builders for that
+validator.
 
-CLI defaults are never written to `builder_definitions.yml`, including when the keymanager API updates
-a validator. Omitted global fields remain omitted after these updates, so removing a CLI flag on
-restart restores the corresponding built-in default.
-
-Existing file values such as `min_bid: 0`, `builder_boost_factor: 100`, and `builders: []` are explicit
-settings, even when they match built-in defaults. Remove the corresponding YAML keys to use CLI
-defaults instead.
+CLI values are never written to `builder_definitions.yml`, including when the keymanager API updates
+a validator. Removing a CLI flag on restart restores the file value, or the built-in default when the
+file still has that default. Files created by an earlier Lighthouse release already contain
+`min_bid: 0`, `builder_boost_factor: 100`, and `builders: []`; those defaults do not block the CLI
+flags.
 
 These settings apply from Gloas without requiring `--builder-proposals`. Before Gloas, the existing
 `--builder-proposals` and `--builder-boost-factor` behavior is unchanged. Use the YAML file or
@@ -94,9 +93,9 @@ builders:
 
 | Field | Required | Default | Meaning |
 | ------- | ---------- | --------- | --------- |
-| `min_bid` | no | `0` | Minimum total payment, in gwei, for a p2p bid. A bid below the floor is ranked behind any floor-clearing candidate (including the local block) and only wins when nothing else is viable. Also the default `min_bid` for any builder that omits it. CLI can set it using --builder-min-bid as a fallback. |
-| `builder_boost_factor` | no | `100` | Percentage multiplier applied to p2p bids when comparing against the local block. Also the default for any builder that omits it. CLI can set it using --builder-boost-factor as a fallback. |
-| `builders` | no | `[]` | The list of builders to request bids from directly. An explicit empty list disables direct builders for validators that inherit it. CLI can set it using --builder-urls as a fallback.|
+| `min_bid` | no | `0` | Minimum total payment, in gwei, for a p2p bid. A bid below the floor is ranked behind any floor-clearing candidate (including the local block) and only wins when nothing else is viable. Also the default `min_bid` for any builder that omits it. `--builder-min-bid` applies when this is `0`. |
+| `builder_boost_factor` | no | `100` | Percentage multiplier applied to p2p bids when comparing against the local block. Also the default for any builder that omits it. `--builder-boost-factor` applies when this is `100`. |
+| `builders` | no | `[]` | The list of builders to request bids from directly. An empty list uses `--builder-urls` when that flag is set. |
 | `validator_configs` | no | `{}` | Builder settings for individual validators. Omitted fields use global values. An empty `builders` list uses no direct builders. |
 
 ### Per builder (each entry under `builders`)

@@ -193,21 +193,23 @@ impl ValidatorBuilderConfig {
 /// Holds the global bid-policy defaults plus the list of builders to request bids from directly. It
 /// resolves into the wire `BuilderConfig` at block-production time: the globals govern p2p bids and
 /// fill in any builder that omits `min_bid`/`builder_boost_factor`.
-/// Omitted globals inherit CLI defaults and remain omitted when the file is saved.
-#[derive(Clone, Default, Serialize, Deserialize)]
+///
+/// A global that still has its built-in default (`min_bid` 0, `builder_boost_factor` 100, or an
+/// empty `builders` list) is filled from the CLI. Any other file value wins, and CLI values are
+/// not written back to the file.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BuilderConfigFile {
     /// Global minimum total payment (gwei). Applies to p2p bids and is inherited by any builder that
     /// omits its own `min_bid`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_bid: Option<u64>,
+    #[serde(default)]
+    pub min_bid: u64,
     /// Global boost factor. Applies to p2p bids and is inherited by any builder that omits its own
     /// `builder_boost_factor`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builder_boost_factor: Option<u64>,
-    /// The builders to request bids from directly. An explicit empty list disables direct
-    /// builders; an omitted list inherits the CLI defaults.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builders: Option<Vec<BuilderDefinition>>,
+    #[serde(default = "default_builder_boost_factor")]
+    pub builder_boost_factor: u64,
+    /// The builders to request bids from directly.
+    #[serde(default)]
+    pub builders: Vec<BuilderDefinition>,
     /// Per-validator overrides. The key is the compressed validator public key in hex form.
     #[serde(
         default,
@@ -232,6 +234,17 @@ fn deserialize_validator_configs_and_standardize_pubkeys<'de, D: Deserializer<'d
         }
     }
     Ok(standardized)
+}
+
+impl Default for BuilderConfigFile {
+    fn default() -> Self {
+        Self {
+            min_bid: 0,
+            builder_boost_factor: default_builder_boost_factor(),
+            builders: Vec::new(),
+            validator_configs: BTreeMap::new(),
+        }
+    }
 }
 
 impl BuilderConfigFile {
@@ -279,17 +292,17 @@ impl BuilderConfigFile {
     }
 
     pub fn as_slice(&self) -> &[BuilderDefinition] {
-        self.builders.as_deref().unwrap_or_default()
+        &self.builders
     }
 
     pub fn push(&mut self, definition: BuilderDefinition) {
-        self.builders.get_or_insert_default().push(definition);
+        self.builders.push(definition);
     }
 
     pub fn validate(&self) -> Result<(), Error> {
         // The enabled builders must fit in a `BuilderConfig`'s bounded list, so
         // `BuilderStore::builder_config` cannot overflow when constructing it.
-        let enabled = self.as_slice().iter().filter(|d| d.enabled).count();
+        let enabled = self.builders.iter().filter(|d| d.enabled).count();
         if enabled > MAX_BUILDER_ENTRIES {
             return Err(Error::TooManyEnabledBuilders {
                 enabled,
@@ -299,7 +312,7 @@ impl BuilderConfigFile {
 
         let mut seen_auth_urls = HashSet::new();
 
-        for definition in self.as_slice() {
+        for definition in &self.builders {
             if !definition.enabled {
                 // ignore disabled builders
                 continue;
@@ -321,16 +334,22 @@ impl BuilderConfigFile {
         validator_pubkey: &PublicKeyBytes,
         cli_config: &Config,
     ) -> ResolvedBuilderConfig {
-        let global_min_bid = self.min_bid.or(cli_config.min_bid).unwrap_or_default();
-        let global_builder_boost_factor = self
-            .builder_boost_factor
-            .or(cli_config.builder_boost_factor)
-            .unwrap_or_else(default_builder_boost_factor);
-        let global_builders = self
-            .builders
-            .as_deref()
-            .or(cli_config.builders.as_deref())
-            .unwrap_or_default();
+        let global_min_bid = resolve_global_u64(self.min_bid, cli_config.min_bid, 0);
+        let global_builder_boost_factor = resolve_global_u64(
+            self.builder_boost_factor,
+            cli_config.builder_boost_factor,
+            default_builder_boost_factor(),
+        );
+        // An empty file list is the built-in default, including the list Lighthouse writes when it
+        // creates the file. A non-empty list is an explicit choice and hides `--builder-urls`.
+        let global_builders = if self.builders.is_empty() {
+            cli_config
+                .builders
+                .as_deref()
+                .unwrap_or(self.builders.as_slice())
+        } else {
+            self.builders.as_slice()
+        };
         let validator_config = self.validator_configs.get(&validator_pubkey.to_string());
         let validator_min_bid = validator_config.and_then(|config| config.min_bid);
         let validator_builder_boost_factor =
@@ -452,6 +471,15 @@ impl BuilderConfigFile {
     }
 }
 
+/// Prefer `file_value` when the operator changed it from `builtin`. Otherwise use the CLI flag.
+fn resolve_global_u64(file_value: u64, cli_value: Option<u64>, builtin: u64) -> u64 {
+    if file_value != builtin {
+        file_value
+    } else {
+        cli_value.unwrap_or(builtin)
+    }
+}
+
 fn validate_builder_definition(
     url: &BuilderUrl,
     auth_data: &Option<RequestAuthData>,
@@ -484,36 +512,13 @@ impl<'a> IntoIterator for &'a BuilderConfigFile {
     type IntoIter = std::slice::Iter<'a, BuilderDefinition>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
+        self.builders.iter()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn global_settings_preserve_omitted_and_explicit_defaults() {
-        let omitted: BuilderConfigFile = yaml_serde::from_str("{}").unwrap();
-        assert!(omitted.min_bid.is_none());
-        assert!(omitted.builder_boost_factor.is_none());
-        assert!(omitted.builders.is_none());
-        let yaml = yaml_serde::to_string(&omitted).unwrap();
-        for field in ["min_bid", "builder_boost_factor", "builders"] {
-            assert!(
-                !yaml.contains(field),
-                "unset `{field}` should be omitted:\n{yaml}"
-            );
-        }
-
-        let explicit: BuilderConfigFile =
-            yaml_serde::from_str("min_bid: 0\nbuilder_boost_factor: 100\nbuilders: []\n").unwrap();
-        let yaml = yaml_serde::to_string(&explicit).unwrap();
-        let decoded: BuilderConfigFile = yaml_serde::from_str(&yaml).unwrap();
-        assert_eq!(decoded.min_bid, Some(0));
-        assert_eq!(decoded.builder_boost_factor, Some(100));
-        assert!(decoded.builders.unwrap().is_empty());
-    }
 
     #[test]
     fn auth_data_round_trips_as_hex() {
