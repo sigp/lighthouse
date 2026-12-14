@@ -9,7 +9,8 @@ Working notes for the experimental `Pq` fork. Not for merging.
   state of that branch from before it was squashed, then re-synced to `fc4c91a` (2026-12-11)
   and from there to `db79612`. The branch moves fast (46 commits in those three days): check
   it again before the next piece of work (`git fetch origin pq-orbit` in
-  `target/pq-spec/consensus-specs`).
+  `target/pq-spec/consensus-specs`). Checked again on 2026-12-14 in the evening: its head is
+  still `db79612` (committed 2026-12-12).
 - **Base:** `unstable` at `b1a5f6cb` ("Remove FOCIL (#10751)"), since 2026-12-14. The stack was
   written on the head of that PR (`a596f52f`) before it merged.
 - **Scope decisions:** PQ starts at genesis only (no live Heze→PQ transition). Heze stays an
@@ -42,7 +43,8 @@ The re-sync to `pq-orbit` is split into four tasks (`CHANGES.md` section 9):
 4. **Validator client, genesis tooling, simulation: started** (`lkuyuzyo`, `pqzvwvxk`). The
    validator client finds its validators and their duties again, signs at the leaves of a
    leaf counter, and `pq-sim` passes, with an orbit. The decisions of section F were made on
-   2026-12-14; what is left is under "Resume here", B.
+   2026-12-14; what is left is under "Resume here", B. A 4-node devnet with geth runs and
+   finalizes (section D).
 
 A PQ beacon chain starts, finalizes, slashes, backfills and restarts again, and a simulated
 PQ network of beacon nodes and validator clients runs to finality. What passes on
@@ -78,11 +80,9 @@ And of the tests:
   `make lint-spec-minimal`, `cargo sort --workspace --check` (the last three before
   `lkuyuzyo`, `make lint` after it too).
 
-- `make test-release` (2026-12-14, at `lkuyuzyo`): 1,902 of 1,924 tests passed. The 5 that
-  failed are `web3signer_tests`, which could not download the Web3Signer release from GitHub
-  (DNS error, connection timed out), and the run stopped there with 17 tests of that crate
-  not run. They need a rerun with network access: `cargo nextest run --release -p
-  web3signer_tests`.
+- `make test-release` (2026-12-14 in the evening, with the leaf counter guard and the duty
+  fix): all 1,928 tests passed, `web3signer_tests` included, which could not download
+  Web3Signer in the run at `lkuyuzyo`.
 
 Not run: the beacon-node suites of the other forks (`beacon_chain`, `http_api`, `network`
 beyond the tests named above, `fork_choice` is run), `basic-sim`.
@@ -131,6 +131,11 @@ the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 | `vzprtqzt` | Notes of 2026-12-14 (the notes change that was at the top then) |
 | `pqzvwvxk` | Re-sync task 4, second part: a leaf counter in place of the leaf schedule (`SlashingDatabase::next_xmss_leaf`, `sign_pq` without a leaf, `types::pq::leaf_schedule` deleted, `BeaconChainHarness::sign_xmss`); interop keys over leaves `0..=2^15 - 1` (`genesis::INTEROP_XMSS_LEAVES`) |
 | `knkkrron` | Notes of 2026-12-14 after the leaf counter (the notes change that was at the top then) |
+| `lnyxsrxv` | Local devnet: `lcli pq-testnet`, the validator client flags for the interop signer, a test that reads a Pq genesis state back from SSZ, the compose files and script of `pq-notes/devnet` as they were run, with their README |
+| `muxmnmzz` | A key signs only once its leaf counter is started: `SlashingDatabase::{start_xmss_leaf_counter, has_xmss_leaf_counter}`, `LighthouseValidatorStore::start_pq_leaf_counters`, `--xmss-leaf-counter-start` |
+| `tpyqzxlm` | The validator client drops the attester duties that a re-org takes away (`duties_service::remove_stale_attester_duties`): found by the soak run |
+| `wlmktsvr` | Local devnet: node 5 in the profile `late`, `start_pq_devnet.sh late` and `watch`, `VC_EXTRA_FLAGS`, the soak run in the README |
+| `stlppowz` | Notes of 2026-12-14 after the devnet runs and the soak (the notes change at the top) |
 
 ## Resume here
 
@@ -183,11 +188,24 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
       for the registration. `types::pq::leaf_schedule` is deleted. Detail and the change in
       behaviour for messages that cannot be slashed: `HANDOVER.md`, "After the second part
       of task 4".
-- [ ] The counter is as good as the database: a lost database or an older copy of it hands
-      out leaves that the key already signed at, and nothing in the protocol notices. Not
-      done: refusing to start when a key that is known to have signed has no rows, a way to
-      set a counter by hand, the counter in the interchange format (an export of a validator
-      with leaves is still refused), pruning of `signed_leaves` (one row per signature).
+- [x] A key signs only once its leaf counter is started
+      (`SlashingDatabase::{start_xmss_leaf_counter, has_xmss_leaf_counter}`, table
+      `xmss_leaf_counters`; `NotSafe::XmssLeafCounterNotStarted`). At startup
+      `LighthouseValidatorStore::start_pq_leaf_counters` starts the counters of the keys
+      without one from their first leaf, but only if the Pq fork has not begun. After that a
+      key that the database has no record of does not sign (one CRIT line at startup, one for
+      each refused message) until `--xmss-leaf-counter-start <LEAF>` states where its counter
+      starts. The flag also raises counters, never lowers them: it is the way to set a
+      counter by hand. A key with rows in `signed_leaves` counts as started, so databases of
+      before need nothing.
+- [ ] What the guard does not catch: an older copy of the database (it has a record of the
+      key, at a lower leaf), and a database created before the fork begins for keys that
+      signed on another machine. The first needs the chain as a witness (the leaf of the last
+      signature of a key that a block holds), which is not built.
+- [ ] `--xmss-leaf-counter-start` is one value for every key of the client. A value per key
+      (in the validator definition) is not built.
+- [ ] Not done: the counter in the interchange format (an export of a validator with leaves
+      is still refused), pruning of `signed_leaves` (one row per signature).
 - [ ] `signed_leaves` of a database from before the re-sync (32-byte key check) is still not
       migrated; the counter itself needed no migration.
 - [x] Key ranges, for now: interop keys keep 2^15 leaves, `0..=2^15 - 1`, while interop is
@@ -204,7 +222,7 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
       key: check the ERC-8517 derivation and the interop seeds against it.
 - [ ] `beacon_committee_subscriptions` changes nothing at PQ (one subnet); the validator
       client still sends it.
-- [ ] The devnet gaps of section D.
+- [x] The devnet gaps of section D that the compose route needs.
 
 ### C. Then: checks and release tests
 
@@ -217,8 +235,14 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
       (9), `pq_validator_endpoints`, and `simulator pq-sim` (64 blocks in 64 slots, votes of
       284 of 283 attesters, finalized epoch 6 at slot 64, no ERROR or CRIT line). Not run
       again: `make lint-full`, `make lint-spec-minimal`, `make test-release`.
-- [x] `make test-release`: 1,902 passed; `web3signer_tests` could not download Web3Signer
-      and need a rerun (see "Where things stand"). `simulator pq-sim` passes.
+- [x] With the leaf counter guard and the duty fix (2026-12-14 in the evening, next to the
+      soak): `cargo check --workspace --all-targets` in debug and release, the `spec-minimal`
+      release targets, `make lint`, `make lint-full`, `make lint-spec-minimal`, `make
+      test-release` (1,928 passed), the two crate sets of "Where things stand" (816 without
+      `genesis`, and 184 with it), `store_tests::pq_*` (9), the validator client CLI tests
+      (79), and after the soak `simulator pq-sim` (64 blocks in 64 slots, votes of 284 of
+      283 attesters, no ERROR or CRIT line; both validator clients started the leaf counters
+      of their 20 keys before genesis).
 - [ ] One `basic-sim` run as a regression.
 - [ ] Full suites of the other forks have never been run on this stack: only targeted Gloas
       regressions, the whole `fork_choice` crate and one `basic-sim` run (which logged 5 ERROR
@@ -226,27 +250,41 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
 
 ### D. 4-node local devnet
 
-Facts, plan, gap list and untested files: `pq-notes/devnet/README.md`. Summary:
+**It runs** (2026-12-14, change `lnyxsrxv`): `pq-notes/devnet/start_pq_devnet.sh compose` starts
+4 x (geth + beacon node + validator client) with docker compose, from a genesis that
+`lcli pq-testnet` builds, and the network finalizes with stock `ethereum/client-go:stable`.
+Runs, results, commands and health checks: `pq-notes/devnet/README.md` (status at the top,
+gap states in section 5, commands in section 6).
 
-- ethpandaops pq-devnet-2 (`ethpandaops/pq-devnets`): stock `ethereum/client-go:stable`,
-  `ethereum-genesis-generator:pq`, mainnet preset, keys from a mnemonic (ERC-8517), Kurtosis
-  branch `pq` of `ethereum-package`. That generator builds a state this tree cannot read.
-- Recommended: build the genesis with Lighthouse itself (interop keys), run 4 × (geth + beacon
-  node + validator client) with docker compose (`pq-notes/devnet/docker-compose.yaml`), use
-  the generator only for the execution genesis. The local `ethereum-package` checkout stops
-  at Fulu and cannot run it.
-- [ ] G1: CLI flags for `insecure_interop_pq_signers` and its VRF tree depth (config only
-      today), with `make cli-local`.
-- [ ] G2: `lcli pq-testnet`: write `config.yaml`, `genesis.ssz`, the deposit contract block
-      and per-node validator directories from the execution genesis block (about 300 lines).
-- [ ] G3: starting from an external PQ `genesis.ssz` is untested.
-- [ ] G4: Heze must be at epoch 0 next to PQ to build the genesis (`upgrade_to_pq` takes a
-      Heze state), unlike the ethpandaops config (Heze never).
-- [ ] G5: the Docker image lacks `lcli`; check the builder's Rust version against leanVM.
-- [ ] G6: a real execution client has never run against this tree (it sends a third
-      `custodyColumns` parameter with `engine_forkchoiceUpdatedV4`; `lcli mock-el` is a
-      fallback).
-- The config files name `MAX_ACTIVE_VALIDATORS`, which is now `CORE_SIZE` / `ORBIT_SIZE`.
+- Two runs of 42 slots (minimal preset, 6 s slots): 64 validators all in the core, and 256
+  validators with `CORE_SIZE=192 ORBIT_SIZE=32`. Both: justified epoch 4 and finalized epoch 3
+  on all four nodes, no missed slot, every payload built on, the votes of the whole attesting
+  set in the blocks, no WARN, ERROR or CRIT line after genesis.
+- [x] G1: `--insecure-interop-pq-signers`, `--interop-pq-vrf-tree-depth` (validator client).
+- [x] G2: `lcli pq-testnet` writes `config.yaml`, `genesis.ssz`, the deposit contract block
+      and per-node validator directories; `--config-override KEY=VALUE`.
+- [x] G3: a node starts from the written `genesis.ssz`; a test reads a Pq genesis state back
+      from its encoding.
+- [x] G4, for a Lighthouse-only network: Heze at epoch 0 next to Pq on the consensus side,
+      no Bogota in the execution genesis. Open for interop with a config that has Heze never.
+- [ ] G5: the image is built from the binaries of the host (`Dockerfile.host-binaries`). The
+      root `Dockerfile` with `spec-minimal` and `lcli` has not been tried (builder Rust
+      version against leanVM).
+- [x] G6, for what a devnet does: geth takes the engine calls of this tree. Not exercised:
+      deposits and execution requests, blobs, a re-org deeper than a block, checkpoint sync,
+      a restart of geth.
+- [x] A soak of two hours (1,200 slots, 256 validators with an orbit) with a restart of a
+      validator client and of a beacon node, a node down for 3 epochs, a node that syncs from
+      genesis, and a validator client that lost its database: 140 of 150 epochs full, the
+      others are the disruptions, finality throughout. README, "The soak run".
+- [x] Found by the soak and fixed: the validator client kept the attester duty of a validator
+      that a re-org took out of the attesting set, and signed for a committee it was not in
+      (`duties_service::remove_stale_attester_duties`). Not seen at work on a network yet.
+- [ ] Longer than that: an interop key signs 32,767 messages, which is about 12 days at the
+      rate of the soak (at most 1.5 leaves an epoch), and its VRF tree of depth 14 covers
+      16,384 slots, 27 hours of 6 s slots: the VRF tree ends a devnet first.
+- [ ] The Kurtosis route (`network_params_pq.yaml`, gaps K1 to K4) is untested.
+- [ ] Interop with another client needs the keystore path and a shared key range (section F).
 
 ### E. Carried over from before the re-sync
 
@@ -339,7 +377,14 @@ side). `light_client`, `genesis` and `random` have no PQ vectors at this commit.
   on the local Gloas vectors, which look older than the code (two of the four runners above).
 - `kurtosis enclave ls` starts the Kurtosis engine if none is running.
 - The `target` directory holds two release builds of most of the client and is large (over
-  50 GB); `target/pq-spec/` holds the spec checkout used for the vectors.
+  50 GB); `target/pq-spec/` held the spec checkout used for the vectors. **`target` was
+  removed on 2026-12-14**, and `target/pq-spec/` with it: the spec checkout, the generated
+  output and the logs are gone (the vectors installed under `testing/ef_tests` and the
+  copies of `gen.sh`, `regen.sh` and `install.sh` in `pq-notes/spec-resync/` are not).
+  The checkout is back (`git clone --filter=blob:none --branch pq-orbit --single-branch`
+  into `target/pq-spec/consensus-specs`); its Python environment for generating vectors is
+  not, set it up as `VECTORS.md` says before the next regeneration.
+  `target/pq-devnet/data` is the data directory of the local devnet.
 
 ## Appendix: where `PqNotImplemented` lives
 
