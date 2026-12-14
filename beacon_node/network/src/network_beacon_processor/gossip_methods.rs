@@ -2959,6 +2959,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     "attn_comm_index_invalid",
                 );
             }
+            AttnError::GloasAggregateForPreGloasSlot { slot } => {
+                debug!(
+                    %peer_id,
+                    block = ?beacon_block_root,
+                    ?attestation_type,
+                    %slot,
+                    "Gloas aggregate for pre-Gloas slot"
+                );
+                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
+            }
             AttnError::UnknownHeadBlock { beacon_block_root } => {
                 trace!(
                     %peer_id,

@@ -167,6 +167,13 @@ pub enum Error {
     ///
     /// The peer has sent an invalid message.
     CommitteeIndexInvalid,
+    /// A Gloas aggregate was received for a pre-Gloas slot.
+    ///
+    /// ## Peer scoring
+    ///
+    /// Honest peers may publish these on the Gloas topic around the fork, so they are ignored
+    /// without penalty.
+    GloasAggregateForPreGloasSlot { slot: Slot },
     /// The `attestation.data.beacon_block_root` block is unknown.
     ///
     /// ## Peer scoring
@@ -577,6 +584,13 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
         let fork_name = chain
             .spec
             .fork_name_at_slot::<T::EthSpec>(attestation.data().slot);
+
+        // A Gloas aggregate cannot be included in a pre-Gloas block.
+        if matches!(attestation, AttestationRef::Gloas(_)) && !fork_name.gloas_enabled() {
+            return Err(Error::GloasAggregateForPreGloasSlot {
+                slot: attestation.data().slot,
+            });
+        }
 
         // [New in Electra:EIP7549]
         verify_committee_index(attestation, fork_name)?;
