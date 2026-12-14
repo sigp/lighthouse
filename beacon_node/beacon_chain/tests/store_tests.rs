@@ -4590,7 +4590,7 @@ fn build_checkpoint_synced_chain(
     let beacon_chain =
         BeaconChainBuilder::<DiskHarnessType<E>>::new(MinimalEthSpec, get_kzg(&spec))
             .chain_config(ChainConfig {
-                verify_envelope_payload_hash_in_backfill: false,
+                verify_envelope_payload_hash_on_cl: false,
                 ..ChainConfig::default()
             })
             .store(store)
@@ -4698,7 +4698,10 @@ async fn checkpoint_sync_unaligned_anchor_empty_child_imports() {
         genesis_state,
     );
 
-    blocks.insert(0, RangeSyncBlock::new_gloas(wss_block, None).unwrap());
+    blocks.insert(
+        0,
+        RangeSyncBlock::new_gloas(wss_block.canonical_root(), wss_block, None).unwrap(),
+    );
     let rest = blocks.split_off(2);
     beacon_chain
         .process_chain_segment(blocks, NotifyExecutionLayer::Yes)
