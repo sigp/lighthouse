@@ -28,6 +28,13 @@ Options:
           network. Multiaddr is also supported.
       --builder <builder>
           The URL of a service compatible with the MEV-boost API.
+      --builder-bid-timeout <MILLISECONDS>
+          After the Gloas fork, the longest wait (in milliseconds) for a bid
+          request to a builder. It is also sent to the builder in the
+          X-Timeout-Ms header. Every bid request ends by the bid deadline, 1667
+          basis points of the slot (2000 ms of a 12 s slot), so a request that
+          starts late waits less. The value cannot exceed the bid deadline.
+          [default: 1000]
       --builder-disable-ssz
           Disables sending requests using SSZ over the builder API. pre-Gloas,
           this applies to the --builder URL. post-Gloas, this applies to the

@@ -79,6 +79,11 @@ pub fn run(matches: &ArgMatches) -> Result<(), String> {
     let node_count: Option<usize> = clap_utils::parse_optional(matches, "node-count")?;
     let mnemonic_phrase: String = clap_utils::parse_required(matches, "mnemonic-phrase")?;
     if let Some(node_count) = node_count {
+        if node_count == 0 || validator_count < node_count {
+            return Err(format!(
+                "--node-count must be between 1 and --count ({validator_count}), got {node_count}"
+            ));
+        }
         let validators_per_node = validator_count / node_count;
         let validator_range = (0..validator_count).collect::<Vec<_>>();
         let indices_range = validator_range
