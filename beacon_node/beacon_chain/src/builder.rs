@@ -9,7 +9,6 @@ use crate::custody_context::NodeCustodyType;
 use crate::data_availability_checker::DataAvailabilityChecker;
 use crate::fork_choice_signal::ForkChoiceSignalTx;
 use crate::graffiti_calculator::{GraffitiCalculator, GraffitiOrigin};
-use crate::inclusion_list_store::InclusionListStore;
 use crate::kzg_utils::{build_data_column_sidecars_fulu, build_data_column_sidecars_gloas};
 use crate::light_client_server_cache::LightClientServerCache;
 use crate::migrate::{BackgroundMigrator, MigratorConfig};
@@ -938,32 +937,6 @@ where
         let enable_partial_columns = self.chain_config.enable_partial_columns;
         let disable_get_blobs = self.chain_config.disable_get_blobs;
 
-        // Calculate the weak subjectivity point in which to backfill blocks to.
-        let genesis_backfill_slot = if self.chain_config.genesis_backfill {
-            Slot::new(0)
-        } else {
-            let backfill_epoch_range = if cfg!(feature = "test_backfill") {
-                3
-            } else {
-                self.spec.min_validator_withdrawability_delay.as_u64()
-                    + self.spec.churn_limit_quotient / 2
-            };
-
-            match slot_clock.now() {
-                Some(current_slot) => {
-                    let genesis_backfill_epoch = current_slot
-                        .epoch(E::slots_per_epoch())
-                        .saturating_sub(backfill_epoch_range);
-                    genesis_backfill_epoch.start_slot(E::slots_per_epoch())
-                }
-                None => {
-                    // The slot clock cannot derive the current slot. We therefore assume we are
-                    // at or prior to genesis and backfill should sync all the way to genesis.
-                    Slot::new(0)
-                }
-            }
-        };
-
         // Load the persisted custody context from the db and initialize
         // the context for this run
         let (custody_context, cgc_changed_opt) = if let Some(custody) =
@@ -1036,7 +1009,6 @@ where
             observed_execution_proofs: <_>::default(),
             observed_execution_payloads: <_>::default(),
             pending_payload_envelopes: <_>::default(),
-            inclusion_list_store: RwLock::new(InclusionListStore::new(&self.spec)),
             observed_voluntary_exits: <_>::default(),
             observed_proposer_slashings: <_>::default(),
             observed_attester_slashings: <_>::default(),
@@ -1074,7 +1046,6 @@ where
             ),
             slasher: self.slasher.clone(),
             validator_monitor: RwLock::new(validator_monitor),
-            genesis_backfill_slot,
             custody_context: custody_context.clone(),
             data_availability_checker: Arc::new(
                 DataAvailabilityChecker::new(
