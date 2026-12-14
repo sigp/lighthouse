@@ -1534,6 +1534,23 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("builder-bid-timeout")
+                .long("builder-bid-timeout")
+                .value_name("MILLISECONDS")
+                .help("After the Gloas fork, the longest wait (in milliseconds) for a bid request \
+                       to a builder. It is also sent to the builder in the X-Timeout-Ms header. \
+                       Every bid request ends by the bid deadline, 1667 basis points of the slot \
+                       (2000 ms of a 12 s slot), so a request that starts late waits less. The \
+                       value cannot exceed the bid deadline. [default: 1000]")
+                .value_parser(|timeout: &str| match timeout.parse::<u64>() {
+                    Ok(0) => Err("builder-bid-timeout must be greater than 0"),
+                    Ok(_) => Ok(timeout.to_string()),
+                    Err(_) => Err("builder-bid-timeout must be a number"),
+                })
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("builder-user-agent")
                 .long("builder-user-agent")
                 .value_name("STRING")
