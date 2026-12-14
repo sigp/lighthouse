@@ -10,7 +10,7 @@
 //!    GossipVerifiedPayloadBid -------> Insert into GossipVerifiedPayloadBidCache
 //! ```
 
-use types::{BeaconStateError, ExecutionBlockHash, Hash256, InconsistentFork, Slot};
+use types::{BeaconStateError, ExecutionBlockHash, Hash256, Slot};
 
 pub mod direct_verified_bid;
 pub mod gossip_verified_bid;
@@ -44,8 +44,14 @@ pub enum PayloadBidError {
     InvalidParentBlockRoot { bid: Hash256, expected: Hash256 },
     /// The signature is invalid.
     BadSignature,
-    /// A bid for this builder at this slot has already been seen.
-    BuilderAlreadySeen { builder_index: u64, slot: Slot },
+    /// The builder has reached its bid limit for this slot and parent.
+    BuilderBidLimitReached {
+        builder_index: u64,
+        slot: Slot,
+        limit: u64,
+    },
+    /// The bid arrived before the payload attestation deadline of the previous slot.
+    BeforePayloadAttestationDue { bid_slot: Slot },
     /// Builder is not valid/active for the given epoch
     InvalidBuilder { builder_index: u64 },
     /// The bid was signed by a builder not in the requesting entry's `builder_pubkeys` (the
@@ -94,8 +100,6 @@ pub enum PayloadBidError {
     InvalidPrevRandao { slot: Slot },
     /// Some Beacon State error
     BeaconStateError(BeaconStateError),
-    /// The bid's variant does not match the fork at its slot.
-    InconsistentFork(InconsistentFork),
     /// Internal error
     InternalError(String),
 }

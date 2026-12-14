@@ -1,8 +1,3 @@
-// Temporary workaround for `NetworkBehaviour` generating unreachable calls now that
-// Rust 1.100 aliases `Infallible` to `!`. Module scope covers the generated implementation.
-// See https://github.com/libp2p/rust-libp2p/issues/6600.
-#![allow(unreachable_code)]
-
 use self::gossip_cache::GossipCache;
 use crate::Eth2Enr;
 use crate::config::{GossipsubConfigParams, NetworkLoad, gossipsub_config};
@@ -843,7 +838,7 @@ impl<E: EthSpec> Network<E> {
     /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
     pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
         for message in messages {
-            for topic in message.topics(GossipEncoding::default(), self.enr_fork_id.fork_digest) {
+            for topic in message.topics(GossipEncoding::default(), &self.fork_context) {
                 let message_data = message.encode(GossipEncoding::default());
                 if let Err(e) = self
                     .gossipsub_mut()
