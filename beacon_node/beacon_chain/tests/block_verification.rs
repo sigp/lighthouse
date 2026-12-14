@@ -2099,7 +2099,7 @@ async fn gloas_gossip_rejects_bid_not_building_on_parent(gloas_fork_epoch: Epoch
     let bad_hash = ExecutionBlockHash::repeat_byte(0xde);
     invalid_block
         .body_mut()
-        .signed_execution_payload_bid_gloas_mut()
+        .signed_execution_payload_bid_mut()
         .unwrap()
         .message
         .parent_block_hash = bad_hash;
