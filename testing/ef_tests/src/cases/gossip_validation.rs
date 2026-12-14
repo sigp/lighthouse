@@ -1500,6 +1500,14 @@ impl<E: EthSpec> GossipValidation<E> {
             "accepts_first_slot_when_epoch_window_closes",
             "accepts_last_slot_when_epoch_window_closes",
         ];
+        const SPEC_ANCHOR_VOTE_CASES: &[&str] = &[
+            // Pq only. The vote is for the anchor block that the pyspec builds for a state
+            // advanced without blocks. The harness anchors such a state on a block of its own
+            // (`synthetic_anchor`), with another root, so the vote is for a block it does not
+            // know and is ignored. What the vector is for is covered by the beacon chain test
+            // `pq_attestation_two_epochs_after_the_head_block_is_verified`.
+            "gossip_beacon_attestation__valid_two_epochs_after_head_state",
+        ];
         const IGNORED_EXECUTION_PAYLOAD_ENVELOPE_CASES: &[&str] = &[
             // Lighthouse does not retain consensus-invalid blocks, so the harness cannot construct
             // the known-invalid block status required by this vector.
@@ -1558,6 +1566,8 @@ impl<E: EthSpec> GossipValidation<E> {
                     || UNSUPPORTED_TIMING_BOUNDARY_CASES
                         .iter()
                         .any(|suffix| case_name.ends_with(suffix))
+                    || (self.path.to_string_lossy().contains("/pq/")
+                        && SPEC_ANCHOR_VOTE_CASES.contains(&case_name))
             }
             Topic::ExecutionPayload => {
                 IGNORED_EXECUTION_PAYLOAD_ENVELOPE_CASES.contains(&case_name)

@@ -3644,6 +3644,173 @@ async fn pq_attester_slashings_share_the_signature_limit_with_attestations() {
     }
 }
 
+/// The attestations of a Pq block carry at most `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK`
+/// signatures of orbit validators. Block production includes the attestations of the core in
+/// full and leaves those of the orbit that are over the limit for later blocks, and a block
+/// with more of them is invalid.
+#[tokio::test]
+async fn pq_blocks_limit_the_attestation_signatures_of_the_orbit() {
+    use state_processing::per_block_processing::pq::{
+        get_attestation_signature_count, get_orbit_attestation_signature_count,
+    };
+    use state_processing::{
+        BlockProcessingError, BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot,
+        per_block_processing,
+    };
+
+    // Half of the validators are in the orbit, two for a slot on average, of which a block
+    // takes one.
+    const ORBIT_SIZE: usize = LOW_VALIDATOR_COUNT / 2;
+    const MAX_ORBIT_SIGNATURES: usize = 1;
+
+    let db_path = tempdir().unwrap();
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.core_size = (LOW_VALIDATOR_COUNT - ORBIT_SIZE) as u64;
+    spec.orbit_size = ORBIT_SIZE as u64;
+    spec.max_orbit_attestation_signatures_per_block = MAX_ORBIT_SIGNATURES as u64;
+    let harness = get_pq_harness_with_spec(&db_path, spec.clone());
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    // The slots of the first epoch after the genesis slot.
+    let last_slot = Slot::new(E::slots_per_epoch() - 1);
+    let mut state = harness.get_current_state();
+    let mut core_attesters_of_previous_slot = 0;
+    let mut pending_orbit_attestations = 0;
+    let mut orbit_attestations_waited = false;
+    let mut block_with_orbit_signature = None;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        let (block_root, block_contents, mut post_state) = harness
+            .add_block_at_slot(slot, state.clone())
+            .await
+            .unwrap();
+        let block = block_contents.0;
+        let body = block.message().body();
+
+        // The block carries the attestations of the core of the previous slot, and one of
+        // those of the orbit that wait.
+        let mut pre_state = state.clone();
+        complete_state_advance(&mut pre_state, None, slot, None, &spec).unwrap();
+        let orbit_signatures = get_orbit_attestation_signature_count(
+            &pre_state,
+            body,
+            &mut ConsensusContext::new(slot),
+        )
+        .unwrap();
+        assert_eq!(
+            orbit_signatures,
+            pending_orbit_attestations.min(MAX_ORBIT_SIGNATURES),
+            "slot {slot}"
+        );
+        assert_eq!(
+            get_attestation_signature_count(body).unwrap(),
+            core_attesters_of_previous_slot + orbit_signatures,
+            "slot {slot}"
+        );
+        pending_orbit_attestations -= orbit_signatures;
+        orbit_attestations_waited |= pending_orbit_attestations > 0;
+        if orbit_signatures > 0 {
+            block_with_orbit_signature = Some((pre_state, block.clone()));
+        }
+
+        // The committee of the slot attests to the block.
+        let attesting_set = post_state.get_attesting_set(Epoch::new(0)).unwrap().clone();
+        let attesters = post_state
+            .get_beacon_committees_at_slot(slot)
+            .unwrap()
+            .iter()
+            .flat_map(|beacon_committee| beacon_committee.committee.to_vec())
+            .collect::<Vec<_>>();
+        let orbit_attesters = attesters
+            .iter()
+            .filter(|validator_index| attesting_set.is_orbit(**validator_index as u64))
+            .count();
+        core_attesters_of_previous_slot = attesters.len() - orbit_attesters;
+        pending_orbit_attestations += orbit_attesters;
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+
+        state = post_state;
+    }
+    assert!(
+        orbit_attestations_waited,
+        "the limit should have left attestations of the orbit for later blocks"
+    );
+
+    // With a lower limit, a block that the chain imported is invalid.
+    let (mut pre_state, block) = block_with_orbit_signature.unwrap();
+    let mut strict_spec = spec.clone();
+    strict_spec.max_orbit_attestation_signatures_per_block = 0;
+    assert!(matches!(
+        per_block_processing(
+            &mut pre_state,
+            &block,
+            BlockSignatureStrategy::NoVerification,
+            VerifyBlockRoot::True,
+            &mut ConsensusContext::new(block.slot()),
+            &strict_spec,
+        ),
+        Err(BlockProcessingError::OrbitAttestationSignaturesLimitExceeded { count, max })
+            if count == MAX_ORBIT_SIGNATURES && max == 0
+    ));
+}
+
+/// An attestation whose target epoch is two epochs after that of the head block is valid on
+/// gossip: its committee is that of the state of the head block processed to the target epoch.
+/// This is what the spec vector `gossip_beacon_attestation__valid_two_epochs_after_head_state`
+/// is for, which the gossip runner of the spec tests cannot build.
+#[tokio::test]
+async fn pq_attestation_two_epochs_after_the_head_block_is_verified() {
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    // A block in the first epoch, then none until the first slot of the epoch after the next.
+    let state = harness.get_current_state();
+    let (block_root, _, post_state) = harness
+        .add_block_at_slot(Slot::new(1), state)
+        .await
+        .unwrap();
+    let target_epoch = Epoch::new(2);
+    let attestation_slot = target_epoch.start_slot(E::slots_per_epoch());
+    harness.set_current_slot(attestation_slot);
+    assert_eq!(
+        harness.chain.canonical_head.cached_head().head_slot(),
+        Slot::new(1)
+    );
+
+    let mut attestation_state = post_state;
+    complete_state_advance(&mut attestation_state, None, attestation_slot, None, &spec).unwrap();
+    attestation_state.build_caches(&spec).unwrap();
+    let state_root = attestation_state.canonical_root().unwrap();
+    let attestations = harness.make_single_attestations_pq(
+        &all_validators,
+        &attestation_state,
+        state_root,
+        block_root,
+        attestation_slot,
+    );
+    assert!(!attestations.is_empty());
+    for (attestation, subnet_id) in &attestations {
+        assert_eq!(attestation.data.slot, attestation_slot);
+        assert_eq!(attestation.data.target.epoch, target_epoch);
+        assert_eq!(
+            attestation.data.beacon_block_root,
+            Hash256::from(block_root)
+        );
+        harness
+            .chain
+            .verify_single_attestation_pq_for_gossip(attestation, Some(*subnet_id))
+            .expect("an attestation two epochs after the head block should be valid");
+    }
+}
+
 /// Asserts that the reward of the Pq `block`, as the beacon chain computes it, is what its
 /// proposer earned for what the block includes, and returns it.
 ///

@@ -3,14 +3,14 @@
 Working notes for the experimental `Pq` fork. Not for merging.
 
 - **Spec:** `ethereum/consensus-specs` branch `pq-orbit`, commit
-  `db79612ac83480ac57630f7dd2828418689a12c7` (its head on 2026-12-14), `specs/_features/pq`:
-  XMSS signatures, no aggregation, a capped attesting set made of a "core" and an "orbit".
-  The stack was first written against `c3bc148065df6c489758438de8de2c1a50321fed`, an earlier
-  state of that branch from before it was squashed, then re-synced to `fc4c91a` (2026-12-11)
-  and from there to `db79612`. The branch moves fast (46 commits in those three days): check
-  it again before the next piece of work (`git fetch origin pq-orbit` in
-  `target/pq-spec/consensus-specs`). Checked again on 2026-12-14 in the evening: its head is
-  still `db79612` (committed 2026-12-12).
+  `ff59f22885e060ff0ac2e9e54a54689ec109eb6e` (its head on 2026-12-15, committed
+  2026-12-14T22:58Z), `specs/_features/pq`: XMSS signatures, no aggregation, a capped
+  attesting set made of a "core" and an "orbit". The stack was first written against
+  `c3bc148065df6c489758438de8de2c1a50321fed`, an earlier state of that branch from before it
+  was squashed, then re-synced to `fc4c91a` (2026-12-11), from there to `db79612`
+  (2026-12-14) and from there to `ff59f22` (2026-12-15). The branch moves fast (46 commits
+  in the three days to `db79612`, 215 in the two days after): check it again before the next
+  piece of work (`git fetch origin pq-orbit` in `target/pq-spec/consensus-specs`).
 - **Base:** `unstable` at `b1a5f6cb` ("Remove FOCIL (#10751)"), since 2026-12-14. The stack was
   written on the head of that PR (`a596f52f`) before it merged.
 - **Scope decisions:** PQ starts at genesis only (no live Heze→PQ transition). Heze stays an
@@ -20,7 +20,8 @@ Working notes for the experimental `Pq` fork. Not for merging.
 - **Working documents** (next to this file):
   `pq-notes/spec-resync/CHANGES.md` (`c3bc148` → `fc4c91a` spec inventory with Rust locations
   and a work breakdown), `pq-notes/spec-resync/DELTA-db79612.md` (`fc4c91a` → `db79612`: what
-  changed, where it went, the new vectors), `pq-notes/spec-resync/HANDOVER.md` (what re-sync
+  changed, where it went, the new vectors), `pq-notes/spec-resync/DELTA-ff59f22.md` (the same
+  for `db79612` → `ff59f22`), `pq-notes/spec-resync/HANDOVER.md` (what re-sync
   tasks 1 and 2 left for tasks 3 and 4, with the helper APIs they added),
   `pq-notes/spec-resync/VECTORS.md` with `gen.sh`, `regen.sh` and `install.sh` (how the test
   vectors are generated), `pq-notes/devnet/` (ethpandaops pq-devnet-2 facts, the plan and gap
@@ -39,7 +40,8 @@ The re-sync to `pq-orbit` is split into four tasks (`CHANGES.md` section 9):
 2. **State transition: done** (`rvzxrtzt`).
 3. **Fork choice, fast confirmation, networking, beacon node: done** but for the items under
    "Resume here", A (`onrwnptt`). The spec delta `fc4c91a` → `db79612` came first
-   (`tvnpqqpq`), and redid parts of tasks 1 and 2.
+   (`tvnpqqpq`), and redid parts of tasks 1 and 2. The delta `db79612` → `ff59f22`
+   (`ysvynryz`, `DELTA-ff59f22.md`) changed the state transition and block production again.
 4. **Validator client, genesis tooling, simulation: started** (`lkuyuzyo`, `pqzvwvxk`). The
    validator client finds its validators and their duties again, signs at the leaves of a
    leaf counter, and `pq-sim` passes, with an orbit. The decisions of section F were made on
@@ -48,23 +50,30 @@ The re-sync to `pq-orbit` is split into four tasks (`CHANGES.md` section 9):
 
 A PQ beacon chain starts, finalizes, slashes, backfills and restarts again, and a simulated
 PQ network of beacon nodes and validator clients runs to finality. What passes on
-the vectors of `db79612` (minimal, commands under "Spec test vectors"):
+the vectors of `ff59f22` (minimal, commands under "Spec test vectors"; counts in
+`DELTA-ff59f22.md`, "Results"):
 
 - `ssz_static` (with `fake_crypto`, which its runners need) and `operations`,
-  `epoch_processing`, `sanity`, `rewards`, `finality` (with `fake_crypto` and with real
-  XMSS): every PQ handler.
-- `fast_confirmation` (10 handlers) and the gossip runners with `fake_crypto`; `fork_choice`
-  (14 handlers; `upgrade` needs a real Heze) and the gossip runners with real XMSS.
-- The Gloas vectors of the state-transition runners, as a regression.
+  `epoch_processing`, `sanity`, `rewards`, `finality`, `random` (with `fake_crypto` and with
+  real XMSS): every PQ handler.
+- `fast_confirmation` (10 handlers, 191 cases, none skipped) and the gossip runners with
+  `fake_crypto`; `fork_choice` (14 handlers; `upgrade` needs a real Heze), the gossip runners
+  and `xmss/verify` (general preset, 8 cases) with real XMSS.
+- The Gloas vectors of the state-transition runners, as a regression (at `db79612`; not run
+  again at `ff59f22`).
 
 And of the tests:
 
-- `store_tests::pq_*` (9 tests, one new: `pq_fast_confirmation_runs_and_restarts`) and
-  `pq_validator_endpoints`.
+- `store_tests::pq_*` (11 tests, two new at `ff59f22`:
+  `pq_blocks_limit_the_attestation_signatures_of_the_orbit` and
+  `pq_attestation_two_epochs_after_the_head_block_is_verified`) and
+  `pq_validator_endpoints`. They are in the `spec-minimal` test binary: `cargo nextest run
+  --release --features spec-minimal -p beacon_chain --test beacon_chain_spec_minimal_tests
+  -E 'test(/pq_/)'`.
 - `cargo nextest run --release -p types -p operation_pool -p state_processing -p genesis
-  -p fast_confirmation -p proto_array -p fork_choice -p lighthouse_network -p store` (822
-  tests since the 5 of the leaf schedule went with it), and the `network` sync and service tests as `make test-network-gloas` runs them
-  (122, `spec-minimal`).
+  -p fast_confirmation -p proto_array -p fork_choice -p lighthouse_network -p store` (824
+  tests), and the `network` sync and service tests as `make test-network-gloas` runs them
+  (122, `spec-minimal`; not run again at `ff59f22`).
 - The validator client crates (`lighthouse_validator_store`, `validator_services`,
   `slashing_protection`, `initialized_validators`, `signing_method`, `validator_store`: 179
   tests together with `genesis`, after the leaf counter; build them together with `lighthouse_network`, see "Things to know").
@@ -135,7 +144,8 @@ the effective balance cap, reserved leaves and the XMSS tree cache are gone).
 | `muxmnmzz` | A key signs only once its leaf counter is started: `SlashingDatabase::{start_xmss_leaf_counter, has_xmss_leaf_counter}`, `LighthouseValidatorStore::start_pq_leaf_counters`, `--xmss-leaf-counter-start` |
 | `tpyqzxlm` | The validator client drops the attester duties that a re-org takes away (`duties_service::remove_stale_attester_duties`): found by the soak run |
 | `wlmktsvr` | Local devnet: node 5 in the profile `late`, `start_pq_devnet.sh late` and `watch`, `VC_EXTRA_FLAGS`, the soak run in the README |
-| `stlppowz` | Notes of 2026-12-14 after the devnet runs and the soak (the notes change at the top) |
+| `stlppowz` | Notes of 2026-12-14 after the devnet runs and the soak (the notes change that was at the top then) |
+| `ysvynryz` | Spec delta `db79612` → `ff59f22` (`DELTA-ff59f22.md`): no `MAX_EFFECTIVE_BALANCE_PQ`, core entry charged by quorum drift with core members that stay until they exit, the orbit signature limit of a block in block processing and block production, validator deposit keys bound to the withdrawal credentials, BLS-named deposit requests ignored, the weak subjectivity weights; `xmss/verify` runner, `random` vectors; these notes |
 
 ## Resume here
 
@@ -165,8 +175,10 @@ Done, see the row of `onrwnptt` above and `HANDOVER.md`, table "Task 3". Left:
       head state cannot be reached; noted in `attestation_verification/pq.rs`.
 - [ ] `GetMetaData v3` is still served and requested as a fallback after the fork; the spec
       does not say (`CHANGES.md`, open question 10).
-- Not followed because Heze is inert: everything the delta changed in `fork.md` and in the
-  fork choice of the upgrade (`DELTA-db79612.md`).
+- Not followed because Heze is inert: everything the deltas changed in `fork.md`, in Heze
+  and in the fork choice of the upgrade (`DELTA-db79612.md`, `DELTA-ff59f22.md`). The Rust
+  Heze types are those of `db79612` (`PQ_CONSOLIDATION_PREFIX`, no `slot` in
+  `BuilderPqRegistration`).
 
 ### B. Re-sync task 4: validator client, genesis tooling, simulation
 
@@ -243,10 +255,28 @@ Work list: `HANDOVER.md`, table "Task 4" and "What task 4 must follow"; spec cha
       (79), and after the soak `simulator pq-sim` (64 blocks in 64 slots, votes of 284 of
       283 attesters, no ERROR or CRIT line; both validator clients started the leaf counters
       of their 20 keys before genesis).
-- [ ] One `basic-sim` run as a regression.
-- [ ] Full suites of the other forks have never been run on this stack: only targeted Gloas
-      regressions, the whole `fork_choice` crate and one `basic-sim` run (which logged 5 ERROR
-      lines with no baseline).
+- [x] After the delta to `ff59f22` (`ysvynryz`, 2026-12-15): the PQ spec-test runners in
+      both modes (`DELTA-ff59f22.md`, "Results"), `cargo check --workspace --all-targets` in
+      debug and release, the `spec-minimal` release targets, `make lint`, `cargo sort
+      --workspace --check`, the two crate sets (824, and 335 with `lighthouse_network`),
+      `store_tests::pq_*` (11), `pq_validator_endpoints`, `simulator pq-sim` (64 blocks in
+      64 slots, votes of 284 of 283 attesters, no ERROR or CRIT line), `make test-release`
+      (1,929 passed).
+- [x] The whole battery on the state of `ysvynryz` (2026-12-15, at low priority next to the
+      devnet run of section D), every step passed: `cargo fmt --check`, the three checks,
+      `cargo sort`, `make lint`, `make lint-full`, `make lint-spec-minimal`; the PQ spec
+      tests in both modes; the Gloas spec tests with `fake_crypto` (`ssz_static` and the
+      state-transition runners, 131 test functions); `store_tests::pq_*` (11),
+      `pq_validator_endpoints`; the two crate sets (824, 335); `make test-release` (1,929);
+      `make test-network-gloas` (62 + 122 + 3), `make test-fork-choice-gloas` (40),
+      `make test-op-pool-gloas` (32 + 10), `make test-http-api-gloas` (213 + 41),
+      `make test-beacon-chain-gloas` (456 + 608); `simulator pq-sim` (64 blocks in 64 slots,
+      votes of 284 of 283 attesters, no ERROR or CRIT line); `simulator basic-sim` (passed).
+- [ ] `basic-sim` logged 4 ERROR lines, one event: four payload attestations posted to the
+      HTTP API for a block the node did not know (`UnknownHeadBlock`, `http_api/src/beacon/
+      pool.rs`, the BLS path of Gloas). Still no run of the base commit to compare with.
+- [ ] Never run on this stack: the suites of the forks before Gloas (`make
+      test-beacon-chain-fulu` and the like), `make test-debug`, `fallback-sim`.
 
 ### D. 4-node local devnet
 
@@ -277,6 +307,19 @@ gap states in section 5, commands in section 6).
       validator client and of a beacon node, a node down for 3 epochs, a node that syncs from
       genesis, and a validator client that lost its database: 140 of 150 epochs full, the
       others are the disruptions, finality throughout. README, "The soak run".
+- [x] A run on a new genesis at `ff59f22` (2026-12-15, 68 minutes, 256 validators,
+      `CORE_SIZE=192 ORBIT_SIZE=32`, log in `target/pq-devnet/run-2026-12-15.log`): 85
+      epochs, every block, all 224 votes in every epoch after the first (168 in epoch 0, as
+      before), every payload built on, finality 2 epochs behind on all nodes, the geth nodes
+      agree, no WARN, ERROR or CRIT line of Lighthouse after genesis. Node 5 synced 105
+      slots from genesis in under 45 s. The core rotates: `core_entry_balance` and the cores
+      follow the new budget (448 ETH of exit churn an epoch, 96 ETH for a swap of two 32 ETH
+      validators): the core of epoch 11 differs from that of genesis in 25 validators.
+- [x] The same run against the pyspec: the state of slot 72 and the blocks 73 to 89 of the
+      devnet, replayed with `state_transition` of the pyspec under the devnet's config (real
+      XMSS, two epoch transitions with core entries), give the state roots of the blocks.
+      The script is not in the tree (it read the state and the blocks from the beacon API as
+      SSZ and ran in the environment of `target/pq-spec/consensus-specs`).
 - [x] Found by the soak and fixed: the validator client kept the attester duty of a validator
       that a re-org took out of the attesting set, and signed for a committee it was not in
       (`duties_service::remove_stale_attester_duties`). Not seen at work on a network yet.
@@ -295,6 +338,9 @@ gap states in section 5, commands in section 6).
 - [ ] `upgrade_to_pq` is structural only and leaves empty attesting sets
       (`initialize_attesting_sets` is ready to call). Real Heze is needed for the `fork`,
       `transition` and `fork_choice/upgrade` vectors.
+- The data directory of the local devnet (`target/pq-devnet/data`) is that of the run of
+  2026-12-15 at `ff59f22`. The one of the soak, of the state transition before, is kept as
+  `target/pq-devnet/data.2026-12-14-soak` (8.7 GB, of no further use).
 - [ ] Two Gloas-inherited types decode over-limit encodings (`ProgressiveBitList`, milhouse
       `ProgressiveList`): 2 `ssz_limit` cases are skipped; 32 `ssz_static` handler directories
       have no runner (23 bare list types, `XMSSSignatures` among them, and 9 others).
@@ -310,25 +356,28 @@ gap states in section 5, commands in section 6).
 - The leanVM pin is a prerelease tag on an unmerged branch (`bindings-v0.23.0-beta.3`), the
   only revision whose known-answer file matches the spec; re-pin at the 0.23.0 release.
 - PQ keys on a network without a PQ fork load with a warning (`pq-devnet-2` failed startup).
-- Spec-side findings worth raising upstream: 4 pyspec tests of `phase0/fast_confirmation` fail
-  on `pq` at this commit (named in `DELTA-db79612.md`; the 71 failures of `fc4c91a` on
-  `assert attesting_set.epoch == epoch` are fixed); the minimal preset breaks the stated
+- Spec-side findings worth raising upstream: 5 pyspec tests of `phase0/fast_confirmation` fail
+  on `pq` at this commit (named in `DELTA-ff59f22.md`); no vector covers
+  `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` (unit tests only); the minimal preset breaks the stated
   `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` invariant; others in the "Open questions" of
   `CHANGES.md`.
 
 ## Spec test vectors
 
-Generated locally from the spec commit (minimal preset): 8,891 cases in 11 runners, about 45
-minutes with 6 workers. `testing/ef_tests/consensus-spec-tests` is a real, git-ignored
-directory in this worktree: `tests/minimal/pq` holds the vectors (with a `SPEC_COMMIT`
-file), every other entry is a symlink into the `lighthouse` checkout, which still holds the
+Generated locally from the spec commit: 8,985 cases in 12 runners of the minimal preset and
+the 8 `xmss/verify` cases of the general preset, about an hour with 6 workers.
+`testing/ef_tests/consensus-spec-tests` is a real, git-ignored directory in this worktree:
+`tests/minimal/pq` and `tests/general/pq` hold the vectors (with a `SPEC_COMMIT` file),
+every other entry is a symlink into the `lighthouse` checkout, which still holds the
 vectors of the other forks and the oldest PQ ones. `make` in `testing/ef_tests` wipes the
 directory: never run it here. To regenerate at another commit: `target/pq-spec/regen.sh
 <commit>` (a copy is in `pq-notes/spec-resync/`), then `install.sh`. `regen.sh` runs one
 runner at a time through `gen.sh`, each with a time limit and a per-test limit;
-`fast_confirmation` takes 41 of the 45 minutes. Watch it: runs have hung before. Its log is
+`fast_confirmation` takes all but a few minutes of it (55 at `ff59f22`, next to release
+builds). Watch it: runs have hung before. Its log is
 `target/pq-spec/logs/<runner>.log`, and `logs/SUMMARY.txt` gets a line for each finished
-runner. Detail: `pq-notes/spec-resync/VECTORS.md` and `DELTA-db79612.md`.
+runner. Detail: `pq-notes/spec-resync/VECTORS.md`, `DELTA-db79612.md` and
+`DELTA-ff59f22.md`.
 
 `EF_TESTS_FORK=<fork>` restricts a run to one fork. `fake_crypto` runs the `bls_setting: 2`
 cases, real crypto the `bls_setting: 1` cases; each mode is its own release build.
@@ -337,7 +386,7 @@ cases, real crypto the `bls_setting: 1` cases; each mode is its own release buil
 # Containers and state transition (both modes):
 EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
     --features "ef_tests,spec-minimal,fake_crypto" --no-fail-fast \
-    -E 'test(/ssz_static::/) | test(/^(operations_|epoch_processing_|sanity_|rewards|finality)/)'
+    -E 'test(/ssz_static::/) | test(/^(operations_|epoch_processing_|sanity_|rewards|finality|random)/)'
 
 # Fast confirmation and gossip validation (fake_crypto), fork choice and gossip validation
 # (real crypto):
@@ -346,12 +395,13 @@ EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
     -E 'test(/^(fast_confirmation|gossip_|get_custody_groups|compute_columns_for_custody_group)/)'
 EF_TESTS_FORK=pq cargo nextest run --release -p ef_tests \
     --features "ef_tests,spec-minimal" --no-fail-fast \
-    -E 'test(/^(fork_choice_|gossip_)/) and not test(/^fork_choice_compliance/)'
+    -E '(test(/^(fork_choice_|gossip_)/) and not test(/^fork_choice_compliance/)) | test(/^xmss_verify/)'
 ```
 
 Runners that do not run at PQ: `fork`, `transition`, `fork_choice/upgrade` (need a real Heze),
 `networking/gossip_execution_payload_bid` and `gossip_proposer_preferences` (no beacon-chain
-side). `light_client`, `genesis` and `random` have no PQ vectors at this commit.
+side). `light_client` and `genesis` have no PQ vectors at this commit. The `fork` and
+`transition` cases carry a `config.yaml` since `ff59f22`, which those runners do not read.
 
 ## Things to know
 
@@ -382,8 +432,12 @@ side). `light_client`, `genesis` and `random` have no PQ vectors at this commit.
   output and the logs are gone (the vectors installed under `testing/ef_tests` and the
   copies of `gen.sh`, `regen.sh` and `install.sh` in `pq-notes/spec-resync/` are not).
   The checkout is back (`git clone --filter=blob:none --branch pq-orbit --single-branch`
-  into `target/pq-spec/consensus-specs`); its Python environment for generating vectors is
-  not, set it up as `VECTORS.md` says before the next regeneration.
+  into `target/pq-spec/consensus-specs`), and since the regeneration at `ff59f22` so are its
+  Python environment (`make build`, which `regen.sh` runs), the three scripts, `out` and
+  `logs`. `target/pq-spec/previous-install.<time>` is the tree with the vectors of `db79612`.
+  Do not copy a script over the one in `target/pq-spec` while `regen.sh` runs: the shell
+  reads a script as it goes, and the `gen.sh` that was running lost its last lines that way
+  (`fork_choice` has no line in `logs/SUMMARY.txt`; its log is complete).
   `target/pq-devnet/data` is the data directory of the local devnet.
 
 ## Appendix: where `PqNotImplemented` lives

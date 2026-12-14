@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate the minimal-preset reference tests of fork `pq` for one runner package.
+# Generate the reference tests of fork `pq` for one runner package (minimal preset by default).
 #
 #   gen.sh <label> <pkg> [extra pytest args...]
 #
@@ -12,6 +12,7 @@
 #   WALL          wall-clock limit of the whole run, as understood by timeout(1) (default 45m)
 #   TEST_TIMEOUT  per-test limit in seconds, enforced by pytest-timeout (default 900)
 #   OUT           output directory (default <here>/out)
+#   PRESET        preset (default minimal; the xmss runner needs general)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SPEC="$HERE/consensus-specs"
@@ -20,6 +21,7 @@ OUT="${OUT:-$HERE/out}"
 WORKERS="${WORKERS:-6}"
 WALL="${WALL:-45m}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-900}"
+PRESET="${PRESET:-minimal}"
 
 label="$1"; pkg="$2"; shift 2
 mkdir -p "$LOGS" "$OUT"
@@ -51,7 +53,7 @@ timeout --signal=INT --kill-after=120 "$WALL" \
     --durations=30 --durations-min=5 \
     --timeout="$TEST_TIMEOUT" \
     --junitxml="$LOGS/$label.xml" \
-    --fork=pq --preset=minimal \
+    --fork=pq --preset="$PRESET" \
     --reftests --reftests-output="$OUT" \
     "$@" "${paths[@]}" >> "$log" 2>&1
 rc=$?

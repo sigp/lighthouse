@@ -19,9 +19,10 @@ pub use preregistration::{
 pub use registration::{
     BuilderPqRegistration, BuilderPqRegistrationRequest, ValidatorPqData, ValidatorPqRegistration,
     ValidatorPqRegistrationRequest, compute_deposit_pubkey, compute_deposit_vrf_root,
-    compute_legacy_vrf_root, compute_legacy_xmss_pubkey, deposit_xmss_pubkey, is_legacy_pubkey,
-    is_pq_consolidation_entry, pq_data_consolidation_target, pq_data_vrf_root, pq_data_xmss_pubkey,
-    pubkey_xmss_bytes, vrf_root_deposit_signature, xmss_deposit_pubkey,
+    compute_legacy_vrf_root, compute_legacy_xmss_pubkey, compute_validator_deposit_pubkey,
+    deposit_xmss_pubkey, is_legacy_pubkey, is_pq_consolidation_entry, pq_data_consolidation_target,
+    pq_data_vrf_root, pq_data_xmss_pubkey, pubkey_xmss_bytes, vrf_root_deposit_signature,
+    xmss_deposit_pubkey,
 };
 pub use signatures::{RandaoReveal, XmssSignatures, xmss_sign, xmss_verify};
 pub use voluntary_exit_request::VoluntaryExitRequest;

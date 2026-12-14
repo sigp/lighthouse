@@ -76,6 +76,9 @@ pub mod pq {
     pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
     /// Appended to a BLS public key to derive the VRF root of a validator that has none.
     pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
+    /// Appended to a BLS public key and withdrawal credentials to derive the XMSS public key of
+    /// the validator that a deposit naming the BLS public key is for.
+    pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
     /// Validator PQ data that starts with this prefix names, in its remaining 48 bytes, the BLS
     /// public key of a validator to consolidate into at the upgrade.
     pub const PQ_CONSOLIDATION_PREFIX: [u8; 24] = [0; 24];

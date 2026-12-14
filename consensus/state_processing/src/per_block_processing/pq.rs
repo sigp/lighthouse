@@ -36,7 +36,7 @@ use types::{
     DepositRequest, Domain, Epoch, EthSpec, ExecutionRequestsPq, Hash256, PendingDeposit,
     ProposerSlashingPq, SignedExecutionPayloadBidPq, Slot, ValidatorPreregistration,
     ValidatorPreregistrationRequest, VoluntaryExitRequest, VrfProof, XmssPublicKey, XmssSignature,
-    compute_deposit_pubkey,
+    compute_deposit_pubkey, compute_validator_deposit_pubkey,
     consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
     is_builder_withdrawal_credential, is_legacy_pubkey, is_valid_vrf_proof, xmss_deposit_pubkey,
 };
@@ -68,6 +68,29 @@ pub fn get_attester_slashing_signature_count<E: EthSpec, Payload: AbstractExecPa
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .safe_sum()
+}
+
+/// The number of signatures of orbit validators that the attestations of `body` carry (the
+/// spec's `get_orbit_attestation_signature_count`). An attester is in the orbit or not by the
+/// attesting set of the target epoch of its attestation.
+pub fn get_orbit_attestation_signature_count<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    state: &BeaconState<E>,
+    body: BeaconBlockBodyRef<E, Payload>,
+    ctxt: &mut ConsensusContext<E>,
+) -> Result<usize, BlockProcessingError> {
+    let mut count = 0usize;
+    for (i, attestation) in body.attestations().enumerate() {
+        let attesting_set = state.get_attesting_set(attestation.data().target.epoch)?;
+        let indexed_attestation = ctxt
+            .get_indexed_attestation(state, attestation)
+            .map_err(|e| e.into_with_index(i))?;
+        let orbit_attesters = indexed_attestation
+            .attesting_indices_iter()
+            .filter(|validator_index| attesting_set.is_orbit(**validator_index))
+            .count();
+        count.safe_add_assign(orbit_attesters)?;
+    }
+    Ok(count)
 }
 
 /// Checks that `body` carries no more attestation signatures, and no more attester slashing
@@ -141,7 +164,9 @@ pub fn get_attesters<E: EthSpec>(
 /// A Pq block has no deposits, voluntary exits, BLS to execution changes or payload
 /// attestations, and carries at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation
 /// signatures, counting those of its attester slashings, of which there are at most
-/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`.
+/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`. At most
+/// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` of the signatures of its attestations are those
+/// of orbit validators.
 pub fn process_operations_pq<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block_body: BeaconBlockBodyRef<E, Payload>,
@@ -176,6 +201,14 @@ pub fn process_operations_pq<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
+    let count = get_orbit_attestation_signature_count(state, block_body, ctxt)?;
+    block_verify!(
+        count as u64 <= spec.max_orbit_attestation_signatures_per_block,
+        BlockProcessingError::OrbitAttestationSignaturesLimitExceeded {
+            count,
+            max: spec.max_orbit_attestation_signatures_per_block,
+        }
+    );
 
     Ok(())
 }
@@ -541,22 +574,29 @@ fn is_pending_validator<E: EthSpec>(
     state: &BeaconState<E>,
     xmss_pubkey: &XmssPublicKey,
 ) -> Result<bool, BeaconStateError> {
-    Ok(state
-        .pending_deposits()?
-        .iter()
-        .any(|deposit| compute_deposit_pubkey(&deposit.pubkey) == *xmss_pubkey))
+    Ok(state.pending_deposits()?.iter().any(|deposit| {
+        compute_validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials)
+            == *xmss_pubkey
+    }))
 }
 
 /// The spec's `process_deposit_request` of Pq (EIP-8205): while a preregistration binds the
 /// XMSS key of a deposit, the deposit is discarded unless it matches the binding, and the
 /// deposit that matches consumes it.
 ///
-/// The XMSS key of a deposit that names a BLS public key is the legacy key of that key.
+/// A deposit request that names a BLS public key is ignored, and its amount is not credited:
+/// only the deposits that were pending at the upgrade can name one.
 pub fn process_deposit_request_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     deposit_request: &DepositRequest,
 ) -> Result<(), BlockProcessingError> {
-    let xmss_pubkey = compute_deposit_pubkey(&deposit_request.pubkey);
+    if is_legacy_pubkey(&deposit_request.pubkey) {
+        return Ok(());
+    }
+    let xmss_pubkey = compute_validator_deposit_pubkey(
+        &deposit_request.pubkey,
+        &deposit_request.withdrawal_credentials,
+    );
     if let Some(preregistration) = get_validator_preregistration(state, &xmss_pubkey)? {
         if deposit_request.withdrawal_credentials != preregistration.withdrawal_credentials {
             return Ok(());

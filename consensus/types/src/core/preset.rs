@@ -398,13 +398,13 @@ pub struct PqPreset {
     #[serde(with = "serde_utils::quoted_u64")]
     pub attesting_set_limit: u64,
     #[serde(with = "serde_utils::quoted_u64")]
-    pub max_effective_balance_pq: u64,
-    #[serde(with = "serde_utils::quoted_u64")]
     pub max_attestations_pq: u64,
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_attestation_signatures_per_block: u64,
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_attester_slashing_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_orbit_attestation_signatures_per_block: u64,
     #[serde(with = "serde_utils::quoted_u64")]
     pub max_attester_slashings_pq: u64,
     #[serde(with = "serde_utils::quoted_u64")]
@@ -425,11 +425,12 @@ impl PqPreset {
             ptc_size_pq: E::ptc_size_pq() as u64,
             attesting_set_epochs: E::attesting_set_epochs() as u64,
             attesting_set_limit: E::attesting_set_limit() as u64,
-            max_effective_balance_pq: spec.max_effective_balance_pq,
             max_attestations_pq: E::max_attestations_pq() as u64,
             max_attestation_signatures_per_block: spec.max_attestation_signatures_per_block,
             max_attester_slashing_signatures_per_block: spec
                 .max_attester_slashing_signatures_per_block,
+            max_orbit_attestation_signatures_per_block: spec
+                .max_orbit_attestation_signatures_per_block,
             max_attester_slashings_pq: E::max_attester_slashings_pq() as u64,
             max_voluntary_exit_requests_per_payload: E::max_voluntary_exit_requests_per_payload()
                 as u64,

@@ -7,9 +7,11 @@
 //! validator indices.
 //!
 //! A block holds at most `MAX_ATTESTATIONS_PQ` attestations and
-//! `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, less those of its attester slashings, and
-//! a signature costs the same block space whatever it earns. So the single attestations are
-//! taken in order of the reward they bring:
+//! `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, less those of its attester slashings, of
+//! which at most `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` are attestation signatures of the
+//! orbit, so that after missed slots the rest is left to the core, whose votes justify. A
+//! signature costs the same block space whatever it earns. So the single attestations are taken
+//! in order of the reward they bring:
 //!
 //! 1. Only those of attesters that the state does not yet credit, for the target epoch, with
 //!    every flag the attestation earns. The others earn nothing and are left out.
@@ -73,10 +75,13 @@ pub fn compute_block_attestations<E: EthSpec>(
 
     // The spec's `compute_block_attestations`: keep the first single attestation of each
     // attester for each data, skip one whose attester is not in its committee in `state` or
-    // whose signature does not verify against its key in `state`, and stop at the limits.
+    // whose signature does not verify against its key in `state`, skip those of the orbit once
+    // the block has all the orbit signatures it can carry, and stop at the limits.
+    let max_orbit_signatures = spec.max_orbit_attestation_signatures_per_block as usize;
     let mut groups: Vec<Group<'_>> = Vec::new();
     let mut group_positions: HashMap<Hash256, usize> = HashMap::new();
     let mut signature_count = 0usize;
+    let mut orbit_signature_count = 0usize;
     for candidate in &candidates {
         if signature_count >= max_signatures {
             break;
@@ -97,6 +102,12 @@ pub fn compute_block_attestations<E: EthSpec>(
             continue;
         }
         if !is_signature_valid_in_state(state, candidate, spec)? {
+            continue;
+        }
+        let is_orbit = state
+            .get_attesting_set(data.target.epoch)?
+            .is_orbit(attester_index);
+        if is_orbit && orbit_signature_count >= max_orbit_signatures {
             continue;
         }
 
@@ -123,6 +134,9 @@ pub fn compute_block_attestations<E: EthSpec>(
         {
             entry.insert((committee_index, &candidate.pooled.signature));
             signature_count = signature_count.saturating_add(1);
+            if is_orbit {
+                orbit_signature_count = orbit_signature_count.saturating_add(1);
+            }
         }
     }
 

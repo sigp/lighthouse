@@ -133,6 +133,12 @@ pub enum BlockProcessingError {
         count: usize,
         max: u64,
     },
+    /// The attestations of the block carry more signatures of orbit validators than
+    /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK`.
+    OrbitAttestationSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
     /// The Pq block builds on a full parent from before the Pq fork, and carries voluntary exit
     /// or validator preregistration requests for it. The bid of that parent commits to the Heze
     /// type of the execution requests, which holds neither.

@@ -17,6 +17,17 @@ in state advance timer" once on each beacon node.
 
 A third run was a soak of two hours with disruptions, see "The soak run" below.
 
+A fourth run (2026-12-15) was on the spec at `ff59f22`, on a new genesis: the default 256
+validators with `CORE_SIZE=192 ORBIT_SIZE=32`, 85 epochs in 68 minutes, with node 5 started
+around slot 100. Every epoch had its 8 blocks, and from epoch 1 on all 224 votes; every payload
+was built on; finality stayed 2 epochs behind on all five nodes; the five geth nodes agreed;
+no Lighthouse process logged a WARN, ERROR or CRIT line after genesis (this time the
+validator clients logged no error before it either). With the entry rules of `ff59f22` the
+core changes every epoch: 4 or 5 of the 64 validators outside it swap in for 96 ETH of the
+448 ETH budget each. The state of slot 72 and the blocks 73 to 89, replayed with the pyspec
+under the config of the run, give the same state roots. The epoch lines of `watch` are in
+`target/pq-devnet/run-2026-12-15.log`.
+
 What this used, and what is still open, is in section 5. Sections 1 to 4 and 8 are the
 research of 2026-12-11 and are not updated; where they call a file untested or a command a
 proposal, section 5 says what became of it. The Kurtosis route is still untested.

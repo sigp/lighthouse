@@ -9,10 +9,10 @@ use xmss::{XMSS_PUBLIC_KEY_BYTES_LEN, XmssPublicKey};
 
 use crate::{
     core::{
-        Address, Bytes36,
+        Address, Bytes36, Hash256,
         consts::pq::{
-            LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN, PQ_CONSOLIDATION_PREFIX,
-            XMSS_DEPOSIT_PREFIX,
+            LEGACY_DEPOSIT_PUBKEY_DOMAIN, LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN,
+            PQ_CONSOLIDATION_PREFIX, XMSS_DEPOSIT_PREFIX,
         },
     },
     fork::ForkName,
@@ -122,11 +122,31 @@ pub fn compute_legacy_vrf_root(pubkey: &PublicKeyBytes) -> VrfRoot {
     shake256(&[&pubkey.serialize(), &[LEGACY_VRF_ROOT_DOMAIN]])
 }
 
-/// The XMSS public key that a deposit or a request naming `pubkey` is for (the spec's
+/// The XMSS public key that a builder deposit naming `pubkey` is for (the spec's
 /// `compute_deposit_pubkey`): the key that `pubkey` names, or the legacy key of a BLS public
 /// key.
 pub fn compute_deposit_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
     deposit_xmss_pubkey(pubkey).unwrap_or_else(|| compute_legacy_xmss_pubkey(pubkey))
+}
+
+/// The XMSS public key that a validator deposit naming `pubkey` with `withdrawal_credentials`
+/// is for (the spec's `compute_validator_deposit_pubkey`): the key that `pubkey` names, or a
+/// key derived from a BLS public key and the withdrawal credentials.
+///
+/// A key derived from the BLS public key alone could be taken by an earlier deposit with
+/// other withdrawal credentials, which the deposit would then top up.
+pub fn compute_validator_deposit_pubkey(
+    pubkey: &PublicKeyBytes,
+    withdrawal_credentials: &Hash256,
+) -> XmssPublicKey {
+    deposit_xmss_pubkey(pubkey).unwrap_or_else(|| {
+        let derived = shake256(&[
+            &pubkey.serialize(),
+            withdrawal_credentials.as_slice(),
+            &[LEGACY_DEPOSIT_PUBKEY_DOMAIN],
+        ]);
+        XmssPublicKey::from(derived.0)
+    })
 }
 
 /// The VRF root of the validator that a deposit with `pubkey` and `signature` creates (the
@@ -244,6 +264,10 @@ mod tests {
         assert!(!is_legacy_pubkey(&deposit_pubkey));
         assert_eq!(deposit_xmss_pubkey(&deposit_pubkey), Some(xmss_pubkey));
         assert_eq!(compute_deposit_pubkey(&deposit_pubkey), xmss_pubkey);
+        assert_eq!(
+            compute_validator_deposit_pubkey(&deposit_pubkey, &Hash256::repeat_byte(0x01)),
+            xmss_pubkey
+        );
         assert_eq!(pubkey_xmss_bytes(&deposit_pubkey), xmss_pubkey);
 
         // A compressed BLS public key has the top bit of its first byte set.
@@ -270,6 +294,22 @@ mod tests {
         assert_ne!(
             compute_legacy_xmss_pubkey(&bls_pubkey).as_bytes(),
             &compute_legacy_vrf_root(&bls_pubkey).0
+        );
+    }
+
+    #[test]
+    fn legacy_validator_deposit_key_is_bound_to_the_withdrawal_credentials() {
+        let bls_pubkey = PublicKeyBytes::deserialize(&[0x80; 48]).unwrap();
+        let withdrawal_credentials = Hash256::repeat_byte(0x01);
+        let mut preimage = vec![0x80; 48];
+        preimage.extend_from_slice(&[0x01; 32]);
+        preimage.push(0x02);
+        let deposit_pubkey = compute_validator_deposit_pubkey(&bls_pubkey, &withdrawal_credentials);
+        assert_eq!(deposit_pubkey.as_bytes(), &shake256(&[&preimage]).0);
+        assert_ne!(deposit_pubkey, compute_legacy_xmss_pubkey(&bls_pubkey));
+        assert_ne!(
+            deposit_pubkey,
+            compute_validator_deposit_pubkey(&bls_pubkey, &Hash256::repeat_byte(0x02))
         );
     }
 

@@ -36,6 +36,8 @@ WALL=45m "$HERE/gen.sh" finality finality
 WALL=45m "$HERE/gen.sh" networking networking
 WALL=45m "$HERE/gen.sh" fork fork
 WALL=45m "$HERE/gen.sh" transition transition
+WALL=45m "$HERE/gen.sh" random random
+PRESET=general WALL=45m "$HERE/gen.sh" xmss xmss
 WALL=45m "$HERE/gen.sh" fork_choice fork_choice
 WALL=90m "$HERE/gen.sh" fast_confirmation fast_confirmation
 echo "### done $(date -u +%FT%TZ)"

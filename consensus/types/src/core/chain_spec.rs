@@ -292,14 +292,13 @@ pub struct ChainSpec {
     pub pq_fork_version: [u8; 4],
     /// The Pq fork epoch is optional, with `None` representing "Pq never happens".
     pub pq_fork_epoch: Option<Epoch>,
-    /// The largest maximum effective balance that compounding withdrawal credentials can
-    /// choose.
-    pub max_effective_balance_pq: u64,
     /// The attestation signatures that a block can carry, those of its attester slashings
     /// included.
     pub max_attestation_signatures_per_block: u64,
     /// The signatures that the attester slashings of a block can carry.
     pub max_attester_slashing_signatures_per_block: u64,
+    /// The signatures of orbit validators that the attestations of a block can carry.
+    pub max_orbit_attestation_signatures_per_block: u64,
     /// The most preregistrations that the state stores, of validators and of builders each.
     pub preregistrations_limit: u64,
     pub preregistration_expiry_epochs: Epoch,
@@ -547,9 +546,7 @@ impl ChainSpec {
     }
 
     pub fn max_effective_balance_for_fork(&self, fork_name: ForkName) -> u64 {
-        if fork_name.pq_enabled() {
-            self.max_effective_balance_pq
-        } else if fork_name.electra_enabled() {
+        if fork_name.electra_enabled() {
             self.max_effective_balance_electra
         } else {
             self.max_effective_balance
@@ -1564,12 +1561,9 @@ impl ChainSpec {
              */
             pq_fork_version: [0xef, 0x00, 0x00, 0x00],
             pq_fork_epoch: None,
-            max_effective_balance_pq: option_wrapper(|| {
-                u64::checked_pow(2, 13)?.checked_mul(u64::checked_pow(10, 9)?)
-            })
-            .expect("calculation does not overflow"),
             max_attestation_signatures_per_block: 1024,
             max_attester_slashing_signatures_per_block: 128,
+            max_orbit_attestation_signatures_per_block: 256,
             preregistrations_limit: 524_288,
             preregistration_expiry_epochs: Epoch::new(8192),
             unregistered_validator_withdrawability_delay: Epoch::new(16_384),
@@ -1739,6 +1733,7 @@ impl ChainSpec {
             pq_fork_epoch: None,
             max_attestation_signatures_per_block: 128,
             max_attester_slashing_signatures_per_block: 64,
+            max_orbit_attestation_signatures_per_block: 32,
             preregistrations_limit: 64,
             preregistration_expiry_epochs: Epoch::new(8),
 
@@ -2047,12 +2042,9 @@ impl ChainSpec {
              */
             pq_fork_version: [0xef, 0x00, 0x00, 0x64],
             pq_fork_epoch: None,
-            max_effective_balance_pq: option_wrapper(|| {
-                u64::checked_pow(2, 13)?.checked_mul(u64::checked_pow(10, 9)?)
-            })
-            .expect("calculation does not overflow"),
             max_attestation_signatures_per_block: 1024,
             max_attester_slashing_signatures_per_block: 128,
+            max_orbit_attestation_signatures_per_block: 256,
             preregistrations_limit: 524_288,
             preregistration_expiry_epochs: Epoch::new(8192),
             unregistered_validator_withdrawability_delay: Epoch::new(16_384),

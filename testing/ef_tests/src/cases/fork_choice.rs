@@ -488,7 +488,8 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
     fn result(&self, _case_index: usize, fork_name: ForkName) -> Result<(), Error> {
         // These cases run past a sync committee period boundary. The vectors contain a real
         // `next_sync_committee.aggregate_pubkey`, but `fake_crypto` aggregation returns the
-        // infinity pubkey, so the state roots cannot match.
+        // infinity pubkey, so the state roots cannot match. From Pq on there are no sync
+        // committees, and the cases run.
         const IGNORED_FAST_CONFIRMATION_CASES: &[&str] = &[
             "is_one_confirmed_fails_recently_activated_validator_voting_in_empty_slot",
             "is_one_confirmed_fails_inactive_attester_not_in_balance_source",
@@ -505,7 +506,8 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
         // blocks, so the expected checks do not match the documented step order.
         const IGNORED_COMPLIANCE_CASES: &[&str] = &["block_tree_test_5_196133628_1"];
 
-        if IGNORED_FAST_CONFIRMATION_CASES.contains(&self.description.as_str())
+        if (!fork_name.pq_enabled()
+            && IGNORED_FAST_CONFIRMATION_CASES.contains(&self.description.as_str()))
             || IGNORED_COMPLIANCE_CASES.contains(&self.description.as_str())
             || (!fork_name.fulu_enabled()
                 && IGNORED_PRE_FULU_CASES.contains(&self.description.as_str()))

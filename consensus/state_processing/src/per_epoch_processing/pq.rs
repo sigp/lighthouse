@@ -13,7 +13,7 @@ use int_to_bytes::int_to_bytes8;
 use safe_arith::SafeArith;
 use types::{
     AttestingSet, BeaconState, BeaconStateError, ChainSpec, Domain, Epoch, EthSpec, Hash256,
-    PendingDeposit, compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey,
+    PendingDeposit, compute_deposit_vrf_root, compute_validator_deposit_pubkey, is_legacy_pubkey,
     xmss_deposit_pubkey,
 };
 
@@ -21,17 +21,18 @@ use types::{
 /// one is created.
 ///
 /// A deposit names its validator by an XMSS public key: the one after `XMSS_DEPOSIT_PREFIX`,
-/// or the legacy key of the BLS public key that it carries. A deposit for a validator of the
-/// registry tops it up. Any other creates the validator, with the VRF root of the deposit's
-/// signature field or the legacy one, unless it has BLS withdrawal credentials (EIP-8365); a
-/// validator that a BLS public key names is exited at once without consuming exit churn. No
-/// deposit signature is verified.
+/// or the key derived from the BLS public key that it carries and its withdrawal credentials.
+/// A deposit for a validator of the registry tops it up. Any other creates the validator, with
+/// the VRF root of the deposit's signature field or the legacy one, unless it has BLS
+/// withdrawal credentials (EIP-8365); a validator that a BLS public key names is exited at once
+/// without consuming exit churn. No deposit signature is verified.
 pub fn apply_pending_deposit_pq<E: EthSpec>(
     state: &mut BeaconState<E>,
     deposit: &PendingDeposit,
     spec: &ChainSpec,
 ) -> Result<Option<usize>, Error> {
-    let xmss_pubkey = compute_deposit_pubkey(&deposit.pubkey);
+    let xmss_pubkey =
+        compute_validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials);
     if let Some(validator_index) = state.get_validator_index(&xmss_deposit_pubkey(&xmss_pubkey))? {
         state
             .get_balance_mut(validator_index)?
@@ -80,7 +81,8 @@ pub fn get_core_rank<E: EthSpec>(
     preimage.extend_from_slice(&int_to_bytes8(validator_index));
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = hash_fixed(&preimage);
     Ok((
-        spec.max_effective_balance_pq.safe_sub(effective_balance)?,
+        spec.max_effective_balance_electra
+            .safe_sub(effective_balance)?,
         u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
         validator_index,
     ))
@@ -121,8 +123,9 @@ fn retain_non_exiting<E: EthSpec>(
     Ok(non_exiting)
 }
 
-/// The spec's `get_core_entry_churn_limit`: half of the consolidation churn limit of the
-/// current epoch.
+/// The spec's `get_core_entry_churn_limit`: the exit churn limit of the current epoch, in units
+/// of quorum drift, where the effective balance of an entrant counts once and that of a
+/// displaced core validator twice.
 ///
 /// The total active balance is that of the attesting set of the current epoch with the
 /// effective balances that the state has now, which the total active balance cache does not
@@ -143,65 +146,53 @@ fn get_core_entry_churn_limit<E: EthSpec>(
     }
     let total_active_balance =
         std::cmp::max(total_active_balance, spec.effective_balance_increment);
-    let consolidation_churn_limit =
-        total_active_balance.safe_div(spec.consolidation_churn_limit_quotient)?;
-    let consolidation_churn_limit = consolidation_churn_limit
-        .safe_sub(consolidation_churn_limit.safe_rem(spec.effective_balance_increment)?)?;
-    Ok(consolidation_churn_limit.safe_div(2)?)
+    let exit_churn_limit = std::cmp::max(
+        spec.min_per_epoch_churn_limit_electra,
+        total_active_balance.safe_div(spec.churn_limit_quotient_gloas)?,
+    );
+    Ok(exit_churn_limit.safe_sub(exit_churn_limit.safe_rem(spec.effective_balance_increment)?)?)
 }
 
 /// The spec's `compute_core_indices_and_update_churn`: sets `state.core_entry_balance` and
 /// returns the core of `epoch`, in core rank order, best first.
 ///
-/// The core of the epoch before `epoch` loses the validators that are no longer attesting
-/// candidates. The target core is the best `CORE_SIZE`, by rank, of what is left of the core
-/// and of the candidates that are not exiting. Its validators outside the core enter in rank
-/// order while the entry budget covers their effective balances, each into a free seat or in
-/// place of the worst ranked validator of the core.
+/// The validators of the core of the epoch before `epoch` stay while they are active, slashed
+/// ones until their exit epoch, so a departure frees a seat and adds no entry budget. The
+/// target core is the best `CORE_SIZE`, by rank, of the core and of the candidates that are not
+/// exiting. Its validators outside the core enter in rank order while the entry budget covers
+/// their cost, each into a free seat or in place of the worst ranked validator of the core. An
+/// entrant costs its effective balance, and twice that of the validator it displaces on top,
+/// since a validator that leaves moves the quorum twice as much as one that enters.
 ///
-/// The budget is the balance carried from the epoch before, the entry churn limit and the
-/// effective balance of the validators that left the core. What is left of it is carried only
-/// if an entrant is waiting for it. During an inactivity leak no validator enters a core that
-/// still has validators: the core keeps its order, and the carried balance grows only by the
-/// departures, up to `MAX_EFFECTIVE_BALANCE_PQ`.
+/// The budget is the balance carried from the epoch before and the entry churn limit. What is
+/// left of it is carried only if an entrant is waiting for it, so it stays below
+/// `3 * MAX_EFFECTIVE_BALANCE_ELECTRA`. During an inactivity leak no validator enters a core
+/// that still has validators: the core keeps its order, and the carried balance is not changed.
 pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     state: &mut BeaconState<E>,
     epoch: Epoch,
     spec: &ChainSpec,
 ) -> Result<Vec<u64>, BeaconStateError> {
-    // In the order of the validator indices.
-    let candidates = state.get_attesting_candidates(epoch);
-    let is_candidate = |validator_index: &u64| {
-        candidates
-            .binary_search(&(*validator_index as usize))
-            .is_ok()
-    };
     let previous_core = state.get_attesting_set(epoch.safe_sub(1)?)?.core().to_vec();
 
-    // Core validators that are no longer candidates leave.
-    let mut departed_balance = 0u64;
+    // Core validators stay while active, slashed ones until their exit epoch.
     let mut core = Vec::with_capacity(previous_core.len());
     for validator_index in previous_core {
-        if is_candidate(&validator_index) {
+        if state
+            .get_validator(validator_index as usize)?
+            .is_active_at(epoch)
+        {
             core.push(validator_index);
-        } else {
-            departed_balance
-                .safe_add_assign(state.get_effective_balance(validator_index as usize)?)?;
         }
     }
-    let core_entry_balance = state.core_entry_balance()?;
 
     // During an inactivity leak no validator enters a non-empty core.
     if state.is_in_inactivity_leak(state.previous_epoch(), spec)? && !core.is_empty() {
-        *state.core_entry_balance_mut()? = std::cmp::min(
-            core_entry_balance.safe_add(departed_balance)?,
-            spec.max_effective_balance_pq,
-        );
         return Ok(core);
     }
-    let mut budget = core_entry_balance
-        .safe_add(get_core_entry_churn_limit(state, spec)?)?
-        .safe_add(departed_balance)?;
+    let mut budget = state
+        .core_entry_balance()?
+        .safe_add(get_core_entry_churn_limit(state, spec)?)?;
 
     // The target core is the top of the core and the non-exiting candidates.
     let mut sorted_core = core.clone();
@@ -209,17 +200,18 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
     let in_core = |validator_index: &u64| sorted_core.binary_search(validator_index).is_ok();
     let outsiders = retain_non_exiting(
         state,
-        candidates
-            .iter()
-            .map(|validator_index| *validator_index as u64)
+        state
+            .get_attesting_candidates(epoch)
+            .into_iter()
+            .map(|validator_index| validator_index as u64)
             .filter(|validator_index| !in_core(validator_index)),
         spec,
     )?;
     let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
-    let mut ranked_core = sort_by_core_rank(state, seed, core.iter().copied(), spec)?;
+    let mut staying = sort_by_core_rank(state, seed, core.iter().copied(), spec)?;
     let ranked_outsiders = sort_by_core_rank(state, seed, outsiders.into_iter(), spec)?;
     let core_size = spec.core_size as usize;
-    let mut target = ranked_core
+    let mut target = staying
         .iter()
         .chain(ranked_outsiders.iter())
         .copied()
@@ -234,12 +226,29 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
         .collect::<Vec<_>>();
     let mut admitted = Vec::new();
     for (rank, validator_index) in entrants.iter().copied() {
-        let effective_balance = state.get_effective_balance(validator_index as usize)?;
-        if effective_balance > budget {
+        // Each entrant takes a free seat or displaces the lowest-ranked core validator, which
+        // counts twice.
+        let mut cost = state.get_effective_balance(validator_index as usize)?;
+        let displaced = if staying.len().safe_add(admitted.len())? >= core_size {
+            staying.last().map(|(_, displaced_index)| *displaced_index)
+        } else {
+            None
+        };
+        if let Some(displaced_index) = displaced {
+            cost.safe_add_assign(
+                state
+                    .get_effective_balance(displaced_index as usize)?
+                    .safe_mul(2)?,
+            )?;
+        }
+        if cost > budget {
             break;
         }
+        if displaced.is_some() {
+            staying.pop();
+        }
         admitted.push((rank, validator_index));
-        budget.safe_sub_assign(effective_balance)?;
+        budget.safe_sub_assign(cost)?;
     }
 
     // The leftover budget is kept only while an entrant waits.
@@ -249,11 +258,9 @@ pub fn compute_core_indices_and_update_churn<E: EthSpec>(
         0
     };
 
-    // Each entrant takes a free seat or displaces the lowest-ranked core validator.
-    ranked_core.extend(admitted);
-    ranked_core.sort_unstable();
-    ranked_core.truncate(core_size);
-    Ok(ranked_core
+    staying.extend(admitted);
+    staying.sort_unstable();
+    Ok(staying
         .into_iter()
         .map(|(_, validator_index)| validator_index)
         .collect())

@@ -27,7 +27,7 @@ use types::{
     ActivationQueue, AttestingSet, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec,
     Checkpoint, CommitteeCache, CountedParticipation, DepositData, Epoch, EthSpec, ExitCache,
     ForkName, ParticipationFlags, PendingDeposit, ProgressiveBalancesCache, RelativeEpoch,
-    Validator, ValidatorCow, compute_deposit_pubkey,
+    Validator, ValidatorCow, compute_validator_deposit_pubkey,
     consts::altair::{
         NUM_FLAG_INDICES, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
     },
@@ -1356,7 +1356,10 @@ impl PendingDepositsContext {
             let mut is_validator_exited = false;
             let mut is_validator_withdrawn = false;
             let validator_pubkey = if pq_enabled {
-                xmss_deposit_pubkey(&compute_deposit_pubkey(&deposit.pubkey))
+                xmss_deposit_pubkey(&compute_validator_deposit_pubkey(
+                    &deposit.pubkey,
+                    &deposit.withdrawal_credentials,
+                ))
             } else {
                 deposit.pubkey
             };

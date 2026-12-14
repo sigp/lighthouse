@@ -3649,14 +3649,14 @@ impl<E: EthSpec> BeaconState<E> {
         }
     }
 
-    /// The effective balance that can enter the core of the attesting set in an epoch, on top
-    /// of that which leaves it (the spec's `get_core_entry_churn_limit`): half of the
-    /// consolidation churn limit.
+    /// The churn limit of an epoch for entry into the core of the attesting set (the spec's
+    /// `get_core_entry_churn_limit`): the exit churn limit, in units of quorum drift, where the
+    /// effective balance of an entrant counts once and that of a displaced core validator twice.
     ///
     /// Like the other churn limits it reads the total active balance cache. Epoch processing
     /// computes its own from the effective balances that it has just updated.
     pub fn get_core_entry_churn_limit(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
-        Ok(self.get_consolidation_churn_limit(spec)?.safe_div(2)?)
+        self.get_exit_churn_limit(spec)
     }
 
     pub fn get_pending_balance_to_withdraw(
@@ -4649,8 +4649,9 @@ pub fn compute_weak_subjectivity_period_gloas(
 
 /// The spec's `compute_weak_subjectivity_period` of Pq (`specs/_features/pq/weak-subjectivity.md`).
 ///
-/// The total is the stake of the core. Exit churn and core entry churn count at weight 1,
-/// since each changes the core.
+/// The total is the stake of the core. A departure from the core funds no entry, so exit,
+/// activation and consolidation churn keep their Gloas weights. Core entry churn already counts
+/// the balance of a displaced validator twice, so it counts at weight 1/3.
 pub fn compute_weak_subjectivity_period_pq(
     total_core_balance: u64,
     exit_churn_limit: u64,
@@ -4659,11 +4660,14 @@ pub fn compute_weak_subjectivity_period_pq(
     core_entry_churn_limit: u64,
     spec: &ChainSpec,
 ) -> Result<Epoch, BeaconStateError> {
-    // delta = exit_churn + activation_churn // 3 + consolidation_churn + core_entry_churn
+    // delta = 2 * exit_churn // 3 + activation_churn // 3 + consolidation_churn
+    //         + core_entry_churn // 3
     let delta = exit_churn_limit
+        .safe_mul(2)?
+        .safe_div(3)?
         .safe_add(activation_churn_limit.safe_div(3)?)?
         .safe_add(consolidation_churn_limit)?
-        .safe_add(core_entry_churn_limit)?;
+        .safe_add(core_entry_churn_limit.safe_div(3)?)?;
     let epochs_for_validator_set_churn = SAFETY_DECAY
         .safe_mul(total_core_balance)?
         .safe_div(delta.safe_mul(200)?)?;
@@ -4719,41 +4723,40 @@ mod weak_subjectivity_tests {
     const GWEI_PER_ETH: u64 = 1_000_000_000;
 
     /// The values of the pyspec test `test_weak_subjectivity_period_counts_core_entry`
-    /// (minimal preset): a core of 32 validators with 8,192 ETH each.
+    /// (minimal preset with the churn quotients of mainnet): a core of 32 validators with
+    /// 8,192 ETH each.
     #[test]
     fn test_compute_weak_subjectivity_period_pq() {
         let spec = crate::MinimalEthSpec::default_spec();
         let total_core_balance = 32 * 8192 * GWEI_PER_ETH;
         let exit_churn_limit = 64 * GWEI_PER_ETH;
         let activation_churn_limit = 64 * GWEI_PER_ETH;
-        let consolidation_churn_limit = 514 * GWEI_PER_ETH;
-        let core_entry_churn_limit = 257 * GWEI_PER_ETH;
+        let consolidation_churn_limit = 4 * GWEI_PER_ETH;
+        let core_entry_churn_limit = 64 * GWEI_PER_ETH;
+        let period = |core_entry_churn_limit| {
+            compute_weak_subjectivity_period_pq(
+                total_core_balance,
+                exit_churn_limit,
+                activation_churn_limit,
+                consolidation_churn_limit,
+                core_entry_churn_limit,
+                &spec,
+            )
+            .unwrap()
+        };
 
-        // delta = 64 + 64 // 3 + 514 + 257 = 856 ETH, and 10 * 262,144 // (2 * 856 * 100) = 15.
-        let ws_period = compute_weak_subjectivity_period_pq(
-            total_core_balance,
-            exit_churn_limit,
-            activation_churn_limit,
-            consolidation_churn_limit,
-            core_entry_churn_limit,
-            &spec,
-        )
-        .unwrap();
-        assert_eq!(ws_period, spec.min_validator_withdrawability_delay + 15);
-
-        // Without the core entry churn the period is longer.
-        let without_core_entry = compute_weak_subjectivity_period_pq(
-            total_core_balance,
-            exit_churn_limit,
-            activation_churn_limit,
-            consolidation_churn_limit,
-            0,
-            &spec,
-        )
-        .unwrap();
+        // delta = 2 * 64 // 3 + 64 // 3 + 4 + 64 // 3 = 89.33 ETH (the divisions are on Gwei),
+        // and 10 * 262,144 // (2 * 89.33 * 100) = 146.
         assert_eq!(
-            without_core_entry,
-            spec.min_validator_withdrawability_delay + 21
+            period(core_entry_churn_limit),
+            spec.min_validator_withdrawability_delay + 146
+        );
+
+        // Without the core entry churn the period is longer, and at weight 1 it is shorter.
+        assert_eq!(period(0), spec.min_validator_withdrawability_delay + 192);
+        assert_eq!(
+            period(3 * core_entry_churn_limit),
+            spec.min_validator_withdrawability_delay + 99
         );
     }
 

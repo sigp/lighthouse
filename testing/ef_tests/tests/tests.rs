@@ -233,6 +233,12 @@ fn bls_eth_fast_aggregate_verify() {
     BlsEthFastAggregateVerifyHandler::default().run();
 }
 
+#[test]
+#[cfg(not(feature = "fake_crypto"))]
+fn xmss_verify() {
+    XmssVerifyHandler::default().run();
+}
+
 /// As for `ssz_static_test_no_run` (below), but also executes the function as a test.
 #[cfg(feature = "fake_crypto")]
 macro_rules! ssz_static_test {

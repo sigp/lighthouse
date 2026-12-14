@@ -295,6 +295,23 @@ bls_eth_handler!(
     "eth_fast_aggregate_verify"
 );
 
+/// Handler of the `xmss/verify` cases, which only the Pq fork has.
+#[derive(Educe)]
+#[educe(Default)]
+pub struct XmssVerifyHandler;
+
+impl Handler for XmssVerifyHandler {
+    type Case = cases::XmssVerify;
+
+    fn runner_name() -> &'static str {
+        "xmss"
+    }
+
+    fn handler_name(&self) -> String {
+        "verify".into()
+    }
+}
+
 /// Handler for SSZ types.
 pub struct SszStaticHandler<T, E> {
     supported_forks: Vec<ForkName>,
