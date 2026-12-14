@@ -1,5 +1,5 @@
-//! Signing with real leanXMSS keys through the store: every message is signed at the leaf of the
-//! schedule, after the leaf is recorded, and a leaf signs one message only.
+//! Signing with real leanXMSS keys through the store: every message is signed at the next unused
+//! leaf of its key, after the leaf is recorded, and a leaf signs one message only.
 
 use super::*;
 use account_utils::eth2_keystore::{PqAccountPath, PqRole};
@@ -13,8 +13,7 @@ use task_executor::test_utils::TestRuntime;
 use tempfile::{TempDir, tempdir};
 use types::{
     BlindedBeaconBlock, Checkpoint, ExecutionPayloadEnvelopePq, ForkName, Spec, XmssPublicKey,
-    XmssSignature, is_valid_vrf_proof, xmss_attestation_leaf_index, xmss_schedule_leaves,
-    xmss_verify,
+    XmssSignature, is_valid_vrf_proof, xmss_verify,
 };
 use xmss::{LeafIndex, XmssSecretKey};
 use zeroize::Zeroizing;
@@ -41,11 +40,14 @@ fn seeds(byte: u8) -> PqSeeds {
     )
 }
 
-/// The leaves of the XMSS keys of these tests: those of the schedule for the first 1,024
-/// slots and epochs.
+/// The leaves of the XMSS keys of these tests. Leaf 0 is that of the registration of a key,
+/// so the first message of a key is signed at leaf 1.
 fn xmss_leaves() -> RangeInclusive<LeafIndex> {
-    xmss_schedule_leaves(1 << 10).unwrap()
+    0..=(1 << 10) - 1
 }
+
+/// The first leaf that the leaf counter of a key hands out.
+const FIRST_LEAF: LeafIndex = 1;
 
 /// The public key of the XMSS key of `seeds(byte)`.
 fn xmss_public_key(byte: u8) -> XmssPublicKey {
@@ -56,7 +58,12 @@ fn xmss_public_key(byte: u8) -> XmssPublicKey {
 
 /// A signer whose XMSS key is expanded.
 fn new_signer(byte: u8) -> Arc<PqSigner> {
-    Arc::new(PqSigner::from_seeds(seeds(byte), xmss_leaves(), VRF_TREE_DEPTH).unwrap())
+    new_signer_over(byte, xmss_leaves())
+}
+
+/// A signer whose XMSS key, over `leaves`, is expanded.
+fn new_signer_over(byte: u8, leaves: RangeInclusive<LeafIndex>) -> Arc<PqSigner> {
+    Arc::new(PqSigner::from_seeds(seeds(byte), leaves, VRF_TREE_DEPTH).unwrap())
 }
 
 /// The name in the validator registry of a validator that registered its XMSS key before the
@@ -143,22 +150,21 @@ impl Harness {
         )
     }
 
-    /// What the slashing protection database answers when `leaf_index` of `signer` is recorded
-    /// for `signing_root`: `Ok(Safe::SameData)` if it already was.
-    fn record_leaf(
+    /// The leaf that the leaf counter of `signer` gives `signing_root`: the leaf of the message
+    /// if the key signed it, the next unused leaf of the key, which is then used, otherwise.
+    fn leaf_of(
         &self,
         validator_pubkey: PublicKeyBytes,
         signer: &PqSigner,
-        leaf_index: LeafIndex,
         signing_root: Hash256,
-    ) -> Result<Safe, NotSafe> {
+    ) -> Result<LeafIndex, NotSafe> {
         let slashing_protection = &self.store.slashing_protection;
         slashing_protection.with_transaction(|txn| {
-            slashing_protection.reserve_xmss_leaf(
+            slashing_protection.next_xmss_leaf(
                 txn,
                 &validator_pubkey,
                 &signer.xmss_public_key(),
-                leaf_index,
+                FIRST_LEAF..=LeafIndex::MAX,
                 signing_root,
             )
         })
@@ -252,11 +258,10 @@ fn payload_attestation_data(slot: Slot) -> PayloadAttestationData {
 }
 
 #[tokio::test]
-async fn a_block_is_signed_at_the_proposal_leaf_of_its_slot_and_once_per_slot() {
+async fn a_block_takes_the_next_leaf_and_is_signed_once_per_slot() {
     let (validator, signer) = (registered_validator(1), new_signer(1));
     let harness = pq_harness(vec![(validator, signer.clone())]).await;
     let slot = Slot::new(CURRENT_SLOT);
-    let leaf_index = xmss_slot_leaf_index(slot, XmssSlotLeaf::BlockProposal).unwrap();
     let domain = harness.domain(Domain::BeaconProposer, current_epoch());
 
     // A block of a later slot is not signed, and nothing is recorded for it.
@@ -274,22 +279,21 @@ async fn a_block_is_signed_at_the_proposal_leaf_of_its_slot_and_once_per_slot() 
     let first = block(&harness.spec, CURRENT_SLOT, 1);
     let signing_root = first.signing_root(domain);
     let signature = harness.sign_block(validator, first.clone()).await.unwrap();
-    assert_eq!(signature.leaf_index(), leaf_index);
+    assert_eq!(signature.leaf_index(), FIRST_LEAF);
     assert!(xmss_verify(
         &signer.xmss_public_key(),
         signing_root,
         &signature
     ));
     assert_eq!(
-        harness.record_leaf(validator, &signer, leaf_index, signing_root),
-        Ok(Safe::SameData)
+        harness.leaf_of(validator, &signer, signing_root),
+        Ok(FIRST_LEAF)
     );
 
-    // The same block again gives the same signature.
+    // The same block again gives the same signature, at the same leaf.
     assert_eq!(harness.sign_block(validator, first).await, Ok(signature));
 
-    // Another block of the slot is a double proposal, and would be a second message at the
-    // leaf: it is refused and the record of the first block stays.
+    // Another block of the slot is a double proposal: it is refused and takes no leaf.
     let second = block(&harness.spec, CURRENT_SLOT, 2);
     assert!(matches!(
         harness.sign_block(validator, second).await,
@@ -297,25 +301,26 @@ async fn a_block_is_signed_at_the_proposal_leaf_of_its_slot_and_once_per_slot() 
             InvalidBlock::DoubleBlockProposal(_)
         )))
     ));
-    assert_eq!(
-        harness.record_leaf(validator, &signer, leaf_index, signing_root),
-        Ok(Safe::SameData)
-    );
 
-    // The interchange format cannot carry the record of the leaf, and the refused export
-    // leaves the validator enabled.
+    // The interchange format cannot carry the leaf counter, and the refused export leaves the
+    // validator enabled.
     assert!(matches!(
         harness.store.export_slashing_protection_for_keys(&[validator]),
         Err(InterchangeError::XmssLeavesNotRepresentable(pubkey)) if pubkey == validator
     ));
     assert_eq!(
-        harness.record_leaf(validator, &signer, leaf_index, signing_root),
-        Ok(Safe::SameData)
+        harness.leaf_of(validator, &signer, signing_root),
+        Ok(FIRST_LEAF)
+    );
+    // The next message of the key takes the leaf after that of the block.
+    assert_eq!(
+        harness.leaf_of(validator, &signer, Hash256::repeat_byte(0xfe)),
+        Ok(FIRST_LEAF + 1)
     );
 }
 
 #[tokio::test]
-async fn attestations_are_signed_at_the_leaf_of_their_target_epoch_and_once_per_epoch() {
+async fn attestations_take_the_next_leaf_and_are_signed_once_per_target_epoch() {
     let deposited_signer = new_signer(2);
     let validators = vec![
         (registered_validator(1), new_signer(1)),
@@ -327,7 +332,6 @@ async fn attestations_are_signed_at_the_leaf_of_their_target_epoch_and_once_per_
     ];
     let harness = pq_harness(validators.clone()).await;
     let data = attestation_data(CURRENT_SLOT, 1);
-    let leaf_index = xmss_attestation_leaf_index(current_epoch()).unwrap();
     let signing_root = data.signing_root(harness.domain(Domain::BeaconAttester, current_epoch()));
 
     let signed = harness
@@ -350,13 +354,14 @@ async fn attestations_are_signed_at_the_leaf_of_their_target_epoch_and_once_per_
                 )
             })
             .expect("each validator signed the attestation");
-        assert_eq!(attestation.signature.leaf_index(), leaf_index);
+        // Each key has a leaf counter of its own.
+        assert_eq!(attestation.signature.leaf_index(), FIRST_LEAF);
         assert_eq!(attestation.data, data);
         assert_eq!(attestation.attester_index, 7);
         assert_eq!(attestation.committee_index, 3);
         assert_eq!(
-            harness.record_leaf(*validator_pubkey, signer, leaf_index, signing_root),
-            Ok(Safe::SameData)
+            harness.leaf_of(*validator_pubkey, signer, signing_root),
+            Ok(FIRST_LEAF)
         );
     }
 
@@ -385,13 +390,8 @@ async fn attestations_are_signed_at_the_leaf_of_their_target_epoch_and_once_per_
             InvalidAttestation::DoubleVote(_)
         )))
     ));
-    assert_eq!(
-        harness.record_leaf(*validator, signer, leaf_index, signing_root),
-        Ok(Safe::SameData)
-    );
 
-    // An attestation whose target is not the epoch of its slot is not signed, and the leaf of
-    // its target epoch is not recorded.
+    // An attestation whose target is not the epoch of its slot is not signed.
     let mut wrong_target = attestation_data(CURRENT_SLOT, 1);
     wrong_target.target.epoch += 1;
     assert!(matches!(
@@ -401,21 +401,17 @@ async fn attestations_are_signed_at_the_leaf_of_their_target_epoch_and_once_per_
             .await,
         Err(Error::Middleware(_))
     ));
-    let wrong_target_root = wrong_target
-        .signing_root(harness.domain(Domain::BeaconAttester, wrong_target.target.epoch));
+
+    // None of the refused attestations took a leaf: the next message of the key takes the leaf
+    // after that of the attestation.
     assert_eq!(
-        harness.record_leaf(
-            *validator,
-            signer,
-            xmss_attestation_leaf_index(wrong_target.target.epoch).unwrap(),
-            wrong_target_root
-        ),
-        Ok(Safe::Valid)
+        harness.leaf_of(*validator, signer, Hash256::repeat_byte(0xfe)),
+        Ok(FIRST_LEAF + 1)
     );
 }
 
 #[tokio::test]
-async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
+async fn every_message_of_a_key_takes_a_leaf_of_its_own() {
     let (validator, signer) = (registered_validator(1), new_signer(1));
     let harness = pq_harness(vec![(validator, signer.clone())]).await;
     let slot = Slot::new(CURRENT_SLOT);
@@ -423,7 +419,6 @@ async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
 
     // A payload timeliness vote.
     let data = payload_attestation_data(slot);
-    let leaf_index = xmss_slot_leaf_index(slot, XmssSlotLeaf::PayloadAttestation).unwrap();
     let signing_root = data.signing_root(harness.domain(Domain::PTCAttester, current_epoch()));
     let message = harness
         .store
@@ -432,8 +427,9 @@ async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
         .unwrap();
     assert_eq!(message.validator_index, 0);
     assert_eq!(message.data, data);
-    assert_eq!(message.signature.leaf_index(), leaf_index);
+    assert_eq!(message.signature.leaf_index(), FIRST_LEAF);
     assert!(xmss_verify(&public_key, signing_root, &message.signature));
+    // The same vote again is the same message, at the same leaf.
     assert_eq!(
         harness
             .store
@@ -441,21 +437,23 @@ async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
             .await,
         Ok(message)
     );
+    // Another vote for the slot cannot be slashed. It is another message, so it is signed at
+    // another leaf.
     let other_vote = PayloadAttestationData {
         payload_present: false,
         ..data
     };
-    assert_eq!(
-        harness
-            .store
-            .sign_pq_payload_attestation(validator, other_vote)
-            .await,
-        Err(Error::Slashable(NotSafe::ConflictingXmssLeaf(leaf_index)))
-    );
-    assert_eq!(
-        harness.record_leaf(validator, &signer, leaf_index, signing_root),
-        Ok(Safe::SameData)
-    );
+    let other_message = harness
+        .store
+        .sign_pq_payload_attestation(validator, other_vote.clone())
+        .await
+        .unwrap();
+    assert_eq!(other_message.signature.leaf_index(), FIRST_LEAF + 1);
+    assert!(xmss_verify(
+        &public_key,
+        other_vote.signing_root(harness.domain(Domain::PTCAttester, current_epoch())),
+        &other_message.signature
+    ));
 
     // Proposer preferences, for a proposal of a later slot.
     let proposal_slot = slot + 3;
@@ -466,8 +464,6 @@ async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
         fee_recipient: Address::repeat_byte(3),
         target_gas_limit: 60_000_000,
     };
-    let leaf_index =
-        xmss_slot_leaf_index(proposal_slot, XmssSlotLeaf::ProposerPreferences).unwrap();
     let signing_root = preferences.signing_root(harness.domain(
         Domain::ProposerPreferences,
         proposal_slot.epoch(E::slots_per_epoch()),
@@ -478,28 +474,16 @@ async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
         .await
         .unwrap();
     assert_eq!(signed_preferences.message, preferences);
-    assert_eq!(signed_preferences.signature.leaf_index(), leaf_index);
+    assert_eq!(signed_preferences.signature.leaf_index(), FIRST_LEAF + 2);
     assert!(xmss_verify(
         &public_key,
         signing_root,
         &signed_preferences.signature
     ));
-    let other_preferences = ProposerPreferences {
-        target_gas_limit: 30_000_000,
-        ..preferences
-    };
-    assert!(matches!(
-        harness
-            .store
-            .sign_pq_proposer_preferences(validator, other_preferences)
-            .await,
-        Err(Error::Slashable(NotSafe::ConflictingXmssLeaf(leaf))) if leaf == leaf_index
-    ));
 
     // The envelope of a payload that the proposer built itself.
     let mut envelope = ExecutionPayloadEnvelopePq::<E>::empty();
     envelope.payload.slot_number = slot;
-    let leaf_index = xmss_slot_leaf_index(slot, XmssSlotLeaf::PayloadEnvelope).unwrap();
     let signing_root =
         envelope.signing_root(harness.domain(Domain::BeaconBuilder, current_epoch()));
     let signed_envelope = harness
@@ -511,32 +495,95 @@ async fn slot_messages_are_signed_at_their_leaves_and_once_per_slot() {
         panic!("a Pq envelope is signed as a Pq envelope");
     };
     assert_eq!(signed_envelope.message, envelope);
-    assert_eq!(signed_envelope.signature.leaf_index(), leaf_index);
+    assert_eq!(signed_envelope.signature.leaf_index(), FIRST_LEAF + 3);
     assert!(xmss_verify(
         &public_key,
         signing_root,
         &signed_envelope.signature
     ));
-    let mut other_envelope = envelope;
-    other_envelope.beacon_block_root = Hash256::repeat_byte(9);
-    assert!(matches!(
+
+    // The block of the slot, and an attestation.
+    let signature = harness
+        .sign_block(validator, block(&harness.spec, CURRENT_SLOT, 1))
+        .await
+        .unwrap();
+    assert_eq!(signature.leaf_index(), FIRST_LEAF + 4);
+    let signature = harness
+        .store
+        .sign_pq_attestation_data(validator, &attestation_data(CURRENT_SLOT, 1))
+        .await
+        .unwrap();
+    assert_eq!(signature.leaf_index(), FIRST_LEAF + 5);
+
+    // A message that was signed before is still signed at the leaf it has.
+    assert_eq!(
         harness
             .store
-            .sign_execution_payload_envelope(
-                validator,
-                ExecutionPayloadEnvelope::Pq(other_envelope)
-            )
+            .sign_pq_proposer_preferences(validator, preferences)
             .await,
-        Err(Error::Slashable(NotSafe::ConflictingXmssLeaf(leaf))) if leaf == leaf_index
-    ));
-
-    // The block of the slot has a leaf of its own, next to those of the other messages.
-    assert!(
-        harness
-            .sign_block(validator, block(&harness.spec, CURRENT_SLOT, 1))
-            .await
-            .is_ok()
+        Ok(signed_preferences)
     );
+}
+
+#[tokio::test]
+async fn a_key_signs_at_its_leaves_only_and_not_at_its_registration_leaf() {
+    // A key over the registration leaf and two more, and a key over leaves that begin later.
+    let (short_lived, short_lived_signer) = (registered_validator(1), new_signer_over(1, 0..=2));
+    let (late, late_signer) = (registered_validator(2), new_signer_over(2, 40..=41));
+    let harness = pq_harness(vec![
+        (short_lived, short_lived_signer),
+        (late, late_signer.clone()),
+    ])
+    .await;
+    let slot = Slot::new(CURRENT_SLOT);
+    let vote = |payload_present| PayloadAttestationData {
+        payload_present,
+        ..payload_attestation_data(slot)
+    };
+    let store = &harness.store;
+    let leaf_of_vote = |validator, data| async move {
+        store
+            .sign_pq_payload_attestation(validator, data)
+            .await
+            .map(|message| message.signature.leaf_index())
+    };
+
+    assert_eq!(leaf_of_vote(short_lived, vote(true)).await, Ok(1));
+    assert_eq!(leaf_of_vote(short_lived, vote(false)).await, Ok(2));
+    // The key has no leaf left: it signs nothing new, and still signs again what it signed.
+    let block_of_slot = block(&harness.spec, CURRENT_SLOT, 1);
+    for _ in 0..2 {
+        assert_eq!(
+            harness.sign_block(short_lived, block_of_slot.clone()).await,
+            Err(Error::Slashable(NotSafe::XmssLeavesExhausted {
+                last_leaf: 2
+            }))
+        );
+    }
+    assert_eq!(leaf_of_vote(short_lived, vote(false)).await, Ok(2));
+    // The block that was not signed is not in the slashing protection database either: its
+    // record and its leaf are one transaction.
+    assert_eq!(
+        harness
+            .store
+            .slashing_protection
+            .check_and_insert_block_proposal(
+                &short_lived,
+                &block(&harness.spec, CURRENT_SLOT, 2).block_header(),
+                harness.domain(Domain::BeaconProposer, current_epoch()),
+            ),
+        Ok(Safe::Valid)
+    );
+
+    assert_eq!(leaf_of_vote(late, vote(true)).await, Ok(40));
+    assert_eq!(leaf_of_vote(late, vote(false)).await, Ok(41));
+    assert!(matches!(
+        harness.sign_block(late, block_of_slot).await,
+        Err(Error::Slashable(NotSafe::XmssLeavesExhausted {
+            last_leaf: 41
+        }))
+    ));
+    assert_eq!(late_signer.xmss_key().unwrap().leaf_indices(), 40..=41);
 }
 
 #[tokio::test]
@@ -684,10 +731,7 @@ async fn xmss_keys_do_not_sign_before_the_pq_fork() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        signed_preferences.signature.leaf_index(),
-        xmss_slot_leaf_index(proposal_slot, XmssSlotLeaf::ProposerPreferences).unwrap()
-    );
+    assert_eq!(signed_preferences.signature.leaf_index(), FIRST_LEAF);
 }
 
 #[tokio::test]
@@ -799,8 +843,8 @@ async fn doppelganger_protection_holds_back_every_xmss_signature() {
     );
 
     let slot = Slot::new(CURRENT_SLOT);
-    // A payload timeliness vote cannot be slashed, but two instances of a key that sign two
-    // votes at the leaf of the slot expose the leaf.
+    // A payload timeliness vote cannot be slashed, but two instances of a key each hand out
+    // the leaves of the key, and two messages at one leaf expose the leaf.
     assert_eq!(
         harness
             .store

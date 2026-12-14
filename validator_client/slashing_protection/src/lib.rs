@@ -38,9 +38,11 @@ pub enum NotSafe {
     DisabledValidator(PublicKeyBytes),
     InvalidBlock(InvalidBlock),
     InvalidAttestation(InvalidAttestation),
-    /// The XMSS key already signed another message at this leaf. A second signature at the leaf
-    /// would let anyone forge signatures at it.
-    ConflictingXmssLeaf(u32),
+    /// The XMSS key has signed at every leaf up to `last_leaf`, the last one that its leaf
+    /// counter may hand out. It signs no new message: the validator needs another key.
+    XmssLeavesExhausted {
+        last_leaf: u32,
+    },
     PermissionsError,
     IOError(ErrorKind),
     SQLError(String),

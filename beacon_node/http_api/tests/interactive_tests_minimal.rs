@@ -16,7 +16,7 @@ use types::{
     ExecutionPayloadEnvelope, ForkName, Hash256, PayloadAttestationMessage, ProposerSlashing,
     SignedBeaconBlockHeader, SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopePq,
     SignedRoot, SignedVoluntaryExit, SingleAttestation, SingleAttestationPq, Slot, Spec, Uint256,
-    VoluntaryExit, XmssSlotLeaf,
+    VoluntaryExit,
 };
 
 type E = Spec;
@@ -152,12 +152,7 @@ async fn pq_validator_endpoints() {
             spec.get_domain(epoch, Domain::BeaconBuilder, &fork, genesis_validators_root);
         let signed_envelope =
             SignedExecutionPayloadEnvelope::<E>::Pq(SignedExecutionPayloadEnvelopePq {
-                signature: harness.sign_xmss_at_slot(
-                    proposer_index,
-                    envelope.signing_root(builder_domain),
-                    slot,
-                    XmssSlotLeaf::PayloadEnvelope,
-                ),
+                signature: harness.sign_xmss(proposer_index, envelope.signing_root(builder_domain)),
                 message: envelope,
             });
         client
@@ -202,10 +197,9 @@ async fn pq_validator_endpoints() {
             attestations.push(SingleAttestationPq {
                 committee_index: duty.committee_index,
                 attester_index: duty.validator_index,
-                signature: harness.sign_xmss_attestation(
+                signature: harness.sign_xmss(
                     duty.validator_index as usize,
                     data.signing_root(attester_domain),
-                    data.target.epoch,
                 ),
                 data,
             });

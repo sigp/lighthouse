@@ -2458,12 +2458,7 @@ async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
     let signing_root = message.signing_root(domain);
 
     // The same block, signed by another validator.
-    let signed_by_another = harness.sign_xmss_at_slot(
-        other_validator,
-        signing_root,
-        slot,
-        XmssSlotLeaf::BlockProposal,
-    );
+    let signed_by_another = harness.sign_xmss(other_validator, signing_root);
     for signature in [signed_by_another] {
         let forged_block =
             Arc::new(SignedBeaconBlock::from_block_pq(message.clone(), signature).unwrap());
@@ -2498,7 +2493,7 @@ async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
     assert_ne!(harness.head_block_root(), block_root);
 
     // The valid block is imported. Its envelope with the signature of another validator is
-    // rejected, and so is one signed at another leaf than the one the signature claims.
+    // rejected.
     let verified_block = harness
         .chain
         .verify_block_for_gossip(block.clone())
@@ -2521,12 +2516,7 @@ async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
         envelope.signing_root(&state.fork(), state.genesis_validators_root(), &spec);
     let forged_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
         message: envelope.message.clone(),
-        signature: harness.sign_xmss_at_slot(
-            other_validator,
-            envelope_signing_root,
-            slot,
-            XmssSlotLeaf::PayloadEnvelope,
-        ),
+        signature: harness.sign_xmss(other_validator, envelope_signing_root),
     });
     let envelope_error = harness
         .chain
@@ -2938,8 +2928,7 @@ async fn pq_attestations_and_payload_votes_with_invalid_signatures_are_rejected(
 
     // Signed by another validator.
     let mut signed_by_another = attestation.clone();
-    signed_by_another.signature =
-        harness.sign_xmss_attestation(outsider, signing_root, target_epoch);
+    signed_by_another.signature = harness.sign_xmss(outsider, signing_root);
     assert!(matches!(
         verify(&signed_by_another, subnet_id),
         Err(AttnError::InvalidSignature)
@@ -2956,7 +2945,7 @@ async fn pq_attestations_and_payload_votes_with_invalid_signatures_are_rejected(
     // From a validator that is not in the committee, with its own valid signature.
     let mut from_outsider = attestation.clone();
     from_outsider.attester_index = outsider as u64;
-    from_outsider.signature = harness.sign_xmss_attestation(outsider, signing_root, target_epoch);
+    from_outsider.signature = harness.sign_xmss(outsider, signing_root);
     assert!(matches!(
         verify(&from_outsider, subnet_id),
         Err(AttnError::AttesterNotInCommittee { .. })
@@ -3132,8 +3121,7 @@ async fn pq_slashings_are_verified_pooled_and_included() {
     );
 
     // A double vote in epoch 0. The proposer and three others sign both attestations, and each
-    // attestation has one more attester who signs it alone. No validator attested so far, so
-    // the leaves of the attestations of epoch 0 are unused. The others propose no block of the
+    // attestation has one more attester who signs it alone. The others propose no block of the
     // epoch, which a slashed validator cannot do.
     let others = (0..LOW_VALIDATOR_COUNT as u64)
         .filter(|validator_index| !proposers.contains(validator_index))
@@ -3148,15 +3136,20 @@ async fn pq_slashings_are_verified_pooled_and_included() {
         &[double_voters.clone(), vec![only_second_vote]].concat(),
         Epoch::new(0),
     );
-    for (signature_1, signature_2) in attester_slashing
-        .attestation_1
-        .signatures()
-        .zip(attester_slashing.attestation_2.signatures())
-    {
+    let leaves_of = |attestation: &IndexedAttestationPq<E>| {
+        attestation
+            .attesting_indices
+            .iter()
+            .copied()
+            .zip(attestation.signatures().map(XmssSignature::leaf_index))
+            .collect::<HashMap<_, _>>()
+    };
+    let leaves_1 = leaves_of(&attester_slashing.attestation_1);
+    let leaves_2 = leaves_of(&attester_slashing.attestation_2);
+    for validator_index in &double_voters {
         assert_ne!(
-            signature_1.leaf_index(),
-            signature_2.leaf_index(),
-            "the two votes must not be signed at one leaf"
+            leaves_1[validator_index], leaves_2[validator_index],
+            "the two votes of a validator must not be signed at one leaf"
         );
     }
 
@@ -4001,7 +3994,6 @@ async fn pq_checkpoint_sync_backfills_blocks_and_envelopes() {
     let SignedExecutionPayloadEnvelope::Pq(envelope) = Arc::unwrap_or_clone(envelope) else {
         panic!("the envelope of a Pq block is a Pq envelope");
     };
-    let slot = block.slot();
     let fork = spec.fork_at_epoch(block.epoch());
     let other_validator = (block.message().proposer_index() as usize + 1) % LOW_VALIDATOR_COUNT;
     let available_envelope = |envelope: SignedExecutionPayloadEnvelope<E>| {
@@ -4024,12 +4016,7 @@ async fn pq_checkpoint_sync_backfills_blocks_and_envelopes() {
     );
     let forged_block = SignedBeaconBlock::from_block_pq(
         message.clone(),
-        harness.sign_xmss_at_slot(
-            other_validator,
-            message.signing_root(proposer_domain),
-            slot,
-            XmssSlotLeaf::BlockProposal,
-        ),
+        harness.sign_xmss(other_validator, message.signing_root(proposer_domain)),
     )
     .unwrap();
     assert_eq!(forged_block.canonical_root(), block_root);
@@ -4045,11 +4032,9 @@ async fn pq_checkpoint_sync_backfills_blocks_and_envelopes() {
     // Its envelope, signed by another validator.
     let forged_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
         message: envelope.message.clone(),
-        signature: harness.sign_xmss_at_slot(
+        signature: harness.sign_xmss(
             other_validator,
             envelope.signing_root(&fork, genesis_validators_root, &spec),
-            slot,
-            XmssSlotLeaf::PayloadEnvelope,
         ),
     });
     let mut batch_with_forged_envelope = blocks_to_backfill.clone();

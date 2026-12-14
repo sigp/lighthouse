@@ -1,11 +1,17 @@
 //! Signing with the post-quantum keys of validators, from the Pq fork on.
 //!
-//! A leanXMSS key must never sign two different messages at one leaf. Every signature here is
-//! made at the leaf that the schedule of `types::pq` gives its message, and only after the
-//! slashing protection database has committed that the leaf signs that message: see
-//! [`LighthouseValidatorStore::sign_pq`]. A second instance of a key breaks that record as it
-//! breaks slashing protection, so every signature, slashable or not, waits for doppelganger
-//! protection.
+//! A leanXMSS key must never sign two different messages at one leaf. The beacon chain accepts a
+//! signature at any leaf, so the leaf of a message is the signer's choice: every message here
+//! takes the next unused leaf of its key, from the leaf counter that the slashing protection
+//! database keeps for the key (the `get_next_xmss_leaf_index` of the spec's validator guide),
+//! and is signed only after the database has committed that the leaf signs that message: see
+//! [`LighthouseValidatorStore::sign_pq`]. The counter is as good as that database. A second
+//! instance of a key, or a database that lost its records or is an older copy, hands out
+//! leaves that the key already signed at, so every signature, slashable or not, waits for
+//! doppelganger protection.
+//!
+//! Leaf 0 of a key signs the proof of possession of its registration (EIP-8483), so the
+//! counter of a key starts at leaf 1.
 //!
 //! All work on the keys runs on blocking threads that the work pool of `pq_work` admits.
 //!
@@ -39,11 +45,14 @@ use task_executor::RayonPoolType;
 use tracing::{debug, info, warn};
 use types::{
     AttestationData, Domain, Epoch, EthSpec, Hash256, SignedRoot, SingleAttestationPq, Slot,
-    VrfProof, VrfRoot, XmssLeafIndexError, XmssPublicKey, XmssSignature,
-    xmss_attestation_leaf_index,
+    VrfProof, VrfRoot, XmssPublicKey, XmssSignature,
 };
 use validator_store::{AttestationToSign, ValidatorStore};
 use xmss::{LeafIndex, XmssSecretKey};
+
+/// The leaf of an XMSS key that signs the proof of possession of the key's registration. The
+/// leaf counter of a key hands out the leaves after it.
+const XMSS_REGISTRATION_LEAF: LeafIndex = 0;
 
 /// What a message that a validator signs with its XMSS key adds to the slashing protection
 /// database, next to its leaf.
@@ -275,17 +284,18 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .map_err(|_| Error::ExecutorError)
     }
 
-    /// Sign `signing_root` at `leaf_index` with the XMSS key of `validator_pubkey`.
+    /// Sign `signing_root` with the XMSS key of `validator_pubkey`, at the next unused leaf of
+    /// the key.
     ///
     /// Before the signature is made, one transaction of the slashing protection database
-    /// records what `slashable` describes and that the leaf signs `signing_root`. If the key
-    /// already signed another message at the leaf, or the message is slashable, nothing is
-    /// recorded or signed. The same message can be signed again at its leaf, which gives the
-    /// same signature: a leaf whose signature was never released is not lost.
+    /// records what `slashable` describes, takes the next leaf of the key and records that it
+    /// signs `signing_root`. If the message is slashable, or the key has no leaf left, nothing
+    /// is recorded or signed. A message that the key signed before is signed again at the leaf
+    /// it has, which gives the same signature: a leaf whose signature was never released is
+    /// not lost, and signing a message again uses no leaf.
     pub(super) async fn sign_pq(
         &self,
         validator_pubkey: PublicKeyBytes,
-        leaf_index: LeafIndex,
         signing_root: Hash256,
         slashable: PqSlashable,
     ) -> Result<XmssSignature, Error> {
@@ -295,12 +305,15 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         self.run_pq_work(WorkClass::Live, move || {
             // The key is checked against the identity that its keystore claims before anything
             // is recorded for it.
-            state.xmss_key(&signer)?;
+            let xmss_key = state.xmss_key(&signer)?;
             let xmss_public_key = signer.xmss_public_key();
+            let (first_leaf, last_leaf) = xmss_key.leaf_indices().into_inner();
+            let counter_leaves =
+                first_leaf.max(XMSS_REGISTRATION_LEAF.saturating_add(1))..=last_leaf;
 
             // Committed before the signature exists. A failure after this point leaves the
-            // leaf reserved for this message.
-            slashing_protection
+            // leaf with this message.
+            let leaf_index = slashing_protection
                 .with_transaction(|txn| {
                     match slashable {
                         PqSlashable::Block { slot } => {
@@ -322,11 +335,11 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                         }
                         PqSlashable::No => {}
                     }
-                    slashing_protection.reserve_xmss_leaf(
+                    slashing_protection.next_xmss_leaf(
                         txn,
                         &validator_pubkey,
                         &xmss_public_key,
-                        leaf_index,
+                        counter_leaves,
                         signing_root,
                     )
                 })
@@ -358,7 +371,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         .await
     }
 
-    /// Sign the attestation with `data` of `validator_pubkey`, at the leaf of its target epoch.
+    /// Sign the attestation with `data` of `validator_pubkey`.
     pub(super) async fn sign_pq_attestation_data(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -366,8 +379,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     ) -> Result<XmssSignature, Error> {
         let target_epoch = data.target.epoch;
         self.check_pq_signing_epoch(target_epoch)?;
-        // The leaf of an epoch signs one attestation, so it is not spent on one that no block
-        // can include.
+        // No leaf, and no target epoch of the slashing protection database, is spent on an
+        // attestation that no block can include.
         if data.slot.epoch(E::slots_per_epoch()) != target_epoch {
             return Err(Error::Middleware(format!(
                 "attestation data of slot {} has target epoch {target_epoch}",
@@ -379,7 +392,6 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .domain_hash(&self.spec);
         self.sign_pq(
             validator_pubkey,
-            xmss_attestation_leaf_index(target_epoch).map_err(pq_leaf_error)?,
             data.signing_root(domain),
             PqSlashable::Attestation {
                 source: data.source.epoch,
@@ -580,10 +592,6 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     }
 }
 
-pub(super) fn pq_leaf_error(error: XmssLeafIndexError) -> Error {
-    Error::Middleware(format!("no XMSS leaf: {error:?}"))
-}
-
 /// Count the result of signing a slashable message with an XMSS key in `counter`, and log a
 /// failure.
 pub(super) fn record_pq_signing_result<R>(
@@ -602,6 +610,15 @@ pub(super) fn record_pq_signing_result<R>(
                 "Not signing for unregistered validator"
             );
             validator_metrics::UNREGISTERED
+        }
+        Err(Error::Slashable(NotSafe::XmssLeavesExhausted { last_leaf })) => {
+            crit!(
+                kind,
+                ?validator_pubkey,
+                last_leaf,
+                "Not signing: the XMSS key has signed at all of its leaves"
+            );
+            return;
         }
         Err(Error::Slashable(error)) => {
             crit!(

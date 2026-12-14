@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, LazyLock, Mutex};
-use types::{ValidatorPqData, VrfRoot, VrfTree, XmssPublicKey, xmss_schedule_leaves};
+use types::{ValidatorPqData, VrfRoot, VrfTree, XmssPublicKey};
 use xmss::{LeafIndex, XmssSecretKey};
 use zeroize::Zeroizing;
 
@@ -19,16 +19,18 @@ use zeroize::Zeroizing;
 /// the first `2^14` slots.
 pub const INTEROP_VRF_TREE_DEPTH: usize = 14;
 
-/// The number of slots, from genesis, whose messages the XMSS key of an interop validator
-/// signs: its leaves are those of the leaf schedule of `types::pq` for these slots.
+/// The number of leaves of the XMSS key of an interop validator: leaf 0, which signs the
+/// registration of a key, and one leaf for each of the `2^15 - 1` messages that the validator
+/// signs after it.
 ///
-/// Generating a key takes time in proportion to its leaves: about half a second for the 8
-/// leaves of each of these slots.
-pub const INTEROP_XMSS_SLOTS: u64 = 1 << 12;
+/// The public key of a validator depends on the leaves of its key, so whatever builds a genesis
+/// state and whatever signs for its validators must use the same leaves. Generating a key takes
+/// time in proportion to its leaves: about half a second for these.
+pub const INTEROP_XMSS_LEAVES: LeafIndex = 1 << 15;
 
-/// The leaves of the XMSS key of an interop validator.
-pub fn interop_xmss_leaves() -> Result<RangeInclusive<LeafIndex>, xmss::Error> {
-    xmss_schedule_leaves(INTEROP_XMSS_SLOTS).ok_or(xmss::Error::EmptyLeafRange)
+/// The leaves of the XMSS key of an interop validator: the first [`INTEROP_XMSS_LEAVES`].
+pub fn interop_xmss_leaves() -> RangeInclusive<LeafIndex> {
+    0..=INTEROP_XMSS_LEAVES - 1
 }
 
 /// The XMSS seed of an interop validator, `sha256("leanxmss-seed" || bls_secret_key)`.
@@ -69,7 +71,7 @@ impl PqKeys {
         Self::from_seeds(
             &interop_xmss_seed(key),
             &interop_vrf_seed(key),
-            interop_xmss_leaves()?,
+            interop_xmss_leaves(),
             vrf_tree_depth,
         )
     }
@@ -151,8 +153,8 @@ mod tests {
         assert!(Arc::ptr_eq(&keys[1], &again[1]));
 
         let expanded = PqKeys::interop(&keypairs[0].sk, depth).unwrap();
-        let leaves = interop_xmss_leaves().unwrap();
-        assert_eq!(leaves.clone().count() as u64, 8 * INTEROP_XMSS_SLOTS);
+        let leaves = interop_xmss_leaves();
+        assert_eq!(leaves, 0..=(1 << 15) - 1);
         assert_eq!(expanded.xmss.leaf_indices(), leaves);
         assert_eq!(expanded.xmss_pubkey(), keys[0].xmss_pubkey());
         assert_eq!(expanded.vrf_root(), keys[0].vrf_root());

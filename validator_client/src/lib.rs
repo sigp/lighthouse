@@ -957,8 +957,7 @@ async fn install_interop_pq_signers(
          knows a BLS key can sign for its validator: use this for interop testing only"
     );
     let started = Instant::now();
-    let xmss_leaves = genesis::interop_xmss_leaves()
-        .map_err(|e| format!("Unable to derive interop PQ keys: {e}"))?;
+    let xmss_leaves = genesis::interop_xmss_leaves();
     let signers = executor
         .spawn_blocking_with_rayon_async(RayonPoolType::HighPriority, move || {
             keypairs

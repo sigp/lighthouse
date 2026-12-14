@@ -30,7 +30,7 @@ use types::{
     SignedRoot, SignedValidatorRegistrationData, SignedVoluntaryExit, SingleAttestation,
     SingleAttestationPq, Slot, SyncAggregatorSelectionData, SyncCommitteeContribution,
     SyncCommitteeMessage, SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
-    VoluntaryExit, VrfProof, XmssSlotLeaf, graffiti::GraffitiString, xmss_slot_leaf_index,
+    VoluntaryExit, VrfProof, graffiti::GraffitiString,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
@@ -479,8 +479,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         })
     }
 
-    /// A block of the Pq fork is signed with the validator's XMSS key, at the block proposal
-    /// leaf of its slot.
+    /// A block of the Pq fork is signed with the validator's XMSS key.
     async fn sign_abstract_block<Payload: AbstractExecPayload<E>>(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -505,12 +504,9 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let domain_hash = signing_context.domain_hash(&self.spec);
 
         if block.to_ref().fork_name_unchecked().pq_enabled() {
-            let leaf_index = xmss_slot_leaf_index(block.slot(), XmssSlotLeaf::BlockProposal)
-                .map_err(pq::pq_leaf_error)?;
             let result = self
                 .sign_pq(
                     validator_pubkey,
-                    leaf_index,
                     block.signing_root(domain_hash),
                     pq::PqSlashable::Block { slot: block.slot() },
                 )
@@ -1569,8 +1565,6 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         let signature = self
             .sign_pq(
                 validator_pubkey,
-                xmss_slot_leaf_index(data.slot, XmssSlotLeaf::PayloadAttestation)
-                    .map_err(pq::pq_leaf_error)?,
                 data.signing_root(domain_hash),
                 pq::PqSlashable::No,
             )
@@ -1586,8 +1580,7 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     /// Sign an `ExecutionPayloadEnvelope` for Gloas (local building).
     /// The proposer acts as the builder and signs with the BeaconBuilder domain.
     ///
-    /// An envelope of the Pq fork is signed with the validator's XMSS key, at the payload
-    /// envelope leaf of its slot.
+    /// An envelope of the Pq fork is signed with the validator's XMSS key.
     async fn sign_execution_payload_envelope(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -1605,8 +1598,6 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
                 let signature = self
                     .sign_pq(
                         validator_pubkey,
-                        xmss_slot_leaf_index(slot, XmssSlotLeaf::PayloadEnvelope)
-                            .map_err(pq::pq_leaf_error)?,
                         envelope.signing_root(domain_hash),
                         pq::PqSlashable::No,
                     )
@@ -1689,8 +1680,6 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
         let signature = self
             .sign_pq(
                 validator_pubkey,
-                xmss_slot_leaf_index(proposal_slot, XmssSlotLeaf::ProposerPreferences)
-                    .map_err(pq::pq_leaf_error)?,
                 preferences.signing_root(domain_hash),
                 pq::PqSlashable::No,
             )
