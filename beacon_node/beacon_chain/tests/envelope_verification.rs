@@ -252,8 +252,7 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
     );
 }
 
-/// An envelope whose payload doesn't hash to its declared `block_hash` must be rejected from
-/// every source, and its gas limit must not be cached under the declared hash.
+/// Envelopes with a bad block hash are rejected from every source.
 #[tokio::test]
 async fn rpc_and_http_reject_payload_block_hash_mismatch() {
     if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
