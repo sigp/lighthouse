@@ -744,9 +744,9 @@ impl Recorder {
         } else {
             true
         };
-        let timeout = timeout.saturating_sub(started.elapsed());
+        let remaining = timeout.saturating_sub(started.elapsed());
         let metrics = self.meter_provider.clone().map(|provider| {
-            tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(timeout).is_ok())
+            tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(remaining).is_ok())
         });
         self.stopped.store(true, Ordering::Relaxed);
         self.stop.notify_one();
@@ -754,9 +754,9 @@ impl Recorder {
         tokio::pin!(completed);
         completed.as_mut().enable();
         let logs = self.done.load(Ordering::Acquire)
-            || tokio::time::timeout(timeout, completed).await.is_ok();
+            || tokio::time::timeout(remaining, completed).await.is_ok();
         let metrics = match metrics {
-            Some(task) => tokio::time::timeout(timeout, task)
+            Some(task) => tokio::time::timeout(timeout.saturating_sub(started.elapsed()), task)
                 .await
                 .is_ok_and(|result| result.unwrap_or(false)),
             None => true,

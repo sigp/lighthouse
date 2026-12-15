@@ -1548,16 +1548,15 @@ impl<E: EthSpec> Network<E> {
                         }
                         if let (Some(observer), Some((_, route)), Some((mono, wall))) =
                             (&mut self.vote_observer, vote_route, received)
-                            && let Some(mut vote) = msg.vote_metadata(observer.profiles)
+                            && let Some(vote) = msg.vote_metadata(observer.profiles)
                         {
-                            vote.signed_vote_root = msg.signed_vote_root();
                             observer.received(
                                 vote,
                                 route,
                                 gs_msg.topic.as_str(),
                                 &id.0,
-                                mono,
-                                wall,
+                                (mono, wall),
+                                || msg.signed_vote_root(),
                             );
                         }
                         // Notify the network

@@ -93,15 +93,23 @@ traffic context marks applicable copy directions `not_exposed` and emits no
 copy counters. Orbit's fork-specific topics determine applicability, including
 the absence of aggregate-and-proof gossip on a Pq-genesis network.
 
-For a controlled test build, apply
-[`rust-libp2p-gossipsub-payload-observer.patch`](../../beacon_node/lighthouse_network/patches/rust-libp2p-gossipsub-payload-observer.patch)
-to a checkout of the exact workspace libp2p revision, override both `libp2p` and
-`libp2p-mplex` from that checkout with Cargo patch overrides, and enable the
-`gossipsub-payload-observer` feature. It captures compressed publish copies at
-decoded handler delivery before deduplication and per-recipient TX after the
-outbound queue accepts the copy. Partial-column body and metadata use their
-existing wire lengths and presence. The patch leaves negotiated wire formats
-and gossip decisions intact.
+For a controlled test build, run these commands from a disposable Lighthouse
+checkout. The Cargo source overrides update that checkout's lockfile.
+
+```sh
+observer=$(mktemp -d)
+git clone https://github.com/libp2p/rust-libp2p "$observer"
+git -C "$observer" checkout 9eb8691cd760418305baab4d87c8f4e23573222f
+git -C "$observer" apply "$PWD/beacon_node/lighthouse_network/patches/rust-libp2p-gossipsub-payload-observer.patch"
+cargo build -p lighthouse --features gossipsub-payload-observer \
+  --config "patch.\"https://github.com/libp2p/rust-libp2p\".libp2p.path=\"$observer/libp2p\"" \
+  --config "patch.\"https://github.com/libp2p/rust-libp2p\".libp2p-mplex.path=\"$observer/muxers/mplex\""
+```
+
+This build captures compressed publish copies at decoded handler delivery
+before deduplication and per-recipient TX after outbound queue acceptance.
+Partial-column body and metadata use their existing wire lengths and presence.
+The patch preserves negotiated wire formats and gossip decisions.
 
 ## Export health
 

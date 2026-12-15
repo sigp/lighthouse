@@ -228,31 +228,38 @@ impl Gossip {
         ];
         let enabled = present.map(|on| on && hooks);
         let count = if partials { SERIES } else { 6 };
-        let capability = |on: bool, rx: bool| {
-            let (status, hook, dispatch) = if !on {
-                (
+        let capability = |id: usize, on: bool, rx: bool| {
+            let (status, hook, dispatch) = match (on, hooks, id, rx) {
+                (false, _, _, _) => (
                     "not_applicable",
                     "No topic of this category exists on any configured fork of this network",
                     "none",
-                )
-            } else if !hooks {
-                (
+                ),
+                (true, false, _, _) => (
                     "not_exposed",
                     "This build's rust-libp2p gossipsub has no payload observer (built without the gossipsub-payload-observer feature and patch); copies exist but are not counted and no series is exported",
                     "none",
-                )
-            } else if rx {
-                (
+                ),
+                (true, true, PARTIAL_BODY | PARTIAL_METADATA, true) => (
+                    "observed",
+                    "gossipsub Behaviour::on_connection_handler_event: decoded partial message before peer, subscription and partial filtering; raw content lengths of nonempty bodies and present metadata. Excludes local reassembly",
+                    "connection handler to Behaviour dispatch",
+                ),
+                (true, true, PARTIAL_BODY | PARTIAL_METADATA, false) => (
+                    "observed",
+                    "gossipsub Behaviour::send_message after accepting RpcOut::PartialMessage into the peer queue; raw content lengths of nonempty bodies and present metadata per recipient. Excludes failed inserts and local reassembly",
+                    "none",
+                ),
+                (true, true, _, true) => (
                     "observed",
                     "gossipsub Behaviour::on_connection_handler_event HandlerEvent::Message entry: every decoded copy, valid and invalid lists, before duplicate, peer, subscription and validation filters; raw wire payload length",
                     "connection handler to Behaviour dispatch",
-                )
-            } else {
-                (
+                ),
+                (true, true, _, false) => (
                     "observed",
                     "gossipsub Behaviour::send_message after the per-peer outbound queue try_push succeeds: publish, forward and IWANT responses, one count per recipient; failed pushes are not counted; raw wire payload length",
                     "none",
-                )
+                ),
             };
             json!({"status":status,"hook":hook,"dispatch_before_hook":dispatch})
         };
@@ -264,7 +271,7 @@ impl Gossip {
                 .map(
                     |(id, on)| json!({"id":id,"category":category(id),"protocol":"gossipsub",
                     "representation":representation(id),"encoding":if id<6 {"snappy"}else{"opaque"},
-                    "rx":capability(*on,true),"tx":capability(*on,false)})
+                    "rx":capability(id,*on,true),"tx":capability(id,*on,false)})
                 )
                 .collect::<Vec<_>>()
         );
@@ -605,6 +612,20 @@ mod tests {
         assert_eq!(descriptors.len(), 8);
         assert_eq!(descriptors[3]["rx"]["status"], "not_applicable");
         assert_eq!(descriptors[6]["representation"], "partial_body");
+        for descriptor in &descriptors[6..] {
+            assert!(
+                descriptor["rx"]["hook"]
+                    .as_str()
+                    .unwrap()
+                    .contains("decoded partial message")
+            );
+            assert!(
+                descriptor["tx"]["hook"]
+                    .as_str()
+                    .unwrap()
+                    .contains("RpcOut::PartialMessage")
+            );
+        }
         for descriptor in descriptors {
             for side in ["rx", "tx"] {
                 let capability = &descriptor[side];

@@ -41,11 +41,12 @@ impl Observer {
         route: Route,
         native_topic: &str,
         id: &[u8],
-        mono: Instant,
-        wall: SystemTime,
+        (mono, wall): (Instant, SystemTime),
+        signed_vote_root: impl FnOnce() -> Option<[u8; 32]>,
     ) {
         let stamp = Stamp::capture(&self.recorder, mono, wall);
-        self.receipts.observe(vote, route, native_topic, id, stamp);
+        self.receipts
+            .observe(vote, route, native_topic, id, stamp, signed_vote_root);
     }
 
     pub fn decode_failed(&self, profile: Profile) {

@@ -6,11 +6,41 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::Notify;
 
 pub const DUTY_SCHEDULED: &str = "eth.orbit.duty_scheduled";
 pub const DUTY_COMPLETED: &str = "eth.orbit.duty_completed";
 pub const PROPOSAL_ATTEMPT: &str = "eth.orbit.proposal_attempt";
 pub const BLOCK_VERIFICATION: &str = "eth.orbit.block_verification";
+
+static DUTY_SCHEDULER_FINISHED: OnceLock<Notify> = OnceLock::new();
+
+/// A guard owned by the scheduler until it has closed its outstanding duty records.
+pub struct DutyScheduler(Option<&'static Notify>);
+
+impl DutyScheduler {
+    pub fn start() -> Self {
+        Self(orbit_global().map(|_| DUTY_SCHEDULER_FINISHED.get_or_init(Notify::new)))
+    }
+}
+
+impl Drop for DutyScheduler {
+    fn drop(&mut self) {
+        if let Some(finished) = self.0 {
+            finished.notify_one();
+        }
+    }
+}
+
+/// Wait for the scheduler's exit cleanup before closing admission to the exporter.
+pub async fn wait_for_duty_scheduler(timeout: Duration) -> bool {
+    match DUTY_SCHEDULER_FINISHED.get() {
+        Some(finished) => tokio::time::timeout(timeout, finished.notified())
+            .await
+            .is_ok(),
+        None => true,
+    }
+}
 
 pub struct Context {
     pub fork_digest: String,
@@ -22,7 +52,7 @@ pub struct Context {
     pub pq_scheduled: bool,
 }
 
-pub(crate) fn context(
+pub fn context(
     genesis_root: &str,
     genesis_time: u64,
     slot_duration: Duration,
@@ -439,7 +469,9 @@ impl Verification {
                 "not_reached",
             )
         } else {
-            ("unknown", "interrupted", "none", "partial")
+            // The enclosing native batch stopped after an unrelated signature failed. Rayon
+            // has joined all workers, so both counters cover every decision actually reached.
+            ("cancelled", "resolved", "cancelled", "complete")
         };
         let at = self.recorder.point();
         let (started, finished) = if outcome == "not_reached" {
@@ -449,10 +481,7 @@ impl Verification {
         } else {
             (
                 observed(self.started.as_ref(), "not_exposed"),
-                observed(
-                    self.finished.as_ref().filter(|_| outcome != "unknown"),
-                    "not_exposed",
-                ),
+                observed(self.finished.as_ref(), "not_exposed"),
             )
         };
         self.recorder.emit(BLOCK_VERIFICATION, &at, Mode::Production, json!({
@@ -524,6 +553,8 @@ pub(crate) mod test_support {
         verification.close(Some(256), 256, false, true, true);
         let mut failed = Verification::new(slot, || Some(root()), None).unwrap();
         failed.close(Some(256), 15, true, false, false);
+        let mut short_circuited = Verification::new(slot, || Some(root()), None).unwrap();
+        short_circuited.close(Some(256), 11, false, false, false);
         let mut deferred = Verification::new(slot, || Some(root()), None).unwrap();
         deferred.deferred();
     }
@@ -537,7 +568,7 @@ pub(crate) mod test_support {
                     .is_some_and(|name| name.starts_with("eth.orbit."))
             })
             .collect();
-        assert_eq!(records.len(), 8);
+        assert_eq!(records.len(), 9);
         let context = records
             .iter()
             .find(|record| record["event_name"] == "eth.orbit.context")
@@ -579,5 +610,15 @@ pub(crate) mod test_support {
             .unwrap();
         assert_eq!(verifier["data"]["cache_hits"], 0);
         assert_eq!(verifier["data"]["fresh_verifications"], 256);
+        let cancelled = records
+            .iter()
+            .find(|record| {
+                record["event_name"] == BLOCK_VERIFICATION
+                    && record["data"]["outcome"] == "cancelled"
+            })
+            .unwrap();
+        assert_eq!(cancelled["data"]["counts_coverage"], "complete");
+        assert_eq!(cancelled["data"]["fresh_verifications"], 11);
+        assert_eq!(cancelled["data"]["cache_hits"], 0);
     }
 }

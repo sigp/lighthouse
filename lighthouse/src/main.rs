@@ -879,8 +879,16 @@ fn run<E: EthSpec>(
     // as interrupted; exporter failure never delays shutdown beyond the bound.
     if let Some(recorder) = eth_telemetry::installed() {
         let drained = environment.runtime().block_on(async {
+            let bound = std::time::Duration::from_secs(3);
+            let started = std::time::Instant::now();
+            let duties_closed =
+                eth_telemetry::orbit::wait_for_duty_scheduler(std::time::Duration::from_secs(1))
+                    .await;
             eth_telemetry::cl::shutdown();
-            recorder.shutdown(std::time::Duration::from_secs(3)).await
+            let exported = recorder
+                .shutdown(bound.saturating_sub(started.elapsed()))
+                .await;
+            duties_closed && exported
         });
         if !drained {
             tracing::warn!(

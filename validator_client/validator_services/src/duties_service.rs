@@ -11,7 +11,7 @@ use crate::sync::SyncDutiesMap;
 use crate::sync::poll_sync_committee_duties;
 use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
 use bls::PublicKeyBytes;
-use eth_telemetry::orbit::{Duty, DutyOutcome};
+use eth_telemetry::orbit::{Duty, DutyOutcome, DutyScheduler};
 use eth2::types::{
     AttesterData, BeaconCommitteeSelection, BeaconCommitteeSubscription, DutiesResponse,
     ProposerData, PtcDuty, StateId, ValidatorId,
@@ -40,6 +40,21 @@ use validator_store::{DoppelgangerStatus, Error as ValidatorStoreError, Validato
 const HISTORICAL_DUTIES_EPOCHS: u64 = 2;
 
 type OrbitDuties = HashMap<(Slot, PublicKeyBytes), Arc<Duty>>;
+
+struct ObservedDuties {
+    duties: OrbitDuties,
+    _scheduler: DutyScheduler,
+}
+
+impl Drop for ObservedDuties {
+    fn drop(&mut self) {
+        // The block-service task can still hold a duty clone when the scheduler is cancelled.
+        // Close the reservation here, before the scheduler guard releases the exporter drain.
+        for duty in self.duties.values() {
+            duty.finish(DutyOutcome::Unresolved("interrupted"));
+        }
+    }
+}
 
 /// Minimum number of validators for which we auto-enable per-validator metrics.
 /// For validators greater than this value, we need to manually set the `enable-per-validator-metrics`
@@ -654,9 +669,12 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
      * Spawn the task which keeps track of local block proposal duties.
      */
     let duties_service = core_duties_service.clone();
+    let mut orbit = ObservedDuties {
+        duties: OrbitDuties::new(),
+        _scheduler: DutyScheduler::start(),
+    };
     core_duties_service.executor.spawn(
         async move {
-            let mut orbit_duties = OrbitDuties::new();
             loop {
                 if let Some(duration) = duties_service.slot_clock.duration_to_next_slot() {
                     sleep(duration).await;
@@ -668,7 +686,7 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
                 }
 
                 if let Err(e) =
-                    poll_beacon_proposers(&duties_service, &mut block_service_tx, &mut orbit_duties)
+                    poll_beacon_proposers(&duties_service, &mut block_service_tx, &mut orbit.duties)
                         .await
                 {
                     error!(
@@ -2245,6 +2263,60 @@ mod test {
 
     type PtcDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>>;
     type FetchDutiesResult = Result<DutiesResponse<Vec<PtcDuty>>, ()>;
+
+    #[tokio::test]
+    async fn orbit_scheduler_closes_live_reservations_before_exporter_drain() {
+        use eth_telemetry::{Config, Protocol, Recorder, install_global, orbit};
+
+        let mut config = Config::new("http://127.0.0.1:1", "test-vc", "orbit").unwrap();
+        if let Ok(endpoint) = std::env::var("LIGHTHOUSE_ORBIT_TEST_COLLECTOR") {
+            config.endpoint = endpoint.clone();
+            config.settings.endpoint = endpoint;
+            config.settings.protocol = Protocol::HttpProtobuf;
+        }
+        config.orbit_context_data = Some(orbit::context(
+            &format!("0x{:064x}", 1),
+            0,
+            Duration::from_secs(12),
+            "test-commit",
+            "orbit-shutdown",
+            orbit::Context {
+                fork_digest: "0x00000001".into(),
+                total_limit: 1024,
+                orbit_limit: 128,
+                slashing_limit: 128,
+                signature_bytes: 2264,
+                validator: true,
+                pq_scheduled: true,
+            },
+        ));
+        let recorder = Recorder::start(config).unwrap();
+        assert!(install_global(recorder.clone()).is_ok());
+        let duty = Duty::schedule(42, 4, Some(Duration::from_secs(42 * 12))).unwrap();
+        duty.requested();
+        let validator = generate_deterministic_keypair(0).pk.compress();
+        let observed = ObservedDuties {
+            duties: HashMap::from([((Slot::new(42), validator), duty.clone())]),
+            _scheduler: DutyScheduler::start(),
+        };
+        let task = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(observed);
+        });
+
+        task.abort();
+        assert!(orbit::wait_for_duty_scheduler(Duration::from_secs(2)).await);
+        duty.finish(DutyOutcome::Failed("construction"));
+        let snapshot = recorder.snapshot();
+        let closures = snapshot
+            .families
+            .iter()
+            .find(|(name, _)| *name == orbit::DUTY_COMPLETED)
+            .unwrap();
+        assert_eq!(closures.1.generated, 1);
+        assert_eq!(closures.1.dropped, 0);
+        assert!(recorder.shutdown(Duration::from_secs(3)).await);
+    }
 
     #[test]
     fn subscription_slots_exact() {

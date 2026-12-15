@@ -751,9 +751,6 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         };
 
         info!(slot = slot.as_u64(), "Requesting unsigned block");
-        if let Some(duty) = orbit {
-            duty.requested();
-        }
 
         // Check if Gloas fork is active at this slot
         let (block_proposer, unsigned_block, builder_url, envelope_action) = if fork_name
@@ -802,6 +799,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             // If all nodes fail, run a second pass falling back to JSON.
             let ssz_block_response = proposer_fallback
                 .request_proposers_last(|beacon_node| async move {
+                    if let Some(duty) = orbit {
+                        duty.requested();
+                    }
                     let _get_timer = validator_metrics::start_timer_vec(
                         &validator_metrics::BLOCK_SERVICE_TIMES,
                         &[validator_metrics::BEACON_BLOCK_HTTP_GET],
@@ -833,6 +833,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
                     proposer_fallback
                         .request_proposers_last(|beacon_node| async move {
+                            if let Some(duty) = orbit {
+                                duty.requested();
+                            }
                             let _get_timer = validator_metrics::start_timer_vec(
                                 &validator_metrics::BLOCK_SERVICE_TIMES,
                                 &[validator_metrics::BEACON_BLOCK_HTTP_GET],
@@ -888,6 +891,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             };
             let ssz_block_response = proposer_fallback
                 .request_proposers_last(|beacon_node| async move {
+                    if let Some(duty) = orbit {
+                        duty.requested();
+                    }
                     let _get_timer = validator_metrics::start_timer_vec(
                         &validator_metrics::BLOCK_SERVICE_TIMES,
                         &[validator_metrics::BEACON_BLOCK_HTTP_GET],
@@ -915,6 +921,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
                     proposer_fallback
                         .request_proposers_last(|beacon_node| async move {
+                            if let Some(duty) = orbit {
+                                duty.requested();
+                            }
                             let _get_timer = validator_metrics::start_timer_vec(
                                 &validator_metrics::BLOCK_SERVICE_TIMES,
                                 &[validator_metrics::BEACON_BLOCK_HTTP_GET],

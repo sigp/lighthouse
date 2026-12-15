@@ -426,7 +426,15 @@ impl Receipts {
         }
     }
 
-    pub fn observe(&mut self, vote: Vote, route: Route, topic: &str, id: &[u8], stamp: Stamp) {
+    pub fn observe(
+        &mut self,
+        mut vote: Vote,
+        route: Route,
+        topic: &str,
+        id: &[u8],
+        stamp: Stamp,
+        signed_vote_root: impl FnOnce() -> Option<[u8; 32]>,
+    ) {
         let Some(capture) = self.recorder.votes.as_ref() else {
             return;
         };
@@ -462,17 +470,16 @@ impl Receipts {
                 metrics::inc_counter_vec(&RECEIPT_COVERAGE, &[profile.context_suffix(), "withheld"])
             }
             Reservation::Lost => receipt_loss(&self.recorder, profile),
-            Reservation::First => capture.send(
-                &self.recorder,
-                RECEIPT,
+            Reservation::First => capture.send_receipt(&self.recorder, || {
+                vote.signed_vote_root = signed_vote_root();
                 Command::Receipt {
                     vote,
                     route,
                     topic: topic.into(),
                     id,
                     stamp,
-                },
-            ),
+                }
+            }),
         }
     }
 }
@@ -742,8 +749,12 @@ impl Capture {
         stamp.unix_ns.saturating_sub(self.genesis_unix_ns) / self.slot_ns.max(1)
     }
 
-    fn send(&self, recorder: &Recorder, event: &'static str, command: Command) {
-        self.try_send(recorder, event, command);
+    fn send_receipt(&self, recorder: &Recorder, receipt: impl FnOnce() -> Command) {
+        // The receipt key remains reserved on loss, so a later copy cannot masquerade as first.
+        match self.sender.try_reserve() {
+            Ok(permit) => permit.send(receipt()),
+            Err(_) => recorder.record_summary_eviction(RECEIPT),
+        }
     }
 
     fn try_send(&self, recorder: &Recorder, event: &'static str, command: Command) -> bool {
@@ -785,7 +796,9 @@ impl Worker {
             }
         }
         self.receiver.close();
-        while let Ok(command) = self.receiver.try_recv() {
+        // Closing the channel rejects new reservations. Wait for a producer that already holds
+        // a permit to finish before the worker exits; the caller still bounds the drain.
+        while let Some(command) = self.receiver.recv().await {
             self.handle(&recorder, capture, command);
         }
         self.sweep(&recorder, capture, true);
