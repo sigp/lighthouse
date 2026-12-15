@@ -6,8 +6,7 @@ use beacon_chain::test_utils::{
     AttestationStrategy, BeaconChainHarness, BlockStrategy, EphemeralHarnessType,
     RelativeSyncCommittee,
 };
-use bls::FixedBytesExtended;
-use bls::{Signature, SignatureBytes};
+use bls::{FixedBytesExtended, Signature, SignatureBytes};
 use eth2::types::{
     BeaconCommitteeSelection, BeaconCommitteeSubscription, BuilderConfig, BuilderId,
     BuilderPreferenceEntry, BuilderStatus, BuildersRequestBody, KzgProofs, PublishBlockRequest,
@@ -139,7 +138,7 @@ async fn new() -> (
     harness.runtime.task_executor.spawn(server, "api_server");
 
     let port = listening_socket.port();
-    let client = Client::builder().build().unwrap();
+    let client = Client::new();
 
     (harness, client, port, external_peer_id, network_rx)
 }
@@ -771,10 +770,7 @@ fn replace_parameter(
     let current_slot = harness.get_current_slot();
     let current_epoch = current_slot.epoch(E::slots_per_epoch());
     // Endpoint /eth/v1/beacon/rewards/attestations/{epoch} needs to be queried at an earlier epoch so that the state is available
-    let current_epoch_for_reward = current_slot
-        .epoch(E::slots_per_epoch())
-        .as_u64()
-        .saturating_sub(2);
+    let current_epoch_for_reward = current_epoch.as_u64().saturating_sub(2);
 
     let slot = current_slot.to_string();
     // The head block is at the current slot, so block production endpoints are queried at the next slot
@@ -1086,8 +1082,7 @@ async fn http_api_spec_test() -> Result<(), String> {
         // NOt all endpoints have "finalized" field, so we test a single endpoint modification
         if endpoint == "/eth/v1/beacon/states/{state_id}/fork" {
             // modify to remove one field from the response to test field check
-            let mut result_json_modify: serde_json::Value =
-                client.get(&url).send().await.unwrap().json().await.unwrap();
+            let mut result_json_modify = get_result_json.clone();
             result_json_modify
                 .as_object_mut()
                 .unwrap()
@@ -1097,8 +1092,7 @@ async fn http_api_spec_test() -> Result<(), String> {
             );
 
             // modify the type from Boolean to String to test type check
-            let mut result_json_modify: serde_json::Value =
-                client.get(&url).send().await.unwrap().json().await.unwrap();
+            let mut result_json_modify = get_result_json.clone();
             result_json_modify["execution_optimistic"] =
                 serde_json::Value::String("true".to_string());
             assert!(
@@ -1106,8 +1100,7 @@ async fn http_api_spec_test() -> Result<(), String> {
             );
 
             // manually modify the current_version (e.g., 0x01000000) to 9 characters instead of 8 to test Regex pattern check
-            let mut result_json_modify: serde_json::Value =
-                client.get(&url).send().await.unwrap().json().await.unwrap();
+            let mut result_json_modify = get_result_json.clone();
             result_json_modify["data"]["current_version"] =
                 serde_json::Value::String("0x123456789".to_string());
             assert!(
@@ -1148,9 +1141,6 @@ async fn http_api_spec_test() -> Result<(), String> {
             )
         );
 
-        let slot = harness.get_current_slot();
-        let fork_name = harness.chain.spec.fork_name_at_slot::<E>(slot);
-
         // For POST endpoints with response, we can further check the response body
         // Ignore the selections endpoint as these endpoints are not implemented in the beacon node
         if object_schema_by_endpoint
@@ -1158,6 +1148,9 @@ async fn http_api_spec_test() -> Result<(), String> {
             .contains_key(endpoint)
             && !endpoint.contains("selections")
         {
+            let slot = harness.get_current_slot();
+            let fork_name = harness.chain.spec.fork_name_at_slot::<E>(slot);
+
             let response = client
                 .post(&url)
                 // Required by /eth/v4/validator/blocks/{slot}
