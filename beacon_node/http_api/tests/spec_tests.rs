@@ -24,6 +24,7 @@ use oas3::spec::{
 use regex::RegexBuilder;
 use reqwest::Client;
 use reqwest::header::ACCEPT;
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -970,78 +971,40 @@ fn create_request_body(
         | "/eth/v1/validator/duties/attester/{epoch}"
         | "/eth/v1/validator/duties/sync/{epoch}"
         | "/eth/v1/validator/duties/ptc/{epoch}"
-        | "/eth/v1/validator/liveness/{epoch}" => {
-            Some(serde_json::to_value(validator_index_data).unwrap())
-        }
-        "/eth/v1/beacon/states/{state_id}/validators" => {
-            Some(serde_json::to_value(validators_request_body).unwrap())
-        }
-        "/eth/v1/beacon/states/{state_id}/builders" => {
-            Some(serde_json::to_value(builders_request_body).unwrap())
-        }
+        | "/eth/v1/validator/liveness/{epoch}" => Some(json!(validator_index_data)),
+        "/eth/v1/beacon/states/{state_id}/validators" => Some(json!(validators_request_body)),
+        "/eth/v1/beacon/states/{state_id}/builders" => Some(json!(builders_request_body)),
         // The request_body type is an Array, so we need [], see:
         // https://github.com/ethereum/beacon-APIs/blob/ce1451bd9575137b62fa2c94696e962e46b25f19/apis/beacon/pool/attestations.v2.yaml#L82
-        "/eth/v2/beacon/pool/attestations" => {
-            Some([serde_json::to_value(single_attestation).unwrap()].into())
-        }
-        "/eth/v1/beacon/pool/sync_committees" => {
-            Some([serde_json::to_value(sync_committee_message).unwrap()].into())
-        }
+        "/eth/v2/beacon/pool/attestations" => Some(json!([single_attestation])),
+        "/eth/v1/beacon/pool/sync_committees" => Some(json!([sync_committee_message])),
         // The request_body type is not an Array, i.e., it is an Object, so no need []
         // Example: https://github.com/ethereum/beacon-APIs/blob/ce1451bd9575137b62fa2c94696e962e46b25f19/apis/beacon/pool/attester_slashings.v2.yaml#L52-L55
-        "/eth/v2/beacon/pool/attester_slashings" => {
-            Some(serde_json::to_value(attester_slashing).unwrap())
-        }
-        "/eth/v1/beacon/pool/proposer_slashings" => {
-            Some(serde_json::to_value(proposer_slashing).unwrap())
-        }
-        "/eth/v1/beacon/pool/voluntary_exits" => {
-            Some(serde_json::to_value(voluntary_exit).unwrap())
-        }
-        "/eth/v1/beacon/pool/bls_to_execution_changes" => {
-            Some([serde_json::to_value(bls_to_execution_change).unwrap()].into())
-        }
-        "/eth/v1/beacon/pool/payload_attestations" => {
-            Some([serde_json::to_value(payload_attestation_message).unwrap()].into())
-        }
+        "/eth/v2/beacon/pool/attester_slashings" => Some(json!(attester_slashing)),
+        "/eth/v1/beacon/pool/proposer_slashings" => Some(json!(proposer_slashing)),
+        "/eth/v1/beacon/pool/voluntary_exits" => Some(json!(voluntary_exit)),
+        "/eth/v1/beacon/pool/bls_to_execution_changes" => Some(json!([bls_to_execution_change])),
+        "/eth/v1/beacon/pool/payload_attestations" => Some(json!([payload_attestation_message])),
         "/eth/v2/beacon/blocks" => Some(block),
-        "/eth/v1/beacon/execution_payload_bids" => {
-            Some(serde_json::to_value(signed_execution_payload_bid).unwrap())
-        }
+        "/eth/v1/beacon/execution_payload_bids" => Some(json!(signed_execution_payload_bid)),
         "/eth/v1/beacon/execution_payload_envelopes" => Some(execution_payload_envelope),
         "/eth/v1/validator/beacon_committee_subscriptions" => {
-            Some([serde_json::to_value(beacon_committee_subscription).unwrap()].into())
+            Some(json!([beacon_committee_subscription]))
         }
         "/eth/v1/validator/sync_committee_subscriptions" => {
-            Some([serde_json::to_value(sync_committee_subscription).unwrap()].into())
+            Some(json!([sync_committee_subscription]))
         }
-        "/eth/v1/validator/prepare_beacon_proposer" => {
-            Some([serde_json::to_value(proposer_preparation_data).unwrap()].into())
-        }
-        "/eth/v2/validator/aggregate_and_proofs" => {
-            Some([serde_json::to_value(signed_aggregate_and_proof).unwrap()].into())
-        }
-        "/eth/v1/validator/contribution_and_proofs" => {
-            Some([serde_json::to_value(contribution_and_proof).unwrap()].into())
-        }
-        "/eth/v1/validator/register_validator" => {
-            Some([serde_json::to_value(signed_validator_registration_data).unwrap()].into())
-        }
+        "/eth/v1/validator/prepare_beacon_proposer" => Some(json!([proposer_preparation_data])),
+        "/eth/v2/validator/aggregate_and_proofs" => Some(json!([signed_aggregate_and_proof])),
+        "/eth/v1/validator/contribution_and_proofs" => Some(json!([contribution_and_proof])),
+        "/eth/v1/validator/register_validator" => Some(json!([signed_validator_registration_data])),
         "/eth/v1/validator/beacon_committee_selections" => {
-            Some([serde_json::to_value(beacon_committee_selection).unwrap()].into())
+            Some(json!([beacon_committee_selection]))
         }
-        "/eth/v1/validator/sync_committee_selections" => {
-            Some([serde_json::to_value(sync_committee_selection).unwrap()].into())
-        }
-        "/eth/v1/validator/proposer_preferences" => {
-            Some([serde_json::to_value(signed_proposer_preferences).unwrap()].into())
-        }
-        "/eth/v1/validator/builder_preferences" => {
-            Some([serde_json::to_value(builder_preference_entry).unwrap()].into())
-        }
-        "/eth/v4/validator/blocks/{slot}" => {
-            Some(serde_json::to_value(BuilderConfig::empty()).unwrap())
-        }
+        "/eth/v1/validator/sync_committee_selections" => Some(json!([sync_committee_selection])),
+        "/eth/v1/validator/proposer_preferences" => Some(json!([signed_proposer_preferences])),
+        "/eth/v1/validator/builder_preferences" => Some(json!([builder_preference_entry])),
+        "/eth/v4/validator/blocks/{slot}" => Some(json!(BuilderConfig::empty())),
         _ => None,
     }
 }
