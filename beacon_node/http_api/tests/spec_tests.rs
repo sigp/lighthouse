@@ -557,7 +557,6 @@ fn check_field(
         // check the name of each required field
         // checking this way will guarantee that required_fields in the spec is a subset of result
         // this implies that having more fields in result than required_fields is ok, and will not fail the test
-        // (e.g., extra_data in /eth/v1/debug/fork_choice appears in result but not in required_fields)
         // (e.g., syncnets and custody_group_count in /eth/v1/node/identity are optional in the spec)
         for field in &required_fields {
             if !result.contains_key(field) {
@@ -582,7 +581,7 @@ fn check_field(
         // e.g., if name is data, then result_json.get(data) will extract the data field from the result_json
         let Some(result_json_inner) = result_json.get(name) else {
             println!(
-                // for endpoint /eth/v1/debug/fork_choice where the field `extra_data` is not in object_schema.required, but appears in object_schema.properties
+                // Some endpoints contain fields that are not required, but appears in object_schema.properties
                 "result_json for endpoint {} does not contain the field `{}`, continue anyway as it will be checked if it is a required field later",
                 endpoint, name
             );
@@ -675,15 +674,6 @@ fn check_type(
     object_schema: &ObjectSchema,
     endpoint: &str,
 ) -> Result<(), String> {
-    // For endpoint /eth/v1/debug/fork_choice, if result_json is null, we skip the type check
-    // because the first/parent fork_choice_node always has parent_root: null
-    // but the spec has parent_root: https://github.com/ethereum/beacon-APIs/blob/d8c98590a4380720252f64c1042a178f7c1d3940/types/fork_choice.yaml#L12-L14
-    // with the Root defined as type String: https://github.com/ethereum/beacon-APIs/blob/d8c98590a4380720252f64c1042a178f7c1d3940/types/primitive.yaml#L64
-    // this causes the type check to fail
-    if endpoint == "/eth/v1/debug/fork_choice" && result_json.is_null() {
-        return Ok(());
-    }
-
     // List of schema_type available: https://docs.rs/oas3/latest/oas3/spec/enum.SchemaType.html
     match schema_type {
         SchemaType::Boolean => {
