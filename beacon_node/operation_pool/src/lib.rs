@@ -1921,6 +1921,62 @@ mod release_tests {
         );
     }
 
+    /// Adding two sync contributions for the same subcommittee with disjoint signers should
+    /// aggregate them, rather than keeping only one.
+    #[tokio::test]
+    async fn sync_contribution_disjoint_aggregated() {
+        let (harness, _) = sync_contribution_test_state::<Spec>(1).await;
+
+        let op_pool = OperationPool::<Spec>::new();
+        let state = harness.get_current_state();
+        let slot = state.slot() - Slot::new(1);
+        let block_root = *state
+            .get_block_root(slot)
+            .expect("block root should exist at slot");
+        let messages = harness.make_sync_committee_messages(
+            &state,
+            block_root,
+            slot,
+            RelativeSyncCommittee::Current,
+        );
+
+        let subcommittee_index = 0;
+        let to_contribution = |messages: &[(SyncCommitteeMessage, usize)]| {
+            let mut contributions = messages.iter().map(|(message, position)| {
+                SyncCommitteeContribution::<Spec>::from_message(
+                    message,
+                    subcommittee_index,
+                    *position,
+                )
+                .expect("should build contribution")
+            });
+            let mut contribution = contributions.next().expect("should have a message");
+            for other in contributions {
+                contribution.aggregate(&other);
+            }
+            contribution
+        };
+
+        let subcommittee_messages = &messages[subcommittee_index as usize];
+        let (first_half, second_half) =
+            subcommittee_messages.split_at(subcommittee_messages.len() / 2);
+
+        op_pool
+            .insert_sync_contribution(to_contribution(first_half))
+            .unwrap();
+        op_pool
+            .insert_sync_contribution(to_contribution(second_half))
+            .unwrap();
+
+        assert_eq!(op_pool.num_sync_contributions(), 1);
+        let contributions = op_pool.sync_contributions.read();
+        let stored = contributions
+            .get(&SyncAggregateId::new(slot, block_root))
+            .and_then(|contributions| contributions.first())
+            .expect("should store the contribution");
+        assert_eq!(stored, &to_contribution(subcommittee_messages));
+    }
+
     /// Adding a sync contribution already in the pool with fewer bits set should not increase the
     /// number of bits set in the aggregate.
     #[tokio::test]
