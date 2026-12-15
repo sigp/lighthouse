@@ -3,7 +3,7 @@ use beacon_chain::{
     graffiti_calculator::GraffitiSettings,
     observed_operations::ObservationOutcome,
     payload_bid_verification::gossip_verified_bid::GossipVerifiedPayloadBid,
-    test_utils::{BeaconChainHarness, EphemeralHarnessType, test_spec},
+    test_utils::{BeaconChainHarness, EphemeralHarnessType, RelativeSyncCommittee, test_spec},
 };
 use bls::PublicKeyBytes;
 use eth2::types::{BuilderConfig, GraffitiPolicy};
@@ -11,15 +11,87 @@ use ethereum_hashing::hash;
 use genesis::{generate_deterministic_keypairs, interop_genesis_state};
 use proto_array::PayloadStatus;
 use ssz::Encode;
+use state_processing::{
+    per_block_processing::{VerifySignatures, altair::sync_committee::process_sync_aggregate},
+    state_advance::complete_state_advance,
+};
 use std::sync::Arc;
 use types::{
-    Address, BeaconBlock, BeaconState, Checkpoint, Epoch, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests, ExecutionRequestsGloas,
-    Hash256, SignedExecutionPayloadBid, Slot, Spec, WithdrawalRequest,
-    consts::gloas::PAYLOAD_BUILDER_VERSION,
+    Address, BeaconBlock, BeaconState, Checkpoint, Epoch, EthSpec, ExecutionBlockHash,
+    ExecutionPayloadBid, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests,
+    ExecutionRequestsGloas, Hash256, SignedExecutionPayloadBid, Slot, Spec,
+    SyncCommitteeContribution, WithdrawalRequest, consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 type E = Spec;
+
+/// Sync committee messages that only made it into the naive aggregation pool should still be
+/// included in the next block.
+/// https://github.com/sigp/lighthouse/issues/2449
+#[tokio::test]
+async fn block_production_includes_naive_sync_contributions() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).altair_enabled() {
+        return;
+    }
+
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(Arc::new(spec))
+        .deterministic_keypairs(64)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    harness.extend_to_slot(Slot::new(1)).await;
+
+    let state = harness.get_current_state();
+    let head_root = harness.head_block_root();
+    let messages = harness.make_sync_committee_messages(
+        &state,
+        head_root,
+        state.slot(),
+        RelativeSyncCommittee::Current,
+    );
+    for (subcommittee_index, subcommittee_messages) in messages.iter().enumerate() {
+        for (message, position) in subcommittee_messages {
+            let contribution = SyncCommitteeContribution::from_message(
+                message,
+                subcommittee_index as u64,
+                *position,
+            )
+            .unwrap();
+            harness
+                .chain
+                .naive_sync_aggregation_pool
+                .write()
+                .insert(&contribution)
+                .unwrap();
+        }
+    }
+    assert_eq!(harness.chain.op_pool.num_sync_contributions(), 0);
+
+    harness.advance_slot();
+    let block_slot = state.slot() + 1;
+    let ((block, _), _) = harness.make_block(state.clone(), block_slot).await;
+
+    let sync_aggregate = block
+        .message()
+        .body()
+        .sync_aggregate()
+        .expect("Altair block has a sync aggregate");
+    assert_eq!(sync_aggregate.num_set_bits(), E::sync_committee_size());
+
+    // The aggregated signature must verify against the committee.
+    let mut pre_state = state;
+    complete_state_advance(&mut pre_state, None, block_slot, None, &harness.spec).unwrap();
+    process_sync_aggregate(
+        &mut pre_state,
+        sync_aggregate,
+        0,
+        VerifySignatures::True,
+        &harness.spec,
+    )
+    .unwrap();
+}
 
 /// Parent partial withdrawals must be accounted for when packing voluntary exits.
 /// https://github.com/sigp/lighthouse/issues/9981
