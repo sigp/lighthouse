@@ -17,40 +17,39 @@ use tokio_util::{
     compat::{Compat, FuturesAsyncReadCompatExt},
 };
 use types::{
-    BeaconBlock, BeaconBlockAltair, BeaconBlockBase, BlobSidecar, ChainSpec, DataColumnSidecarFulu,
+    BeaconBlockAltair, BeaconBlockBase, BlobSidecar, ChainSpec, DataColumnSidecarFulu,
     DataColumnSidecarGloas, EmptyBlock, Epoch, EthSpec, EthSpecId, ForkContext, ForkName,
     LightClientBootstrap, LightClientBootstrapAltair, LightClientFinalityUpdate,
     LightClientFinalityUpdateAltair, LightClientOptimisticUpdate,
     LightClientOptimisticUpdateAltair, LightClientUpdate, MainnetEthSpec, MinimalEthSpec,
-    SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+    SignedBeaconBlockAltair, SignedBeaconBlockBase, SignedExecutionPayloadEnvelopeGloas,
+    SignedExecutionPayloadEnvelopePq,
 };
 
 // Note: Hardcoding the `EthSpec` type for `SignedBeaconBlock` as min/max values is
 // same across different `EthSpec` implementations.
 pub static SIGNED_BEACON_BLOCK_BASE_MIN: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Base(BeaconBlockBase::<MainnetEthSpec>::empty(
-            &MainnetEthSpec::default_spec(),
-        )),
-        Signature::empty(),
-    )
+    SignedBeaconBlockBase::<MainnetEthSpec> {
+        message: BeaconBlockBase::empty(&MainnetEthSpec::default_spec()),
+        signature: Signature::empty(),
+    }
     .as_ssz_bytes()
     .len()
 });
 pub static SIGNED_BEACON_BLOCK_BASE_MAX: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Base(BeaconBlockBase::full(&MainnetEthSpec::default_spec())),
-        Signature::empty(),
-    )
+    SignedBeaconBlockBase::<MainnetEthSpec> {
+        message: BeaconBlockBase::full(&MainnetEthSpec::default_spec()),
+        signature: Signature::empty(),
+    }
     .as_ssz_bytes()
     .len()
 });
 
 pub static SIGNED_BEACON_BLOCK_ALTAIR_MAX: LazyLock<usize> = LazyLock::new(|| {
-    SignedBeaconBlock::<MainnetEthSpec>::from_block(
-        BeaconBlock::Altair(BeaconBlockAltair::full(&MainnetEthSpec::default_spec())),
-        Signature::empty(),
-    )
+    SignedBeaconBlockAltair::<MainnetEthSpec> {
+        message: BeaconBlockAltair::full(&MainnetEthSpec::default_spec()),
+        signature: Signature::empty(),
+    }
     .as_ssz_bytes()
     .len()
 });
@@ -66,10 +65,14 @@ pub static SIGNED_BEACON_BLOCK_BELLATRIX_MAX: LazyLock<usize> =
     + ssz::BYTES_PER_LENGTH_OFFSET); // Adding the additional ssz offset for the `ExecutionPayload` field
 
 pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN: LazyLock<usize> =
-    LazyLock::new(SignedExecutionPayloadEnvelope::<MainnetEthSpec>::min_size);
+    LazyLock::new(SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::min_size);
 
 pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX: LazyLock<usize> =
-    LazyLock::new(SignedExecutionPayloadEnvelope::<MainnetEthSpec>::max_size);
+    LazyLock::new(SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::max_size);
+
+/// The Pq envelope carries an XMSS signature and more request lists than the Gloas envelope.
+pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MAX: LazyLock<usize> =
+    LazyLock::new(SignedExecutionPayloadEnvelopePq::<MainnetEthSpec>::max_size);
 
 pub static BLOB_SIDECAR_SIZE: LazyLock<usize> =
     LazyLock::new(BlobSidecar::<MainnetEthSpec>::max_size);
@@ -156,7 +159,8 @@ pub fn rpc_block_limits_by_fork(current_fork: ForkName) -> RpcLimits {
         | ForkName::Electra
         | ForkName::Fulu
         | ForkName::Gloas
-        | ForkName::Heze => RpcLimits::new(
+        | ForkName::Heze
+        | ForkName::Pq => RpcLimits::new(
             *SIGNED_BEACON_BLOCK_BASE_MIN,
             *SIGNED_BEACON_BLOCK_BELLATRIX_MAX,
         ),
@@ -164,11 +168,20 @@ pub fn rpc_block_limits_by_fork(current_fork: ForkName) -> RpcLimits {
 }
 
 /// Returns the rpc limits for payload_envelope_by_range and payload_envelope_by_root responses.
-pub fn rpc_payload_limits() -> RpcLimits {
-    RpcLimits::new(
-        *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
-        *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX,
-    )
+///
+/// Note: As for blocks, the limits account for the envelopes of all previous valid forks.
+pub fn rpc_payload_limits(current_fork: ForkName) -> RpcLimits {
+    if current_fork.pq_enabled() {
+        RpcLimits::new(
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, // Gloas envelope is smaller than Pq envelopes
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MAX, // Pq envelope is larger than Gloas envelopes
+        )
+    } else {
+        RpcLimits::new(
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX,
+        )
+    }
 }
 
 fn rpc_light_client_updates_by_range_limits_by_fork(current_fork: ForkName) -> RpcLimits {
@@ -185,7 +198,7 @@ fn rpc_light_client_updates_by_range_limits_by_fork(current_fork: ForkName) -> R
         ForkName::Deneb => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_UPDATES_BY_RANGE_DENEB_MAX)
         }
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_UPDATES_BY_RANGE_ELECTRA_MAX)
         }
     }
@@ -205,7 +218,7 @@ fn rpc_light_client_finality_update_limits_by_fork(current_fork: ForkName) -> Rp
         ForkName::Deneb => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_FINALITY_UPDATE_DENEB_MAX)
         }
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_FINALITY_UPDATE_ELECTRA_MAX)
         }
     }
@@ -226,10 +239,12 @@ fn rpc_light_client_optimistic_update_limits_by_fork(current_fork: ForkName) -> 
         ForkName::Deneb => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_OPTIMISTIC_UPDATE_DENEB_MAX)
         }
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => RpcLimits::new(
-            altair_fixed_len,
-            *LIGHT_CLIENT_OPTIMISTIC_UPDATE_ELECTRA_MAX,
-        ),
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+            RpcLimits::new(
+                altair_fixed_len,
+                *LIGHT_CLIENT_OPTIMISTIC_UPDATE_ELECTRA_MAX,
+            )
+        }
     }
 }
 
@@ -243,7 +258,7 @@ fn rpc_light_client_bootstrap_limits_by_fork(current_fork: ForkName) -> RpcLimit
         }
         ForkName::Capella => RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_BOOTSTRAP_CAPELLA_MAX),
         ForkName::Deneb => RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_BOOTSTRAP_DENEB_MAX),
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_BOOTSTRAP_ELECTRA_MAX)
         }
     }
@@ -356,6 +371,8 @@ pub enum SupportedProtocol {
     MetaDataV1,
     MetaDataV2,
     MetaDataV3,
+    /// [New in Pq] The `MetaData` without the `syncnets` field.
+    MetaDataV4,
     LightClientBootstrapV1,
     LightClientOptimisticUpdateV1,
     LightClientFinalityUpdateV1,
@@ -383,6 +400,7 @@ impl SupportedProtocol {
             SupportedProtocol::MetaDataV1 => "1",
             SupportedProtocol::MetaDataV2 => "2",
             SupportedProtocol::MetaDataV3 => "3",
+            SupportedProtocol::MetaDataV4 => "4",
             SupportedProtocol::LightClientBootstrapV1 => "1",
             SupportedProtocol::LightClientOptimisticUpdateV1 => "1",
             SupportedProtocol::LightClientFinalityUpdateV1 => "1",
@@ -410,6 +428,7 @@ impl SupportedProtocol {
             SupportedProtocol::MetaDataV1 => Protocol::MetaData,
             SupportedProtocol::MetaDataV2 => Protocol::MetaData,
             SupportedProtocol::MetaDataV3 => Protocol::MetaData,
+            SupportedProtocol::MetaDataV4 => Protocol::MetaData,
             SupportedProtocol::LightClientBootstrapV1 => Protocol::LightClientBootstrap,
             SupportedProtocol::LightClientOptimisticUpdateV1 => {
                 Protocol::LightClientOptimisticUpdate
@@ -431,6 +450,11 @@ impl SupportedProtocol {
             ProtocolId::new(Self::BlocksByRootV1, Encoding::SSZSnappy),
             ProtocolId::new(Self::PingV1, Encoding::SSZSnappy),
         ];
+        // [New in Pq] `GetMetaData v4`, for the `MetaData` without the `syncnets` field. The
+        // earlier versions are still served.
+        if fork_context.fork_exists(ForkName::Pq) {
+            supported.push(ProtocolId::new(Self::MetaDataV4, Encoding::SSZSnappy));
+        }
         if fork_context.spec.is_peer_das_scheduled() {
             supported.extend_from_slice(&[
                 // V3 variants have higher preference for protocol negotation
@@ -631,8 +655,12 @@ impl ProtocolId {
             Protocol::BlocksByRange => rpc_block_limits_by_fork(fork_context.current_fork_name()),
             Protocol::BlocksByRoot => rpc_block_limits_by_fork(fork_context.current_fork_name()),
             Protocol::BlocksByHead => rpc_block_limits_by_fork(fork_context.current_fork_name()),
-            Protocol::PayloadEnvelopesByRange => rpc_payload_limits(),
-            Protocol::PayloadEnvelopesByRoot => rpc_payload_limits(),
+            Protocol::PayloadEnvelopesByRange => {
+                rpc_payload_limits(fork_context.current_fork_name())
+            }
+            Protocol::PayloadEnvelopesByRoot => {
+                rpc_payload_limits(fork_context.current_fork_name())
+            }
             Protocol::BlobsByRange => rpc_blob_limits::<E>(),
             Protocol::BlobsByRoot => rpc_blob_limits::<E>(),
             Protocol::DataColumnsByRoot => {
@@ -689,6 +717,7 @@ impl ProtocolId {
             | SupportedProtocol::MetaDataV1
             | SupportedProtocol::MetaDataV2
             | SupportedProtocol::MetaDataV3
+            | SupportedProtocol::MetaDataV4
             | SupportedProtocol::GoodbyeV1 => false,
         }
     }
@@ -798,6 +827,9 @@ where
                 SupportedProtocol::MetaDataV3 => {
                     Ok((RequestType::MetaData(MetadataRequest::new_v3()), socket))
                 }
+                SupportedProtocol::MetaDataV4 => {
+                    Ok((RequestType::MetaData(MetadataRequest::new_v4()), socket))
+                }
                 SupportedProtocol::LightClientOptimisticUpdateV1 => {
                     Ok((RequestType::LightClientOptimisticUpdate, socket))
                 }
@@ -901,6 +933,7 @@ impl<E: EthSpec> RequestType<E> {
                 MetadataRequest::V1(_) => SupportedProtocol::MetaDataV1,
                 MetadataRequest::V2(_) => SupportedProtocol::MetaDataV2,
                 MetadataRequest::V3(_) => SupportedProtocol::MetaDataV3,
+                MetadataRequest::V4(_) => SupportedProtocol::MetaDataV4,
             },
             RequestType::LightClientBootstrap(_) => SupportedProtocol::LightClientBootstrapV1,
             RequestType::LightClientOptimisticUpdate => {
@@ -994,6 +1027,14 @@ impl<E: EthSpec> RequestType<E> {
                 SupportedProtocol::PingV1,
                 Encoding::SSZSnappy,
             )],
+            // [New in Pq] A V4 request prefers `GetMetaData v4`, and falls back to the earlier
+            // versions for a peer that does not serve it.
+            RequestType::MetaData(MetadataRequest::V4(_)) => vec![
+                ProtocolId::new(SupportedProtocol::MetaDataV4, Encoding::SSZSnappy),
+                ProtocolId::new(SupportedProtocol::MetaDataV3, Encoding::SSZSnappy),
+                ProtocolId::new(SupportedProtocol::MetaDataV2, Encoding::SSZSnappy),
+                ProtocolId::new(SupportedProtocol::MetaDataV1, Encoding::SSZSnappy),
+            ],
             RequestType::MetaData(_) => vec![
                 ProtocolId::new(SupportedProtocol::MetaDataV3, Encoding::SSZSnappy),
                 ProtocolId::new(SupportedProtocol::MetaDataV2, Encoding::SSZSnappy),
@@ -1208,6 +1249,8 @@ mod tests {
             DataColumnsByRootV1 | DataColumnsByRangeV1 | MetaDataV3 => {
                 fork_context.spec.is_peer_das_scheduled()
             }
+
+            MetaDataV4 => fork_context.fork_exists(ForkName::Pq),
 
             PayloadEnvelopesByRangeV1 | PayloadEnvelopesByRootV1 => {
                 fork_context.fork_exists(ForkName::Gloas)

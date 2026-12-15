@@ -844,6 +844,8 @@ pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
             }
 
             // Query the remote BN to resolve a pubkey to a validator index.
+            // [Modified in Pq] The BN knows the validator by its name in the registry.
+            let registry_pubkey = duties_service.validator_store.registry_pubkey(&pubkey);
             let download_result = duties_service
                 .beacon_nodes
                 .first_success(|beacon_node| async move {
@@ -854,7 +856,7 @@ pub async fn poll_validator_indices<S: ValidatorStore, T: SlotClock + 'static>(
                     beacon_node
                         .get_beacon_states_validator_id(
                             StateId::Head,
-                            &ValidatorId::PublicKey(pubkey),
+                            &ValidatorId::PublicKey(registry_pubkey),
                         )
                         .await
                 })
@@ -1108,6 +1110,43 @@ async fn poll_beacon_attesters<S: ValidatorStore + 'static, T: SlotClock + 'stat
     Ok(())
 }
 
+/// Removes the duty of `epoch` of each of `validators` that has none among `new_duties`, the
+/// duties that a beacon node gave for these validators with `dependent_root`. A duty that was
+/// stored with that dependent root stays. Returns the number of duties removed.
+///
+/// Before Pq every active validator has an attester duty in every epoch, so the duties of a
+/// re-org replace the ones stored. From Pq on only the attesting set attests, and which
+/// validators are in the orbit of an epoch depends on the chain: after a re-org a validator can
+/// be without the duty that it had. Left in place, the duty would have it sign an attestation
+/// for a committee that it is not in.
+fn remove_stale_attester_duties<'a>(
+    attesters: &mut AttesterMap,
+    epoch: Epoch,
+    dependent_root: DependentRoot,
+    validators: impl IntoIterator<Item = &'a PublicKeyBytes>,
+    new_duties: &[AttesterData],
+) -> usize {
+    let validators_with_duties = new_duties
+        .iter()
+        .map(|duty| duty.pubkey)
+        .collect::<HashSet<_>>();
+    let mut removed_duties = 0_usize;
+    for pubkey in validators {
+        if validators_with_duties.contains(pubkey) {
+            continue;
+        }
+        if let Some(duties) = attesters.get_mut(pubkey)
+            && duties
+                .get(&epoch)
+                .is_some_and(|(prior_dependent_root, _)| *prior_dependent_root != dependent_root)
+        {
+            duties.remove(&epoch);
+            removed_duties = removed_duties.saturating_add(1);
+        }
+    }
+    removed_duties
+}
+
 /// For the given `local_indices` and `local_pubkeys`, download the duties for the given `epoch` and
 /// store them in `duties_service.attesters`.
 async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClock + 'static>(
@@ -1206,6 +1245,21 @@ async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClo
 
     // Update the duties service with the new `DutyAndProof` messages.
     let mut attesters = duties_service.attesters.write();
+    let removed_duties = remove_stale_attester_duties(
+        &mut attesters,
+        epoch,
+        dependent_root,
+        validators_to_update.iter().copied(),
+        &new_duties,
+    );
+    if removed_duties > 0 {
+        warn!(
+            %epoch,
+            %dependent_root,
+            validators = removed_duties,
+            "Validators lost their attester duties in a re-org"
+        );
+    }
     let mut already_warned = Some(());
     let current_slot = duties_service
         .slot_clock
@@ -1256,6 +1310,12 @@ async fn poll_beacon_attesters_for_epoch<S: ValidatorStore + 'static, T: SlotClo
         }
     }
     drop(attesters);
+
+    // Attestations are not aggregated from Pq on: a validator is never an aggregator, so its
+    // duties of a Pq epoch get no selection proof.
+    if duties_service.spec.fork_name_at_epoch(epoch).pq_enabled() {
+        return Ok(());
+    }
 
     // Spawn the background task to compute selection proofs.
     let subservice = duties_service.clone();
@@ -1355,6 +1415,15 @@ async fn post_validator_duties_attester<S: ValidatorStore, T: SlotClock + 'stati
                 .await
         })
         .await
+        .map(|mut response| {
+            // [Modified in Pq] The BN names a validator as the registry does.
+            for duty in &mut response.data {
+                duty.pubkey = duties_service
+                    .validator_store
+                    .voting_pubkey_of_registry_pubkey(&duty.pubkey);
+            }
+            response
+        })
         .map_err(|e| Error::FailedToDownloadAttesters(e.to_string()))
 }
 
@@ -1444,6 +1513,15 @@ async fn post_validator_duties_ptc<S: ValidatorStore, T: SlotClock + 'static>(
                 .await
         })
         .await
+        .map(|mut response| {
+            // [Modified in Pq] The BN names a validator as the registry does.
+            for duty in &mut response.data {
+                duty.pubkey = duties_service
+                    .validator_store
+                    .voting_pubkey_of_registry_pubkey(&duty.pubkey);
+            }
+            response
+        })
         .map_err(|e| Error::FailedToDownloadPtc(e.to_string()))
 }
 
@@ -1824,9 +1902,16 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
         Ok(response) => {
             let dependent_root = response.dependent_root;
 
+            // [Modified in Pq] The BN names a validator as the registry does.
             let relevant_duties = response
                 .data
                 .into_iter()
+                .map(|mut proposer_duty| {
+                    proposer_duty.pubkey = duties_service
+                        .validator_store
+                        .voting_pubkey_of_registry_pubkey(&proposer_duty.pubkey);
+                    proposer_duty
+                })
                 .filter(|proposer_duty| local_pubkeys.contains(&proposer_duty.pubkey))
                 .collect::<Vec<_>>();
 
@@ -2169,6 +2254,74 @@ mod test {
     }
 
     /// Generate `n` local validators' details, containing their indices and their pubkeys.
+    #[test]
+    fn attester_duties_that_a_reorg_takes_away_are_removed() {
+        let (_, pubkeys) = local_validators(4);
+        let epoch = Epoch::new(15);
+        let (old_root, new_root) = (Hash256::repeat_byte(1), Hash256::repeat_byte(2));
+        let duty = |index: usize| AttesterData {
+            pubkey: pubkeys[index],
+            validator_index: index as u64,
+            committees_at_slot: 4,
+            committee_index: 0,
+            committee_length: 7,
+            validator_committee_index: 0,
+            slot: epoch.start_slot(8),
+        };
+        let stored = |index: usize, dependent_root| {
+            (
+                dependent_root,
+                DutyAndProof::new_without_selection_proof(duty(index), Slot::new(0)),
+            )
+        };
+
+        // Validators 0 to 2 have a duty of the epoch from before the re-org, validator 2 also
+        // one of the epoch before. Validator 3 has its duty with the new dependent root already.
+        let mut attesters = AttesterMap::new();
+        for (index, pubkey) in pubkeys.iter().enumerate().take(3) {
+            attesters
+                .entry(*pubkey)
+                .or_default()
+                .insert(epoch, stored(index, old_root));
+        }
+        attesters
+            .entry(pubkeys[2])
+            .or_default()
+            .insert(epoch - 1, stored(2, old_root));
+        attesters
+            .entry(pubkeys[3])
+            .or_default()
+            .insert(epoch, stored(3, new_root));
+
+        // The beacon node is asked for all four and has a duty for validator 0 only: 1 and 2
+        // are not in the attesting set of the epoch any more.
+        let removed = remove_stale_attester_duties(
+            &mut attesters,
+            epoch,
+            new_root,
+            pubkeys.iter(),
+            &[duty(0)],
+        );
+        assert_eq!(removed, 2);
+        // The duty of validator 0 is still there for the caller to replace.
+        assert!(attesters[&pubkeys[0]].contains_key(&epoch));
+        assert!(!attesters[&pubkeys[1]].contains_key(&epoch));
+        assert!(!attesters[&pubkeys[2]].contains_key(&epoch));
+        // The duties of other epochs, and those with the new dependent root, are left.
+        assert!(attesters[&pubkeys[2]].contains_key(&(epoch - 1)));
+        assert!(attesters[&pubkeys[3]].contains_key(&epoch));
+
+        // Nothing is left to remove.
+        let removed = remove_stale_attester_duties(
+            &mut attesters,
+            epoch,
+            new_root,
+            pubkeys.iter(),
+            &[duty(0)],
+        );
+        assert_eq!(removed, 0);
+    }
+
     fn local_validators(n: usize) -> (Vec<u64>, Vec<PublicKeyBytes>) {
         let indices = (0..n as u64).collect();
         let pubkeys = (0..n)

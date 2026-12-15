@@ -16,7 +16,7 @@ use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::epoch_cache::initialize_epoch_cache;
 use state_processing::per_block_processing::is_valid_indexed_payload_attestation;
 use state_processing::per_block_processing::{
-    apply_parent_execution_payload, compute_timestamp_at_slot, get_expected_withdrawals,
+    apply_parent_execution_requests, compute_timestamp_at_slot, get_expected_withdrawals,
     verify_attestation_for_block_inclusion,
 };
 use state_processing::{
@@ -31,10 +31,11 @@ use types::{
     Address, Attestation, AttestationGloas, AttesterSlashing, AttesterSlashingGloas, BeaconBlock,
     BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockGloas, BeaconBlockHeze, BeaconState,
     BeaconStateError, BlobsList, BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequestsGloas, FullPayload, Graffiti,
-    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
+    ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
+    ExecutionRequestsGloas, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
+    PayloadAttestation, ProposerSlashing, RandaoReveal, RelativeEpoch, SignedBeaconBlock,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
     Withdrawals,
 };
@@ -73,7 +74,7 @@ pub type PayloadEnvelopeContents<E> = (
 /// bid value when committing to a builder bid.
 type ExecutionPayloadValue = Uint256;
 
-type BlockProductionResult<E> = (
+pub(super) type BlockProductionResult<E> = (
     BeaconBlock<E>,
     BeaconState<E>,
     ConsensusBlockValue,
@@ -118,9 +119,13 @@ pub struct LocalBuildResult<E: EthSpec> {
 }
 
 impl<T: BeaconChainTypes> BeaconChain<T> {
+    /// Produces a block of the Gloas fork or a later one at `slot`.
+    ///
+    /// `randao_reveal` is a BLS signature before Pq and the VRF proof of the proposer for the
+    /// slot from Pq on.
     pub async fn produce_block_with_verification_gloas(
         self: &Arc<Self>,
-        randao_reveal: Signature,
+        randao_reveal: RandaoReveal,
         slot: Slot,
         graffiti_settings: GraffitiSettings,
         verification: ProduceBlockVerification,
@@ -177,11 +182,34 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         parent_payload_status: PayloadStatus,
         parent_envelope: Option<Arc<SignedExecutionPayloadEnvelopeSummary<T::EthSpec>>>,
         produce_at_slot: Slot,
-        randao_reveal: Signature,
+        randao_reveal: RandaoReveal,
         graffiti_settings: GraffitiSettings,
         verification: ProduceBlockVerification,
         builder_config: BuilderConfig,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
+        let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
+        if fork_name.pq_enabled() {
+            let randao_reveal = randao_reveal
+                .into_vrf_proof()
+                .ok_or(BlockProductionError::IncorrectRandaoReveal(fork_name))?;
+            return self
+                .produce_block_on_state_pq(
+                    state,
+                    state_root_opt,
+                    parent_root,
+                    parent_payload_status,
+                    parent_envelope,
+                    produce_at_slot,
+                    randao_reveal,
+                    graffiti_settings,
+                    verification,
+                )
+                .await;
+        }
+        let randao_reveal = randao_reveal
+            .into_signature()
+            .ok_or(BlockProductionError::IncorrectRandaoReveal(fork_name))?;
+
         debug!(
             slot = %produce_at_slot,
             direct_builders = builder_config.builders.len(),
@@ -191,17 +219,31 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let should_build_on_full = self
             .canonical_head
             .fork_choice_read_lock()
-            .should_build_on_full(&parent_root, parent_payload_status, produce_at_slot)
+            .should_build_on_full(
+                &parent_root,
+                parent_payload_status,
+                produce_at_slot,
+                &self.spec,
+            )
             .map_err(|e| {
                 BlockProductionError::BeaconChain(Box::new(BeaconChainError::ForkChoiceError(e)))
             })?;
 
         // Extract the parent's execution requests from the envelope (if building on full).
         let parent_execution_requests = if should_build_on_full {
-            parent_envelope
-                .as_ref()
-                .map(|summary| summary.execution_requests.clone())
-                .ok_or(BlockProductionError::MissingParentExecutionPayload)?
+            match parent_envelope.as_deref() {
+                Some(SignedExecutionPayloadEnvelopeSummary::Gloas(summary)) => {
+                    summary.execution_requests.clone()
+                }
+                // The block body holds Gloas execution requests, which are not those of a Pq
+                // envelope. No block from before Pq has a Pq parent.
+                Some(SignedExecutionPayloadEnvelopeSummary::Pq(_)) => {
+                    return Err(BlockProductionError::InvalidBlockVariant(
+                        "Pq parent envelope of a block from before the Pq fork".to_owned(),
+                    ));
+                }
+                None => return Err(BlockProductionError::MissingParentExecutionPayload),
+            }
         } else {
             ExecutionRequestsGloas::default()
         };
@@ -450,7 +492,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         drop(slashings_and_exits_span);
 
-        let eth1_data = state.eth1_data().clone();
+        let eth1_data = state.eth1_data()?.clone();
 
         let deposits = vec![];
 
@@ -467,12 +509,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let _unagg_import_timer =
                 metrics::start_timer(&metrics::BLOCK_PRODUCTION_UNAGGREGATED_TIMES);
             for attestation in self.naive_aggregation_pool.read().iter() {
-                let import = |attestation: &Attestation<T::EthSpec>| {
-                    let attesting_indices =
-                        get_attesting_indices_from_state(&state, attestation.to_ref())?;
-                    self.op_pool
-                        .insert_attestation(attestation.clone(), attesting_indices)
-                };
+                let import =
+                    |attestation: &Attestation<T::EthSpec>| -> Result<(), BeaconChainError> {
+                        let attesting_indices =
+                            get_attesting_indices_from_state(&state, attestation.to_ref())?;
+                        self.op_pool
+                            .insert_attestation(attestation.clone(), attesting_indices)?;
+                        Ok(())
+                    };
                 if let Err(e) = import(attestation) {
                     // Don't stop block production if there's an error, just create a log.
                     error!(
@@ -639,10 +683,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attestation_2: IndexedAttestation::Electra(a.attestation_2).to_gloas()?,
                     },
                     AttesterSlashing::Gloas(a) => a,
+                    // The block body holds Gloas slashings, which cannot carry the XMSS
+                    // signatures of a Pq slashing.
+                    AttesterSlashing::Pq(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Pq attester slashing in a block from before the Pq fork".to_owned(),
+                        ));
+                    }
                 })
             })
-            .collect::<Result<Vec<_>, ssz_types::Error>>()
-            .map_err(BlockProductionError::SszTypesError)?;
+            .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
         let attestations = attestations
             .into_iter()
@@ -651,7 +701,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 // Convert Electra attestations left over from before the fork into the Gloas
                 // type. The SSZ bytes are the same, only the hash tree root differs.
                 // TODO(post-gloas): remove this conversion once mainnet has forked to Gloas.
-                Attestation::Electra(a) => Some(AttestationGloas {
+                Attestation::Electra(a) => Some(Ok(AttestationGloas {
                     aggregation_bits: ProgressiveBitList::from_bytes(
                         a.aggregation_bits.into_bytes(),
                     )
@@ -662,10 +712,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     data: a.data,
                     signature: a.signature,
                     committee_bits: a.committee_bits,
-                }),
-                Attestation::Gloas(a) => Some(a),
+                })),
+                Attestation::Gloas(a) => Some(Ok(a)),
+                // The block body holds Gloas attestations, which cannot carry the XMSS
+                // signatures of a Pq attestation.
+                Attestation::Pq(_) => Some(Err(BlockProductionError::InvalidBlockVariant(
+                    "Pq attestation in a block from before the Pq fork".to_owned(),
+                ))),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
         let slot = state.slot();
 
@@ -833,13 +888,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     _phantom: PhantomData::<FullPayload<T::EthSpec>>,
                 },
             }),
+            // A Pq block is produced by `produce_block_on_state_pq`.
+            BeaconState::Pq(_) => {
+                return Err(BlockProductionError::InvalidBlockVariant(
+                    "Cannot construct a Pq block from Gloas block contents".to_owned(),
+                ));
+            }
         };
 
         let signed_beacon_block = SignedBeaconBlock::from_block(
             beacon_block,
             // The block is not signed here, that is the task of a validator client.
             Signature::empty(),
-        );
+        )?;
 
         let block_size = signed_beacon_block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
@@ -880,7 +941,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         drop(state_root_timer);
 
-        let (mut block, _) = signed_beacon_block.deconstruct();
+        let mut block = signed_beacon_block.into_message();
         *block.state_root_mut() = state_root;
 
         // Construct and cache the ExecutionPayloadEnvelope if we have payload data.
@@ -889,7 +950,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let payload_contents = if let Some(payload_data) = payload_data {
             let beacon_block_root = block.tree_hash_root();
             let parent_beacon_block_root = block.parent_root();
-            let execution_payload_envelope = ExecutionPayloadEnvelope {
+            let execution_payload_envelope = ExecutionPayloadEnvelopeGloas {
                 payload: payload_data.payload,
                 execution_requests: payload_data.execution_requests,
                 builder_index: payload_data.builder_index,
@@ -897,10 +958,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 parent_beacon_block_root,
             };
 
-            let signed_envelope = SignedExecutionPayloadEnvelope {
-                message: execution_payload_envelope,
-                signature: Signature::empty(),
-            };
+            let signed_envelope =
+                SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message: execution_payload_envelope,
+                    signature: Signature::empty(),
+                });
 
             // Verify the envelope against the state. This performs no state mutation.
             verify_execution_payload_envelope(
@@ -915,7 +977,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // Cache the envelope for later retrieval by the validator for signing and publishing.
             let envelope_slot = payload_data.slot;
             let (blobs, kzg_proofs) = payload_data.blobs_and_proofs;
-            let envelope = Arc::new(signed_envelope.message);
+            let envelope = Arc::new(signed_envelope.into_message());
             let blobs = Arc::new(blobs);
             self.pending_payload_envelopes
                 .write()
@@ -1192,7 +1254,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             // The parent's exit requests apply to the state before this block's bid is processed,
             // so a bid from a builder the parent payload exits fails `process_execution_payload_bid`.
-            let exit_requested = builder_exit_requested(builder, parent_execution_requests);
+            let exit_requested =
+                builder_exit_requested(builder, &parent_execution_requests.builder_exits);
             if exit_requested {
                 warn!(
                     builder_index,
@@ -1393,9 +1456,9 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
     let withdrawals = if is_parent_block_full {
         if let Some(envelope) = parent_envelope {
             let mut withdrawals_state = state.clone();
-            apply_parent_execution_payload(
+            apply_parent_execution_requests(
                 &mut withdrawals_state,
-                &envelope.execution_requests,
+                envelope.execution_requests(),
                 spec,
             )?;
             Withdrawals::<T::EthSpec>::from(get_expected_withdrawals(&withdrawals_state, spec)?)

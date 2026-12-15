@@ -21,11 +21,15 @@ pub use execution_block_header::{EncodableExecutionBlockHeader, ExecutionBlockHe
 pub use execution_payload::{
     BlockAccessList, ExecutionPayload, ExecutionPayloadBellatrix, ExecutionPayloadCapella,
     ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas,
-    ExecutionPayloadHeze, ExecutionPayloadRef, ProgressiveTransactions, ProgressiveWithdrawals,
-    Transaction, Transactions, TransactionsIter, TransactionsRef, WithdrawalsRef,
+    ExecutionPayloadHeze, ExecutionPayloadPq, ExecutionPayloadRef, ProgressiveTransactions,
+    ProgressiveWithdrawals, Transaction, Transactions, TransactionsIter, TransactionsRef,
+    WithdrawalsRef,
 };
 pub use execution_payload_bid::{EXECUTION_PAYLOAD_BID_ACTIVE_FIELDS, ExecutionPayloadBid};
-pub use execution_payload_envelope::ExecutionPayloadEnvelope;
+pub use execution_payload_envelope::{
+    ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopePq,
+    ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
+};
 pub use execution_payload_header::{
     ExecutionPayloadHeader, ExecutionPayloadHeaderBellatrix, ExecutionPayloadHeaderCapella,
     ExecutionPayloadHeaderDeneb, ExecutionPayloadHeaderElectra, ExecutionPayloadHeaderFulu,
@@ -37,8 +41,8 @@ pub use execution_proof::{
 };
 pub use execution_requests::{
     BuilderDepositRequests, BuilderExitRequests, ConsolidationRequests, DepositRequests,
-    ExecutionRequests, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsRef,
-    RequestType, WithdrawalRequests,
+    ExecutionRequests, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsPq,
+    ExecutionRequestsRef, NonEmptyPqRequests, RequestType, WithdrawalRequests,
 };
 pub use payload::{
     AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
@@ -48,8 +52,11 @@ pub use payload::{
     NewPayloadRequest, OwnedExecPayload, VersionedHashes,
 };
 pub use signed_bls_to_execution_change::SignedBlsToExecutionChange;
-pub use signed_execution_payload_bid::SignedExecutionPayloadBid;
+pub use signed_execution_payload_bid::{SignedExecutionPayloadBid, SignedExecutionPayloadBidPq};
 pub use signed_execution_payload_envelope::{
     ExecutionPayloadBody, ExecutionPayloadHeaderGloas, SignedExecutionPayloadEnvelope,
-    SignedExecutionPayloadEnvelopeSummary,
+    SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopePq,
+    SignedExecutionPayloadEnvelopeRef, SignedExecutionPayloadEnvelopeRefMut,
+    SignedExecutionPayloadEnvelopeSummary, SignedExecutionPayloadEnvelopeSummaryGloas,
+    SignedExecutionPayloadEnvelopeSummaryPq, SignedExecutionPayloadEnvelopeSummaryRef,
 };

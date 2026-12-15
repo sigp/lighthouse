@@ -10,13 +10,13 @@ use state_processing::{
     },
     epoch_cache::initialize_epoch_cache,
     per_block_processing::{
-        altair::sync_committee::compute_sync_aggregate_rewards, get_slashable_indices,
+        altair::sync_committee::compute_sync_aggregate_rewards, get_slashable_indices, pq,
     },
 };
 use std::collections::HashSet;
 use store::{
     RelativeEpoch,
-    consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
+    consts::altair::{PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
 };
 use tracing::error;
 use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, EthSpec};
@@ -24,6 +24,11 @@ use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, 
 type BeaconBlockSubRewardValue = u64;
 
 impl<T: BeaconChainTypes> BeaconChain<T> {
+    /// The rewards that the proposer of `block` earns for what the block includes, given the
+    /// `state` that the block is applied to, advanced to the slot of the block.
+    ///
+    /// A Pq block has no sync aggregate. Its proposer is rewarded for the attestations and the
+    /// proposer and attester slashings of the block, as the proposer of a Gloas block is.
     pub fn compute_beacon_block_reward<Payload: AbstractExecPayload<T::EthSpec>>(
         &self,
         block: BeaconBlockRef<'_, T::EthSpec, Payload>,
@@ -42,11 +47,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // payload is available) so that the head vote check on attestations matches block processing.
         if state.fork_name_unchecked().gloas_enabled() {
             let parent_bid = state.latest_execution_payload_bid()?;
-            let bid_parent_block_hash = block
-                .body()
-                .signed_execution_payload_bid()?
-                .message
-                .parent_block_hash;
+            let bid_parent_block_hash = block.body().execution_payload_bid()?.parent_block_hash;
             if bid_parent_block_hash == parent_bid.block_hash {
                 let availability_index = parent_bid
                     .slot
@@ -149,12 +150,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
-        let proposer_slashings = block.body().proposer_slashings();
+        // [Modified in Pq] The proposer slashings of a Pq block are of XMSS-signed headers.
+        let slashed_proposer_indices: Vec<u64> =
+            if let Ok(proposer_slashings) = block.body().proposer_slashings_pq() {
+                proposer_slashings
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            } else {
+                block
+                    .body()
+                    .proposer_slashings()?
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            };
 
-        for proposer_slashing in proposer_slashings {
+        for slashed_proposer_index in slashed_proposer_indices {
             proposer_slashing_reward.safe_add_assign(
                 state
-                    .get_validator(proposer_slashing.proposer_index() as usize)?
+                    .get_validator(slashed_proposer_index as usize)?
                     .effective_balance
                     .safe_div(state.get_whistleblower_reward_quotient(&self.spec))?,
             )?;
@@ -292,6 +307,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .latest_execution_payload_bid()
             .ok()
             .map(|bid| bid.slot);
+        let fork_name = state.fork_name_unchecked();
+        // [Modified in Pq] The weights of the flags.
+        let participation_flag_weights = fork_name.participation_flag_weights();
 
         for attestation in block.body().attestations() {
             let data = attestation.data();
@@ -307,10 +325,28 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             )?;
 
             let attesting_indices = get_attesting_indices_from_state(state, attestation)?;
+            // [Modified in Pq] The base reward that the proposer reward counts for an attester
+            // of the orbit is scaled as its flag rewards are (the spec's
+            // `get_attester_base_reward`).
+            let base_rewards = if fork_name.pq_enabled() {
+                pq::get_attesters(state, data.target.epoch, attesting_indices.iter().copied())
+                    .map_err(|e| {
+                        error!(error = ?e, "Failed to get the attesters of a Pq attestation");
+                        BeaconChainError::BlockRewardAttestationError
+                    })?
+                    .into_iter()
+                    .map(|attester| attester.base_reward)
+                    .collect::<Vec<_>>()
+            } else {
+                attesting_indices
+                    .iter()
+                    .map(|index| state.get_base_reward(*index as usize))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let mut proposer_reward_numerator = 0;
-            for index in attesting_indices {
+            for (index, base_reward) in attesting_indices.into_iter().zip(base_rewards) {
                 let index = index as usize;
-                for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+                for (flag_index, &weight) in participation_flag_weights.iter().enumerate() {
                     let epoch_participation = if data.target.epoch == state.current_epoch() {
                         &mut current_epoch_participation
                     } else {
@@ -326,8 +362,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         && !validator_participation.has_flag(flag_index)?
                     {
                         validator_participation.add_flag(flag_index)?;
-                        proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                        proposer_reward_numerator.safe_add_assign(base_reward.safe_mul(weight)?)?;
                     }
                 }
             }

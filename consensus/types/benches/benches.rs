@@ -5,7 +5,7 @@ use ssz::Encode;
 use std::hint::black_box;
 use std::sync::Arc;
 use types::{
-    BeaconState, Epoch, Eth1Data, EthSpec, Hash256, Spec, Validator,
+    BeaconState, Epoch, Eth1Data, EthSpec, Hash256, Spec, Validator, VrfRoot,
     test_utils::generate_deterministic_keypair,
 };
 
@@ -31,6 +31,7 @@ fn get_state<E: EthSpec>(validator_count: usize) -> BeaconState<E> {
         .par_iter()
         .map(|&i| Validator {
             pubkey: generate_deterministic_keypair(i).pk.compress(),
+            vrf_root: VrfRoot::ZERO,
             withdrawal_credentials: Hash256::from_low_u64_le(i as u64),
             effective_balance: spec.max_effective_balance,
             slashed: false,

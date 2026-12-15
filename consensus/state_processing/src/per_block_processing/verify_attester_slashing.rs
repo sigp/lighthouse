@@ -1,5 +1,8 @@
-use super::errors::{AttesterSlashingInvalid as Invalid, BlockOperationError};
+use super::errors::{
+    AttesterSlashingInvalid as Invalid, BlockOperationError, IndexedAttestationInvalid,
+};
 use super::is_valid_indexed_attestation::is_valid_indexed_attestation;
+use super::xmss_signature_sets::{XmssSignatureSet, indexed_attestation_xmss_signature_sets};
 use crate::per_block_processing::VerifySignatures;
 use std::collections::BTreeSet;
 use types::*;
@@ -38,6 +41,61 @@ pub fn verify_attester_slashing<E: EthSpec>(
         .map_err(|e| error(Invalid::IndexedAttestation2Invalid(e)))?;
 
     get_slashable_indices(state, attester_slashing)
+}
+
+/// Indicates if the Pq `attester_slashing` is valid to be included in a block in the current
+/// epoch of `state`, signatures included, for a slashing that is verified on its own: on gossip,
+/// from the API and in block production.
+///
+/// Where XMSS signatures are verified, this accepts exactly what `verify_attester_slashing`
+/// accepts with `VerifySignatures::True`. It differs from it in two ways:
+///
+/// - Every condition that needs no signature is checked first, so that an invalid slashing
+///   costs as little as possible: among them that one of the shared indices is slashable, and
+///   that each attesting index is a validator of `state`. An index that is not has no key, so
+///   no signature verifies for it; with `xmss/no_verify` this check is what refuses it.
+/// - The XMSS signatures are verified one after the other on the calling thread, which must be
+///   a blocking one, and not on a rayon pool. A slashing of 1,024 signatures takes about 27 ms.
+///
+/// Returns the indices that the slashing slashes in `state`, in ascending order.
+pub fn verify_attester_slashing_pq_serially<E: EthSpec>(
+    state: &BeaconState<E>,
+    attester_slashing: &AttesterSlashingPq<E>,
+    spec: &ChainSpec,
+) -> Result<Vec<u64>> {
+    let slashable_indices = verify_attester_slashing(
+        state,
+        AttesterSlashingRef::Pq(attester_slashing),
+        VerifySignatures::False,
+        spec,
+    )?;
+
+    let validator_count = state.validators().len() as u64;
+    let verify_attestation = |indexed_attestation: &IndexedAttestationPq<E>| -> std::result::Result<
+        (),
+        BlockOperationError<IndexedAttestationInvalid>,
+    > {
+        // The indices are sorted, so the last one is the highest.
+        if let Some(&highest_index) = indexed_attestation.attesting_indices.last() {
+            verify!(
+                highest_index < validator_count,
+                IndexedAttestationInvalid::UnknownValidator(highest_index)
+            );
+        }
+        let signature_sets =
+            indexed_attestation_xmss_signature_sets(state, indexed_attestation, spec)?;
+        verify!(
+            signature_sets.iter().all(XmssSignatureSet::verify),
+            IndexedAttestationInvalid::BadSignature
+        );
+        Ok(())
+    };
+    verify_attestation(&attester_slashing.attestation_1)
+        .map_err(|e| error(Invalid::IndexedAttestation1Invalid(e)))?;
+    verify_attestation(&attester_slashing.attestation_2)
+        .map_err(|e| error(Invalid::IndexedAttestation2Invalid(e)))?;
+
+    Ok(slashable_indices)
 }
 
 /// For a given attester slashing, return the indices able to be slashed in ascending order.

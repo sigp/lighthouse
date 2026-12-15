@@ -49,6 +49,13 @@ pub enum Error {
     BadBlsBytes { validator_index: u64 },
     /// The block structure is not appropriate for the fork at `block.slot()`.
     InconsistentBlockFork(InconsistentFork),
+    /// A Pq attestation does not carry exactly one XMSS signature for each of its attesting
+    /// indices. The attestation is invalid.
+    XmssSignatureCountMismatch { signatures: usize, indices: usize },
+    /// The object is a Pq object. It carries XMSS signatures (one for each attester of an
+    /// attestation) or a VRF proof (the RANDAO reveal of a block), which no `SignatureSet`
+    /// describes, and verifying them is not supported.
+    PqNotImplemented,
 }
 
 impl From<BeaconStateError> for Error {
@@ -137,6 +144,8 @@ where
 /// Unlike `block_proposal_signature_set` this does **not** check that the proposer index is
 /// correct according to the shuffling. It should only be used if no suitable `BeaconState` is
 /// available.
+///
+/// Returns `Error::PqNotImplemented` for a Pq block, which has no BLS signature.
 pub fn block_proposal_signature_set_from_parts<'a, E, F, Payload: AbstractExecPayload<E>>(
     signed_block: &'a SignedBeaconBlock<E, Payload>,
     block_root: Option<Hash256>,
@@ -174,7 +183,9 @@ where
     };
 
     Ok(SignatureSet::single_pubkey(
-        signed_block.signature(),
+        signed_block
+            .signature()
+            .map_err(|_| Error::PqNotImplemented)?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -207,6 +218,8 @@ pub fn bls_execution_change_signature_set<'a, E: EthSpec>(
 }
 
 /// A signature set that is valid if the block proposers randao reveal signature is correct.
+///
+/// Returns `Error::PqNotImplemented` for a Pq block, whose RANDAO reveal is a VRF proof.
 pub fn randao_signature_set<'a, E, F, Payload: AbstractExecPayload<E>>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
@@ -237,7 +250,10 @@ where
         .signing_root(domain);
 
     Ok(SignatureSet::single_pubkey(
-        block.body().randao_reveal(),
+        block
+            .body()
+            .randao_reveal()
+            .map_err(|_| Error::PqNotImplemented)?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -292,6 +308,8 @@ fn block_header_signature_set<'a, E: EthSpec>(
 }
 
 /// Returns the signature set for the given `indexed_attestation`.
+///
+/// Returns `Error::PqNotImplemented` for a Pq attestation, which has no BLS signature.
 pub fn indexed_attestation_signature_set<'a, 'b, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
@@ -303,6 +321,10 @@ where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
+    if let IndexedAttestationRef::Pq(_) = indexed_attestation {
+        return Err(Error::PqNotImplemented);
+    }
+
     let mut pubkeys = Vec::with_capacity(indexed_attestation.attesting_indices_len());
     for &validator_idx in indexed_attestation.attesting_indices_iter() {
         pubkeys.push(
@@ -324,6 +346,8 @@ where
 
 /// Returns the signature set for the given `indexed_attestation` but pubkeys are supplied directly
 /// instead of from the state.
+///
+/// Returns `Error::PqNotImplemented` for a Pq attestation, which has no BLS signature.
 pub fn indexed_attestation_signature_set_from_pubkeys<'a, 'b, E, F>(
     get_pubkey: F,
     signature: &'a AggregateSignature,
@@ -336,6 +360,10 @@ where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
+    if let IndexedAttestation::Pq(_) = indexed_attestation {
+        return Err(Error::PqNotImplemented);
+    }
+
     let mut pubkeys = Vec::with_capacity(indexed_attestation.attesting_indices_len());
     for &validator_idx in indexed_attestation.attesting_indices_iter() {
         pubkeys.push(
@@ -478,6 +506,9 @@ where
 }
 
 /// Returns the signature set for the given `attester_slashing` and corresponding `pubkeys`.
+///
+/// Returns `Error::PqNotImplemented` for a Pq attester slashing, whose attestations have no BLS
+/// signature.
 pub fn attester_slashing_signature_sets<'a, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
@@ -492,14 +523,20 @@ where
         indexed_attestation_signature_set(
             state,
             get_pubkey.clone(),
-            attester_slashing.attestation_1().signature(),
+            attester_slashing
+                .attestation_1()
+                .signature()
+                .map_err(|_| Error::PqNotImplemented)?,
             attester_slashing.attestation_1(),
             spec,
         )?,
         indexed_attestation_signature_set(
             state,
             get_pubkey,
-            attester_slashing.attestation_2().signature(),
+            attester_slashing
+                .attestation_2()
+                .signature()
+                .map_err(|_| Error::PqNotImplemented)?,
             attester_slashing.attestation_2(),
             spec,
         )?,

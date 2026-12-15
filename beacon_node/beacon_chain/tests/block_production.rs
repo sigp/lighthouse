@@ -110,6 +110,7 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
     assert_eq!(body.parent_execution_requests().unwrap(), &requests);
     let included_exits: Vec<_> = body
         .voluntary_exits()
+        .unwrap()
         .iter()
         .map(|exit| exit.message.validator_index)
         .collect();
@@ -278,7 +279,8 @@ impl BuilderOnlyProposer {
                 None,
                 slot,
                 self.harness
-                    .sign_randao_reveal(&self.state, proposer_index, slot),
+                    .sign_randao_reveal(&self.state, proposer_index, slot)
+                    .into(),
                 GraffitiSettings::new(None, Some(GraffitiPolicy::PreserveUserGraffiti)),
                 ProduceBlockVerification::VerifyRandao,
                 BuilderConfig::empty(),

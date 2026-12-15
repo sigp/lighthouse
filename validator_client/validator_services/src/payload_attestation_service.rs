@@ -377,6 +377,13 @@ where
             &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
             &[validator_metrics::PAYLOAD_ATTESTATIONS],
         );
+
+        if self.chain_spec.fork_name_at_slot::<S::E>(slot).pq_enabled() {
+            return self
+                .sign_and_publish_pq(slot, duties, attestation_data)
+                .await;
+        }
+
         let signing_futures = duties.iter().map(|duty| {
             let data = attestation_data.clone();
             async move {
@@ -458,6 +465,91 @@ where
 
         Ok(())
     }
+
+    /// As `sign_and_publish`, for a slot of the Pq fork: each vote carries the XMSS signature of
+    /// its validator.
+    async fn sign_and_publish_pq(
+        &self,
+        slot: Slot,
+        duties: Vec<PtcDuty>,
+        attestation_data: PayloadAttestationData,
+    ) -> Result<(), String> {
+        let signing_futures = duties.iter().map(|duty| {
+            let data = attestation_data.clone();
+            async move {
+                let result = self
+                    .validator_store
+                    .sign_pq_payload_attestation(duty.pubkey, data)
+                    .await;
+                (duty, result)
+            }
+        });
+
+        let mut messages = Vec::with_capacity(duties.len());
+        for (duty, result) in join_all(signing_futures).await {
+            match result {
+                Ok(message) => {
+                    messages.push(message);
+                }
+                Err(e) => {
+                    crit!(
+                        error = ?e,
+                        validator = ?duty.pubkey,
+                        %slot,
+                        "Failed to sign payload attestation"
+                    );
+                }
+            }
+        }
+
+        if messages.is_empty() {
+            return Ok(());
+        }
+
+        let count = messages.len();
+        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        let messages = messages.as_slice();
+        let result = self
+            .beacon_nodes
+            .first_success(|beacon_node| async move {
+                let _timer = validator_metrics::start_timer_vec(
+                    &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
+                    &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_POST],
+                );
+                beacon_node
+                    .post_beacon_pool_payload_attestations_pq_ssz(messages, fork_name)
+                    .await
+                    .map_err(|e| format!("Failed to publish payload attestations (SSZ): {e:?}"))
+            })
+            .await;
+
+        if result.is_err() {
+            debug!(%slot, "SSZ publish failed, falling back to JSON");
+            self.beacon_nodes
+                .first_success(|beacon_node| async move {
+                    let _timer = validator_metrics::start_timer_vec(
+                        &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
+                        &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_POST],
+                    );
+                    beacon_node
+                        .post_beacon_pool_payload_attestations_pq(messages, fork_name)
+                        .await
+                        .map_err(|e| {
+                            format!("Failed to publish payload attestations (JSON): {e:?}")
+                        })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        info!(
+            %slot,
+            %count,
+            "Successfully published payload attestations"
+        );
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -470,7 +562,8 @@ mod tests {
     use slot_clock::ManualSlotClock;
     use std::time::Duration;
     use types::{
-        Epoch, ForkName, Hash256, PayloadAttestationData, PayloadAttestationMessage, Slot, Spec,
+        Epoch, ForkName, Hash256, PayloadAttestationData, PayloadAttestationMessage,
+        PayloadAttestationMessagePq, Slot, Spec, XmssSignature,
     };
     use validator_test_rig::mock_validator_store::MockValidatorStore;
     use validator_test_rig::validator_client_harness::{S, ValidatorClientHarness};
@@ -1489,6 +1582,49 @@ mod tests {
             .lock()
             .unwrap();
         assert_eq!(messages.len(), 3, "all duties should publish");
+        mock_ssz.expect(1).assert();
+    }
+
+    /// At a slot of the Pq fork the votes are signed with XMSS keys and published as messages
+    /// of that fork. The store has no hook for a BLS vote, so signing one panics.
+    #[tokio::test]
+    async fn pq_slot_publishes_votes_signed_with_xmss_keys() {
+        let mut harness = ValidatorClientHarness::new(3).await;
+        harness.spec = Arc::new(ForkName::Pq.make_genesis_spec((*harness.spec).clone()));
+
+        let attestation_slot = Slot::new(1);
+        let mock_ssz = harness
+            .mock_beacon_node_1
+            .mock_post_beacon_pool_payload_attestations_pq_ssz();
+
+        let service = build_service(
+            &harness,
+            Arc::new(MockValidatorStore::with_sign_pq_payload_attestation(
+                |_, data| async move {
+                    Ok(PayloadAttestationMessagePq {
+                        validator_index: 0,
+                        data,
+                        signature: XmssSignature::empty(),
+                    })
+                },
+            )),
+            None,
+        );
+        let duties = ptc_duties(&harness.pubkeys, attestation_slot);
+        let data = attestation_data(attestation_slot);
+
+        service
+            .sign_and_publish(attestation_slot, duties, data.clone())
+            .await
+            .unwrap();
+
+        let messages = harness
+            .mock_beacon_node_1
+            .payload_attestation_message_pq
+            .lock()
+            .unwrap();
+        assert_eq!(messages.len(), 3, "all duties should publish");
+        assert!(messages.iter().all(|message| message.data == data));
         mock_ssz.expect(1).assert();
     }
 }

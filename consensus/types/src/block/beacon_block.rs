@@ -14,22 +14,23 @@ use tree_hash_derive::TreeHash;
 use typenum::Unsigned;
 
 use crate::{
-    KzgCommitment, SignedExecutionPayloadBid,
+    KzgCommitment, SignedExecutionPayloadBid, SignedExecutionPayloadBidPq,
     attestation::{AttestationBase, AttestationData, IndexedAttestationBase},
     block::{
         BeaconBlockBodyAltair, BeaconBlockBodyBase, BeaconBlockBodyBellatrix,
         BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
-        BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyRef, BeaconBlockBodyRefMut,
-        BeaconBlockHeader, SignedBeaconBlock, SignedBeaconBlockHeader,
+        BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyPq, BeaconBlockBodyRef,
+        BeaconBlockBodyRefMut, BeaconBlockHeader, SignedBeaconBlock, SignedBeaconBlockHeader,
     },
     core::{ChainSpec, Domain, Epoch, EthSpec, Graffiti, Hash256, SignedRoot, Slot},
     deposit::{Deposit, DepositData},
     execution::{
         AbstractExecPayload, BlindedPayload, Eth1Data, ExecutionPayload, ExecutionRequestsElectra,
-        ExecutionRequestsGloas, FullPayload,
+        ExecutionRequestsGloas, ExecutionRequestsPq, FullPayload,
     },
     exit::{SignedVoluntaryExit, VoluntaryExit},
     fork::{Fork, ForkName, InconsistentFork, map_fork_name},
+    pq::VrfProof,
     slashing::{AttesterSlashingBase, ProposerSlashing},
     state::BeaconStateError,
     sync_committee::SyncAggregate,
@@ -37,7 +38,7 @@ use crate::{
 
 /// A block of the `BeaconChain`.
 #[superstruct(
-    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq),
     variant_attributes(
         derive(
             Debug,
@@ -106,6 +107,8 @@ pub struct BeaconBlock<E: EthSpec, Payload: AbstractExecPayload<E> = FullPayload
     pub body: BeaconBlockBodyGloas<E, Payload>,
     #[superstruct(only(Heze), partial_getter(rename = "body_heze"))]
     pub body: BeaconBlockBodyHeze<E, Payload>,
+    #[superstruct(only(Pq), partial_getter(rename = "body_pq"))]
+    pub body: BeaconBlockBodyPq<E, Payload>,
 }
 
 pub type BlindedBeaconBlock<E> = BeaconBlock<E, BlindedPayload<E>>;
@@ -160,8 +163,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
     pub fn any_from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
         // TODO(heze): decode Heze here once it diverges from Gloas. While the two variants are
         // SSZ-identical, trying Heze first would mis-tag every Gloas block as Heze.
-        BeaconBlockGloas::from_ssz_bytes(bytes)
-            .map(BeaconBlock::Gloas)
+        BeaconBlockPq::from_ssz_bytes(bytes)
+            .map(BeaconBlock::Pq)
+            .or_else(|_| BeaconBlockGloas::from_ssz_bytes(bytes).map(BeaconBlock::Gloas))
             .or_else(|_| BeaconBlockFulu::from_ssz_bytes(bytes).map(BeaconBlock::Fulu))
             .or_else(|_| BeaconBlockElectra::from_ssz_bytes(bytes).map(BeaconBlock::Electra))
             .or_else(|_| BeaconBlockDeneb::from_ssz_bytes(bytes).map(BeaconBlock::Deneb))
@@ -211,14 +215,17 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
         self.to_ref().body_root()
     }
 
-    /// Signs `self`, producing a `SignedBeaconBlock`.
+    /// Signs `self` with a BLS key, producing a `SignedBeaconBlock`.
+    ///
+    /// Returns an error for a Pq block, which carries an XMSS signature: see
+    /// `SignedBeaconBlock::from_block_pq`.
     pub fn sign(
         self,
         secret_key: &SecretKey,
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> SignedBeaconBlock<E, Payload> {
+    ) -> Result<SignedBeaconBlock<E, Payload>, BeaconStateError> {
         let domain = spec.get_domain(
             self.epoch(),
             Domain::BeaconProposer,
@@ -264,6 +271,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockRef<'a, E, Payl
             BeaconBlockRef::Fulu { .. } => ForkName::Fulu,
             BeaconBlockRef::Gloas { .. } => ForkName::Gloas,
             BeaconBlockRef::Heze { .. } => ForkName::Heze,
+            BeaconBlockRef::Pq { .. } => ForkName::Pq,
         }
     }
 
@@ -330,6 +338,14 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockRef<'a, E, Payl
                     .as_ref(),
             ),
             BeaconBlockRef::Heze(block) => Some(
+                block
+                    .body
+                    .signed_execution_payload_bid
+                    .message
+                    .blob_kzg_commitments
+                    .as_ref(),
+            ),
+            BeaconBlockRef::Pq(block) => Some(
                 block
                     .body
                     .signed_execution_payload_bid
@@ -771,6 +787,28 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockHeze
     }
 }
 
+impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockPq<E, Payload> {
+    /// Returns an empty Pq block to be used during genesis.
+    fn empty(spec: &ChainSpec) -> Self {
+        BeaconBlockPq {
+            slot: spec.genesis_slot,
+            proposer_index: 0,
+            parent_root: Hash256::zero(),
+            state_root: Hash256::zero(),
+            body: BeaconBlockBodyPq {
+                randao_reveal: VrfProof::default(),
+                graffiti: Graffiti::default(),
+                proposer_slashings: ProgressiveVariableList::empty(),
+                attester_slashings: ProgressiveVariableList::empty(),
+                attestations: ProgressiveVariableList::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidPq::empty(),
+                parent_execution_requests: ExecutionRequestsPq::default(),
+                _phantom: PhantomData,
+            },
+        }
+    }
+}
+
 // TODO(EIP-7732) Mark's branch had the following implementation but not sure if it's needed so will just add header below for reference
 // impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockEIP7732<E, Payload> {
 
@@ -811,6 +849,26 @@ impl<E: EthSpec> From<BeaconBlockHeze<E, BlindedPayload<E>>>
         } = block;
 
         BeaconBlockHeze {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root,
+            body: body.into(),
+        }
+    }
+}
+
+impl<E: EthSpec> From<BeaconBlockPq<E, BlindedPayload<E>>> for BeaconBlockPq<E, FullPayload<E>> {
+    fn from(block: BeaconBlockPq<E, BlindedPayload<E>>) -> Self {
+        let BeaconBlockPq {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root,
+            body,
+        } = block;
+
+        BeaconBlockPq {
             slot,
             proposer_index,
             parent_root,
@@ -904,6 +962,7 @@ impl_from!(BeaconBlockElectra, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |bod
 impl_from!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyFulu<_, _>| body.into());
 impl_from!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyGloas<_, _>| body.into());
 impl_from!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyHeze<_, _>| body.into());
+impl_from!(BeaconBlockPq, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyPq<_, _>| body.into());
 
 // We can clone blocks with payloads to blocks without payloads, without cloning the payload.
 macro_rules! impl_clone_as_blinded {
@@ -940,6 +999,7 @@ impl_clone_as_blinded!(BeaconBlockElectra, <E, FullPayload<E>>, <E, BlindedPaylo
 impl_clone_as_blinded!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
+impl_clone_as_blinded!(BeaconBlockPq, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 
 // A reference to a full beacon block can be cloned into a blinded beacon block, without cloning the
 // execution payload.
@@ -1106,6 +1166,19 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_pq_block() {
+        let mut u = crate::test_utils::test_unstructured();
+        let spec = &ForkName::Pq.make_genesis_spec(Spec::default_spec());
+
+        let inner_block = BeaconBlockPq::arbitrary(&mut u).unwrap();
+        let block = BeaconBlock::Pq(inner_block.clone());
+
+        test_ssz_tree_hash_pair_with(&block, &inner_block, |bytes| {
+            BeaconBlock::from_ssz_bytes(bytes, spec)
+        });
+    }
+
+    #[test]
     fn roundtrip_gloas_block() {
         let mut u = crate::test_utils::test_unstructured();
         let spec = &ForkName::Gloas.make_genesis_spec(Spec::default_spec());
@@ -1143,6 +1216,8 @@ mod tests {
         let gloas_slot = gloas_epoch.start_slot(E::slots_per_epoch());
         let heze_epoch = gloas_epoch + 1;
         let heze_slot = heze_epoch.start_slot(E::slots_per_epoch());
+        let pq_epoch = heze_epoch + 1;
+        let pq_slot = pq_epoch.start_slot(E::slots_per_epoch());
 
         spec.altair_fork_epoch = Some(altair_epoch);
         spec.capella_fork_epoch = Some(capella_epoch);
@@ -1151,6 +1226,7 @@ mod tests {
         spec.fulu_fork_epoch = Some(fulu_epoch);
         spec.gloas_fork_epoch = Some(gloas_epoch);
         spec.heze_fork_epoch = Some(heze_epoch);
+        spec.pq_fork_epoch = Some(pq_epoch);
 
         // BeaconBlockBase
         {
@@ -1314,5 +1390,89 @@ mod tests {
                 good_block
             );
         }
+
+        // BeaconBlockPq
+        {
+            let good_block = BeaconBlock::Pq(BeaconBlockPq {
+                slot: pq_slot,
+                ..<_>::arbitrary(&mut u).unwrap()
+            });
+            // It's invalid to have a Pq block with a epoch lower than the fork epoch.
+            let bad_block = {
+                let mut bad = good_block.clone();
+                *bad.slot_mut() = heze_slot;
+                bad
+            };
+
+            assert_eq!(
+                BeaconBlock::from_ssz_bytes(&good_block.as_ssz_bytes(), &spec)
+                    .expect("good pq block can be decoded"),
+                good_block
+            );
+            BeaconBlock::from_ssz_bytes(&bad_block.as_ssz_bytes(), &spec)
+                .expect_err("bad pq block cannot be decoded");
+
+            // Likewise a Heze block at a Pq slot: the Pq body is not that of Heze.
+            let bad_heze_block = BeaconBlock::Heze(BeaconBlockHeze {
+                slot: pq_slot,
+                ..<_>::arbitrary(&mut u).unwrap()
+            });
+            BeaconBlock::from_ssz_bytes(&bad_heze_block.as_ssz_bytes(), &spec)
+                .expect_err("heze block at a pq slot cannot be decoded");
+        }
+    }
+
+    #[test]
+    fn any_from_ssz_bytes_gives_the_pq_variant() {
+        let mut u = crate::test_utils::test_unstructured();
+
+        let pq_block = BeaconBlock::Pq(BeaconBlockPq::arbitrary(&mut u).unwrap());
+        assert_eq!(
+            BeaconBlock::any_from_ssz_bytes(&pq_block.as_ssz_bytes()).unwrap(),
+            pq_block
+        );
+
+        // A Gloas block does not decode as a Pq block.
+        let gloas_block = BeaconBlock::Gloas(BeaconBlockGloas::arbitrary(&mut u).unwrap());
+        assert_eq!(
+            BeaconBlock::any_from_ssz_bytes(&gloas_block.as_ssz_bytes()).unwrap(),
+            gloas_block
+        );
+    }
+
+    #[test]
+    fn pq_block_json_by_fork() {
+        let mut u = crate::test_utils::test_unstructured();
+        let block = BeaconBlock::Pq(BeaconBlockPq::arbitrary(&mut u).unwrap());
+        let json = serde_json::to_value(&block).unwrap();
+
+        // The RANDAO reveal is a VRF proof, the secret of the slot followed by the nodes of
+        // its Merkle path, and the fields that Pq removed are absent.
+        assert_eq!(
+            json["body"]["randao_reveal"].as_array().map(Vec::len),
+            Some(crate::core::consts::pq::VRF_TREE_DEPTH + 1)
+        );
+        assert!(json["body"].get("eth1_data").is_none());
+        assert!(json["body"].get("sync_aggregate").is_none());
+
+        assert_eq!(
+            BeaconBlock::context_deserialize(&json, ForkName::Pq).unwrap(),
+            block
+        );
+        // No earlier variant accepts the Pq body.
+        assert_eq!(serde_json::from_value::<BeaconBlock>(json).unwrap(), block);
+    }
+
+    #[test]
+    fn bls_key_does_not_sign_a_pq_block() {
+        let spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+        let block = BeaconBlock::empty(&spec);
+        assert!(matches!(block, BeaconBlock::Pq(_)));
+
+        let secret_key = SecretKey::random();
+        assert_eq!(
+            block.sign(&secret_key, &Fork::default(), Hash256::zero(), &spec),
+            Err(BeaconStateError::IncorrectStateVariant)
+        );
     }
 }

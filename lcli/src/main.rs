@@ -6,6 +6,7 @@ mod indexed_attestations;
 mod mnemonic_validators;
 mod mock_el;
 mod parse_ssz;
+mod pq_testnet;
 mod skip_slots;
 mod state_root;
 mod transition_blocks;
@@ -483,6 +484,106 @@ fn main() {
                 )
         )
         .subcommand(
+            Command::new("pq-testnet")
+                .about("Writes a testnet directory (config.yaml, genesis.ssz) for a network that \
+                is at the Pq fork from genesis, with an interop genesis state, and the validator \
+                directories of its nodes. The post-quantum keys of the validators are derived \
+                from the interop BLS keys, as a validator client with \
+                --insecure-interop-pq-signers derives them. This is NOT SAFE and for testing \
+                only.")
+                .arg(
+                    Arg::new("output-dir")
+                        .long("output-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .required(true)
+                        .help("The testnet directory to write.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("validators-dir")
+                        .long("validators-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .required(true)
+                        .help("The directory to write node_<n>/validators and \
+                            node_<n>/secrets to, for each node n from 1 on.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("node-count")
+                        .long("node-count")
+                        .value_name("COUNT")
+                        .action(ArgAction::Set)
+                        .required(true)
+                        .help("The number of nodes with validators.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("validators-per-node")
+                        .long("validators-per-node")
+                        .value_name("COUNT")
+                        .action(ArgAction::Set)
+                        .required(true)
+                        .help("The number of validators of each node.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("genesis-time")
+                        .long("genesis-time")
+                        .value_name("UNIX_SECONDS")
+                        .action(ArgAction::Set)
+                        .required(true)
+                        .help("The genesis time of the beacon chain.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("execution-genesis-block")
+                        .long("execution-genesis-block")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("The genesis block of the execution chain, as the JSON that \
+                            eth_getBlockByNumber(\"0x0\", false) returns. Without it the \
+                            genesis state is built on the genesis block of `lcli mock-el`.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("deposit-chain-id")
+                        .long("deposit-chain-id")
+                        .value_name("ID")
+                        .action(ArgAction::Set)
+                        .help("The chain id of the execution chain, for DEPOSIT_CHAIN_ID and \
+                            DEPOSIT_NETWORK_ID.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("vrf-tree-depth")
+                        .long("vrf-tree-depth")
+                        .value_name("DEPTH")
+                        .action(ArgAction::Set)
+                        .help("The depth of the populated part of the VRF trees of the \
+                            validators: they can propose in the first 2^DEPTH slots. Give the \
+                            validator clients the same value. [default: 14]")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("config-override")
+                        .long("config-override")
+                        .value_name("KEY=VALUE")
+                        .action(ArgAction::Append)
+                        .help("Set a value of config.yaml, e.g. CORE_SIZE=192. Can be given \
+                            more than once.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("Write into a testnet directory that exists.")
+                        .display_order(0)
+                )
+        )
+        .subcommand(
             Command::new("mock-el")
                 .about("Creates a mock execution layer server. This is NOT SAFE and should only \
                 be used for testing and development on testnets. Do not use in production. Do not \
@@ -586,6 +687,15 @@ fn main() {
                         .action(ArgAction::Set)
                         .help("The payload timestamp that enables Heze. No default is provided \
                                 until Heze is triggered on mainnet.")
+                        .display_order(0)
+                )
+                .arg(
+                    Arg::new("pq-time")
+                        .long("pq-time")
+                        .value_name("UNIX_TIMESTAMP")
+                        .action(ArgAction::Set)
+                        .help("The payload timestamp that enables Pq. No default is provided \
+                                until Pq is triggered on mainnet.")
                         .display_order(0)
                 )
         )
@@ -781,6 +891,8 @@ fn run<E: EthSpec>(env_builder: EnvironmentBuilder<E>, matches: &ArgMatches) -> 
             state_root::run::<E>(env, network_config, matches)
                 .map_err(|e| format!("Failed to run state-root command: {}", e))
         }
+        Some(("pq-testnet", matches)) => pq_testnet::run::<E>(matches)
+            .map_err(|e| format!("Failed to run pq-testnet command: {}", e)),
         Some(("mock-el", matches)) => mock_el::run::<E>(env, matches)
             .map_err(|e| format!("Failed to run mock-el command: {}", e)),
         Some(("http-sync", matches)) => {

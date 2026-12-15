@@ -20,7 +20,7 @@ use tracing::{debug, instrument, warn};
 use types::{
     AbstractExecPayload, AttestationData, AttestationShufflingId, AttesterSlashingRef,
     BeaconBlockRef, BeaconState, BeaconStateError, ChainSpec, Checkpoint, Epoch, EthSpec,
-    ExecPayload, ExecutionBlockHash, Hash256, IndexedAttestationRef, IndexedPayloadAttestation,
+    ExecPayload, ExecutionBlockHash, Hash256, IndexedAttestationRef, PayloadAttestationData,
     RelativeEpoch, SignedBeaconBlock, Slot,
 };
 
@@ -421,12 +421,12 @@ where
                 .map_err(Error::BeaconStateError)?;
 
         let (execution_status, execution_payload_parent_hash, execution_payload_block_hash) =
-            if let Ok(signed_bid) = anchor_block.message().body().signed_execution_payload_bid() {
+            if let Ok(bid) = anchor_block.message().body().execution_payload_bid() {
                 // Gloas: checkpoint sync fetches the anchor's payload later.
                 (
-                    ExecutionStatus::NotYetRevealed(signed_bid.message.block_hash),
-                    Some(signed_bid.message.parent_block_hash),
-                    Some(signed_bid.message.block_hash),
+                    ExecutionStatus::NotYetRevealed(bid.block_hash),
+                    Some(bid.parent_block_hash),
+                    Some(bid.block_hash),
                 )
             } else if let Ok(execution_payload) = anchor_block.message().execution_payload() {
                 // Pre-Gloas forks: do not set payload hashes, they are only used post-Gloas.
@@ -829,8 +829,8 @@ where
         if let Some(parent_block_hash) = parent_block.execution_payload_block_hash {
             let builds_on_full = block
                 .body()
-                .signed_execution_payload_bid()
-                .is_ok_and(|bid| bid.message.parent_block_hash == parent_block_hash);
+                .execution_payload_bid()
+                .is_ok_and(|bid| bid.parent_block_hash == parent_block_hash);
             if builds_on_full && !self.is_payload_received(&block.parent_root()) {
                 return Err(Error::InvalidBlock(InvalidBlock::ParentPayloadNotVerified(
                     block.parent_root(),
@@ -929,8 +929,8 @@ where
         // This is an optimization. It should reduce the amount of times we run
         // `process_justification_and_finalization` by approximately 1/3rd when the chain is
         // performing optimally.
-        let has_slashings = !block.body().proposer_slashings().is_empty()
-            || block.body().attester_slashings_len() > 0;
+        let has_slashings =
+            block.body().proposer_slashings_len() > 0 || block.body().attester_slashings_len() > 0;
         let parent_checkpoints = parent_block
             .unrealized_justified_checkpoint
             .zip(parent_block.unrealized_finalized_checkpoint)
@@ -951,7 +951,9 @@ where
                         // immutable reference. The state *should* have come straight from block
                         // processing, which initialises the cache, but if we add other `on_block`
                         // calls in future it could be worth passing a mutable reference.
-                        per_epoch_processing::altair::process_justification_and_finalization(state)?
+                        per_epoch_processing::altair::process_justification_and_finalization(
+                            state, spec,
+                        )?
                     } else {
                         let mut validator_statuses =
                             per_epoch_processing::base::ValidatorStatuses::new(state, spec)
@@ -1054,11 +1056,8 @@ where
         };
 
         let (execution_payload_parent_hash, execution_payload_block_hash) =
-            if let Ok(signed_bid) = block.body().signed_execution_payload_bid() {
-                (
-                    Some(signed_bid.message.parent_block_hash),
-                    Some(signed_bid.message.block_hash),
-                )
+            if let Ok(bid) = block.body().execution_payload_bid() {
+                (Some(bid.parent_block_hash), Some(bid.block_hash))
             } else {
                 (None, None)
             };
@@ -1276,29 +1275,29 @@ where
     /// Validates a payload attestation for application to fork choice.
     fn validate_on_payload_attestation(
         &self,
-        indexed_payload_attestation: &IndexedPayloadAttestation<E>,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
     ) -> Result<(), InvalidPayloadAttestation> {
         // This check is from `is_valid_indexed_payload_attestation`, but we do it immediately to
         // avoid wasting time on junk attestations.
-        if indexed_payload_attestation.attesting_indices.is_empty() {
+        if attesting_indices.is_empty() {
             return Err(InvalidPayloadAttestation::EmptyAggregationBitfield);
         }
 
         // PTC attestation must be for a known block. If block is unknown, delay consideration until
         // the block is found (responsibility of caller).
-        let block = self
-            .proto_array
-            .get_block(&indexed_payload_attestation.data.beacon_block_root)
-            .ok_or(InvalidPayloadAttestation::UnknownHeadBlock {
-                beacon_block_root: indexed_payload_attestation.data.beacon_block_root,
-            })?;
+        let block = self.proto_array.get_block(&data.beacon_block_root).ok_or(
+            InvalidPayloadAttestation::UnknownHeadBlock {
+                beacon_block_root: data.beacon_block_root,
+            },
+        )?;
 
         // Not strictly part of the spec, but payload attestations to future slots are MORE INVALID
         // than payload attestations to blocks at previous slots.
-        if block.slot > indexed_payload_attestation.data.slot {
+        if block.slot > data.slot {
             return Err(InvalidPayloadAttestation::AttestsToFutureBlock {
                 block: block.slot,
-                attestation: indexed_payload_attestation.data.slot,
+                attestation: data.slot,
             });
         }
 
@@ -1392,7 +1391,12 @@ where
         Ok(())
     }
 
-    /// Register a payload attestation with the fork choice DAG.
+    /// Register the payload timeliness vote `data` of the validators at `attesting_indices` with
+    /// the fork choice DAG.
+    ///
+    /// The votes come from a payload attestation of a block, or from payload attestation
+    /// messages received on the wire. Their signatures were verified by the caller. From Pq on
+    /// blocks carry no payload attestations, so every vote comes from the wire.
     ///
     /// `ptc` is the PTC committee for the attestation's slot: a list of validator indices
     /// ordered by committee position. Each attesting validator index is resolved to its
@@ -1400,13 +1404,14 @@ where
     pub fn on_payload_attestation(
         &mut self,
         system_time_current_slot: Slot,
-        payload_attestation: &IndexedPayloadAttestation<E>,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
         is_from_block: AttestationFromBlock,
         ptc: &[usize],
     ) -> Result<(), Error<T::Error>> {
         self.update_time(system_time_current_slot)?;
 
-        if payload_attestation.data.beacon_block_root.is_zero() {
+        if data.beacon_block_root.is_zero() {
             return Ok(());
         }
 
@@ -1414,26 +1419,25 @@ where
         // have been processed at the correct slot when received on gossip, but then have the
         // wrong-slot by the time they make it to here (TOCTOU).
         // TODO(gloas): Consider inlining validate_on_payload_attestation here to look more like the spec.
-        self.validate_on_payload_attestation(payload_attestation)?;
+        self.validate_on_payload_attestation(data, attesting_indices)?;
 
         // PTC votes can only change the vote for their assigned beacon block, return early otherwise.
-        let block = self
-            .proto_array
-            .get_block(&payload_attestation.data.beacon_block_root)
-            .ok_or(InvalidPayloadAttestation::UnknownHeadBlock {
-                beacon_block_root: payload_attestation.data.beacon_block_root,
-            })?;
-        if block.slot != payload_attestation.data.slot {
+        let block = self.proto_array.get_block(&data.beacon_block_root).ok_or(
+            InvalidPayloadAttestation::UnknownHeadBlock {
+                beacon_block_root: data.beacon_block_root,
+            },
+        )?;
+        if block.slot != data.slot {
             return Ok(());
         }
 
         // Gossip payload attestations must be for the current slot.
         if matches!(is_from_block, AttestationFromBlock::False)
-            && payload_attestation.data.slot != self.fc_store.get_current_slot()
+            && data.slot != self.fc_store.get_current_slot()
         {
             return Err(
                 InvalidPayloadAttestation::PayloadAttestationNotCurrentSlot {
-                    attestation_slot: payload_attestation.data.slot,
+                    attestation_slot: data.slot,
                     current_slot: self.fc_store.get_current_slot(),
                 }
                 .into(),
@@ -1444,7 +1448,7 @@ where
         // appear multiple times in the PTC committee.
         let mut ptc_indices = vec![];
         let mut validators_found = 0;
-        for validator_index in payload_attestation.attesting_indices.iter() {
+        for validator_index in attesting_indices.iter() {
             let mut found = false;
             for (ptc_index, &ptc_validator_index) in ptc.iter().enumerate() {
                 if ptc_validator_index == *validator_index as usize {
@@ -1458,10 +1462,10 @@ where
         }
 
         // Check that all the attesters are in the PTC
-        if validators_found != payload_attestation.attesting_indices.len() {
+        if validators_found != attesting_indices.len() {
             return Err(
                 InvalidPayloadAttestation::PayloadAttestationAttestersNotInPtc {
-                    attesting_indices_len: payload_attestation.attesting_indices.len(),
+                    attesting_indices_len: attesting_indices.len(),
                     attesting_indices_in_ptc: validators_found,
                 }
                 .into(),
@@ -1470,10 +1474,10 @@ where
 
         for &ptc_index in &ptc_indices {
             self.proto_array.process_payload_attestation(
-                payload_attestation.data.beacon_block_root,
+                data.beacon_block_root,
                 ptc_index,
-                payload_attestation.data.payload_present,
-                payload_attestation.data.blob_data_available,
+                data.payload_present,
+                data.blob_data_available,
             )?;
         }
 
@@ -1635,16 +1639,18 @@ where
     /// regardless of whether this node has received the payload itself.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256) -> bool {
-        self.proto_array.ptc_votes_payload_timely::<E>(block_root)
+    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256, spec: &ChainSpec) -> bool {
+        self.proto_array
+            .ptc_votes_payload_timely::<E>(block_root, spec)
     }
 
     /// Returns `true` if the PTC majority voted that the blob data for `block_root` was
     /// available, regardless of this node's own availability view.
     ///
     /// Returns `false` for unknown or pre-Gloas blocks.
-    pub fn ptc_votes_data_available(&self, block_root: &Hash256) -> bool {
-        self.proto_array.ptc_votes_data_available::<E>(block_root)
+    pub fn ptc_votes_data_available(&self, block_root: &Hash256, spec: &ChainSpec) -> bool {
+        self.proto_array
+            .ptc_votes_data_available::<E>(block_root, spec)
     }
 
     /// Returns `true` if the block's parent is imported (and, for a post-Gloas FULL child, its
@@ -1691,18 +1697,23 @@ where
         block_root: &Hash256,
         parent_payload_status: PayloadStatus,
         current_slot: Slot,
+        spec: &ChainSpec,
     ) -> Result<bool, Error<T::Error>> {
         self.proto_array
-            .should_build_on_full::<E>(block_root, parent_payload_status, current_slot)
+            .should_build_on_full::<E>(block_root, parent_payload_status, current_slot, spec)
             .map_err(Error::ProtoArrayStringError)
     }
 
     /// Returns whether the proposer should extend the execution payload chain of the given block.
-    pub fn should_extend_payload(&self, block_root: &Hash256) -> Result<bool, Error<T::Error>> {
+    pub fn should_extend_payload(
+        &self,
+        block_root: &Hash256,
+        spec: &ChainSpec,
+    ) -> Result<bool, Error<T::Error>> {
         let current_slot = self.fc_store.get_current_slot();
         let proposer_boost_root = self.fc_store.proposer_boost_root();
         self.proto_array
-            .should_extend_payload::<E>(block_root, current_slot, proposer_boost_root)
+            .should_extend_payload::<E>(block_root, current_slot, proposer_boost_root, spec)
             .map_err(Error::ProtoArrayStringError)
     }
 

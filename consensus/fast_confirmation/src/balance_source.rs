@@ -51,19 +51,24 @@ impl BalanceSourceKey {
 pub struct BalanceSourceData {
     pub key: BalanceSourceKey,
     /// Total effective balance of active validators, slashed included.
-    /// Spec: `get_total_active_balance(balance_source)`.
+    /// Spec: `get_total_active_balance(balance_source)`, and from Pq on
+    /// `get_total_core_balance(balance_source)`.
     pub total_active_balance: u64,
     /// Total effective balance of active validators that are not slashed.
     /// Spec: `get_total_balance(state, unslashed_and_active_indices)` inside
     /// `calculate_committee_fraction`, used by `compute_proposer_score` (consensus-specs#5679).
     pub total_unslashed_active_balance: u64,
-    /// Effective balance per validator index. 0 for inactive.
+    /// Effective balance per validator index. 0 for inactive, and from Pq on for every validator
+    /// outside of the core.
     pub effective_balances: Vec<u64>,
     /// Used to filter support votes
     /// (spec: `get_node_support_between_slots` excludes slashed validators).
     pub slashed: Vec<bool>,
     /// Spec: `EFFECTIVE_BALANCE_INCREMENT`, the floor of `get_total_balance`.
     pub effective_balance_increment: u64,
+    /// [New in Pq] Whether the balances are those of the core of an attesting set only, which
+    /// is not every validator of the committees of its epoch.
+    pub counts_core_only: bool,
 }
 
 impl BalanceSourceData {
@@ -82,10 +87,16 @@ impl BalanceSourceData {
         let mut slashed = Vec::with_capacity(validators.len());
         let mut total_active_balance = 0u64;
         let mut total_unslashed_active_balance = 0u64;
+        // [Modified in Pq] Fast confirmation counts the validators whose votes fork choice
+        // counts (the spec's `get_fork_choice_indices`): the core of the epoch. The totals are
+        // then those of the core (the spec's `get_total_core_balance`).
+        let attesting_validators = state
+            .attesting_validators(current_epoch)
+            .map_err(Error::AttestingSetError)?;
 
-        for validator in validators.iter() {
+        for (index, validator) in validators.iter().enumerate() {
             slashed.push(validator.slashed);
-            if validator.is_active_at(current_epoch) {
+            if attesting_validators.is_core(index, validator) {
                 effective_balances.push(validator.effective_balance);
                 total_active_balance =
                     total_active_balance.saturating_add(validator.effective_balance);
@@ -110,6 +121,7 @@ impl BalanceSourceData {
             effective_balances,
             slashed,
             effective_balance_increment: spec.effective_balance_increment,
+            counts_core_only: state.fork_name_unchecked().pq_enabled(),
         })
     }
 

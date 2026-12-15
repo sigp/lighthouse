@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas};
+use execution_layer::{NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestPq};
 use fork_choice::PayloadVerificationStatus;
 use state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash;
 use tracing::warn;
@@ -27,15 +27,13 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
         notify_execution_layer: NotifyExecutionLayer,
     ) -> Result<Self, EnvelopeError> {
         let payload_verification_status = {
-            let payload_message = &envelope.message;
-
             match notify_execution_layer {
                 NotifyExecutionLayer::No if chain.config.optimistic_finalized_sync => {
                     let new_payload_request = Self::build_new_payload_request(&envelope, &block)?;
                     // TODO(gloas): check and test RLP block hash calculation post-Gloas
                     if let Err(e) = new_payload_request.perform_optimistic_sync_verifications() {
                         warn!(
-                            block_number = ?payload_message.payload.block_number,
+                            block_number = ?envelope.payload().block_number,
                             info = "you can silence this warning with --disable-optimistic-finalized-sync",
                             error = ?e,
                             "Falling back to slow block hash verification"
@@ -72,12 +70,11 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
         envelope: &'a SignedExecutionPayloadEnvelope<T::EthSpec>,
         block: &'a SignedBeaconBlock<T::EthSpec>,
     ) -> Result<NewPayloadRequest<'a, T::EthSpec>, PayloadVerificationError> {
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .map_err(|e| PayloadVerificationError::BeaconChainError(Box::new(e.into())))?
-            .message;
+            .execution_payload_bid()
+            .map_err(|e| PayloadVerificationError::BeaconChainError(Box::new(e.into())))?;
 
         let versioned_hashes = bid
             .blob_kzg_commitments
@@ -85,11 +82,23 @@ impl<T: BeaconChainTypes> PayloadNotifier<T> {
             .map(kzg_commitment_to_versioned_hash)
             .collect();
 
-        Ok(NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &envelope.message.payload,
-            versioned_hashes,
-            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
-            execution_requests: &envelope.message.execution_requests,
-        }))
+        Ok(match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                NewPayloadRequest::Gloas(NewPayloadRequestGloas {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+            SignedExecutionPayloadEnvelope::Pq(envelope) => {
+                NewPayloadRequest::Pq(NewPayloadRequestPq {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+        })
     }
 }

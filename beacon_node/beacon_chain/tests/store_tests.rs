@@ -261,7 +261,7 @@ fn make_light_client_update<E: EthSpec>(
             update.signature_slot = marker_slot;
             LightClientUpdate::Fulu(update)
         }
-        ForkName::Gloas | ForkName::Heze => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             let mut update = test_arbitrary_instance::<LightClientUpdateGloas<E>>();
             update.signature_slot = marker_slot;
             LightClientUpdate::Gloas(update)
@@ -402,8 +402,11 @@ async fn light_client_finality_update_across_next_fork() {
         return;
     };
     // The harness cannot produce the merge transition block, and light client does not support
-    // Heze yet.
-    if matches!(next_fork_name, ForkName::Bellatrix | ForkName::Heze) {
+    // Heze or Pq yet.
+    if matches!(
+        next_fork_name,
+        ForkName::Bellatrix | ForkName::Heze | ForkName::Pq
+    ) {
         return;
     }
     // The first update of a sync committee period is the best update for that period, so start
@@ -477,6 +480,7 @@ fn set_fork_epoch(spec: &mut ChainSpec, fork_name: ForkName, epoch: Epoch) {
         ForkName::Fulu => spec.fulu_fork_epoch = Some(epoch),
         ForkName::Gloas => spec.gloas_fork_epoch = Some(epoch),
         ForkName::Heze => spec.heze_fork_epoch = Some(epoch),
+        ForkName::Pq => spec.pq_fork_epoch = Some(epoch),
     }
 }
 
@@ -1780,7 +1784,7 @@ async fn proposer_shuffling_changing_with_lookahead() {
     // XXX: This is a really nasty way to do this, but we need better test facilities in
     // MockExecutionLayer to address this.
     let deposit_request: DepositRequest = DepositRequest {
-        index: pre_deposit_state.eth1_deposit_index(),
+        index: pre_deposit_state.eth1_deposit_index().unwrap(),
         pubkey: validator_to_topup.pubkey,
         withdrawal_credentials: validator_to_topup.withdrawal_credentials,
         amount: 63_000_000_000,
@@ -2201,6 +2205,2094 @@ async fn heze_block_production_across_boundary() {
             .unwrap()
             .is_some(),
         "the Heze block's execution payload envelope should be stored"
+    );
+}
+
+/// A harness of a chain that starts at Pq, on a disk store. Every validator registered the XMSS
+/// key and the VRF root derived from its interop BLS key at genesis.
+fn get_pq_harness(db_path: &TempDir) -> TestHarness {
+    get_pq_harness_with_spec(db_path, ForkName::Pq.make_genesis_spec(E::default_spec()))
+}
+
+/// A harness as `get_pq_harness` builds it, with `spec`, which must start at Pq.
+fn get_pq_harness_with_spec(db_path: &TempDir, spec: ChainSpec) -> TestHarness {
+    let store = get_store_generic(db_path, Default::default(), spec.clone());
+    let validators_keypairs =
+        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
+    TestHarness::builder(E::default())
+        .spec(spec.into())
+        .keypairs(validators_keypairs)
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .build()
+}
+
+/// Verifies a Pq block and its payload envelope as gossip does and imports both, then
+/// recomputes the head.
+async fn import_pq_block_and_envelope(
+    harness: &TestHarness,
+    block: Arc<SignedBeaconBlock<E>>,
+    envelope: SignedExecutionPayloadEnvelope<E>,
+) {
+    use beacon_chain::AvailabilityProcessingStatus;
+    use beacon_chain::payload_envelope_verification::EnvelopeSource;
+
+    let block_root = block.canonical_root();
+    let verified_block = harness
+        .chain
+        .verify_block_for_gossip(block.clone())
+        .await
+        .expect("should verify the Pq block for gossip");
+    harness
+        .chain
+        .process_block(
+            block_root,
+            verified_block,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq block");
+
+    // The data columns of the blobs that the bid commits to, without which the payload is not
+    // available.
+    harness.process_gossip_columns(&block, None).await;
+
+    let verified_envelope = harness
+        .chain
+        .verify_envelope_for_gossip(Arc::new(envelope), EnvelopeSource::Gossip)
+        .await
+        .expect("should verify the Pq envelope for gossip");
+    let status = harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            verified_envelope,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq envelope");
+    assert!(matches!(
+        status,
+        AvailabilityProcessingStatus::Imported(_, root) if root == block_root
+    ));
+
+    harness.chain.recompute_head_at_current_slot().await;
+}
+
+/// A chain that starts at Pq stores its Pq genesis block, and produces, verifies and imports Pq
+/// blocks and their payload envelopes across epoch boundaries. The blocks carry the XMSS
+/// signature and the VRF proof of their proposer, and the envelopes the XMSS signature of the
+/// proposer that built them. No validator attests, so nothing is justified.
+#[tokio::test]
+async fn pq_chain_from_genesis_produces_and_imports_blocks() {
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+
+    // The genesis block is a Pq block, which the store reads back in blinded and in full form.
+    let genesis_state = harness.get_current_state();
+    assert!(matches!(genesis_state, BeaconState::Pq(_)));
+    let genesis_block_root = harness.chain.genesis_block_root;
+    let blinded_genesis_block = harness
+        .chain
+        .store
+        .get_blinded_block(&genesis_block_root)
+        .unwrap()
+        .expect("genesis block should be stored");
+    let genesis_block = harness
+        .chain
+        .store
+        .get_full_block(&genesis_block_root)
+        .unwrap()
+        .expect("genesis block should be stored");
+    assert!(matches!(genesis_block, SignedBeaconBlock::Pq(_)));
+    assert_eq!(genesis_block.canonical_root(), genesis_block_root);
+    assert_eq!(blinded_genesis_block, genesis_block.clone_as_blinded());
+    assert_eq!(
+        genesis_block
+            .message()
+            .body()
+            .execution_payload_bid()
+            .unwrap(),
+        genesis_state.latest_execution_payload_bid().unwrap(),
+        "the genesis block should commit to the bid of the genesis state"
+    );
+    assert_eq!(harness.head_block_root(), genesis_block_root);
+    assert_eq!(
+        genesis_state
+            .get_attesting_set(genesis_state.current_epoch())
+            .unwrap()
+            .len(),
+        LOW_VALIDATOR_COUNT,
+        "every genesis validator should be in the attesting set"
+    );
+
+    // Two epochs and a slot, so that two epoch transitions are processed.
+    let last_slot = Slot::new(2 * E::slots_per_epoch() + 1);
+    let mut state = genesis_state;
+    let mut block_roots = vec![];
+    let mut payload_hashes = vec![];
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        harness.set_current_slot(slot);
+        let (block_contents, envelope, post_state) =
+            harness.make_block_with_envelope(state, slot).await;
+        let block = block_contents.0;
+        let envelope = envelope.expect("a Pq block should be produced with its envelope");
+        assert!(matches!(*block, SignedBeaconBlock::Pq(_)));
+        assert!(matches!(envelope, SignedExecutionPayloadEnvelope::Pq(_)));
+
+        // The block commits to the payload of its envelope, which builds on that of its parent.
+        let bid = block.message().body().execution_payload_bid().unwrap();
+        assert_eq!(bid.block_hash, envelope.block_hash());
+        if let Some(parent_payload_hash) = payload_hashes.last() {
+            assert_eq!(bid.parent_block_hash, *parent_payload_hash);
+        }
+
+        let block_root = block.canonical_root();
+        import_pq_block_and_envelope(&harness, block, envelope.clone()).await;
+
+        let head = harness.chain.canonical_head.cached_head();
+        assert_eq!(head.head_block_root(), block_root);
+        assert_eq!(head.head_payload_status(), PayloadStatus::Full);
+
+        block_roots.push(block_root);
+        payload_hashes.push(envelope.block_hash());
+        state = post_state;
+    }
+
+    let head_state = harness.get_current_state();
+    assert!(matches!(head_state, BeaconState::Pq(_)));
+    assert_eq!(head_state.slot(), last_slot);
+    assert_eq!(head_state.current_epoch(), Epoch::new(2));
+    // The head block applied the payload of its parent, and commits to its own.
+    assert_eq!(
+        *head_state.latest_block_hash().unwrap(),
+        payload_hashes[payload_hashes.len() - 2]
+    );
+    assert_eq!(
+        head_state
+            .latest_execution_payload_bid()
+            .unwrap()
+            .block_hash,
+        payload_hashes[payload_hashes.len() - 1]
+    );
+    // The attesting set is unchanged: no validator entered or left.
+    assert_eq!(
+        head_state
+            .get_attesting_set(head_state.current_epoch())
+            .unwrap()
+            .len(),
+        LOW_VALIDATOR_COUNT
+    );
+
+    // The helpers of the harness that extend a chain work without attesters.
+    let more_slots = [last_slot + 1, last_slot + 2];
+    let (_, _, _, extended_state) = harness
+        .add_attested_blocks_at_slots(state, &more_slots, &[])
+        .await;
+    assert_eq!(extended_state.slot(), last_slot + 2);
+    assert_eq!(harness.head_slot(), last_slot + 2);
+
+    // Every block and its envelope is stored.
+    for block_root in block_roots {
+        let block = harness
+            .chain
+            .store
+            .get_blinded_block(&block_root)
+            .unwrap()
+            .expect("block should be stored");
+        assert!(matches!(block, SignedBeaconBlock::Pq(_)));
+        let envelope = harness
+            .chain
+            .get_payload_envelope(&block_root)
+            .unwrap()
+            .expect("envelope should be stored");
+        assert!(matches!(envelope, SignedExecutionPayloadEnvelope::Pq(_)));
+    }
+}
+
+/// Pq blocks and envelopes whose XMSS signature or VRF proof is not valid are rejected, at gossip
+/// verification and at import.
+#[tokio::test]
+async fn pq_blocks_and_envelopes_with_invalid_signatures_are_rejected() {
+    use beacon_chain::graffiti_calculator::GraffitiSettings;
+    use beacon_chain::payload_envelope_verification::{EnvelopeError, EnvelopeSource};
+    use beacon_chain::{BlockProductionError, InvalidSignature, ProduceBlockVerification};
+    use eth2::types::BuilderConfig;
+    use state_processing::BlockProcessingError;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+
+    // A first block, so that the blocks below have a parent with a payload.
+    let slot = Slot::new(1);
+    harness.set_current_slot(slot);
+    let (block_contents, envelope, state) = harness
+        .make_block_with_envelope(harness.get_current_state(), slot)
+        .await;
+    import_pq_block_and_envelope(&harness, block_contents.0, envelope.unwrap()).await;
+
+    // A valid block and its envelope at the next slot.
+    let slot = Slot::new(2);
+    harness.set_current_slot(slot);
+    let (block_contents, envelope, state) = harness.make_block_with_envelope(state, slot).await;
+    let block = block_contents.0;
+    let block_root = block.canonical_root();
+    let proposer_index = block.message().proposer_index() as usize;
+    let other_validator = (proposer_index + 1) % LOW_VALIDATOR_COUNT;
+    let SignedExecutionPayloadEnvelope::Pq(envelope) = envelope.unwrap() else {
+        panic!("a Pq block should be produced with a Pq envelope");
+    };
+
+    let message = Arc::unwrap_or_clone(block.clone()).into_message();
+    let domain = spec.get_domain(
+        slot.epoch(E::slots_per_epoch()),
+        Domain::BeaconProposer,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    let signing_root = message.signing_root(domain);
+
+    // The same block, signed by another validator.
+    let signed_by_another = harness.sign_xmss(other_validator, signing_root);
+    for signature in [signed_by_another] {
+        let forged_block =
+            Arc::new(SignedBeaconBlock::from_block_pq(message.clone(), signature).unwrap());
+        assert_eq!(forged_block.canonical_root(), block_root);
+
+        let gossip_error = harness
+            .chain
+            .verify_block_for_gossip(forged_block.clone())
+            .await
+            .expect_err("a block with an invalid proposer signature should not pass gossip");
+        assert!(matches!(
+            *gossip_error.error,
+            BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
+        ));
+
+        let lookup_error = harness
+            .chain
+            .process_block(
+                block_root,
+                LookupBlock::new(block_root, forged_block),
+                NotifyExecutionLayer::Yes,
+                BlockImportSource::Lookup,
+                || Ok(()),
+            )
+            .await
+            .expect_err("a block with an invalid proposer signature should not be imported");
+        assert!(matches!(
+            lookup_error,
+            BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
+        ));
+    }
+    assert_ne!(harness.head_block_root(), block_root);
+
+    // The valid block is imported. Its envelope with the signature of another validator is
+    // rejected.
+    let verified_block = harness
+        .chain
+        .verify_block_for_gossip(block.clone())
+        .await
+        .expect("should verify the Pq block for gossip");
+    harness
+        .chain
+        .process_block(
+            block_root,
+            verified_block,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq block");
+    harness.process_gossip_columns(&block, None).await;
+
+    let envelope_signing_root =
+        envelope.signing_root(&state.fork(), state.genesis_validators_root(), &spec);
+    let forged_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+        message: envelope.message.clone(),
+        signature: harness.sign_xmss(other_validator, envelope_signing_root),
+    });
+    let envelope_error = harness
+        .chain
+        .verify_envelope_for_gossip(Arc::new(forged_envelope), EnvelopeSource::Gossip)
+        .await
+        .expect_err("an envelope with an invalid signature should not pass gossip");
+    assert!(matches!(envelope_error, EnvelopeError::BadSignature));
+
+    let verified_envelope = harness
+        .chain
+        .verify_envelope_for_gossip(
+            Arc::new(SignedExecutionPayloadEnvelope::Pq(envelope)),
+            EnvelopeSource::Gossip,
+        )
+        .await
+        .expect("should verify the Pq envelope for gossip");
+    harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            verified_envelope,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect("should import the Pq envelope");
+    harness.chain.recompute_head_at_current_slot().await;
+    assert_eq!(harness.head_block_root(), block_root);
+
+    // A block whose RANDAO reveal is the VRF proof of its proposer for another slot. Production
+    // refuses the reveal when asked to verify it.
+    let slot = Slot::new(3);
+    harness.set_current_slot(slot);
+    let mut advanced_state = state.clone();
+    complete_state_advance(&mut advanced_state, None, slot, None, &spec).unwrap();
+    advanced_state.build_caches(&spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(slot, &spec)
+        .unwrap();
+    let parent_envelope = harness
+        .chain
+        .store
+        .get_payload_envelope_summary(&block_root)
+        .unwrap()
+        .map(Arc::new);
+    let reveal_of_another_slot =
+        RandaoReveal::from(harness.pq_keys(proposer_index).vrf.proof(slot + 1).unwrap());
+    let produce = |verification| {
+        harness.chain.produce_block_on_state_gloas(
+            advanced_state.clone(),
+            None,
+            block_root,
+            PayloadStatus::Full,
+            parent_envelope.clone(),
+            slot,
+            reveal_of_another_slot.clone(),
+            GraffitiSettings::Unspecified,
+            verification,
+            BuilderConfig::empty(),
+        )
+    };
+    assert!(matches!(
+        produce(ProduceBlockVerification::VerifyRandao).await,
+        Err(BlockProductionError::BlockProcessingError(
+            BlockProcessingError::RandaoSignatureInvalid
+        ))
+    ));
+    let (unsigned_block, post_state, ..) = produce(ProduceBlockVerification::NoVerification)
+        .await
+        .expect("should produce a block without verifying its RANDAO reveal");
+    let block = Arc::new(harness.sign_beacon_block(unsigned_block, &post_state));
+    let block_root = block.canonical_root();
+
+    // Gossip verification only checks the proposer signature, which is valid.
+    let verified_block = harness
+        .chain
+        .verify_block_for_gossip(block.clone())
+        .await
+        .expect("the proposer signature of the block is valid");
+    let import_error = harness
+        .chain
+        .process_block(
+            block_root,
+            verified_block,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .expect_err("a block with an invalid VRF proof should not be imported");
+    assert!(matches!(
+        import_error,
+        BlockError::InvalidSignature(InvalidSignature::BlockBodySignatures)
+    ));
+
+    let lookup_error = harness
+        .chain
+        .process_block(
+            block_root,
+            LookupBlock::new(block_root, block),
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await
+        .expect_err("a block with an invalid VRF proof should not be imported");
+    assert!(matches!(
+        lookup_error,
+        BlockError::InvalidSignature(InvalidSignature::BlockBodySignatures)
+    ));
+    assert_ne!(harness.head_block_root(), block_root);
+}
+
+/// A Pq chain whose attesting set attests in every slot, and whose payload timeliness
+/// committees vote, justifies and finalizes: the single attestations are verified as on
+/// gossip, packed into the blocks, and rewarded.
+#[tokio::test]
+async fn pq_chain_with_attestations_justifies_and_finalizes() {
+    use state_processing::per_block_processing::pq::get_attestation_signature_count;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_epoch = E::slots_per_epoch();
+
+    let last_slot = Slot::new(6 * slots_per_epoch);
+    let mut state = harness.get_current_state();
+    let mut attesters_of_previous_slot = 0;
+    let mut reward_epochs = 0;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        // At an epoch transition for which a whole epoch of attestations is in the chain, every
+        // validator is rewarded: all of them are in the attesting set and attested.
+        if slot % slots_per_epoch == 0 && slot.epoch(slots_per_epoch) >= 3 {
+            let mut advanced_state = state.clone();
+            complete_state_advance(&mut advanced_state, None, slot, None, &spec).unwrap();
+            for validator_index in 0..LOW_VALIDATOR_COUNT {
+                assert!(
+                    advanced_state.get_balance(validator_index).unwrap()
+                        > state.get_balance(validator_index).unwrap(),
+                    "validator {validator_index} should be rewarded at slot {slot}"
+                );
+            }
+            reward_epochs += 1;
+        }
+
+        let (block_root, block_contents, mut post_state) =
+            harness.add_block_at_slot(slot, state).await.unwrap();
+        let block = block_contents.0;
+        let body = block.message().body();
+
+        // The block holds the attestations of the previous slot, one signature for each
+        // attester, within the limits.
+        let signature_count = get_attestation_signature_count(body).unwrap();
+        assert_eq!(
+            signature_count, attesters_of_previous_slot,
+            "the block at slot {slot} should carry the attestations of the previous slot"
+        );
+        assert!(signature_count as u64 <= spec.max_attestation_signatures_per_block);
+        assert!(body.attestations_len() <= E::max_attestations_pq());
+        for attestation in body.attestations() {
+            let AttestationRef::Pq(attestation) = attestation else {
+                panic!("a Pq block should carry Pq attestations");
+            };
+            assert_eq!(attestation.data.slot + 1, slot);
+            assert_eq!(
+                attestation.signature.len(),
+                attestation.aggregation_bits.num_set_bits()
+            );
+        }
+
+        let head = harness.chain.canonical_head.cached_head();
+        assert_eq!(head.head_block_root(), Hash256::from(block_root));
+        assert_eq!(head.head_payload_status(), PayloadStatus::Full);
+
+        // The payload timeliness committee of the slot votes for the payload of the block.
+        let payload_votes = harness.make_payload_attestation_messages_pq(
+            &post_state,
+            block_root.into(),
+            slot,
+            true,
+            true,
+        );
+        assert!(!payload_votes.is_empty());
+        for payload_vote in payload_votes {
+            harness
+                .import_payload_attestation_message_pq(payload_vote)
+                .unwrap();
+        }
+        {
+            let fork_choice = harness.chain.canonical_head.fork_choice_read_lock();
+            assert!(fork_choice.ptc_votes_payload_timely(&block_root.into(), &spec));
+            assert!(fork_choice.ptc_votes_data_available(&block_root.into(), &spec));
+        }
+
+        // The committees of the slot attest to the block.
+        attesters_of_previous_slot = post_state
+            .get_beacon_committees_at_slot(slot)
+            .unwrap()
+            .iter()
+            .map(|beacon_committee| beacon_committee.committee.len())
+            .sum();
+        assert!(attesters_of_previous_slot > 0);
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+
+        state = post_state;
+    }
+    assert_eq!(reward_epochs, 4);
+
+    let head_state = harness.get_current_state();
+    assert_eq!(head_state.slot(), last_slot);
+    let justified_checkpoint = head_state.current_justified_checkpoint();
+    let finalized_checkpoint = head_state.finalized_checkpoint();
+    assert!(
+        finalized_checkpoint.epoch >= 3,
+        "the chain should finalize, finalized epoch is {}",
+        finalized_checkpoint.epoch
+    );
+    assert!(justified_checkpoint.epoch > finalized_checkpoint.epoch);
+    assert_eq!(harness.finalized_checkpoint(), finalized_checkpoint);
+    // The attesting set is unchanged, and the pool only holds what a block can still include.
+    assert_eq!(
+        head_state
+            .get_attesting_set(head_state.current_epoch())
+            .unwrap()
+            .len(),
+        LOW_VALIDATOR_COUNT
+    );
+    assert!(
+        harness
+            .chain
+            .single_attestation_pool
+            .read()
+            .num_signatures()
+            <= 2 * LOW_VALIDATOR_COUNT
+    );
+}
+
+/// Fast confirmation runs on a Pq chain, and is built again on it after a restart.
+///
+/// A Pq state holds the attesting sets of its previous, current and next epochs only. The
+/// committees of the epoch before the previous one, which fast confirmation needs too, are
+/// those it computed when that epoch was the previous one. After a restart it has none, and
+/// reads them from the state of an ancestor of the head.
+#[tokio::test]
+async fn pq_fast_confirmation_runs_and_restarts() {
+    use fast_confirmation::FastConfirmationRule;
+
+    let db_path = tempdir().unwrap();
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let chain_config = ChainConfig {
+        fast_confirmation: FastConfirmationMode::Enabled,
+        ..ChainConfig::default()
+    };
+    let keypairs = types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
+    let harness = TestHarness::builder(E::default())
+        .spec(spec.clone().into())
+        .keypairs(keypairs.clone())
+        .fresh_disk_store(get_store_generic(
+            &db_path,
+            Default::default(),
+            spec.clone(),
+        ))
+        .mock_execution_layer()
+        .chain_config(chain_config.clone())
+        .build();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_epoch = E::slots_per_epoch();
+    let confirmed_root = |harness: &TestHarness| {
+        harness
+            .chain
+            .canonical_head
+            .fast_confirmation
+            .as_ref()
+            .expect("fast confirmation is enabled")
+            .lock()
+            .fcr
+            .confirmed_root
+    };
+    let slot_of = |harness: &TestHarness, block_root: Hash256| {
+        harness
+            .chain
+            .get_blinded_block(&block_root)
+            .unwrap()
+            .expect("the confirmed block is known")
+            .slot()
+    };
+
+    // Every validator attests in every slot of four epochs.
+    let restart_slot = Slot::new(4 * slots_per_epoch + 2);
+    let mut state = harness.get_current_state();
+    for slot in (1..=restart_slot.as_u64()).map(Slot::new) {
+        let (block_root, block_contents, mut post_state) =
+            harness.add_block_at_slot(slot, state).await.unwrap();
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block_contents.0,
+            &all_validators,
+        );
+        state = post_state;
+    }
+    harness.chain.recompute_head_at_current_slot().await;
+
+    // With every validator voting, blocks are confirmed long before they are finalized.
+    let finalized_slot = harness
+        .finalized_checkpoint()
+        .epoch
+        .start_slot(slots_per_epoch);
+    let confirmed_slot_before_restart = slot_of(&harness, confirmed_root(&harness));
+    assert!(
+        confirmed_slot_before_restart > finalized_slot,
+        "confirmed slot {confirmed_slot_before_restart}, finalized slot {finalized_slot}"
+    );
+
+    // The head state no longer holds the attesting set of the epoch before its previous one.
+    let head_state = harness.get_current_state();
+    assert_eq!(
+        FastConfirmationRule::initial_shuffling_source_needed(&head_state).unwrap(),
+        Some(head_state.previous_epoch() - 1)
+    );
+    assert!(
+        head_state
+            .get_attesting_set(head_state.previous_epoch() - 1)
+            .is_err()
+    );
+
+    // Restart: the rule is built again, with the committees of that epoch read from a state of
+    // an ancestor of the head.
+    let slot_clock = harness.chain.slot_clock.clone();
+    drop(harness);
+    let resumed = TestHarness::builder(E::default())
+        .spec(spec.clone().into())
+        .keypairs(keypairs)
+        .resumed_disk_store(get_store_generic(&db_path, Default::default(), spec))
+        .testing_slot_clock(slot_clock)
+        .mock_execution_layer()
+        .chain_config(chain_config)
+        .build();
+    assert_eq!(resumed.head_slot(), restart_slot);
+
+    // Fast confirmation runs on the restarted node, and confirms nothing before the finalized
+    // checkpoint.
+    resumed.chain.recompute_head_at_current_slot().await;
+    let confirmed_slot = slot_of(&resumed, confirmed_root(&resumed));
+    assert!(
+        confirmed_slot >= finalized_slot,
+        "confirmed slot {confirmed_slot}, finalized slot {finalized_slot}"
+    );
+}
+
+/// Single attestations and payload timeliness votes of the Pq fork are rejected at gossip
+/// verification if their XMSS signature is not valid or their validator is not in the
+/// committee.
+#[tokio::test]
+async fn pq_attestations_and_payload_votes_with_invalid_signatures_are_rejected() {
+    use beacon_chain::payload_attestation_verification::Error as PayloadAttnError;
+    use beacon_chain::test_utils::PayloadAttestationImportError;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    let slot = Slot::new(1);
+    let (block_root, _, mut state) = harness
+        .add_block_at_slot(slot, harness.get_current_state())
+        .await
+        .unwrap();
+    let state_root = state.canonical_root().unwrap();
+
+    /*
+     * Single attestations.
+     */
+    let attestations =
+        harness.make_single_attestations_pq(&all_validators, &state, state_root, block_root, slot);
+    let (attestation, subnet_id) = attestations.first().cloned().unwrap();
+    let attester = attestation.attester_index as usize;
+    let committee = attestations
+        .iter()
+        .map(|(attestation, _)| attestation.attester_index as usize)
+        .collect::<Vec<_>>();
+    let outsider = (0..LOW_VALIDATOR_COUNT)
+        .find(|validator_index| !committee.contains(validator_index))
+        .unwrap();
+    let target_epoch = attestation.data.target.epoch;
+    let signing_root = attestation.data.signing_root(spec.get_domain(
+        target_epoch,
+        Domain::BeaconAttester,
+        &spec.fork_at_epoch(target_epoch),
+        harness.chain.genesis_validators_root,
+    ));
+    let verify = |attestation: &SingleAttestationPq, subnet_id: SubnetId| {
+        harness
+            .chain
+            .verify_single_attestation_pq_for_gossip(attestation, Some(subnet_id))
+            .map(|_| ())
+    };
+
+    // Signed by another validator.
+    let mut signed_by_another = attestation.clone();
+    signed_by_another.signature = harness.sign_xmss(outsider, signing_root);
+    assert!(matches!(
+        verify(&signed_by_another, subnet_id),
+        Err(AttnError::InvalidSignature)
+    ));
+
+    // Signed for other data.
+    let mut other_data = attestation.clone();
+    other_data.data.source.root = Hash256::repeat_byte(0x42);
+    assert!(matches!(
+        verify(&other_data, subnet_id),
+        Err(AttnError::InvalidSignature)
+    ));
+
+    // From a validator that is not in the committee, with its own valid signature.
+    let mut from_outsider = attestation.clone();
+    from_outsider.attester_index = outsider as u64;
+    from_outsider.signature = harness.sign_xmss(outsider, signing_root);
+    assert!(matches!(
+        verify(&from_outsider, subnet_id),
+        Err(AttnError::AttesterNotInCommittee { .. })
+    ));
+
+    // From a validator that does not exist.
+    let mut from_unknown = attestation.clone();
+    from_unknown.attester_index = LOW_VALIDATOR_COUNT as u64;
+    assert!(matches!(
+        verify(&from_unknown, subnet_id),
+        Err(AttnError::ValidatorIndexTooHigh(_))
+    ));
+
+    // On another subnet.
+    let other_subnet = SubnetId::new((*subnet_id + 1) % spec.attestation_subnet_count);
+    assert!(matches!(
+        verify(&attestation, other_subnet),
+        Err(AttnError::InvalidSubnetId { .. })
+    ));
+
+    // None of these marked the attester as seen: its attestation is accepted, once.
+    harness.process_single_attestations_pq(&[(attestation.clone(), subnet_id)]);
+    assert!(matches!(
+        verify(&attestation, subnet_id),
+        Err(AttnError::PriorAttestationKnown { .. })
+    ));
+    let pool = harness.chain.single_attestation_pool.read();
+    let pooled = pool.get(&attestation.data).unwrap();
+    assert_eq!(
+        pooled.signatures.keys().copied().collect::<Vec<_>>(),
+        vec![attester as u64]
+    );
+    drop(pool);
+
+    /*
+     * Payload timeliness votes.
+     */
+    let payload_votes =
+        harness.make_payload_attestation_messages_pq(&state, block_root.into(), slot, true, true);
+    let payload_vote = payload_votes.first().cloned().unwrap();
+    let ptc = state.get_ptc(slot, &spec).unwrap();
+    let non_member = (0..LOW_VALIDATOR_COUNT)
+        .find(|validator_index| !ptc.0.contains(validator_index))
+        .unwrap();
+    let vote_of_non_member =
+        harness.make_payload_attestation_message_pq(non_member, payload_vote.data.clone());
+
+    // Signed by another validator.
+    let mut signed_by_another = payload_vote.clone();
+    signed_by_another.signature = vote_of_non_member.signature.clone();
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(signed_by_another),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::InvalidSignature
+        ))
+    ));
+
+    // Signed for the other vote.
+    let mut other_vote = payload_vote.clone();
+    other_vote.data.payload_present = false;
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(other_vote),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::InvalidSignature
+        ))
+    ));
+
+    // From a validator that is not in the committee, with its own valid signature.
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(vote_of_non_member),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::NotInPTC { .. }
+        ))
+    ));
+
+    // No vote was counted so far.
+    let votes_are_timely = || {
+        harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .ptc_votes_payload_timely(&block_root.into(), &spec)
+    };
+    assert!(!votes_are_timely());
+
+    // The votes of the members are accepted, once each.
+    for payload_vote in payload_votes {
+        harness
+            .import_payload_attestation_message_pq(payload_vote)
+            .unwrap();
+    }
+    assert!(votes_are_timely());
+    assert!(matches!(
+        harness.import_payload_attestation_message_pq(payload_vote),
+        Err(PayloadAttestationImportError::Verification(
+            PayloadAttnError::PriorPayloadAttestationMessageKnown { .. }
+        ))
+    ));
+}
+
+/// The proposers of the slots of the current epoch of `state`, from its first slot on.
+fn proposers_of_current_epoch(state: &BeaconState<E>, spec: &ChainSpec) -> Vec<u64> {
+    state
+        .current_epoch()
+        .slot_iter(E::slots_per_epoch())
+        .map(|slot| state.get_beacon_proposer_index(slot, spec).unwrap() as u64)
+        .collect()
+}
+
+/// The attesting indices of the two attestations of a Pq attester slashing.
+fn pq_attester_slashing_indices(slashing: &AttesterSlashingPq<E>) -> (Vec<u64>, Vec<u64>) {
+    (
+        slashing.attestation_1.attesting_indices.to_vec(),
+        slashing.attestation_2.attesting_indices.to_vec(),
+    )
+}
+
+/// The Pq attester slashings of the block, which must carry no other.
+fn pq_attester_slashings_of(block: &SignedBeaconBlock<E>) -> Vec<AttesterSlashingPq<E>> {
+    block
+        .message()
+        .body()
+        .attester_slashings()
+        .map(|slashing| match slashing {
+            AttesterSlashingRef::Pq(slashing) => slashing.clone(),
+            _ => panic!("a Pq block should carry Pq attester slashings"),
+        })
+        .collect()
+}
+
+/// A proposer slashing and an attester slashing of the Pq fork are verified as on gossip, with
+/// the XMSS signatures of the keys in the state, enter the operation pool and fork choice, and
+/// are included in the next block, the attester slashing trimmed to the validators that it
+/// still slashes. The validators end up slashed, and slashings that are not valid are rejected.
+#[tokio::test]
+async fn pq_slashings_are_verified_pooled_and_included() {
+    use beacon_chain::observed_operations::ObservationOutcome;
+    use fork_choice::ForkChoiceStore;
+    use operation_pool::PersistedOperationPool;
+    use state_processing::per_block_processing::errors::{
+        AttesterSlashingInvalid, BlockOperationError, IndexedAttestationInvalid,
+        ProposerSlashingInvalid,
+    };
+    use state_processing::per_block_processing::pq::get_attestation_signature_count;
+    use store::StoreItem;
+
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let chain = &harness.chain;
+
+    let genesis_state = harness.get_current_state();
+    let proposers = proposers_of_current_epoch(&genesis_state, &spec);
+
+    // A first block. Its proposer equivocates: it signs a second header for the slot.
+    let (_, block_contents, state) = harness
+        .add_block_at_slot(Slot::new(1), genesis_state)
+        .await
+        .unwrap();
+    let block = block_contents.0;
+    let proposer = block.message().proposer_index();
+    assert_eq!(proposer, proposers[1]);
+    let proposer_slashing =
+        harness.make_proposer_slashing_pq(block.signed_block_header_pq().unwrap());
+    assert_eq!(
+        proposer_slashing.signed_header_1.message.slot,
+        proposer_slashing.signed_header_2.message.slot
+    );
+    assert_ne!(
+        proposer_slashing.signed_header_1.signature.leaf_index(),
+        proposer_slashing.signed_header_2.signature.leaf_index(),
+        "the two headers must not be signed at one leaf"
+    );
+
+    // A double vote in epoch 0. The proposer and three others sign both attestations, and each
+    // attestation has one more attester who signs it alone. The others propose no block of the
+    // epoch, which a slashed validator cannot do.
+    let others = (0..LOW_VALIDATOR_COUNT as u64)
+        .filter(|validator_index| !proposers.contains(validator_index))
+        .take(5)
+        .collect::<Vec<_>>();
+    let mut double_voters = vec![proposer, others[1], others[2], others[3]];
+    double_voters.sort_unstable();
+    let only_first_vote = others[0];
+    let only_second_vote = others[4];
+    let attester_slashing = harness.make_attester_slashing_pq(
+        &[double_voters.clone(), vec![only_first_vote]].concat(),
+        &[double_voters.clone(), vec![only_second_vote]].concat(),
+        Epoch::new(0),
+    );
+    let leaves_of = |attestation: &IndexedAttestationPq<E>| {
+        attestation
+            .attesting_indices
+            .iter()
+            .copied()
+            .zip(attestation.signatures().map(XmssSignature::leaf_index))
+            .collect::<HashMap<_, _>>()
+    };
+    let leaves_1 = leaves_of(&attester_slashing.attestation_1);
+    let leaves_2 = leaves_of(&attester_slashing.attestation_2);
+    for validator_index in &double_voters {
+        assert_ne!(
+            leaves_1[validator_index], leaves_2[validator_index],
+            "the two votes of a validator must not be signed at one leaf"
+        );
+    }
+
+    let verify_proposer_slashing = |slashing: &ProposerSlashingPq| {
+        chain.verify_proposer_slashing_pq_for_gossip(slashing.clone())
+    };
+    let verify_attester_slashing = |slashing: &AttesterSlashingPq<E>| {
+        chain.verify_attester_slashing_for_gossip(AttesterSlashing::Pq(slashing.clone()))
+    };
+
+    /*
+     * Proposer slashings that are not valid.
+     */
+
+    // The second header carries a signature of the proposer for another message.
+    let mut bad_signature = proposer_slashing.clone();
+    bad_signature.signed_header_2.signature = proposer_slashing.signed_header_1.signature.clone();
+    assert!(matches!(
+        verify_proposer_slashing(&bad_signature),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::BadProposal2Signature)
+        ))
+    ));
+
+    // The headers name another validator, whose key did not sign them.
+    let mut signed_by_another = proposer_slashing.clone();
+    signed_by_another.signed_header_1.message.proposer_index = others[0];
+    signed_by_another.signed_header_2.message.proposer_index = others[0];
+    assert!(matches!(
+        verify_proposer_slashing(&signed_by_another),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::BadProposal1Signature)
+        ))
+    ));
+
+    // One header, twice.
+    let mut identical_headers = proposer_slashing.clone();
+    identical_headers.signed_header_2 = proposer_slashing.signed_header_1.clone();
+    assert!(matches!(
+        verify_proposer_slashing(&identical_headers),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::ProposalsIdentical)
+        ))
+    ));
+
+    // A slashing with BLS signatures is not one of the Pq fork.
+    assert!(matches!(
+        chain.verify_proposer_slashing_for_gossip(harness.make_proposer_slashing(proposer)),
+        Err(BeaconChainError::SlashingInconsistentWithFork(ForkName::Pq))
+    ));
+
+    /*
+     * Attester slashings that are not valid.
+     */
+
+    // The first attester of the second attestation carries its signature of the first.
+    let mut bad_signature = attester_slashing.clone();
+    let first_signature_of_first_attestation = attester_slashing
+        .attestation_1
+        .signatures()
+        .next()
+        .unwrap()
+        .clone();
+    let mut signatures = attester_slashing.attestation_2.signature.to_vec();
+    signatures[0] = first_signature_of_first_attestation.clone();
+    bad_signature.attestation_2.signature = ProgressiveVariableList::new(signatures).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&bad_signature),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::IndexedAttestation2Invalid(
+                BlockOperationError::Invalid(IndexedAttestationInvalid::BadSignature)
+            ))
+        ))
+    ));
+
+    // An attestation without the signature of its last attester.
+    let mut missing_signature = attester_slashing.clone();
+    let mut signatures = attester_slashing.attestation_1.signature.to_vec();
+    signatures.pop();
+    missing_signature.attestation_1.signature = ProgressiveVariableList::new(signatures).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&missing_signature),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::IndexedAttestation1Invalid(
+                BlockOperationError::Invalid(
+                    IndexedAttestationInvalid::SignatureCountMismatch { .. }
+                )
+            ))
+        ))
+    ));
+
+    // The same vote twice is no double vote.
+    let mut same_vote = attester_slashing.clone();
+    same_vote.attestation_2 = attester_slashing.attestation_1.clone();
+    assert!(matches!(
+        verify_attester_slashing(&same_vote),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::NotSlashable)
+        ))
+    ));
+
+    // An attester that is no validator, in the attestation that it alone signs.
+    let mut unknown_attester = attester_slashing.clone();
+    let mut indices = attester_slashing.attestation_1.attesting_indices.to_vec();
+    indices.push(LOW_VALIDATOR_COUNT as u64);
+    let mut signatures = attester_slashing.attestation_1.signature.to_vec();
+    signatures.push(first_signature_of_first_attestation);
+    unknown_attester.attestation_1.attesting_indices =
+        ProgressiveVariableList::new(indices).unwrap();
+    unknown_attester.attestation_1.signature = ProgressiveVariableList::new(signatures).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&unknown_attester),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::IndexedAttestation1Invalid(
+                BlockOperationError::Invalid(IndexedAttestationInvalid::UnknownValidator(index))
+            ))
+        )) if index == LOW_VALIDATOR_COUNT as u64
+    ));
+
+    // More signatures than the attester slashings of a block can carry: the topic rejects the
+    // slashing before it looks at any of them.
+    let max_signatures = spec.max_attester_slashing_signatures_per_block;
+    let mut too_many_signatures = attester_slashing.clone();
+    too_many_signatures.attestation_1.attesting_indices =
+        ProgressiveVariableList::new((0..max_signatures / 2 + 1).collect()).unwrap();
+    too_many_signatures.attestation_2.attesting_indices =
+        ProgressiveVariableList::new((0..max_signatures / 2).collect()).unwrap();
+    assert!(matches!(
+        verify_attester_slashing(&too_many_signatures),
+        Err(BeaconChainError::AttesterSlashingSignaturesLimitExceeded { count, max })
+            if count as u64 == max_signatures + 1 && max == max_signatures
+    ));
+
+    // A slashing with BLS signatures is not one of the Pq fork.
+    assert!(matches!(
+        chain.verify_attester_slashing_for_gossip(
+            harness.make_attester_slashing(double_voters.clone())
+        ),
+        Err(BeaconChainError::SlashingInconsistentWithFork(ForkName::Pq))
+    ));
+
+    /*
+     * The valid slashings are accepted once, and enter the pool and fork choice.
+     */
+    assert_eq!(chain.op_pool.num_proposer_slashings(), 0);
+    assert_eq!(chain.op_pool.num_attester_slashings(), 0);
+
+    let ObservationOutcome::New(verified_proposer_slashing) =
+        verify_proposer_slashing(&proposer_slashing).unwrap()
+    else {
+        panic!("the proposer slashing should be new");
+    };
+    chain.import_proposer_slashing_pq(verified_proposer_slashing);
+    assert!(matches!(
+        verify_proposer_slashing(&proposer_slashing),
+        Ok(ObservationOutcome::AlreadyKnown)
+    ));
+
+    let ObservationOutcome::New(verified_attester_slashing) =
+        verify_attester_slashing(&attester_slashing).unwrap()
+    else {
+        panic!("the attester slashing should be new");
+    };
+    chain.import_attester_slashing(verified_attester_slashing);
+    assert!(matches!(
+        verify_attester_slashing(&attester_slashing),
+        Ok(ObservationOutcome::AlreadyKnown)
+    ));
+
+    assert_eq!(
+        chain.op_pool.get_all_proposer_slashings_pq(),
+        vec![proposer_slashing.clone()]
+    );
+    assert!(chain.op_pool.get_all_proposer_slashings().is_empty());
+    assert_eq!(
+        chain.op_pool.get_all_attester_slashings(),
+        vec![AttesterSlashing::Pq(attester_slashing.clone())]
+    );
+    assert_eq!(chain.op_pool.num_proposer_slashings(), 1);
+    assert_eq!(chain.op_pool.num_attester_slashings(), 1);
+    // Fork choice no longer counts the votes of the double voters.
+    assert_eq!(
+        chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .fc_store()
+            .equivocating_indices()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        double_voters
+    );
+
+    // The pool persists the attester slashing, and not the proposer slashing.
+    let persisted = PersistedOperationPool::from_operation_pool(&chain.op_pool);
+    let restored = PersistedOperationPool::<E>::from_store_bytes(&persisted.as_store_bytes())
+        .unwrap()
+        .into_operation_pool()
+        .unwrap();
+    assert_eq!(
+        restored.get_all_attester_slashings(),
+        vec![AttesterSlashing::Pq(attester_slashing.clone())]
+    );
+    assert!(restored.get_all_proposer_slashings_pq().is_empty());
+
+    /*
+     * The next block includes both.
+     */
+    let parent_state = state.clone();
+    let (_, block_contents, state) = harness
+        .add_block_at_slot(Slot::new(2), state)
+        .await
+        .unwrap();
+    let block = block_contents.0;
+    let body = block.message().body();
+    assert_eq!(
+        body.proposer_slashings_pq().unwrap().to_vec(),
+        vec![proposer_slashing.clone()]
+    );
+
+    // The proposer of the block is rewarded for each validator that the block slashes.
+    let whistleblower_reward = |validator_index: u64| {
+        parent_state
+            .get_validator(validator_index as usize)
+            .unwrap()
+            .effective_balance
+            / spec.whistleblower_reward_quotient_electra
+    };
+    let reward = assert_pq_block_reward(&harness, &block, &parent_state, &state);
+    assert_eq!(reward.attestations, 0);
+    assert_eq!(reward.proposer_slashings, whistleblower_reward(proposer));
+    assert_eq!(
+        reward.attester_slashings,
+        double_voters
+            .iter()
+            .filter(|validator_index| **validator_index != proposer)
+            .map(|validator_index| whistleblower_reward(*validator_index))
+            .sum::<u64>()
+    );
+    // The attester slashing is trimmed to the validators that both attestations share, less
+    // the proposer, whom the proposer slashing of the block slashes first.
+    let attesters_to_slash = double_voters
+        .iter()
+        .copied()
+        .filter(|validator_index| *validator_index != proposer)
+        .collect::<Vec<_>>();
+    let included = pq_attester_slashings_of(&block);
+    assert_eq!(included.len(), 1);
+    assert_eq!(
+        pq_attester_slashing_indices(&included[0]),
+        (attesters_to_slash.clone(), attesters_to_slash.clone())
+    );
+    assert_eq!(
+        included[0].attestation_1.data,
+        attester_slashing.attestation_1.data
+    );
+    assert_eq!(
+        included[0].attestation_2.data,
+        attester_slashing.attestation_2.data
+    );
+    assert_eq!(
+        get_attestation_signature_count(body).unwrap(),
+        2 * attesters_to_slash.len()
+    );
+    assert!(body.attester_slashings_len() <= E::max_attester_slashings_pq());
+
+    // The block was imported, with every signature verified, and slashed the validators.
+    assert_eq!(harness.head_slot(), Slot::new(2));
+    let head_state = harness.get_current_state();
+    for validator_index in 0..LOW_VALIDATOR_COUNT as u64 {
+        assert_eq!(
+            head_state
+                .get_validator(validator_index as usize)
+                .unwrap()
+                .slashed,
+            double_voters.contains(&validator_index),
+            "validator {validator_index}"
+        );
+    }
+
+    /*
+     * The validators are no longer slashable.
+     */
+    chain
+        .observed_proposer_slashings_pq
+        .lock()
+        .__reset_for_testing_only();
+    chain
+        .observed_attester_slashings
+        .lock()
+        .__reset_for_testing_only();
+    assert!(matches!(
+        verify_proposer_slashing(&proposer_slashing),
+        Err(BeaconChainError::ProposerSlashingValidationError(
+            BlockOperationError::Invalid(ProposerSlashingInvalid::ProposerNotSlashable(index))
+        )) if index == proposer
+    ));
+    assert!(matches!(
+        verify_attester_slashing(&attester_slashing),
+        Err(BeaconChainError::AttesterSlashingValidationError(
+            BlockOperationError::Invalid(AttesterSlashingInvalid::NoSlashableIndices)
+        ))
+    ));
+
+    // The pool still holds the slashings, and the blocks that follow carry none. The next
+    // block is that of the first proposer that is not slashed.
+    assert_eq!(chain.op_pool.num_proposer_slashings(), 1);
+    assert_eq!(chain.op_pool.num_attester_slashings(), 1);
+    let next_slot = (3..E::slots_per_epoch())
+        .find(|slot| proposers[*slot as usize] != proposer)
+        .map(Slot::new)
+        .unwrap();
+    let (_, block_contents, _) = harness.add_block_at_slot(next_slot, state).await.unwrap();
+    let block = block_contents.0;
+    assert!(
+        block
+            .message()
+            .body()
+            .proposer_slashings_pq()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pq_attester_slashings_of(&block).is_empty());
+}
+
+/// The attester slashings and the attestations of a Pq block share its limit of attestation
+/// signatures, of which the slashings have a limit of their own. A slashing with more
+/// signatures than that is rejected on gossip, and accepted once trimmed to few enough of the
+/// validators it slashes. The blocks then include the slashings first, as far as their limit
+/// goes, and the attestations get the signatures that are left.
+#[tokio::test]
+async fn pq_attester_slashings_share_the_signature_limit_with_attestations() {
+    use beacon_chain::observed_operations::ObservationOutcome;
+    use operation_pool::trim_attester_slashing_pq;
+    use state_processing::per_block_processing::pq::get_attestation_signature_count;
+
+    // Four attestation signatures in a block: up to two for an attester slashing of one
+    // validator, which leave room for half of the attestations of a slot, whose committee has
+    // four members.
+    const MAX_SIGNATURES: usize = 4;
+    const MAX_SLASHING_SIGNATURES: usize = 2;
+
+    let db_path = tempdir().unwrap();
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.max_attestation_signatures_per_block = MAX_SIGNATURES as u64;
+    spec.max_attester_slashing_signatures_per_block = MAX_SLASHING_SIGNATURES as u64;
+    let harness = get_pq_harness_with_spec(&db_path, spec);
+    let chain = &harness.chain;
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    // The double voters are in the committees of slots that the chain below does not reach,
+    // so they do not attest otherwise, and every committee below attests in full. They propose
+    // no block of the epoch, which a slashed validator cannot do.
+    let last_slot = Slot::new(4);
+    let mut state = harness.get_current_state();
+    state
+        .build_committee_cache(RelativeEpoch::Current, &harness.spec)
+        .unwrap();
+    let proposers = proposers_of_current_epoch(&state, &harness.spec);
+    let idle_validators = (last_slot.as_u64() + 1..E::slots_per_epoch())
+        .flat_map(|slot| {
+            state
+                .get_beacon_committees_at_slot(Slot::new(slot))
+                .unwrap()
+                .iter()
+                .flat_map(|beacon_committee| beacon_committee.committee.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|validator_index| validator_index as u64)
+        .filter(|validator_index| !proposers.contains(validator_index))
+        .collect::<Vec<_>>();
+    let mut double_voters = idle_validators[..2].to_vec();
+    double_voters.sort_unstable();
+    let only_first_vote = idle_validators[2];
+
+    // Both attestations carry the signatures of the double voters, and the first a third one.
+    let untrimmed_slashing = harness.make_attester_slashing_pq(
+        &[double_voters.clone(), vec![only_first_vote]].concat(),
+        &double_voters,
+        Epoch::new(0),
+    );
+    assert!(matches!(
+        chain.verify_attester_slashing_for_gossip(AttesterSlashing::Pq(untrimmed_slashing.clone())),
+        Err(BeaconChainError::AttesterSlashingSignaturesLimitExceeded { count, max })
+            if count == 5 && max == MAX_SLASHING_SIGNATURES as u64
+    ));
+
+    // Without the signature that slashes no one, the slashing still has more signatures than
+    // the attester slashings of a block can carry.
+    let both_double_voters =
+        trim_attester_slashing_pq(&untrimmed_slashing, &double_voters).unwrap();
+    assert_eq!(
+        pq_attester_slashing_indices(&both_double_voters),
+        (double_voters.clone(), double_voters.clone())
+    );
+    assert!(matches!(
+        chain.verify_attester_slashing_for_gossip(AttesterSlashing::Pq(both_double_voters)),
+        Err(BeaconChainError::AttesterSlashingSignaturesLimitExceeded { count, max })
+            if count == 4 && max == MAX_SLASHING_SIGNATURES as u64
+    ));
+
+    // Split into a slashing for each double voter, it is within the limit.
+    for double_voter in &double_voters {
+        let attester_slashing =
+            trim_attester_slashing_pq(&untrimmed_slashing, &[*double_voter]).unwrap();
+        assert_eq!(
+            pq_attester_slashing_indices(&attester_slashing),
+            (vec![*double_voter], vec![*double_voter])
+        );
+        let ObservationOutcome::New(verified_attester_slashing) = chain
+            .verify_attester_slashing_for_gossip(AttesterSlashing::Pq(attester_slashing))
+            .unwrap()
+        else {
+            panic!("the attester slashing should be new");
+        };
+        chain.import_attester_slashing(verified_attester_slashing);
+    }
+
+    let mut slashed = vec![];
+    let mut pending_attestations = 0;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        let (block_root, block_contents, mut post_state) =
+            harness.add_block_at_slot(slot, state).await.unwrap();
+        let block = block_contents.0;
+        let body = block.message().body();
+
+        // One double voter a block, while there is one: its two signatures are all that the
+        // attester slashings of a block can carry, and half of the signatures of the block.
+        let attester_slashings = pq_attester_slashings_of(&block);
+        let slashing_signatures = if slashed.len() < double_voters.len() {
+            assert_eq!(attester_slashings.len(), 1, "slot {slot}");
+            let (indices_1, indices_2) = pq_attester_slashing_indices(&attester_slashings[0]);
+            assert_eq!(indices_1.len(), 1, "slot {slot}");
+            assert_eq!(indices_1, indices_2);
+            assert!(double_voters.contains(&indices_1[0]));
+            assert!(!slashed.contains(&indices_1[0]), "slot {slot}");
+            slashed.push(indices_1[0]);
+            2
+        } else {
+            assert!(attester_slashings.is_empty(), "slot {slot}");
+            0
+        };
+
+        // The attestations take what is left, the limit being reached while more attestations
+        // wait than the block has room for.
+        let signature_count = get_attestation_signature_count(body).unwrap();
+        let attestation_signatures = signature_count - slashing_signatures;
+        assert_eq!(
+            attestation_signatures,
+            pending_attestations.min(MAX_SIGNATURES - slashing_signatures),
+            "slot {slot}"
+        );
+        assert!(signature_count <= MAX_SIGNATURES);
+        pending_attestations -= attestation_signatures;
+
+        // The committee of the slot attests to the block.
+        let attesters = post_state
+            .get_beacon_committees_at_slot(slot)
+            .unwrap()
+            .iter()
+            .map(|beacon_committee| beacon_committee.committee.len())
+            .sum::<usize>();
+        assert_eq!(attesters, MAX_SIGNATURES);
+        pending_attestations += attesters;
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+
+        state = post_state;
+    }
+
+    // Two blocks slashed one double voter each. The attestations got the signatures that the
+    // slashings left, and all of them once no slashing was left.
+    slashed.sort_unstable();
+    assert_eq!(slashed, double_voters);
+    let head_state = harness.get_current_state();
+    assert_eq!(head_state.slot(), last_slot);
+    for validator_index in 0..LOW_VALIDATOR_COUNT as u64 {
+        assert_eq!(
+            head_state
+                .get_validator(validator_index as usize)
+                .unwrap()
+                .slashed,
+            double_voters.contains(&validator_index),
+            "validator {validator_index}"
+        );
+    }
+}
+
+/// The attestations of a Pq block carry at most `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK`
+/// signatures of orbit validators. Block production includes the attestations of the core in
+/// full and leaves those of the orbit that are over the limit for later blocks, and a block
+/// with more of them is invalid.
+#[tokio::test]
+async fn pq_blocks_limit_the_attestation_signatures_of_the_orbit() {
+    use state_processing::per_block_processing::pq::{
+        get_attestation_signature_count, get_orbit_attestation_signature_count,
+    };
+    use state_processing::{
+        BlockProcessingError, BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot,
+        per_block_processing,
+    };
+
+    // Half of the validators are in the orbit, two for a slot on average, of which a block
+    // takes one.
+    const ORBIT_SIZE: usize = LOW_VALIDATOR_COUNT / 2;
+    const MAX_ORBIT_SIGNATURES: usize = 1;
+
+    let db_path = tempdir().unwrap();
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.core_size = (LOW_VALIDATOR_COUNT - ORBIT_SIZE) as u64;
+    spec.orbit_size = ORBIT_SIZE as u64;
+    spec.max_orbit_attestation_signatures_per_block = MAX_ORBIT_SIGNATURES as u64;
+    let harness = get_pq_harness_with_spec(&db_path, spec.clone());
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    // The slots of the first epoch after the genesis slot.
+    let last_slot = Slot::new(E::slots_per_epoch() - 1);
+    let mut state = harness.get_current_state();
+    let mut core_attesters_of_previous_slot = 0;
+    let mut pending_orbit_attestations = 0;
+    let mut orbit_attestations_waited = false;
+    let mut block_with_orbit_signature = None;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        let (block_root, block_contents, mut post_state) = harness
+            .add_block_at_slot(slot, state.clone())
+            .await
+            .unwrap();
+        let block = block_contents.0;
+        let body = block.message().body();
+
+        // The block carries the attestations of the core of the previous slot, and one of
+        // those of the orbit that wait.
+        let mut pre_state = state.clone();
+        complete_state_advance(&mut pre_state, None, slot, None, &spec).unwrap();
+        let orbit_signatures = get_orbit_attestation_signature_count(
+            &pre_state,
+            body,
+            &mut ConsensusContext::new(slot),
+        )
+        .unwrap();
+        assert_eq!(
+            orbit_signatures,
+            pending_orbit_attestations.min(MAX_ORBIT_SIGNATURES),
+            "slot {slot}"
+        );
+        assert_eq!(
+            get_attestation_signature_count(body).unwrap(),
+            core_attesters_of_previous_slot + orbit_signatures,
+            "slot {slot}"
+        );
+        pending_orbit_attestations -= orbit_signatures;
+        orbit_attestations_waited |= pending_orbit_attestations > 0;
+        if orbit_signatures > 0 {
+            block_with_orbit_signature = Some((pre_state, block.clone()));
+        }
+
+        // The committee of the slot attests to the block.
+        let attesting_set = post_state.get_attesting_set(Epoch::new(0)).unwrap().clone();
+        let attesters = post_state
+            .get_beacon_committees_at_slot(slot)
+            .unwrap()
+            .iter()
+            .flat_map(|beacon_committee| beacon_committee.committee.to_vec())
+            .collect::<Vec<_>>();
+        let orbit_attesters = attesters
+            .iter()
+            .filter(|validator_index| attesting_set.is_orbit(**validator_index as u64))
+            .count();
+        core_attesters_of_previous_slot = attesters.len() - orbit_attesters;
+        pending_orbit_attestations += orbit_attesters;
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+
+        state = post_state;
+    }
+    assert!(
+        orbit_attestations_waited,
+        "the limit should have left attestations of the orbit for later blocks"
+    );
+
+    // With a lower limit, a block that the chain imported is invalid.
+    let (mut pre_state, block) = block_with_orbit_signature.unwrap();
+    let mut strict_spec = spec.clone();
+    strict_spec.max_orbit_attestation_signatures_per_block = 0;
+    assert!(matches!(
+        per_block_processing(
+            &mut pre_state,
+            &block,
+            BlockSignatureStrategy::NoVerification,
+            VerifyBlockRoot::True,
+            &mut ConsensusContext::new(block.slot()),
+            &strict_spec,
+        ),
+        Err(BlockProcessingError::OrbitAttestationSignaturesLimitExceeded { count, max })
+            if count == MAX_ORBIT_SIGNATURES && max == 0
+    ));
+}
+
+/// An attestation whose target epoch is two epochs after that of the head block is valid on
+/// gossip: its committee is that of the state of the head block processed to the target epoch.
+/// This is what the spec vector `gossip_beacon_attestation__valid_two_epochs_after_head_state`
+/// is for, which the gossip runner of the spec tests cannot build.
+#[tokio::test]
+async fn pq_attestation_two_epochs_after_the_head_block_is_verified() {
+    let db_path = tempdir().unwrap();
+    let harness = get_pq_harness(&db_path);
+    let spec = harness.spec.clone();
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+
+    // A block in the first epoch, then none until the first slot of the epoch after the next.
+    let state = harness.get_current_state();
+    let (block_root, _, post_state) = harness
+        .add_block_at_slot(Slot::new(1), state)
+        .await
+        .unwrap();
+    let target_epoch = Epoch::new(2);
+    let attestation_slot = target_epoch.start_slot(E::slots_per_epoch());
+    harness.set_current_slot(attestation_slot);
+    assert_eq!(
+        harness.chain.canonical_head.cached_head().head_slot(),
+        Slot::new(1)
+    );
+
+    let mut attestation_state = post_state;
+    complete_state_advance(&mut attestation_state, None, attestation_slot, None, &spec).unwrap();
+    attestation_state.build_caches(&spec).unwrap();
+    let state_root = attestation_state.canonical_root().unwrap();
+    let attestations = harness.make_single_attestations_pq(
+        &all_validators,
+        &attestation_state,
+        state_root,
+        block_root,
+        attestation_slot,
+    );
+    assert!(!attestations.is_empty());
+    for (attestation, subnet_id) in &attestations {
+        assert_eq!(attestation.data.slot, attestation_slot);
+        assert_eq!(attestation.data.target.epoch, target_epoch);
+        assert_eq!(
+            attestation.data.beacon_block_root,
+            Hash256::from(block_root)
+        );
+        harness
+            .chain
+            .verify_single_attestation_pq_for_gossip(attestation, Some(*subnet_id))
+            .expect("an attestation two epochs after the head block should be valid");
+    }
+}
+
+/// Asserts that the reward of the Pq `block`, as the beacon chain computes it, is what its
+/// proposer earned for what the block includes, and returns it.
+///
+/// `parent_state` is the post-state of the parent of the block, and `post_state` that of the
+/// block. The parent must have a payload: the withdrawals of the block, which it applies
+/// before it rewards its proposer, are then the expected withdrawals of `post_state`.
+fn assert_pq_block_reward(
+    harness: &TestHarness,
+    block: &SignedBeaconBlock<E>,
+    parent_state: &BeaconState<E>,
+    post_state: &BeaconState<E>,
+) -> eth2::types::StandardBlockReward {
+    let proposer_index = block.message().proposer_index();
+    let mut pre_state = parent_state.clone();
+    complete_state_advance(&mut pre_state, None, block.slot(), None, &harness.spec).unwrap();
+
+    let reward = harness
+        .chain
+        .compute_beacon_block_reward(block.message(), &mut pre_state.clone())
+        .expect("should compute the reward of a Pq block");
+    assert_eq!(reward.proposer_index, proposer_index);
+    assert_eq!(reward.sync_aggregate, 0, "a Pq block has no sync aggregate");
+    assert_eq!(
+        reward.total,
+        reward.attestations + reward.proposer_slashings + reward.attester_slashings
+    );
+
+    let withdrawn_from_proposer = post_state
+        .payload_expected_withdrawals()
+        .unwrap()
+        .iter()
+        .filter(|withdrawal| withdrawal.validator_index == proposer_index)
+        .map(|withdrawal| withdrawal.amount)
+        .sum::<u64>();
+    let balance_before = pre_state.get_balance(proposer_index as usize).unwrap();
+    let balance_after = post_state.get_balance(proposer_index as usize).unwrap();
+    assert_eq!(
+        reward.total,
+        balance_after + withdrawn_from_proposer - balance_before,
+        "the reward of the block at slot {} should be what its proposer earned",
+        block.slot()
+    );
+    reward
+}
+
+/// The reward of a Pq block is what its proposer earns for the attestations that the block
+/// includes. The attestation rewards of an epoch are those of its attesting set, with a base
+/// reward that counts the stake of every active validator. Those of a validator of the orbit
+/// are multiplied by the number of orbit candidates for each seat of the orbit, and so is what
+/// the proposer earns for its attestation. A validator outside the attesting set earns
+/// nothing.
+#[tokio::test]
+async fn pq_block_and_attestation_rewards_match_balance_changes() {
+    use eth2::types::ValidatorId;
+
+    let db_path = tempdir().unwrap();
+    // The attesting set is a core that is smaller than the validator set, and an orbit with a
+    // seat for half of the other validators. The rest do not attest.
+    const ORBIT_CANDIDATE_COUNT: usize = 8;
+    const ORBIT_SIZE: usize = 4;
+    let core_size = LOW_VALIDATOR_COUNT - ORBIT_CANDIDATE_COUNT;
+    let attesting_validator_count = core_size + ORBIT_SIZE;
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.core_size = core_size as u64;
+    spec.orbit_size = ORBIT_SIZE as u64;
+    let harness = get_pq_harness_with_spec(&db_path, spec.clone());
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let slots_per_epoch = E::slots_per_epoch();
+
+    // The attestations of `rewards_epoch` are rewarded at the end of the epoch after it.
+    let rewards_epoch = Epoch::new(1);
+    let last_slot = (rewards_epoch + 2).start_slot(slots_per_epoch);
+    let mut state = harness.get_current_state();
+    let mut state_before_transition = None;
+    for slot in (1..=last_slot.as_u64()).map(Slot::new) {
+        if slot == last_slot {
+            state_before_transition = Some(state.clone());
+        }
+        let (block_root, block_contents, mut post_state) = harness
+            .add_block_at_slot(slot, state.clone())
+            .await
+            .unwrap();
+        let block = block_contents.0;
+
+        // From the second block on, a block carries the attestations of the slot before it.
+        let reward = assert_pq_block_reward(&harness, &block, &state, &post_state);
+        assert_eq!(reward.total, reward.attestations);
+        assert_eq!(
+            reward.attestations > 0,
+            slot > 1,
+            "attestation reward of the block at slot {slot}"
+        );
+
+        let post_state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(
+            &post_state,
+            post_state_root,
+            block_root,
+            &block,
+            &all_validators,
+        );
+        state = post_state;
+    }
+
+    // The epoch transition that rewards the attestations of `rewards_epoch`.
+    let state_before_transition = state_before_transition.unwrap();
+    let mut state_after_transition = state_before_transition.clone();
+    complete_state_advance(&mut state_after_transition, None, last_slot, None, &spec).unwrap();
+    let balance_change = |validator_index: usize| {
+        state_after_transition.get_balance(validator_index).unwrap() as i64
+            - state_before_transition
+                .get_balance(validator_index)
+                .unwrap() as i64
+    };
+    let attesting_validators = state_before_transition
+        .get_active_validator_indices_unchecked(rewards_epoch)
+        .unwrap();
+    assert_eq!(attesting_validators.len(), attesting_validator_count);
+    let attesting_set = state_before_transition
+        .get_attesting_set(rewards_epoch)
+        .unwrap();
+    assert_eq!(attesting_set.core().len(), core_size);
+    assert_eq!(attesting_set.orbit().len(), ORBIT_SIZE);
+    assert_eq!(
+        attesting_set.orbit_candidate_count,
+        ORBIT_CANDIDATE_COUNT as u64
+    );
+    let other_validators = all_validators
+        .iter()
+        .copied()
+        .filter(|validator_index| !attesting_validators.contains(validator_index))
+        .collect::<Vec<_>>();
+    assert_eq!(other_validators.len(), ORBIT_CANDIDATE_COUNT - ORBIT_SIZE);
+
+    // The attestation rewards are those of the attesting set, and they are what the epoch
+    // transition pays. Every attester voted in time for the source, the target and the head,
+    // so each of the core earns the ideal reward of its effective balance, and each of the
+    // orbit that reward for each of the orbit candidates that it stands for.
+    let rewards = harness
+        .chain
+        .compute_attestation_rewards(rewards_epoch, vec![])
+        .expect("should compute the attestation rewards of a Pq epoch");
+    assert_eq!(
+        rewards
+            .total_rewards
+            .iter()
+            .map(|reward| reward.validator_index as usize)
+            .collect::<Vec<_>>(),
+        attesting_validators
+    );
+    for reward in &rewards.total_rewards {
+        let validator_index = reward.validator_index as usize;
+        let total = reward.head + reward.target + reward.source + reward.inactivity;
+        assert!(total > 0, "validator {validator_index} should be rewarded");
+        assert_eq!(
+            total,
+            balance_change(validator_index),
+            "attestation reward of validator {validator_index}"
+        );
+
+        let effective_balance = state_before_transition
+            .get_validator(validator_index)
+            .unwrap()
+            .effective_balance;
+        let ideal_reward = rewards
+            .ideal_rewards
+            .iter()
+            .find(|ideal_reward| ideal_reward.effective_balance == effective_balance)
+            .expect("ideal reward of the effective balance");
+        let orbit_factor = if attesting_set.is_orbit(validator_index as u64) {
+            (ORBIT_CANDIDATE_COUNT / ORBIT_SIZE) as i64
+        } else {
+            assert!(attesting_set.is_core(validator_index as u64));
+            1
+        };
+        assert_eq!(
+            total,
+            orbit_factor * (ideal_reward.head + ideal_reward.target + ideal_reward.source) as i64,
+            "validator {validator_index} should earn the ideal reward"
+        );
+    }
+
+    // A validator outside the attesting set earns nothing, and has no attestation reward.
+    for &validator_index in &other_validators {
+        assert_eq!(
+            balance_change(validator_index),
+            0,
+            "validator {validator_index} outside the attesting set should not be paid"
+        );
+    }
+    let rewards_of_others = harness
+        .chain
+        .compute_attestation_rewards(
+            rewards_epoch,
+            other_validators
+                .iter()
+                .map(|validator_index| ValidatorId::Index(*validator_index as u64))
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        rewards_of_others.total_rewards.len(),
+        other_validators.len()
+    );
+    for reward in &rewards_of_others.total_rewards {
+        assert_eq!(
+            (reward.head, reward.target, reward.source, reward.inactivity),
+            (0, 0, 0, 0),
+            "validator {} outside the attesting set has no attestation reward",
+            reward.validator_index
+        );
+    }
+}
+
+/// A node that starts from a checkpoint of a Pq chain backfills the blocks and the payload
+/// envelopes before its anchor. Their XMSS signatures are verified against the keys that the
+/// head state holds: a batch with a block or an envelope that another validator signed is
+/// refused, and so is a batch with an envelope that carries a BLS signature.
+#[tokio::test]
+async fn pq_checkpoint_sync_backfills_blocks_and_envelopes() {
+    use beacon_chain::payload_envelope_verification::AvailableEnvelope;
+
+    // A node that stores every data column, as the one of `weak_subjectivity_sync_test`, so
+    // that it has the columns that go with the envelopes of the backfilled blocks.
+    let db_path = tempdir().unwrap();
+    let full_store = get_store_generic(
+        &db_path,
+        StoreConfig::default(),
+        ForkName::Pq.make_genesis_spec(E::default_spec()),
+    );
+    let harness = get_harness_import_all_data_columns(full_store, LOW_VALIDATOR_COUNT);
+    let spec = harness.spec.clone();
+    let genesis_validators_root = harness.chain.genesis_validators_root;
+
+    // A chain with its full history, and a checkpoint in it: the block and the state at the
+    // start of the second epoch.
+    let genesis_state = harness.get_current_state();
+    let checkpoint_slot = Slot::new(E::slots_per_epoch());
+    let head_slot = checkpoint_slot + 2;
+    let slots = (1..=head_slot.as_u64()).map(Slot::new).collect::<Vec<_>>();
+    harness
+        .add_attested_blocks_at_slots(genesis_state.clone(), &slots, &[])
+        .await;
+    let block_root_at = |slot: Slot| {
+        harness
+            .chain
+            .block_root_at_slot(slot, WhenSlotSkipped::None)
+            .unwrap()
+            .expect("the chain has a block at every slot")
+    };
+
+    let wss_block_root = block_root_at(checkpoint_slot);
+    let wss_block = harness
+        .chain
+        .store
+        .get_full_block(&wss_block_root)
+        .unwrap()
+        .unwrap();
+    let wss_state_root = harness
+        .chain
+        .state_root_at_slot(checkpoint_slot)
+        .unwrap()
+        .unwrap();
+    let wss_state = harness
+        .chain
+        .store
+        .get_state(&wss_state_root, Some(checkpoint_slot), CACHE_STATE_IN_TESTS)
+        .unwrap()
+        .unwrap();
+
+    // A second chain that starts from the checkpoint, as `weak_subjectivity_sync_test` builds
+    // it.
+    let temp2 = tempdir().unwrap();
+    let store = get_store_generic(&temp2, StoreConfig::default(), (*spec).clone());
+    let mock = mock_execution_layer_from_parts(spec.clone(), harness.runtime.task_executor.clone());
+    let slot_clock = TestingSlotClock::new(
+        Slot::new(0),
+        Duration::from_secs(harness.chain.genesis_time),
+        spec.get_slot_duration(),
+    );
+    slot_clock.set_slot(harness.get_current_slot().as_u64());
+    let (shutdown_tx, _shutdown_rx) = futures::channel::mpsc::channel(1);
+    let beacon_chain =
+        BeaconChainBuilder::<DiskHarnessType<E>>::new(Spec::default(), get_kzg(&spec))
+            .chain_config(ChainConfig {
+                // The mock EL produces synthetic execution block hashes which cannot survive a real
+                // RLP block hash recompute.
+                verify_envelope_payload_hash_on_cl: false,
+                ..ChainConfig::default()
+            })
+            .store(store)
+            .custom_spec(spec.clone())
+            .task_executor(harness.chain.task_executor.clone())
+            .weak_subjectivity_state(wss_state, wss_block, None, genesis_state)
+            .unwrap()
+            .store_migrator_config(MigratorConfig::default().blocking())
+            .slot_clock(slot_clock)
+            .shutdown_sender(shutdown_tx)
+            .event_handler(Some(ServerSentEventHandler::new_with_capacity(1)))
+            .execution_layer(Some(mock.el))
+            .ordered_custody_column_indices(generate_data_column_indices_rand_order::<E>())
+            .rng(Box::new(StdRng::seed_from_u64(42)))
+            .build()
+            .expect("should build a Pq chain from a checkpoint");
+    assert_eq!(beacon_chain.store.get_oldest_block_slot(), checkpoint_slot);
+    assert!(
+        beacon_chain
+            .store
+            .get_blinded_block(&block_root_at(Slot::new(1)))
+            .unwrap()
+            .is_none(),
+        "the chain should start without the blocks before its checkpoint"
+    );
+
+    // The blocks before the checkpoint with their envelopes, without the genesis block, and
+    // the checkpoint block, which backfill imports again.
+    let backfill_slots = (1..=checkpoint_slot.as_u64()).map(Slot::new);
+    let blocks_to_backfill = backfill_slots
+        .clone()
+        .map(|slot| {
+            let block_root = block_root_at(slot);
+            let block = harness
+                .chain
+                .store
+                .get_full_block(&block_root)
+                .unwrap()
+                .unwrap();
+            harness.build_range_sync_block_from_store_blobs(Some(block_root), Arc::new(block))
+        })
+        .collect::<Vec<_>>();
+    harness
+        .chain
+        .data_availability_checker
+        .batch_verify_kzg_for_range_sync_blocks(&blocks_to_backfill)
+        .expect("should verify kzg");
+
+    let RangeSyncBlock::Gloas {
+        block_root,
+        block,
+        envelope,
+    } = blocks_to_backfill[0].clone()
+    else {
+        panic!("a Pq block is backfilled with its envelope");
+    };
+    let (envelope, columns) = envelope
+        .expect("the payload of the block was revealed")
+        .deconstruct();
+    let SignedExecutionPayloadEnvelope::Pq(envelope) = Arc::unwrap_or_clone(envelope) else {
+        panic!("the envelope of a Pq block is a Pq envelope");
+    };
+    let fork = spec.fork_at_epoch(block.epoch());
+    let other_validator = (block.message().proposer_index() as usize + 1) % LOW_VALIDATOR_COUNT;
+    let available_envelope = |envelope: SignedExecutionPayloadEnvelope<E>| {
+        AvailableEnvelope::new(
+            Arc::new(envelope),
+            columns.clone(),
+            block.message().body().execution_payload_bid().unwrap(),
+            &harness.chain.custody_context,
+        )
+        .unwrap()
+    };
+
+    // The first block of the batch, signed by another validator.
+    let message = Arc::unwrap_or_clone(block.clone()).into_message();
+    let proposer_domain = spec.get_domain(
+        block.epoch(),
+        Domain::BeaconProposer,
+        &fork,
+        genesis_validators_root,
+    );
+    let forged_block = SignedBeaconBlock::from_block_pq(
+        message.clone(),
+        harness.sign_xmss(other_validator, message.signing_root(proposer_domain)),
+    )
+    .unwrap();
+    assert_eq!(forged_block.canonical_root(), block_root);
+    let mut batch_with_forged_block = blocks_to_backfill.clone();
+    batch_with_forged_block[0] = RangeSyncBlock::Gloas {
+        block_root,
+        block: Arc::new(forged_block),
+        envelope: Some(available_envelope(SignedExecutionPayloadEnvelope::Pq(
+            envelope.clone(),
+        ))),
+    };
+
+    // Its envelope, signed by another validator.
+    let forged_envelope = SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+        message: envelope.message.clone(),
+        signature: harness.sign_xmss(
+            other_validator,
+            envelope.signing_root(&fork, genesis_validators_root, &spec),
+        ),
+    });
+    let mut batch_with_forged_envelope = blocks_to_backfill.clone();
+    batch_with_forged_envelope[0] = RangeSyncBlock::Gloas {
+        block_root,
+        block: block.clone(),
+        envelope: Some(available_envelope(forged_envelope)),
+    };
+
+    for invalid_batch in [batch_with_forged_block, batch_with_forged_envelope] {
+        assert!(matches!(
+            beacon_chain
+                .import_historical_block_batch(invalid_batch)
+                .unwrap_err(),
+            HistoricalBlockError::InvalidSignature
+        ));
+        assert_eq!(beacon_chain.store.get_oldest_block_slot(), checkpoint_slot);
+    }
+
+    // Its envelope as one of the Gloas fork, whose signature is a BLS signature.
+    let bls_envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
+            payload: envelope.message.payload.clone(),
+            execution_requests: ExecutionRequestsGloas::default(),
+            builder_index: envelope.message.builder_index,
+            beacon_block_root: envelope.message.beacon_block_root,
+            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+        },
+        signature: Signature::empty(),
+    });
+    let mut batch_with_bls_envelope = blocks_to_backfill.clone();
+    batch_with_bls_envelope[0] = RangeSyncBlock::Gloas {
+        block_root,
+        block: block.clone(),
+        envelope: Some(available_envelope(bls_envelope)),
+    };
+    assert!(matches!(
+        beacon_chain
+            .import_historical_block_batch(batch_with_bls_envelope)
+            .unwrap_err(),
+        HistoricalBlockError::InvalidEnvelope { block_root: invalid_root, .. }
+            if invalid_root == block_root
+    ));
+    assert_eq!(beacon_chain.store.get_oldest_block_slot(), checkpoint_slot);
+
+    // The valid blocks are imported, in two batches from the checkpoint back to genesis.
+    let batch_size = blocks_to_backfill.len() / 2;
+    for batch in blocks_to_backfill.rchunks(batch_size) {
+        assert_eq!(
+            beacon_chain
+                .import_historical_block_batch(batch.to_vec())
+                .expect("should backfill a batch of Pq blocks"),
+            batch.len()
+        );
+    }
+    assert_eq!(beacon_chain.store.get_oldest_block_slot(), 0);
+    // The same blocks again are ignored.
+    assert_eq!(
+        beacon_chain
+            .import_historical_block_batch(blocks_to_backfill)
+            .unwrap(),
+        0
+    );
+
+    // Every backfilled block is stored with its envelope, under the root that the chain with
+    // the full history has at its slot.
+    for slot in backfill_slots {
+        let block_root = block_root_at(slot);
+        assert_eq!(
+            beacon_chain
+                .block_root_at_slot(slot, WhenSlotSkipped::None)
+                .unwrap(),
+            Some(block_root)
+        );
+        assert!(matches!(
+            beacon_chain.store.get_blinded_block(&block_root).unwrap(),
+            Some(SignedBeaconBlock::Pq(_))
+        ));
+        assert!(
+            beacon_chain
+                .store
+                .payload_envelope_summary_exists(&block_root)
+                .unwrap(),
+            "the envelope of the block at slot {slot} should be stored"
+        );
+    }
+    assert_eq!(
+        beacon_chain
+            .block_root_at_slot(Slot::new(0), WhenSlotSkipped::None)
+            .unwrap(),
+        Some(harness.chain.genesis_block_root)
     );
 }
 
@@ -2866,11 +4958,7 @@ async fn gloas_payload_database_invariants() {
         let (child_contents, child_envelope, child_state) = rig
             .make_block_with_envelope_on(state, child_slot, PayloadStatus::Empty)
             .await;
-        assert!(
-            !child_contents
-                .0
-                .is_parent_block_full(envelope.message.payload.block_hash)
-        );
+        assert!(!child_contents.0.is_parent_block_full(envelope.block_hash()));
         let child_root = child_contents.0.canonical_root();
         let child_state_root = child_contents.0.state_root();
         rig.process_block(child_slot, child_root, child_contents)
@@ -4093,18 +6181,22 @@ async fn garbage_collect_temp_states_from_failed_block_on_finalization() {
     let block_slot = Slot::new(2 * slots_per_epoch);
     let ((signed_block, _), state) = harness.make_block(genesis_state, block_slot).await;
 
-    let (mut block, _) = (*signed_block).clone().deconstruct();
+    let mut block = (*signed_block).clone().into_message();
     let bad_block_parent_root = block.parent_root();
 
     // Mutate the block to make it invalid, and re-sign it.
     *block.state_root_mut() = Hash256::repeat_byte(0xff);
     let proposer_index = block.proposer_index() as usize;
-    let block = Arc::new(block.sign(
-        &harness.validator_keypairs[proposer_index].sk,
-        &state.fork(),
-        state.genesis_validators_root(),
-        &harness.spec,
-    ));
+    let block = Arc::new(
+        block
+            .sign(
+                &harness.validator_keypairs[proposer_index].sk,
+                &state.fork(),
+                state.genesis_validators_root(),
+                &harness.spec,
+            )
+            .unwrap(),
+    );
 
     // The block should be rejected, but should store a bunch of temporary states.
     harness.set_current_slot(block_slot);
@@ -4848,7 +6940,7 @@ async fn weak_subjectivity_sync_test(
             RangeSyncBlock::Base(first_block) => {
                 let (block_root, block, data) = first_block.deconstruct();
                 let mut corrupt_block = (*block).clone();
-                *corrupt_block.signature_mut() = Signature::empty();
+                *corrupt_block.signature_mut().unwrap() = Signature::empty();
                 RangeSyncBlock::Base(
                     AvailableBlock::new(
                         block_root,
@@ -4865,7 +6957,7 @@ async fn weak_subjectivity_sync_test(
                 envelope,
             } => {
                 let mut corrupt_block = (*block).clone();
-                *corrupt_block.signature_mut() = Signature::empty();
+                *corrupt_block.signature_mut().unwrap() = Signature::empty();
                 RangeSyncBlock::Gloas {
                     block_root,
                     block: Arc::new(corrupt_block),
@@ -6122,8 +8214,8 @@ async fn payload_envelope_storage_body_encoding() {
             ..Default::default()
         },
     ] {
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
@@ -6131,14 +8223,14 @@ async fn payload_envelope_storage_body_encoding() {
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
             signature: Signature::empty(),
-        };
+        });
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         assert_eq!(
             store
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            Some(ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            Some(ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store.get_signed_payload_envelope(&block_root).unwrap(),
@@ -6152,8 +8244,8 @@ async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
     let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
     let block_root = Hash256::repeat_byte(0x11);
-    let envelope = SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+    let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash: ExecutionBlockHash::repeat_byte(0x22),
                 ..Default::default()
@@ -6164,7 +8256,7 @@ async fn payload_envelope_schema_v31_migration() {
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
         },
         signature: Signature::empty(),
-    };
+    });
 
     // Write the v30 full-envelope representation directly into `PayloadEnvelope`.
     store
@@ -6255,7 +8347,7 @@ async fn payload_envelope_schema_v31_migration_discards_finalized_empty_envelope
             assert_eq!(
                 child_contents
                     .0
-                    .is_parent_block_full(parent_envelope.message.payload.block_hash),
+                    .is_parent_block_full(parent_envelope.block_hash()),
                 parent_payload_status == PayloadStatus::Full
             );
             rig.process_block(child_slot, child_root, child_contents)
@@ -6334,8 +8426,8 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
-    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
@@ -6376,8 +8468,8 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     migrate_schema::<DiskHarnessType<E>>(store.clone(), SchemaVersion(30), SchemaVersion(31))
         .expect("schema upgrade to v31 should succeed");
 
-    for envelope in envelopes {
-        let block_root = envelope.message.beacon_block_root;
+    for envelope in envelopes.map(SignedExecutionPayloadEnvelope::Gloas) {
+        let block_root = envelope.beacon_block_root();
         let summary = store
             .get_payload_envelope_summary(&block_root)
             .unwrap()
@@ -6392,8 +8484,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            retain_body
-                .then(|| ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            retain_body.then(|| ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store

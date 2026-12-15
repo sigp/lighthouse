@@ -1,7 +1,7 @@
 use crate::task_spawner::{Priority, TaskSpawner};
 use crate::utils::{
     ChainFilter, ConsensusVersionHeaderFilter, EthV1Filter, NetworkTxFilter, ResponseFilter,
-    TaskSpawnerFilter, publish_pubsub_message,
+    TaskSpawnerFilter, publish_pubsub_message, reject_if_not_implemented_in_pq_now,
 };
 use beacon_chain::{BeaconChain, BeaconChainTypes};
 use bytes::Bytes;
@@ -41,6 +41,7 @@ pub(crate) fn post_beacon_execution_payload_bids_ssz<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
+                    reject_if_not_implemented_in_pq_now(&chain, "execution payload bids")?;
                     let bid = SignedExecutionPayloadBid::<T::EthSpec>::from_ssz_bytes_by_fork(
                         &body_bytes,
                         consensus_version,
@@ -79,6 +80,7 @@ pub(crate) fn post_beacon_execution_payload_bids<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
+                    reject_if_not_implemented_in_pq_now(&chain, "execution payload bids")?;
                     let bid = SignedExecutionPayloadBid::<T::EthSpec>::context_deserialize(
                         &value,
                         consensus_version,

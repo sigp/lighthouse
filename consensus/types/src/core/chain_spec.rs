@@ -40,6 +40,8 @@ pub enum Domain {
     ProposerPreferences,
     BuilderDeposit,
     ExecutionProof,
+    /// The domain of the seed that the orbit of an epoch is drawn with.
+    Orbit,
     ApplicationMask(ApplicationDomain),
 }
 
@@ -159,6 +161,7 @@ pub struct ChainSpec {
     pub(crate) domain_proposer_preferences: u32,
     pub(crate) domain_builder_deposit: u32,
     pub(crate) domain_execution_proof: u32,
+    pub(crate) domain_orbit: u32,
 
     /*
      * Fork choice
@@ -284,6 +287,34 @@ pub struct ChainSpec {
     pub heze_fork_epoch: Option<Epoch>,
 
     /*
+     * Pq hard fork params
+     */
+    pub pq_fork_version: [u8; 4],
+    /// The Pq fork epoch is optional, with `None` representing "Pq never happens".
+    pub pq_fork_epoch: Option<Epoch>,
+    /// The attestation signatures that a block can carry, those of its attester slashings
+    /// included.
+    pub max_attestation_signatures_per_block: u64,
+    /// The signatures that the attester slashings of a block can carry.
+    pub max_attester_slashing_signatures_per_block: u64,
+    /// The signatures of orbit validators that the attestations of a block can carry.
+    pub max_orbit_attestation_signatures_per_block: u64,
+    /// The most preregistrations that the state stores, of validators and of builders each.
+    pub preregistrations_limit: u64,
+    pub preregistration_expiry_epochs: Epoch,
+    pub unregistered_validator_withdrawability_delay: Epoch,
+    /// The size of the core of an attesting set: the validators with the largest effective
+    /// balances, whose target votes justify and whose votes fork choice counts.
+    pub core_size: u64,
+    /// The size of the orbit of an attesting set: validators outside the core, drawn anew for
+    /// each epoch. `core_size + orbit_size` must not exceed `ATTESTING_SET_LIMIT`.
+    pub orbit_size: u64,
+    /// The number of attestation subnets from Pq on.
+    pub attestation_subnet_count_pq: u64,
+    /// The number of attestation subnets that a node subscribes to from Pq on.
+    pub subnets_per_node_pq: u8,
+
+    /*
      * Networking
      */
     pub boot_nodes: Vec<String>,
@@ -402,6 +433,40 @@ impl ChainSpec {
         Some((next_fork_name, fork_epoch))
     }
 
+    /// The number of attestation subnets at `fork_name`: `ATTESTATION_SUBNET_COUNT`, and from
+    /// Pq on `ATTESTATION_SUBNET_COUNT_PQ`.
+    pub fn attestation_subnet_count_at_fork(&self, fork_name: ForkName) -> u64 {
+        if fork_name.pq_enabled() {
+            self.attestation_subnet_count_pq
+        } else {
+            self.attestation_subnet_count
+        }
+    }
+
+    /// The number of attestation subnets that a node subscribes to at `fork_name`:
+    /// `SUBNETS_PER_NODE`, and from Pq on `SUBNETS_PER_NODE_PQ`.
+    pub fn subnets_per_node_at_fork(&self, fork_name: ForkName) -> u8 {
+        if fork_name.pq_enabled() {
+            self.subnets_per_node_pq
+        } else {
+            self.subnets_per_node
+        }
+    }
+
+    /// The number of bits of a node ID that map it to the attestation subnets it subscribes to
+    /// at `fork_name` (the spec's `compute_attestation_subnet_prefix_bits`, which counts
+    /// `ATTESTATION_SUBNET_COUNT_PQ` subnets from Pq on).
+    pub fn attestation_subnet_prefix_bits_at_fork(&self, fork_name: ForkName) -> u8 {
+        if fork_name.pq_enabled() {
+            compute_attestation_subnet_prefix_bits(
+                self.attestation_subnet_count_pq,
+                self.attestation_subnet_extra_bits,
+            )
+        } else {
+            self.attestation_subnet_prefix_bits
+        }
+    }
+
     /// Returns the name of the fork which is active at `slot`.
     pub fn fork_name_at_slot<E: EthSpec>(&self, slot: Slot) -> ForkName {
         self.fork_name_at_epoch(slot.epoch(E::slots_per_epoch()))
@@ -410,6 +475,7 @@ impl ChainSpec {
     /// Returns the name of the fork which is active at `epoch`.
     pub fn fork_name_at_epoch(&self, epoch: Epoch) -> ForkName {
         let forks = [
+            (self.pq_fork_epoch, ForkName::Pq),
             (self.heze_fork_epoch, ForkName::Heze),
             (self.gloas_fork_epoch, ForkName::Gloas),
             (self.fulu_fork_epoch, ForkName::Fulu),
@@ -444,6 +510,7 @@ impl ChainSpec {
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version,
+            ForkName::Pq => self.pq_fork_version,
         }
     }
 
@@ -464,6 +531,7 @@ impl ChainSpec {
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch,
+            ForkName::Pq => self.pq_fork_epoch,
         }
     }
 
@@ -512,6 +580,12 @@ impl ChainSpec {
     pub fn is_heze_scheduled(&self) -> bool {
         self.heze_fork_epoch
             .is_some_and(|heze_fork_epoch| heze_fork_epoch != self.far_future_epoch)
+    }
+
+    /// Returns true if `PQ_FORK_EPOCH` is set and is not set to `FAR_FUTURE_EPOCH`.
+    pub fn is_pq_scheduled(&self) -> bool {
+        self.pq_fork_epoch
+            .is_some_and(|pq_fork_epoch| pq_fork_epoch != self.far_future_epoch)
     }
 
     /// Returns a full `Fork` struct for a given epoch.
@@ -567,6 +641,7 @@ impl ChainSpec {
             Domain::ProposerPreferences => self.domain_proposer_preferences,
             Domain::BuilderDeposit => self.domain_builder_deposit,
             Domain::ExecutionProof => self.domain_execution_proof,
+            Domain::Orbit => self.domain_orbit,
             Domain::SyncCommittee => self.domain_sync_committee,
             Domain::ContributionAndProof => self.domain_contribution_and_proof,
             Domain::SyncCommitteeSelectionProof => self.domain_sync_committee_selection_proof,
@@ -1332,6 +1407,7 @@ impl ChainSpec {
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
             domain_execution_proof: 0x0F,
+            domain_orbit: 0x12,
 
             /*
              * Fork choice
@@ -1479,6 +1555,22 @@ impl ChainSpec {
              */
             heze_fork_version: [0x08, 0x00, 0x00, 0x00],
             heze_fork_epoch: None,
+
+            /*
+             * Pq hard fork params
+             */
+            pq_fork_version: [0xef, 0x00, 0x00, 0x00],
+            pq_fork_epoch: None,
+            max_attestation_signatures_per_block: 1024,
+            max_attester_slashing_signatures_per_block: 128,
+            max_orbit_attestation_signatures_per_block: 128,
+            preregistrations_limit: 524_288,
+            preregistration_expiry_epochs: Epoch::new(8192),
+            unregistered_validator_withdrawability_delay: Epoch::new(16_384),
+            core_size: 7168,
+            orbit_size: 1024,
+            attestation_subnet_count_pq: 1,
+            subnets_per_node_pq: 1,
 
             /*
              * Network specific
@@ -1636,6 +1728,14 @@ impl ChainSpec {
             // Heze
             heze_fork_version: [0x08, 0x00, 0x00, 0x01],
             heze_fork_epoch: None,
+            // Pq
+            pq_fork_version: [0xef, 0x00, 0x00, 0x01],
+            pq_fork_epoch: None,
+            max_attestation_signatures_per_block: 128,
+            max_attester_slashing_signatures_per_block: 64,
+            max_orbit_attestation_signatures_per_block: 16,
+            preregistrations_limit: 64,
+            preregistration_expiry_epochs: Epoch::new(8),
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -1785,6 +1885,7 @@ impl ChainSpec {
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
             domain_execution_proof: 0x0F,
+            domain_orbit: 0x12,
 
             /*
              * Fork choice
@@ -1935,6 +2036,22 @@ impl ChainSpec {
              */
             heze_fork_version: [0x08, 0x00, 0x00, 0x64],
             heze_fork_epoch: None,
+
+            /*
+             * Pq hard fork params
+             */
+            pq_fork_version: [0xef, 0x00, 0x00, 0x64],
+            pq_fork_epoch: None,
+            max_attestation_signatures_per_block: 1024,
+            max_attester_slashing_signatures_per_block: 128,
+            max_orbit_attestation_signatures_per_block: 128,
+            preregistrations_limit: 524_288,
+            preregistration_expiry_epochs: Epoch::new(8192),
+            unregistered_validator_withdrawability_delay: Epoch::new(16_384),
+            core_size: 7168,
+            orbit_size: 1024,
+            attestation_subnet_count_pq: 1,
+            subnets_per_node_pq: 1,
 
             /*
              * Network specific
@@ -2267,6 +2384,29 @@ pub struct Config {
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub heze_fork_epoch: Option<MaybeQuoted<Epoch>>,
 
+    #[serde(default = "default_pq_fork_version")]
+    #[serde(with = "serde_utils::bytes_4_hex")]
+    pq_fork_version: [u8; 4],
+    #[serde(default)]
+    #[serde(serialize_with = "serialize_fork_epoch")]
+    #[serde(deserialize_with = "deserialize_fork_epoch")]
+    pub pq_fork_epoch: Option<MaybeQuoted<Epoch>>,
+    #[serde(default = "default_unregistered_validator_withdrawability_delay")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    unregistered_validator_withdrawability_delay: u64,
+    #[serde(default = "default_core_size")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    core_size: u64,
+    #[serde(default = "default_orbit_size")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    orbit_size: u64,
+    #[serde(default = "default_attestation_subnet_count_pq")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    attestation_subnet_count_pq: u64,
+    #[serde(default = "default_subnets_per_node_pq")]
+    #[serde(with = "serde_utils::quoted_u8")]
+    subnets_per_node_pq: u8,
+
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     seconds_per_slot: Option<MaybeQuoted<u64>>,
@@ -2513,6 +2653,31 @@ fn default_gloas_fork_version() -> [u8; 4] {
 fn default_heze_fork_version() -> [u8; 4] {
     // This value shouldn't be used.
     [0xff, 0xff, 0xff, 0xff]
+}
+
+fn default_pq_fork_version() -> [u8; 4] {
+    // This value shouldn't be used.
+    [0xff, 0xff, 0xff, 0xff]
+}
+
+const fn default_unregistered_validator_withdrawability_delay() -> u64 {
+    16_384
+}
+
+const fn default_core_size() -> u64 {
+    7168
+}
+
+const fn default_orbit_size() -> u64 {
+    1024
+}
+
+const fn default_attestation_subnet_count_pq() -> u64 {
+    1
+}
+
+const fn default_subnets_per_node_pq() -> u8 {
+    1
 }
 
 /// Placeholder value: 2^256-2^10 (115792089237316195423570985008687907853269984665640564039457584007913129638912).
@@ -2944,6 +3109,16 @@ impl Config {
                 .heze_fork_epoch
                 .map(|epoch| MaybeQuoted { value: epoch }),
 
+            pq_fork_version: spec.pq_fork_version,
+            pq_fork_epoch: spec.pq_fork_epoch.map(|epoch| MaybeQuoted { value: epoch }),
+            unregistered_validator_withdrawability_delay: spec
+                .unregistered_validator_withdrawability_delay
+                .as_u64(),
+            core_size: spec.core_size,
+            orbit_size: spec.orbit_size,
+            attestation_subnet_count_pq: spec.attestation_subnet_count_pq,
+            subnets_per_node_pq: spec.subnets_per_node_pq,
+
             seconds_per_slot: Some(MaybeQuoted {
                 value: spec.seconds_per_slot,
             }),
@@ -3073,6 +3248,13 @@ impl Config {
             gloas_fork_epoch,
             heze_fork_version,
             heze_fork_epoch,
+            pq_fork_version,
+            pq_fork_epoch,
+            unregistered_validator_withdrawability_delay,
+            core_size,
+            orbit_size,
+            attestation_subnet_count_pq,
+            subnets_per_node_pq,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3209,6 +3391,15 @@ impl Config {
             gloas_fork_epoch: gloas_fork_epoch.map(|q| q.value),
             heze_fork_version,
             heze_fork_epoch: heze_fork_epoch.map(|q| q.value),
+            pq_fork_version,
+            pq_fork_epoch: pq_fork_epoch.map(|q| q.value),
+            unregistered_validator_withdrawability_delay: Epoch::new(
+                unregistered_validator_withdrawability_delay,
+            ),
+            core_size,
+            orbit_size,
+            attestation_subnet_count_pq,
+            subnets_per_node_pq,
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,

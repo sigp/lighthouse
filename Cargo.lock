@@ -3317,6 +3317,7 @@ dependencies = [
  "tree_hash_derive",
  "typenum",
  "types",
+ "xmss",
  "yaml_serde",
 ]
 
@@ -4298,6 +4299,8 @@ dependencies = [
  "tracing",
  "tree_hash",
  "types",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -5181,6 +5184,7 @@ dependencies = [
  "bls",
  "eth2_keystore",
  "filesystem",
+ "futures",
  "lockfile",
  "metrics",
  "p12-keystore",
@@ -5191,6 +5195,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signing_method",
+ "tempfile",
  "tokio",
  "tracing",
  "types",
@@ -5498,6 +5503,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5559,7 +5569,9 @@ dependencies = [
  "ethereum_ssz",
  "execution_layer",
  "fixed_bytes",
+ "genesis",
  "hex",
+ "kzg",
  "lighthouse_network",
  "lighthouse_version",
  "log",
@@ -5576,6 +5588,14 @@ dependencies = [
  "types",
  "validator_dir",
  "yaml_serde",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+dependencies = [
+ "keccak256",
 ]
 
 [[package]]
@@ -6129,6 +6149,7 @@ dependencies = [
  "initialized_validators",
  "logging",
  "parking_lot",
+ "ring",
  "serde",
  "signing_method",
  "slashing_protection",
@@ -6140,6 +6161,8 @@ dependencies = [
  "types",
  "validator_metrics",
  "validator_store",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -7121,6 +7144,7 @@ dependencies = [
  "rand 0.9.5",
  "rayon",
  "serde",
+ "ssz_types",
  "state_processing",
  "store",
  "superstruct",
@@ -9119,6 +9143,8 @@ dependencies = [
  "types",
  "url",
  "validator_metrics",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
@@ -9417,6 +9443,7 @@ dependencies = [
  "tree_hash",
  "typenum",
  "types",
+ "xmss",
 ]
 
 [[package]]
@@ -10381,6 +10408,7 @@ dependencies = [
  "safe_arith",
  "serde",
  "serde_json",
+ "sha3 0.11.0",
  "smallvec",
  "ssz_types",
  "superstruct",
@@ -10392,7 +10420,9 @@ dependencies = [
  "tree_hash_derive",
  "typenum",
  "types",
+ "xmss",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]
@@ -10562,6 +10592,7 @@ dependencies = [
  "environment",
  "eth2",
  "fdlimit",
+ "genesis",
  "graffiti_file",
  "hyper",
  "initialized_validators",
@@ -10569,11 +10600,15 @@ dependencies = [
  "metrics",
  "monitoring_api",
  "parking_lot",
+ "rayon",
  "reqwest 0.12.28",
  "sensitive_url",
  "serde",
+ "signing_method",
  "slashing_protection",
  "slot_clock",
+ "task_executor",
+ "tempfile",
  "tokio",
  "tracing",
  "types",
@@ -11424,6 +11459,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
+]
+
+[[package]]
+name = "xmss"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "criterion",
+ "ethereum_hashing",
+ "ethereum_ssz",
+ "hex",
+ "lean_xmss",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tree_hash",
+ "zeroize",
 ]
 
 [[package]]

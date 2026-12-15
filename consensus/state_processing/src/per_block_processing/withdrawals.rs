@@ -280,24 +280,22 @@ pub fn get_validators_sweep_withdrawals<E: EthSpec>(
         let validator = state.get_validator(validator_index as usize)?;
         let balance = get_balance_after_withdrawals(state, validator_index, withdrawals)?;
 
-        if validator.is_fully_withdrawable_validator(balance, epoch, spec, fork_name) {
-            withdrawals.push(Withdrawal {
-                index: *withdrawal_index,
-                validator_index,
-                address: validator
-                    .get_execution_withdrawal_address(spec)
-                    .ok_or(BlockProcessingError::WithdrawalCredentialsInvalid)?,
-                amount: balance,
-            });
-            withdrawal_index.safe_add_assign(1)?;
+        let amount = if validator.is_fully_withdrawable_validator(balance, epoch, spec, fork_name) {
+            Some(balance)
         } else if validator.is_partially_withdrawable_validator(balance, spec, fork_name) {
+            Some(balance.safe_sub(validator.get_max_effective_balance(spec, fork_name))?)
+        } else {
+            None
+        };
+
+        if let Some(amount) = amount {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
                 address: validator
                     .get_execution_withdrawal_address(spec)
                     .ok_or(BlockProcessingError::WithdrawalCredentialsInvalid)?,
-                amount: balance.safe_sub(validator.get_max_effective_balance(spec, fork_name))?,
+                amount,
             });
             withdrawal_index.safe_add_assign(1)?;
         }
@@ -451,7 +449,7 @@ pub fn apply_withdrawals<E: EthSpec>(
                 convert_validator_index_to_builder_index(withdrawal.validator_index);
             let builder = state
                 .builders_mut()?
-                .get_mut(builder_index as usize)
+                .into_get_mut(builder_index as usize)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
             builder.balance = builder.balance.saturating_sub(withdrawal.amount);
         } else {

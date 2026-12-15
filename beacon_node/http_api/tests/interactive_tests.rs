@@ -1433,7 +1433,7 @@ async fn http_published_gloas_block_fetches_columns(
             .pending_payload_envelopes
             .write()
             .insert(PendingEnvelopeData {
-                envelope: Arc::new(envelope.message),
+                envelope: Arc::new(envelope.into_message()),
                 blobs: Some(Arc::new(BlobsList::<E>::default())),
             });
     }

@@ -40,6 +40,7 @@ mod sanity_slots;
 mod shuffling;
 mod ssz_static;
 mod transition;
+mod xmss_verify;
 
 pub use self::fork_choice::*;
 pub use bls_aggregate_sigs::*;
@@ -77,6 +78,7 @@ pub use sanity_slots::*;
 pub use shuffling::*;
 pub use ssz_static::*;
 pub use transition::TransitionTest;
+pub use xmss_verify::*;
 
 /// Used for running feature tests for future forks that have not yet been added to `ForkName`.
 /// This runs tests in the directory named by the feature instead of the fork name. This has been

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use types::data::FixedBlobSidecarList;
 use types::{
     Address, BlobSidecar, DataColumnSidecar, DataColumnSidecarFulu, DataColumnSidecarGloas, Domain,
-    EthSpec, PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences,
-    SignedExecutionPayloadBid, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    EthSpec, ExecutionPayloadBid, PayloadAttestationData, PayloadAttestationMessage,
+    ProposerPreferences, SignedProposerPreferences, SignedRoot, Slot, Spec,
 };
 
 type E = Spec;
@@ -50,9 +50,10 @@ async fn data_column_sidecar_event_on_process_gossip_data_column() {
                 .sampling_columns_for_epoch(epoch)[0];
 
             // For gloas, the column carries the bid into the pending payload cache.
-            let mut bid = SignedExecutionPayloadBid::<E>::empty();
-            bid.message.slot = Slot::new(10);
-            let bid = Arc::new(bid);
+            let bid = Arc::new(ExecutionPayloadBid::<E> {
+                slot: Slot::new(10),
+                ..Default::default()
+            });
 
             (
                 DataColumnSidecar::Gloas(random_sidecar),

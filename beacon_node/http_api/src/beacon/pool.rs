@@ -16,11 +16,12 @@ use context_deserialize::ContextDeserialize;
 use eth2::CONSENSUS_VERSION_HEADER;
 use eth2::types::{
     Accept, AttestationPoolQuery, EndpointVersion, Failure, GenericResponse,
-    PayloadAttestationPoolQuery,
+    PayloadAttestationMessages, PayloadAttestationPoolQuery, SingleAttestations,
 };
 use lighthouse_network::PubsubMessage;
 use network::NetworkMessage;
 use operation_pool::ReceivedPreCapella;
+use serde::{Deserialize, Serialize};
 use slot_clock::SlotClock;
 use ssz::{Decode, Encode};
 use std::collections::HashSet;
@@ -29,8 +30,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use types::{
     Attestation, AttestationData, AttesterSlashing, ForkName, PayloadAttestationMessage,
-    ProposerSlashing, SignedBlsToExecutionChange, SignedVoluntaryExit, SingleAttestation,
-    SyncCommitteeMessage,
+    PayloadAttestationMessagePq, ProposerSlashing, ProposerSlashingPq, SignedBlsToExecutionChange,
+    SignedVoluntaryExit, SyncCommitteeMessage,
 };
 use warp::filters::BoxedFilter;
 use warp::http::response::Builder;
@@ -68,6 +69,7 @@ pub fn post_beacon_pool_bls_to_execution_changes<T: BeaconChainTypes>(
              address_changes: Vec<SignedBlsToExecutionChange>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    utils::reject_if_removed_in_pq_now(&chain, "BLS to execution changes")?;
                     let mut failures = vec![];
 
                     for (index, address_change) in address_changes.into_iter().enumerate() {
@@ -178,6 +180,7 @@ pub fn post_beacon_pool_sync_committees<T: BeaconChainTypes>(
              signatures: Vec<SyncCommitteeMessage>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    utils::reject_if_removed_in_pq_now(&chain, "sync committee messages")?;
                     sync_committees::process_sync_committee_signatures(
                         signatures, network_tx, &chain,
                     )?;
@@ -224,6 +227,8 @@ pub fn post_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
              exit: SignedVoluntaryExit,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    // From Pq on a voluntary exit is an execution request.
+                    utils::reject_if_removed_in_pq_now(&chain, "signed voluntary exits")?;
                     let outcome = chain
                         .verify_voluntary_exit_for_gossip(exit.clone())
                         .map_err(|e| {
@@ -255,6 +260,23 @@ pub fn post_beacon_pool_voluntary_exits<T: BeaconChainTypes>(
         .boxed()
 }
 
+/// A proposer slashing as the pool endpoints take it: with the BLS signatures of its headers,
+/// or with their XMSS signatures from Pq on. The two differ in the length of the signatures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AnyProposerSlashing {
+    Bls(Box<ProposerSlashing>),
+    Pq(Box<ProposerSlashingPq>),
+}
+
+/// The proposer slashings of the pool, as the fork at the current slot signs them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AnyProposerSlashings {
+    Bls(Vec<ProposerSlashing>),
+    Pq(Vec<ProposerSlashingPq>),
+}
+
 /// GET beacon/pool/proposer_slashings
 pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
     beacon_pool_path: &BeaconPoolPathFilter<T>,
@@ -266,8 +288,12 @@ pub fn get_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
-                    let attestations = chain.op_pool.get_all_proposer_slashings();
-                    Ok(GenericResponse::from(attestations))
+                    let slashings = if utils::pq_enabled_now(&chain) {
+                        AnyProposerSlashings::Pq(chain.op_pool.get_all_proposer_slashings_pq())
+                    } else {
+                        AnyProposerSlashings::Bls(chain.op_pool.get_all_proposer_slashings())
+                    };
+                    Ok(GenericResponse::from(slashings))
                 })
             },
         )
@@ -288,9 +314,17 @@ pub fn post_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             slashing: ProposerSlashing,
+             slashing: AnyProposerSlashing,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    // The chain refuses a slashing whose signatures are not those of the fork
+                    // at the current slot.
+                    let slashing = match slashing {
+                        AnyProposerSlashing::Bls(slashing) => *slashing,
+                        AnyProposerSlashing::Pq(slashing) => {
+                            return post_proposer_slashing_pq(&chain, *slashing, &network_tx);
+                        }
+                    };
                     let outcome = chain
                         .verify_proposer_slashing_for_gossip(slashing.clone())
                         .map_err(|e| {
@@ -324,6 +358,37 @@ pub fn post_beacon_pool_proposer_slashings<T: BeaconChainTypes>(
         .boxed()
 }
 
+/// Verifies a proposer slashing of the Pq fork as gossip does, publishes it and adds it to the
+/// operation pool.
+fn post_proposer_slashing_pq<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    slashing: ProposerSlashingPq,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+) -> Result<(), warp::Rejection> {
+    let outcome = chain
+        .verify_proposer_slashing_pq_for_gossip(slashing.clone())
+        .map_err(|e| {
+            warp_utils::reject::object_invalid(format!("gossip verification failed: {:?}", e))
+        })?;
+
+    // Notify the validator monitor.
+    chain
+        .validator_monitor
+        .read()
+        .register_api_proposer_slashing_pq(&slashing);
+
+    if let ObservationOutcome::New(slashing) = outcome {
+        utils::publish_pubsub_message(
+            network_tx,
+            PubsubMessage::ProposerSlashingPq(Box::new(slashing.clone().into_inner())),
+        )?;
+
+        chain.import_proposer_slashing_pq(slashing);
+    }
+
+    Ok(())
+}
+
 /// GET beacon/pool/attester_slashings
 pub fn get_beacon_pool_attester_slashings<T: BeaconChainTypes>(
     beacon_pool_path_any: &BeaconPoolPathAnyFilter<T>,
@@ -353,7 +418,9 @@ pub fn get_beacon_pool_attester_slashings<T: BeaconChainTypes>(
                     let slashings = slashings
                         .into_iter()
                         .filter(|slashing| {
-                            if fork_name.gloas_enabled() {
+                            if fork_name.pq_enabled() {
+                                matches!(slashing, AttesterSlashing::Pq(_))
+                            } else if fork_name.gloas_enabled() {
                                 matches!(slashing, AttesterSlashing::Gloas(_))
                             } else if fork_name.electra_enabled() {
                                 matches!(slashing, AttesterSlashing::Electra(_))
@@ -397,7 +464,8 @@ pub fn post_beacon_pool_attester_slashings<T: BeaconChainTypes>(
             // The header (or, failing that, the fork at the current wall-clock slot) decides which
             // slashing variant to deserialize: from Gloas onwards (EIP-7688) the variants are
             // structurally identical in JSON but merkleize differently, so untagged deserialization
-            // cannot distinguish them.
+            // cannot distinguish them. The chain refuses a variant whose signatures are not those
+            // of the fork at the current slot: XMSS signatures from Pq on, BLS signatures before.
             |_endpoint_version: EndpointVersion,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
@@ -542,23 +610,39 @@ pub fn post_beacon_pool_attestations_v2<T: BeaconChainTypes>(
         .clone()
         .and(warp::path("attestations"))
         .and(warp::path::end())
-        .and(warp_utils::json::json::<Vec<SingleAttestation>>())
+        .and(warp_utils::json::json::<SingleAttestations>())
         .and(optional_consensus_version_header_filter)
         .and(network_tx_filter.clone())
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             attestations: Vec<SingleAttestation>,
+             attestations: SingleAttestations,
              _fork_name: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| async move {
-                let result = crate::publish_attestations::publish_attestations(
-                    task_spawner,
-                    chain,
-                    attestations,
-                    network_tx,
-                    true,
-                )
-                .await
+                // The attestations of the Pq fork carry XMSS signatures. An attestation whose
+                // signature is not of the scheme of the fork of its slot fails verification.
+                let result = match attestations {
+                    SingleAttestations::Bls(attestations) => {
+                        crate::publish_attestations::publish_attestations(
+                            task_spawner,
+                            chain,
+                            attestations,
+                            network_tx,
+                            true,
+                        )
+                        .await
+                    }
+                    SingleAttestations::Pq(attestations) => {
+                        crate::publish_attestations::publish_attestations(
+                            task_spawner,
+                            chain,
+                            attestations,
+                            network_tx,
+                            true,
+                        )
+                        .await
+                    }
+                }
                 .map(|()| warp::reply::json(&()));
                 convert_rejection(result).await
             },
@@ -633,11 +717,16 @@ pub fn post_beacon_pool_payload_attestations<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
-             messages: Vec<PayloadAttestationMessage>,
+             messages: PayloadAttestationMessages,
              _fork_name: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
-                task_spawner.blocking_json_task(Priority::P0, move || {
-                    publish_payload_attestation_messages(&chain, &network_tx, messages)
+                task_spawner.blocking_json_task(Priority::P0, move || match messages {
+                    PayloadAttestationMessages::Bls(messages) => {
+                        publish_payload_attestation_messages(&chain, &network_tx, messages)
+                    }
+                    PayloadAttestationMessages::Pq(messages) => {
+                        publish_payload_attestation_messages_pq(&chain, &network_tx, messages)
+                    }
                 })
             },
         )
@@ -666,30 +755,115 @@ pub fn post_beacon_pool_payload_attestations_ssz<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    let item_len = <PayloadAttestationMessage as Encode>::ssz_fixed_len();
-                    if !body_bytes.len().is_multiple_of(item_len) {
-                        return Err(warp_utils::reject::custom_bad_request(format!(
-                            "SSZ body length {} is not a multiple of PayloadAttestationMessage size {}",
-                            body_bytes.len(),
-                            item_len,
-                        )));
+                    // A payload attestation message is for the current slot, so the fork of
+                    // that slot says which signature scheme the messages of the body use.
+                    let pq_enabled = chain.slot().is_ok_and(|current_slot| {
+                        chain
+                            .spec
+                            .fork_name_at_slot::<T::EthSpec>(current_slot)
+                            .pq_enabled()
+                    });
+                    if pq_enabled {
+                        let messages = decode_ssz_items::<PayloadAttestationMessagePq>(
+                            &body_bytes,
+                            "PayloadAttestationMessage",
+                        )?;
+                        return publish_payload_attestation_messages_pq(
+                            &chain,
+                            &network_tx,
+                            messages,
+                        );
                     }
-                    let messages: Vec<PayloadAttestationMessage> = body_bytes
-                        .chunks(item_len)
-                        .map(|chunk| {
-                            PayloadAttestationMessage::from_ssz_bytes(chunk).map_err(|e| {
-                                warp_utils::reject::custom_bad_request(format!(
-                                    "invalid SSZ: {e:?}"
-                                ))
-                            })
-                        })
-                        .collect::<Result<_, _>>()?;
 
+                    let messages = decode_ssz_items::<PayloadAttestationMessage>(
+                        &body_bytes,
+                        "PayloadAttestationMessage",
+                    )?;
                     publish_payload_attestation_messages(&chain, &network_tx, messages)
                 })
             },
         )
         .boxed()
+}
+
+/// The items of fixed-size type `I` that `bytes` concatenates.
+fn decode_ssz_items<I: Decode + Encode>(
+    bytes: &[u8],
+    type_name: &str,
+) -> Result<Vec<I>, warp::Rejection> {
+    let item_len = <I as Encode>::ssz_fixed_len();
+    if !bytes.len().is_multiple_of(item_len) {
+        return Err(warp_utils::reject::custom_bad_request(format!(
+            "SSZ body length {} is not a multiple of {type_name} size {item_len}",
+            bytes.len(),
+        )));
+    }
+    bytes
+        .chunks(item_len)
+        .map(|chunk| {
+            I::from_ssz_bytes(chunk)
+                .map_err(|e| warp_utils::reject::custom_bad_request(format!("invalid SSZ: {e:?}")))
+        })
+        .collect()
+}
+
+/// Verifies the payload attestation messages of the Pq fork as gossip does, publishes them and
+/// applies them to fork choice. Blocks carry no payload attestations from Pq on, so there is
+/// no pool for them.
+fn publish_payload_attestation_messages_pq<T: BeaconChainTypes>(
+    chain: &Arc<BeaconChain<T>>,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    messages: Vec<PayloadAttestationMessagePq>,
+) -> Result<(), warp::Rejection> {
+    let mut failures = vec![];
+    let mut num_already_known = 0;
+
+    for (index, message) in messages.into_iter().enumerate() {
+        match chain.verify_payload_attestation_message_pq_for_gossip(message.clone()) {
+            Ok(verified) => {
+                utils::publish_pubsub_message(
+                    network_tx,
+                    PubsubMessage::PayloadAttestationPq(Box::new(message)),
+                )?;
+
+                if let Err(e) = chain.apply_payload_attestation_message_pq_to_fork_choice(&verified)
+                {
+                    warn!(
+                        error = ?e,
+                        request_index = index,
+                        "Payload attestation invalid for fork choice"
+                    );
+                }
+            }
+            Err(PayloadAttestationError::PriorPayloadAttestationMessageKnown { .. }) => {
+                num_already_known += 1;
+            }
+            Err(e) => {
+                error!(
+                    error = ?e,
+                    request_index = index,
+                    "Failure verifying payload attestation for gossip"
+                );
+                failures.push(Failure::new(index, format!("{e:?}")));
+            }
+        }
+    }
+
+    if num_already_known > 0 {
+        debug!(
+            count = num_already_known,
+            "Some payload attestations already known"
+        );
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(warp_utils::reject::indexed_bad_request(
+            "error processing payload attestations".to_string(),
+            failures,
+        ))
+    }
 }
 
 fn publish_payload_attestation_messages<T: BeaconChainTypes>(

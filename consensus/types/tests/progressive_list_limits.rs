@@ -61,7 +61,27 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
-    let envelope = ExecutionPayloadEnvelope::<E>::empty();
+    // The lists of a Pq body hold the Pq operations, with the limits of the Gloas lists but
+    // for the attester slashings and the attestations.
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let block = BeaconBlockPq::<E>::empty(&spec);
+    check!(block, body.proposer_slashings, E::MaxProposerSlashings);
+    check!(block, body.attester_slashings, E::MaxAttesterSlashingsPq);
+    check!(block, body.attestations, E::MaxAttestationsPq);
+    check!(
+        block,
+        body.signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments,
+        E::MaxBlobCommitmentsPerBlock
+    );
+    check!(
+        block,
+        body.parent_execution_requests.withdrawals,
+        E::MaxWithdrawalRequestsPerPayload
+    );
+
+    let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
         envelope,
@@ -85,6 +105,62 @@ fn check_limits<E: EthSpec>() {
     );
 
     // Gloas deliberately removed the Electra deposit-request limit.
+    let mut envelope = envelope;
+    envelope.execution_requests.deposits = ProgressiveVariableList::new(vec![
+        test_arbitrary_instance(); E::max_deposit_requests_per_payload() + 1
+    ])
+    .unwrap();
+    assert!(round_trip(&envelope).is_ok());
+
+    let envelope = ExecutionPayloadEnvelopePq::<E>::empty();
+    check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
+    check!(
+        envelope,
+        execution_requests.withdrawals,
+        E::MaxWithdrawalRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.consolidations,
+        E::MaxConsolidationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_deposits,
+        E::MaxBuilderDepositRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_exits,
+        E::MaxBuilderExitRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.validator_pq_registrations,
+        E::MaxValidatorPqRegistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_pq_registrations,
+        E::MaxBuilderPqRegistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.validator_preregistrations,
+        E::MaxValidatorPreregistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.builder_preregistrations,
+        E::MaxBuilderPreregistrationRequestsPerPayload
+    );
+    check!(
+        envelope,
+        execution_requests.voluntary_exits,
+        E::MaxVoluntaryExitRequestsPerPayload
+    );
+
+    // As in Gloas, deposit requests have no limit.
     let mut envelope = envelope;
     envelope.execution_requests.deposits = ProgressiveVariableList::new(vec![
         test_arbitrary_instance(); E::max_deposit_requests_per_payload() + 1
@@ -146,6 +222,29 @@ fn progressive_block_body_errors_propagate() {
         ));
         assert!(block.body().deposits().is_empty());
     }
+}
+
+/// A Pq body has no deposits or voluntary exits, and its proposer slashings are of XMSS-signed
+/// headers: the mutators of the lists of the earlier forks return an error for it.
+#[test]
+fn pq_block_body_has_no_bls_operation_lists() {
+    type E = Spec;
+    let spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    let mut block = BeaconBlock::<E>::empty(&spec);
+    let mut body = block.body_mut();
+
+    for result in [
+        body.set_deposits_from_iter(vec![]),
+        body.deposits_push(test_arbitrary_instance()),
+        body.proposer_slashings_push(test_arbitrary_instance()),
+        body.voluntary_exits_push(test_arbitrary_instance()),
+    ] {
+        assert_eq!(result, Err(BeaconStateError::IncorrectStateVariant));
+    }
+    assert!(body.voluntary_exits_mut().is_empty());
+
+    assert!(block.body().deposits().is_empty());
+    assert_eq!(block.body().proposer_slashings_len(), 0);
 }
 
 #[test]

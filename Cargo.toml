@@ -63,6 +63,7 @@ members = [
     "crypto/eth2_keystore",
     "crypto/eth2_wallet",
     "crypto/kzg",
+    "crypto/xmss",
     "database_manager",
     "lcli",
     "lighthouse",
@@ -174,7 +175,9 @@ initialized_validators = { path = "validator_client/initialized_validators" }
 int_to_bytes = { path = "consensus/int_to_bytes" }
 itertools = "0.14"
 kzg = { path = "crypto/kzg" }
-libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
+# leanXMSS, at the revision of the leanVM bindings-v0.24.0-beta.1 release tag.
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
+libp2p ={ git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
 lighthouse_validator_store = { path = "validator_client/lighthouse_validator_store" }
@@ -231,6 +234,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_repr = "0.1"
 sha2 = "0.10"
+sha3 = "0.11"
 signing_method = { path = "validator_client/signing_method" }
 slasher = { path = "slasher", default-features = false }
 slashing_protection = { path = "validator_client/slashing_protection" }
@@ -279,10 +283,26 @@ warp_utils = { path = "common/warp_utils" }
 webpki-roots = "1"
 workspace_members = { path = "common/workspace_members" }
 xdelta3 = { git = "https://github.com/sigp/xdelta3-rs", rev = "fe3906605c87b6c0515bd7c8fc671f47875e3ccc" }
+xmss = { path = "crypto/xmss" }
 yaml_serde = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14"
+
+# leanXMSS is hash chains and Merkle trees: unoptimized, generating one key takes minutes
+# instead of about a second, which makes debug builds and tests using real keys unusable.
+[profile.dev.package.keccak256]
+opt-level = 3
+
+[profile.dev.package.lean_xmss]
+opt-level = 3
+
+# The VRF tree of a validator is a Merkle tree of SHAKE256 hashes, with the same need.
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
 
 [profile.maxperf]
 inherits = "release"

@@ -259,6 +259,7 @@ fn build_chain_inner(
         effective_balances: vec![BALANCE; num_validators],
         slashed: vec![false; num_validators],
         effective_balance_increment: E::default_spec().effective_balance_increment,
+        counts_core_only: false,
     };
 
     // `new` builds head assignments/balances from the state; the bench overwrites balances and
@@ -287,6 +288,7 @@ fn build_chain_inner(
     let mut fcr = FastConfirmationRule::new(
         finalized_checkpoint.root,
         &seed_state,
+        None,
         finalized_checkpoint,
         &seed_state,
         None,

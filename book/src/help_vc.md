@@ -76,6 +76,11 @@ Options:
           Path to file containing the HTTP API token for validator client
           authentication. If not specified, defaults to
           {validators-dir}/api-token.txt.
+      --interop-pq-vrf-tree-depth <DEPTH>
+          The depth of the populated part of the VRF trees of the interop
+          post-quantum keys: a validator can propose in the first 2^DEPTH slots.
+          It must be the depth that the genesis state was built with. [default:
+          14]
       --log-format <FORMAT>
           Specifies the log format used when emitting logs to the terminal.
           [possible values: JSON]
@@ -158,6 +163,16 @@ Options:
       --web3-signer-max-idle-connections <COUNT>
           Maximum number of idle connections to maintain per web3signer host.
           Default is unlimited.
+      --xmss-leaf-counter-start <LEAF>
+          Start the leaf counter of every XMSS key of this client at no less
+          than LEAF. An XMSS key must never sign two messages at one leaf, and
+          the slashing protection database is the only record of the leaves that
+          a key has signed at. A client that starts after the Pq fork has begun
+          does not sign with a key that its database has no record of, unless
+          this flag states where the counter of the key starts: LEAF must be
+          above every leaf that the keys of this client have signed at. Use 1
+          only for keys that have never signed. A counter that is above LEAF is
+          left as it is.
 
 Flags:
       --beacon-nodes-sync-tolerances <SYNC_TOLERANCES>
@@ -268,6 +283,12 @@ Flags:
           database will have been initialized when you imported your validator
           keys. If you misplace your database and then run with this flag you
           risk being slashed.
+      --insecure-interop-pq-signers
+          INSECURE, for interop testing only. From the Pq fork on, every
+          validator with a local BLS keystore signs with the post-quantum keys
+          of an interop validator, which are derived from its BLS secret key.
+          These are the keys that an interop genesis state registers for the
+          validator (see `lcli pq-testnet`).
       --log-color [<log-color>]
           Enables/Disables colors for logs in terminal. If not specified, colors
           are enabled only when stdout is a terminal. [possible values: true,

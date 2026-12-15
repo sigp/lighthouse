@@ -27,7 +27,9 @@ ethereum_hashing = { workspace = true }
 ethereum_ssz = { workspace = true }
 execution_layer = { workspace = true }
 fixed_bytes = { workspace = true }
+genesis = { workspace = true }
 hex = { workspace = true }
+kzg = { workspace = true }
 lighthouse_network = { workspace = true }
 lighthouse_version = { workspace = true }
 log = { workspace = true }
@@ -42,5 +44,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tree_hash = { workspace = true }
 types = { workspace = true }
-validator_dir = { workspace = true }
+validator_dir = { workspace = true, features = ["insecure_keys"] }
 yaml_serde = { workspace = true }

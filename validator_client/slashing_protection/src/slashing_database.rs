@@ -9,11 +9,13 @@ use eip_3076::{
 use filesystem::restrict_file_permissions;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::HashSet;
 use std::fs::File;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 use tracing::instrument;
-use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot};
+use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot, XmssPublicKey};
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 
@@ -151,6 +153,36 @@ impl SlashingDatabase {
                 params![],
             )?;
         }
+
+        // Add the table of the leaves that XMSS keys have signed at, if it does not already
+        // exist. A leaf belongs to its key, so a row is found by the key and the leaf alone.
+        // `validator_id` is the validator that the key signed for. The table is the leaf
+        // counter of each key: its next leaf is the one after the last row of the key.
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS signed_leaves (
+                xmss_public_key BLOB NOT NULL CHECK(length(xmss_public_key) = 40),
+                leaf_index INTEGER NOT NULL,
+                signing_root BLOB NOT NULL CHECK(length(signing_root) = 32),
+                validator_id INTEGER NOT NULL REFERENCES validators(id),
+                PRIMARY KEY (xmss_public_key, leaf_index)
+            )",
+            params![],
+        )?;
+        // The leaf of a message that a key signed before is found by its signing root.
+        txn.execute(
+            "CREATE INDEX IF NOT EXISTS signed_leaves_signing_root
+             ON signed_leaves (xmss_public_key, signing_root)",
+            params![],
+        )?;
+        // The XMSS keys whose leaf counter was started, each with the first leaf that its
+        // counter may hand out. See `Self::start_xmss_leaf_counter`.
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS xmss_leaf_counters (
+                xmss_public_key BLOB PRIMARY KEY CHECK(length(xmss_public_key) = 40),
+                first_leaf INTEGER NOT NULL
+            )",
+            params![],
+        )?;
 
         Ok(())
     }
@@ -334,6 +366,132 @@ impl SlashingDatabase {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// Start the leaf counter of the XMSS key `xmss_public_key`: from now on the key may sign,
+    /// at leaves from `first_leaf` on. If the counter was started before, it is raised to
+    /// `first_leaf` and never lowered.
+    ///
+    /// This database cannot know which leaves a key signed at before it had a record of the
+    /// key, so the caller states it: `first_leaf` must be above every leaf that the key has
+    /// signed at. A key that has never signed starts at its first leaf. Without a counter,
+    /// [`Self::next_xmss_leaf`] hands out no leaf: a database that was lost and created again
+    /// does not start the keys it once knew from their first leaf by itself.
+    pub fn start_xmss_leaf_counter(
+        &self,
+        txn: &Transaction,
+        xmss_public_key: &XmssPublicKey,
+        first_leaf: u32,
+    ) -> Result<(), NotSafe> {
+        txn.execute(
+            "INSERT INTO xmss_leaf_counters (xmss_public_key, first_leaf) VALUES (?1, ?2)
+             ON CONFLICT (xmss_public_key)
+             DO UPDATE SET first_leaf = MAX(first_leaf, excluded.first_leaf)",
+            params![xmss_public_key.as_bytes().as_slice(), first_leaf],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the XMSS key `xmss_public_key` has a leaf counter: it was started with
+    /// [`Self::start_xmss_leaf_counter`], or the key has signed, as recorded by a database
+    /// from before counters were started.
+    pub fn has_xmss_leaf_counter(
+        &self,
+        txn: &Transaction,
+        xmss_public_key: &XmssPublicKey,
+    ) -> Result<bool, NotSafe> {
+        let xmss_public_key = xmss_public_key.as_bytes().as_slice();
+        Ok(txn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM xmss_leaf_counters WHERE xmss_public_key = ?1)
+                 OR EXISTS(SELECT 1 FROM signed_leaves WHERE xmss_public_key = ?1)",
+            params![xmss_public_key],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The leaf at which the XMSS key `xmss_public_key` signs `signing_root` for the validator
+    /// `validator_pubkey`: the leaf counter of the key (the spec's `get_next_xmss_leaf_index`).
+    ///
+    /// An XMSS key must never sign two different messages at one leaf, so:
+    ///
+    /// - A message that the key has not signed takes the next leaf of the key, which is recorded
+    ///   with the message: the leaf after the last one recorded for the key, and not before the
+    ///   first of `leaves`.
+    /// - A message that the key already signed keeps its leaf, as after a signature that was
+    ///   never released. Signing it again gives the same signature and uses no leaf.
+    /// - `Err(NotSafe::XmssLeavesExhausted)`: every leaf up to the last of `leaves` is used. The
+    ///   key signs nothing new any more.
+    /// - `Err(NotSafe::XmssLeafCounterNotStarted)`: the key has no leaf counter, see
+    ///   [`Self::start_xmss_leaf_counter`]. Nothing is recorded.
+    ///
+    /// `leaves` are the leaves that the counter may hand out, which must be leaves of the key.
+    /// The counter hands out none before the leaf that it was started at.
+    ///
+    /// The caller must commit `txn` before it signs, so that no signature exists for a leaf that
+    /// is not recorded. A leaf that is recorded stays with its message even if the signature is
+    /// never made.
+    ///
+    /// The counter is that of the key, whichever validator the key signed for. Records are
+    /// never pruned: a database that loses them, or an older copy of it, hands out leaves that
+    /// the key already signed at. The interchange format cannot represent them, see
+    /// `Self::export_interchange_info_in_txn`.
+    pub fn next_xmss_leaf(
+        &self,
+        txn: &Transaction,
+        validator_pubkey: &PublicKeyBytes,
+        xmss_public_key: &XmssPublicKey,
+        leaves: RangeInclusive<u32>,
+        signing_root: Hash256,
+    ) -> Result<u32, NotSafe> {
+        let validator_id = self.get_validator_id_in_txn(txn, validator_pubkey)?;
+        let xmss_public_key = xmss_public_key.as_bytes().as_slice();
+        let signing_root = signing_root.as_slice();
+
+        let signed_at = txn.query_row(
+            "SELECT MIN(leaf_index) FROM signed_leaves
+             WHERE xmss_public_key = ?1 AND signing_root = ?2",
+            params![xmss_public_key, signing_root],
+            |row| row.get::<_, Option<u32>>(0),
+        )?;
+        if let Some(leaf_index) = signed_at {
+            return Ok(leaf_index);
+        }
+
+        let last_used = txn.query_row(
+            "SELECT MAX(leaf_index) FROM signed_leaves WHERE xmss_public_key = ?1",
+            params![xmss_public_key],
+            |row| row.get::<_, Option<u32>>(0),
+        )?;
+        let started_at = txn
+            .query_row(
+                "SELECT first_leaf FROM xmss_leaf_counters WHERE xmss_public_key = ?1",
+                params![xmss_public_key],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()?;
+        if started_at.is_none() && last_used.is_none() {
+            return Err(NotSafe::XmssLeafCounterNotStarted);
+        }
+        let (first_leaf, last_leaf) = leaves.into_inner();
+        let first_leaf = first_leaf.max(started_at.unwrap_or(first_leaf));
+        let exhausted = NotSafe::XmssLeavesExhausted { last_leaf };
+        let leaf_index = match last_used {
+            Some(last_used) => last_used
+                .checked_add(1)
+                .ok_or_else(|| exhausted.clone())?
+                .max(first_leaf),
+            None => first_leaf,
+        };
+        if leaf_index > last_leaf {
+            return Err(exhausted);
+        }
+
+        txn.execute(
+            "INSERT INTO signed_leaves (xmss_public_key, leaf_index, signing_root, validator_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![xmss_public_key, leaf_index, signing_root, validator_id],
+        )?;
+        Ok(leaf_index)
     }
 
     /// Check a block proposal from `validator_pubkey` for slash safety.
@@ -939,6 +1097,12 @@ impl SlashingDatabase {
         self.export_interchange_info_in_txn(genesis_validators_root, selected_pubkeys, txn)
     }
 
+    /// Export the signed blocks and attestations of `selected_pubkeys`, or of every registered
+    /// validator.
+    ///
+    /// Returns `InterchangeError::XmssLeavesNotRepresentable` for a validator that an XMSS key
+    /// has signed for. The interchange format has no record of XMSS leaves, so a signer that
+    /// imported the export could sign again at the leaves this one used.
     pub fn export_interchange_info_in_txn(
         &self,
         genesis_validators_root: Hash256,
@@ -958,9 +1122,17 @@ impl SlashingDatabase {
             self.list_all_registered_validators(txn)?
         };
 
+        let validators_with_xmss_leaves = txn
+            .prepare("SELECT DISTINCT validator_id FROM signed_leaves")?
+            .query_and_then(params![], |row| row.get::<_, i64>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+
         let data = to_export
             .into_iter()
             .map(|(validator_id, pubkey)| {
+                if validators_with_xmss_leaves.contains(&validator_id) {
+                    return Err(InterchangeError::XmssLeavesNotRepresentable(pubkey));
+                }
                 let signed_blocks =
                     self.export_interchange_blocks_for_validator(validator_id, txn)?;
                 let signed_attestations =
@@ -1268,6 +1440,9 @@ impl InterchangeImportOutcome {
 #[derive(Debug)]
 pub enum InterchangeError {
     UnsupportedVersion(u64),
+    /// The validator has signed with an XMSS key. The interchange format cannot represent the
+    /// leaves that the key signed at.
+    XmssLeavesNotRepresentable(PublicKeyBytes),
     GenesisValidatorsMismatch {
         interchange_file: Hash256,
         client: Hash256,
@@ -1365,6 +1540,58 @@ mod tests {
         drop(db1);
         let db2 = SlashingDatabase::open(&file).unwrap();
         check(&db2);
+    }
+
+    // A database from before the `signed_leaves` table existed gets the table when it is opened.
+    #[test]
+    fn signed_leaves_table_is_added_on_open() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("db.sqlite");
+        let table_exists = |db: &SlashingDatabase| -> bool {
+            db.conn_pool
+                .get()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = 'signed_leaves'
+                    )",
+                    params![],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        let db = SlashingDatabase::create(&file).unwrap();
+        assert!(table_exists(&db));
+        db.conn_pool
+            .get()
+            .unwrap()
+            .execute("DROP TABLE signed_leaves", params![])
+            .unwrap();
+        assert!(!table_exists(&db));
+        drop(db);
+
+        let db = SlashingDatabase::open(&file).unwrap();
+        assert!(table_exists(&db));
+
+        let validator = PublicKeyBytes::empty();
+        let xmss_key = XmssPublicKey::from([1; 40]);
+        db.register_validator(validator).unwrap();
+        let next_leaf = |db: &SlashingDatabase, signing_root| {
+            db.with_transaction(|txn| {
+                db.next_xmss_leaf(txn, &validator, &xmss_key, 1..=u32::MAX, signing_root)
+            })
+        };
+        db.with_transaction(|txn| db.start_xmss_leaf_counter(txn, &xmss_key, 1))
+            .unwrap();
+        assert_eq!(next_leaf(&db, Hash256::ZERO), Ok(1));
+
+        // Opening again keeps the table and its records.
+        drop(db);
+        let db = SlashingDatabase::open(&file).unwrap();
+        assert_eq!(next_leaf(&db, Hash256::ZERO), Ok(1));
+        assert_eq!(next_leaf(&db, Hash256::repeat_byte(1)), Ok(2));
     }
 
     #[test]

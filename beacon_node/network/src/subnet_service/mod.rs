@@ -121,12 +121,23 @@ impl<T: BeaconChainTypes> SubnetService<T> {
             info!("Subscribing to all subnets");
         }
 
+        // [Modified in Pq] The attestation subnets are those of the fork: from Pq on there is
+        // one, `beacon_attestation_0`, which every node subscribes to and sets bit 0 of
+        // `attnets` for. The subscriptions are those of the fork at the time the service is
+        // made: a fork that changes the subnets while the node runs is not followed.
+        let fork_name = beacon_chain
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(beacon_chain.slot_clock.now().unwrap_or_default());
+
         // Build the list of known permanent subscriptions, so that we know not to subscribe or
         // discover them.
         let mut permanent_attestation_subscriptions = HashSet::default();
         if config.subscribe_all_subnets {
             // We are subscribed to all subnets, set all the bits to true.
-            for index in 0..beacon_chain.spec.attestation_subnet_count {
+            for index in 0..beacon_chain
+                .spec
+                .attestation_subnet_count_at_fork(fork_name)
+            {
                 permanent_attestation_subscriptions
                     .insert(Subnet::Attestation(SubnetId::from(index)));
             }
@@ -134,7 +145,7 @@ impl<T: BeaconChainTypes> SubnetService<T> {
             // Not subscribed to all subnets, so just calculate the required subnets from the node
             // id.
             for subnet_id in
-                SubnetId::compute_attestation_subnets(node_id.raw(), &beacon_chain.spec)
+                SubnetId::compute_attestation_subnets(node_id.raw(), fork_name, &beacon_chain.spec)
             {
                 permanent_attestation_subscriptions.insert(Subnet::Attestation(subnet_id));
             }
@@ -231,6 +242,18 @@ impl<T: BeaconChainTypes> SubnetService<T> {
                 Subscription::Attestation(subscription) => {
                     metrics::inc_counter(&metrics::SUBNET_SUBSCRIPTION_REQUESTS);
 
+                    // [Modified in Pq] There is one attestation subnet, which every node is
+                    // subscribed to for as long as it runs, and there are no aggregators: a
+                    // subscription for a duty changes nothing.
+                    if self
+                        .beacon_chain
+                        .spec
+                        .fork_name_at_slot::<T::EthSpec>(subscription.slot)
+                        .pq_enabled()
+                    {
+                        continue;
+                    }
+
                     // Compute the subnet that is associated with this subscription
                     let subnet = match SubnetId::compute_subnet::<T::EthSpec>(
                         subscription.slot,
@@ -276,6 +299,12 @@ impl<T: BeaconChainTypes> SubnetService<T> {
                 }
                 Subscription::SyncCommittee(subscription) => {
                     metrics::inc_counter(&metrics::SYNC_COMMITTEE_SUBSCRIPTION_REQUESTS);
+
+                    // [Modified in Pq] Sync committees are removed: a node subscribes to no
+                    // sync committee subnet and sets no bit of `syncnets`.
+                    if self.current_fork_is_pq() {
+                        continue;
+                    }
                     // NOTE: We assume all subscriptions have been verified before reaching this service
 
                     // Registers the validator with the subnet service.
@@ -371,6 +400,16 @@ impl<T: BeaconChainTypes> SubnetService<T> {
     }
 
     /* Internal private functions */
+
+    /// Whether the Pq fork is active at the current slot.
+    fn current_fork_is_pq(&self) -> bool {
+        self.beacon_chain.slot_clock.now().is_some_and(|slot| {
+            self.beacon_chain
+                .spec
+                .fork_name_at_slot::<T::EthSpec>(slot)
+                .pq_enabled()
+        })
+    }
 
     /// Adds an event to the event queue and notifies that this service is ready to be polled
     /// again.
@@ -538,7 +577,8 @@ impl<T: BeaconChainTypes> SubnetService<T> {
         subnet: Subnet,
         end_slot: Slot,
     ) -> Result<(), &'static str> {
-        if self.subscribe_all_subnets {
+        if self.subscribe_all_subnets || self.permanent_attestation_subscriptions.contains(&subnet)
+        {
             // Case not handled by this service.
             return Ok(());
         }
@@ -589,6 +629,10 @@ impl<T: BeaconChainTypes> SubnetService<T> {
 
     // Unsubscribes from a subnet that was removed.
     fn handle_removed_subnet(&mut self, subnet: Subnet) {
+        // A subnet that became a permanent subscription stays subscribed.
+        if self.permanent_attestation_subscriptions.contains(&subnet) {
+            return;
+        }
         if !self.subscriptions.contains_key(&subnet) {
             // Subscription no longer exists as short lived subnet
             debug!(?subnet, "Unsubscribing from subnet");

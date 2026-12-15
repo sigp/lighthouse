@@ -10,11 +10,11 @@ use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsRef,
+    ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsPq, ExecutionRequestsRef,
 };
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq),
     variant_attributes(derive(Clone, Debug, PartialEq),),
     map_into(ExecutionPayload),
     map_ref_into(ExecutionPayloadRef),
@@ -42,13 +42,14 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
     pub execution_payload: &'block ExecutionPayloadElectra<E>,
     #[superstruct(only(Fulu), partial_getter(rename = "execution_payload_fulu"))]
     pub execution_payload: &'block ExecutionPayloadFulu<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "execution_payload_gloas"))]
+    /// The payload of a payload envelope. The envelopes of Pq hold the Gloas payload type too.
+    #[superstruct(only(Gloas, Pq), partial_getter(rename = "execution_payload_gloas"))]
     pub execution_payload: &'block ExecutionPayloadGloas<E>,
     #[superstruct(only(Heze), partial_getter(rename = "execution_payload_heze"))]
     pub execution_payload: &'block ExecutionPayloadHeze<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     pub versioned_hashes: Vec<VersionedHash>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Pq))]
     pub parent_beacon_block_root: Hash256,
     #[superstruct(
         only(Electra, Fulu),
@@ -57,6 +58,8 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
     pub execution_requests: &'block ExecutionRequestsElectra<E>,
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: &'block ExecutionRequestsGloas<E>,
+    #[superstruct(only(Pq), partial_getter(rename = "execution_requests_pq"))]
+    pub execution_requests: &'block ExecutionRequestsPq<E>,
 }
 
 impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
@@ -81,6 +84,7 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Fulu(request) => ExecutionPayloadRef::Fulu(request.execution_payload),
             Self::Gloas(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
             Self::Heze(request) => ExecutionPayloadRef::Heze(request.execution_payload),
+            Self::Pq(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
         }
     }
 
@@ -109,6 +113,7 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Fulu(r) => Some(ExecutionRequestsRef::Electra(r.execution_requests)),
             Self::Gloas(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
             Self::Heze(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
+            Self::Pq(r) => Some(ExecutionRequestsRef::Pq(r.execution_requests)),
         }
     }
 
@@ -212,6 +217,7 @@ impl<'a, E: EthSpec> TryFrom<BeaconBlockRef<'a, E>> for NewPayloadRequest<'a, E>
             })),
             BeaconBlockRef::Gloas(_) => Err(Self::Error::IncorrectStateVariant),
             BeaconBlockRef::Heze(_) => Err(Self::Error::IncorrectStateVariant),
+            BeaconBlockRef::Pq(_) => Err(Self::Error::IncorrectStateVariant),
         }
     }
 }
@@ -235,6 +241,7 @@ impl<'a, E: EthSpec> TryFrom<ExecutionPayloadRef<'a, E>> for NewPayloadRequest<'
             //TODO(EIP7732): Probably time to just get rid of this
             ExecutionPayloadRef::Gloas(_) => Err(Self::Error::IncorrectStateVariant),
             ExecutionPayloadRef::Heze(_) => Err(Self::Error::IncorrectStateVariant),
+            ExecutionPayloadRef::Pq(_) => Err(Self::Error::IncorrectStateVariant),
         }
     }
 }

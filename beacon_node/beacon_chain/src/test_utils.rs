@@ -30,7 +30,7 @@ use bls::{
 use eth2::types::{GraffitiPolicy, SignedBlockContentsTuple};
 use execution_layer::test_utils::generate_genesis_header;
 use execution_layer::{
-    ExecutionLayer, NewPayloadRequest, NewPayloadRequestGloas,
+    ExecutionLayer, NewPayloadRequest, NewPayloadRequestGloas, NewPayloadRequestPq,
     auth::JwtKey,
     test_utils::{DEFAULT_JWT_SECRET, ExecutionBlockGenerator, MockBuilder, MockExecutionLayer},
 };
@@ -38,6 +38,7 @@ use fixed_bytes::FixedBytesExtended;
 use fork_choice::PayloadVerificationStatus;
 use futures::channel::mpsc::{Receiver, TryRecvError};
 pub use genesis::{DEFAULT_ETH1_BLOCK_HASH, InteropGenesisBuilder};
+use genesis::{INTEROP_VRF_TREE_DEPTH, PqKeys, interop_pq_keys};
 use int_to_bytes::int_to_bytes32;
 use kzg::Kzg;
 use kzg::trusted_setup::get_trusted_setup;
@@ -64,7 +65,7 @@ use state_processing::per_block_processing::{
 };
 use state_processing::state_advance::complete_state_advance;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -773,6 +774,7 @@ where
             mock_execution_layer: self.mock_execution_layer,
             mock_builder: None,
             rng: make_rng(),
+            xmss_leaf_counters: Mutex::default(),
         }
     }
 }
@@ -805,6 +807,10 @@ pub fn mock_execution_layer_from_parts<E: EthSpec>(
         HARNESS_GENESIS_TIME
             + (spec.get_slot_duration().as_secs()) * E::slots_per_epoch() * epoch.as_u64()
     });
+    let pq_time = spec.pq_fork_epoch.map(|epoch| {
+        HARNESS_GENESIS_TIME
+            + (spec.get_slot_duration().as_secs()) * E::slots_per_epoch() * epoch.as_u64()
+    });
 
     let kzg = get_kzg(&spec);
 
@@ -816,6 +822,7 @@ pub fn mock_execution_layer_from_parts<E: EthSpec>(
         osaka_time,
         amsterdam_time,
         heze_time,
+        pq_time,
         Some(JwtKey::from_slice(&DEFAULT_JWT_SECRET).unwrap()),
         spec,
         Some(kzg),
@@ -844,6 +851,18 @@ pub struct BeaconChainHarness<T: BeaconChainTypes> {
     pub mock_builder: Option<Arc<MockBuilder<T::EthSpec>>>,
 
     pub rng: Mutex<StdRng>,
+
+    /// The leaf counters of the XMSS keys of the validators, see [`Self::sign_xmss`].
+    xmss_leaf_counters: Mutex<XmssLeafCounters>,
+}
+
+/// The leaves at which the XMSS keys of the validators of a harness have signed.
+#[derive(Default)]
+struct XmssLeafCounters {
+    /// The last leaf that the key of each validator signed at.
+    last_leaf: HashMap<usize, u32>,
+    /// The leaf of each message that the key of a validator signed.
+    leaf_of_message: HashMap<(usize, Hash256), u32>,
 }
 
 pub type CommitteeSingleAttestations = Vec<(SingleAttestation, SubnetId)>;
@@ -868,6 +887,11 @@ pub type HarnessSyncContributions<E> = Vec<(
     Vec<(SyncCommitteeMessage, usize)>,
     Option<SignedContributionAndProof<E>>,
 )>;
+
+/// For the helpers that sign a block with the BLS key of its proposer. A Pq block carries an
+/// XMSS signature: it is produced by `make_block_with_envelope` and signed by
+/// `sign_beacon_block`.
+const BLS_KEYS_SIGN_NO_PQ_BLOCK: &str = "a BLS key signs no Pq block";
 
 fn pack_payload_attestation_vote(
     available_ptc_validators: &[(usize, usize, usize)],
@@ -1193,18 +1217,20 @@ where
                 Box::pin(self.make_block_with_envelope(state, slot)).await;
             let (signed_block, _blobs) = block_contents;
             let signed_blinded = signed_block.clone_as_blinded();
-            let (mut blinded_block, _signature) = signed_blinded.deconstruct();
+            let mut blinded_block = signed_blinded.into_message();
             block_modifier(&mut blinded_block);
             let proposer_index = pending_state
                 .get_beacon_proposer_index(slot, &self.spec)
                 .unwrap();
             // Re-sign after modification.
-            let signed_blinded = blinded_block.sign(
-                &self.validator_keypairs[proposer_index].sk,
-                &pending_state.fork(),
-                pending_state.genesis_validators_root(),
-                &self.spec,
-            );
+            let signed_blinded = blinded_block
+                .sign(
+                    &self.validator_keypairs[proposer_index].sk,
+                    &pending_state.fork(),
+                    pending_state.genesis_validators_root(),
+                    &self.spec,
+                )
+                .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK);
             return (signed_blinded, pending_state);
         }
 
@@ -1248,12 +1274,14 @@ where
         let mut block = block_response.block;
         block_modifier(&mut block);
 
-        let signed_block = block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &block_response.state.fork(),
-            block_response.state.genesis_validators_root(),
-            &self.spec,
-        );
+        let signed_block = block
+            .sign(
+                &self.validator_keypairs[proposer_index].sk,
+                &block_response.state.fork(),
+                block_response.state.genesis_validators_root(),
+                &self.spec,
+            )
+            .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK);
 
         (signed_block, block_response.state)
     }
@@ -1308,12 +1336,17 @@ where
             panic!("Should always be a full payload response");
         };
 
-        let signed_block = Arc::new(block_response.block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &block_response.state.fork(),
-            block_response.state.genesis_validators_root(),
-            &self.spec,
-        ));
+        let signed_block = Arc::new(
+            block_response
+                .block
+                .sign(
+                    &self.validator_keypairs[proposer_index].sk,
+                    &block_response.state.fork(),
+                    block_response.state.genesis_validators_root(),
+                    &self.spec,
+                )
+                .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK),
+        );
 
         let block_contents: SignedBlockContentsTuple<E> =
             if signed_block.fork_name_unchecked().deneb_enabled() {
@@ -1433,7 +1466,7 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let envelope = ExecutionPayloadEnvelope {
+        let envelope = ExecutionPayloadEnvelopeGloas {
             payload,
             execution_requests: ExecutionRequestsGloas::default(),
             builder_index: bid.builder_index,
@@ -1458,10 +1491,10 @@ where
             post_state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
-        SignedExecutionPayloadEnvelope {
+        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
             message: envelope,
             signature,
-        }
+        })
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1577,7 +1610,7 @@ where
         let graffiti = Graffiti::from(self.rng.lock().random::<[u8; 32]>());
         let graffiti_settings =
             GraffitiSettings::new(Some(graffiti), Some(GraffitiPolicy::PreserveUserGraffiti));
-        let randao_reveal = self.sign_randao_reveal(&state, proposer_index, slot);
+        let randao_reveal = self.randao_reveal(&state, proposer_index, slot);
 
         let parent_root = *state
             .get_block_root(state.slot() - 1)
@@ -1615,34 +1648,43 @@ where
             )
             .await?;
 
-        let signed_block = Arc::new(block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &post_block_state.fork(),
-            post_block_state.genesis_validators_root(),
-            &self.spec,
-        ));
+        let signed_block = Arc::new(self.sign_beacon_block(block, &post_block_state));
 
         // Retrieve the cached envelope produced during block production and sign it.
-        let signed_envelope = self
-            .chain
-            .pending_payload_envelopes
-            .write()
-            .remove(signed_block.canonical_root())
-            .map(|envelope| {
-                let epoch = slot.epoch(E::slots_per_epoch());
-                let domain = self.spec.get_domain(
-                    epoch,
-                    Domain::BeaconBuilder,
-                    &post_block_state.fork(),
-                    post_block_state.genesis_validators_root(),
-                );
-                let message = envelope.signing_root(domain);
-                let signature = self.validator_keypairs[proposer_index].sk.sign(message);
-                SignedExecutionPayloadEnvelope {
-                    message: Arc::unwrap_or_clone(envelope),
-                    signature,
-                }
-            });
+        let signed_envelope =
+            self.chain
+                .pending_payload_envelopes
+                .write()
+                .remove(signed_block.canonical_root())
+                .map(|envelope| {
+                    let epoch = slot.epoch(E::slots_per_epoch());
+                    let domain = self.spec.get_domain(
+                        epoch,
+                        Domain::BeaconBuilder,
+                        &post_block_state.fork(),
+                        post_block_state.genesis_validators_root(),
+                    );
+                    let signing_root = envelope.signing_root(domain);
+                    match Arc::unwrap_or_clone(envelope) {
+                        ExecutionPayloadEnvelope::Gloas(message) => {
+                            let signature = self.validator_keypairs[proposer_index]
+                                .sk
+                                .sign(signing_root);
+                            SignedExecutionPayloadEnvelope::Gloas(
+                                SignedExecutionPayloadEnvelopeGloas { message, signature },
+                            )
+                        }
+                        // The proposer signs the envelope of the payload it built itself with its
+                        // XMSS key.
+                        ExecutionPayloadEnvelope::Pq(message) => {
+                            let signature = self.sign_xmss(proposer_index, signing_root);
+                            SignedExecutionPayloadEnvelope::Pq(SignedExecutionPayloadEnvelopePq {
+                                message,
+                                signature,
+                            })
+                        }
+                    }
+                });
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
         Ok((block_contents, signed_envelope, post_block_state))
@@ -1709,12 +1751,17 @@ where
             panic!("Should always be a full payload response");
         };
 
-        let signed_block = Arc::new(block_response.block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &block_response.state.fork(),
-            block_response.state.genesis_validators_root(),
-            &self.spec,
-        ));
+        let signed_block = Arc::new(
+            block_response
+                .block
+                .sign(
+                    &self.validator_keypairs[proposer_index].sk,
+                    &block_response.state.fork(),
+                    block_response.state.genesis_validators_root(),
+                    &self.spec,
+                )
+                .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK),
+        );
 
         let block_contents: SignedBlockContentsTuple<E> =
             if signed_block.fork_name_unchecked().deneb_enabled() {
@@ -1766,19 +1813,99 @@ where
         })
     }
 
-    /// Sign a beacon block using the proposer's key.
+    /// The post-quantum keys of the validator at `validator_index`: its XMSS key and its VRF
+    /// tree, derived from its BLS key as the interop genesis state registers them. The keys
+    /// are expanded once in a process.
+    pub fn pq_keys(&self, validator_index: usize) -> Arc<PqKeys> {
+        interop_pq_keys(
+            std::slice::from_ref(&self.validator_keypairs[validator_index]),
+            INTEROP_VRF_TREE_DEPTH,
+        )
+        .expect("the interop keys have leaves")
+        .pop()
+        .expect("one keypair gives one set of keys")
+    }
+
+    /// The RANDAO reveal of the proposer at `proposer_index` for a block at `slot`: a BLS
+    /// signature of the epoch before Pq, its VRF proof for the slot from Pq on.
+    pub fn randao_reveal(
+        &self,
+        state: &BeaconState<E>,
+        proposer_index: usize,
+        slot: Slot,
+    ) -> RandaoReveal {
+        if self.spec.fork_name_at_slot::<E>(slot).pq_enabled() {
+            self.pq_keys(proposer_index)
+                .vrf
+                .proof(slot)
+                .expect("the VRF tree of the harness covers the slot")
+                .into()
+        } else {
+            self.sign_randao_reveal(state, proposer_index, slot).into()
+        }
+    }
+
+    /// The XMSS signature of `signing_root` by the validator at `validator_index`, at the next
+    /// unused leaf of its key.
+    ///
+    /// The harness keeps a leaf counter for each validator, as a validator client does: a new
+    /// message takes the leaf after the last one, from leaf 1 on (leaf 0 is that of the
+    /// registration of a key), and a message that was signed before is signed again at the leaf
+    /// it has. So two different messages of a validator, as a slashing needs them, are never
+    /// signed at one leaf.
+    ///
+    /// The counters are those of this harness. Another harness with the same validators signs
+    /// at the same leaves, which no verifier of the beacon chain notices.
+    pub fn sign_xmss(&self, validator_index: usize, signing_root: Hash256) -> XmssSignature {
+        let leaf_index = {
+            let mut counters = self.xmss_leaf_counters.lock();
+            let XmssLeafCounters {
+                last_leaf,
+                leaf_of_message,
+            } = &mut *counters;
+            *leaf_of_message
+                .entry((validator_index, signing_root))
+                .or_insert_with(|| {
+                    let last_leaf = last_leaf.entry(validator_index).or_insert(0);
+                    *last_leaf += 1;
+                    *last_leaf
+                })
+        };
+        xmss_sign(
+            &self.pq_keys(validator_index).xmss,
+            signing_root,
+            leaf_index,
+        )
+        .expect("the interop key of a validator has a leaf for the message")
+    }
+
+    /// Sign a beacon block using the proposer's key: its BLS key before Pq, its XMSS key from
+    /// Pq on.
     pub fn sign_beacon_block(
         &self,
         block: BeaconBlock<E>,
         state: &BeaconState<E>,
     ) -> SignedBeaconBlock<E> {
         let proposer_index = block.proposer_index() as usize;
-        block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &state.fork(),
-            state.genesis_validators_root(),
-            &self.spec,
-        )
+        if matches!(block, BeaconBlock::Pq(_)) {
+            let domain = self.spec.get_domain(
+                block.epoch(),
+                Domain::BeaconProposer,
+                &state.fork(),
+                state.genesis_validators_root(),
+            );
+            let signature = self.sign_xmss(proposer_index, block.signing_root(domain));
+            return SignedBeaconBlock::from_block_pq(block, signature)
+                .expect("a Pq block takes an XMSS signature");
+        }
+        block
+            .sign(
+                &self.validator_keypairs[proposer_index].sk,
+                &state.fork(),
+                state.genesis_validators_root(),
+                &self.spec,
+            )
+            .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK)
     }
 
     /// Build a Bellatrix block with the given execution payload, compute the
@@ -1815,7 +1942,7 @@ where
             state_root: Hash256::zero(),
             body: BeaconBlockBodyBellatrix {
                 randao_reveal,
-                eth1_data: state.eth1_data().clone(),
+                eth1_data: state.eth1_data().unwrap().clone(),
                 graffiti: Graffiti::default(),
                 proposer_slashings: VariableList::empty(),
                 attester_slashings: VariableList::empty(),
@@ -1828,12 +1955,15 @@ where
         });
 
         // Run per_block_processing on a clone to compute the post-state root.
-        let signed_tmp = block.clone().sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &state.fork(),
-            state.genesis_validators_root(),
-            &self.spec,
-        );
+        let signed_tmp = block
+            .clone()
+            .sign(
+                &self.validator_keypairs[proposer_index].sk,
+                &state.fork(),
+                state.genesis_validators_root(),
+                &self.spec,
+            )
+            .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK);
         let mut ctxt = ConsensusContext::new(slot).set_proposer_index(proposer_index as u64);
         let mut post_state = state.clone();
         per_block_processing(
@@ -1866,6 +1996,8 @@ where
         self.chain.recompute_head_at_current_slot().await;
     }
 
+    /// Returns `BeaconChainError::PqNotImplemented` for a slot of the Pq fork, where a single
+    /// attestation carries an XMSS signature: see `Self::make_single_attestations_pq`.
     #[allow(clippy::too_many_arguments)]
     pub fn produce_single_attestation_for_block(
         &self,
@@ -1877,6 +2009,12 @@ where
         aggregation_bit_index: usize,
         validator_index: usize,
     ) -> Result<SingleAttestation, BeaconChainError> {
+        if self.spec.fork_name_at_slot::<E>(slot).pq_enabled() {
+            return Err(BeaconChainError::PqNotImplemented(
+                "single attestation production in the test harness at the Pq fork".to_owned(),
+            ));
+        }
+
         let epoch = slot.epoch(E::slots_per_epoch());
 
         if state.slot() > slot {
@@ -1934,6 +2072,12 @@ where
                     .set(aggregation_bit_index, true)
                     .unwrap();
                 Attestation::Base(attn)
+            }
+            Attestation::Pq(mut attn) => {
+                attn.aggregation_bits
+                    .set(aggregation_bit_index, true)
+                    .unwrap();
+                Attestation::Pq(attn)
             }
         };
 
@@ -2263,7 +2407,7 @@ where
 
                         attestation.set_aggregation_bit(i, true).unwrap();
 
-                        *attestation.signature_mut() = {
+                        *attestation.signature_mut().unwrap() = {
                             let domain = self.spec.get_domain(
                                 attestation.data().target.epoch,
                                 Domain::BeaconAttester,
@@ -2551,7 +2695,8 @@ where
                             &fork,
                             state.genesis_validators_root(),
                             &self.spec,
-                        );
+                        )
+                        .unwrap();
 
                         Some(signed_aggregate)
                     } else {
@@ -2696,6 +2841,76 @@ where
         }
 
         (messages, attesters)
+    }
+
+    /// The vote `data` of the member of the payload timeliness committee at `validator_index`,
+    /// with its XMSS signature, as from Pq on.
+    pub fn make_payload_attestation_message_pq(
+        &self,
+        validator_index: usize,
+        data: PayloadAttestationData,
+    ) -> PayloadAttestationMessagePq {
+        let epoch = data.slot.epoch(E::slots_per_epoch());
+        let domain = self.spec.get_domain(
+            epoch,
+            Domain::PTCAttester,
+            &self.spec.fork_at_epoch(epoch),
+            self.chain.genesis_validators_root,
+        );
+        let signature = self.sign_xmss(validator_index, data.signing_root(domain));
+
+        PayloadAttestationMessagePq {
+            validator_index: validator_index as u64,
+            data,
+            signature,
+        }
+    }
+
+    /// The votes of the members of the payload timeliness committee of `slot` for the block
+    /// with root `beacon_block_root`, one for each member, as from Pq on. `state` is the state
+    /// of the block.
+    pub fn make_payload_attestation_messages_pq(
+        &self,
+        state: &BeaconState<E>,
+        beacon_block_root: Hash256,
+        slot: Slot,
+        payload_present: bool,
+        blob_data_available: bool,
+    ) -> Vec<PayloadAttestationMessagePq> {
+        let ptc = state
+            .get_ptc(slot, &self.spec)
+            .expect("should get payload timeliness committee");
+        // A validator can hold several positions of the committee, and casts one vote.
+        let members = ptc.0.iter().copied().collect::<BTreeSet<_>>();
+        let data = PayloadAttestationData {
+            beacon_block_root,
+            slot,
+            payload_present,
+            blob_data_available,
+        };
+
+        members
+            .into_par_iter()
+            .map(|validator_index| {
+                self.make_payload_attestation_message_pq(validator_index, data.clone())
+            })
+            .collect()
+    }
+
+    /// Verifies a vote of the payload timeliness committee of the Pq fork as if it was
+    /// received on gossip, and applies it to fork choice.
+    pub fn import_payload_attestation_message_pq(
+        &self,
+        message: PayloadAttestationMessagePq,
+    ) -> Result<(), PayloadAttestationImportError> {
+        let verified = self
+            .chain
+            .verify_payload_attestation_message_pq_for_gossip(message)
+            .map_err(PayloadAttestationImportError::Verification)?;
+
+        self.chain
+            .apply_payload_attestation_message_pq_to_fork_choice(&verified)
+            .map_err(|e| PayloadAttestationImportError::ForkChoice(Box::new(e)))
     }
 
     pub fn import_payload_attestation_message(
@@ -2897,7 +3112,10 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                attestation
+                    .signature_mut()
+                    .unwrap()
+                    .add_assign(&sk.sign(message));
             }
         }
 
@@ -3007,7 +3225,10 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                attestation
+                    .signature_mut()
+                    .unwrap()
+                    .add_assign(&sk.sign(message));
             }
         }
 
@@ -3105,6 +3326,94 @@ where
         }
     }
 
+    /// A proposer slashing of the Pq fork: `signed_header_1`, and a second header of the same
+    /// proposer for the same slot with another state root.
+    ///
+    /// `signed_header_1` is taken as it is, as the header of a block that the proposer signed.
+    /// The second header is another message, so it is signed at another leaf.
+    pub fn make_proposer_slashing_pq(
+        &self,
+        signed_header_1: SignedBeaconBlockHeaderPq,
+    ) -> ProposerSlashingPq {
+        let mut header_2 = signed_header_1.message.clone();
+        header_2.state_root = Hash256::repeat_byte(0x42);
+
+        let domain = self.spec.get_domain(
+            header_2.slot.epoch(E::slots_per_epoch()),
+            Domain::BeaconProposer,
+            &self.chain.canonical_head.cached_head().head_fork(),
+            self.chain.genesis_validators_root,
+        );
+        let signature = self.sign_xmss(
+            header_2.proposer_index as usize,
+            header_2.signing_root(domain),
+        );
+
+        ProposerSlashingPq {
+            signed_header_1,
+            signed_header_2: SignedBeaconBlockHeaderPq {
+                message: header_2,
+                signature,
+            },
+        }
+    }
+
+    /// An attester slashing of the Pq fork for a double vote with target `target_epoch`: two
+    /// attestations with different data, the first by `validator_indices_1` and the second by
+    /// `validator_indices_2`, each with one XMSS signature for each of its validators. The
+    /// validators in both sets are the ones that the slashing slashes. The two attestations
+    /// are different messages, so a validator in both sets signs them at two leaves.
+    pub fn make_attester_slashing_pq(
+        &self,
+        validator_indices_1: &[u64],
+        validator_indices_2: &[u64],
+        target_epoch: Epoch,
+    ) -> AttesterSlashingPq<E> {
+        let first_slot = target_epoch.start_slot(E::slots_per_epoch());
+        let data_1 = AttestationData {
+            slot: first_slot,
+            index: 0,
+            beacon_block_root: Hash256::repeat_byte(1),
+            source: Checkpoint {
+                epoch: Epoch::new(0),
+                root: Hash256::zero(),
+            },
+            target: Checkpoint {
+                epoch: target_epoch,
+                root: Hash256::repeat_byte(1),
+            },
+        };
+        let mut data_2 = data_1.clone();
+        data_2.beacon_block_root = Hash256::repeat_byte(2);
+        data_2.target.root = Hash256::repeat_byte(2);
+
+        let domain = self.spec.get_domain(
+            target_epoch,
+            Domain::BeaconAttester,
+            &self.chain.canonical_head.cached_head().head_fork(),
+            self.chain.genesis_validators_root,
+        );
+        let indexed_attestation = |validator_indices: &[u64], data: AttestationData| {
+            let signing_root = data.signing_root(domain);
+            let mut validator_indices = validator_indices.to_vec();
+            validator_indices.sort_unstable();
+            let signatures = validator_indices
+                .par_iter()
+                .map(|&validator_index| self.sign_xmss(validator_index as usize, signing_root))
+                .collect::<Vec<_>>();
+            IndexedAttestationPq {
+                attesting_indices: ProgressiveVariableList::new(validator_indices).unwrap(),
+                data,
+                signature: ProgressiveVariableList::new(signatures).unwrap(),
+            }
+        };
+
+        AttesterSlashingPq {
+            attestation_1: indexed_attestation(validator_indices_1, data_1),
+            attestation_2: indexed_attestation(validator_indices_2, data_2),
+        }
+    }
+
     pub fn add_bls_to_execution_change(
         &self,
         validator_index: u64,
@@ -3187,18 +3496,20 @@ where
 
         let ((block, blobs), state) = self.make_block_return_pre_state(state, slot).await;
 
-        let (mut block, _) = (*block).clone().deconstruct();
+        let mut block = (*block).clone().into_message();
 
         block_modifier(&mut block);
 
         let proposer_index = state.get_beacon_proposer_index(slot, &self.spec).unwrap();
 
-        let signed_block = block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &state.fork(),
-            state.genesis_validators_root(),
-            &self.spec,
-        );
+        let signed_block = block
+            .sign(
+                &self.validator_keypairs[proposer_index].sk,
+                &state.fork(),
+                state.genesis_validators_root(),
+                &self.spec,
+            )
+            .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK);
         ((Arc::new(signed_block), blobs), state)
     }
 
@@ -3213,18 +3524,20 @@ where
 
         let ((block, mut blobs), state) = self.make_block_return_pre_state(state, slot).await;
 
-        let (block, _) = (*block).clone().deconstruct();
+        let block = (*block).clone().into_message();
 
         blob_modifier(&mut blobs.as_mut().unwrap().1);
 
         let proposer_index = state.get_beacon_proposer_index(slot, &self.spec).unwrap();
 
-        let signed_block = block.sign(
-            &self.validator_keypairs[proposer_index].sk,
-            &state.fork(),
-            state.genesis_validators_root(),
-            &self.spec,
-        );
+        let signed_block = block
+            .sign(
+                &self.validator_keypairs[proposer_index].sk,
+                &state.fork(),
+                state.genesis_validators_root(),
+                &self.spec,
+            )
+            .expect(BLS_KEYS_SIGN_NO_PQ_BLOCK);
         ((Arc::new(signed_block), blobs), state)
     }
 
@@ -3272,9 +3585,9 @@ where
         let deposit_data_list = VariableList::<_, U4294967296>::try_from(leaves.clone()).unwrap();
 
         // Setting the deposit_root to be the tree_hash_root of the VarList
-        state.eth1_data_mut().deposit_root = deposit_data_list.tree_hash_root();
-        state.eth1_data_mut().deposit_count = num_deposits as u64;
-        *state.eth1_deposit_index_mut() = 0;
+        state.eth1_data_mut().unwrap().deposit_root = deposit_data_list.tree_hash_root();
+        state.eth1_data_mut().unwrap().deposit_count = num_deposits as u64;
+        *state.eth1_deposit_index_mut().unwrap() = 0;
 
         // Building the merkle tree used for generating proofs
         let tree = MerkleTree::create(&leaves[..], self.spec.deposit_contract_tree_depth as usize);
@@ -3416,7 +3729,7 @@ where
             slot = %signed_envelope.slot(),
             "Processing execution payload envelope"
         );
-        let payload_block_hash = signed_envelope.message.payload.block_hash;
+        let payload_block_hash = signed_envelope.block_hash();
 
         state_processing::envelope_processing::verify_execution_payload_envelope(
             state,
@@ -3435,12 +3748,11 @@ where
             .expect("should read block from store")
             .expect("block should exist in store");
 
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .expect("Gloas block should have a payload bid")
-            .message;
+            .execution_payload_bid()
+            .expect("Gloas block should have a payload bid");
 
         let versioned_hashes = bid
             .blob_kzg_commitments
@@ -3448,12 +3760,25 @@ where
             .map(kzg_commitment_to_versioned_hash)
             .collect();
 
-        let request = NewPayloadRequest::Gloas(NewPayloadRequestGloas {
-            execution_payload: &signed_envelope.message.payload,
-            versioned_hashes,
-            parent_beacon_block_root: block.message().parent_root(),
-            execution_requests: &signed_envelope.message.execution_requests,
-        });
+        let parent_beacon_block_root = block.message().parent_root();
+        let request = match &signed_envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                NewPayloadRequest::Gloas(NewPayloadRequestGloas {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+            SignedExecutionPayloadEnvelope::Pq(envelope) => {
+                NewPayloadRequest::Pq(NewPayloadRequestPq {
+                    execution_payload: &envelope.message.payload,
+                    versioned_hashes,
+                    parent_beacon_block_root,
+                    execution_requests: &envelope.message.execution_requests,
+                })
+            }
+        };
 
         self.chain
             .execution_layer
@@ -3528,7 +3853,7 @@ where
         // handles both shapes.
         let has_blobs = block.num_expected_blobs() > 0;
         if !has_blobs {
-            return if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            return if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
                     .get_payload_envelope(&block_root)
@@ -3560,7 +3885,7 @@ where
                 .unwrap()
                 .unwrap();
             let custody_columns = columns.into_iter().collect::<Vec<_>>();
-            if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+            if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
                     .get_payload_envelope(&block_root)
@@ -3601,7 +3926,7 @@ where
         blob_items: Option<(KzgProofs<E>, BlobsList<E>)>,
     ) -> Result<RangeSyncBlock<E>, BlockError> {
         let block_root = block.canonical_root();
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             let columns = blob_items
                 .map(|_| generate_data_column_sidecars_from_block(&block, &self.spec))
                 .unwrap_or_default();
@@ -3783,9 +4108,107 @@ where
         block: &SignedBeaconBlock<E>,
         validators: &[usize],
     ) {
+        // From Pq on attestations are not aggregated: each attester broadcasts its own, with
+        // its XMSS signature.
+        if self.spec.fork_name_at_slot::<E>(block.slot()).pq_enabled() {
+            let attestations = self.make_single_attestations_pq(
+                validators,
+                state,
+                state_root,
+                block_hash,
+                block.slot(),
+            );
+            self.process_single_attestations_pq(&attestations);
+            return;
+        }
+
         let attestations =
             self.make_attestations(validators, state, state_root, block_hash, block.slot());
         self.process_attestations(attestations, state);
+    }
+
+    /// The attestations of the Pq fork for `attestation_slot` to the block with root
+    /// `head_block_root`, of those of `attesting_validators` that are in a committee of the
+    /// slot, each with the subnet of its committee.
+    ///
+    /// Committees are drawn from the attesting set, so a validator of the reserve does not
+    /// attest. `state` is the state of the block.
+    pub fn make_single_attestations_pq(
+        &self,
+        attesting_validators: &[usize],
+        state: &BeaconState<E>,
+        state_root: Hash256,
+        head_block_root: SignedBeaconBlockHash,
+        attestation_slot: Slot,
+    ) -> Vec<(SingleAttestationPq, SubnetId)> {
+        let committee_count = state.get_committee_count_at_slot(state.slot()).unwrap();
+        let fork = self
+            .spec
+            .fork_at_epoch(attestation_slot.epoch(E::slots_per_epoch()));
+
+        state
+            .get_beacon_committees_at_slot(attestation_slot)
+            .expect("should get committees")
+            .iter()
+            .flat_map(|beacon_committee| {
+                let data = self
+                    .produce_unaggregated_attestation_for_block(
+                        attestation_slot,
+                        beacon_committee.index,
+                        head_block_root.into(),
+                        Cow::Borrowed(state),
+                        state_root,
+                        None,
+                    )
+                    .unwrap()
+                    .data()
+                    .clone();
+                let subnet_id = SubnetId::compute_subnet::<E>(
+                    attestation_slot,
+                    beacon_committee.index,
+                    committee_count,
+                    &self.spec,
+                )
+                .unwrap();
+                let domain = self.spec.get_domain(
+                    data.target.epoch,
+                    Domain::BeaconAttester,
+                    &fork,
+                    state.genesis_validators_root(),
+                );
+                let signing_root = data.signing_root(domain);
+
+                beacon_committee
+                    .committee
+                    .par_iter()
+                    .filter(|validator_index| attesting_validators.contains(validator_index))
+                    .map(|&validator_index| {
+                        let attestation = SingleAttestationPq {
+                            committee_index: beacon_committee.index,
+                            attester_index: validator_index as u64,
+                            data: data.clone(),
+                            signature: self.sign_xmss(validator_index, signing_root),
+                        };
+                        (attestation, subnet_id)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Verifies each attestation of the Pq fork as if it was received on its subnet, and
+    /// applies it to fork choice and to the pool that blocks are built from.
+    pub fn process_single_attestations_pq(&self, attestations: &[(SingleAttestationPq, SubnetId)]) {
+        for (attestation, subnet_id) in attestations {
+            let verified = self
+                .chain
+                .verify_single_attestation_pq_for_gossip(attestation, Some(*subnet_id))
+                .unwrap();
+            self.chain
+                .apply_attestation_to_fork_choice(&verified)
+                .unwrap();
+            self.chain.add_to_single_attestation_pool(&verified);
+        }
     }
 
     pub fn sync_committee_sign_block(
@@ -4468,7 +4891,14 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
 ) -> arbitrary::Result<(SignedBeaconBlock<E, FullPayload<E>>, Vec<BlobSidecar<E>>)> {
     let inner = map_fork_name!(fork_name, BeaconBlock, <_>::arbitrary(&mut *u)?);
 
-    let mut block = SignedBeaconBlock::from_block(inner, Signature::arbitrary(&mut *u)?);
+    // The signature is of the scheme of the fork.
+    let mut block = match inner {
+        inner @ BeaconBlock::Pq(_) => {
+            SignedBeaconBlock::from_block_pq(inner, XmssSignature::arbitrary(&mut *u)?)
+        }
+        inner => SignedBeaconBlock::from_block(inner, Signature::arbitrary(&mut *u)?),
+    }
+    .map_err(|_| arbitrary::Error::IncorrectFormat)?;
     let mut blob_sidecars = vec![];
 
     let bundle = match block {
@@ -4519,7 +4949,9 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
             blob: blob.clone(),
             kzg_commitment,
             kzg_proof,
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block
+                .signed_block_header()
+                .map_err(|_| arbitrary::Error::IncorrectFormat)?,
             kzg_commitment_inclusion_proof: block
                 .message()
                 .body()
@@ -4557,15 +4989,14 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
         let kzg_commitments = &block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .expect("Gloas block should have a payload bid")
-            .message
             .blob_kzg_commitments;
         if kzg_commitments.is_empty() {
             return vec![];
         }
         let num_blobs = kzg_commitments.len();
-        let signed_block_header = block.signed_block_header();
+        let block_header = block.message().block_header();
         let template_data_columns =
             RuntimeVariableList::<DataColumnSidecarGloas<E>>::from_ssz_bytes(
                 TEST_DATA_COLUMN_SIDECARS_GLOAS_SSZ,
@@ -4591,8 +5022,8 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
             vec![(cells.try_into().unwrap(), proofs.try_into().unwrap()); num_blobs];
 
         build_data_column_sidecars_gloas(
-            signed_block_header.message.tree_hash_root(),
-            signed_block_header.message.slot,
+            block_header.tree_hash_root(),
+            block_header.slot,
             blob_cells_and_proofs_vec,
             spec,
         )
@@ -4608,7 +5039,7 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
             .body()
             .kzg_commitments_merkle_proof()
             .unwrap();
-        let signed_block_header = block.signed_block_header();
+        let signed_block_header = block.signed_block_header().unwrap();
 
         // load the precomputed column sidecar to avoid computing them for every block in the tests.
         let template_data_columns =

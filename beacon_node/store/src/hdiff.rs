@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use superstruct::superstruct;
 use types::state::HistoricalSummary;
-use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator};
+use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator, VrfRoot};
 
 static EMPTY_PUBKEY: LazyLock<PublicKeyBytes> = LazyLock::new(PublicKeyBytes::empty);
 
@@ -100,6 +100,8 @@ pub struct HDiffBuffer {
     balances: Vec<u64>,
     inactivity_scores: Vec<u64>,
     validators: Vec<Validator>,
+    /// Whether the state is of the Pq fork, whose validators have a VRF root.
+    validators_have_vrf_roots: bool,
     historical_roots: Vec<Hash256>,
     historical_summaries: Vec<HistoricalSummary>,
 }
@@ -118,8 +120,11 @@ pub struct HDiffBuffer {
 ///   this strategy the HDiff code is easily mantainable across forks, as new fields are covered
 ///   automatically. xdelta3 algorithm showed diff compute and apply times of ~200 ms on a mainnet
 ///   state from Apr 2023 (570k indexes), and a 92kB diff size.
+///
+/// `V1` is the diff to a state of the Pq fork: the entries of its `validators_diff` carry the
+/// VRF root of the validator after the validator of the forks before, see `ValidatorsDiff`.
 #[superstruct(
-    variants(V0),
+    variants(V0, V1),
     variant_attributes(derive(Debug, PartialEq, Encode, Decode))
 )]
 #[derive(Debug, PartialEq, Encode, Decode)]
@@ -182,6 +187,7 @@ impl HDiffBuffer {
             // is post altair, all its items will show up in the diff as is.
             vec![]
         };
+        let validators_have_vrf_roots = beacon_state.fork_name_unchecked().pq_enabled();
         let validators = beacon_state.take_validators().to_vec();
         let historical_roots = std::mem::take(beacon_state.historical_roots_mut()).to_vec();
         let historical_summaries =
@@ -202,6 +208,7 @@ impl HDiffBuffer {
             balances,
             inactivity_scores,
             validators,
+            validators_have_vrf_roots,
             historical_roots,
             historical_summaries,
         }
@@ -262,21 +269,46 @@ impl HDiff {
             &target.inactivity_scores,
             config,
         )?;
-        let validators_diff =
-            ValidatorsDiff::compute(&source.validators, &target.validators, config)?;
+        let with_vrf_roots = target.validators_have_vrf_roots;
+        let validators_diff = ValidatorsDiff::compute(
+            &source.validators,
+            &target.validators,
+            with_vrf_roots,
+            config,
+        )?;
         let historical_roots =
             AppendOnlyDiff::compute(&source.historical_roots, &target.historical_roots)?;
         let historical_summaries =
             AppendOnlyDiff::compute(&source.historical_summaries, &target.historical_summaries)?;
 
-        Ok(HDiff::V0(HDiffV0 {
-            state_diff,
-            balances_diff,
-            inactivity_scores_diff,
-            validators_diff,
-            historical_roots,
-            historical_summaries,
-        }))
+        Ok(if with_vrf_roots {
+            HDiff::V1(HDiffV1 {
+                state_diff,
+                balances_diff,
+                inactivity_scores_diff,
+                validators_diff,
+                historical_roots,
+                historical_summaries,
+            })
+        } else {
+            HDiff::V0(HDiffV0 {
+                state_diff,
+                balances_diff,
+                inactivity_scores_diff,
+                validators_diff,
+                historical_roots,
+                historical_summaries,
+            })
+        })
+    }
+
+    /// Whether the entries of the validators diff carry a VRF root: the diff is to a state of
+    /// the Pq fork.
+    fn has_vrf_roots(&self) -> bool {
+        match self {
+            HDiff::V0(_) => false,
+            HDiff::V1(_) => true,
+        }
     }
 
     pub fn apply(&self, source: &mut HDiffBuffer, config: &StoreConfig) -> Result<(), Error> {
@@ -285,8 +317,10 @@ impl HDiff {
         self.balances_diff().apply(&mut source.balances, config)?;
         self.inactivity_scores_diff()
             .apply(&mut source.inactivity_scores, config)?;
+        let with_vrf_roots = self.has_vrf_roots();
         self.validators_diff()
-            .apply(&mut source.validators, config)?;
+            .apply(&mut source.validators, with_vrf_roots, config)?;
+        source.validators_have_vrf_roots = with_vrf_roots;
         self.historical_roots().apply(&mut source.historical_roots);
         self.historical_summaries()
             .apply(&mut source.historical_summaries);
@@ -436,9 +470,16 @@ impl CompressedU64Diff {
 }
 
 impl ValidatorsDiff {
+    /// The diff from the validators `xs` to the validators `ys`.
+    ///
+    /// An entry is a validator in the encoding of the forks before Pq, which has no VRF root.
+    /// With `with_vrf_roots`, for the validators of a Pq state, each entry is followed by the
+    /// VRF root of the validator: the root of a new validator or of a validator with another
+    /// public key, and zero for a validator whose root is unchanged.
     pub fn compute(
         xs: &[Validator],
         ys: &[Validator],
+        with_vrf_roots: bool,
         config: &StoreConfig,
     ) -> Result<Self, Error> {
         if xs.len() > ys.len() {
@@ -449,11 +490,18 @@ impl ValidatorsDiff {
             .iter()
             .enumerate()
             .filter_map(|(i, y)| {
+                let mut vrf_root_diff = y.vrf_root;
                 let validator_diff = if let Some(x) = xs.get(i) {
                     if y == x {
                         return None;
                     } else {
                         let pubkey_changed = y.pubkey != x.pubkey;
+                        // The VRF root of a validator cannot be changed. On index re-use it is
+                        // that of the new validator, which the changed pubkey tells apart from
+                        // an unchanged root that is zero.
+                        if !pubkey_changed && y.vrf_root == x.vrf_root {
+                            vrf_root_diff = VrfRoot::ZERO;
+                        }
                         // Note: If researchers attempt to change the Validator container, go quickly to
                         // All Core Devs and push hard to add another List in the BeaconState instead.
                         Validator {
@@ -463,6 +511,9 @@ impl ValidatorsDiff {
                             } else {
                                 PublicKeyBytes::empty()
                             },
+                            // An entry has the encoding of the validator of the forks before
+                            // Pq, which has no VRF root: it is `vrf_root_diff`.
+                            vrf_root: VrfRoot::ZERO,
                             // withdrawal_credentials can be set to zero initially but can never be
                             // changed INTO zero. On index re-use it can be set to zero, but in that
                             // case the pubkey will also change.
@@ -516,12 +567,17 @@ impl ValidatorsDiff {
                     y.clone()
                 };
 
-                Some(ValidatorDiffEntry {
+                let mut entry_bytes = ValidatorDiffEntry {
                     index: i as u64,
                     validator_diff,
-                })
+                }
+                .as_ssz_bytes();
+                if with_vrf_roots {
+                    entry_bytes.extend_from_slice(vrf_root_diff.as_slice());
+                }
+                Some(entry_bytes)
             })
-            .flat_map(|v_diff| v_diff.as_ssz_bytes())
+            .flatten()
             .collect::<Vec<u8>>();
 
         Ok(Self {
@@ -531,19 +587,40 @@ impl ValidatorsDiff {
         })
     }
 
-    pub fn apply(&self, xs: &mut Vec<Validator>, config: &StoreConfig) -> Result<(), Error> {
+    /// Applies the diff to the validators `xs`. `with_vrf_roots` must be as it was given to
+    /// `Self::compute`.
+    pub fn apply(
+        &self,
+        xs: &mut Vec<Validator>,
+        with_vrf_roots: bool,
+        config: &StoreConfig,
+    ) -> Result<(), Error> {
         let validator_diff_bytes = config
             .decompress_bytes(&self.bytes)
             .map_err(Error::Compression)?;
 
-        for diff_bytes in
-            validator_diff_bytes.chunks(<ValidatorDiffEntry as Decode>::ssz_fixed_len())
-        {
+        let entry_len = <ValidatorDiffEntry as Decode>::ssz_fixed_len();
+        let chunk_len = if with_vrf_roots {
+            entry_len.saturating_add(VrfRoot::len_bytes())
+        } else {
+            entry_len
+        };
+
+        for chunk in validator_diff_bytes.chunks(chunk_len) {
+            let (diff_bytes, vrf_root_bytes) = chunk
+                .split_at_checked(entry_len)
+                .ok_or(Error::BalancesIncompleteChunk)?;
             let ValidatorDiffEntry {
                 index,
-                validator_diff: diff,
+                validator_diff: mut diff,
             } = ValidatorDiffEntry::from_ssz_bytes(diff_bytes)
                 .map_err(|_| Error::BalancesIncompleteChunk)?;
+            let vrf_root = if with_vrf_roots {
+                VrfRoot::try_from(vrf_root_bytes).map_err(|_| Error::BalancesIncompleteChunk)?
+            } else {
+                VrfRoot::ZERO
+            };
+            diff.vrf_root = vrf_root;
 
             if let Some(x) = xs.get_mut(index as usize) {
                 // Note: a pubkey change implies index re-use. In that case over-write
@@ -552,6 +629,9 @@ impl ValidatorsDiff {
                 let pubkey_changed = diff.pubkey != *EMPTY_PUBKEY;
                 if pubkey_changed {
                     x.pubkey = diff.pubkey;
+                }
+                if pubkey_changed || vrf_root != VrfRoot::ZERO {
+                    x.vrf_root = vrf_root;
                 }
                 if pubkey_changed || diff.withdrawal_credentials != Hash256::ZERO {
                     x.withdrawal_credentials = diff.withdrawal_credentials;
@@ -923,11 +1003,69 @@ mod tests {
         let mut ys = xs.clone();
         ys[5] = rand_validator(&mut rng);
         ys.push(rand_validator(&mut rng));
-        let diff = ValidatorsDiff::compute(&xs, &ys, config).unwrap();
+        let diff = ValidatorsDiff::compute(&xs, &ys, false, config).unwrap();
 
         let mut xs_out = xs.clone();
-        diff.apply(&mut xs_out, config).unwrap();
+        diff.apply(&mut xs_out, false, config).unwrap();
         assert_eq!(xs_out, ys);
+    }
+
+    /// The diff to the validators of a Pq state carries their VRF roots: that of a new
+    /// validator, that of a validator with another public key, and none for a validator whose
+    /// root is unchanged.
+    #[test]
+    fn compressed_validators_diff_with_vrf_roots() {
+        let mut rng = rng();
+        let config = &StoreConfig::default();
+        let mut rand_pq_validator = |vrf_root_byte: u8| {
+            let mut validator = rand_validator(&mut rng);
+            validator.vrf_root = VrfRoot::repeat_byte(vrf_root_byte);
+            validator
+        };
+        let xs = (1..=10).map(&mut rand_pq_validator).collect::<Vec<_>>();
+        let mut ys = xs.clone();
+        // A change that leaves the VRF root as it is, non-zero or zero.
+        ys[2].effective_balance = 31_000_000_000;
+        ys[3] = rand_pq_validator(0);
+        let mut xs = xs;
+        xs[3] = ys[3].clone();
+        ys[3].slashed = true;
+        // Another validator at the index, with a VRF root that is zero or not.
+        ys[5] = rand_pq_validator(50);
+        ys[6] = rand_pq_validator(0);
+        // New validators.
+        ys.push(rand_pq_validator(11));
+        ys.push(rand_pq_validator(0));
+
+        let diff = ValidatorsDiff::compute(&xs, &ys, true, config).unwrap();
+        let mut xs_out = xs.clone();
+        diff.apply(&mut xs_out, true, config).unwrap();
+        assert_eq!(xs_out, ys);
+
+        // Without the VRF roots, the encoding of the forks before Pq loses them.
+        let diff = ValidatorsDiff::compute(&xs, &ys, false, config).unwrap();
+        let mut xs_out = xs.clone();
+        diff.apply(&mut xs_out, false, config).unwrap();
+        assert_ne!(xs_out, ys);
+
+        // The diff of the buffers of two Pq states is a `V1` diff, and gives the target.
+        let buffer = |validators: &[Validator]| HDiffBuffer {
+            state: vec![0, 1, 2, 3],
+            balances: vec![32_000_000_000; validators.len()],
+            inactivity_scores: vec![0; validators.len()],
+            validators: validators.to_vec(),
+            validators_have_vrf_roots: true,
+            historical_roots: vec![],
+            historical_summaries: vec![],
+        };
+        let hdiff = HDiff::compute(&buffer(&xs), &buffer(&ys), config).unwrap();
+        assert!(matches!(hdiff, HDiff::V1(_)));
+        let hdiff_ssz = hdiff.as_ssz_bytes();
+        assert_eq!(hdiff_ssz[0], 1);
+        let hdiff = HDiff::from_ssz_bytes(&hdiff_ssz).unwrap();
+        let mut out = buffer(&xs);
+        hdiff.apply(&mut out, config).unwrap();
+        assert_eq!(out, buffer(&ys));
     }
 
     fn rand_validator(mut rng: impl Rng) -> Validator {
@@ -937,6 +1075,7 @@ mod tests {
 
         Validator {
             pubkey: PublicKeyBytes::from_ssz_bytes(&pubkey).unwrap(),
+            vrf_root: VrfRoot::ZERO,
             withdrawal_credentials: withdrawal_credentials.into(),
             slashed: false,
             effective_balance: 32_000_000_000,
@@ -974,6 +1113,7 @@ mod tests {
             balances: pre_balances,
             inactivity_scores: pre_inactivity_scores,
             validators: pre_validators,
+            validators_have_vrf_roots: false,
             historical_roots: pre_historical_roots,
             historical_summaries: pre_historical_summaries,
         };
@@ -982,6 +1122,7 @@ mod tests {
             balances: post_balances,
             inactivity_scores: post_inactivity_scores,
             validators: post_validators,
+            validators_have_vrf_roots: false,
             historical_roots: post_historical_roots,
             historical_summaries: post_historical_summaries,
         };

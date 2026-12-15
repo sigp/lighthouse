@@ -95,6 +95,9 @@ impl<E: EthSpec> SSZSnappyInboundCodec<E> {
                         SupportedProtocol::MetaDataV3 => {
                             res.metadata_v3(&self.fork_context.spec).as_ssz_bytes()
                         }
+                        SupportedProtocol::MetaDataV4 => {
+                            res.metadata_v4(&self.fork_context.spec).as_ssz_bytes()
+                        }
                         _ => unreachable!(
                             "We only send metadata responses on negotiating metadata requests"
                         ),
@@ -163,6 +166,9 @@ impl<E: EthSpec> Decoder for SSZSnappyInboundCodec<E> {
         }
         if self.protocol.versioned_protocol == SupportedProtocol::MetaDataV3 {
             return Ok(Some(RequestType::MetaData(MetadataRequest::new_v3())));
+        }
+        if self.protocol.versioned_protocol == SupportedProtocol::MetaDataV4 {
+            return Ok(Some(RequestType::MetaData(MetadataRequest::new_v4())));
         }
         let Some(length) = handle_length(&mut self.inner, &mut self.len, src)? else {
             return Ok(None);
@@ -612,6 +618,15 @@ fn handle_rpc_request<E: EthSpec>(
         }
         // MetaData requests return early from InboundUpgrade and do not reach the decoder.
         // Handle this case just for completeness.
+        SupportedProtocol::MetaDataV4 => {
+            if !decoded_buffer.is_empty() {
+                Err(RPCError::InternalError(
+                    "Metadata requests shouldn't reach decoder",
+                ))
+            } else {
+                Ok(Some(RequestType::MetaData(MetadataRequest::new_v4())))
+            }
+        }
         SupportedProtocol::MetaDataV3 => {
             if !decoded_buffer.is_empty() {
                 Err(RPCError::InternalError(
@@ -674,7 +689,10 @@ fn handle_rpc_response<E: EthSpec>(
             Some(fork_name) => {
                 if fork_name.gloas_enabled() {
                     Ok(Some(RpcSuccessResponse::PayloadEnvelopesByRange(Arc::new(
-                        SignedExecutionPayloadEnvelope::from_ssz_bytes(decoded_buffer)?,
+                        SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                            decoded_buffer,
+                            fork_name,
+                        )?,
                     ))))
                 } else {
                     Err(RPCError::ErrorResponse(
@@ -695,7 +713,10 @@ fn handle_rpc_response<E: EthSpec>(
             Some(fork_name) => {
                 if fork_name.gloas_enabled() {
                     Ok(Some(RpcSuccessResponse::PayloadEnvelopesByRoot(Arc::new(
-                        SignedExecutionPayloadEnvelope::from_ssz_bytes(decoded_buffer)?,
+                        SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(
+                            decoded_buffer,
+                            fork_name,
+                        )?,
                     ))))
                 } else {
                     Err(RPCError::ErrorResponse(
@@ -859,7 +880,12 @@ fn handle_rpc_response<E: EthSpec>(
                 ),
             )),
         },
-        // MetaData V2/V3 responses have no context bytes, so behave similarly to V1 responses
+        // MetaData V2/V3/V4 responses have no context bytes, so behave similarly to V1 responses
+        // [New in Pq] A V4 response has no `syncnets` field. It is kept as a V3 `MetaData`
+        // with no bit of `syncnets` set.
+        SupportedProtocol::MetaDataV4 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
+            MetaDataV4::from_ssz_bytes(decoded_buffer)?.into(),
+        )))),
         SupportedProtocol::MetaDataV3 => Ok(Some(RpcSuccessResponse::MetaData(Arc::new(
             MetaData::V3(MetaDataV3::from_ssz_bytes(decoded_buffer)?),
         )))),
@@ -932,10 +958,16 @@ mod tests {
     use crate::types::{EnrAttestationBitfield, EnrSyncCommitteeBitfield};
     use bls::Signature;
     use fixed_bytes::FixedBytesExtended;
+    use ssz::ProgressiveBitList;
+    use ssz_types::{BitVector, ProgressiveVariableList, typenum::Unsigned};
     use types::{
-        BeaconBlock, BeaconBlockAltair, BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader,
-        DataColumnsByRootIdentifier, EmptyBlock, Epoch, FullPayload, KzgCommitment, KzgProof,
-        SignedBeaconBlockHeader, Slot, Spec,
+        AttestationData, AttestationPq, AttesterSlashingPq, BeaconBlock, BeaconBlockAltair,
+        BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader, DataColumnsByRootIdentifier,
+        EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopePq, FullPayload,
+        IndexedAttestationPq, KzgCommitment, KzgProof, MainnetEthSpec, ProposerSlashingPq,
+        SignedBeaconBlockHeader, SignedBeaconBlockHeaderPq, SignedExecutionPayloadEnvelopeGloas,
+        SignedExecutionPayloadEnvelopePq, Slot, Spec, XmssSignature,
+        consts::pq::XMSS_SIGNATURE_SIZE,
         data::{BlobIdentifier, Cell},
     };
     use types::{BlobSidecar, DataColumnSidecarFulu};
@@ -950,6 +982,7 @@ mod tests {
         chain_spec.fulu_fork_epoch = Some(Epoch::new(6));
         chain_spec.gloas_fork_epoch = Some(Epoch::new(7));
         chain_spec.heze_fork_epoch = Some(Epoch::new(8));
+        chain_spec.pq_fork_epoch = Some(Epoch::new(9));
 
         // check that we have all forks covered
         assert!(chain_spec.fork_epoch(ForkName::latest()).is_some());
@@ -966,14 +999,14 @@ mod tests {
     /// min length check conditions.
     fn empty_base_block(spec: &ChainSpec) -> SignedBeaconBlock<Spec> {
         let empty_block = BeaconBlock::Base(BeaconBlockBase::<Spec>::empty(spec));
-        SignedBeaconBlock::from_block(empty_block, Signature::empty())
+        SignedBeaconBlock::from_block(empty_block, Signature::empty()).unwrap()
     }
 
     fn altair_block(spec: &ChainSpec) -> SignedBeaconBlock<Spec> {
         // The context bytes are now derived from the block epoch, so we need to have the slot set
         // here.
         let full_block = BeaconBlock::Altair(BeaconBlockAltair::<Spec>::full(spec));
-        SignedBeaconBlock::from_block(full_block, Signature::empty())
+        SignedBeaconBlock::from_block(full_block, Signature::empty()).unwrap()
     }
 
     fn empty_blob_sidecar(spec: &ChainSpec) -> Arc<BlobSidecar<Spec>> {
@@ -1025,7 +1058,7 @@ mod tests {
 
         let block = BeaconBlock::Bellatrix(block);
         assert!(block.ssz_bytes_len() <= spec.max_payload_size as usize);
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()
     }
 
     /// Bellatrix block with length > MAX_RPC_SIZE.
@@ -1047,7 +1080,7 @@ mod tests {
 
         let block = BeaconBlock::Bellatrix(block);
         assert!(block.ssz_bytes_len() > spec.max_payload_size as usize);
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::from_block(block, Signature::empty()).unwrap()
     }
 
     fn status_message_v1() -> StatusMessage {
@@ -1825,10 +1858,13 @@ mod tests {
     fn test_block_responses_decode_all_forks() {
         for fork in ForkName::list_all() {
             let chain_spec = fork.make_genesis_spec(Spec::default_spec());
-            let block = Arc::new(SignedBeaconBlock::from_block(
-                BeaconBlock::empty(&chain_spec),
-                Signature::empty(),
-            ));
+            let block = Arc::new(match BeaconBlock::empty(&chain_spec) {
+                block @ BeaconBlock::Pq(_) => {
+                    SignedBeaconBlock::from_block_pq(block, XmssSignature::empty()).unwrap()
+                }
+                block => SignedBeaconBlock::from_block(block, Signature::empty()).unwrap(),
+            });
+            assert_eq!(block.fork_name_unchecked(), fork);
             for (protocol, response) in [
                 (
                     SupportedProtocol::BlocksByRangeV2,
@@ -1855,6 +1891,264 @@ mod tests {
                 );
             }
         }
+    }
+
+    // [New in Pq] `GetMetaData v4` answers with the `MetaData` without the `syncnets` field,
+    // which is kept with no bit of `syncnets` set.
+    #[test]
+    fn test_metadata_v4() {
+        let chain_spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+        let mut attnets = EnrAttestationBitfield::<Spec>::default();
+        attnets.set(0, true).unwrap();
+        let mut syncnets = EnrSyncCommitteeBitfield::<Spec>::default();
+        syncnets.set(1, true).unwrap();
+        let metadata = Arc::new(MetaData::V3(MetaDataV3 {
+            seq_number: 7,
+            attnets: attnets.clone(),
+            syncnets,
+            custody_group_count: 5,
+        }));
+        let without_syncnets = Arc::new(MetaData::V3(MetaDataV3 {
+            seq_number: 7,
+            attnets: attnets.clone(),
+            syncnets: EnrSyncCommitteeBitfield::<Spec>::default(),
+            custody_group_count: 5,
+        }));
+
+        let wire = metadata.metadata_v4(&chain_spec);
+        assert_eq!(
+            wire.as_ssz_bytes().len(),
+            metadata.as_ssz_bytes().len()
+                - EnrSyncCommitteeBitfield::<Spec>::default()
+                    .as_ssz_bytes()
+                    .len()
+        );
+        assert_eq!(MetaData::from(wire), *without_syncnets);
+
+        assert_eq!(
+            encode_then_decode_response(
+                SupportedProtocol::MetaDataV4,
+                RpcResponse::Success(RpcSuccessResponse::MetaData(metadata.clone())),
+                ForkName::Pq,
+                &chain_spec,
+            ),
+            Ok(Some(RpcSuccessResponse::MetaData(without_syncnets))),
+        );
+        // The earlier versions are still served, with the `syncnets` field.
+        assert_eq!(
+            encode_then_decode_response(
+                SupportedProtocol::MetaDataV3,
+                RpcResponse::Success(RpcSuccessResponse::MetaData(metadata.clone())),
+                ForkName::Pq,
+                &chain_spec,
+            ),
+            Ok(Some(RpcSuccessResponse::MetaData(metadata))),
+        );
+
+        let request = RequestType::<Spec>::MetaData(MetadataRequest::new_v4());
+        assert_eq!(request.versioned_protocol(), SupportedProtocol::MetaDataV4);
+        assert_eq!(
+            request
+                .supported_protocols()
+                .first()
+                .map(|protocol| protocol.versioned_protocol),
+            Some(SupportedProtocol::MetaDataV4)
+        );
+    }
+
+    // A Pq block with as many attestation signatures as a block may carry, and full slashing
+    // lists, is within the limits of a block response and round-trips.
+    #[test]
+    fn test_pq_block_with_max_attestation_signatures() {
+        let chain_spec = ForkName::Pq.make_genesis_spec(Spec::default_spec());
+        let max_payload_size = chain_spec.max_payload_size as usize;
+
+        let BeaconBlock::Pq(mut block) = BeaconBlock::<Spec>::empty(&chain_spec) else {
+            panic!("the genesis fork is Pq");
+        };
+
+        // The mainnet `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, spread over the
+        // attestations.
+        let max_signatures =
+            MainnetEthSpec::default_spec().max_attestation_signatures_per_block as usize;
+        assert_eq!(max_signatures, 1024);
+        let max_attestations = <Spec as EthSpec>::MaxAttestationsPq::to_usize();
+        let signatures_per_attestation = max_signatures / max_attestations;
+        let mut aggregation_bits = ProgressiveBitList::with_capacity(signatures_per_attestation);
+        for position in 0..signatures_per_attestation {
+            aggregation_bits.set(position, true).unwrap();
+        }
+        let attestation = AttestationPq::<Spec> {
+            aggregation_bits,
+            data: AttestationData::default(),
+            signature: ProgressiveVariableList::new(vec![
+                XmssSignature::from(
+                    [0xaa; XMSS_SIGNATURE_SIZE]
+                );
+                signatures_per_attestation
+            ])
+            .unwrap(),
+            committee_bits: BitVector::default(),
+        };
+        block.body.attestations =
+            ProgressiveVariableList::new(vec![attestation; max_attestations]).unwrap();
+        assert_eq!(
+            block
+                .body
+                .attestations
+                .iter()
+                .map(|attestation| attestation.signatures().len())
+                .sum::<usize>(),
+            max_signatures
+        );
+
+        let signed_header = SignedBeaconBlockHeaderPq {
+            message: BeaconBlockHeader::empty(),
+            signature: XmssSignature::empty(),
+        };
+        block.body.proposer_slashings = ProgressiveVariableList::new(vec![
+            ProposerSlashingPq {
+                signed_header_1: signed_header.clone(),
+                signed_header_2: signed_header,
+            };
+            <Spec as EthSpec>::MaxProposerSlashings::to_usize()
+        ])
+        .unwrap();
+        let indexed_attestation = IndexedAttestationPq::<Spec> {
+            attesting_indices: ProgressiveVariableList::new(vec![0]).unwrap(),
+            data: AttestationData::default(),
+            signature: ProgressiveVariableList::new(vec![XmssSignature::from(
+                [0xbb; XMSS_SIGNATURE_SIZE],
+            )])
+            .unwrap(),
+        };
+        block.body.attester_slashings = ProgressiveVariableList::new(vec![
+            AttesterSlashingPq {
+                attestation_1: indexed_attestation.clone(),
+                attestation_2: indexed_attestation,
+            };
+            <Spec as EthSpec>::MaxAttesterSlashingsPq::to_usize()
+        ])
+        .unwrap();
+
+        let block = Arc::new(
+            SignedBeaconBlock::from_block_pq(BeaconBlock::Pq(block), XmssSignature::empty())
+                .unwrap(),
+        );
+        let block_len = block.as_ssz_bytes().len();
+        assert!(block_len > max_signatures * XMSS_SIGNATURE_SIZE);
+        assert!(block_len <= max_payload_size);
+
+        // The limits of the fork do not bound a block below the general limit of a payload.
+        let limits = rpc_block_limits_by_fork(ForkName::Pq);
+        assert!(!limits.is_out_of_bounds(block_len, max_payload_size));
+        assert!(!limits.is_out_of_bounds(max_payload_size, max_payload_size));
+
+        for (protocol, response) in [
+            (
+                SupportedProtocol::BlocksByRangeV2,
+                RpcSuccessResponse::BlocksByRange(block.clone()),
+            ),
+            (
+                SupportedProtocol::BlocksByRootV2,
+                RpcSuccessResponse::BlocksByRoot(block.clone()),
+            ),
+        ] {
+            assert_eq!(
+                encode_then_decode_response(
+                    protocol,
+                    RpcResponse::Success(response.clone()),
+                    ForkName::Pq,
+                    &chain_spec,
+                ),
+                Ok(Some(response)),
+                "{protocol:?} must round-trip a full Pq block"
+            );
+        }
+    }
+
+    // Each payload envelope response must be the envelope variant that the context bytes select.
+    #[test]
+    fn test_payload_envelope_responses_decode_by_fork() {
+        let gloas_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Gloas(
+            SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas::empty(),
+                signature: Signature::empty(),
+            },
+        ));
+        let pq_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Pq(
+            SignedExecutionPayloadEnvelopePq {
+                message: ExecutionPayloadEnvelopePq::empty(),
+                signature: XmssSignature::empty(),
+            },
+        ));
+
+        for (fork, envelope, other_envelope) in [
+            (ForkName::Gloas, &gloas_envelope, &pq_envelope),
+            (ForkName::Heze, &gloas_envelope, &pq_envelope),
+            (ForkName::Pq, &pq_envelope, &gloas_envelope),
+        ] {
+            let chain_spec = fork.make_genesis_spec(Spec::default_spec());
+            for (protocol, response, other_response) in [
+                (
+                    SupportedProtocol::PayloadEnvelopesByRangeV1,
+                    RpcSuccessResponse::PayloadEnvelopesByRange(envelope.clone()),
+                    RpcSuccessResponse::PayloadEnvelopesByRange(other_envelope.clone()),
+                ),
+                (
+                    SupportedProtocol::PayloadEnvelopesByRootV1,
+                    RpcSuccessResponse::PayloadEnvelopesByRoot(envelope.clone()),
+                    RpcSuccessResponse::PayloadEnvelopesByRoot(other_envelope.clone()),
+                ),
+            ] {
+                assert_eq!(
+                    encode_then_decode_response(
+                        protocol,
+                        RpcResponse::Success(response.clone()),
+                        fork,
+                        &chain_spec,
+                    ),
+                    Ok(Some(response)),
+                    "{protocol:?} must round-trip a {fork} envelope"
+                );
+                assert!(
+                    encode_then_decode_response(
+                        protocol,
+                        RpcResponse::Success(other_response),
+                        fork,
+                        &chain_spec,
+                    )
+                    .is_err(),
+                    "{protocol:?} must not decode the envelope variant of another fork at {fork}"
+                );
+            }
+        }
+    }
+
+    // The limits of a payload envelope response cover the envelopes of all forks so far.
+    #[test]
+    fn test_payload_envelope_limits_by_fork() {
+        // The limits are those of the mainnet preset, whatever the preset of the tests.
+        let gloas_min = SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::min_size();
+        let gloas_max = SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::max_size();
+        let pq_min = SignedExecutionPayloadEnvelopePq::<MainnetEthSpec>::min_size();
+        let pq_max = SignedExecutionPayloadEnvelopePq::<MainnetEthSpec>::max_size();
+        assert!(gloas_min < pq_min);
+        assert!(gloas_max < pq_max);
+
+        for fork in [ForkName::Gloas, ForkName::Heze] {
+            let limits = rpc_payload_limits(fork);
+            assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+            assert!(!limits.is_out_of_bounds(gloas_max, usize::MAX));
+            assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+            assert!(limits.is_out_of_bounds(gloas_max + 1, usize::MAX));
+        }
+
+        let limits = rpc_payload_limits(ForkName::Pq);
+        assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+        assert!(!limits.is_out_of_bounds(pq_max, usize::MAX));
+        assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+        assert!(limits.is_out_of_bounds(pq_max + 1, usize::MAX));
     }
 
     // Test RPCResponse encoding/decoding for V2 messages

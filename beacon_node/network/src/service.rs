@@ -763,16 +763,31 @@ impl<T: BeaconChainTypes> NetworkService<T> {
 
                 // If we are to subscribe to all subnets we do it here
                 if self.network_globals.config.subscribe_all_subnets {
-                    for subnet_id in 0..<<T as BeaconChainTypes>::EthSpec as EthSpec>::SubnetBitfieldLength::to_u64() {
+                    // [Modified in Pq] There is one attestation subnet from Pq on: `attnets`
+                    // keeps its length, and a node sets bit 0 only.
+                    let current_fork_name = self.fork_context.current_fork_name();
+                    let attestation_subnet_count = if current_fork_name.pq_enabled() {
+                        self.fork_context
+                            .spec
+                            .attestation_subnet_count_at_fork(current_fork_name)
+                    } else {
+                        <<T as BeaconChainTypes>::EthSpec as EthSpec>::SubnetBitfieldLength::to_u64(
+                        )
+                    };
+                    for subnet_id in 0..attestation_subnet_count {
                         let subnet = Subnet::Attestation(SubnetId::new(subnet_id));
                         // Update the ENR bitfield
                         self.libp2p.update_enr_subnet(subnet, true);
                     }
-                    let subnet_max = <<T as BeaconChainTypes>::EthSpec as EthSpec>::SyncCommitteeSubnetCount::to_u64();
-                    for subnet_id in 0..subnet_max {
-                        let subnet = Subnet::SyncCommittee(SyncSubnetId::new(subnet_id));
-                        // Update the ENR bitfield
-                        self.libp2p.update_enr_subnet(subnet, true);
+                    // [Modified in Pq] Sync committees are removed: a node sets no bit of
+                    // `syncnets` in its ENR and `MetaData`.
+                    if !self.fork_context.current_fork_name().pq_enabled() {
+                        let subnet_max = <<T as BeaconChainTypes>::EthSpec as EthSpec>::SyncCommitteeSubnetCount::to_u64();
+                        for subnet_id in 0..subnet_max {
+                            let subnet = Subnet::SyncCommittee(SyncSubnetId::new(subnet_id));
+                            // Update the ENR bitfield
+                            self.libp2p.update_enr_subnet(subnet, true);
+                        }
                     }
                 }
 
@@ -1448,6 +1463,19 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         seen_timestamp,
                     ),
                 ),
+            // There are no aggregators from Pq on: every attestation is imported, whatever
+            // `should_process` says.
+            PubsubMessage::AttestationPq(subnet_attestation) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_unaggregated_attestation_pq(
+                            message_id,
+                            peer_id,
+                            subnet_attestation.1,
+                            subnet_attestation.0,
+                            seen_timestamp,
+                        ),
+                ),
             PubsubMessage::BeaconBlock(block) => self.handle_beacon_processor_send_result(
                 self.network_beacon_processor.send_gossip_beacon_block(
                     message_id,
@@ -1490,6 +1518,25 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         proposer_slashing,
                     ),
                 )
+            }
+            PubsubMessage::ProposerSlashingPq(proposer_slashing) => {
+                debug!(
+                    %peer_id,
+                    "Received a proposer slashing"
+                );
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_proposer_slashing_pq(message_id, peer_id, proposer_slashing),
+                )
+            }
+            // The beacon chain does not verify the builder bids and the proposer preferences of
+            // the Pq fork, which carry XMSS signatures. They are neither forwarded nor held
+            // against the peer.
+            PubsubMessage::ExecutionPayloadBidPq(_) => {
+                self.ignore_unverified_pq_gossip(message_id, peer_id, "execution_payload_bid")
+            }
+            PubsubMessage::ProposerPreferencesPq(_) => {
+                self.ignore_unverified_pq_gossip(message_id, peer_id, "proposer_preferences")
             }
             PubsubMessage::AttesterSlashing(attester_slashing) => {
                 debug!(
@@ -1605,6 +1652,17 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         ),
                 )
             }
+            PubsubMessage::PayloadAttestationPq(payload_attestation_message) => {
+                trace!(%peer_id, "Received a payload attestation message");
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_payload_attestation_pq(
+                            message_id,
+                            peer_id,
+                            payload_attestation_message,
+                        ),
+                )
+            }
             PubsubMessage::ExecutionPayloadBid(execution_payload_bid) => {
                 trace!(%peer_id, "Received a signed execution payload bid");
                 self.handle_beacon_processor_send_result(
@@ -1628,6 +1686,22 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 )
             }
         }
+    }
+
+    /// Tells gossipsub to neither forward nor penalise a message of the Pq fork that the beacon
+    /// chain has no verification for.
+    fn ignore_unverified_pq_gossip(
+        &mut self,
+        message_id: MessageId,
+        peer_id: PeerId,
+        kind: &'static str,
+    ) {
+        trace!(%peer_id, kind, "Ignoring a gossip message of the Pq fork");
+        self.libp2p.report_message_validation_result(
+            &peer_id,
+            message_id,
+            MessageAcceptance::Ignore,
+        );
     }
 
     fn handle_beacon_processor_send_result(

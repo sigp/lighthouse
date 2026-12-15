@@ -94,13 +94,13 @@ async fn invalid_block_header_state_slot() {
     let slot = state.slot() + Slot::new(1);
 
     let ((signed_block, _), mut state) = harness.make_block_return_pre_state(state, slot).await;
-    let (mut block, signature) = (*signed_block).clone().deconstruct();
+    let (mut block, signature) = (*signed_block).clone().deconstruct().unwrap();
     *block.slot_mut() = slot + Slot::new(1);
 
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -126,13 +126,13 @@ async fn invalid_parent_block_root() {
     let ((signed_block, _), mut state) = harness
         .make_block_return_pre_state(state, slot + Slot::new(1))
         .await;
-    let (mut block, signature) = (*signed_block).clone().deconstruct();
+    let (mut block, signature) = (*signed_block).clone().deconstruct().unwrap();
     *block.parent_root_mut() = Hash256::from([0xAA; 32]);
 
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -157,12 +157,12 @@ async fn invalid_block_signature() {
     let ((signed_block, _), mut state) = harness
         .make_block_return_pre_state(state, slot + Slot::new(1))
         .await;
-    let (block, _) = (*signed_block).clone().deconstruct();
+    let block = (*signed_block).clone().into_message();
 
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, Signature::empty()),
+        &SignedBeaconBlock::from_block(block, Signature::empty()).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -187,7 +187,7 @@ async fn invalid_randao_reveal_signature() {
 
     let ((signed_block, _), mut state) = harness
         .make_block_with_modifier(state, slot + 1, |block| {
-            *block.body_mut().randao_reveal_mut() = Signature::empty();
+            *block.body_mut().randao_reveal_mut().unwrap() = Signature::empty();
         })
         .await;
 
@@ -218,8 +218,7 @@ async fn valid_4_deposits() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -245,8 +244,7 @@ async fn invalid_deposit_deposit_count_too_big() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -254,7 +252,7 @@ async fn invalid_deposit_deposit_count_too_big() {
         .unwrap();
 
     let big_deposit_count = NUM_DEPOSITS + 1;
-    state.eth1_data_mut().deposit_count = big_deposit_count;
+    state.eth1_data_mut().unwrap().deposit_count = big_deposit_count;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we incremented the deposit_count
@@ -280,8 +278,7 @@ async fn invalid_deposit_count_too_small() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -289,7 +286,7 @@ async fn invalid_deposit_count_too_small() {
         .unwrap();
 
     let small_deposit_count = NUM_DEPOSITS - 1;
-    state.eth1_data_mut().deposit_count = small_deposit_count;
+    state.eth1_data_mut().unwrap().deposit_count = small_deposit_count;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting DepositCountInvalid because we decremented the deposit_count
@@ -315,18 +312,17 @@ async fn invalid_deposit_bad_merkle_proof() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
         .set_deposits_from_iter(deposits)
         .unwrap();
-    let bad_index = state.eth1_deposit_index() as usize;
+    let bad_index = state.eth1_deposit_index().unwrap() as usize;
 
     // Manually offsetting deposit count and index to trigger bad merkle proof
-    state.eth1_data_mut().deposit_count += 1;
-    *state.eth1_deposit_index_mut() += 1;
+    state.eth1_data_mut().unwrap().deposit_count += 1;
+    *state.eth1_deposit_index_mut().unwrap() += 1;
     let result = process_operations::process_deposits(state, head_block.body().deposits(), &spec);
 
     // Expecting BadMerkleProof because the proofs were created with different indices
@@ -353,8 +349,7 @@ async fn invalid_deposit_wrong_sig() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -380,8 +375,7 @@ async fn invalid_deposit_invalid_pub_key() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -405,8 +399,7 @@ async fn invalid_attestation_no_committee_for_index() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -450,8 +443,7 @@ async fn invalid_attestation_wrong_justified_checkpoint() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     let old_justified_checkpoint = head_block
         .body()
         .attestations()
@@ -510,8 +502,7 @@ async fn invalid_attestation_bad_aggregation_bitfield_len() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     // Use Electra method since harness runs at Electra fork
     if let AttestationRefMut::Electra(att) = head_block
         .to_mut()
@@ -563,15 +554,15 @@ async fn invalid_attestation_bad_signature() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     *head_block
         .to_mut()
         .body_mut()
         .attestations_mut()
         .next()
         .unwrap()
-        .into_signature_mut() = AggregateSignature::empty();
+        .into_signature_mut()
+        .unwrap() = AggregateSignature::empty();
 
     let mut ctxt = ConsensusContext::new(state.slot());
     let parent_slot = state
@@ -609,8 +600,7 @@ async fn invalid_attestation_included_too_early() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     let new_attesation_slot = head_block.body().attestations().next().unwrap().data().slot
         + Slot::new(Spec::slots_per_epoch());
     head_block
@@ -666,8 +656,7 @@ async fn invalid_attestation_target_epoch_slot_mismatch() {
         .head_beacon_block()
         .as_ref()
         .clone()
-        .deconstruct()
-        .0;
+        .into_message();
     head_block
         .to_mut()
         .body_mut()
@@ -740,6 +729,9 @@ async fn invalid_attester_slashing_not_slashable() {
         AttesterSlashing::Gloas(attester_slashing) => {
             attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
         }
+        AttesterSlashing::Pq(attester_slashing) => {
+            attester_slashing.attestation_1 = attester_slashing.attestation_2.clone();
+        }
     }
 
     let mut state = harness.get_current_state();
@@ -778,6 +770,10 @@ async fn invalid_attester_slashing_1_invalid() {
                 VariableList::try_from(vec![2, 1]).unwrap();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_1.attesting_indices =
+                ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
+        }
+        AttesterSlashing::Pq(attester_slashing) => {
             attester_slashing.attestation_1.attesting_indices =
                 ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
         }
@@ -822,6 +818,10 @@ async fn invalid_attester_slashing_2_invalid() {
                 VariableList::try_from(vec![2, 1]).unwrap();
         }
         AttesterSlashing::Gloas(attester_slashing) => {
+            attester_slashing.attestation_2.attesting_indices =
+                ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
+        }
+        AttesterSlashing::Pq(attester_slashing) => {
             attester_slashing.attestation_2.attesting_indices =
                 ssz_types::ProgressiveVariableList::new(vec![2, 1]).unwrap();
         }

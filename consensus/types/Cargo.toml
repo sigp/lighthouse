@@ -21,6 +21,7 @@ arbitrary = [
     "dep:arbitrary",
     "bls/arbitrary",
     "kzg/arbitrary",
+    "xmss/arbitrary",
     "ethereum_ssz/arbitrary",
     "milhouse/arbitrary",
     "ssz_types/arbitrary",
@@ -61,6 +62,7 @@ rusqlite = { workspace = true, optional = true }
 safe_arith = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
+sha3 = { workspace = true }
 smallvec = { workspace = true }
 ssz_types = { workspace = true }
 superstruct = { workspace = true }
@@ -70,7 +72,9 @@ tracing = { workspace = true }
 tree_hash = { workspace = true }
 tree_hash_derive = { workspace = true }
 typenum = { workspace = true }
+xmss = { workspace = true }
 yaml_serde = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 beacon_chain = { workspace = true }

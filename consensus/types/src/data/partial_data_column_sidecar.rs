@@ -321,7 +321,7 @@ impl<E: EthSpec, P: AbstractExecPayload<E>> TryFrom<&SignedBeaconBlock<E, P>>
     fn try_from(block: &SignedBeaconBlock<E, P>) -> Result<Self, Self::Error> {
         Ok(Self {
             kzg_commitments: block.message().body().blob_kzg_commitments()?.clone(),
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block.signed_block_header()?,
             kzg_commitments_inclusion_proof: block
                 .message()
                 .body()

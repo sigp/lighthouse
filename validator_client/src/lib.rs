@@ -1,6 +1,9 @@
 pub mod cli;
 pub mod config;
 
+#[cfg(test)]
+mod pq_tests;
+
 use crate::cli::ValidatorClient;
 use crate::duties_service::SelectionProofConfig;
 use builder_store::BuilderStore;
@@ -12,6 +15,7 @@ use sensitive_url::SensitiveUrl;
 use slashing_protection::{SLASHING_PROTECTION_FILENAME, SlashingDatabase};
 use tokio::sync::Mutex;
 
+use account_utils::pq_validator_definitions::{PQ_CONFIG_FILENAME, PqValidatorDefinitions};
 use account_utils::validator_definitions::ValidatorDefinitions;
 use beacon_node_fallback::{
     BeaconNodeFallback, CandidateBeaconNode,
@@ -25,7 +29,9 @@ use eth2::{BeaconNodeHttpClient, Timeouts};
 use initialized_validators::Error::UnableToOpenVotingKeystore;
 use lighthouse_validator_store::LighthouseValidatorStore;
 use parking_lot::RwLock;
+use rayon::prelude::*;
 use reqwest::{Certificate, ClientBuilder, StatusCode};
+use signing_method::{PqSeeds, PqSigner, SigningMethod};
 use slot_clock::SlotClock;
 use slot_clock::SystemTimeSlotClock;
 use std::fs::File;
@@ -33,13 +39,14 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use task_executor::{RayonPoolType, TaskExecutor};
 use tokio::{
     sync::{broadcast, mpsc},
     time::{Duration, sleep},
 };
 use tracing::{debug, error, info, warn};
-use types::{EthSpec, Hash256};
+use types::{ChainSpec, EthSpec, Hash256};
 use validator_http_api::ApiSecret;
 use validator_services::notifier_service::spawn_notifier;
 use validator_services::{
@@ -204,7 +211,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         // Check for all validators' fee recipient
         validator_defs.check_all_fee_recipients(config.validator_store.fee_recipient)?;
 
-        let validators = InitializedValidators::from_definitions(
+        let mut validators = InitializedValidators::from_definitions(
             validator_defs,
             config.validator_dir.clone(),
             config.initialized_validators.clone(),
@@ -220,6 +227,17 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                         format!("Unable to initialize validators: {:?}", err)}
                 }
             })?;
+
+        load_pq_validator_keys(&mut validators, &config, &context.eth2_config.spec).await?;
+
+        if config.insecure_interop_pq_signers {
+            install_interop_pq_signers(
+                &mut validators,
+                config.interop_pq_vrf_tree_depth,
+                &context.executor,
+            )
+            .await?;
+        }
 
         let voting_pubkeys: Vec<_> = validators.iter_voting_pubkeys().collect();
 
@@ -464,6 +482,19 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         // Ensure all validators are registered in doppelganger protection.
         validator_store.register_all_in_doppelganger_protection_if_enabled()?;
 
+        // The XMSS keys of the validators sign once their leaf counters are started.
+        let leaf_counters = validator_store
+            .start_pq_leaf_counters(config.xmss_leaf_counter_start)
+            .map_err(|e| format!("Unable to start the XMSS leaf counters: {e:?}"))?;
+        if leaf_counters.started > 0 || leaf_counters.not_started > 0 {
+            info!(
+                started = leaf_counters.started,
+                not_started = leaf_counters.not_started,
+                counter_start = ?config.xmss_leaf_counter_start,
+                "Started XMSS leaf counters"
+            );
+        }
+
         info!(
             voting_validators = validator_store.num_voting_validators(),
             "Loaded validator keypair store"
@@ -655,6 +686,29 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         }
     }
 
+    /// Whether the validators sign with their post-quantum keys in the current epoch or in the
+    /// next one. Also `true` if the slot clock cannot be read.
+    fn pq_fork_is_active_or_next(&self) -> bool {
+        self.slot_clock.now_or_genesis().is_none_or(|slot| {
+            let next_epoch = slot.epoch(E::slots_per_epoch()).saturating_add(1_u64);
+            self.context
+                .eth2_config
+                .spec
+                .fork_name_at_epoch(next_epoch)
+                .pq_enabled()
+        })
+    }
+
+    /// Whether a validator of this client has post-quantum keys.
+    fn has_pq_validator_keys(&self) -> bool {
+        !self
+            .validator_store
+            .initialized_validators()
+            .read()
+            .pq_signers()
+            .is_empty()
+    }
+
     pub async fn start_service(&mut self) -> Result<(), String> {
         // We use `SLOTS_PER_EPOCH` as the capacity of the block notification channel, because
         // we don't expect notifications to be delayed by more than a single slot, let alone a
@@ -698,12 +752,29 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
             None
         };
 
-        // Wait until genesis has occurred.
-        tokio::select! {
-            biased;
-            result = wait_for_genesis(self.genesis_time) => result?,
-            () = self.publish_preparations_before_genesis() => (),
+        // Wait until genesis has occurred, and until the post-quantum keys of the validators are
+        // expanded if they sign in this epoch or the next. A validator's first duty does not
+        // then wait for its key.
+        let prepare_pq_keys = async {
+            if self.pq_fork_is_active_or_next() {
+                self.validator_store.prepare_pq_keys().await;
+            }
         };
+        let wait_until_genesis = async {
+            tokio::select! {
+                biased;
+                result = wait_for_genesis(self.genesis_time) => result,
+                () = self.publish_preparations_before_genesis() => Ok(()),
+            }
+        };
+        let ((), genesis) = tokio::join!(prepare_pq_keys, wait_until_genesis);
+        genesis?;
+
+        // From here on the keys are kept ready in the background. Before the Pq fork is near,
+        // this is also what expands them.
+        if self.has_pq_validator_keys() {
+            self.validator_store.start_pq_key_preparation();
+        }
 
         duties_service::start_update_service(self.duties_service.clone(), block_service_tx);
 
@@ -775,6 +846,162 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
 
         Ok(())
     }
+}
+
+/// Load the post-quantum keys of the validators from the ERC-8519 keystores of the validator
+/// directory, which have a definitions file of their own. The search that finds the BLS
+/// keystores finds them too, by their version.
+///
+/// Does nothing in a directory without such keystores and without that file: nothing is
+/// written, loaded or logged.
+async fn load_pq_validator_keys(
+    validators: &mut InitializedValidators,
+    config: &Config,
+    spec: &ChainSpec,
+) -> Result<(), String> {
+    let mut pq_validator_defs = PqValidatorDefinitions::open_or_default(&config.validator_dir)
+        .map_err(|e| format!("Unable to open PQ validator definitions: {:?}", e))?;
+
+    if !config.disable_auto_discover {
+        let new_pq_keystores = pq_validator_defs
+            .discover_local_keystores(&config.validator_dir, &config.secrets_dir)
+            .map_err(|e| format!("Unable to discover local PQ validator keystores: {:?}", e))?;
+        if new_pq_keystores > 0 {
+            pq_validator_defs
+                .save(&config.validator_dir)
+                .map_err(|e| format!("Unable to save PQ validator definitions: {:?}", e))?;
+            info!(
+                new_pq_keystores,
+                "Completed PQ validator keystore discovery"
+            );
+        }
+    }
+
+    if pq_validator_defs.is_empty() {
+        return Ok(());
+    }
+
+    validators
+        .add_pq_validators(&pq_validator_defs)
+        .await
+        .map_err(|e| match e {
+            initialized_validators::Error::MissingPqVrfTreeDepth(xmss_public_key) => format!(
+                "The definition of the PQ keys with XMSS public key {xmss_public_key} has no \
+                 `vrf_tree_depth`. Set it in `{PQ_CONFIG_FILENAME}` to the depth of the VRF tree \
+                 whose root the validator registered."
+            ),
+            initialized_validators::Error::MissingPqXmssLeaves(xmss_public_key) => format!(
+                "The definition of the PQ keys with XMSS public key {xmss_public_key} has no \
+                 `xmss_leaves`. Set them in `{PQ_CONFIG_FILENAME}` to the leaves of the key \
+                 with that public key."
+            ),
+            err => format!("Unable to initialize PQ validator keys: {:?}", err),
+        })?;
+
+    // A keystore derived for another network or role must never reach a duty.
+    validators.check_pq_network(spec.deposit_chain_id)?;
+
+    // A validator with a BLS definition takes its settings from that definition, which
+    // `check_all_fee_recipients` has checked. The others take them from their PQ definition.
+    if config.validator_store.fee_recipient.is_none() {
+        let missing = validators
+            .pq_signers()
+            .into_iter()
+            .filter(|(pubkey, _)| validators.suggested_fee_recipient(pubkey).is_none())
+            .map(|(pubkey, _)| pubkey.to_string())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(format!(
+                "The following validators are missing a `suggested_fee_recipient`: {}. \
+                 Fix this by adding a `suggested_fee_recipient` in the \
+                 `{PQ_CONFIG_FILENAME}` or by supplying a fallback fee \
+                 recipient via the `--suggested-fee-recipient` flag.",
+                missing.join(", ")
+            ));
+        }
+    }
+
+    if !spec.is_pq_scheduled() {
+        warn!(
+            "PQ validator keys are loaded, but this network does not schedule the PQ fork: \
+             they will not sign"
+        );
+    }
+
+    Ok(())
+}
+
+/// INSECURE, for interop testing only: give every validator that has a local BLS keystore and
+/// no post-quantum keys the post-quantum keys of an interop validator, whose seeds are hashes
+/// of its BLS secret key. See `Config::insecure_interop_pq_signers`.
+///
+/// `vrf_tree_depth` is the depth of the populated part of the VRF trees, which must be the one
+/// that the genesis state was built with. The XMSS keys are those over
+/// `genesis::interop_xmss_leaves`.
+///
+/// The XMSS keys are expanded here, in parallel on the high priority rayon pool of `executor`:
+/// the public key of a key, which names its signer, is only known once the key is expanded.
+async fn install_interop_pq_signers(
+    validators: &mut InitializedValidators,
+    vrf_tree_depth: usize,
+    executor: &TaskExecutor,
+) -> Result<(), String> {
+    let keypairs = validators
+        .iter_voting_pubkeys()
+        .filter(|validator_pubkey| validators.pq_signer(validator_pubkey).is_none())
+        .filter_map(|validator_pubkey| {
+            match validators.signing_method(validator_pubkey)?.as_ref() {
+                SigningMethod::LocalKeystore { voting_keypair, .. } => {
+                    Some((*validator_pubkey, voting_keypair.clone()))
+                }
+                // The BLS secret key of the validator is not in this client.
+                SigningMethod::Web3Signer { .. } => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if keypairs.is_empty() {
+        return Ok(());
+    }
+
+    warn!(
+        validators = keypairs.len(),
+        vrf_tree_depth,
+        "Deriving INSECURE interop PQ keys from the BLS keys of the validators. Anyone who \
+         knows a BLS key can sign for its validator: use this for interop testing only"
+    );
+    let started = Instant::now();
+    let xmss_leaves = genesis::interop_xmss_leaves();
+    let signers = executor
+        .spawn_blocking_with_rayon_async(RayonPoolType::HighPriority, move || {
+            keypairs
+                .par_iter()
+                .map(|(validator_pubkey, keypair)| {
+                    let seeds = PqSeeds::new(
+                        genesis::interop_xmss_seed(&keypair.sk),
+                        genesis::interop_vrf_seed(&keypair.sk),
+                    );
+                    let signer = PqSigner::from_seeds(seeds, xmss_leaves.clone(), vrf_tree_depth)?;
+                    Ok((*validator_pubkey, Arc::new(signer)))
+                })
+                .collect::<Result<Vec<_>, signing_method::Error>>()
+        })
+        .await
+        .map_err(|_| "Unable to derive interop PQ keys: the executor shut down".to_string())?
+        .map_err(|e| format!("Unable to derive interop PQ keys: {e:?}"))?;
+
+    for (validator_pubkey, signer) in signers {
+        validators
+            .set_pq_signer(validator_pubkey, signer)
+            .map_err(|e| {
+                format!("Unable to set the interop PQ keys of {validator_pubkey:?}: {e:?}")
+            })?;
+    }
+    info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "Derived interop PQ keys"
+    );
+
+    Ok(())
 }
 
 async fn init_from_beacon_node<E: EthSpec>(

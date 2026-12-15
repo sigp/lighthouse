@@ -8,6 +8,11 @@ use ssz::Decode;
 use state_processing::common::update_progressive_balances_cache::initialize_progressive_balances_cache;
 use state_processing::envelope_processing::verify_execution_payload_envelope;
 use state_processing::epoch_cache::initialize_epoch_cache;
+use state_processing::per_block_processing::pq::{
+    process_builder_deposit_request_pq, process_builder_preregistration_request,
+    process_deposit_request_pq, process_execution_payload_bid_pq, process_proposer_slashings_pq,
+    process_randao_pq, process_validator_preregistration_request, process_voluntary_exit_request,
+};
 use state_processing::per_block_processing::process_operations::{
     process_builder_deposit_requests, process_builder_exit_requests,
     process_consolidation_requests, process_deposit_requests, process_withdrawal_requests,
@@ -31,10 +36,12 @@ use std::fmt::Debug;
 use types::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconBlockBodyBellatrix,
     BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
-    BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest, ConsolidationRequest,
-    Deposit, DepositRequest, ExecutionPayload, ForkVersionDecode, FullPayload, PayloadAttestation,
-    ProposerSlashing, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate, WithdrawalRequest,
+    BeaconBlockBodyPq, BeaconBlockPq, BeaconState, BlindedPayload, BuilderDepositRequest,
+    BuilderExitRequest, BuilderPreregistrationRequest, ConsolidationRequest, Deposit,
+    DepositRequest, ExecutionPayload, ForkVersionDecode, FullPayload, PayloadAttestation,
+    ProposerSlashing, ProposerSlashingPq, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    SignedExecutionPayloadBidPq, SignedExecutionPayloadEnvelope, SignedVoluntaryExit,
+    SyncAggregate, ValidatorPreregistrationRequest, VoluntaryExitRequest, WithdrawalRequest,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -67,6 +74,37 @@ pub struct VoluntaryExitChurn {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecutionPayloadBidBlock<E: EthSpec> {
     signed_bid: SignedExecutionPayloadBid<E>,
+}
+
+/// Newtype for testing the execution payload bids of Pq, which carry an XMSS signature.
+#[derive(Debug, Clone)]
+pub struct ExecutionPayloadBidBlockPq<E: EthSpec> {
+    signed_bid: SignedExecutionPayloadBidPq<E>,
+}
+
+/// Newtype for testing the deposit requests of Pq, which a preregistration can bind.
+///
+/// Separate from `DepositRequest` so that it runs with `fake_crypto` too: a deposit request
+/// carries no signature that is verified when it is processed.
+#[derive(Debug, Clone)]
+pub struct DepositRequestPq {
+    deposit_request: DepositRequest,
+}
+
+/// Newtype for testing the builder deposit requests of Pq, which name a builder by an XMSS
+/// public key and which a preregistration can bind.
+///
+/// Separate from `BuilderDepositRequest` so that it runs with `fake_crypto` too: no signature
+/// of a builder deposit request is verified in Pq.
+#[derive(Debug, Clone)]
+pub struct BuilderDepositRequestPq {
+    builder_deposit_request: BuilderDepositRequest,
+}
+
+/// Newtype for testing the RANDAO reveal of Pq, the VRF proof in a block body.
+#[derive(Debug, Clone)]
+pub struct RandaoBodyPq<E: EthSpec> {
+    body: BeaconBlockBodyPq<E>,
 }
 
 /// Newtype for testing parent execution payload processing.
@@ -116,7 +154,9 @@ impl<E: EthSpec> Operation<E> for Attestation<E> {
     }
 
     fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        if fork_name < ForkName::Electra {
+        if fork_name.pq_enabled() {
+            Ok(Self::Pq(ssz_decode_file(path)?))
+        } else if fork_name < ForkName::Electra {
             Ok(Self::Base(ssz_decode_file(path)?))
         } else {
             Ok(Self::Electra(ssz_decode_file(path)?))
@@ -172,7 +212,9 @@ impl<E: EthSpec> Operation<E> for AttesterSlashing<E> {
     }
 
     fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        if fork_name.gloas_enabled() {
+        if fork_name.pq_enabled() {
+            Ok(Self::Pq(ssz_decode_file(path)?))
+        } else if fork_name.gloas_enabled() {
             Ok(Self::Gloas(ssz_decode_file(path)?))
         } else if fork_name.electra_enabled() {
             Ok(Self::Electra(ssz_decode_file(path)?))
@@ -237,6 +279,11 @@ impl<E: EthSpec> Operation<E> for ProposerSlashing {
         "proposer_slashing".into()
     }
 
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        // From Pq on the slashed headers carry XMSS signatures, see `ProposerSlashingPq`.
+        !fork_name.pq_enabled()
+    }
+
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
         ssz_decode_file(path)
     }
@@ -259,11 +306,49 @@ impl<E: EthSpec> Operation<E> for ProposerSlashing {
     }
 }
 
+impl<E: EthSpec> Operation<E> for ProposerSlashingPq {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "proposer_slashing".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        let mut ctxt = ConsensusContext::new(state.slot());
+        initialize_progressive_balances_cache(state, spec)?;
+        process_proposer_slashings_pq(
+            state,
+            std::slice::from_ref(self),
+            VerifySignatures::True,
+            &mut ctxt,
+            spec,
+        )
+    }
+}
+
 impl<E: EthSpec> Operation<E> for SignedVoluntaryExit {
     type Error = BlockProcessingError;
 
     fn handler_name() -> String {
         "voluntary_exit".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        // Removed in Pq: voluntary exits are execution requests.
+        !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -297,7 +382,7 @@ impl<E: EthSpec> Operation<E> for VoluntaryExitChurn {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        fork_name.gloas_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -364,7 +449,8 @@ impl<E: EthSpec> Operation<E> for SyncAggregate<E> {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.altair_enabled()
+        // Sync committees are removed in Pq.
+        fork_name.altair_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -507,8 +593,8 @@ impl<E: EthSpec> Operation<E> for SignedExecutionPayloadEnvelope<E> {
         false
     }
 
-    fn decode(path: &Path, _: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
-        ssz_decode_file(path)
+    fn decode(path: &Path, fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file_with(path, |bytes| Self::from_ssz_bytes_by_fork(bytes, fork_name))
     }
 
     fn apply_to(
@@ -548,7 +634,8 @@ impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlock<E> {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        // From Pq on the bid carries an XMSS signature, see `ExecutionPayloadBidBlockPq`.
+        fork_name.gloas_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -563,6 +650,71 @@ impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlock<E> {
     ) -> Result<(), BlockProcessingError> {
         process_execution_payload_bid(state, &self.signed_bid, VerifySignatures::True, spec)?;
         Ok(())
+    }
+}
+
+impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlockPq<E> {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "execution_payload_bid".into()
+    }
+
+    fn filename() -> String {
+        "execution_payload_bid.ssz_snappy".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path).map(|signed_bid| ExecutionPayloadBidBlockPq { signed_bid })
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        process_execution_payload_bid_pq(state, &self.signed_bid, VerifySignatures::True, spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for RandaoBodyPq<E> {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "randao".into()
+    }
+
+    fn filename() -> String {
+        "body.ssz_snappy".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path).map(|body| RandaoBodyPq { body })
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        let mut ctxt = ConsensusContext::new(state.slot());
+        process_randao_pq(
+            state,
+            &self.body.randao_reveal,
+            VerifySignatures::True,
+            &mut ctxt,
+            spec,
+        )
     }
 }
 
@@ -581,9 +733,17 @@ impl<E: EthSpec> Operation<E> for ParentExecutionPayloadBlock<E> {
         fork_name.gloas_enabled()
     }
 
-    fn decode(path: &Path, _fork_name: ForkName, spec: &ChainSpec) -> Result<Self, Error> {
-        ssz_decode_file_with(path, |bytes| BeaconBlock::from_ssz_bytes(bytes, spec))
-            .map(|block| ParentExecutionPayloadBlock { block })
+    fn decode(path: &Path, fork_name: ForkName, spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file_with(path, |bytes| {
+            if fork_name.pq_enabled() {
+                // Some Pq tests run with `PQ_FORK_EPOCH` after the slot of the block, to build
+                // on a parent from before the fork. The block is a Pq block all the same.
+                BeaconBlockPq::from_ssz_bytes(bytes).map(BeaconBlock::Pq)
+            } else {
+                BeaconBlock::from_ssz_bytes(bytes, spec)
+            }
+        })
+        .map(|block| ParentExecutionPayloadBlock { block })
     }
 
     fn apply_to(
@@ -656,7 +816,8 @@ impl<E: EthSpec> Operation<E> for SignedBlsToExecutionChange {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.capella_enabled()
+        // Removed in Pq.
+        fork_name.capella_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -712,7 +873,8 @@ impl<E: EthSpec> Operation<E> for DepositRequest {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.electra_enabled()
+        // From Pq on a preregistration can bind a deposit, see `DepositRequestPq`.
+        fork_name.electra_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -726,6 +888,108 @@ impl<E: EthSpec> Operation<E> for DepositRequest {
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         process_deposit_requests(state, std::slice::from_ref(self), spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for DepositRequestPq {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "deposit_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path).map(|deposit_request| DepositRequestPq { deposit_request })
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        _spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        process_deposit_request_pq(state, &self.deposit_request)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for ValidatorPreregistrationRequest {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "validator_preregistration_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        state.update_pubkey_cache()?;
+        process_validator_preregistration_request(state, self, spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for BuilderPreregistrationRequest {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "builder_preregistration_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        state.update_pubkey_cache()?;
+        process_builder_preregistration_request(state, self, spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for VoluntaryExitRequest {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "voluntary_exit_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path)
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        process_voluntary_exit_request(state, self, spec)
     }
 }
 
@@ -763,7 +1027,9 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        // From Pq on a deposit names its builder by an XMSS public key, see
+        // `BuilderDepositRequestPq`.
+        fork_name.gloas_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -777,6 +1043,33 @@ impl<E: EthSpec> Operation<E> for BuilderDepositRequest {
         _extra: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
         process_builder_deposit_requests(state, std::slice::from_ref(self), spec)
+    }
+}
+
+impl<E: EthSpec> Operation<E> for BuilderDepositRequestPq {
+    type Error = BlockProcessingError;
+
+    fn handler_name() -> String {
+        "builder_deposit_request".into()
+    }
+
+    fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        fork_name.pq_enabled()
+    }
+
+    fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
+        ssz_decode_file(path).map(|builder_deposit_request| BuilderDepositRequestPq {
+            builder_deposit_request,
+        })
+    }
+
+    fn apply_to(
+        &self,
+        state: &mut BeaconState<E>,
+        spec: &ChainSpec,
+        _extra: &Operations<E, Self>,
+    ) -> Result<(), BlockProcessingError> {
+        process_builder_deposit_request_pq(state, &self.builder_deposit_request, spec)
     }
 }
 
@@ -813,7 +1106,8 @@ impl<E: EthSpec> Operation<E> for PayloadAttestation<E> {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        // Blocks no longer carry payload attestations from Pq on.
+        fork_name.gloas_enabled() && !fork_name.pq_enabled()
     }
 
     fn decode(path: &Path, _fork_name: ForkName, _spec: &ChainSpec) -> Result<Self, Error> {
@@ -828,6 +1122,24 @@ impl<E: EthSpec> Operation<E> for PayloadAttestation<E> {
     ) -> Result<(), BlockProcessingError> {
         let mut ctxt = ConsensusContext::new(state.slot());
         process_payload_attestation(state, self, 0, VerifySignatures::True, &mut ctxt, spec)
+    }
+}
+
+/// Decodes the pre- or post-state of an operations test.
+///
+/// Some Pq tests run with `PQ_FORK_EPOCH` after the slot of the state, to build on a parent from
+/// before the fork. The state is a Pq state all the same, so it is not decoded by its slot.
+fn decode_operations_state<E: EthSpec>(
+    path: &Path,
+    fork_name: ForkName,
+    spec: &ChainSpec,
+) -> Result<BeaconState<E>, Error> {
+    if fork_name.pq_enabled() {
+        ssz_decode_file_with(path, |bytes| {
+            BeaconState::from_ssz_bytes_by_fork(bytes, fork_name)
+        })
+    } else {
+        ssz_decode_state(path, spec)
     }
 }
 
@@ -850,7 +1162,7 @@ impl<E: EthSpec, O: Operation<E>> LoadCase for Operations<E, O> {
             None
         };
 
-        let pre = ssz_decode_state(&path.join("pre.ssz_snappy"), spec)?;
+        let pre = decode_operations_state(&path.join("pre.ssz_snappy"), fork_name, spec)?;
 
         // Check BLS setting here before SSZ deserialization, as most types require signatures
         // to be valid.
@@ -863,7 +1175,7 @@ impl<E: EthSpec, O: Operation<E>> LoadCase for Operations<E, O> {
         };
         let post_filename = path.join("post.ssz_snappy");
         let post = if post_filename.is_file() {
-            Some(ssz_decode_state(&post_filename, spec)?)
+            Some(decode_operations_state(&post_filename, fork_name, spec)?)
         } else {
             None
         };

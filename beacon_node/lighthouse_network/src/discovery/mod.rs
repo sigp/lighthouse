@@ -1266,6 +1266,7 @@ mod tests {
             &EnrForkId::default(),
             custody_group_count,
             next_fork_digest,
+            types::ForkName::Gloas,
             &spec,
         )
         .unwrap();

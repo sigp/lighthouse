@@ -69,6 +69,17 @@ pub const CONTENT_TYPE_HEADER: &str = "Content-Type";
 pub const SSZ_CONTENT_TYPE_HEADER: &str = "application/octet-stream";
 pub const JSON_CONTENT_TYPE_HEADER: &str = "application/json";
 
+/// The fork that the `Eth-Consensus-Version` header of a response names.
+fn consensus_version_from_headers(headers: &HeaderMap) -> Result<ForkName, Error> {
+    headers
+        .get(CONSENSUS_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<ForkName>().ok())
+        .ok_or_else(|| {
+            Error::InvalidHeaders("missing or invalid Eth-Consensus-Version header".into())
+        })
+}
+
 /// Specific optimized timeout constants for HTTP requests involved in different validator duties.
 /// This can help ensure that proper endpoint fallback occurs.
 const HTTP_ATTESTATION_TIMEOUT_QUOTIENT: u32 = 4;
@@ -1988,6 +1999,32 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    /// `POST v2/beacon/pool/attestations` with the attestations of the Pq fork, each with the XMSS
+    /// signature of its attester.
+    pub async fn post_beacon_pool_attestations_pq(
+        &self,
+        attestations: &[SingleAttestationPq],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("attestations");
+
+        self.post_with_timeout_and_consensus_header(
+            path,
+            &attestations,
+            self.timeouts.attestation,
+            fork_name,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `GET v1/beacon/pool/attestations?slot,committee_index`
     pub async fn get_beacon_pool_attestations_v1<E: EthSpec>(
         &self,
@@ -2143,6 +2180,41 @@ impl BeaconNodeHttpClient {
         self.get(path).await
     }
 
+    /// `POST beacon/pool/proposer_slashings` with a proposer slashing of the Pq fork, whose
+    /// headers carry XMSS signatures.
+    pub async fn post_beacon_pool_proposer_slashings_pq(
+        &self,
+        slashing: &ProposerSlashingPq,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("proposer_slashings");
+
+        self.post(path, slashing).await?;
+
+        Ok(())
+    }
+
+    /// `GET beacon/pool/proposer_slashings` of a node at the Pq fork, whose pool holds the
+    /// proposer slashings with XMSS signatures.
+    pub async fn get_beacon_pool_proposer_slashings_pq(
+        &self,
+    ) -> Result<GenericResponse<Vec<ProposerSlashingPq>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("proposer_slashings");
+
+        self.get(path).await
+    }
+
     /// `POST beacon/pool/voluntary_exits`
     pub async fn post_beacon_pool_voluntary_exits(
         &self,
@@ -2218,6 +2290,50 @@ impl BeaconNodeHttpClient {
     pub async fn post_beacon_pool_payload_attestations_ssz(
         &self,
         messages: &[PayloadAttestationMessage],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        let ssz_body: Vec<u8> = messages.iter().flat_map(|m| m.as_ssz_bytes()).collect();
+
+        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` with the payload attestation messages of the Pq
+    /// fork, each with the XMSS signature of its validator.
+    pub async fn post_beacon_pool_payload_attestations_pq(
+        &self,
+        messages: &[PayloadAttestationMessagePq],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        self.post_generic_with_consensus_version(path, &messages, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` (SSZ) with the payload attestation messages of the
+    /// Pq fork.
+    pub async fn post_beacon_pool_payload_attestations_pq_ssz(
+        &self,
+        messages: &[PayloadAttestationMessagePq],
         fork_name: ForkName,
     ) -> Result<(), Error> {
         let mut path = self.eth_path(V1)?;
@@ -3119,7 +3235,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_path(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: &RandaoRevealQuery,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3165,7 +3281,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         include_payload: bool,
         builder_config: &BuilderConfig,
@@ -3197,7 +3313,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_modular<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3208,7 +3324,7 @@ impl BeaconNodeHttpClient {
         let path = self
             .post_validator_blocks_v4_path(
                 slot,
-                randao_reveal,
+                &randao_reveal.into(),
                 graffiti,
                 skip_randao_verification,
                 include_payload,
@@ -3260,7 +3376,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_ssz<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         include_payload: bool,
         builder_config: &BuilderConfig,
@@ -3287,7 +3403,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_modular_ssz<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3298,7 +3414,7 @@ impl BeaconNodeHttpClient {
         let path = self
             .post_validator_blocks_v4_path(
                 slot,
-                randao_reveal,
+                &randao_reveal.into(),
                 graffiti,
                 skip_randao_verification,
                 include_payload,
@@ -3380,13 +3496,21 @@ impl BeaconNodeHttpClient {
             .push(&slot.to_string())
             .push(&beacon_block_root.to_string());
 
-        let opt_response = self
-            .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_validator_block)
+        let opt_envelope = self
+            .get_response_with_response_headers(
+                path,
+                Accept::Ssz,
+                self.timeouts.get_validator_block,
+                |response, headers| async move {
+                    let fork_name = consensus_version_from_headers(&headers)?;
+                    let response_bytes = response.bytes().await?;
+                    ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&response_bytes, fork_name)
+                        .map_err(Error::InvalidSsz)
+                },
+            )
             .await?;
 
-        let response_bytes = opt_response.ok_or(Error::StatusCode(StatusCode::NOT_FOUND))?;
-
-        ExecutionPayloadEnvelope::from_ssz_bytes(&response_bytes).map_err(Error::InvalidSsz)
+        opt_envelope.ok_or(Error::StatusCode(StatusCode::NOT_FOUND))
     }
 
     /// Path for `v1/beacon/execution_payload_envelopes`
@@ -3619,15 +3743,18 @@ impl BeaconNodeHttpClient {
         block_id: BlockId,
     ) -> Result<Option<SignedExecutionPayloadEnvelope<E>>, Error> {
         let path = self.get_beacon_execution_payload_envelopes_path(block_id)?;
-        let opt_response = self
-            .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_beacon_blocks_ssz)
-            .await?;
-        match opt_response {
-            Some(bytes) => SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
-                .map(Some)
-                .map_err(Error::InvalidSsz),
-            None => Ok(None),
-        }
+        self.get_response_with_response_headers(
+            path,
+            Accept::Ssz,
+            self.timeouts.get_beacon_blocks_ssz,
+            |response, headers| async move {
+                let fork_name = consensus_version_from_headers(&headers)?;
+                let response_bytes = response.bytes().await?;
+                SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&response_bytes, fork_name)
+                    .map_err(Error::InvalidSsz)
+            },
+        )
+        .await
     }
 
     /// `GET v2/validator/blocks/{slot}` in ssz format

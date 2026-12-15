@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::info;
 use types::{
-    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName, Hash256,
-    PayloadAttestationData, PayloadAttestationMessage, SignedBlindedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncDuty,
+    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName,
+    ForkVersionDecode, Hash256, PayloadAttestationData, PayloadAttestationMessage,
+    PayloadAttestationMessagePq, SignedBlindedBeaconBlock, SignedContributionAndProof,
+    SignedExecutionPayloadEnvelope, Slot, SyncCommitteeContribution, SyncCommitteeMessage,
+    SyncDuty,
 };
 
 pub struct MockBeaconNode<E: EthSpec> {
@@ -30,6 +31,7 @@ pub struct MockBeaconNode<E: EthSpec> {
     pub execution_payload_envelope_contents:
         Arc<Mutex<Vec<SignedExecutionPayloadEnvelopeContents<E>>>>,
     pub payload_attestation_message: Arc<Mutex<Vec<PayloadAttestationMessage>>>,
+    pub payload_attestation_message_pq: Arc<Mutex<Vec<PayloadAttestationMessagePq>>>,
     pub builder_preferences: Arc<Mutex<Vec<SubmittedBuilderPreferences>>>,
     pub sync_committee_messages: Arc<Mutex<Vec<SyncCommitteeMessage>>>,
     pub sync_committee_contributions: Arc<Mutex<Vec<SignedContributionAndProof<E>>>>,
@@ -52,6 +54,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
             execution_payload_envelope: Arc::new(Mutex::new(Vec::new())),
             execution_payload_envelope_contents: Arc::new(Mutex::new(Vec::new())),
             payload_attestation_message: Arc::new(Mutex::new(Vec::new())),
+            payload_attestation_message_pq: Arc::new(Mutex::new(Vec::new())),
             builder_preferences: Arc::new(Mutex::new(Vec::new())),
             sync_committee_messages: Arc::new(Mutex::new(Vec::new())),
             sync_committee_contributions: Arc::new(Mutex::new(Vec::new())),
@@ -392,12 +395,18 @@ impl<E: EthSpec> MockBeaconNode<E> {
         .unwrap();
 
         let ssz_bytes = envelope.as_ssz_bytes();
+        // The client decodes the variant that the consensus version names.
+        let consensus_version = match envelope {
+            ExecutionPayloadEnvelope::Gloas(_) => ForkName::Gloas,
+            ExecutionPayloadEnvelope::Pq(_) => ForkName::Pq,
+        };
 
         self.server
             .mock("GET", Matcher::Regex(path_pattern.to_string()))
             .match_header("accept", "application/octet-stream")
             .with_status(200)
             .with_header("content-type", "application/octet-stream")
+            .with_header(CONSENSUS_VERSION_HEADER, &consensus_version.to_string())
             .with_body(ssz_bytes)
             .create()
     }
@@ -565,6 +574,33 @@ impl<E: EthSpec> MockBeaconNode<E> {
     }
 
     /// Mocks `POST /eth/v1/beacon/pool/payload_attestations` (SSZ) returning error
+    /// Mocks `POST /eth/v1/beacon/pool/payload_attestations` (SSZ) for the messages of the Pq
+    /// fork, which must be sent with that fork as consensus version.
+    pub fn mock_post_beacon_pool_payload_attestations_pq_ssz(&mut self) -> Mock {
+        let path_pattern = Regex::new(r"^/eth/v1/beacon/pool/payload_attestations$").unwrap();
+        let payload_attestation_message_pq = Arc::clone(&self.payload_attestation_message_pq);
+
+        self.server
+            .mock("POST", Matcher::Regex(path_pattern.to_string()))
+            .match_header("content-type", "application/octet-stream")
+            .match_header(CONSENSUS_VERSION_HEADER, "pq")
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body = request.body().expect("Failed to get request body");
+                let chunk_size = <PayloadAttestationMessagePq as Decode>::ssz_fixed_len();
+                let messages = body.chunks(chunk_size).map(|chunk| {
+                    PayloadAttestationMessagePq::from_ssz_bytes(chunk)
+                        .expect("Failed to deserialize PayloadAttestationMessagePq from SSZ")
+                });
+                payload_attestation_message_pq
+                    .lock()
+                    .unwrap()
+                    .extend(messages);
+                vec![]
+            })
+            .create()
+    }
+
     pub fn mock_post_beacon_pool_payload_attestations_ssz_error(&mut self) -> Mock {
         let path_pattern = Regex::new(r"^/eth/v1/beacon/pool/payload_attestations$").unwrap();
 
@@ -601,8 +637,12 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(body)
-                    .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
+                // The mock only matches requests whose consensus version is Gloas.
+                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    body,
+                    ForkName::Gloas,
+                )
+                .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
                 execution_payload_envelope.lock().unwrap().push(envelope);
                 vec![]
             })
@@ -617,7 +657,12 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let contents = SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes(body)
+                // The mock only matches requests whose consensus version is Gloas.
+                let contents =
+                    SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes_for_fork(
+                        body,
+                        ForkName::Gloas,
+                    )
                     .expect(
                         "Failed to deserialize SignedExecutionPayloadEnvelopeContents from SSZ",
                     );

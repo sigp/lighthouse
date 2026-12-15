@@ -17,6 +17,7 @@ use std::thread::sleep;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+pub mod pq_validator_definitions;
 pub mod validator_definitions;
 
 pub use eth2_keystore;

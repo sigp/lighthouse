@@ -515,7 +515,7 @@ impl ForkChoiceTest {
             attester_index: validator_index as u64,
             committee_index,
             data: attestation.data().clone(),
-            signature: attestation.signature().clone(),
+            signature: attestation.signature().unwrap().clone(),
         };
 
         let mut verified_attestation = self
@@ -858,6 +858,9 @@ async fn invalid_attestation_empty_bitfield() {
                 IndexedAttestation::Gloas(att) => {
                     att.attesting_indices = Default::default();
                 }
+                IndexedAttestation::Pq(att) => {
+                    att.attesting_indices = Default::default();
+                }
             },
             |result| {
                 assert_invalid_attestation!(result, InvalidAttestation::EmptyAggregationBitfield)
@@ -1056,7 +1059,8 @@ async fn non_block_payload_attestation_for_previous_slot_is_rejected() {
         .fork_choice_write_lock()
         .on_payload_attestation(
             s_plus_1,
-            &payload_attestation,
+            &payload_attestation.data,
+            &payload_attestation.attesting_indices,
             AttestationFromBlock::False,
             ptc,
         );

@@ -51,8 +51,8 @@ use tracing::{debug, error, info, warn};
 use tree_hash::TreeHash;
 use types::data::CustodyIndex;
 use types::{
-    BeaconState, BlobSidecarList, ChainSpec, ColumnIndex, DataColumnSidecarList, EthSpec, Hash256,
-    SignedBeaconBlock, Slot,
+    BeaconBlock, BeaconState, BlobSidecarList, ChainSpec, ColumnIndex, DataColumnSidecarList,
+    EthSpec, Hash256, SignedBeaconBlock, Slot, XmssSignature,
 };
 
 /// An empty struct used to "witness" all the `BeaconChainTypes` traits. It has no user-facing
@@ -986,6 +986,7 @@ where
             op_pool: self.op_pool.ok_or("Cannot build without op pool")?,
             // TODO: allow for persisting and loading the pool from disk.
             naive_aggregation_pool: <_>::default(),
+            single_attestation_pool: <_>::default(),
             // TODO: allow for persisting and loading the pool from disk.
             naive_sync_aggregation_pool: <_>::default(),
             // TODO: allow for persisting and loading the pool from disk.
@@ -1012,6 +1013,7 @@ where
             pending_payload_envelopes: <_>::default(),
             observed_voluntary_exits: <_>::default(),
             observed_proposer_slashings: <_>::default(),
+            observed_proposer_slashings_pq: <_>::default(),
             observed_attester_slashings: <_>::default(),
             observed_bls_to_execution_changes: <_>::default(),
             execution_layer: self.execution_layer.clone(),
@@ -1450,12 +1452,15 @@ fn make_genesis_block<E: EthSpec>(
         .update_tree_hash_cache()
         .map_err(|e| format!("Error hashing genesis state: {:?}", e))?;
 
-    Ok(SignedBeaconBlock::from_block(
-        block,
-        // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
-        // block consistent with every other block.
-        Signature::empty(),
-    ))
+    // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
+    // block consistent with every other block. It is of the scheme of the genesis fork.
+    match block {
+        block @ BeaconBlock::Pq(_) => {
+            SignedBeaconBlock::from_block_pq(block, XmssSignature::empty())
+        }
+        block => SignedBeaconBlock::from_block(block, Signature::empty()),
+    }
+    .map_err(|e| format!("Error building signed genesis block: {:?}", e))
 }
 
 // Helper function to return more useful errors when reading from the database.
@@ -1515,10 +1520,14 @@ fn build_data_columns_from_blobs<E: EthSpec>(
                 .kzg_commitments_merkle_proof()
                 .map_err(|e| format!("Failed to compute kzg commitments merkle proof: {e:?}"))?;
 
+            let signed_block_header = block
+                .signed_block_header()
+                .map_err(|e| format!("Failed to build signed block header: {e:?}"))?;
+
             build_data_column_sidecars_fulu(
                 kzg_commitments,
                 kzg_commitments_inclusion_proof,
-                block.signed_block_header(),
+                signed_block_header,
                 blob_cells_and_proofs_vec,
                 spec,
             )
@@ -1642,7 +1651,7 @@ mod test {
         .expect("should build state");
 
         assert_eq!(
-            state.eth1_data().block_hash,
+            state.eth1_data().unwrap().block_hash,
             Hash256::from_slice(&[0x42; 32]),
             "eth1 block hash should be co-ordinated junk"
         );

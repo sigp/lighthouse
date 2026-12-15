@@ -15,6 +15,7 @@ pub enum LightClientError {
     BeaconBlockBodyError,
     InconsistentFork,
     HezeNotImplemented,
+    PqNotImplemented,
 }
 
 impl From<ssz_types::Error> for LightClientError {

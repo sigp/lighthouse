@@ -135,6 +135,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
                 continue;
             }
 
+            // A Pq proposer builds its own payload, and the beacon node does not accept
+            // proposer preferences at Pq, so none are signed: each would spend a leaf of the
+            // proposer's XMSS key.
+            if fork_name.pq_enabled() {
+                continue;
+            }
+
             let (dependent_root, duties) = {
                 let proposers = self.duties_service.proposers.read();
                 match proposers.get(&epoch) {
