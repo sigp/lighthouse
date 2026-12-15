@@ -108,8 +108,10 @@ impl<E: EthSpec> OperationPool<E> {
         Self::default()
     }
 
-    /// Insert a sync contribution into the pool. We don't aggregate these contributions until they
-    /// are retrieved from the pool.
+    /// Insert a sync contribution into the pool.
+    ///
+    /// If a contribution for the same subcommittee is already stored and the two have no signers
+    /// in common, they are aggregated. Otherwise the one with more bits set is kept.
     ///
     /// ## Note
     ///
@@ -128,9 +130,8 @@ impl<E: EthSpec> OperationPool<E> {
             }
             Entry::Occupied(mut entry) => {
                 // If contributions exists for this key, check whether there exists a contribution
-                // with a matching `subcommittee_index`. If one exists, check whether the new or
-                // old contribution has more aggregation bits set. If the new one does, add it to the
-                // pool in place of the old one.
+                // with a matching `subcommittee_index`. If one exists and the signers are
+                // disjoint, aggregate the two. Otherwise keep whichever has more bits set.
                 let existing_contributions = entry.get_mut();
                 match existing_contributions
                     .iter_mut()
@@ -138,9 +139,13 @@ impl<E: EthSpec> OperationPool<E> {
                         existing_contribution.subcommittee_index == contribution.subcommittee_index
                     }) {
                     Some(existing_contribution) => {
-                        // Only need to replace the contribution if the new contribution has more
-                        // bits set.
-                        if existing_contribution.aggregation_bits.num_set_bits()
+                        if existing_contribution
+                            .aggregation_bits
+                            .intersection(&contribution.aggregation_bits)
+                            .is_zero()
+                        {
+                            existing_contribution.aggregate(&contribution);
+                        } else if existing_contribution.aggregation_bits.num_set_bits()
                             < contribution.aggregation_bits.num_set_bits()
                         {
                             *existing_contribution = contribution;
