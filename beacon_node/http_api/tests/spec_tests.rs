@@ -682,73 +682,38 @@ fn check_type(
     endpoint: &str,
 ) -> Result<(), String> {
     // List of schema_type available: https://docs.rs/oas3/latest/oas3/spec/enum.SchemaType.html
-    match schema_type {
-        SchemaType::Boolean => {
-            if !result_json.is_boolean() {
-                return Err(format!(
-                    "Type check failed for endpoint {}. Expected boolean, got {}.",
-                    endpoint, result_json
-                ));
-            }
-        }
-        SchemaType::Integer | SchemaType::Number => {
-            if !result_json.is_number() {
-                return Err(format!(
-                    "Type check failed for endpoint {}. Expected number, got {}.",
-                    endpoint, result_json
-                ));
-            }
-        }
-        SchemaType::String => {
-            if !result_json.is_string() {
-                return Err(format!(
-                    "Type check failed for endpoint {}. Expected string, got {}.",
-                    endpoint, result_json
-                ));
-            }
-            // For String type, we can further check the result_json against the regex pattern defined in the spec
-            if let Some(ref pattern) = object_schema.pattern {
-                // Using Regex::new(pattern) would error: CompiledTooBig(10485760)
-                // Resize the regex limit to enable the pattern check for blob: ^0x[a-fA-F0-9]{262144}$
-                let regex = RegexBuilder::new(pattern)
-                    .size_limit(100000000)
-                    .build()
-                    .unwrap();
-                let result = result_json.as_str().unwrap();
-                if !regex.is_match(result) {
-                    return Err(format!(
-                        "Regex pattern check failed for endpoint {}. Regex pattern is {}, result is {}",
-                        endpoint, regex, result
-                    ));
-                }
-            }
-        }
-        SchemaType::Array => {
-            if !result_json.is_array() {
-                return Err(format!(
-                    "Type check failed for endpoint {}. Expected array, got {}.",
-                    endpoint, result_json
-                ));
-            }
-        }
-        SchemaType::Object => {
-            if !result_json.is_object() {
-                return Err(format!(
-                    "Type check failed for endpoint {}. Expected object, got {}.",
-                    endpoint, result_json
-                ));
-            }
-        }
-        SchemaType::Null => {
-            if !result_json.is_null() {
-                return Err(format!(
-                    "Type check failed for endpoint {}. Expected null, got {}.",
-                    endpoint, result_json
-                ));
-            }
-        }
+    let is_type_matched = match schema_type {
+        SchemaType::Boolean => result_json.is_boolean(),
+        SchemaType::Integer | SchemaType::Number => result_json.is_number(),
+        SchemaType::String => result_json.is_string(),
+        SchemaType::Array => result_json.is_array(),
+        SchemaType::Object => result_json.is_object(),
+        SchemaType::Null => result_json.is_null(),
+    };
+    if !is_type_matched {
+        return Err(format!(
+            "Type check failed for endpoint {}. Expected {:?}, got {}.",
+            endpoint, schema_type, result_json
+        ));
     }
 
+    // For String type, we can further check the result_json against the regex pattern defined in the spec
+    if let Some(ref pattern) = object_schema.pattern
+        && let Some(result) = result_json.as_str()
+    {
+        // Using Regex::new(pattern) would error: CompiledTooBig(10485760)
+        // Resize the regex limit to enable the pattern check for blob: ^0x[a-fA-F0-9]{262144}$
+        let regex = RegexBuilder::new(pattern)
+            .size_limit(100000000)
+            .build()
+            .unwrap();
+        if !regex.is_match(result) {
+            return Err(format!(
+                "Regex pattern check failed for endpoint {}. Regex pattern is {}, result is {}",
+                endpoint, regex, result
+            ));
+        }
+    }
     Ok(())
 }
 
