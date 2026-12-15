@@ -3,8 +3,12 @@ use std::{sync::Arc, time::Duration};
 use fork_choice::PayloadStatus;
 use proto_array::{ParentPayloadStatus, ProposerHeadError};
 use slot_clock::SlotClock;
-use tracing::{debug, error, info, instrument, warn};
-use types::{BeaconState, EthSpec, Hash256, SignedExecutionPayloadEnvelopeSummary, Slot};
+use tracing::{debug, debug_span, error, info, instrument, warn};
+use types::consts::altair::SYNC_COMMITTEE_SUBNET_COUNT;
+use types::{
+    BeaconState, EthSpec, Hash256, SignedExecutionPayloadEnvelopeSummary, Slot,
+    SyncContributionData,
+};
 
 use crate::{
     BeaconChain, BeaconChainTypes, BlockProductionError, StateSkipConfig,
@@ -296,5 +300,46 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             parent_payload_status,
             parent_envelope,
         })
+    }
+
+    /// Copy the naive sync committee contributions for the parent slot of `state` into the op
+    /// pool. This lets sync committee messages reach the block even when no aggregator published
+    /// a contribution for their subcommittee.
+    ///
+    /// Like the naive attestation import, this does not apply the optimistic filter used by
+    /// `get_aggregated_sync_committee_contribution`: the contributions are for the parent of the
+    /// block being produced, so they are only as optimistic as the block itself.
+    pub(crate) fn import_naive_sync_contributions(&self, state: &BeaconState<T::EthSpec>) {
+        let _guard = debug_span!("import_naive_sync_aggregation_pool").entered();
+
+        // Sync aggregates are formed from the contributions of the previous slot. If the block
+        // root is unavailable, `get_sync_aggregate` will fail and report it.
+        let slot = state.slot().saturating_sub(1u64);
+        let Ok(&beacon_block_root) = state.get_block_root(slot) else {
+            return;
+        };
+
+        let contributions = {
+            let naive_pool = self.naive_sync_aggregation_pool.read();
+            (0..SYNC_COMMITTEE_SUBNET_COUNT)
+                .filter_map(|subcommittee_index| {
+                    naive_pool.get(&SyncContributionData {
+                        slot,
+                        beacon_block_root,
+                        subcommittee_index,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for contribution in contributions {
+            if let Err(e) = self.op_pool.insert_sync_contribution(contribution) {
+                // Don't stop block production if there's an error, just create a log.
+                error!(
+                    reason = ?e,
+                    "Sync contribution did not transfer to op pool"
+                );
+            }
+        }
     }
 }
