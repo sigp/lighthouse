@@ -6144,6 +6144,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let sync_aggregate = if matches!(&state, BeaconState::Base(_)) {
             None
         } else {
+            self.import_naive_sync_contributions(&state);
             let sync_aggregate = self
                 .op_pool
                 .get_sync_aggregate(&state)

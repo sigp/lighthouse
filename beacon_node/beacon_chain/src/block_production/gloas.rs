@@ -669,6 +669,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let slot = state.slot();
 
+        self.import_naive_sync_contributions(&state);
         let sync_aggregate = self
             .op_pool
             .get_sync_aggregate(&state)
