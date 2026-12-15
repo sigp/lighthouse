@@ -18,7 +18,9 @@ use eth2::types::{
 use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER};
 use http_api::test_utils::{ApiServer, create_api_server};
 use lighthouse_network::PeerId;
-use oas3::spec::{ObjectOrReference, ObjectSchema, Operation, Schema, SchemaType, SchemaTypeSet};
+use oas3::spec::{
+    ObjectOrReference, ObjectSchema, Operation, Response, Schema, SchemaType, SchemaTypeSet,
+};
 use regex::RegexBuilder;
 use reqwest::Client;
 use reqwest::header::ACCEPT;
@@ -48,6 +50,7 @@ const DEPRECATED_ENDPOINTS: &[&str] = &[
     "/eth/v1/beacon/blinded_blocks/{block_id}",
     "/eth/v2/beacon/blinded_blocks",
     "/eth/v1/debug/fork_choice",
+    "/eth/v1/beacon/light_client/bootstrap/{block_root}",
 ];
 
 const SLOTS_PER_EPOCH: u64 = 32;
@@ -446,7 +449,10 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
                     required_headers_from_operation(get_operation),
                 );
                 // Collect all GET endpoints that support SSZ response
-                if has_ssz_response(get_operation) {
+                if return_response_from_operation(get_operation)
+                    .content
+                    .contains_key(SSZ_CONTENT_TYPE_HEADER)
+                {
                     get_response_ssz.push(endpoint.to_string());
                 }
             };
@@ -466,10 +472,8 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
                     );
                     continue;
                 };
-                let post_request_object_schema = match media_type.schema.clone().unwrap() {
-                    ObjectOrReference::Object(schema) => schema,
-                    ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
-                };
+                let post_request_object_schema =
+                    return_object_schema(media_type.schema.as_ref().unwrap()).clone();
                 // Collect all POST endpoints request body
                 post_request.insert(endpoint.to_string(), post_request_object_schema);
 
@@ -482,7 +486,10 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
                         endpoint.to_string(),
                         required_headers_from_operation(post_operation),
                     );
-                    if has_ssz_response(post_operation) {
+                    if return_response_from_operation(post_operation)
+                        .content
+                        .contains_key(SSZ_CONTENT_TYPE_HEADER)
+                    {
                         post_response_ssz.push(endpoint.to_string());
                     }
                 }
@@ -1284,31 +1291,9 @@ async fn http_api_spec_test() -> Result<(), String> {
     Ok(())
 }
 
-// Helper function to return ObjectSchema from ObjectOrReference<ObjectSchema>
-fn return_object_schema(oor: &ObjectOrReference<ObjectSchema>) -> &ObjectSchema {
-    match oor {
-        ObjectOrReference::Object(object_schema) => object_schema,
-        // All ObjectorReference should be an Object, because the yaml file has resolved/substituted all references
-        // so there should be no Reference left
-        ObjectOrReference::Ref { .. } => {
-            panic!("Should be an Object")
-        }
-    }
-}
-
 // Helper function to extract object schema for responses (the response body of an endpoint) from operation
 fn object_schema_from_operation(operation: &Operation, endpoint: &str) -> Option<ObjectSchema> {
-    // responses if of type: Option<BTreeMap<String, ObjectOrReference<Response>>>
-    let responses = operation.responses.clone().unwrap();
-    // From the responses BTreeMap
-    // where the String can be "200", "400" etc, and the value is of type ObjectOrReference<Response>
-    // with .get("200"), we get to the ObjectOrReference<Response>
-    // So response is of type Response (a struct) after extracting the Object
-    let response = match responses.get("200").unwrap() {
-        ObjectOrReference::Object(object) => object,
-        ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
-    };
-
+    let response = return_response_from_operation(operation);
     // response.content is of type: BTreeMap<String, MediaType>
     // where the key (with type String) is "application/json" (or "application/octet-stream") and the value is type: MediaType
     // media_type is of type MediaType struct
@@ -1324,22 +1309,14 @@ fn object_schema_from_operation(operation: &Operation, endpoint: &str) -> Option
     };
 
     // media_type.schema accesses the field schema in the struct, and it is of type: Option<ObjectOrReference<ObjectSchema>>
-    // After matching with Object enum, object_schema variable is of type ObjectSchema
-    let object_schema = match media_type.schema.clone().unwrap() {
-        ObjectOrReference::Object(schema) => schema,
-        ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
-    };
+    let object_schema = return_object_schema(media_type.schema.as_ref().unwrap()).clone();
 
     Some(object_schema)
 }
 
 // Helper function to extract the required headers in the spec
 fn required_headers_from_operation(operation: &Operation) -> Vec<String> {
-    let responses = operation.responses.clone().unwrap();
-    let response = match responses.get("200").unwrap() {
-        ObjectOrReference::Object(object) => object,
-        ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
-    };
+    let response = return_response_from_operation(operation);
 
     response
         .headers
@@ -1353,13 +1330,27 @@ fn required_headers_from_operation(operation: &Operation) -> Vec<String> {
         .collect()
 }
 
-// Helper function to check if the spec defines an SSZ (application/octet-stream) response
-fn has_ssz_response(operation: &Operation) -> bool {
+// Helper function to return ObjectSchema from ObjectOrReference<ObjectSchema>
+fn return_object_schema(oor: &ObjectOrReference<ObjectSchema>) -> &ObjectSchema {
+    match oor {
+        ObjectOrReference::Object(object_schema) => object_schema,
+        // All ObjectorReference should be an Object, because the yaml file has resolved/substituted all references
+        // so there should be no Reference left
+        ObjectOrReference::Ref { .. } => {
+            panic!("Should be an Object")
+        }
+    }
+}
+// Helper function to return the response from an operation
+fn return_response_from_operation(operation: &Operation) -> Response {
+    // response if of type: Option<BTreeMap<String, ObjectOrReference<Response>>>
     let responses = operation.responses.clone().unwrap();
-    let response = match responses.get("200").unwrap() {
-        ObjectOrReference::Object(object) => object,
+    // From the responses BTreeMap
+    // where the String can be "200", "400" etc, and the value is of type ObjectOrReference<Response>
+    // with .get("200"), we get to the ObjectOrReference<Response>
+    // So response is of type Response (a struct) after extracting the Object
+    match responses.get("200").unwrap() {
+        ObjectOrReference::Object(response) => response.clone(),
         ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
-    };
-
-    response.content.contains_key(SSZ_CONTENT_TYPE_HEADER)
+    }
 }
