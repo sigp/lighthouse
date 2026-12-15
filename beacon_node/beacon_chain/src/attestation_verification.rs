@@ -167,12 +167,13 @@ pub enum Error {
     ///
     /// The peer has sent an invalid message.
     CommitteeIndexInvalid,
-    /// A Gloas aggregate was received before the Gloas fork.
+    /// The aggregate's type is for a fork that is not active yet, so it cannot be packed into a
+    /// block at the current slot.
     ///
     /// ## Peer scoring
     ///
     /// The peer is not necessarily faulty, so it is ignored without penalty.
-    GloasAggregateBeforeGloasFork { slot: Slot },
+    AggregateFromFutureFork { slot: Slot },
     /// The `attestation.data.beacon_block_root` block is unknown.
     ///
     /// ## Peer scoring
@@ -592,7 +593,7 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
                 .fork_name_at_slot::<T::EthSpec>(chain.slot()?)
                 .gloas_enabled()
         {
-            return Err(Error::GloasAggregateBeforeGloasFork {
+            return Err(Error::AggregateFromFutureFork {
                 slot: attestation.data().slot,
             });
         }

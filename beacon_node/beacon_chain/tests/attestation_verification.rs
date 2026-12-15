@@ -1954,7 +1954,7 @@ async fn gloas_aggregate_before_gloas_fork() {
         .err()
         .expect("should reject the Gloas aggregate");
     assert!(
-        matches!(err, AttnError::GloasAggregateBeforeGloasFork { .. }),
+        matches!(err, AttnError::AggregateFromFutureFork { .. }),
         "got {err:?}"
     );
 }
