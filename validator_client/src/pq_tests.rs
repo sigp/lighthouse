@@ -227,14 +227,14 @@ async fn package_key_signs_for_registered_orbit_validator() {
     let registered_root = registered.vrf_root;
     let validator_pubkey = xmss_deposit_pubkey(&public_key);
 
-    for use_cache in [false, true] {
+    for (use_cache, missing_xmss_cache) in [(false, false), (true, false), (true, true)] {
         let mut dirs = dirs(false);
         let keys = dirs._root.path().join("package-keys");
         let secrets = dirs._root.path().join("package-secrets");
         fs::create_dir(&keys).unwrap();
         fs::create_dir(&secrets).unwrap();
         fs::write(keys.join(format!("{public_key}.json")), KEYSTORE).unwrap();
-        fs::write(secrets.join(format!("{public_key}.txt")), PASSWORD).unwrap();
+        let password_path = secrets.join(format!("{public_key}.txt"));
         let cache_file = |extension, record: &[u8]| {
             let path = dirs._root.path().join(format!("validator.{extension}"));
             let mut file = File::create(&path).unwrap();
@@ -249,11 +249,30 @@ async fn package_key_signs_for_registered_orbit_validator() {
             secrets_dir: Some(secrets),
             xmss_leaves: "0:65535".parse().unwrap(),
             vrf_slots: "0:1048575".parse().unwrap(),
-            xmss_cache_file: use_cache.then(|| cache_file("xmss", XMSS_RECORD)),
+            xmss_cache_file: use_cache.then(|| {
+                if missing_xmss_cache {
+                    dirs._root.path().join("missing.xmss")
+                } else {
+                    cache_file("xmss", XMSS_RECORD)
+                }
+            }),
             vrf_cache_file: use_cache.then(|| cache_file("vrf", VRF_RECORD)),
             xmss_cache_url: None,
             vrf_state_url: None,
         });
+        if missing_xmss_cache {
+            // An earlier run saved the definition without its password. With the file mounted,
+            // loading should succeed using the same definitions regardless of the missing cache.
+            let mut validators = bls_validators(&dirs.config).await;
+            let error = load_pq_validator_keys(&mut validators, &dirs.config, &spec, async {
+                Ok(Some(genesis.clone()))
+            })
+            .await
+            .unwrap_err();
+            assert!(error.contains("MissingPqKeystorePassword"), "{error}");
+            assert!(dirs.config.validator_dir.join(PQ_CONFIG_FILENAME).is_file());
+        }
+        fs::write(password_path, PASSWORD).unwrap();
         let mut validators = bls_validators(&dirs.config).await;
         load_pq_validator_keys(&mut validators, &dirs.config, &spec, async {
             Ok(Some(genesis.clone()))
@@ -266,7 +285,10 @@ async fn package_key_signs_for_registered_orbit_validator() {
         );
         let signer = validators.pq_signer(&validator_pubkey).unwrap();
         assert_eq!(signer.identity().account_index(), Some(ACCOUNT as u32));
-        assert_eq!(signer.expanded_xmss_key().is_some(), use_cache);
+        assert_eq!(
+            signer.expanded_xmss_key().is_some(),
+            use_cache && !missing_xmss_cache
+        );
         assert_eq!(signer.is_vrf_tree_expanded(), use_cache);
         let (signature, proof, signing_root) = tokio::task::spawn_blocking({
             let genesis = genesis.clone();

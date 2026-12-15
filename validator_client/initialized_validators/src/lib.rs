@@ -157,8 +157,6 @@ pub enum Error {
     MissingPqKeystorePassword(PathBuf),
     UnregisteredPqKey(XmssPublicKey),
     PqKeystoreNetwork(signing_method::PqIdentityError),
-    MissingPqAccountPath(PathBuf),
-    PqCacheRead(&'static str, u32, io::Error),
     PqKeyMaterial(XmssPublicKey, signing_method::Error),
     /// Two validators would sign with the same leanXMSS key.
     DuplicatePqPublicKey(XmssPublicKey),
@@ -256,11 +254,12 @@ impl InitializedPqSigner {
         // another signer is never opened.
         let lockfile_path = get_lockfile_path(&keystore_path)
             .ok_or_else(|| Error::BadVotingKeystorePath(keystore_path.clone()))?;
-        let lockfile = Lockfile::new(lockfile_path)?;
-
         let path = keystore_path.clone();
         // Key derivation takes a noticeable fraction of a second, so keep it off the executor.
-        let signer = tokio::task::spawn_blocking(move || {
+        let (signer, lockfile) = tokio::task::spawn_blocking(move || {
+            // Keep this lock in the blocking task even if a sibling keystore fails and the
+            // future driving this task is dropped.
+            let lockfile = Lockfile::new(lockfile_path)?;
             let keystore = PqKeystore::from_json_file(&keystore_path)
                 .map_err(|error| Error::UnableToParsePqKeystore(keystore_path.clone(), error))?;
             let identity = PqValidatorIdentity::from_keystore(&keystore);
@@ -285,18 +284,16 @@ impl InitializedPqSigner {
                 ),
                 (None, None) => return Err(Error::MissingPqKeystorePassword(keystore_path)),
             };
-            let keystore_path_for_cache = keystore_path.clone();
             let account_seed = keystore
                 .decrypt(&password)
                 .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path.clone(), error))?;
             let seeds = PqSeeds::from_validator_account_seed(&account_seed)
                 .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path, error))?;
-            match package {
-                Some(package) => {
-                    package.signer(&keystore_path_for_cache, identity, seeds, xmss_leaves)
-                }
-                None => Ok(PqSigner::new(identity, seeds, xmss_leaves, vrf_tree_depth)),
-            }
+            let signer = match package {
+                Some(package) => package.signer(identity, seeds, xmss_leaves)?,
+                None => PqSigner::new(identity, seeds, xmss_leaves, vrf_tree_depth),
+            };
+            Ok::<_, Error>((signer, lockfile))
         })
         .await
         .map_err(Error::TokioJoin)??;

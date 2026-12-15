@@ -184,6 +184,15 @@ impl PqValidatorDefinitions {
         // A deterministic order keeps the definitions file stable between runs.
         keystore_paths.sort();
 
+        // A failed startup may have persisted definitions before their password files arrived.
+        for def in &mut self.0 {
+            if def.voting_keystore_password.is_none() && def.voting_keystore_password_path.is_none()
+            {
+                def.voting_keystore_password_path =
+                    find_pq_password_path(def.xmss_public_key, secrets_dir.as_ref());
+            }
+        }
+
         let known_paths: HashSet<PathBuf> = self
             .0
             .iter()
@@ -224,11 +233,8 @@ impl PqValidatorDefinitions {
                 );
                 continue;
             }
-            let password_path = default_pq_keystore_password_path(&keystore, secrets_dir.as_ref());
             let voting_keystore_password_path =
-                [password_path.clone(), password_path.with_extension("txt")]
-                    .into_iter()
-                    .find(|path| path.is_file());
+                find_pq_password_path(xmss_public_key, secrets_dir.as_ref());
             new_defs.push(PqValidatorDefinition {
                 enabled: true,
                 xmss_public_key,
@@ -293,14 +299,12 @@ impl PqValidatorDefinitions {
     }
 }
 
-/// The default password path of an ERC-8519 keystore: `secrets_dir/0x<pubkey>`.
-pub fn default_pq_keystore_password_path<P: AsRef<Path>>(
-    keystore: &PqKeystore,
-    secrets_dir: P,
-) -> PathBuf {
-    secrets_dir
-        .as_ref()
-        .join(XmssPublicKey::from(*keystore.pubkey()).to_string())
+/// eth2-val-tools writes extensionless passwords. Egg also exports a flat .txt layout.
+fn find_pq_password_path(pubkey: XmssPublicKey, secrets_dir: &Path) -> Option<PathBuf> {
+    let path = secrets_dir.join(pubkey.to_string());
+    [path.clone(), path.with_extension("txt")]
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 #[cfg(test)]

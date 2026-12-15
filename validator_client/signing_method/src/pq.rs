@@ -246,45 +246,59 @@ impl PqSigner {
         xmss_leaves: RangeInclusive<u32>,
         vrf_slots: RangeInclusive<u32>,
         registered_root: VrfRoot,
-        xmss_cache: Option<&[u8]>,
-        vrf_cache: Option<&[u8]>,
     ) -> Result<Self, Error> {
         if xmss_leaves.is_empty() || vrf_slots.is_empty() {
             return Err(Error::InvalidPqKeyRange);
         }
-        let mut signer = Self::new(identity, seeds, xmss_leaves.clone(), 0);
-        signer.registered_vrf = Some((vrf_slots.clone(), registered_root));
-        if let Some(bytes) = xmss_cache {
-            let key = XmssSecretKey::from_cache_bytes(
-                signer.seeds.xmss_seed(),
-                identity.xmss_public_key(),
-                bytes,
-            )
-            .filter(|key| key.leaf_indices() == xmss_leaves)
-            .ok_or(Error::InvalidPqXmssCache)?;
-            signer.xmss = OnceLock::from(key);
-        }
-        if let Some(bytes) = vrf_cache {
-            let Some((root, bytes)) = bytes.split_first_chunk::<{ lean_vrf::VRF_VALUE_LEN }>()
-            else {
-                return Err(Error::InvalidPqVrfCache);
-            };
-            let range = [
-                vrf_slots.start().to_le_bytes(),
-                vrf_slots.end().to_le_bytes(),
-            ]
-            .concat();
-            if root != &registered_root.0 || !bytes.starts_with(&range) {
-                return Err(Error::InvalidPqVrfCache);
-            }
-            let tree = lean_vrf::VrfKey::from_cache_bytes(*signer.seeds.vrf_seed(), root, bytes)
-                .ok_or(Error::InvalidPqVrfCache)?;
-            signer.vrf = OnceLock::from(Some(ExpandedVrf {
-                tree: VrfSigningTree::Package(tree),
-                root: registered_root,
-            }));
-        }
+        let mut signer = Self::new(identity, seeds, xmss_leaves, 0);
+        signer.registered_vrf = Some((vrf_slots, registered_root));
         Ok(signer)
+    }
+
+    /// Accept a compact XMSS cache only for a key authenticated by the genesis registry.
+    pub fn load_registered_xmss_cache(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if self.registered_vrf.is_none() {
+            return Err(Error::InvalidPqXmssCache);
+        }
+        let key = XmssSecretKey::from_cache_bytes(
+            self.seeds.xmss_seed(),
+            self.identity.xmss_public_key(),
+            bytes,
+        )
+        .filter(|key| key.leaf_indices() == self.xmss_leaves)
+        .ok_or(Error::InvalidPqXmssCache)?;
+        self.xmss = OnceLock::from(key);
+        Ok(())
+    }
+
+    /// Accept a VRF cache only if its window and root match the registered key.
+    pub fn load_registered_vrf_cache(&mut self, record: &[u8]) -> Result<(), Error> {
+        let (slots, registered_root) = self
+            .registered_vrf
+            .as_ref()
+            .ok_or(Error::InvalidPqVrfCache)?;
+        let (root, bytes) = record
+            .split_first_chunk::<{ lean_vrf::VRF_VALUE_LEN }>()
+            .ok_or(Error::InvalidPqVrfCache)?;
+        let (first, rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(Error::InvalidPqVrfCache)?;
+        let (last, _) = rest
+            .split_first_chunk::<4>()
+            .ok_or(Error::InvalidPqVrfCache)?;
+        if root != &registered_root.0
+            || u32::from_le_bytes(*first) != *slots.start()
+            || u32::from_le_bytes(*last) != *slots.end()
+        {
+            return Err(Error::InvalidPqVrfCache);
+        }
+        let tree = lean_vrf::VrfKey::from_cache_bytes(*self.seeds.vrf_seed(), root, bytes)
+            .ok_or(Error::InvalidPqVrfCache)?;
+        self.vrf = OnceLock::from(Some(ExpandedVrf {
+            tree: VrfSigningTree::Package(tree),
+            root: *registered_root,
+        }));
+        Ok(())
     }
 
     pub fn identity(&self) -> &PqValidatorIdentity {
