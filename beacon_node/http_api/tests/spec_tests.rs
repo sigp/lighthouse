@@ -50,7 +50,6 @@ const DEPRECATED_ENDPOINTS: &[&str] = &[
     "/eth/v1/beacon/blinded_blocks/{block_id}",
     "/eth/v2/beacon/blinded_blocks",
     "/eth/v1/debug/fork_choice",
-    "/eth/v1/beacon/light_client/bootstrap/{block_root}",
 ];
 
 const SLOTS_PER_EPOCH: u64 = 32;
