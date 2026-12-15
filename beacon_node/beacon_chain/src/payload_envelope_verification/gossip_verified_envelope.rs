@@ -310,9 +310,7 @@ fn verify_payload_withdrawals<E: EthSpec>(
     Ok(())
 }
 
-/// Checks for a gossip envelope whose block is not in fork choice yet, before it is queued until
-/// the block arrives. The signature is checked against the head state, as the block's state is
-/// unknown.
+/// Checks a gossip envelope for an unknown block before it is queued.
 fn verify_unknown_block_envelope<T: BeaconChainTypes>(
     signed_envelope: &SignedExecutionPayloadEnvelope<T::EthSpec>,
     ctx: &GossipVerificationContext<'_, T>,
