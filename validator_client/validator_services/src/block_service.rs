@@ -3,6 +3,7 @@ use beacon_node_fallback::{ApiTopic, BeaconNodeFallback, Error as FallbackError,
 use bls::PublicKeyBytes;
 use builder_store::BuilderStore;
 use builder_types::{BuilderConfig, SignedRequestAuth};
+use eth_telemetry::orbit::{Duty, DutyOutcome};
 use eth2::BeaconNodeHttpClient;
 use eth2::types::{
     BlockAndEnvelope, GraffitiPolicy, ProduceBlockV4Response, RandaoRevealQuery,
@@ -427,6 +428,7 @@ impl<S, T> Deref for BlockService<S, T> {
 pub struct BlockServiceNotification {
     pub slot: Slot,
     pub block_proposers: Vec<PublicKeyBytes>,
+    pub orbit_duties: std::collections::HashMap<PublicKeyBytes, Arc<Duty>>,
 }
 
 impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
@@ -452,7 +454,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
     }
 
     /// Attempt to produce a block for any block producers in the `ValidatorStore`.
-    async fn do_update(&self, notification: BlockServiceNotification) -> Result<(), ()> {
+    async fn do_update(&self, mut notification: BlockServiceNotification) -> Result<(), ()> {
         let _timer = validator_metrics::start_timer_vec(
             &validator_metrics::BLOCK_SERVICE_TIMES,
             &[validator_metrics::FULL_UPDATE],
@@ -463,6 +465,16 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         })?;
 
         if notification.slot != slot {
+            let deadline = self
+                .slot_clock
+                .start_of(notification.slot.saturating_add(1u64));
+            for duty in notification.orbit_duties.values() {
+                if let (true, Some(deadline)) = (notification.slot < slot, deadline) {
+                    duty.finish(DutyOutcome::Missed(deadline));
+                } else {
+                    duty.finish(DutyOutcome::Unresolved("interrupted"));
+                }
+            }
             warn!(
                 current_slot = slot.as_u64(),
                 notification_slot = notification.slot.as_u64(),
@@ -473,6 +485,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         }
 
         if slot == self.chain_spec.genesis_slot {
+            for duty in notification.orbit_duties.values() {
+                duty.finish(DutyOutcome::Cancelled("other"));
+            }
             debug!(
                 proposers = format!("{:?}", notification.block_proposers),
                 "Not producing block at genesis slot"
@@ -503,11 +518,21 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 .validator_store
                 .determine_builder_boost_factor(&validator_pubkey);
             let service = self.clone();
+            let orbit_duty = notification.orbit_duties.remove(&validator_pubkey);
             self.inner.executor.spawn(
                 async move {
                     let result = service
-                        .get_validator_block_and_publish_block(slot, validator_pubkey, builder_boost_factor)
+                        .get_validator_block_and_publish_block_observed(
+                            slot, validator_pubkey, builder_boost_factor, orbit_duty.as_deref(),
+                        )
                         .await;
+                    if let Some(duty) = orbit_duty.as_deref() {
+                        duty.finish(if result.is_err() {
+                            DutyOutcome::Failed("construction")
+                        } else {
+                            DutyOutcome::Unresolved("interrupted")
+                        });
+                    }
 
                     match result {
                         Ok(_) => {}
@@ -538,6 +563,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         unsigned_block: UnsignedBlock<S::E>,
         local_payload_root: Option<Hash256>,
         builder_url: Option<String>,
+        orbit: Option<&Duty>,
     ) -> Result<Option<Hash256>, BlockError> {
         let signing_timer = validator_metrics::start_timer(&validator_metrics::BLOCK_SIGNING_TIMES);
 
@@ -558,9 +584,15 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     ?slot,
                     "Missing pubkey for block"
                 );
+                if let Some(duty) = orbit {
+                    duty.finish(DutyOutcome::Cancelled("other"));
+                }
                 return Ok(None);
             }
             Err(e) => {
+                if let Some(duty) = orbit {
+                    duty.finish(DutyOutcome::Failed("signing"));
+                }
                 return Err(BlockError::Recoverable(format!(
                     "Unable to sign block: {:?}",
                     e
@@ -568,6 +600,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             }
         };
 
+        if let Some(duty) = orbit {
+            duty.signed_output_produced();
+        }
         let signing_time_ms =
             Duration::from_secs_f64(signing_timer.map_or(0.0, |t| t.stop_and_record())).as_millis();
 
@@ -583,12 +618,26 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         // protect them from DoS attacks and they're most likely to successfully
         // publish a block.
         let builder_url_ref = builder_url.as_deref();
-        proposer_fallback
+        let published = proposer_fallback
             .request_proposers_first(|beacon_node| async {
+                if let Some(duty) = orbit {
+                    duty.submitted();
+                }
                 self.publish_signed_block_contents(&signed_block, beacon_node, builder_url_ref)
                     .await
             })
-            .await?;
+            .await;
+        if published.is_err()
+            && let Some(duty) = orbit
+        {
+            // A submission can be admitted before a request times out or returns an error.
+            duty.finish(if duty.has_submitted() {
+                DutyOutcome::Unresolved("interrupted")
+            } else {
+                DutyOutcome::Failed("publication")
+            });
+        }
+        published?;
 
         let metadata = BlockMetadata::from(&signed_block);
         info!(
@@ -603,7 +652,28 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             SignedBlock::Full(block) => block.signed_block().canonical_root(),
             SignedBlock::Blinded(block) => block.canonical_root(),
         };
+        if let Some(duty) = orbit {
+            duty.signed(format!("{block_root:#x}"));
+            // The HTTP acknowledgement does not carry a native GossipSub disposition.
+            duty.finish(DutyOutcome::Unresolved("interrupted"));
+        }
         Ok(Some(block_root))
+    }
+
+    #[cfg(test)]
+    async fn get_validator_block_and_publish_block(
+        self,
+        slot: Slot,
+        validator_pubkey: PublicKeyBytes,
+        builder_boost_factor: Option<u64>,
+    ) -> Result<(), BlockError> {
+        self.get_validator_block_and_publish_block_observed(
+            slot,
+            validator_pubkey,
+            builder_boost_factor,
+            None,
+        )
+        .await
     }
 
     #[instrument(
@@ -611,11 +681,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         skip_all,
         fields(%slot, ?validator_pubkey)
     )]
-    async fn get_validator_block_and_publish_block(
+    async fn get_validator_block_and_publish_block_observed(
         self,
         slot: Slot,
         validator_pubkey: PublicKeyBytes,
         builder_boost_factor: Option<u64>,
+        orbit: Option<&Duty>,
     ) -> Result<(), BlockError> {
         let _timer = validator_metrics::start_timer_vec(
             &validator_metrics::BLOCK_SERVICE_TIMES,
@@ -648,9 +719,15 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     ?slot,
                     "Missing pubkey for block randao"
                 );
+                if let Some(duty) = orbit {
+                    duty.finish(DutyOutcome::Cancelled("other"));
+                }
                 return Ok(());
             }
             Err(e) => {
+                if let Some(duty) = orbit {
+                    duty.finish(DutyOutcome::Failed("signing"));
+                }
                 return Err(BlockError::Recoverable(format!(
                     "Unable to produce randao reveal signature: {:?}",
                     e
@@ -674,6 +751,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         };
 
         info!(slot = slot.as_u64(), "Requesting unsigned block");
+        if let Some(duty) = orbit {
+            duty.requested();
+        }
 
         // Check if Gloas fork is active at this slot
         let (block_proposer, unsigned_block, builder_url, envelope_action) = if fork_name
@@ -898,6 +978,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 unsigned_block,
                 local_payload_root,
                 builder_url,
+                orbit,
             )
             .await?
         else {
@@ -1443,6 +1524,7 @@ mod tests {
         let different_notification = BlockServiceNotification {
             slot: different_notification_slot,
             block_proposers: vec![validator_pubkey],
+            orbit_duties: Default::default(),
         };
 
         let mock_different_slot = test_harness
@@ -1470,6 +1552,7 @@ mod tests {
         let same_notification = BlockServiceNotification {
             slot: same_notification_slot,
             block_proposers: vec![validator_pubkey],
+            orbit_duties: Default::default(),
         };
 
         let mock_same_slot = test_harness

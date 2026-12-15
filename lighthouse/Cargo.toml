@@ -21,6 +21,9 @@ portable = ["bls/supranational-portable"]
 modern = ["bls/supranational-force-adx"]
 # Support minimal spec (used for testing only).
 spec-minimal = []
+# Gossip payload-copy counters for `--telemetry-events=bandwidth`; needs a patched rust-libp2p,
+# see `beacon_node/lighthouse_network/patches`.
+gossipsub-payload-observer = ["beacon_node/gossipsub-payload-observer"]
 # Support Gnosis spec and Gnosis Beacon Chain.
 gnosis = []
 # Support slasher LMDB backend.
@@ -51,6 +54,7 @@ database_manager = { path = "../database_manager" }
 directory = { workspace = true }
 environment = { workspace = true }
 eth2_network_config = { workspace = true }
+eth_telemetry = { workspace = true }
 ethereum_hashing = { workspace = true }
 futures = { workspace = true }
 lighthouse_version = { workspace = true }

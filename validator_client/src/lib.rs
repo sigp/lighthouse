@@ -425,6 +425,36 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
             ctx.shared.write().genesis_time = Some(genesis_time);
         }
 
+        if config.telemetry_orbit {
+            let spec = &context.eth2_config.spec;
+            let orbit = {
+                let epoch = spec
+                    .pq_fork_epoch
+                    .unwrap_or_else(|| spec.genesis_slot.epoch(E::slots_per_epoch()));
+                eth_telemetry::orbit::Context {
+                    fork_digest: format!(
+                        "0x{:08x}",
+                        u32::from_be_bytes(
+                            spec.compute_fork_digest(genesis_validators_root, epoch)
+                        )
+                    ),
+                    total_limit: spec.max_attestation_signatures_per_block,
+                    orbit_limit: spec.max_orbit_attestation_signatures_per_block,
+                    slashing_limit: spec.max_attester_slashing_signatures_per_block,
+                    signature_bytes: types::consts::pq::XMSS_SIGNATURE_SIZE,
+                    validator: true,
+                    pq_scheduled: spec.is_pq_scheduled(),
+                }
+            };
+            eth_telemetry::client::start_validator_orbit(
+                &format!("{genesis_validators_root:#x}"),
+                genesis_time,
+                spec.get_slot_duration(),
+                lighthouse_version::VERSION,
+                orbit,
+            )?;
+        }
+
         let slot_clock = SystemTimeSlotClock::new(
             context.eth2_config.spec.genesis_slot,
             Duration::from_secs(genesis_time),

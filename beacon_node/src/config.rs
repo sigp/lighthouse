@@ -868,6 +868,25 @@ pub fn get_config<E: EthSpec>(
 
     client_config.chain.complete_blob_backfill = cli_args.get_flag("complete-blob-backfill");
 
+    if let Some(families) = cli_args.get_one::<String>("telemetry-events") {
+        let selected = eth_telemetry::client::event_families(families)?;
+        client_config.chain.telemetry_votes = eth_telemetry::cl_votes::Profiles::parse(
+            &selected,
+            cli_args
+                .get_one::<String>("telemetry-ptc-slots")
+                .map(String::as_str),
+            cli_args
+                .get_one::<String>("telemetry-attestation-slots")
+                .map(String::as_str),
+            E::slots_per_epoch(),
+        )?;
+        eth_telemetry::client::validate_env()?;
+        client_config.chain.telemetry_cl = selected.split(',').any(|family| family == "cl");
+        client_config.chain.telemetry_orbit = selected.split(',').any(|family| family == "orbit");
+        client_config.chain.telemetry_bandwidth =
+            selected.split(',').any(|family| family == "bandwidth");
+    }
+
     // Ensure `prune_blobs` is false whenever complete-blob-backfill is set. This overrides any
     // setting of `--prune-blobs true` applied earlier in flag parsing.
     if client_config.chain.complete_blob_backfill {

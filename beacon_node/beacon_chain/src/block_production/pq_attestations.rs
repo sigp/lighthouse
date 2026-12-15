@@ -21,6 +21,7 @@
 
 use crate::BlockProductionError;
 use crate::single_attestation_pool::{PooledSignature, SingleAttestationPool};
+use eth_telemetry::orbit::PackingCounts;
 use ssz::ProgressiveBitList;
 use ssz_types::BitVector;
 use state_processing::common::get_attestation_participation_flag_indices;
@@ -48,6 +49,7 @@ struct Candidate<'a> {
 struct Group<'a> {
     data: &'a AttestationData,
     signatures: BTreeMap<u64, (u64, &'a XmssSignature)>,
+    selected_orbit: usize,
 }
 
 /// The key that orders the `AttestationData` of the pool: (priority, slot, more attesters first,
@@ -68,7 +70,11 @@ pub fn compute_block_attestations<E: EthSpec>(
     pool: &SingleAttestationPool,
     max_signatures: usize,
     spec: &ChainSpec,
+    mut counts: Option<&mut PackingCounts>,
 ) -> Result<Vec<AttestationPq<E>>, BlockProductionError> {
+    if let Some(counts) = counts.as_deref_mut() {
+        counts.eligibility_reached = true;
+    }
     let candidates = rewarded_single_attestations(state, pool, spec)?;
 
     let max_attestations = E::MaxAttestationsPq::to_usize();
@@ -84,6 +90,9 @@ pub fn compute_block_attestations<E: EthSpec>(
     let mut orbit_signature_count = 0usize;
     for candidate in &candidates {
         if signature_count >= max_signatures {
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.examined_subset = true;
+            }
             break;
         }
         let data = candidate.data;
@@ -107,6 +116,15 @@ pub fn compute_block_attestations<E: EthSpec>(
         let is_orbit = state
             .get_attesting_set(data.target.epoch)?
             .is_orbit(attester_index);
+        // The pool already deduplicates (vote data, attester) before this scan.
+        if let Some(counts) = counts.as_deref_mut() {
+            let count = if is_orbit {
+                &mut counts.eligible_orbit
+            } else {
+                &mut counts.eligible_core
+            };
+            *count = count.saturating_add(1);
+        }
         if is_orbit && orbit_signature_count >= max_orbit_signatures {
             continue;
         }
@@ -120,6 +138,7 @@ pub fn compute_block_attestations<E: EthSpec>(
                 groups.push(Group {
                     data,
                     signatures: BTreeMap::new(),
+                    selected_orbit: 0,
                 });
                 let position = groups.len().saturating_sub(1);
                 group_positions.insert(candidate.data_root, position);
@@ -136,10 +155,16 @@ pub fn compute_block_attestations<E: EthSpec>(
             signature_count = signature_count.saturating_add(1);
             if is_orbit {
                 orbit_signature_count = orbit_signature_count.saturating_add(1);
+                if counts.is_some() {
+                    group.selected_orbit = group.selected_orbit.saturating_add(1);
+                }
             }
         }
     }
 
+    if let Some(counts) = counts.as_deref_mut() {
+        counts.eligibility_finished = true;
+    }
     let mut attestations = Vec::with_capacity(groups.len());
     for group in groups {
         let attestation = build_attestation(state, &group)?;
@@ -153,6 +178,18 @@ pub fn compute_block_attestations<E: EthSpec>(
             spec,
         )
         .is_ok();
+        if let Some(counts) = counts.as_deref_mut() {
+            let orbit = group.selected_orbit;
+            let core = group.signatures.len().saturating_sub(orbit);
+            if is_valid {
+                counts.selected_orbit = counts.selected_orbit.saturating_add(orbit);
+                counts.selected_core = counts.selected_core.saturating_add(core);
+            } else {
+                // These assessed positions failed the normal final group check.
+                counts.eligible_orbit = counts.eligible_orbit.saturating_sub(orbit);
+                counts.eligible_core = counts.eligible_core.saturating_sub(core);
+            }
+        }
         if is_valid {
             attestations.push(attestation);
         }

@@ -12,10 +12,14 @@ use crate::per_block_processing::errors::{
 };
 use crate::{ConsensusContext, ContextError};
 use bls::{PublicKey, PublicKeyBytes, SignatureSet, verify_signature_sets};
+use rayon::prelude::*;
 use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Instant, SystemTime};
 use types::{
-    AbstractExecPayload, AttesterSlashingRef, BeaconState, BeaconStateError, ChainSpec, EthSpec,
-    Hash256, IndexedAttestationPq, IndexedAttestationRef, SignedBeaconBlock,
+    AbstractExecPayload, AttestationRef, AttesterSlashingRef, BeaconState, BeaconStateError,
+    ChainSpec, EthSpec, Hash256, IndexedAttestationPq, IndexedAttestationRef, SignedBeaconBlock,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -104,6 +108,28 @@ where
     sets: ParallelSignatureSets<'a>,
 }
 
+/// Native evidence for one block within the existing short-circuiting XMSS batch.
+#[derive(Default)]
+pub struct OrdinaryXmssStats {
+    pub input: Option<usize>,
+    pub started: Option<(SystemTime, Instant)>,
+    pub finished: Option<(SystemTime, Instant)>,
+    pub comparable: bool,
+    range: Range<usize>,
+    fresh: AtomicUsize,
+    failed: AtomicBool,
+}
+
+impl OrdinaryXmssStats {
+    pub fn fresh(&self) -> usize {
+        self.fresh.load(Ordering::Relaxed)
+    }
+
+    pub fn invalid(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 pub struct ParallelSignatureSets<'a> {
     sets: Vec<SignatureSet<'a>>,
@@ -177,12 +203,21 @@ where
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        self.include_all_signatures_observed(block, ctxt, None)
+    }
+
+    pub fn include_all_signatures_observed<Payload: AbstractExecPayload<E>>(
+        &mut self,
+        block: &'a SignedBeaconBlock<E, Payload>,
+        ctxt: &mut ConsensusContext<E>,
+        ordinary: Option<&mut OrdinaryXmssStats>,
+    ) -> Result<()> {
         let block_root = Some(ctxt.get_current_block_root(block)?);
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
 
         self.include_block_proposal(block, block_root, verified_proposer_index)?;
-        self.include_all_signatures_except_proposal(block, ctxt)?;
+        self.include_all_signatures_except_proposal_observed(block, ctxt, ordinary)?;
 
         Ok(())
     }
@@ -197,6 +232,15 @@ where
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        self.include_all_signatures_except_proposal_observed(block, ctxt, None)
+    }
+
+    pub fn include_all_signatures_except_proposal_observed<Payload: AbstractExecPayload<E>>(
+        &mut self,
+        block: &'a SignedBeaconBlock<E, Payload>,
+        ctxt: &mut ConsensusContext<E>,
+        ordinary: Option<&mut OrdinaryXmssStats>,
+    ) -> Result<()> {
         let verified_proposer_index =
             Some(ctxt.get_proposer_index_from_epoch_state(self.state, self.spec)?);
 
@@ -205,7 +249,16 @@ where
             self.include_randao_reveal(block, verified_proposer_index)?;
             self.include_proposer_slashings(block)?;
             self.include_attester_slashings(block)?;
-            self.include_attestations(block, ctxt)?;
+            if let Some(ordinary) = ordinary {
+                let start = self.sets.xmss_sets.len();
+                ordinary.started = Some((SystemTime::now(), Instant::now()));
+                let mut input = 0usize;
+                self.include_attestations_inner(block, ctxt, Some(&mut input))?;
+                ordinary.input = Some(input);
+                ordinary.range = start..self.sets.xmss_sets.len();
+            } else {
+                self.include_attestations(block, ctxt)?;
+            }
             self.include_execution_payload_bid(block)?;
             return Ok(());
         }
@@ -390,6 +443,15 @@ where
         block: &'a SignedBeaconBlock<E, Payload>,
         ctxt: &mut ConsensusContext<E>,
     ) -> Result<()> {
+        self.include_attestations_inner(block, ctxt, None)
+    }
+
+    fn include_attestations_inner<Payload: AbstractExecPayload<E>>(
+        &mut self,
+        block: &'a SignedBeaconBlock<E, Payload>,
+        ctxt: &mut ConsensusContext<E>,
+        mut input: Option<&mut usize>,
+    ) -> Result<()> {
         self.sets
             .sets
             .reserve(block.message().body().attestations_len());
@@ -399,6 +461,9 @@ where
             .body()
             .attestations()
             .try_for_each(|attestation| {
+                if let (Some(input), AttestationRef::Pq(pq)) = (input.as_deref_mut(), attestation) {
+                    *input = input.saturating_add(pq.signature.len());
+                }
                 let indexed_attestation = ctxt.get_indexed_attestation(self.state, attestation)?;
 
                 if let IndexedAttestationRef::Pq(indexed_attestation) = indexed_attestation {
@@ -549,7 +614,11 @@ where
     ///
     /// See `ParallelSignatureSets::verify` for more info.
     pub fn verify(self) -> Result<()> {
-        if self.sets.verify() {
+        self.verify_observed(&mut [])
+    }
+
+    pub fn verify_observed(self, ordinary: &mut [OrdinaryXmssStats]) -> Result<()> {
+        if self.sets.verify_observed(ordinary) {
             Ok(())
         } else {
             Err(Error::SignatureInvalid)
@@ -581,6 +650,10 @@ impl<'a> ParallelSignatureSets<'a> {
     /// caller runs in.
     #[must_use]
     pub fn verify(self) -> bool {
+        self.verify_observed(&mut [])
+    }
+
+    fn verify_observed(self, ordinary: &mut [OrdinaryXmssStats]) -> bool {
         if self.invalid {
             return false;
         }
@@ -590,6 +663,36 @@ impl<'a> ParallelSignatureSets<'a> {
         } else {
             verify_signature_sets(self.sets.iter())
         };
-        bls_valid && verify_xmss_signature_sets(&self.xmss_sets)
+        if !bls_valid {
+            return false;
+        }
+        if ordinary.is_empty() {
+            return verify_xmss_signature_sets(&self.xmss_sets);
+        }
+        if let [stats] = ordinary {
+            stats.comparable = stats.range.len() == self.xmss_sets.len();
+        }
+        let result = self.xmss_sets.par_iter().enumerate().all(|(index, set)| {
+            // The native set order, worker pool and short-circuit behaviour are unchanged.
+            // Use the already contiguous per-block ordinary ranges to attribute begun positions.
+            let range_index = ordinary.partition_point(|stats| stats.range.end <= index);
+            let stats = ordinary
+                .get(range_index)
+                .filter(|stats| stats.range.contains(&index));
+            if let Some(stats) = stats {
+                stats.fresh.fetch_add(1, Ordering::Relaxed);
+            }
+            let valid = set.verify();
+            if let (false, Some(stats)) = (valid, stats) {
+                stats.failed.store(true, Ordering::Relaxed);
+            }
+            valid
+        });
+        if let [stats] = ordinary
+            && stats.comparable
+        {
+            stats.finished = Some((SystemTime::now(), Instant::now()));
+        }
+        result
     }
 }

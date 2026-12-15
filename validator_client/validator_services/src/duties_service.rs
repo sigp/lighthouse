@@ -11,6 +11,7 @@ use crate::sync::SyncDutiesMap;
 use crate::sync::poll_sync_committee_duties;
 use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
 use bls::PublicKeyBytes;
+use eth_telemetry::orbit::{Duty, DutyOutcome};
 use eth2::types::{
     AttesterData, BeaconCommitteeSelection, BeaconCommitteeSubscription, DutiesResponse,
     ProposerData, PtcDuty, StateId, ValidatorId,
@@ -37,6 +38,8 @@ use validator_store::{DoppelgangerStatus, Error as ValidatorStoreError, Validato
 
 /// Only retain `HISTORICAL_DUTIES_EPOCHS` duties prior to the current epoch.
 const HISTORICAL_DUTIES_EPOCHS: u64 = 2;
+
+type OrbitDuties = HashMap<(Slot, PublicKeyBytes), Arc<Duty>>;
 
 /// Minimum number of validators for which we auto-enable per-validator metrics.
 /// For validators greater than this value, we need to manually set the `enable-per-validator-metrics`
@@ -653,6 +656,7 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
     let duties_service = core_duties_service.clone();
     core_duties_service.executor.spawn(
         async move {
+            let mut orbit_duties = OrbitDuties::new();
             loop {
                 if let Some(duration) = duties_service.slot_clock.duration_to_next_slot() {
                     sleep(duration).await;
@@ -663,7 +667,9 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
                     continue;
                 }
 
-                if let Err(e) = poll_beacon_proposers(&duties_service, &mut block_service_tx).await
+                if let Err(e) =
+                    poll_beacon_proposers(&duties_service, &mut block_service_tx, &mut orbit_duties)
+                        .await
                 {
                     error!(
                         error = ?e,
@@ -1795,6 +1801,7 @@ async fn fill_in_selection_proofs_selections_endpoint<
 async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
     duties_service: &DutiesService<S, T>,
     block_service_tx: &mut Sender<BlockServiceNotification>,
+    orbit_duties: &mut OrbitDuties,
 ) -> Result<(), Error<S::Error>> {
     let _timer = validator_metrics::start_timer_vec(
         &validator_metrics::DUTIES_SERVICE_TIMES,
@@ -1806,6 +1813,15 @@ async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
         .now()
         .ok_or(Error::UnableToReadSlotClock)?;
     let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
+    orbit_duties.retain(|(slot, _), duty| {
+        // Allow native request fallbacks time to resolve before expiring an in-flight observation.
+        let keep = *slot >= current_slot
+            || (duty.started() && slot.saturating_add(S::E::slots_per_epoch()) >= current_slot);
+        if !keep {
+            duty.finish(DutyOutcome::Unresolved("expired"));
+        }
+        keep
+    });
 
     // Notify the block proposal service for any proposals that we have in our cache.
     //
@@ -1816,6 +1832,7 @@ async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
         &initial_block_proposers,
         block_service_tx,
         duties_service.validator_store.as_ref(),
+        orbit_duties,
     )
     .await;
 
@@ -1831,7 +1848,14 @@ async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
     // validators.
     if !local_pubkeys.is_empty() {
         for epoch in [current_epoch, current_epoch + 1] {
-            fetch_and_store_proposer_duties(duties_service, epoch, &local_pubkeys).await;
+            fetch_and_store_proposer_duties(
+                duties_service,
+                epoch,
+                &local_pubkeys,
+                current_slot,
+                orbit_duties,
+            )
+            .await;
         }
 
         // Compute the block proposers for this slot again, now that we've received an update from
@@ -1855,6 +1879,7 @@ async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
                 &additional_block_producers,
                 block_service_tx,
                 duties_service.validator_store.as_ref(),
+                orbit_duties,
             )
             .await;
             debug!(
@@ -1878,6 +1903,8 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
     duties_service: &DutiesService<S, T>,
     epoch: Epoch,
     local_pubkeys: &HashSet<PublicKeyBytes>,
+    current_slot: Slot,
+    orbit_duties: &mut OrbitDuties,
 ) {
     let use_v2 = !duties_service.disable_proposer_duties_v2;
     let download_result = duties_service
@@ -1921,6 +1948,40 @@ async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'stat
                 num_relevant_duties = relevant_duties.len(),
                 "Downloaded proposer duties"
             );
+
+            if eth_telemetry::orbit_global().is_some() {
+                for proposer in &relevant_duties {
+                    if proposer.slot < current_slot
+                        || !duties_service
+                            .spec
+                            .fork_name_at_slot::<S::E>(proposer.slot)
+                            .pq_enabled()
+                    {
+                        continue;
+                    }
+                    if let hash_map::Entry::Vacant(entry) =
+                        orbit_duties.entry((proposer.slot, proposer.pubkey))
+                        && let Some(duty) = Duty::schedule(
+                            proposer.slot.as_u64(),
+                            proposer.validator_index,
+                            duties_service.slot_clock.start_of(proposer.slot),
+                        )
+                    {
+                        entry.insert(duty);
+                    }
+                }
+                orbit_duties.retain(|(slot, pubkey), duty| {
+                    let removed = *slot >= current_slot
+                        && slot.epoch(S::E::slots_per_epoch()) == epoch
+                        && !relevant_duties
+                            .iter()
+                            .any(|proposer| proposer.slot == *slot && proposer.pubkey == *pubkey);
+                    if removed {
+                        duty.finish(DutyOutcome::Cancelled("reorg"));
+                    }
+                    !removed
+                });
+            }
 
             if let Some((prior_dependent_root, _)) = duties_service
                 .proposers
@@ -2141,6 +2202,7 @@ async fn notify_block_production_service<S: ValidatorStore>(
     block_proposers: &HashSet<PublicKeyBytes>,
     block_service_tx: &mut Sender<BlockServiceNotification>,
     validator_store: &S,
+    orbit_duties: &OrbitDuties,
 ) {
     let non_doppelganger_proposers = block_proposers
         .iter()
@@ -2152,10 +2214,21 @@ async fn notify_block_production_service<S: ValidatorStore>(
         && let Err(e) = block_service_tx
             .send(BlockServiceNotification {
                 slot: current_slot,
+                orbit_duties: non_doppelganger_proposers
+                    .iter()
+                    .filter_map(|pubkey| {
+                        let duty = orbit_duties.get(&(current_slot, *pubkey))?;
+                        duty.start();
+                        Some((*pubkey, Arc::clone(duty)))
+                    })
+                    .collect(),
                 block_proposers: non_doppelganger_proposers,
             })
             .await
     {
+        for duty in e.0.orbit_duties.values() {
+            duty.finish(DutyOutcome::Cancelled("shutdown"));
+        }
         error!(
             %current_slot,
             error = %e,

@@ -49,6 +49,7 @@ pub use gossip_methods::{PartialGossipOutcome, ReprocessAllowance};
 
 pub type Error<T> = Box<TrySendError<BeaconWorkEvent<T>>>;
 
+mod cl_telemetry;
 mod gossip_methods;
 mod rpc_methods;
 pub(crate) mod sync_methods;
@@ -213,11 +214,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ) -> Result<(), Error<T::EthSpec>> {
         let processor = self.clone();
         let process_peer_id = peer_id;
+        // `cl` telemetry: stamp the queue submission directly before the send and move the
+        // attempt guard into the queued work, so work discarded by the processor is observed.
+        let cl_attempt = cl_telemetry::submit_block(&message_id);
+        let cl_submission = cl_attempt.as_ref().map(|attempt| attempt.submission());
         let process_fn = async move {
             let invalid_block_storage = processor.invalid_block_storage.clone();
             let duplicate_cache = processor.duplicate_cache.clone();
             processor
-                .process_gossip_block(
+                .process_gossip_block_observed(
                     message_id,
                     process_peer_id,
                     peer_client,
@@ -225,17 +230,23 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     duplicate_cache,
                     invalid_block_storage,
                     seen_timestamp,
+                    cl_attempt,
                 )
                 .await;
         };
 
-        self.try_send(BeaconWorkEvent {
+        let result = self.try_send(BeaconWorkEvent {
             drop_during_sync: false,
             work: Work::GossipBlock {
                 peer_id,
                 process_fn: Box::pin(process_fn),
             },
-        })
+        });
+        if let Some(submission) = cl_submission {
+            // Resolved while a refused send still owns the work it returned.
+            cl_telemetry::admission(submission, &result);
+        }
+        result
     }
 
     /// Create a new `Work` event for some data column sidecar.

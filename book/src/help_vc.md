@@ -145,6 +145,10 @@ Options:
       --telemetry-collector-url <URL>
           URL of the OpenTelemetry collector to export tracing spans (e.g.,
           http://localhost:4317). If not set, tracing export is disabled.
+      --telemetry-events <FAMILY>
+          Enable Orbit proposer-duty measurement events. Set eth.node.id in
+          OTEL_RESOURCE_ATTRIBUTES and configure export with
+          OTEL_EXPORTER_OTLP_*. [possible values: orbit]
       --telemetry-service-name <NAME>
           Override the OpenTelemetry service name. Defaults to 'lighthouse-bn'
           for beacon node, 'lighthouse-vc' for validator client, or 'lighthouse'

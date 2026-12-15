@@ -1,0 +1,630 @@
+[
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.context",
+    "node_id": "publisher",
+    "service_name": "example-bn",
+    "process_id": "33333333-3333-4333-8333-333333333333",
+    "event_seq": 0,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000000000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "genesis_time_unix_seconds": 1799999000,
+        "slot_duration_ns": "12000000000"
+      },
+      "client_revision": "example-client@fixture",
+      "instrumentation_revision": "cl-fixture-v1",
+      "protocol": "gossipsub",
+      "protocol_variant": "control",
+      "gossip_id_rule": "consensus-spec-pq-ssz-snappy-message-id-v1",
+      "deployment_ref": "run-1/nodes.json",
+      "clock": {
+        "source_process_id": "33333333-3333-4333-8333-333333333333",
+        "wall_resolution_ns": "1000000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process-start"
+      },
+      "coverage": [
+        {
+          "object_kind": "beacon_block",
+          "hooks": {
+            "handoff": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "network_result": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "receipt": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "decode": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "validation": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "import": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "payload_available": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "execution_validation": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            }
+          },
+          "receipt_after_decompression": "yes",
+          "receipt_after_deduplication": "yes",
+          "receipt_after_validation_queue": "no",
+          "receive_sources": [
+            "gossip",
+            "rpc",
+            "api",
+            "self",
+            "replay"
+          ],
+          "publication_roles": [
+            "originator",
+            "api_submission",
+            "republication",
+            "unknown"
+          ]
+        },
+        {
+          "object_kind": "execution_payload_envelope",
+          "hooks": {
+            "handoff": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "network_result": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "receipt": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "decode": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "validation": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "import": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "payload_available": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "execution_validation": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            }
+          },
+          "receipt_after_decompression": "yes",
+          "receipt_after_deduplication": "yes",
+          "receipt_after_validation_queue": "no",
+          "receive_sources": [
+            "gossip",
+            "rpc",
+            "api",
+            "self",
+            "replay"
+          ],
+          "publication_roles": [
+            "originator",
+            "api_submission",
+            "republication",
+            "unknown"
+          ]
+        }
+      ],
+      "limits": {
+        "dedup_slots": 64,
+        "max_tracked_receipts": 4096,
+        "summary_timeout_slots": 2
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.context",
+    "node_id": "receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 0,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000000000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "genesis_time_unix_seconds": 1799999000,
+        "slot_duration_ns": "12000000000"
+      },
+      "client_revision": "example-client@fixture",
+      "instrumentation_revision": "cl-fixture-v1",
+      "protocol": "gossipsub",
+      "protocol_variant": "control",
+      "gossip_id_rule": "consensus-spec-pq-ssz-snappy-message-id-v1",
+      "deployment_ref": "run-1/nodes.json",
+      "clock": {
+        "source_process_id": "44444444-4444-4444-8444-444444444444",
+        "wall_resolution_ns": "1000000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process-start"
+      },
+      "coverage": [
+        {
+          "object_kind": "beacon_block",
+          "hooks": {
+            "handoff": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "network_result": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "receipt": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "decode": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "validation": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "import": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "payload_available": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "execution_validation": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            }
+          },
+          "receipt_after_decompression": "yes",
+          "receipt_after_deduplication": "yes",
+          "receipt_after_validation_queue": "no",
+          "receive_sources": [
+            "gossip",
+            "rpc",
+            "api",
+            "self",
+            "replay"
+          ],
+          "publication_roles": [
+            "originator",
+            "api_submission",
+            "republication",
+            "unknown"
+          ]
+        },
+        {
+          "object_kind": "execution_payload_envelope",
+          "hooks": {
+            "handoff": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "network_result": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "receipt": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "decode": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "validation": {
+              "status": "available",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "import": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "payload_available": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            },
+            "execution_validation": {
+              "status": "not_exposed",
+              "description": "fixture boundary; replace with pinned client code and exact scope"
+            }
+          },
+          "receipt_after_decompression": "yes",
+          "receipt_after_deduplication": "yes",
+          "receipt_after_validation_queue": "no",
+          "receive_sources": [
+            "gossip",
+            "rpc",
+            "api",
+            "self",
+            "replay"
+          ],
+          "publication_roles": [
+            "originator",
+            "api_submission",
+            "republication",
+            "unknown"
+          ]
+        }
+      ],
+      "limits": {
+        "dedup_slots": 64,
+        "max_tracked_receipts": 4096,
+        "summary_timeout_slots": 2
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_publication",
+    "node_id": "publisher",
+    "service_name": "example-bn",
+    "process_id": "33333333-3333-4333-8333-333333333333",
+    "event_seq": 1,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000000002000000",
+    "mode": "production",
+    "data": {
+      "publication": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "id": "pub-0"
+      },
+      "object_kind": "beacon_block",
+      "object": {
+        "kind": "beacon_block",
+        "slot": 83,
+        "beacon_block_root": "0x0000000000000000000000000000000000000000000000000000000000000002",
+        "proposer_index": 4
+      },
+      "message": {
+        "topic": "/eth2/00000001/beacon_block/ssz_snappy",
+        "gossip_id": "0xabababababababababababababababababababab"
+      },
+      "role": "originator",
+      "origin": {
+        "basis": "local_duty",
+        "reference": "duty-0"
+      },
+      "handoff": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "unix_ns": "1800000000000000000",
+        "mono_ns": "1000000000"
+      },
+      "invoked": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "unix_ns": "1800000000001000000",
+        "mono_ns": "1001000000"
+      },
+      "result": {
+        "stage": "network",
+        "outcome": "accepted",
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000000002000000",
+          "mono_ns": "1002000000"
+        },
+        "reason": "none"
+      },
+      "closed": {
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000000002000000",
+          "mono_ns": "1002000000"
+        },
+        "cause": "resolved"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_received",
+    "node_id": "receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 1,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000000300000000",
+    "mode": "production",
+    "data": {
+      "receipt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "recv-0"
+      },
+      "object_kind": "beacon_block",
+      "message": {
+        "topic": "/eth2/00000001/beacon_block/ssz_snappy",
+        "gossip_id": "0xabababababababababababababababababababab"
+      },
+      "source": "gossip",
+      "received": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000000300000000",
+        "mono_ns": "1300000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_processed",
+    "node_id": "receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 2,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000000330000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "attempt-0"
+      },
+      "receipt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "recv-0"
+      },
+      "object_kind": "beacon_block",
+      "object": {
+        "kind": "beacon_block",
+        "slot": 83,
+        "beacon_block_root": "0x0000000000000000000000000000000000000000000000000000000000000002",
+        "proposer_index": 4
+      },
+      "message": {
+        "topic": "/eth2/00000001/beacon_block/ssz_snappy",
+        "gossip_id": "0xabababababababababababababababababababab"
+      },
+      "decode_started": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000000301000000",
+        "mono_ns": "1301000000"
+      },
+      "decode_finished": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000000305000000",
+        "mono_ns": "1305000000"
+      },
+      "validation_started": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000000310000000",
+        "mono_ns": "1310000000"
+      },
+      "validation_finished": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000000330000000",
+        "mono_ns": "1330000000"
+      },
+      "reason": "none",
+      "readiness_gaps": {
+        "import": "not_exposed",
+        "data_availability": "not_applicable",
+        "execution": "not_applicable"
+      },
+      "outcome": "accepted",
+      "submitted": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000000300500000",
+        "mono_ns": "1300500000"
+      },
+      "admission": {
+        "outcome": "accepted",
+        "at": {
+          "missing": "not_exposed"
+        }
+      },
+      "closed": {
+        "at": {
+          "process_id": "44444444-4444-4444-8444-444444444444",
+          "unix_ns": "1800000000330000000",
+          "mono_ns": "1330000000"
+        },
+        "cause": "resolved"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_publication",
+    "node_id": "publisher",
+    "service_name": "example-bn",
+    "process_id": "33333333-3333-4333-8333-333333333333",
+    "event_seq": 2,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000001002000000",
+    "mode": "production",
+    "data": {
+      "publication": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "id": "pub-1"
+      },
+      "object_kind": "execution_payload_envelope",
+      "object": {
+        "kind": "execution_payload_envelope",
+        "slot": 83,
+        "beacon_block_root": "0x0000000000000000000000000000000000000000000000000000000000000002",
+        "builder_index": "7",
+        "execution_block_hash": "0x0000000000000000000000000000000000000000000000000000000000000003",
+        "signed_envelope_root": {
+          "missing": "not_exposed"
+        }
+      },
+      "message": {
+        "topic": "/eth2/00000001/execution_payload/ssz_snappy",
+        "gossip_id": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "role": "originator",
+      "origin": {
+        "basis": "local_duty",
+        "reference": "duty-1"
+      },
+      "handoff": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "unix_ns": "1800000001000000000",
+        "mono_ns": "2000000000"
+      },
+      "invoked": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "unix_ns": "1800000001001000000",
+        "mono_ns": "2001000000"
+      },
+      "result": {
+        "stage": "network",
+        "outcome": "accepted",
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000001002000000",
+          "mono_ns": "2002000000"
+        },
+        "reason": "none"
+      },
+      "closed": {
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800000001002000000",
+          "mono_ns": "2002000000"
+        },
+        "cause": "resolved"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_received",
+    "node_id": "receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 3,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000001300000000",
+    "mode": "production",
+    "data": {
+      "receipt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "recv-1"
+      },
+      "object_kind": "execution_payload_envelope",
+      "message": {
+        "topic": "/eth2/00000001/execution_payload/ssz_snappy",
+        "gossip_id": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "source": "gossip",
+      "received": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000001300000000",
+        "mono_ns": "2300000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.object_processed",
+    "node_id": "receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 4,
+    "context_id": "cl-context-1",
+    "timestamp_unix_ns": "1800000001330000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "attempt-1"
+      },
+      "receipt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "recv-1"
+      },
+      "object_kind": "execution_payload_envelope",
+      "object": {
+        "kind": "execution_payload_envelope",
+        "slot": 83,
+        "beacon_block_root": "0x0000000000000000000000000000000000000000000000000000000000000002",
+        "builder_index": "7",
+        "execution_block_hash": "0x0000000000000000000000000000000000000000000000000000000000000003",
+        "signed_envelope_root": {
+          "missing": "not_exposed"
+        }
+      },
+      "message": {
+        "topic": "/eth2/00000001/execution_payload/ssz_snappy",
+        "gossip_id": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "decode_started": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000001301000000",
+        "mono_ns": "2301000000"
+      },
+      "decode_finished": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000001305000000",
+        "mono_ns": "2305000000"
+      },
+      "validation_started": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000001310000000",
+        "mono_ns": "2310000000"
+      },
+      "validation_finished": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000001330000000",
+        "mono_ns": "2330000000"
+      },
+      "reason": "none",
+      "readiness_gaps": {
+        "import": "not_exposed",
+        "data_availability": "not_exposed",
+        "execution": "not_exposed"
+      },
+      "outcome": "accepted",
+      "submitted": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800000001300500000",
+        "mono_ns": "2300500000"
+      },
+      "admission": {
+        "outcome": "accepted",
+        "at": {
+          "missing": "not_exposed"
+        }
+      },
+      "closed": {
+        "at": {
+          "process_id": "44444444-4444-4444-8444-444444444444",
+          "unix_ns": "1800000001330000000",
+          "mono_ns": "2330000000"
+        },
+        "cause": "resolved"
+      }
+    }
+  }
+]

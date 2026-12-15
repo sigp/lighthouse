@@ -875,6 +875,20 @@ fn run<E: EthSpec>(
 
     environment.fire_signal();
 
+    // Drain the opt-in telemetry-event exporter within a fixed bound. Open observations close
+    // as interrupted; exporter failure never delays shutdown beyond the bound.
+    if let Some(recorder) = eth_telemetry::installed() {
+        let drained = environment.runtime().block_on(async {
+            eth_telemetry::cl::shutdown();
+            recorder.shutdown(std::time::Duration::from_secs(3)).await
+        });
+        if !drained {
+            tracing::warn!(
+                "Telemetry event exporter drain timed out; undelivered events may be lost"
+            );
+        }
+    }
+
     // Shutdown the environment once all tasks have completed.
     environment.shutdown_on_idle();
 

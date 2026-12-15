@@ -49,10 +49,13 @@ use types::{
 use utils::{Context as ServiceContext, build_transport, strip_peer_id};
 
 pub mod api_types;
+pub mod cl_telemetry;
 mod gossip_cache;
 pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
+mod traffic_telemetry;
 pub mod utils;
+mod vote_observation;
 
 /// The number of peers we target per subnet for discovery queries.
 pub const TARGET_SUBNET_PEERS: usize = 3;
@@ -179,9 +182,17 @@ pub struct Network<E: EthSpec> {
     partial_column_header_tracker: PartialColumnHeaderTracker,
     /// This node's PeerId.
     pub local_peer_id: PeerId,
+    vote_observer: Option<vote_observation::Observer>,
 }
 
 /// Implements the combined behaviour for the libp2p service.
+#[derive(Debug)]
+pub struct ObservedPublication<E: EthSpec> {
+    pub message: PubsubMessage<E>,
+    pub cl: Option<eth_telemetry::cl::Publication>,
+    pub vote: Option<eth_telemetry::cl_votes::Publication>,
+}
+
 impl<E: EthSpec> Network<E> {
     pub async fn new(
         executor: task_executor::TaskExecutor,
@@ -272,6 +283,8 @@ impl<E: EthSpec> Network<E> {
 
         let local_peer_id = network_globals.local_peer_id();
 
+        let traffic =
+            traffic_telemetry::Traffic::new::<E>(&ctx.chain_spec, &ctx.fork_context, &config)?;
         let (gossipsub, update_gossipsub_scores) = {
             let thresholds = lighthouse_gossip_thresholds();
 
@@ -348,6 +361,15 @@ impl<E: EthSpec> Network<E> {
             )
             .map_err(|e| format!("Could not construct gossipsub: {:?}", e))?;
 
+            // Opt-in `bandwidth` telemetry: emits the traffic context and, when the payload
+            // observer is compiled in, counts payload copies. `None` unless enabled.
+            #[cfg(feature = "gossipsub-payload-observer")]
+            if let Some(traffic) = &traffic {
+                gossipsub = gossipsub
+                    .with_payload_observer(traffic.observer())
+                    .with_partial_payload_observer(traffic.partial_observer());
+            }
+
             // If metrics are enabled for libp2p build the configuration
             if let Some(ref mut registry) = ctx.libp2p_registry {
                 gossipsub = gossipsub.with_metrics(
@@ -385,13 +407,16 @@ impl<E: EthSpec> Network<E> {
             (gossipsub, update_gossipsub_scores)
         };
 
-        let eth2_rpc = RPC::new(
+        let mut eth2_rpc = RPC::new(
             ctx.fork_context.clone(),
             config.enable_light_client_server,
             config.inbound_rate_limiter_config.clone(),
             config.outbound_rate_limiter_config.clone(),
             seq_number,
         );
+        if let Some(traffic) = &traffic {
+            eth2_rpc.set_bandwidth(traffic.rpc.clone());
+        }
 
         let discovery = {
             // Build and start the discovery sub-behaviour
@@ -480,6 +505,12 @@ impl<E: EthSpec> Network<E> {
         )
         .map_err(|e| format!("Failed to build transport: {:?}", e))?;
 
+        let transport = if let Some(traffic) = &traffic {
+            utils::instrument_stream_transport(transport, traffic.stream.clone())
+        } else {
+            transport
+        };
+
         // use the executor for libp2p
         struct Executor(task_executor::TaskExecutor);
         impl libp2p::swarm::Executor for Executor {
@@ -530,9 +561,11 @@ impl<E: EthSpec> Network<E> {
             gossip_cache,
             partial_column_header_tracker: PartialColumnHeaderTracker::new(),
             local_peer_id,
+            vote_observer: vote_observation::Observer::new(),
         };
 
         network.start(&config).await?;
+        network.refresh_attestation_subscriptions(None);
 
         let network_globals = network.network_globals.clone();
 
@@ -797,6 +830,44 @@ impl<E: EthSpec> Network<E> {
             .get_topic_params(&topic.into())
     }
 
+    fn refresh_attestation_subscriptions(&mut self, target: Option<[u8; 4]>) {
+        if let Some(observer) = &mut self.vote_observer {
+            observer.refresh(
+                self.enr_fork_id.fork_digest,
+                target,
+                &self.fork_context,
+                self.swarm.behaviour().gossipsub.topics(),
+            );
+        }
+    }
+
+    fn prepare_attestation_subscription(&mut self, topic: &GossipTopic) -> Option<([u8; 4], u64)> {
+        if !self
+            .vote_observer
+            .as_ref()
+            .is_some_and(vote_observation::Observer::subscriptions_enabled)
+        {
+            return None;
+        }
+        let (eth_telemetry::cl_votes::Profile::Attestation, route) =
+            vote_observation::route(topic, &self.fork_context)?
+        else {
+            return None;
+        };
+        self.refresh_attestation_subscriptions(Some(route.digest));
+        Some((route.digest, route.subnet?))
+    }
+
+    fn observe_attestation_subscription(
+        &mut self,
+        prepared: Option<([u8; 4], u64)>,
+        subscribed: bool,
+    ) {
+        if let (Some(observer), Some((digest, subnet))) = (&mut self.vote_observer, prepared) {
+            observer.changed(digest, subnet, subscribed);
+        }
+    }
+
     /// Subscribes to a gossipsub topic.
     ///
     /// Returns `true` if the subscription was successful and `false` otherwise.
@@ -807,6 +878,7 @@ impl<E: EthSpec> Network<E> {
             .write()
             .insert(topic.clone());
 
+        let prepared = self.prepare_attestation_subscription(&topic);
         let topic: Topic = topic.into();
 
         match self.gossipsub_mut().subscribe(&topic) {
@@ -814,7 +886,10 @@ impl<E: EthSpec> Network<E> {
                 warn!(%topic, error = ?e, "Failed to subscribe to topic");
                 false
             }
-            Ok(_) => {
+            Ok(changed) => {
+                if changed {
+                    self.observe_attestation_subscription(prepared, true);
+                }
                 debug!(%topic, "Subscribed to topic");
                 true
             }
@@ -830,21 +905,61 @@ impl<E: EthSpec> Network<E> {
             .remove(&topic);
 
         // unsubscribe from the topic
+        let prepared = self.prepare_attestation_subscription(&topic);
         let libp2p_topic: Topic = topic.clone().into();
 
         debug!(%topic, "Unsubscribed to topic");
-        self.gossipsub_mut().unsubscribe(&libp2p_topic)
+        let changed = self.gossipsub_mut().unsubscribe(&libp2p_topic);
+        if changed {
+            self.observe_attestation_subscription(prepared, false);
+        }
+        changed
     }
 
     /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
     pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
-        for message in messages {
+        self.publish_observed(messages.into_iter().map(|message| ObservedPublication {
+            message,
+            cl: None,
+            vote: None,
+        }));
+    }
+
+    /// As `publish`, for messages that may carry a `cl` telemetry publication observed since its
+    /// application handoff. The observation never changes what is published or how.
+    pub fn publish_observed(&mut self, messages: impl IntoIterator<Item = ObservedPublication<E>>) {
+        for ObservedPublication {
+            message,
+            cl: cl_publication,
+            vote: mut vote_publication,
+        } in messages
+        {
             for topic in message.topics(GossipEncoding::default(), &self.fork_context) {
                 let message_data = message.encode(GossipEncoding::default());
-                if let Err(e) = self
+                if let Some(publication) = &cl_publication {
+                    publication.invoked();
+                }
+                let native_topic = Topic::from(topic.clone()).hash();
+                let vote_id = vote_publication.as_ref().and_then(|publication| {
+                    let (_, route) = vote_observation::route(&topic, &self.fork_context)?;
+                    Some(publication.invoke(route, native_topic.as_str().into()))
+                });
+                let publication_result = self
                     .gossipsub_mut()
-                    .publish(Topic::from(topic.clone()), message_data.clone())
-                {
+                    .publish(native_topic, message_data.clone());
+                if let (Some(publication), Some(id)) = (vote_publication.take(), vote_id) {
+                    let returned = publication.stamp();
+                    let (outcome, reason) = cl_telemetry::publication_outcome(&publication_result);
+                    publication.returned(id, returned, outcome, reason);
+                }
+                if let Some(publication) = &cl_publication {
+                    cl_telemetry::publication_returned(
+                        publication,
+                        || topic.to_string(),
+                        &publication_result,
+                    );
+                }
+                if let Err(e) = publication_result {
                     match e {
                         PublishError::Duplicate => {
                             debug!(
@@ -1239,6 +1354,7 @@ impl<E: EthSpec> Network<E> {
 
         // update the local reference
         self.enr_fork_id = enr_fork_id;
+        self.refresh_attestation_subscriptions(None);
     }
 
     pub fn update_nfd(&mut self, nfd: [u8; 4]) {
@@ -1387,8 +1503,37 @@ impl<E: EthSpec> Network<E> {
             } => {
                 // Note: We are keeping track here of the peer that sent us the message, not the
                 // peer that originally published the message.
-                match PubsubMessage::decode(&gs_msg.topic, &gs_msg.data, &self.fork_context) {
+                let cl_attempt = cl_telemetry::block_receipt(&gs_msg.topic, &id);
+                if let Some(attempt) = &cl_attempt {
+                    attempt.decode_started();
+                }
+                let received = (self.vote_observer.is_some()
+                    && vote_observation::is_vote_topic(gs_msg.topic.as_str()))
+                .then(|| (std::time::Instant::now(), std::time::SystemTime::now()));
+                let mut vote_route = None;
+                let decoded = PubsubMessage::decode_observed(
+                    &gs_msg.topic,
+                    &gs_msg.data,
+                    &self.fork_context,
+                    |topic| {
+                        if received.is_some() {
+                            vote_route = vote_observation::route(topic, &self.fork_context);
+                        }
+                    },
+                );
+                if let Some(attempt) = &cl_attempt {
+                    attempt.decode_finished();
+                }
+                match decoded {
                     Err(e) => {
+                        if let Some(attempt) = &cl_attempt {
+                            eth_telemetry::cl::decode_failed(attempt);
+                        }
+                        if let (Some(observer), Some((profile, _))) =
+                            (&self.vote_observer, vote_route)
+                        {
+                            observer.decode_failed(profile);
+                        }
                         debug!(topic = ?gs_msg.topic, error = e, "Could not decode gossipsub message");
                         //reject the message
                         self.gossipsub_mut().report_message_validation_result(
@@ -1398,6 +1543,23 @@ impl<E: EthSpec> Network<E> {
                         );
                     }
                     Ok(msg) => {
+                        if let Some(attempt) = cl_attempt {
+                            cl_telemetry::block_decoded(attempt, &id, &msg);
+                        }
+                        if let (Some(observer), Some((_, route)), Some((mono, wall))) =
+                            (&mut self.vote_observer, vote_route, received)
+                            && let Some(mut vote) = msg.vote_metadata(observer.profiles)
+                        {
+                            vote.signed_vote_root = msg.signed_vote_root();
+                            observer.received(
+                                vote,
+                                route,
+                                gs_msg.topic.as_str(),
+                                &id.0,
+                                mono,
+                                wall,
+                            );
+                        }
                         // Notify the network
                         return Some(NetworkEvent::PubsubMessage {
                             id,
@@ -1476,12 +1638,26 @@ impl<E: EthSpec> Network<E> {
                     if let Some(msgs) = self.gossip_cache.retrieve(&topic) {
                         for data in msgs {
                             let topic_str: &str = topic.kind().as_ref();
-                            match self
+                            let cl_retry = cl_telemetry::cached_block_retry(matches!(
+                                topic.kind(),
+                                GossipKind::BeaconBlock
+                            ));
+                            if let Some(publication) = &cl_retry {
+                                publication.invoked();
+                            }
+                            let retry_result = self
                                 .swarm
                                 .behaviour_mut()
                                 .gossipsub
-                                .publish(Topic::from(topic.clone()), data)
-                            {
+                                .publish(Topic::from(topic.clone()), data);
+                            if let Some(publication) = &cl_retry {
+                                cl_telemetry::publication_returned(
+                                    publication,
+                                    || topic.to_string(),
+                                    &retry_result,
+                                );
+                            }
+                            match retry_result {
                                 Ok(_) => {
                                     debug!(topic = topic_str, "Gossip message published on retry");
                                     metrics::inc_counter_vec(
@@ -2055,6 +2231,9 @@ impl<E: EthSpec> Network<E> {
                 _ = self.update_gossipsub_scores.tick() => {
                     let this = self.swarm.behaviour_mut();
                     this.peer_manager.update_gossipsub_scores(&this.gossipsub);
+                }
+                _ = vote_observation::wait_tick(&mut self.vote_observer) => {
+                    self.refresh_attestation_subscriptions(None);
                 }
                 // poll the gossipsub cache to clear expired messages
                 Some(result) = self.gossip_cache.next() => {

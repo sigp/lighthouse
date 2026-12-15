@@ -70,6 +70,7 @@ use crate::{
 };
 use bls::{PublicKey, PublicKeyBytes};
 use educe::Educe;
+use eth_telemetry::orbit::Verification as OrbitVerification;
 use eth2::types::{BlockGossip, EventKind};
 use execution_layer::PayloadStatus;
 pub use fork_choice::{AttestationFromBlock, ParentImportStatus, PayloadVerificationStatus};
@@ -89,7 +90,9 @@ use state_processing::per_block_processing::{
 use state_processing::{
     AllCaches, BlockProcessingError, BlockSignatureStrategy, ConsensusContext,
     GloasVerificationContext, SlotProcessingError, VerifyBlockRoot,
-    block_signature_verifier::{BlockSignatureVerifier, Error as BlockSignatureVerifierError},
+    block_signature_verifier::{
+        BlockSignatureVerifier, Error as BlockSignatureVerifierError, OrdinaryXmssStats,
+    },
     builder_deposits_cache::OnboardBuildersCache,
     per_block_processing, per_slot_processing,
     state_advance::partial_state_advance,
@@ -721,8 +724,31 @@ pub fn signature_verify_chain_segment<T: BeaconChainTypes>(
         return Ok(vec![]);
     }
 
+    let mut orbit = (eth_telemetry::orbit_global().is_some()
+        && chain_segment
+            .first()
+            .is_some_and(|(_, block)| block.as_block().fork_name_unchecked().pq_enabled()))
+    .then(|| {
+        let observations = chain_segment
+            .iter()
+            .map(|(root, block)| {
+                OrbitVerification::new(block.slot().as_u64(), || Some(format!("{root:#x}")), None)
+            })
+            .collect::<Vec<_>>();
+        let stats = (0..observations.len())
+            .map(|_| OrdinaryXmssStats::default())
+            .collect::<Vec<_>>();
+        (observations, stats)
+    });
     let (first_root, first_block) = chain_segment.remove(0);
-    let (mut parent, first_block) = load_parent(first_block, chain)?;
+    let (mut parent, first_block) = load_parent(first_block, chain).inspect_err(|error| {
+        if let (BlockError::ParentUnknown { .. }, Some((observations, _))) = (error, orbit.as_mut())
+        {
+            for observation in observations.iter_mut().flatten() {
+                observation.deferred();
+            }
+        }
+    })?;
     let slot = first_block.slot();
     chain_segment.insert(0, (first_root, first_block));
 
@@ -761,12 +787,24 @@ pub fn signature_verify_chain_segment<T: BeaconChainTypes>(
     // verify signatures
     let pubkey_cache = get_validator_pubkey_cache(chain)?;
     let mut signature_verifier = get_signature_verifier(&state, &pubkey_cache, &chain.spec);
-    for svb in &mut signature_verified_blocks {
-        signature_verifier
-            .include_all_signatures(svb.block.as_block(), &mut svb.consensus_context)?;
+    for (index, svb) in signature_verified_blocks.iter_mut().enumerate() {
+        let stats = orbit.as_mut().and_then(|(_, stats)| stats.get_mut(index));
+        signature_verifier.include_all_signatures_observed(
+            svb.block.as_block(),
+            &mut svb.consensus_context,
+            stats,
+        )?;
     }
-
-    if signature_verifier.verify().is_err() {
+    let signature_result = if let Some((observations, stats)) = orbit.as_mut() {
+        let result = signature_verifier.verify_observed(stats);
+        for (observation, stats) in observations.iter_mut().zip(stats) {
+            finish_orbit_verification(observation.as_mut(), stats, result.is_ok());
+        }
+        result
+    } else {
+        signature_verifier.verify()
+    };
+    if signature_result.is_err() {
         return Err(BlockError::InvalidSignature(InvalidSignature::Unknown));
     }
 
@@ -786,6 +824,8 @@ pub fn signature_verify_chain_segment<T: BeaconChainTypes>(
 pub struct GossipVerifiedBlock<T: BeaconChainTypes> {
     pub block: Arc<SignedBeaconBlock<T::EthSpec>>,
     pub block_root: Hash256,
+    #[educe(Debug(ignore))]
+    orbit: Option<Box<OrbitVerification>>,
     parent: Option<PreProcessingSnapshot<T::EthSpec>>,
     consensus_context: ConsensusContext<T::EthSpec>,
 }
@@ -922,10 +962,18 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
     /// on the p2p network.
     ///
     /// Returns an error if the block is invalid, or if the block was unable to be verified.
-    #[instrument(name = "verify_gossip_block", skip_all, fields(block_root = tracing::field::Empty))]
     pub fn new(
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         chain: &BeaconChain<T>,
+    ) -> Result<Self, BlockErrorWithRoot> {
+        Self::new_observed(block, chain, None)
+    }
+
+    #[instrument(name = "verify_gossip_block", skip_all, fields(block_root = tracing::field::Empty))]
+    pub(crate) fn new_observed(
+        block: Arc<SignedBeaconBlock<T::EthSpec>>,
+        chain: &BeaconChain<T>,
+        cl_processing: Option<eth_telemetry::Reference>,
     ) -> Result<Self, BlockErrorWithRoot> {
         // If the block is valid for gossip we don't supply it to the slasher here because
         // we assume it will be transformed into a fully verified block. We *do* need to supply
@@ -941,7 +989,20 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             .as_ref()
             .map_or_else(|| block.canonical_root(), get_block_header_root);
         Span::current().record("block_root", block_root.to_string());
+        let mut orbit = if block.fork_name_unchecked().pq_enabled() {
+            OrbitVerification::new(
+                block.slot().as_u64(),
+                || Some(format!("{block_root:#x}")),
+                cl_processing,
+            )
+        } else {
+            None
+        };
         Self::new_without_slasher_checks(block, block_root, chain)
+            .map(|mut verified| {
+                verified.orbit = orbit.take().map(Box::new);
+                verified
+            })
             .map_err(|e| match header {
                 Some(header) => process_block_slash_info::<_, BlockError>(
                     chain,
@@ -949,9 +1010,21 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 ),
                 None => e,
             })
-            .map_err(|error| BlockErrorWithRoot {
-                block_root: Some(block_root),
-                error: Box::new(error),
+            .map_err(|error| {
+                if let Some(observation) = orbit.as_mut() {
+                    match error {
+                        BlockError::ParentUnknown { .. } | BlockError::FutureSlot { .. } => {
+                            observation.deferred()
+                        }
+                        BlockError::DuplicateImportStatusUnknown(_)
+                        | BlockError::DuplicateFullyImported(_) => observation.ignore(),
+                        _ => {}
+                    }
+                }
+                BlockErrorWithRoot {
+                    block_root: Some(block_root),
+                    error: Box::new(error),
+                }
             })
     }
 
@@ -1220,11 +1293,18 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             block_root,
             parent: opt_parent,
             consensus_context,
+            orbit: None,
         })
     }
 
     pub fn block_root(&self) -> Hash256 {
         self.block_root
+    }
+
+    pub fn defer_orbit_verification(&mut self) {
+        if let Some(orbit) = &mut self.orbit {
+            orbit.defer_for_reprocessing();
+        }
     }
 }
 
@@ -1269,6 +1349,15 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         block_root: Hash256,
         chain: &BeaconChain<T>,
     ) -> Result<Self, BlockError> {
+        let mut orbit = if block.as_block().fork_name_unchecked().pq_enabled() {
+            OrbitVerification::new(
+                block.slot().as_u64(),
+                || Some(format!("{block_root:#x}")),
+                None,
+            )
+        } else {
+            None
+        };
         // Ensure the block is the correct structure for the fork at `block.slot()`.
         block
             .as_block()
@@ -1278,7 +1367,11 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         // Check whether the block is a banned block prior to loading the parent.
         chain.check_invalid_block_roots(block_root)?;
 
-        let (mut parent, block) = load_parent(block, chain)?;
+        let (mut parent, block) = load_parent(block, chain).inspect_err(|error| {
+            if let (Some(orbit), BlockError::ParentUnknown { .. }) = (orbit.as_mut(), error) {
+                orbit.deferred();
+            }
+        })?;
 
         let state = cheap_state_advance_to_obtain_committees::<_, BlockError>(
             &mut parent.pre_state,
@@ -1295,9 +1388,18 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         let mut consensus_context =
             ConsensusContext::new(block.slot()).set_current_block_root(block_root);
 
-        signature_verifier.include_all_signatures(block.as_block(), &mut consensus_context)?;
+        let mut stats = orbit.is_some().then(OrdinaryXmssStats::default);
+        signature_verifier.include_all_signatures_observed(
+            block.as_block(),
+            &mut consensus_context,
+            stats.as_mut(),
+        )?;
+        let result = signature_verifier.verify_observed(stats.as_mut_slice());
+        if let Some(stats) = &stats {
+            finish_orbit_verification(orbit.as_mut(), stats, result.is_ok());
+        }
 
-        if signature_verifier.verify().is_ok() {
+        if result.is_ok() {
             Ok(Self {
                 consensus_context,
                 block,
@@ -1364,10 +1466,18 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         from: GossipVerifiedBlock<T>,
         chain: &BeaconChain<T>,
     ) -> Result<Self, BlockError> {
+        let mut orbit = from.orbit;
+        if let Some(orbit) = &mut orbit {
+            orbit.begin_reprocessing_if_deferred();
+        }
         let (mut parent, block) = if let Some(parent) = from.parent {
             (parent, from.block)
         } else {
-            load_parent(from.block, chain)?
+            load_parent(from.block, chain).inspect_err(|error| {
+                if let (Some(orbit), BlockError::ParentUnknown { .. }) = (orbit.as_mut(), error) {
+                    orbit.deferred();
+                }
+            })?
         };
 
         let state = cheap_state_advance_to_obtain_committees::<_, BlockError>(
@@ -1385,10 +1495,18 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         // Gossip verification has already checked the proposer index. Use it to check the RANDAO
         // signature.
         let mut consensus_context = from.consensus_context;
-        signature_verifier
-            .include_all_signatures_except_proposal(block.as_ref(), &mut consensus_context)?;
+        let mut stats = orbit.is_some().then(OrdinaryXmssStats::default);
+        signature_verifier.include_all_signatures_except_proposal_observed(
+            block.as_ref(),
+            &mut consensus_context,
+            stats.as_mut(),
+        )?;
 
-        let result = info_span!("signature_verify").in_scope(|| signature_verifier.verify());
+        let result = info_span!("signature_verify")
+            .in_scope(|| signature_verifier.verify_observed(stats.as_mut_slice()));
+        if let Some(stats) = &stats {
+            finish_orbit_verification(orbit.as_deref_mut(), stats, result.is_ok());
+        }
         match result {
             Ok(_) => {
                 // gloas blocks are always available.
@@ -2325,6 +2443,23 @@ pub fn get_validator_pubkey_cache<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
 ) -> Result<RwLockReadGuard<'_, ValidatorPubkeyCache<T>>, BeaconChainError> {
     Ok(chain.validator_pubkey_cache.read())
+}
+
+fn finish_orbit_verification(
+    observation: Option<&mut OrbitVerification>,
+    stats: &OrdinaryXmssStats,
+    valid: bool,
+) {
+    if let Some(observation) = observation {
+        observation.set_times(stats.started, stats.finished);
+        observation.close(
+            stats.input,
+            stats.fresh(),
+            stats.invalid(),
+            valid,
+            stats.comparable,
+        );
+    }
 }
 
 /// Produces an _empty_ `BlockSignatureVerifier`.

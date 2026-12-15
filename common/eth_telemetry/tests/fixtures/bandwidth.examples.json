@@ -1,0 +1,128 @@
+[
+  {
+    "schema_version": "eth.telemetry/0.5",
+    "event_name": "eth.cl.traffic_context",
+    "node_id": "fixture-node",
+    "service_name": "fixture-bn",
+    "process_id": "55555555-5555-4555-8555-555555555555",
+    "event_seq": 0,
+    "context_id": "traffic-1",
+    "timestamp_unix_ns": "1800000000000000000",
+    "mode": "production",
+    "data": {
+      "network": "fixture-net",
+      "genesis_validators_root": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "genesis_time_unix_ns": "1700000000000000000",
+      "slot_duration_ns": "12000000000",
+      "client_version": "fixture",
+      "network_library_revision": "fixture-revision",
+      "instrumentation_revision": "registry0.7.0-fixture",
+      "deployment_ref": "fixture-deployment",
+      "subscription_config_ref": "fixture-subscriptions",
+      "descriptors": [
+        {
+          "id": 0,
+          "category": "attestation",
+          "protocol": "gossipsub",
+          "representation": "complete_payload",
+          "encoding": "snappy",
+          "rx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          },
+          "tx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          }
+        },
+        {
+          "id": 1,
+          "category": "aggregate",
+          "protocol": "gossipsub",
+          "representation": "complete_payload",
+          "encoding": "snappy",
+          "rx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          },
+          "tx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          }
+        },
+        {
+          "id": 2,
+          "category": "beacon_block",
+          "protocol": "gossipsub",
+          "representation": "complete_payload",
+          "encoding": "snappy",
+          "rx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          },
+          "tx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          }
+        },
+        {
+          "id": 3,
+          "category": "execution_payload_envelope",
+          "protocol": "gossipsub",
+          "representation": "complete_payload",
+          "encoding": "snappy",
+          "rx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          },
+          "tx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          }
+        },
+        {
+          "id": 4,
+          "category": "data_availability",
+          "protocol": "gossipsub",
+          "representation": "complete_payload",
+          "encoding": "snappy",
+          "rx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          },
+          "tx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          }
+        },
+        {
+          "id": 5,
+          "category": "other_cl_gossip",
+          "protocol": "gossipsub",
+          "representation": "complete_payload",
+          "encoding": "snappy",
+          "rx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          },
+          "tx": {
+            "status": "observed",
+            "hook": "fixture decoder/accepted peer buffer",
+            "dispatch_before_hook": "none"
+          }
+        }
+      ]
+    }
+  }
+]

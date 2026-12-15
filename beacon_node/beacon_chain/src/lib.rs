@@ -17,6 +17,7 @@ pub mod builder;
 pub mod canonical_head;
 pub mod chain_config;
 pub mod circuit_breaker;
+mod cl_telemetry;
 pub mod custody_context;
 pub mod data_availability_checker;
 pub mod data_column_verification;

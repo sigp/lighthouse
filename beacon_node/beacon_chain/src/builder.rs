@@ -974,6 +974,43 @@ where
         let circuit_breaker =
             CircuitBreaker::new::<E>(CircuitBreakerConfig::from_chain_config(&self.chain_config));
 
+        // Opt-in measurement export. Started once the chain identity is known and before any
+        // service that owns a hook is created; a no-op unless a family was selected.
+        eth_telemetry::client::start_families(
+            eth_telemetry::client::Identity {
+                network: self.spec.config_name.as_deref().unwrap_or("custom"),
+                genesis_validators_root: format!("{genesis_validators_root:#x}"),
+                genesis_time,
+                slot_duration: self.spec.get_slot_duration(),
+                client_commit: lighthouse_version::VERSION,
+                execution_enabled: self.execution_layer.is_some(),
+                envelope_scheduled: self.spec.is_gloas_scheduled(),
+            },
+            self.chain_config.telemetry_cl,
+            self.chain_config.telemetry_bandwidth,
+            self.chain_config.telemetry_orbit.then(|| {
+                let spec = &self.spec;
+                let epoch = spec
+                    .pq_fork_epoch
+                    .unwrap_or_else(|| spec.genesis_slot.epoch(E::slots_per_epoch()));
+                eth_telemetry::orbit::Context {
+                    fork_digest: format!(
+                        "0x{:08x}",
+                        u32::from_be_bytes(
+                            spec.compute_fork_digest(genesis_validators_root, epoch)
+                        )
+                    ),
+                    total_limit: spec.max_attestation_signatures_per_block,
+                    orbit_limit: spec.max_orbit_attestation_signatures_per_block,
+                    slashing_limit: spec.max_attester_slashing_signatures_per_block,
+                    signature_bytes: types::consts::pq::XMSS_SIGNATURE_SIZE,
+                    validator: false,
+                    pq_scheduled: spec.is_pq_scheduled(),
+                }
+            }),
+            self.chain_config.telemetry_votes,
+        )?;
+
         let beacon_chain = BeaconChain {
             spec: self.spec.clone(),
             config: self.chain_config,

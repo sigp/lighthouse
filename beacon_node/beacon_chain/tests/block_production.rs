@@ -329,3 +329,100 @@ async fn gloas_block_production_without_an_execution_layer_needs_a_bid() {
         Ok(_) => panic!("a proposer with no execution layer and no bid has nothing to propose"),
     }
 }
+
+/// Run real Orbit construction and receive-side verification with the same exporter used by the
+/// BN. The collector can be overridden to validate the emitted protobufs outside this process.
+#[tokio::test]
+async fn orbit_telemetry_observes_native_packing_and_verification() {
+    use eth_telemetry::{Config, Protocol, Recorder, install_global, orbit};
+    use std::time::Duration;
+
+    use beacon_chain::NotifyExecutionLayer;
+    use types::{BlockImportSource, EthSpec, ForkName};
+
+    const VALIDATOR_COUNT: usize = 32;
+    let mut spec = ForkName::Pq.make_genesis_spec(E::default_spec());
+    spec.core_size = 16;
+    spec.orbit_size = 16;
+    spec.max_orbit_attestation_signatures_per_block = 1;
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(spec.into())
+        .deterministic_keypairs(VALIDATOR_COUNT)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    let chain = &harness.chain;
+    let spec = &harness.spec;
+    let mut config = Config::new("http://127.0.0.1:1", "orbit-native", "test").unwrap();
+    if let Ok(endpoint) = std::env::var("LIGHTHOUSE_ORBIT_TEST_COLLECTOR") {
+        config.endpoint = endpoint.clone();
+        config.settings.endpoint = endpoint;
+        config.settings.protocol = Protocol::HttpProtobuf;
+    }
+    config.orbit_context_data = Some(serde_json::json!({
+        "chain": {
+            "genesis_validators_root": format!("{:#x}", chain.genesis_validators_root),
+            "genesis_time_unix_seconds": chain.genesis_time,
+            "slot_duration_ns": spec.get_slot_duration().as_nanos().to_string(),
+        },
+        "fork_digest": format!("0x{:08x}", u32::from_be_bytes(
+            spec.compute_fork_digest(chain.genesis_validators_root, Epoch::new(0))
+        )),
+        "client_revision": "orbit-native-test", "instrumentation_revision": "orbit-native-test",
+        "deployment_ref": "orbit-native-test",
+        "clock": {
+            "source_process_id": "initialized-at-start",
+            "wall_resolution_ns": "1000", "monotonic_resolution_ns": "1",
+            "monotonic_origin": "Recorder process start Instant",
+        },
+        "hooks": {
+            "duty": {"status":"not_applicable", "description":"Beacon node only"},
+            "packing": {"status":"available", "description":"Native proposal construction"},
+            "verification": {"status":"available", "description":"Native local block verification"},
+        },
+        "signature_limits": {
+            "total": spec.max_attestation_signatures_per_block,
+            "orbit": spec.max_orbit_attestation_signatures_per_block,
+            "attester_slashing": spec.max_attester_slashing_signatures_per_block,
+            "xmss_signature_bytes": types::consts::pq::XMSS_SIGNATURE_SIZE,
+        },
+    }));
+    let recorder = Recorder::start(config).unwrap();
+    assert!(install_global(recorder.clone()).is_ok());
+    let validators = (0..VALIDATOR_COUNT).collect::<Vec<_>>();
+    let mut state = harness.get_current_state();
+    for slot in (1..=2).map(Slot::new) {
+        let (block_root, (block, _), mut post_state) = harness
+            .add_block_at_slot(slot, state)
+            .await
+            .expect("Orbit block is built and verified before import");
+        let state_root = post_state.canonical_root().unwrap();
+        harness.attest_block(&post_state, state_root, block_root, &block, &validators);
+        state = post_state;
+    }
+    let slot = Slot::new(3);
+    harness.set_current_slot(slot);
+    let ((block, _), _, _) = harness.make_block_with_envelope(state, slot).await;
+    let gossip_verified = chain.verify_block_for_gossip(block).await.unwrap();
+    chain
+        .process_block(
+            gossip_verified.block_root,
+            gossip_verified,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+    assert!(recorder.shutdown(Duration::from_secs(5)).await);
+    for event in [orbit::PROPOSAL_ATTEMPT, orbit::BLOCK_VERIFICATION] {
+        let (_, counts) = recorder
+            .snapshot()
+            .families
+            .into_iter()
+            .find(|(name, _)| *name == event)
+            .unwrap();
+        assert_eq!(counts.generated, 3, "{event}");
+    }
+}

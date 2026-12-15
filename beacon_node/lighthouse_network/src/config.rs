@@ -490,11 +490,14 @@ pub fn gossipsub_config(
     }
     let message_domain_valid_snappy = gossipsub_config_params.message_domain_valid_snappy;
     let gossip_message_id = move |message: &gossipsub::Message| {
-        gossipsub::MessageId::from(
-            &Sha256::digest(
-                prefix(message_domain_valid_snappy, message, fork_context.clone()).as_slice(),
-            )[..20],
-        )
+        let digest = Sha256::digest(
+            prefix(message_domain_valid_snappy, message, fork_context.clone()).as_slice(),
+        );
+        let id = &digest[..20];
+        if eth_telemetry::cl_votes::recorder().is_some() {
+            eth_telemetry::cl_votes::observe_native_id(id);
+        }
+        gossipsub::MessageId::from(id)
     };
 
     let load = NetworkLoad::from(network_load);

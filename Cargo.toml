@@ -29,6 +29,7 @@ members = [
     "common/eth2_interop_keypairs",
     "common/eth2_network_config",
     "common/eth2_wallet_manager",
+    "common/eth_telemetry",
     "common/filesystem",
     "common/health_metrics",
     "common/lighthouse_version",
@@ -150,6 +151,7 @@ eth2_config = { path = "common/eth2_config" }
 eth2_key_derivation = { path = "crypto/eth2_key_derivation" }
 eth2_keystore = { path = "crypto/eth2_keystore" }
 eth2_network_config = { path = "common/eth2_network_config" }
+eth_telemetry = { path = "common/eth_telemetry" }
 eth2_wallet = { path = "crypto/eth2_wallet" }
 ethereum_hashing = "0.8.0"
 ethereum_serde_utils = "0.8.1"
