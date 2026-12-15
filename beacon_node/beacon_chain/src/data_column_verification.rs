@@ -1203,6 +1203,9 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
     verify_sidecar_not_from_future_slot(chain, column_slot)?;
     verify_slot_greater_than_latest_finalized_slot(chain, column_slot)?;
     verify_is_unknown_sidecar(chain, &data_column)?;
+    // These checks must run before the DA checker cache lookup below: a cache hit may only compare
+    // cells and proofs, not the header or inclusion proof, and returns `PriorKnownUnpublished`,
+    // which causes the sidecar to be propagated.
     verify_column_inclusion_proof(&data_column)?;
     let parent_block = verify_parent_block_and_finalized_descendant(
         data_column_fulu.block_parent_root(),
