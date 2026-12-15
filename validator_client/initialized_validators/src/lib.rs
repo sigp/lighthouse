@@ -7,6 +7,9 @@
 //! validators are managed by this validator client.
 
 pub mod key_cache;
+mod pq_key_package;
+use pq_key_package::PqKeyMaterial;
+pub use pq_key_package::{PqKeyCacheSource, PqKeyPackage};
 
 use account_utils::{
     pq_validator_definitions::{PqValidatorDefinition, PqValidatorDefinitions},
@@ -152,6 +155,11 @@ pub enum Error {
     },
     /// An ERC-8519 keystore has neither a password file nor an inline password.
     MissingPqKeystorePassword(PathBuf),
+    UnregisteredPqKey(XmssPublicKey),
+    PqKeystoreNetwork(signing_method::PqIdentityError),
+    MissingPqAccountPath(PathBuf),
+    PqCacheRead(&'static str, u32, io::Error),
+    PqKeyMaterial(XmssPublicKey, signing_method::Error),
     /// Two validators would sign with the same leanXMSS key.
     DuplicatePqPublicKey(XmssPublicKey),
     /// The validator already has a post-quantum signer.
@@ -231,6 +239,7 @@ impl InitializedPqSigner {
         def: PqValidatorDefinition,
         xmss_leaves: RangeInclusive<u32>,
         vrf_tree_depth: usize,
+        package: Option<PqKeyMaterial>,
     ) -> Result<Self, Error> {
         if !def.enabled {
             return Err(Error::UnableToInitializeDisabledValidator);
@@ -251,10 +260,15 @@ impl InitializedPqSigner {
 
         let path = keystore_path.clone();
         // Key derivation takes a noticeable fraction of a second, so keep it off the executor.
-        let (identity, seeds) = tokio::task::spawn_blocking(move || {
+        let signer = tokio::task::spawn_blocking(move || {
             let keystore = PqKeystore::from_json_file(&keystore_path)
                 .map_err(|error| Error::UnableToParsePqKeystore(keystore_path.clone(), error))?;
             let identity = PqValidatorIdentity::from_keystore(&keystore);
+            if let Some(package) = &package {
+                identity
+                    .check_network(package.chain_id)
+                    .map_err(Error::PqKeystoreNetwork)?;
+            }
             if identity.xmss_public_key() != expected_public_key {
                 return Err(Error::PqPublicKeyMismatch {
                     definition: expected_public_key,
@@ -271,18 +285,24 @@ impl InitializedPqSigner {
                 ),
                 (None, None) => return Err(Error::MissingPqKeystorePassword(keystore_path)),
             };
+            let keystore_path_for_cache = keystore_path.clone();
             let account_seed = keystore
                 .decrypt(&password)
                 .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path.clone(), error))?;
             let seeds = PqSeeds::from_validator_account_seed(&account_seed)
                 .map_err(|error| Error::UnableToDecryptPqKeystore(keystore_path, error))?;
-            Ok((identity, seeds))
+            match package {
+                Some(package) => {
+                    package.signer(&keystore_path_for_cache, identity, seeds, xmss_leaves)
+                }
+                None => Ok(PqSigner::new(identity, seeds, xmss_leaves, vrf_tree_depth)),
+            }
         })
         .await
         .map_err(Error::TokioJoin)??;
 
         Ok(Self {
-            signer: Arc::new(PqSigner::new(identity, seeds, xmss_leaves, vrf_tree_depth)),
+            signer: Arc::new(signer),
             keystore: Some(LockedPqKeystore { path, lockfile }),
         })
     }
@@ -726,6 +746,14 @@ impl InitializedValidators {
         &mut self,
         definitions: &PqValidatorDefinitions,
     ) -> Result<usize, Error> {
+        self.add_pq_validators_with_package(definitions, None).await
+    }
+
+    pub async fn add_pq_validators_with_package(
+        &mut self,
+        definitions: &PqValidatorDefinitions,
+        package: Option<&PqKeyPackage>,
+    ) -> Result<usize, Error> {
         let mut bls_pubkeys = HashSet::new();
         let mut disabled_bls_pubkeys = HashSet::new();
         for def in self.definitions.as_slice() {
@@ -760,19 +788,30 @@ impl InitializedValidators {
                     "Disabled PQ validator keys"
                 );
             } else if loaded_public_key != Some(def.xmss_public_key) {
-                let vrf_tree_depth = pq_vrf_tree_depth(def)?;
-                definitions_to_load.push((def.clone(), pq_xmss_leaves(def)?, vrf_tree_depth));
+                let (leaves, depth, material) = match package {
+                    Some(package) => (
+                        package.xmss_leaves.range(),
+                        0,
+                        Some(package.for_validator(def.xmss_public_key)?),
+                    ),
+                    None => {
+                        let depth = pq_vrf_tree_depth(def)?;
+                        (pq_xmss_leaves(def)?, depth, None)
+                    }
+                };
+                definitions_to_load.push((def.clone(), leaves, depth, material));
             }
         }
 
         let concurrency = std::thread::available_parallelism().map_or(1, usize::from);
         let loaded: Vec<(PqValidatorDefinition, InitializedPqSigner)> =
             futures::stream::iter(definitions_to_load)
-                .map(|(def, xmss_leaves, vrf_tree_depth)| async move {
+                .map(|(def, xmss_leaves, vrf_tree_depth, material)| async move {
                     let pq = InitializedPqSigner::from_definition(
                         def.clone(),
                         xmss_leaves,
                         vrf_tree_depth,
+                        material,
                     )
                     .await?;
                     Ok::<_, Error>((def, pq))
@@ -781,6 +820,16 @@ impl InitializedValidators {
                 .try_collect()
                 .await?;
 
+        let mut loaded_keys: HashSet<_> = self
+            .pq_signers()
+            .into_iter()
+            .map(|(_, signer)| signer.xmss_public_key())
+            .collect();
+        for (def, _) in &loaded {
+            if !loaded_keys.insert(def.xmss_public_key) {
+                return Err(Error::DuplicatePqPublicKey(def.xmss_public_key));
+            }
+        }
         let added = loaded.len();
         for (def, pq) in loaded {
             let stale_lockfile_path = pq
@@ -829,6 +878,14 @@ impl InitializedValidators {
         validator_pubkey: PublicKeyBytes,
         signer: Arc<PqSigner>,
     ) -> Result<(), Error> {
+        let xmss_public_key = signer.xmss_public_key();
+        if self.validators.values().any(|validator| {
+            validator
+                .pq_signer()
+                .is_some_and(|signer| signer.xmss_public_key() == xmss_public_key)
+        }) {
+            return Err(Error::DuplicatePqPublicKey(xmss_public_key));
+        }
         self.insert_pq_signer(
             validator_pubkey,
             InitializedPqSigner {
@@ -839,24 +896,13 @@ impl InitializedValidators {
         )
     }
 
-    /// Returns an error if the validator already has a signer, or if another validator signs
-    /// with the same leanXMSS key: a key belongs to one validator, and a leaf of it must never
-    /// sign for two.
+    /// The caller checks that no other validator uses the same XMSS key.
     fn insert_pq_signer(
         &mut self,
         validator_pubkey: PublicKeyBytes,
         pq: InitializedPqSigner,
         def: Option<&PqValidatorDefinition>,
     ) -> Result<(), Error> {
-        let xmss_public_key = pq.signer.xmss_public_key();
-        if self.validators.values().any(|validator| {
-            validator
-                .pq_signer()
-                .is_some_and(|signer| signer.xmss_public_key() == xmss_public_key)
-        }) {
-            return Err(Error::DuplicatePqPublicKey(xmss_public_key));
-        }
-
         if let Some(validator) = self.validators.get_mut(&validator_pubkey) {
             if validator.pq.is_some() {
                 return Err(Error::DuplicatePqSigner(validator_pubkey));

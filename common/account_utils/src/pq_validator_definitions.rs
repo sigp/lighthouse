@@ -32,6 +32,26 @@ pub struct XmssLeaves {
     pub last: u32,
 }
 
+impl std::str::FromStr for XmssLeaves {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "full" {
+            return Ok(Self {
+                first: 0,
+                last: u32::MAX,
+            });
+        }
+        let (first, last) = value.split_once(':').ok_or("expected first:last or full")?;
+        let first = first.parse().map_err(|_| "first index must be a u32")?;
+        let last = last.parse().map_err(|_| "last index must be a u32")?;
+        if first > last {
+            return Err("first index must not exceed the last index");
+        }
+        Ok(Self { first, last })
+    }
+}
+
 impl XmssLeaves {
     pub fn range(self) -> RangeInclusive<u32> {
         self.first..=self.last
@@ -141,8 +161,26 @@ impl PqValidatorDefinitions {
         secrets_dir: P,
     ) -> Result<usize, Error> {
         let mut keystore_paths = vec![];
-        recursively_find_voting_keystores(validators_dir, &mut keystore_paths)
+        recursively_find_voting_keystores(validators_dir.as_ref(), &mut keystore_paths)
             .map_err(Error::UnableToSearchForKeystores)?;
+        for entry in
+            fs::read_dir(validators_dir.as_ref()).map_err(Error::UnableToSearchForKeystores)?
+        {
+            let entry = entry.map_err(Error::UnableToSearchForKeystores)?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.parse::<XmssPublicKey>().is_ok())
+                && entry
+                    .file_type()
+                    .map_err(Error::UnableToSearchForKeystores)?
+                    .is_file()
+            {
+                keystore_paths.push(path);
+            }
+        }
         // A deterministic order keeps the definitions file stable between runs.
         keystore_paths.sort();
 
@@ -186,11 +224,11 @@ impl PqValidatorDefinitions {
                 );
                 continue;
             }
-            let voting_keystore_password_path = Some(default_pq_keystore_password_path(
-                &keystore,
-                secrets_dir.as_ref(),
-            ))
-            .filter(|path| path.exists());
+            let password_path = default_pq_keystore_password_path(&keystore, secrets_dir.as_ref());
+            let voting_keystore_password_path =
+                [password_path.clone(), password_path.with_extension("txt")]
+                    .into_iter()
+                    .find(|path| path.is_file());
             new_defs.push(PqValidatorDefinition {
                 enabled: true,
                 xmss_public_key,

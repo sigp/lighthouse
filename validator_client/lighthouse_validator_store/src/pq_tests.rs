@@ -722,7 +722,7 @@ async fn the_randao_reveal_is_the_vrf_proof_of_the_slot() {
         .await
         .unwrap();
     let vrf_root = harness.store.pq_vrf_root(&validator).unwrap();
-    assert_eq!(vrf_root, signer.vrf_root());
+    assert_eq!(vrf_root, signer.vrf_root().unwrap());
     assert!(is_valid_vrf_proof(&proof, slot, vrf_root));
     assert!(!is_valid_vrf_proof(&proof, slot + 1, vrf_root));
     // A reveal is not a signature: it is the same however often it is asked for.
@@ -1015,6 +1015,6 @@ async fn keys_are_prepared_ahead() {
     harness.store.maintain_pq_keys().await;
     assert_eq!(
         harness.store.pq_vrf_root(&validator),
-        Some(signer.vrf_root())
+        Some(signer.vrf_root().unwrap())
     );
 }

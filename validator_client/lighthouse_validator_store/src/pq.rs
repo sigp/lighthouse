@@ -170,7 +170,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         if types::is_legacy_pubkey(registry_pubkey) {
             return *registry_pubkey;
         }
-        let signers = self.validators.read().pq_signers();
+        let validators = self.validators.read();
+        // A PQ-only validator is stored under the identity already returned by the beacon node.
+        if validators.pq_signer(registry_pubkey).is_some() {
+            return *registry_pubkey;
+        }
+        let signers = validators.pq_signers();
+        drop(validators);
         let mut registry_names = self.pq_keys.registry_names.lock();
         if registry_names.0 != signers.len() {
             *registry_names = (
@@ -285,16 +291,17 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 let _permit = permit;
                 let _running = Running::new(class);
                 let started = Instant::now();
-                let vrf_root = signer.vrf_root();
+                let vrf_root = signer.vrf_root().map_err(Error::SpecificError)?;
                 debug!(
                     xmss_public_key = %signer.xmss_public_key(),
                     ?vrf_root,
                     elapsed_ms = started.elapsed().as_millis(),
                     "Derived PQ VRF tree"
                 );
+                Ok(())
             })
             .await
-            .map_err(|_| Error::ExecutorError)
+            .map_err(|_| Error::ExecutorError)?
     }
 
     /// Start the leaf counters of the XMSS keys of the validators, so that the keys sign.
@@ -533,7 +540,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     /// VRF root of the validator in the registry, or the validator's blocks are invalid.
     pub fn pq_vrf_root(&self, validator_pubkey: &PublicKeyBytes) -> Option<VrfRoot> {
         let signer = self.validators.read().pq_signer(validator_pubkey)?;
-        signer.is_vrf_tree_expanded().then(|| signer.vrf_root())
+        signer.expanded_vrf_root()
     }
 
     /// Expand the XMSS key of `signer`.

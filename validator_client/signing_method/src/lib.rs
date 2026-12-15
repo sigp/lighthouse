@@ -39,6 +39,15 @@ pub enum Error {
     /// The post-quantum keys of a validator are not those that its keystore names, or are for
     /// another network or role.
     PqIdentity(PqIdentityError),
+    InvalidPqKeyRange,
+    InvalidPqXmssCache,
+    InvalidPqVrfCache,
+    InvalidPqVrfProof,
+    PqVrfRootMismatch {
+        expected: types::VrfRoot,
+        derived: types::VrfRoot,
+    },
+    VrfSlotOutsideRegisteredRange(Slot),
     /// leanXMSS could not generate a key or sign: the key has no leaves, or not the leaf to
     /// sign at.
     Xmss(xmss::Error),

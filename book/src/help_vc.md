@@ -177,6 +177,26 @@ Options:
           above every leaf that the keys of this client have signed at. Use 1
           only for keys that have never signed. A counter that is above LEAF is
           left as it is.
+      --pq-keystores-dir <PQ_KEYSTORES_DIR>
+          Read ERC-8519 keystores from this directory. Accepts flat
+          0x<pubkey>.json files and the eth2-val-tools keys directory layout.
+      --pq-secrets-dir <PQ_SECRETS_DIR>
+          Read ERC-8519 password files from this directory. Defaults to
+          --secrets-dir.
+      --xmss-leaves <FIRST:LAST>
+          Inclusive registered XMSS leaf range for ERC-8519 keystores, or full.
+      --vrf-slots <FIRST:LAST>
+          Inclusive registered VRF slot range for ERC-8519 keystores, or full.
+      --xmss-cache-file <XMSS_CACHE_FILE>
+          Load eth2-val-tools .xmss records by ERC-8517 account index. Requires
+          the trusted PQ genesis state.
+      --vrf-cache-file <VRF_CACHE_FILE>
+          Load eth2-val-tools .vrf records by ERC-8517 account index. Requires
+          the trusted PQ genesis state.
+      --xmss-cache-url <XMSS_CACHE_URL>
+          Fetch eth2-val-tools .xmss cache records with HTTP range requests.
+      --vrf-state-url <VRF_STATE_URL>
+          Fetch eth2-val-tools .vrf cache records with HTTP range requests.
 
 Flags:
       --beacon-nodes-sync-tolerances <SYNC_TOLERANCES>

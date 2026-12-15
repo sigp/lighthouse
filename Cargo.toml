@@ -178,6 +178,7 @@ int_to_bytes = { path = "consensus/int_to_bytes" }
 itertools = "0.14"
 kzg = { path = "crypto/kzg" }
 # leanXMSS, at the revision of the leanVM bindings-v0.24.0-beta.1 release tag.
+lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
 libp2p ={ git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }

@@ -8,7 +8,7 @@ use crate::cli::ValidatorClient;
 use crate::duties_service::SelectionProofConfig;
 use builder_store::BuilderStore;
 pub use config::Config;
-use initialized_validators::InitializedValidators;
+use initialized_validators::{InitializedValidators, PqKeyCacheSource};
 use metrics::set_gauge;
 use monitoring_api::{MonitoringHttpClient, ProcessType};
 use sensitive_url::SensitiveUrl;
@@ -228,7 +228,16 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                 }
             })?;
 
-        load_pq_validator_keys(&mut validators, &config, &context.eth2_config.spec).await?;
+        load_pq_validator_keys(&mut validators, &config, &context.eth2_config.spec, async {
+            let network = context
+                .eth2_network_config
+                .as_ref()
+                .ok_or("PQ key windows require trusted genesis, supplied with --testnet-dir")?;
+            network
+                .genesis_state::<E>(None, Duration::from_secs(30))
+                .await
+        })
+        .await?;
 
         if config.insecure_interop_pq_signers {
             install_interop_pq_signers(
@@ -884,17 +893,25 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
 ///
 /// Does nothing in a directory without such keystores and without that file: nothing is
 /// written, loaded or logged.
-async fn load_pq_validator_keys(
+async fn load_pq_validator_keys<E: EthSpec>(
     validators: &mut InitializedValidators,
     config: &Config,
     spec: &ChainSpec,
+    genesis: impl Future<Output = Result<Option<types::BeaconState<E>>, String>>,
 ) -> Result<(), String> {
     let mut pq_validator_defs = PqValidatorDefinitions::open_or_default(&config.validator_dir)
         .map_err(|e| format!("Unable to open PQ validator definitions: {:?}", e))?;
 
     if !config.disable_auto_discover {
+        let pq_dirs = config.pq_keystores.as_ref();
+        let keys_dir = pq_dirs
+            .and_then(|args| args.keystores_dir.as_deref())
+            .unwrap_or(&config.validator_dir);
+        let secrets_dir = pq_dirs
+            .and_then(|args| args.secrets_dir.as_deref())
+            .unwrap_or(&config.secrets_dir);
         let new_pq_keystores = pq_validator_defs
-            .discover_local_keystores(&config.validator_dir, &config.secrets_dir)
+            .discover_local_keystores(keys_dir, secrets_dir)
             .map_err(|e| format!("Unable to discover local PQ validator keystores: {:?}", e))?;
         if new_pq_keystores > 0 {
             pq_validator_defs
@@ -911,14 +928,58 @@ async fn load_pq_validator_keys(
         return Ok(());
     }
 
+    let package = if let Some(args) = &config.pq_keystores {
+        let mut genesis = genesis
+            .await?
+            .ok_or("PQ key windows require a trusted genesis state")?;
+        let registered_roots = tokio::task::spawn_blocking(move || {
+            if !matches!(genesis, types::BeaconState::Pq(_))
+                || genesis
+                    .update_validators_tree_hash_cache()
+                    .map_err(|error| {
+                        format!("Unable to hash PQ genesis validator registry: {error:?}")
+                    })?
+                    != genesis.genesis_validators_root()
+            {
+                return Err(
+                    "PQ key windows require a matching PQ genesis validator registry".to_string(),
+                );
+            }
+            Ok(genesis
+                .validators()
+                .iter()
+                .map(|validator| (validator.xmss_pubkey(), validator.vrf_root))
+                .collect())
+        })
+        .await
+        .map_err(|error| format!("Unable to load PQ genesis validator registry: {error}"))??;
+        Some(initialized_validators::PqKeyPackage {
+            chain_id: spec.deposit_chain_id,
+            xmss_leaves: args.xmss_leaves,
+            vrf_slots: args.vrf_slots,
+            xmss_cache: match (&args.xmss_cache_file, &args.xmss_cache_url) {
+                (Some(path), _) => Some(PqKeyCacheSource::File(path.clone())),
+                (None, Some(url)) => Some(PqKeyCacheSource::http(url.expose_full().clone())?),
+                (None, None) => None,
+            },
+            vrf_cache: match (&args.vrf_cache_file, &args.vrf_state_url) {
+                (Some(path), _) => Some(PqKeyCacheSource::File(path.clone())),
+                (None, Some(url)) => Some(PqKeyCacheSource::http(url.expose_full().clone())?),
+                (None, None) => None,
+            },
+            registered_roots,
+        })
+    } else {
+        None
+    };
+
     validators
-        .add_pq_validators(&pq_validator_defs)
+        .add_pq_validators_with_package(&pq_validator_defs, package.as_ref())
         .await
         .map_err(|e| match e {
             initialized_validators::Error::MissingPqVrfTreeDepth(xmss_public_key) => format!(
                 "The definition of the PQ keys with XMSS public key {xmss_public_key} has no \
-                 `vrf_tree_depth`. Set it in `{PQ_CONFIG_FILENAME}` to the depth of the VRF tree \
-                 whose root the validator registered."
+                 `vrf_tree_depth`. Set it in `{PQ_CONFIG_FILENAME}` or give `--xmss-leaves` and `--vrf-slots` for the registered package keys."
             ),
             initialized_validators::Error::MissingPqXmssLeaves(xmss_public_key) => format!(
                 "The definition of the PQ keys with XMSS public key {xmss_public_key} has no \

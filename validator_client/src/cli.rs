@@ -580,6 +580,63 @@ pub struct ValidatorClient {
     )]
     pub xmss_leaf_counter_start: Option<u32>,
 
+    #[clap(long, requires_all = ["xmss_leaves", "vrf_slots"], conflicts_with = "disable_auto_discover",
+        help = "Read ERC-8519 keystores from this directory. Accepts flat 0x<pubkey>.json files and the eth2-val-tools keys directory layout.")]
+    pub pq_keystores_dir: Option<PathBuf>,
+
+    #[clap(
+        long,
+        requires = "pq_keystores_dir",
+        help = "Read ERC-8519 password files from this directory. Defaults to --secrets-dir."
+    )]
+    pub pq_secrets_dir: Option<PathBuf>,
+
+    #[clap(
+        long,
+        value_name = "FIRST:LAST",
+        requires = "vrf_slots",
+        help = "Inclusive registered XMSS leaf range for ERC-8519 keystores, or full."
+    )]
+    pub xmss_leaves: Option<account_utils::pq_validator_definitions::XmssLeaves>,
+
+    #[clap(
+        long,
+        value_name = "FIRST:LAST",
+        requires = "xmss_leaves",
+        help = "Inclusive registered VRF slot range for ERC-8519 keystores, or full."
+    )]
+    pub vrf_slots: Option<account_utils::pq_validator_definitions::XmssLeaves>,
+
+    #[clap(
+        long,
+        requires = "xmss_leaves",
+        help = "Load eth2-val-tools .xmss records by ERC-8517 account index. Requires the trusted PQ genesis state."
+    )]
+    pub xmss_cache_file: Option<PathBuf>,
+
+    #[clap(
+        long,
+        requires = "vrf_slots",
+        help = "Load eth2-val-tools .vrf records by ERC-8517 account index. Requires the trusted PQ genesis state."
+    )]
+    pub vrf_cache_file: Option<PathBuf>,
+
+    #[clap(
+        long,
+        requires = "xmss_leaves",
+        conflicts_with = "xmss_cache_file",
+        help = "Fetch eth2-val-tools .xmss cache records with HTTP range requests."
+    )]
+    pub xmss_cache_url: Option<sensitive_url::SensitiveUrl>,
+
+    #[clap(
+        long,
+        requires = "vrf_slots",
+        conflicts_with = "vrf_cache_file",
+        help = "Fetch eth2-val-tools .vrf cache records with HTTP range requests."
+    )]
+    pub vrf_state_url: Option<sensitive_url::SensitiveUrl>,
+
     #[clap(
         long,
         help = "INSECURE, for interop testing only. From the Pq fork on, every validator with \

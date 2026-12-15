@@ -22,6 +22,20 @@ use types::GRAFFITI_BYTES_LEN;
 use validator_http_api::{self, PK_FILENAME};
 use validator_http_metrics;
 
+use account_utils::pq_validator_definitions::XmssLeaves;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqKeystoreConfig {
+    pub keystores_dir: Option<PathBuf>,
+    pub secrets_dir: Option<PathBuf>,
+    pub xmss_leaves: XmssLeaves,
+    pub vrf_slots: XmssLeaves,
+    pub xmss_cache_file: Option<PathBuf>,
+    pub vrf_cache_file: Option<PathBuf>,
+    pub xmss_cache_url: Option<sensitive_url::SensitiveUrl>,
+    pub vrf_state_url: Option<sensitive_url::SensitiveUrl>,
+}
+
 pub const DEFAULT_BEACON_NODE: &str = "http://localhost:5052/";
 
 /// Stores the core configuration for this validator instance.
@@ -115,6 +129,8 @@ pub struct Config {
     /// Where the leaf counters of the XMSS keys of the validators start, if stated: see
     /// `LighthouseValidatorStore::start_pq_leaf_counters`. Set by `--xmss-leaf-counter-start`.
     pub xmss_leaf_counter_start: Option<u32>,
+    #[serde(default)]
+    pub pq_keystores: Option<PqKeystoreConfig>,
     /// The depth of the populated part of the VRF trees of `insecure_interop_pq_signers`. It
     /// must be the depth that the genesis state was built with, or the VRF roots differ from
     /// the registered ones and the blocks of the validators are invalid.
@@ -171,6 +187,7 @@ impl Default for Config {
             telemetry_orbit: false,
             disable_proposer_duties_v2: false,
             xmss_leaf_counter_start: None,
+            pq_keystores: None,
             insecure_interop_pq_signers: false,
             interop_pq_vrf_tree_depth: genesis::INTEROP_VRF_TREE_DEPTH,
         }
@@ -318,6 +335,21 @@ impl Config {
         }
 
         config.xmss_leaf_counter_start = validator_client_config.xmss_leaf_counter_start;
+        if let (Some(xmss_leaves), Some(vrf_slots)) = (
+            validator_client_config.xmss_leaves,
+            validator_client_config.vrf_slots,
+        ) {
+            config.pq_keystores = Some(PqKeystoreConfig {
+                keystores_dir: validator_client_config.pq_keystores_dir.clone(),
+                secrets_dir: validator_client_config.pq_secrets_dir.clone(),
+                xmss_leaves,
+                vrf_slots,
+                xmss_cache_file: validator_client_config.xmss_cache_file.clone(),
+                vrf_cache_file: validator_client_config.vrf_cache_file.clone(),
+                xmss_cache_url: validator_client_config.xmss_cache_url.clone(),
+                vrf_state_url: validator_client_config.vrf_state_url.clone(),
+            });
+        }
         if validator_client_config.insecure_interop_pq_signers {
             config.insecure_interop_pq_signers = true;
         }

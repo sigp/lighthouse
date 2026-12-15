@@ -12,8 +12,8 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 use types::{
-    Hash256, Slot, VrfProof, VrfRoot, VrfTree, XmssPublicKey, XmssSignature, xmss_deposit_pubkey,
-    xmss_sign,
+    Bytes40, Hash256, Slot, VrfProof, VrfRoot, VrfTree, XmssPublicKey, XmssSignature,
+    xmss_deposit_pubkey, xmss_sign,
 };
 use xmss::{LeafIndex, XmssSecretKey};
 use zeroize::Zeroizing;
@@ -162,8 +162,13 @@ impl PqValidatorIdentity {
 }
 
 /// The VRF tree of a validator with its root, which is computed once.
+enum VrfSigningTree {
+    Legacy(VrfTree),
+    Package(lean_vrf::VrfKey),
+}
+
 struct ExpandedVrf {
-    tree: VrfTree,
+    tree: VrfSigningTree,
     root: VrfRoot,
 }
 
@@ -181,8 +186,10 @@ pub struct PqSigner {
     /// The leaves that the XMSS key is generated over. Its public key depends on them.
     xmss_leaves: RangeInclusive<LeafIndex>,
     vrf_tree_depth: usize,
+    /// Package key range and its root from the trusted genesis registry.
+    registered_vrf: Option<(RangeInclusive<u32>, VrfRoot)>,
     xmss: OnceLock<XmssSecretKey>,
-    vrf: OnceLock<ExpandedVrf>,
+    vrf: OnceLock<Option<ExpandedVrf>>,
 }
 
 impl PqSigner {
@@ -204,6 +211,7 @@ impl PqSigner {
             seeds,
             xmss_leaves,
             vrf_tree_depth,
+            registered_vrf: None,
             xmss: OnceLock::new(),
             vrf: OnceLock::new(),
         }
@@ -226,9 +234,57 @@ impl PqSigner {
             seeds,
             xmss_leaves,
             vrf_tree_depth,
+            registered_vrf: None,
             xmss: OnceLock::from(xmss_key),
             vrf: OnceLock::new(),
         })
+    }
+
+    pub fn for_registered_key(
+        identity: PqValidatorIdentity,
+        seeds: PqSeeds,
+        xmss_leaves: RangeInclusive<u32>,
+        vrf_slots: RangeInclusive<u32>,
+        registered_root: VrfRoot,
+        xmss_cache: Option<&[u8]>,
+        vrf_cache: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        if xmss_leaves.is_empty() || vrf_slots.is_empty() {
+            return Err(Error::InvalidPqKeyRange);
+        }
+        let mut signer = Self::new(identity, seeds, xmss_leaves.clone(), 0);
+        signer.registered_vrf = Some((vrf_slots.clone(), registered_root));
+        if let Some(bytes) = xmss_cache {
+            let key = XmssSecretKey::from_cache_bytes(
+                signer.seeds.xmss_seed(),
+                identity.xmss_public_key(),
+                bytes,
+            )
+            .filter(|key| key.leaf_indices() == xmss_leaves)
+            .ok_or(Error::InvalidPqXmssCache)?;
+            signer.xmss = OnceLock::from(key);
+        }
+        if let Some(bytes) = vrf_cache {
+            let Some((root, bytes)) = bytes.split_first_chunk::<{ lean_vrf::VRF_VALUE_LEN }>()
+            else {
+                return Err(Error::InvalidPqVrfCache);
+            };
+            let range = [
+                vrf_slots.start().to_le_bytes(),
+                vrf_slots.end().to_le_bytes(),
+            ]
+            .concat();
+            if root != &registered_root.0 || !bytes.starts_with(&range) {
+                return Err(Error::InvalidPqVrfCache);
+            }
+            let tree = lean_vrf::VrfKey::from_cache_bytes(*signer.seeds.vrf_seed(), root, bytes)
+                .ok_or(Error::InvalidPqVrfCache)?;
+            signer.vrf = OnceLock::from(Some(ExpandedVrf {
+                tree: VrfSigningTree::Package(tree),
+                root: registered_root,
+            }));
+        }
+        Ok(signer)
     }
 
     pub fn identity(&self) -> &PqValidatorIdentity {
@@ -310,20 +366,53 @@ impl PqSigner {
         self.vrf.get().is_some()
     }
 
-    fn vrf(&self) -> &ExpandedVrf {
-        self.vrf.get_or_init(|| {
-            let tree = VrfTree::new(self.seeds.vrf_seed(), self.vrf_tree_depth);
-            let root = tree.root();
-            ExpandedVrf { tree, root }
-        })
+    fn vrf(&self) -> Result<&ExpandedVrf, Error> {
+        let vrf = self
+            .vrf
+            .get_or_init(|| {
+                if let Some((slots, _)) = &self.registered_vrf {
+                    let tree = lean_vrf::VrfKey::pruned(*self.seeds.vrf_seed(), slots.clone())?;
+                    let root = VrfRoot::from(tree.root());
+                    Some(ExpandedVrf {
+                        tree: VrfSigningTree::Package(tree),
+                        root,
+                    })
+                } else {
+                    let tree = VrfTree::new(self.seeds.vrf_seed(), self.vrf_tree_depth);
+                    let root = tree.root();
+                    Some(ExpandedVrf {
+                        tree: VrfSigningTree::Legacy(tree),
+                        root,
+                    })
+                }
+            })
+            .as_ref()
+            .ok_or(Error::InvalidPqKeyRange)?;
+        if let Some((_, expected)) = self.registered_vrf
+            && vrf.root != expected
+        {
+            return Err(Error::PqVrfRootMismatch {
+                expected,
+                derived: vrf.root,
+            });
+        }
+        Ok(vrf)
     }
 
     /// The root of the VRF tree, which must be the VRF root of the validator in the registry.
     ///
     /// Blocking if the tree is not derived yet. The derivation is spread over the rayon pool
     /// that the caller runs in.
-    pub fn vrf_root(&self) -> VrfRoot {
-        self.vrf().root
+    pub fn vrf_root(&self) -> Result<VrfRoot, Error> {
+        Ok(self.vrf()?.root)
+    }
+
+    pub fn expanded_vrf_root(&self) -> Option<VrfRoot> {
+        self.vrf.get()?.as_ref().map(|vrf| vrf.root).filter(|root| {
+            self.registered_vrf
+                .as_ref()
+                .is_none_or(|(_, expected)| root == expected)
+        })
     }
 
     /// The VRF proof for `slot`, the RANDAO reveal of the validator's block at that slot.
@@ -333,11 +422,20 @@ impl PqSigner {
     /// Blocking if the tree is not derived yet, as for [`Self::vrf_root`]. A proof from a
     /// derived tree still takes a few thousand hashes.
     pub fn vrf_proof(&self, slot: Slot) -> Result<VrfProof, Error> {
-        let vrf = self.vrf();
-        vrf.tree.proof(slot).ok_or(Error::VrfSlotNotPopulated {
-            slot,
-            populated_slots: vrf.tree.populated_slots(),
-        })
+        match &self.vrf()?.tree {
+            VrfSigningTree::Legacy(tree) => tree.proof(slot).ok_or(Error::VrfSlotNotPopulated {
+                slot,
+                populated_slots: tree.populated_slots(),
+            }),
+            VrfSigningTree::Package(tree) => {
+                let proof = u32::try_from(slot.as_u64())
+                    .ok()
+                    .and_then(|slot| tree.proof(slot))
+                    .ok_or(Error::VrfSlotOutsideRegisteredRange(slot))?;
+                VrfProof::new(proof.into_iter().map(Bytes40::from).collect())
+                    .map_err(|_| Error::InvalidPqVrfProof)
+            }
+        }
     }
 }
 
@@ -460,11 +558,11 @@ mod tests {
 
         assert!(!signer.is_vrf_tree_expanded());
         let vrf_tree = VrfTree::new(&[1 ^ 0xff; 32], VRF_TREE_DEPTH);
-        assert_eq!(signer.vrf_root(), vrf_tree.root());
+        assert_eq!(signer.vrf_root().unwrap(), vrf_tree.root());
         assert!(signer.is_vrf_tree_expanded());
         let slot = Slot::new(5);
         let proof = signer.vrf_proof(slot).unwrap();
-        assert!(is_valid_vrf_proof(&proof, slot, signer.vrf_root()));
+        assert!(is_valid_vrf_proof(&proof, slot, signer.vrf_root().unwrap()));
         assert_eq!(
             signer.vrf_proof(Slot::new(1 << VRF_TREE_DEPTH)),
             Err(Error::VrfSlotNotPopulated {
