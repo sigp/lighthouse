@@ -2959,13 +2959,19 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     "attn_comm_index_invalid",
                 );
             }
-            AttnError::GloasAggregateForPreGloasSlot { slot } => {
+            AttnError::AggregateVariantMismatch {
+                slot,
+                expected,
+                received,
+            } => {
                 debug!(
                     %peer_id,
                     block = ?beacon_block_root,
                     ?attestation_type,
                     %slot,
-                    "Gloas aggregate for pre-Gloas slot"
+                    %expected,
+                    %received,
+                    "Aggregate variant does not match its slot's fork"
                 );
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Ignore);
             }
