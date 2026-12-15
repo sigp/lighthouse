@@ -127,11 +127,10 @@ const VRF_SUBTREE_DEPTH: usize = VRF_SECRET_BATCH_SIZE.ilog2() as usize;
 /// `2^populated_depth` slots populated.
 ///
 /// The spec's tree has a leaf for each of `2^VRF_TREE_DEPTH` slots, which takes billions of
-/// hashes to derive. Here the leaves from `2^populated_depth` on are zero, so the root differs
-/// from the spec's `compute_vrf_root(vrf_seed)` unless `populated_depth` is `VRF_TREE_DEPTH`.
-/// That is a valid tree: a proof verifies against the root for every populated slot, and the
-/// validator cannot propose at a later one. A validator registers the root of the tree it
-/// keeps, and must keep using a tree of the same depth.
+/// hashes to derive. As in leanVM, subtrees outside the populated slots are represented by
+/// surrogate nodes derived from the seed, height and node index. This pruned root differs
+/// from the full tree's root. A validator registers its pruned root and must use the same depth
+/// to prove at any populated slot.
 pub struct VrfTree {
     seed: Zeroizing<[u8; 32]>,
     populated_depth: usize,
@@ -187,10 +186,23 @@ impl VrfTree {
     /// The root of the tree, which the validator registers as its VRF root.
     pub fn root(&self) -> VrfRoot {
         let populated_root = merkle_root(self.subtree_roots.clone(), 0, &mut Vec::new());
-        zero_subtree_roots()
-            .iter()
-            .skip(self.populated_depth)
-            .fold(populated_root, |node, zero| hash_vrf_nodes(&node, zero))
+        self.pruned_siblings()
+            .fold(populated_root, |node, sibling| {
+                hash_vrf_nodes(&node, &sibling)
+            })
+    }
+
+    /// Every subtree above a populated leaf at or above `populated_depth` is the left child
+    /// at index 0. Its right sibling at index 1 lies wholly outside the populated slots.
+    fn pruned_siblings(&self) -> impl Iterator<Item = Bytes40> + '_ {
+        (self.populated_depth..VRF_TREE_DEPTH).map(|height| {
+            shake256(&[
+                b"VRF_SURROGATE",
+                self.seed.as_slice(),
+                &1u64.to_le_bytes(),
+                &[height as u8],
+            ])
+        })
     }
 
     /// The VRF proof for `slot`: its secret followed by the Merkle branch of its leaf.
@@ -216,7 +228,7 @@ impl VrfTree {
             subtree_index as usize,
             &mut proof,
         );
-        proof.extend(zero_subtree_roots().iter().skip(self.populated_depth));
+        proof.extend(self.pruned_siblings());
         VrfProof::new(proof).ok()
     }
 }
@@ -238,17 +250,6 @@ fn merkle_root(mut nodes: Vec<Bytes40>, mut index: usize, branch: &mut Vec<Bytes
         index /= 2;
     }
     nodes.first().copied().unwrap_or_default()
-}
-
-/// The roots of the subtrees whose leaves are all zero, by height, up to the height below
-/// that of the whole tree.
-fn zero_subtree_roots() -> [Bytes40; VRF_TREE_DEPTH] {
-    let mut node = Bytes40::ZERO;
-    std::array::from_fn(|_| {
-        let zero = node;
-        node = hash_vrf_nodes(&zero, &zero);
-        zero
-    })
 }
 
 #[cfg(test)]
@@ -274,38 +275,28 @@ mod tests {
             .collect()
     }
 
-    /// The node at `index` among the nodes `height` levels above the leaves of the tree whose
-    /// leaves commit to `secrets` and whose other leaves are zero.
-    ///
-    /// Only the nodes that a proof for a low slot needs are ever computed: a subtree without
-    /// populated leaves is a chain of hashes of the zero leaf.
-    fn node(secrets: &[Bytes40], height: usize, index: u64, zeros: &[Bytes40]) -> Bytes40 {
+    /// A reference node of the tree with the given populated secrets.
+    fn node(seed: &[u8; 32], secrets: &[Bytes40], height: usize, index: u64) -> Bytes40 {
         if index << height >= secrets.len() as u64 {
-            return zeros[height];
+            let mut preimage = b"VRF_SURROGATE".to_vec();
+            preimage.extend_from_slice(seed);
+            preimage.extend_from_slice(&index.to_le_bytes());
+            preimage.push(height as u8);
+            return Bytes40::from_slice(&shake256_output(&preimage, 40));
         }
         if height == 0 {
             return compute_vrf_leaf(&secrets[index as usize], index);
         }
         hash_vrf_nodes(
-            &node(secrets, height - 1, 2 * index, zeros),
-            &node(secrets, height - 1, 2 * index + 1, zeros),
+            &node(seed, secrets, height - 1, 2 * index),
+            &node(seed, secrets, height - 1, 2 * index + 1),
         )
     }
 
-    /// As `super::zero_subtree_roots`, with the root of the whole tree of zero leaves too.
-    fn zero_subtree_roots() -> Vec<Bytes40> {
-        let mut zeros = vec![Bytes40::ZERO];
-        for height in 0..VRF_TREE_DEPTH {
-            zeros.push(hash_vrf_nodes(&zeros[height], &zeros[height]));
-        }
-        assert_eq!(zeros[..VRF_TREE_DEPTH], super::zero_subtree_roots());
-        zeros
-    }
-
-    fn proof(secrets: &[Bytes40], slot: u64, zeros: &[Bytes40]) -> VrfProof {
+    fn proof(seed: &[u8; 32], secrets: &[Bytes40], slot: u64) -> VrfProof {
         let mut items = vec![secrets[slot as usize]];
         for height in 0..VRF_TREE_DEPTH {
-            items.push(node(secrets, height, (slot >> height) ^ 1, zeros));
+            items.push(node(seed, secrets, height, (slot >> height) ^ 1));
         }
         VrfProof::new(items).unwrap()
     }
@@ -377,14 +368,13 @@ mod tests {
     #[test]
     fn tree_matches_the_reference_nodes() {
         let seed = [9; 32];
-        let zeros = zero_subtree_roots();
         // Shallower than, as deep as, and deeper than the subtrees that the tree keeps.
         for populated_depth in [0, 3, VRF_SUBTREE_DEPTH, VRF_SUBTREE_DEPTH + 2] {
             let populated = 1u64 << populated_depth;
             let tree = VrfTree::new(&seed, populated_depth);
             assert_eq!(tree.populated_slots(), populated);
             let secrets = reference_secrets(&seed, populated);
-            let root = node(&secrets, VRF_TREE_DEPTH, 0, &zeros);
+            let root = node(&seed, &secrets, VRF_TREE_DEPTH, 0);
             assert_eq!(tree.root(), root);
 
             for slot in [0, 1, populated / 2, populated - 1]
@@ -392,7 +382,7 @@ mod tests {
                 .filter(|slot| *slot < populated)
             {
                 let tree_proof = tree.proof(Slot::new(slot)).unwrap();
-                assert_eq!(tree_proof, proof(&secrets, slot, &zeros));
+                assert_eq!(tree_proof, proof(&seed, &secrets, slot));
                 assert!(is_valid_vrf_proof(&tree_proof, Slot::new(slot), root));
             }
             assert!(tree.proof(Slot::new(populated)).is_none());
@@ -400,16 +390,32 @@ mod tests {
     }
 
     #[test]
+    fn pruned_tree_matches_lean_vrf_bindings() {
+        use ssz::Encode;
+
+        // leanVM bindings-v0.24.0-beta.1, seed [9; 32], inclusive slot range 0..=1023.
+        let tree = VrfTree::new(&[9; 32], 10);
+        assert_eq!(
+            hex::encode(tree.root()),
+            "0f698fdb8356588072fd0dbb0b78dbb07a48ed3e1d338a4fd70aa01a7c30f2452663a997808be731"
+        );
+        let proof = tree.proof(Slot::new(513)).unwrap().as_ssz_bytes();
+        assert_eq!(
+            hex::encode(shake256(&[proof.as_slice()])),
+            "df6d4e8859ac463b7391c027bc0c95968119817acdfe6b6cd6d4be5ed14b0f2d79fcb7626b9aa1a2"
+        );
+    }
+
+    #[test]
     fn proofs_verify_against_the_root_only_at_their_slot() {
         let seed = [3; 32];
         let populated = 8;
-        let zeros = zero_subtree_roots();
         let secrets = reference_secrets(&seed, populated);
-        let root = node(&secrets, VRF_TREE_DEPTH, 0, &zeros);
+        let root = node(&seed, &secrets, VRF_TREE_DEPTH, 0);
 
         for slot in 0..populated {
             assert_eq!(secrets[slot as usize], compute_vrf_secret(&seed, slot));
-            let proof = proof(&secrets, slot, &zeros);
+            let proof = proof(&seed, &secrets, slot);
             assert!(is_valid_vrf_proof(&proof, Slot::new(slot), root));
             // The leaf commits to its index, and the path follows the slot's bits.
             assert!(!is_valid_vrf_proof(&proof, Slot::new(slot ^ 1), root));
