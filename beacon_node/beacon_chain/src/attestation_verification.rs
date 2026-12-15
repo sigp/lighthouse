@@ -167,13 +167,12 @@ pub enum Error {
     ///
     /// The peer has sent an invalid message.
     CommitteeIndexInvalid,
-    /// A Gloas aggregate was received for a pre-Gloas slot.
+    /// A Gloas aggregate was received before the Gloas fork.
     ///
     /// ## Peer scoring
     ///
-    /// Honest peers may publish these on the Gloas topic around the fork, so they are ignored
-    /// without penalty.
-    GloasAggregateForPreGloasSlot { slot: Slot },
+    /// The peer is not necessarily faulty, so it is ignored without penalty.
+    GloasAggregateBeforeGloasFork { slot: Slot },
     /// The `attestation.data.beacon_block_root` block is unknown.
     ///
     /// ## Peer scoring
@@ -585,9 +584,15 @@ impl<'a, T: BeaconChainTypes> IndexedAggregatedAttestation<'a, T> {
             .spec
             .fork_name_at_slot::<T::EthSpec>(attestation.data().slot);
 
-        // A Gloas aggregate cannot be included in a pre-Gloas block.
-        if matches!(attestation, AttestationRef::Gloas(_)) && !fork_name.gloas_enabled() {
-            return Err(Error::GloasAggregateForPreGloasSlot {
+        // A Gloas aggregate cannot be included in a pre-Gloas block. After the fork it is valid
+        // for any slot in the propagation range.
+        if matches!(attestation, AttestationRef::Gloas(_))
+            && !chain
+                .spec
+                .fork_name_at_slot::<T::EthSpec>(chain.slot()?)
+                .gloas_enabled()
+        {
+            return Err(Error::GloasAggregateBeforeGloasFork {
                 slot: attestation.data().slot,
             });
         }

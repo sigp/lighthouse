@@ -1915,10 +1915,10 @@ async fn aggregated_attestation_verification_use_head_state_fork() {
     }
 }
 
-/// A Gloas aggregate for a pre-Gloas slot must not be accepted, or it would reach the op pool and
+/// A Gloas aggregate must not be accepted before the Gloas fork, or it would reach the op pool and
 /// could not be packed into a pre-Gloas block.
 #[tokio::test]
-async fn gloas_aggregate_for_pre_gloas_slot() {
+async fn gloas_aggregate_before_gloas_fork() {
     let tester = GossipTester::new().await;
     let fork_name = tester
         .harness
@@ -1954,7 +1954,7 @@ async fn gloas_aggregate_for_pre_gloas_slot() {
         .err()
         .expect("should reject the Gloas aggregate");
     assert!(
-        matches!(err, AttnError::GloasAggregateForPreGloasSlot { .. }),
+        matches!(err, AttnError::GloasAggregateBeforeGloasFork { .. }),
         "got {err:?}"
     );
 }
