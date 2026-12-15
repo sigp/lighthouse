@@ -1404,6 +1404,13 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 }
             })
         });
+        // A peer may not have the envelope yet: retry elsewhere without penalty.
+        if let Some(Err(RpcResponseError::VerifyError(
+            LookupVerifyError::NotEnoughResponsesReturned { actual: 0 },
+        ))) = &resp
+        {
+            return resp;
+        }
         self.on_rpc_response_result(resp, peer_id)
     }
 
