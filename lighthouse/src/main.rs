@@ -557,8 +557,11 @@ fn run<E: EthSpec>(
                     .join("logs"),
             ),
             Some(("validator_client", vc_matches)) => {
-                let base_path = if vc_matches.contains_id("validators-dir") {
-                    parse_path_or_default(vc_matches, "validators-dir")?
+                let validators_dir = vc_matches
+                    .try_get_one::<PathBuf>("validators_dir")
+                    .map_err(|e| format!("Unable to read validator directory: {e}"))?;
+                let base_path = if let Some(validators_dir) = validators_dir {
+                    validators_dir.clone()
                 } else {
                     parse_path_or_default(matches, "datadir")?.join(DEFAULT_VALIDATOR_DIR)
                 };

@@ -55,6 +55,7 @@ fn datadir_flag() {
         .with_config_and_dir(|config, dir| {
             assert_eq!(config.validator_dir, dir.path().join("validators"));
             assert_eq!(config.secrets_dir, dir.path().join("secrets"));
+            assert!(config.validator_dir.join("logs/validator.log").is_file());
         });
 }
 
@@ -68,6 +69,7 @@ fn validators_and_secrets_dir_flags() {
         .with_config(|config| {
             assert_eq!(config.validator_dir, dir.path().join("validators"));
             assert_eq!(config.secrets_dir, dir.path().join("secrets"));
+            assert!(config.validator_dir.join("logs/validator.log").is_file());
         });
 }
 
