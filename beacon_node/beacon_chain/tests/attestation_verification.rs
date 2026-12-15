@@ -1954,7 +1954,7 @@ async fn gloas_aggregate_for_pre_gloas_slot() {
         .err()
         .expect("should reject the Gloas aggregate");
     assert!(
-        matches!(err, AttnError::AggregateVariantMismatch { .. }),
+        matches!(err, AttnError::GloasAggregateForPreGloasSlot { .. }),
         "got {err:?}"
     );
 }
