@@ -8,7 +8,6 @@ use beacon_chain::test_utils::{
 };
 use bls::FixedBytesExtended;
 use bls::{Signature, SignatureBytes};
-use eth2::CONSENSUS_VERSION_HEADER;
 use eth2::types::{
     BeaconCommitteeSelection, BeaconCommitteeSubscription, BuilderConfig, BuilderId,
     BuilderPreferenceEntry, BuilderStatus, BuildersRequestBody, KzgProofs, PublishBlockRequest,
@@ -16,21 +15,23 @@ use eth2::types::{
     SyncCommitteeSelection, ValidatorId, ValidatorIndexData, ValidatorStatus,
     ValidatorsRequestBody,
 };
+use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER};
 use http_api::test_utils::{ApiServer, create_api_server};
 use lighthouse_network::PeerId;
 use oas3::spec::{ObjectOrReference, ObjectSchema, Operation, Schema, SchemaType, SchemaTypeSet};
 use regex::RegexBuilder;
 use reqwest::Client;
+use reqwest::header::ACCEPT;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tree_hash::TreeHash;
 use types::{
-    Address, BlobsList, BuilderPendingWithdrawal, Epoch, EthSpec, ForkName, Hash256,
-    MainnetEthSpec, PayloadAttestationData, PendingConsolidation, PendingDeposit,
-    PendingPartialWithdrawal, ProposerPreparationData, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedProposerPreferences, SignedValidatorRegistrationData, Slot,
-    SyncCommitteeContribution, SyncCommitteeSubscription, ValidatorRegistrationData,
+    Address, BlobsList, BuilderPendingWithdrawal, Epoch, EthSpec, Hash256, MainnetEthSpec,
+    PayloadAttestationData, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
+    ProposerPreparationData, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedProposerPreferences, SignedValidatorRegistrationData, Slot, SyncCommitteeContribution,
+    SyncCommitteeSubscription, ValidatorRegistrationData,
 };
 
 type E = MainnetEthSpec;
@@ -54,11 +55,17 @@ const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
 const CHAIN_LENGTH: u64 = SLOTS_PER_EPOCH * 5 - 1;
 
 struct ObjectSchemaByEndpoint {
+    // GET and POST responses
     get_response: HashMap<String, ObjectSchema>,
     post_response: HashMap<String, ObjectSchema>,
+    // request body in POST endpoints
     post_request: HashMap<String, ObjectSchema>,
+    // The response headers
     get_response_headers: HashMap<String, Vec<String>>,
     post_response_headers: HashMap<String, Vec<String>>,
+    // GET and POST responses in SSZ
+    get_response_ssz: Vec<String>,
+    post_response_ssz: Vec<String>,
 }
 
 struct ChainData {
@@ -415,6 +422,8 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
     let mut post_request = HashMap::new();
     let mut get_response_headers = HashMap::new();
     let mut post_response_headers = HashMap::new();
+    let mut get_response_ssz = Vec::new();
+    let mut post_response_ssz = Vec::new();
 
     // spec.paths is Option<IndexMap<String, PathItem>>
     // spec.paths looks like this (for 1 endpoint):
@@ -431,10 +440,15 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
             {
                 // This will collect all GET endpoints responses in a HashMap
                 get_response.insert(endpoint.to_string(), get_response_object_schema);
+                // Collect the response headers
                 get_response_headers.insert(
                     endpoint.to_string(),
                     required_headers_from_operation(get_operation),
                 );
+                // Collect all GET endpoints that support SSZ response
+                if has_ssz_response(get_operation) {
+                    get_response_ssz.push(endpoint.to_string());
+                }
             };
 
             // For POST endpoints, it will always have a request body, but not necessarily a response body
@@ -468,6 +482,9 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
                         endpoint.to_string(),
                         required_headers_from_operation(post_operation),
                     );
+                    if has_ssz_response(post_operation) {
+                        post_response_ssz.push(endpoint.to_string());
+                    }
                 }
             };
         }
@@ -479,6 +496,8 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
         post_request,
         get_response_headers,
         post_response_headers,
+        get_response_ssz,
+        post_response_ssz,
     }
 }
 
@@ -752,6 +771,28 @@ fn check_headers(
     }
 
     Ok(())
+}
+
+// Check that the endpoint supports SSZ (application/octet-stream)
+// The SSZ contents are not checked
+fn check_ssz_response(
+    ssz_response: &reqwest::Response,
+    required_headers: &[String],
+    endpoint: &str,
+) -> Result<(), String> {
+    let status = ssz_response.status();
+    let content_type = ssz_response
+        .headers()
+        .get(CONTENT_TYPE_HEADER)
+        .and_then(|content_type| content_type.to_str().ok());
+    if !status.is_success() || content_type != Some(SSZ_CONTENT_TYPE_HEADER) {
+        return Err(format!(
+            "SSZ check failed for endpoint {}. Expected 200 with content type {}, got {} with content type {:?}.",
+            endpoint, SSZ_CONTENT_TYPE_HEADER, status, content_type
+        ));
+    }
+    // The SSZ response must also contain the required headers
+    check_headers(ssz_response, required_headers, endpoint)
 }
 
 // Used to replace parameters such as {block_id} with actual values so that a valid HTTP request is made
@@ -1095,6 +1136,20 @@ async fn http_api_spec_test() -> Result<(), String> {
 
         check_field(&get_result_json, get_response_object_schema, endpoint)?;
 
+        // If the endpoint supports SSZ response, make the same request again with SSZ
+        if object_schema_by_endpoint
+            .get_response_ssz
+            .contains(endpoint)
+        {
+            let ssz_response = client
+                .get(&url)
+                .header(ACCEPT, SSZ_CONTENT_TYPE_HEADER)
+                .send()
+                .await
+                .unwrap();
+            check_ssz_response(&ssz_response, get_response_headers, endpoint)?;
+        }
+
         // Check that top-level data arrays are non-empty to ensure item schemas are validated.
         if let Some(get_data) = get_result_json.get("data")
             && let Some(get_data_array) = get_data.as_array()
@@ -1168,6 +1223,9 @@ async fn http_api_spec_test() -> Result<(), String> {
             )
         );
 
+        let slot = harness.get_current_slot();
+        let fork_name = harness.chain.spec.fork_name_at_slot::<E>(slot);
+
         // For POST endpoints with response, we can further check the response body
         // Ignore the selections endpoint as these endpoints are not implemented in the beacon node
         if object_schema_by_endpoint
@@ -1176,9 +1234,9 @@ async fn http_api_spec_test() -> Result<(), String> {
             && !endpoint.contains("selections")
         {
             let response = client
-                .post(url)
+                .post(&url)
                 // Required by /eth/v4/validator/blocks/{slot}
-                .header(CONSENSUS_VERSION_HEADER, ForkName::Gloas.to_string())
+                .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
                 .json(&request_body)
                 .send()
                 .await
@@ -1206,6 +1264,22 @@ async fn http_api_spec_test() -> Result<(), String> {
                 .get(endpoint)
                 .unwrap();
             check_field(&post_result_json, post_response_object_schema, endpoint)?;
+
+            // If the endpoint supports SSZ response, make the same request again with SSZ
+            if object_schema_by_endpoint
+                .post_response_ssz
+                .contains(endpoint)
+            {
+                let ssz_response = client
+                    .post(&url)
+                    .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+                    .header(ACCEPT, SSZ_CONTENT_TYPE_HEADER)
+                    .json(&request_body)
+                    .send()
+                    .await
+                    .unwrap();
+                check_ssz_response(&ssz_response, post_response_headers, endpoint)?;
+            }
 
             // Check that top-level data arrays are non-empty to ensure item schemas are validated.
             if let Some(post_data) = post_result_json.get("data")
@@ -1287,4 +1361,15 @@ fn required_headers_from_operation(operation: &Operation) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+// Helper function to check if the spec defines an SSZ (application/octet-stream) response
+fn has_ssz_response(operation: &Operation) -> bool {
+    let responses = operation.responses.clone().unwrap();
+    let response = match responses.get("200").unwrap() {
+        ObjectOrReference::Object(object) => object,
+        ObjectOrReference::Ref { .. } => panic!("Should be an Object"),
+    };
+
+    response.content.contains_key(SSZ_CONTENT_TYPE_HEADER)
 }
