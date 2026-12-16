@@ -34,7 +34,7 @@ Payment amounts are in gwei. `--builder-min-bid` also applies to p2p bids (no `-
 required). `--builder-max-execution-payment` requires `--builder-urls`, applies to each URL, and
 defaults to `0`. CLI builders use the URL hostname as `auth_data` with no pinned `builder_pubkeys`.
 
-- **Precedence:** Per-validator/per-builder settings > non-default globals in
+- **Precedence:** Per-validator/per-builder settings > non-default global values in
   `builder_definitions.yml` > CLI flags (when `builder_definitions.yml` has a default value).
   `--builder-urls` is only used when global `builders` is empty (lists are not combined), and
   per-validator `builders: []` still disables direct builders.
