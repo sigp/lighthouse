@@ -56,7 +56,8 @@ const SLOTS_PER_EPOCH: u64 = 32;
 const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
 const CHAIN_LENGTH: u64 = SLOTS_PER_EPOCH * 5 - 1;
 
-struct ObjectSchemaByEndpoint {
+// A collection of beacon API endpoints for different responses
+struct Endpoints {
     // GET and POST responses
     get_response: HashMap<String, ObjectSchema>,
     post_response: HashMap<String, ObjectSchema>,
@@ -381,7 +382,7 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
 }
 
 // Extract the full ObjectSchema for each endpoint, the ObjectSchema contains all info that we need for the checks
-async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
+async fn extract_all_endpoints() -> Endpoints {
     let url = format!(
         "https://github.com/ethereum/beacon-APIs/releases/download/{}/beacon-node-oapi.yaml",
         BEACON_API_VERSION
@@ -496,7 +497,7 @@ async fn extract_all_endpoints() -> ObjectSchemaByEndpoint {
         }
     }
 
-    ObjectSchemaByEndpoint {
+    Endpoints {
         get_response,
         post_response,
         post_request,
@@ -1015,10 +1016,10 @@ async fn http_api_spec_test() -> Result<(), String> {
         execution_payload_envelope,
     } = populate_chain_data(&harness).await;
 
-    let object_schema_by_endpoint = extract_all_endpoints().await;
+    let endpoints = extract_all_endpoints().await;
 
     // Test for GET endpoints response
-    for (endpoint, get_response_object_schema) in &object_schema_by_endpoint.get_response {
+    for (endpoint, get_response_object_schema) in &endpoints.get_response {
         if DEPRECATED_ENDPOINTS.contains(&endpoint.as_str()) {
             continue;
         }
@@ -1046,10 +1047,7 @@ async fn http_api_spec_test() -> Result<(), String> {
             ));
         }
 
-        let get_response_headers = object_schema_by_endpoint
-            .get_response_headers
-            .get(endpoint)
-            .unwrap();
+        let get_response_headers = endpoints.get_response_headers.get(endpoint).unwrap();
         check_headers(&response, get_response_headers, endpoint)?;
 
         let get_result_json: serde_json::Value = response.json().await.unwrap();
@@ -1057,10 +1055,7 @@ async fn http_api_spec_test() -> Result<(), String> {
         check_field(&get_result_json, get_response_object_schema, endpoint)?;
 
         // If the endpoint supports SSZ response, make the same request again with SSZ
-        if object_schema_by_endpoint
-            .get_response_ssz
-            .contains(endpoint)
-        {
+        if endpoints.get_response_ssz.contains(endpoint) {
             let ssz_response = client
                 .get(&url)
                 .header(ACCEPT, SSZ_CONTENT_TYPE_HEADER)
@@ -1109,7 +1104,7 @@ async fn http_api_spec_test() -> Result<(), String> {
     }
 
     // Test for POST endpoints request body and response
-    for (endpoint, post_request_object_schema) in &object_schema_by_endpoint.post_request {
+    for (endpoint, post_request_object_schema) in &endpoints.post_request {
         if DEPRECATED_ENDPOINTS.contains(&endpoint.as_str()) {
             continue;
         }
@@ -1142,11 +1137,7 @@ async fn http_api_spec_test() -> Result<(), String> {
 
         // For POST endpoints with response, we can further check the response body
         // Ignore the selections endpoint as these endpoints are not implemented in the beacon node
-        if object_schema_by_endpoint
-            .post_response
-            .contains_key(endpoint)
-            && !endpoint.contains("selections")
-        {
+        if endpoints.post_response.contains_key(endpoint) && !endpoint.contains("selections") {
             let slot = harness.get_current_slot();
             let fork_name = harness.chain.spec.fork_name_at_slot::<E>(slot);
 
@@ -1168,25 +1159,16 @@ async fn http_api_spec_test() -> Result<(), String> {
                 ));
             }
 
-            let post_response_headers = object_schema_by_endpoint
-                .post_response_headers
-                .get(endpoint)
-                .unwrap();
+            let post_response_headers = endpoints.post_response_headers.get(endpoint).unwrap();
             check_headers(&response, post_response_headers, endpoint)?;
 
             let post_result_json = response.json().await.unwrap();
 
-            let post_response_object_schema = object_schema_by_endpoint
-                .post_response
-                .get(endpoint)
-                .unwrap();
+            let post_response_object_schema = endpoints.post_response.get(endpoint).unwrap();
             check_field(&post_result_json, post_response_object_schema, endpoint)?;
 
             // If the endpoint supports SSZ response, make the same request again with SSZ
-            if object_schema_by_endpoint
-                .post_response_ssz
-                .contains(endpoint)
-            {
+            if endpoints.post_response_ssz.contains(endpoint) {
                 let ssz_response = client
                     .post(&url)
                     .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
