@@ -63,6 +63,8 @@ pub fn ptc_duties<T: BeaconChainTypes>(
 
         if head_can_serve_request {
             compute_ptc_duties_from_cached_head(request_epoch, request_indices, chain)
+        } else if !head_state.fork_name_unchecked().gloas_enabled() {
+            compute_ptc_duties_from_shuffling_cache(request_epoch, request_indices, chain)
         } else {
             compute_ptc_duties_from_state(request_epoch, request_indices, chain)
         }
@@ -95,6 +97,53 @@ fn compute_ptc_duties_from_cached_head<T: BeaconChainTypes>(
     convert_to_api_response(
         duties,
         dependent_root,
+        execution_status.is_optimistic_or_invalid(),
+    )
+}
+
+/// Compute PTC duties while the head is pre-Gloas.
+///
+/// The shuffling cache makes concurrent requests share a single run of the Gloas upgrade.
+fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
+    request_epoch: Epoch,
+    request_indices: &[u64],
+    chain: &BeaconChain<T>,
+) -> Result<ApiDuties, warp::reject::Rejection> {
+    let (cached_head, execution_status) = chain
+        .canonical_head
+        .head_and_execution_status()
+        .map_err(warp_utils::reject::unhandled_error)?;
+    let head_block_root = cached_head.head_block_root();
+
+    let ptcs = chain
+        .with_committee_cache(head_block_root, request_epoch, |cached_shuffling, _| {
+            request_epoch
+                .slot_iter(T::EthSpec::slots_per_epoch())
+                .map(|slot| Ok((slot, cached_shuffling.ptc_for_slot(slot)?)))
+                .collect::<Result<Vec<_>, BeaconChainError>>()
+        })
+        .map_err(warp_utils::reject::unhandled_error)?;
+
+    let pubkeys = chain.head_pubkeys();
+    let duties = request_indices
+        .iter()
+        .map(|&validator_index| {
+            let pubkey = pubkeys.get_pubkey_bytes(validator_index as usize)?;
+            let (slot, _) = ptcs
+                .iter()
+                .find(|(_, ptc)| ptc.0.contains(&(validator_index as usize)))?;
+            Some(PtcDuty {
+                validator_index,
+                slot: *slot,
+                pubkey,
+            })
+        })
+        .collect();
+
+    // The head is the last block before the fork, so it decides the duties.
+    convert_to_api_response(
+        duties,
+        head_block_root,
         execution_status.is_optimistic_or_invalid(),
     )
 }

@@ -221,6 +221,21 @@ async fn ptc_duties_across_fork() {
     assert_eq!(fork_slot_response.dependent_root, pre_fork_block_root);
     assert_eq!(ptc_duty_slots(&fork_slot_response.data), expected_duties);
 
+    let next_epoch_response = client
+        .post_validator_duties_ptc(fork_epoch + 1, &all_validators_u64)
+        .await
+        .unwrap();
+    assert_eq!(next_epoch_response.dependent_root, pre_fork_block_root);
+    assert_eq!(
+        ptc_duty_slots(&next_epoch_response.data),
+        expected_ptc_duty_slots(
+            pre_fork_state.clone(),
+            fork_epoch + 1,
+            &all_validators_u64,
+            &spec,
+        )
+    );
+
     harness
         .add_attested_block_at_slot(fork_slot, pre_fork_state, &all_validators)
         .await
