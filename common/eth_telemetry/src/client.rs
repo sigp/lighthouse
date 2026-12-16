@@ -23,8 +23,7 @@ pub fn event_families(value: &str) -> Result<String, String> {
     }
 }
 
-/// The rust-libp2p revision this workspace pins (`[workspace.dependencies] libp2p`). The
-/// measurement contexts name it; `lighthouse_network` has a test that keeps it in step.
+/// Upstream revision from which this workspace takes libp2p and the in-tree GossipSub source.
 pub const NETWORK_LIBRARY_REVISION: &str = "9eb8691cd760418305baab4d87c8f4e23573222f";
 
 /// Chain and build identity for the context records. Nothing here is a secret.

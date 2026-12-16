@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["third_party/libp2p/gossipsub"]
 members = [
     "account_manager",
     "beacon_node",
@@ -327,3 +328,8 @@ tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf124
 tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
 # Temporary patch until the axum migration is complete
 warp = { git = "https://github.com/macladson/warp", rev = "6f5f21beab6a240e59470caaab56afd46d46b709" }
+
+# Orbit's payload-copy observer changes only GossipSub. All its libp2p dependencies stay
+# on the same upstream revision as the workspace transport stack.
+[patch."https://github.com/libp2p/rust-libp2p"]
+libp2p-gossipsub = { path = "third_party/libp2p/gossipsub" }

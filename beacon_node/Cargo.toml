@@ -13,8 +13,7 @@ path = "src/lib.rs"
 write_ssz_files = ["beacon_chain/write_ssz_files"]
 # Enables testing-only CLI flags.
 testing = []
-# Gossip payload-copy counters for `--telemetry-events=bandwidth`; needs a patched rust-libp2p,
-# see `lighthouse_network/patches`.
+# Retain the explicit opt-in feature name for scripts written before the network default.
 gossipsub-payload-observer = ["lighthouse_network/gossipsub-payload-observer"]
 
 [dependencies]

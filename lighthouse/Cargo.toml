@@ -21,8 +21,7 @@ portable = ["bls/supranational-portable"]
 modern = ["bls/supranational-force-adx"]
 # Support minimal spec (used for testing only).
 spec-minimal = []
-# Gossip payload-copy counters for `--telemetry-events=bandwidth`; needs a patched rust-libp2p,
-# see `beacon_node/lighthouse_network/patches`.
+# Retain the explicit opt-in feature name for scripts written before the network default.
 gossipsub-payload-observer = ["beacon_node/gossipsub-payload-observer"]
 # Support Gnosis spec and Gnosis Beacon Chain.
 gnosis = []

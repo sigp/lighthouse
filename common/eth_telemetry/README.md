@@ -88,28 +88,23 @@ object-byte windows are unavailable on Orbit's pinned network dependency.
 
 ### Gossip payload-copy coverage
 
-The stock dependency lacks the complete and partial copy observer. Its
-traffic context marks applicable copy directions `not_exposed` and emits no
-copy counters. Orbit's fork-specific topics determine applicability, including
-the absence of aggregate-and-proof gossip on a Pq-genesis network.
+Lighthouse builds include the GossipSub observer for `--telemetry-events=bandwidth`.
+Lighthouse uses the in-tree [GossipSub crate](../../third_party/libp2p/gossipsub/README.md)
+at the same upstream revision as its other libp2p dependencies. The in-tree
+[observer patch](../../beacon_node/lighthouse_network/patches/rust-libp2p-gossipsub-payload-observer.patch)
+records the changes to that upstream base.
 
-For a controlled test build, run these commands from a disposable Lighthouse
-checkout. The Cargo source overrides update that checkout's lockfile.
-
-```sh
-observer=$(mktemp -d)
-git clone https://github.com/libp2p/rust-libp2p "$observer"
-git -C "$observer" checkout 9eb8691cd760418305baab4d87c8f4e23573222f
-git -C "$observer" apply "$PWD/beacon_node/lighthouse_network/patches/rust-libp2p-gossipsub-payload-observer.patch"
-cargo build -p lighthouse --features gossipsub-payload-observer \
-  --config "patch.\"https://github.com/libp2p/rust-libp2p\".libp2p.path=\"$observer/libp2p\"" \
-  --config "patch.\"https://github.com/libp2p/rust-libp2p\".libp2p-mplex.path=\"$observer/muxers/mplex\""
-```
-
-This build captures compressed publish copies at decoded handler delivery
-before deduplication and per-recipient TX after outbound queue acceptance.
+The observer captures compressed publish copies at decoded handler delivery
+before deduplication, and per-recipient copies after outbound queue acceptance.
 Partial-column body and metadata use their existing wire lengths and presence.
-The patch preserves negotiated wire formats and gossip decisions.
+Metrics use fixed categories and directions. PTC is counted under
+`other_cl_gossip`. A Pq-genesis network has no aggregate-and-proof topic, so its
+traffic context declares aggregate copies `not_applicable` and exports no
+aggregate series. Applicable observed categories export a zero when idle.
+
+To request nominal 100 ms metrics batches, set `OTEL_METRIC_EXPORT_INTERVAL=100`
+(milliseconds) in each beacon node's environment. Copy counters are cumulative
+across batches. The CL log exporter uses its own schedule.
 
 ## Export health
 

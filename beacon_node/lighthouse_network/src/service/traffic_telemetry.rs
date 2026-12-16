@@ -10,13 +10,16 @@
 //! * TX: every copy accepted by a peer's bounded outbound queue (publish, forward and IWANT
 //!   responses), one count per recipient. Refused queue insertions are not counted.
 //!
-//! These boundaries need the gossipsub payload observer, which upstream rust-libp2p does not
-//! provide. It is carried as `patches/rust-libp2p-gossipsub-payload-observer.patch` and compiled
-//! in only with the `gossipsub-payload-observer` cargo feature. Without it the traffic context
-//! reports every descriptor as `not_exposed` and no series is exported.
+//! The workspace GossipSub crate exposes these boundaries. The default
+//! `gossipsub-payload-observer` feature wires them to the bandwidth profile. Without the
+//! feature the context reports applicable descriptors as `not_exposed` and exports no
+//! gossip copy series.
+//!
+//! The callbacks do no allocation, hashing or serialization. The enabled libp2p outbound
+//! observer retains the existing topic across queue admission.
 //!
 //! The observer callbacks run on the network task. They do a binary search over the fixed
-//! topic allowlist and relaxed atomic additions: no lock, allocation, hashing or serialization.
+//! topic allowlist and relaxed atomic additions.
 //! Metric attributes are the fixed category, representation and direction only.
 
 use crate::NetworkConfig;

@@ -237,7 +237,7 @@ impl Gossip {
                 ),
                 (true, false, _, _) => (
                     "not_exposed",
-                    "This build's rust-libp2p gossipsub has no payload observer (built without the gossipsub-payload-observer feature and patch); copies exist but are not counted and no series is exported",
+                    "Compiled without the gossipsub-payload-observer feature. Copies exist but are not counted and no series is exported",
                     "none",
                 ),
                 (true, true, PARTIAL_BODY | PARTIAL_METADATA, true) => (

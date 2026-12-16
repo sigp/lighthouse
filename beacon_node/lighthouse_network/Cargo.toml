@@ -6,8 +6,8 @@ edition = { workspace = true }
 autotests = false
 
 [features]
-# Count gossip payload copies for `--telemetry-events=bandwidth`. Requires a rust-libp2p revision
-# that carries `patches/rust-libp2p-gossipsub-payload-observer.patch`; off by default.
+default = ["gossipsub-payload-observer"]
+# Enables the payload-copy hooks in the workspace GossipSub crate when bandwidth is selected.
 gossipsub-payload-observer = ["eth_telemetry/gossipsub-payload-observer"]
 spec-minimal = ["types/spec-minimal"]
 
