@@ -188,7 +188,7 @@ pub struct PqSigner {
     vrf_tree_depth: usize,
     /// Package key range and its root from the trusted genesis registry.
     registered_vrf: Option<(RangeInclusive<u32>, VrfRoot)>,
-    xmss: OnceLock<XmssSecretKey>,
+    xmss: OnceLock<Result<XmssSecretKey, xmss::Error>>,
     vrf: OnceLock<Option<ExpandedVrf>>,
 }
 
@@ -235,7 +235,7 @@ impl PqSigner {
             xmss_leaves,
             vrf_tree_depth,
             registered_vrf: None,
-            xmss: OnceLock::from(xmss_key),
+            xmss: OnceLock::from(Ok(xmss_key)),
             vrf: OnceLock::new(),
         })
     }
@@ -267,7 +267,7 @@ impl PqSigner {
         )
         .filter(|key| key.leaf_indices() == self.xmss_leaves)
         .ok_or(Error::InvalidPqXmssCache)?;
-        self.xmss = OnceLock::from(key);
+        self.xmss = OnceLock::from(Ok(key));
         Ok(())
     }
 
@@ -326,7 +326,9 @@ impl PqSigner {
     /// Never blocks.
     pub fn expanded_xmss_key(&self) -> Option<&XmssSecretKey> {
         self.xmss
-            .get()
+            .get()?
+            .as_ref()
+            .ok()
             .filter(|xmss_key| xmss_key.public_key() == self.identity.xmss_public_key())
     }
 
@@ -338,17 +340,20 @@ impl PqSigner {
     ///
     /// Blocking.
     pub fn xmss_key(&self) -> Result<&XmssSecretKey, Error> {
-        let xmss_key = match self.xmss.get() {
-            Some(xmss_key) => xmss_key,
-            None => {
-                let xmss_key = XmssSecretKey::from_seed_pruned(
-                    self.seeds.xmss_seed(),
-                    self.xmss_leaves.clone(),
-                )
-                .map_err(Error::Xmss)?;
-                self.xmss.get_or_init(|| xmss_key)
-            }
-        };
+        self.xmss_key_with(|| {
+            XmssSecretKey::from_seed_pruned(self.seeds.xmss_seed(), self.xmss_leaves.clone())
+        })
+    }
+
+    fn xmss_key_with(
+        &self,
+        expand: impl FnOnce() -> Result<XmssSecretKey, xmss::Error>,
+    ) -> Result<&XmssSecretKey, Error> {
+        let xmss_key = self
+            .xmss
+            .get_or_init(expand)
+            .as_ref()
+            .map_err(|error| Error::Xmss(error.clone()))?;
         self.identity
             .check_derived_public_key(xmss_key.public_key())
             .map_err(Error::PqIdentity)?;
@@ -608,6 +613,42 @@ mod tests {
             PqSigner::from_seeds(seeds(2), no_leaves, VRF_TREE_DEPTH).map(|_| ()),
             Err(Error::Xmss(xmss::Error::EmptyLeafRange))
         );
+    }
+
+    #[test]
+    fn concurrent_cold_signers_expand_the_key_once() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let claimed = xmss_public_key(3);
+        let signer = PqSigner::new(
+            PqValidatorIdentity::new(claimed, None),
+            seeds(3),
+            LEAVES,
+            VRF_TREE_DEPTH,
+        );
+        let callers = Barrier::new(8);
+        let expansions = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    callers.wait();
+                    let key = signer
+                        .xmss_key_with(|| {
+                            expansions.fetch_add(1, Ordering::Relaxed);
+                            XmssSecretKey::from_seed_pruned(signer.xmss_seed(), LEAVES)
+                        })
+                        .unwrap();
+                    assert_eq!(key.public_key(), claimed);
+                });
+            }
+        });
+        assert_eq!(expansions.load(Ordering::Relaxed), 1);
+        let root = Hash256::repeat_byte(1);
+        assert!(xmss_verify(
+            &claimed,
+            root,
+            &signer.sign(root, LEAF).unwrap()
+        ));
     }
 
     #[test]

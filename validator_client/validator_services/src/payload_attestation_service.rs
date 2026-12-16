@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 use types::{ChainSpec, EthSpec, PayloadAttestationData, Slot};
-use validator_store::ValidatorStore;
+use validator_store::{PqDuty, ValidatorStore};
 
 /// The reason payload attestation production was triggered.
 #[derive(Debug)]
@@ -158,8 +158,12 @@ where
         };
 
         let attestation_slot = trigger.slot();
+        let duty = self.pq_duty(attestation_slot)?;
 
-        let mut last_slot = self.latest_voted_slot.lock().await;
+        let mut last_slot = duty
+            .wait(&self.slot_clock, self.latest_voted_slot.lock())
+            .await
+            .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
 
         if last_slot.is_some_and(|last_slot| attestation_slot <= last_slot) {
             debug!(%attestation_slot, "Payload attestation already produced for this slot");
@@ -169,7 +173,9 @@ where
         drop(last_slot);
 
         let triggered_early = matches!(trigger, PayloadAttestationTrigger::PayloadAvailable(_));
-        let mut data_result = self.produce_payload_attestation_data(trigger).await;
+        let mut data_result = self
+            .produce_payload_attestation_data_while_current(trigger, &duty)
+            .await;
 
         if triggered_early && data_result.is_err() {
             if let Err(ref e) = data_result {
@@ -181,11 +187,14 @@ where
                 .and_then(|d| d.checked_add(self.chain_spec.get_payload_attestation_due()))
                 .map(|d| d.saturating_sub(self.chain_spec.get_slot_duration()))
                 .unwrap_or_default();
-            sleep(deadline).await;
+            duty.wait(&self.slot_clock, sleep(deadline))
+                .await
+                .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
             data_result = self
-                .produce_payload_attestation_data(PayloadAttestationTrigger::Deadline(
-                    attestation_slot,
-                ))
+                .produce_payload_attestation_data_while_current(
+                    PayloadAttestationTrigger::Deadline(attestation_slot),
+                    &duty,
+                )
                 .await;
         }
 
@@ -197,7 +206,12 @@ where
         self.executor.spawn(
             async move {
                 if let Err(e) = service
-                    .sign_and_publish(attestation_slot, duties, attestation_data)
+                    .sign_and_publish_while_current(
+                        attestation_slot,
+                        duties,
+                        attestation_data,
+                        &duty,
+                    )
                     .await
                 {
                     crit!(error = e, %attestation_slot, "Failed to publish payload attestations");
@@ -267,16 +281,38 @@ where
         Some(attestation_slot)
     }
 
+    fn pq_duty(&self, slot: Slot) -> Result<PqDuty, String> {
+        PqDuty::new(
+            self.chain_spec.fork_name_at_slot::<S::E>(slot).pq_enabled(),
+            slot,
+            &self.slot_clock,
+        )
+        .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))
+    }
+
+    #[cfg(test)]
+    async fn produce_payload_attestation_data(
+        &self,
+        trigger: PayloadAttestationTrigger,
+    ) -> Result<Option<(Vec<PtcDuty>, PayloadAttestationData)>, String> {
+        let duty = self.pq_duty(trigger.slot())?;
+        self.produce_payload_attestation_data_while_current(trigger, &duty)
+            .await
+    }
+
     /// Produce the payload attestation data for the trigger's slot, returned alongside the
     /// duties to sign.
     ///
     /// Returns `Ok(None)` when there is nothing to publish (no duties, or no block for the slot)
     /// and `Err` when data production failed.
-    async fn produce_payload_attestation_data(
+    async fn produce_payload_attestation_data_while_current(
         &self,
         trigger: PayloadAttestationTrigger,
+        duty: &PqDuty,
     ) -> Result<Option<(Vec<PtcDuty>, PayloadAttestationData)>, String> {
         let slot = trigger.slot();
+        duty.check(&self.slot_clock)
+            .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
         let duties = self.duties_service.get_ptc_duties_for_slot(slot);
         if duties.is_empty() {
             return Ok(None);
@@ -289,8 +325,9 @@ where
                 let beacon_node_index = event.beacon_node_index;
                 let expected_block_root = event.block_root;
                 // Only publish early if payload is present and blob data is available.
-                self.beacon_nodes
+                let request = self.beacon_nodes
                     .run_on_candidate_index(beacon_node_index, |beacon_node| async move {
+                        duty.check(&self.slot_clock).map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
                         let _timer = validator_metrics::start_timer_vec(
                             &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
                             &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_GET],
@@ -320,26 +357,32 @@ where
                             ));
                         }
                         Ok(data)
-                    })
+                    });
+                duty.wait(&self.slot_clock, request)
                     .await
+                    .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?
                     .map_err(|e| {
                         format!("Failed to attest based on payload available event: {e:?}")
                     })?
             }
             PayloadAttestationTrigger::Deadline(_) => {
-                match self
-                    .beacon_nodes
-                    .first_success(|beacon_node| async move {
-                        let _timer = validator_metrics::start_timer_vec(
-                            &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
-                            &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_GET],
-                        );
-                        beacon_node
-                            .get_validator_payload_attestation_data(slot)
-                            .await
-                            .map(|opt| opt.map(|resp| resp.into_data()))
-                    })
+                let request = self.beacon_nodes.first_success(|beacon_node| async move {
+                    duty.check(&self.slot_clock)
+                        .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
+                    let _timer = validator_metrics::start_timer_vec(
+                        &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
+                        &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_GET],
+                    );
+                    beacon_node
+                        .get_validator_payload_attestation_data(slot)
+                        .await
+                        .map(|opt| opt.map(|resp| resp.into_data()))
+                        .map_err(|error| format!("{error:?}"))
+                });
+                match duty
+                    .wait(&self.slot_clock, request)
                     .await
+                    .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?
                 {
                     Ok(Some(data)) => data,
                     Ok(None) => {
@@ -361,17 +404,30 @@ where
         Ok(Some((duties, attestation_data)))
     }
 
+    #[cfg(test)]
+    async fn sign_and_publish(
+        &self,
+        slot: Slot,
+        duties: Vec<PtcDuty>,
+        attestation_data: PayloadAttestationData,
+    ) -> Result<(), String> {
+        let duty = self.pq_duty(slot)?;
+        self.sign_and_publish_while_current(slot, duties, attestation_data, &duty)
+            .await
+    }
+
     /// Sign `attestation_data` for each duty and publish the resulting messages, preferring SSZ
     /// and falling back to JSON.
     ///
     /// All signatures are requested concurrently, with no cap: `ValidatorStore` implementations
     /// backed by remote signers (e.g. distributed validators awaiting a threshold of co-signers)
     /// may not resolve any signature until all are requested.
-    async fn sign_and_publish(
+    async fn sign_and_publish_while_current(
         &self,
         slot: Slot,
         duties: Vec<PtcDuty>,
         attestation_data: PayloadAttestationData,
+        duty: &PqDuty,
     ) -> Result<(), String> {
         let _timer = validator_metrics::start_timer_vec(
             &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
@@ -380,7 +436,7 @@ where
 
         if self.chain_spec.fork_name_at_slot::<S::E>(slot).pq_enabled() {
             return self
-                .sign_and_publish_pq(slot, duties, attestation_data)
+                .sign_and_publish_pq(slot, duties, attestation_data, duty)
                 .await;
         }
 
@@ -473,7 +529,11 @@ where
         slot: Slot,
         duties: Vec<PtcDuty>,
         attestation_data: PayloadAttestationData,
+        duty: &PqDuty,
     ) -> Result<(), String> {
+        if attestation_data.slot != slot {
+            return Err("Orbit payload attestation data has the wrong slot".into());
+        }
         let signing_futures = duties.iter().map(|duty| {
             let data = attestation_data.clone();
             async move {
@@ -486,7 +546,11 @@ where
         });
 
         let mut messages = Vec::with_capacity(duties.len());
-        for (duty, result) in join_all(signing_futures).await {
+        let results = duty
+            .wait(&self.slot_clock, join_all(signing_futures))
+            .await
+            .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
+        for (duty, result) in results {
             match result {
                 Ok(message) => {
                     messages.push(message);
@@ -512,6 +576,8 @@ where
         let result = self
             .beacon_nodes
             .first_success(|beacon_node| async move {
+                duty.check(&self.slot_clock)
+                    .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
                 let _timer = validator_metrics::start_timer_vec(
                     &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
                     &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_POST],
@@ -523,10 +589,16 @@ where
             })
             .await;
 
-        if result.is_err() {
+        if let Err(ssz_error) = result {
+            // An admitted POST can finish after the cutoff. Keep that result if JSON fallback is closed.
+            if duty.check(&self.slot_clock).is_err() {
+                return Err(ssz_error.to_string());
+            }
             debug!(%slot, "SSZ publish failed, falling back to JSON");
             self.beacon_nodes
                 .first_success(|beacon_node| async move {
+                    duty.check(&self.slot_clock)
+                        .map_err(|error| format!("Orbit payload attestation duty: {error:?}"))?;
                     let _timer = validator_metrics::start_timer_vec(
                         &validator_metrics::PAYLOAD_ATTESTATION_SERVICE_TIMES,
                         &[validator_metrics::PAYLOAD_ATTESTATIONS_HTTP_POST],
@@ -1593,6 +1665,7 @@ mod tests {
         harness.spec = Arc::new(ForkName::Pq.make_genesis_spec((*harness.spec).clone()));
 
         let attestation_slot = Slot::new(1);
+        harness.slot_clock.set_slot(attestation_slot.as_u64());
         let mock_ssz = harness
             .mock_beacon_node_1
             .mock_post_beacon_pool_payload_attestations_pq_ssz();
@@ -1626,5 +1699,88 @@ mod tests {
         assert_eq!(messages.len(), 3, "all duties should publish");
         assert!(messages.iter().all(|message| message.data == data));
         mock_ssz.expect(1).assert();
+    }
+
+    #[tokio::test]
+    async fn pq_signatures_returned_after_slot_end_are_not_submitted() {
+        let mut harness = ValidatorClientHarness::new(1).await;
+        harness.spec = Arc::new(ForkName::Pq.make_genesis_spec((*harness.spec).clone()));
+        let slot = Slot::new(1);
+        harness.slot_clock.set_slot(slot.as_u64());
+        let clock = harness.slot_clock.clone();
+        let post = harness
+            .mock_beacon_node_1
+            .mock_post_beacon_pool_payload_attestations_pq_ssz();
+        let service = build_service(
+            &harness,
+            Arc::new(MockValidatorStore::with_sign_pq_payload_attestation(
+                move |_, data| {
+                    let clock = clock.clone();
+                    async move {
+                        clock.advance_slot();
+                        Ok(PayloadAttestationMessagePq {
+                            validator_index: 0,
+                            data,
+                            signature: XmssSignature::empty(),
+                        })
+                    }
+                },
+            )),
+            None,
+        );
+        let result = service
+            .sign_and_publish(
+                slot,
+                ptc_duties(&harness.pubkeys, slot),
+                attestation_data(slot),
+            )
+            .await;
+        assert!(result.unwrap_err().contains("Expired"));
+        assert!(!post.matched());
+    }
+
+    #[tokio::test]
+    async fn pq_post_started_in_time_keeps_its_response_and_suppresses_late_retries() {
+        for status in [200, 500] {
+            let mut harness = ValidatorClientHarness::new(1).await;
+            harness.spec = Arc::new(ForkName::Pq.make_genesis_spec((*harness.spec).clone()));
+            let slot = Slot::new(1);
+            harness.slot_clock.set_slot(slot.as_u64());
+            let clock = harness.slot_clock.clone();
+            let first = harness
+                .mock_beacon_node_1
+                .mock_post_beacon_pool_payload_attestations_pq_ssz_with_reply(status, move || {
+                    clock.advance_slot()
+                });
+            let second = harness
+                .mock_beacon_node_2
+                .mock_post_beacon_pool_payload_attestations_pq_ssz();
+            let service = build_service(
+                &harness,
+                Arc::new(MockValidatorStore::with_sign_pq_payload_attestation(
+                    |_, data| async move {
+                        Ok(PayloadAttestationMessagePq {
+                            validator_index: 0,
+                            data,
+                            signature: XmssSignature::empty(),
+                        })
+                    },
+                )),
+                None,
+            );
+            let result = service
+                .sign_and_publish(
+                    slot,
+                    ptc_duties(&harness.pubkeys, slot),
+                    attestation_data(slot),
+                )
+                .await;
+            assert_eq!(result.is_ok(), status == 200, "{result:?}");
+            if let Err(error) = result {
+                assert!(error.contains("500"), "{error}");
+            }
+            first.expect(1).assert();
+            assert!(!second.matched());
+        }
     }
 }

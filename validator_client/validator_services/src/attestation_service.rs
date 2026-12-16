@@ -15,7 +15,7 @@ use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
 use tree_hash::TreeHash;
 use types::{AttestationData, ChainSpec, CommitteeIndex, EthSpec, ForkName, Hash256, Slot};
-use validator_store::{AggregateToSign, AttestationToSign, ValidatorStore};
+use validator_store::{AggregateToSign, AttestationToSign, PqDuty, ValidatorStore};
 
 /// Builds an `AttestationService`.
 #[derive(Default)]
@@ -252,6 +252,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         beacon_node_data: Option<(usize, Hash256)>,
     ) -> Result<(), String> {
         let slot = self.slot_clock.now().ok_or("Failed to read slot clock")?;
+        let freshness = PqDuty::new(
+            self.chain_spec.fork_name_at_slot::<S::E>(slot).pq_enabled(),
+            slot,
+            &self.slot_clock,
+        )
+        .map_err(|error| format!("Orbit attestation duty: {error:?}"))?;
+        let duty = &freshness;
 
         // Create and publish an `Attestation` for all validators only once
         // as the committee_index is not included in AttestationData post-Electra
@@ -273,9 +280,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         let mut attestation_data_from_head_event = None;
 
         if let Some((beacon_node_index, expected_block_root)) = beacon_node_data {
-            match attestation_service
-                .beacon_nodes
-                .run_on_candidate_index(beacon_node_index, |beacon_node| async move {
+            let request = attestation_service.beacon_nodes.run_on_candidate_index(
+                beacon_node_index,
+                |beacon_node| async move {
+                    duty.check(&self.slot_clock)
+                        .map_err(|error| format!("Orbit attestation duty: {error:?}"))?;
                     let _timer = validator_metrics::start_timer_vec(
                         &validator_metrics::ATTESTATION_SERVICE_TIMES,
                         &[validator_metrics::ATTESTATIONS_HTTP_GET],
@@ -293,8 +302,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                         ));
                     }
                     Ok(data)
-                })
+                },
+            );
+            match duty
+                .wait(&self.slot_clock, request)
                 .await
+                .map_err(|error| format!("Orbit attestation duty: {error:?}"))?
             {
                 Ok(data) => attestation_data_from_head_event = Some(data),
                 Err(error) => {
@@ -319,23 +332,30 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                     next_slot_deadline.saturating_sub(self.chain_spec.get_slot_duration())
                 })
                 .unwrap_or(Duration::from_secs(0));
-            sleep(duration_to_deadline).await;
-
-            attestation_service
-                .beacon_nodes
-                .first_success(|beacon_node| async move {
-                    let _timer = validator_metrics::start_timer_vec(
-                        &validator_metrics::ATTESTATION_SERVICE_TIMES,
-                        &[validator_metrics::ATTESTATIONS_HTTP_GET],
-                    );
-                    let data = beacon_node
-                        .get_validator_attestation_data(slot, 0)
-                        .await
-                        .map_err(|e| format!("Failed to produce attestation data: {:?}", e))?
-                        .data;
-                    Ok::<AttestationData, String>(data)
-                })
+            duty.wait(&self.slot_clock, sleep(duration_to_deadline))
                 .await
+                .map_err(|error| format!("Orbit attestation duty: {error:?}"))?;
+
+            let request =
+                attestation_service
+                    .beacon_nodes
+                    .first_success(|beacon_node| async move {
+                        duty.check(&self.slot_clock)
+                            .map_err(|error| format!("Orbit attestation duty: {error:?}"))?;
+                        let _timer = validator_metrics::start_timer_vec(
+                            &validator_metrics::ATTESTATION_SERVICE_TIMES,
+                            &[validator_metrics::ATTESTATIONS_HTTP_GET],
+                        );
+                        let data = beacon_node
+                            .get_validator_attestation_data(slot, 0)
+                            .await
+                            .map_err(|e| format!("Failed to produce attestation data: {:?}", e))?
+                            .data;
+                        Ok::<AttestationData, String>(data)
+                    });
+            duty.wait(&self.slot_clock, request)
+                .await
+                .map_err(|error| format!("Orbit attestation duty: {error:?}"))?
                 .map_err(|e| e.to_string())?
         };
 
@@ -350,6 +370,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                             slot,
                             &attestation_duties,
                             attestation_data.clone(),
+                            &freshness,
                         )
                         .await
                         .map_err(|e| {
@@ -505,6 +526,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         slot: Slot,
         validator_duties: &[DutyAndProof],
         attestation_data: AttestationData,
+        duty: &PqDuty,
     ) -> Result<(), String> {
         let _attestations_timer = validator_metrics::start_timer_vec(
             &validator_metrics::ATTESTATION_SERVICE_TIMES,
@@ -562,14 +584,18 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             .fork_name_at_slot::<S::E>(attestation_data.slot);
 
         if fork_name.pq_enabled() {
-            self.sign_and_publish_pq_attestations(
-                slot,
-                attestations_to_sign,
-                &attestation_data,
-                fork_name,
-            )
-            .await;
-            return Ok(());
+            if attestation_data.slot != slot {
+                return Err("Orbit attestation data has the wrong slot".into());
+            }
+            return self
+                .sign_and_publish_pq_attestations(
+                    slot,
+                    attestations_to_sign,
+                    &attestation_data,
+                    fork_name,
+                    duty,
+                )
+                .await;
         }
 
         let attestation_stream = self.validator_store.sign_attestations(attestations_to_sign);
@@ -652,18 +678,26 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
         attestations_to_sign: Vec<AttestationToSign>,
         attestation_data: &AttestationData,
         fork_name: ForkName,
-    ) {
+        duty: &PqDuty,
+    ) -> Result<(), String> {
         let attestation_stream = self
             .validator_store
             .sign_pq_attestations(attestations_to_sign);
         tokio::pin!(attestation_stream);
 
-        let mut received_non_empty_batch = false;
-        while let Some(result) = attestation_stream.next().await {
+        let mut published_any = false;
+        loop {
+            let next = match duty.wait(&self.slot_clock, attestation_stream.next()).await {
+                Ok(next) => next,
+                Err(error) if published_any => {
+                    debug!(%slot, ?error, "Stopped signing Orbit attestations");
+                    break;
+                }
+                Err(error) => return Err(format!("Orbit attestation duty: {error:?}")),
+            };
+            let Some(result) = next else { break };
             match result {
                 Ok(batch) if !batch.is_empty() => {
-                    received_non_empty_batch = true;
-
                     let single_attestations = batch.as_slice();
                     let validator_indices = single_attestations
                         .iter()
@@ -674,6 +708,8 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                     match self
                         .beacon_nodes
                         .request(ApiTopic::Attestations, |beacon_node| async move {
+                            duty.check(&self.slot_clock)
+                                .map_err(|error| format!("Orbit attestation duty: {error:?}"))?;
                             let _timer = validator_metrics::start_timer_vec(
                                 &validator_metrics::ATTESTATION_SERVICE_TIMES,
                                 &[validator_metrics::ATTESTATIONS_HTTP_POST],
@@ -682,11 +718,14 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                             beacon_node
                                 .post_beacon_pool_attestations_pq(single_attestations, fork_name)
                                 .await
+                                .map_err(|error| format!("{error:?}"))
                         })
                         .instrument(info_span!("publish_attestations", count = published_count))
                         .await
                     {
-                        Ok(()) => info!(
+                        Ok(()) => {
+                            published_any = true;
+                            info!(
                             count = published_count,
                             validator_indices = ?validator_indices,
                             head_block = ?attestation_data.beacon_block_root,
@@ -694,7 +733,8 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                             slot = attestation_data.slot.as_u64(),
                             "type" = "unaggregated",
                             "Successfully published attestations"
-                        ),
+                            );
+                        }
                         Err(e) => error!(
                             error = %e,
                             committee_index = attestation_data.index,
@@ -711,9 +751,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
             }
         }
 
-        if !received_non_empty_batch {
+        if !published_any {
             warn!("No attestations were published");
         }
+        Ok(())
     }
 
     /// Performs the second step of the attesting process: downloading an aggregated `Attestation`,

@@ -16,6 +16,10 @@ use types::{
     SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData, VrfProof,
 };
 
+mod pq_duty;
+
+pub use pq_duty::{PqDuty, PqDutyError};
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum Error<T> {
     DoppelgangerProtected(PublicKeyBytes),
@@ -29,6 +33,7 @@ pub enum Error<T> {
         slot: Slot,
         current_slot: Slot,
     },
+    PqDuty(PqDutyError),
     SpecificError(T),
     ExecutorError,
     Middleware(String),

@@ -337,6 +337,49 @@ async fn a_block_takes_the_next_leaf_and_is_signed_once_per_slot() {
 }
 
 #[tokio::test]
+async fn expiry_while_waiting_for_slashing_db_leaves_no_signing_records() {
+    let (validator, signer) = (registered_validator(1), new_signer(1));
+    let harness = pq_harness(vec![(validator, signer.clone())]).await;
+    let clock = &harness.store.slot_clock;
+    let (entered, locked) = tokio::sync::oneshot::channel();
+    let (release, wait_to_release) = std::sync::mpsc::channel();
+    let slashing_db = harness.store.slashing_protection.clone();
+    let locker = tokio::task::spawn_blocking(move || {
+        slashing_db
+            .with_transaction::<_, NotSafe, _>(|_| {
+                entered.send(()).unwrap();
+                wait_to_release.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    locked.await.unwrap();
+
+    let expired_data = attestation_data(CURRENT_SLOT, 1);
+    let expired = harness
+        .store
+        .sign_pq_attestation_data(validator, &expired_data);
+    tokio::pin!(expired);
+    assert!(futures::poll!(&mut expired).is_pending());
+    clock.advance_slot();
+    let slot = clock.now().unwrap();
+    release.send(()).unwrap();
+    locker.await.unwrap();
+
+    assert!(matches!(
+        expired.await,
+        Err(Error::PqDuty(validator_store::PqDutyError::Expired { .. }))
+    ));
+    assert!(harness.no_leaf_is_recorded());
+    let fresh = harness
+        .store
+        .sign_pq_attestation_data(validator, &attestation_data(slot.as_u64(), 2))
+        .await
+        .unwrap();
+    assert_eq!(fresh.leaf_index(), FIRST_LEAF);
+}
+
+#[tokio::test]
 async fn attestations_take_the_next_leaf_and_are_signed_once_per_target_epoch() {
     let deposited_signer = new_signer(2);
     let validators = vec![
@@ -733,6 +776,7 @@ async fn the_randao_reveal_is_the_vrf_proof_of_the_slot() {
 
     // The tree of this validator has no leaf for slot 64.
     let unpopulated = Slot::new(1 << VRF_TREE_DEPTH);
+    harness.store.slot_clock.set_slot(unpopulated.as_u64());
     assert_eq!(
         harness.store.randao_vrf_proof(validator, unpopulated).await,
         Err(Error::SpecificError(SigningError::VrfSlotNotPopulated {

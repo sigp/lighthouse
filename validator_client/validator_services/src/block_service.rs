@@ -26,7 +26,9 @@ use types::{
     BeaconBlock, BlobsList, BlockType, ChainSpec, EthSpec, ExecutionPayloadEnvelope, ForkName,
     Graffiti, Hash256, KzgProofs, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
-use validator_store::{Error as ValidatorStoreError, SignedBlock, UnsignedBlock, ValidatorStore};
+use validator_store::{
+    Error as ValidatorStoreError, PqDuty, PqDutyError, SignedBlock, UnsignedBlock, ValidatorStore,
+};
 
 /// Hard deadline on signing a single builder's request auth during block production.
 ///
@@ -552,6 +554,19 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         Ok(())
     }
 
+    fn pq_duty_error(error: PqDutyError, orbit: Option<&Duty>) -> BlockError {
+        if let Some(duty) = orbit {
+            duty.finish(if duty.has_submitted() {
+                DutyOutcome::Unresolved("interrupted")
+            } else if let PqDutyError::Expired { deadline, .. } = error {
+                DutyOutcome::Missed(deadline)
+            } else {
+                DutyOutcome::Cancelled("other")
+            });
+        }
+        BlockError::Irrecoverable(format!("Orbit proposal duty: {error:?}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all, fields(%slot, ?validator_pubkey))]
     async fn sign_and_publish_block(
@@ -564,14 +579,18 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         local_payload_root: Option<Hash256>,
         builder_url: Option<String>,
         orbit: Option<&Duty>,
+        freshness: &PqDuty,
     ) -> Result<Option<Hash256>, BlockError> {
         let signing_timer = validator_metrics::start_timer(&validator_metrics::BLOCK_SIGNING_TIMES);
 
-        let res = self
+        let signing = self
             .validator_store
             .sign_block(*validator_pubkey, unsigned_block, slot, local_payload_root)
-            .instrument(info_span!("sign_block"))
-            .await;
+            .instrument(info_span!("sign_block"));
+        let res = freshness
+            .wait(self.slot_clock.as_ref(), signing)
+            .await
+            .map_err(|error| Self::pq_duty_error(error, orbit))?;
 
         let signed_block = match res {
             Ok(block) => block,
@@ -588,6 +607,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     duty.finish(DutyOutcome::Cancelled("other"));
                 }
                 return Ok(None);
+            }
+            Err(ValidatorStoreError::PqDuty(error)) => {
+                return Err(Self::pq_duty_error(error, orbit));
             }
             Err(e) => {
                 if let Some(duty) = orbit {
@@ -620,6 +642,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         let builder_url_ref = builder_url.as_deref();
         let published = proposer_fallback
             .request_proposers_first(|beacon_node| async {
+                freshness
+                    .check(self.slot_clock.as_ref())
+                    .map_err(|error| Self::pq_duty_error(error, orbit))?;
                 if let Some(duty) = orbit {
                     duty.submitted();
                 }
@@ -694,13 +719,21 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        let duty = PqDuty::new(fork_name.pq_enabled(), slot, self.slot_clock.as_ref())
+            .map_err(|error| Self::pq_duty_error(error, orbit))?;
+        let freshness = &duty;
 
         // From Pq on the RANDAO reveal of a block is the VRF proof of its proposer for the slot.
         // Before, it is the proposer's BLS signature of the epoch.
         let randao_reveal_result = if fork_name.pq_enabled() {
-            self.validator_store
-                .randao_vrf_proof(validator_pubkey, slot)
+            freshness
+                .wait(
+                    self.slot_clock.as_ref(),
+                    self.validator_store
+                        .randao_vrf_proof(validator_pubkey, slot),
+                )
                 .await
+                .map_err(|error| Self::pq_duty_error(error, orbit))?
                 .map(RandaoRevealQuery::VrfProof)
         } else {
             self.validator_store
@@ -723,6 +756,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     duty.finish(DutyOutcome::Cancelled("other"));
                 }
                 return Ok(());
+            }
+            Err(ValidatorStoreError::PqDuty(error)) => {
+                return Err(Self::pq_duty_error(error, orbit));
             }
             Err(e) => {
                 if let Some(duty) = orbit {
@@ -797,28 +833,36 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             // Use V4 block production for Gloas
             // Request an SSZ block from all beacon nodes in order, returning on the first successful response.
             // If all nodes fail, run a second pass falling back to JSON.
-            let ssz_block_response = proposer_fallback
-                .request_proposers_last(|beacon_node| async move {
-                    if let Some(duty) = orbit {
-                        duty.requested();
-                    }
-                    let _get_timer = validator_metrics::start_timer_vec(
-                        &validator_metrics::BLOCK_SERVICE_TIMES,
-                        &[validator_metrics::BEACON_BLOCK_HTTP_GET],
-                    );
-                    beacon_node
-                        .post_validator_blocks_v4_ssz::<S::E>(
-                            slot,
-                            randao_reveal_ref.clone(),
-                            graffiti.as_ref(),
-                            include_payload,
-                            builder_config_ref,
-                            self_ref.graffiti_policy,
-                            fork_name,
-                        )
-                        .await
-                })
-                .await;
+            let request = proposer_fallback.request_proposers_last(|beacon_node| async move {
+                freshness
+                    .check(self_ref.slot_clock.as_ref())
+                    .map_err(|error| Self::pq_duty_error(error, orbit))?;
+                if let Some(duty) = orbit {
+                    duty.requested();
+                }
+                let _get_timer = validator_metrics::start_timer_vec(
+                    &validator_metrics::BLOCK_SERVICE_TIMES,
+                    &[validator_metrics::BEACON_BLOCK_HTTP_GET],
+                );
+                beacon_node
+                    .post_validator_blocks_v4_ssz::<S::E>(
+                        slot,
+                        randao_reveal_ref.clone(),
+                        graffiti.as_ref(),
+                        include_payload,
+                        builder_config_ref,
+                        self_ref.graffiti_policy,
+                        fork_name,
+                    )
+                    .await
+                    .map_err(|error| {
+                        BlockError::Recoverable(format!("Error producing SSZ block: {error:?}"))
+                    })
+            });
+            let ssz_block_response = freshness
+                .wait(self.slot_clock.as_ref(), request)
+                .await
+                .map_err(|error| Self::pq_duty_error(error, orbit))?;
 
             // `builder_url` is the `Eth-Builder-Url` from the winning beacon node — echoed on publish
             // so it forwards the block to the builder that won selection.
@@ -831,8 +875,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                         "SSZ V4 block production failed, falling back to JSON"
                     );
 
-                    proposer_fallback
-                        .request_proposers_last(|beacon_node| async move {
+                    let request =
+                        proposer_fallback.request_proposers_last(|beacon_node| async move {
+                            freshness
+                                .check(self_ref.slot_clock.as_ref())
+                                .map_err(|error| Self::pq_duty_error(error, orbit))?;
                             if let Some(duty) = orbit {
                                 duty.requested();
                             }
@@ -859,8 +906,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                                 })?;
 
                             Ok((json_block_response, metadata.builder_url))
-                        })
+                        });
+                    freshness
+                        .wait(self.slot_clock.as_ref(), request)
                         .await
+                        .map_err(|error| Self::pq_duty_error(error, orbit))?
                         .map_err(BlockError::from)?
                 }
             };
@@ -988,6 +1038,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 local_payload_root,
                 builder_url,
                 orbit,
+                freshness,
             )
             .await?
         else {
@@ -1012,6 +1063,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                         slot,
                         beacon_block_root,
                         &validator_pubkey,
+                        freshness,
                     )
                     .await?;
             }
@@ -1033,6 +1085,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                         fork_name,
                         *contents,
                         &validator_pubkey,
+                        freshness,
                     )
                     .await?;
             }
@@ -1057,6 +1110,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         slot: Slot,
         beacon_block_root: Hash256,
         validator_pubkey: &PublicKeyBytes,
+        freshness: &PqDuty,
     ) -> Result<(), BlockError> {
         info!(
             slot = slot.as_u64(),
@@ -1065,20 +1119,24 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         // Fetch the envelope from the beacon node.
-        let envelope = self
-            .beacon_nodes
-            .first_success(|beacon_node| async move {
-                beacon_node
-                    .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
-                    .await
-                    .map_err(|e| {
-                        BlockError::Recoverable(format!(
-                            "Error fetching execution payload envelope: {:?}",
-                            e
-                        ))
-                    })
-            })
-            .await?;
+        let request = self.beacon_nodes.first_success(|beacon_node| async move {
+            freshness
+                .check(self.slot_clock.as_ref())
+                .map_err(|error| Self::pq_duty_error(error, None))?;
+            beacon_node
+                .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
+                .await
+                .map_err(|e| {
+                    BlockError::Recoverable(format!(
+                        "Error fetching execution payload envelope: {:?}",
+                        e
+                    ))
+                })
+        });
+        let envelope = freshness
+            .wait(self.slot_clock.as_ref(), request)
+            .await
+            .map_err(|error| Self::pq_duty_error(error, None))??;
 
         info!(
             slot = slot.as_u64(),
@@ -1087,10 +1145,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         // Sign the envelope
-        let signed_envelope = self
+        let signing = self
             .validator_store
-            .sign_execution_payload_envelope(*validator_pubkey, envelope)
+            .sign_execution_payload_envelope(*validator_pubkey, envelope);
+        let signed_envelope = freshness
+            .wait(self.slot_clock.as_ref(), signing)
             .await
+            .map_err(|error| Self::pq_duty_error(error, None))?
             .map_err(|e| {
                 BlockError::Recoverable(format!(
                     "Error signing execution payload envelope: {:?}",
@@ -1112,6 +1173,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             .first_success(|beacon_node| {
                 let signed_envelope = signed_envelope.clone();
                 async move {
+                    freshness
+                        .check(self.slot_clock.as_ref())
+                        .map_err(|error| Self::pq_duty_error(error, None))?;
                     beacon_node
                         .post_beacon_execution_payload_envelopes_ssz(
                             &signed_envelope,
@@ -1148,6 +1212,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         fork_name: ForkName,
         contents: LocalPayloadContents<S::E>,
         validator_pubkey: &PublicKeyBytes,
+        freshness: &PqDuty,
     ) -> Result<(), BlockError> {
         let LocalPayloadContents {
             envelope,
@@ -1161,10 +1226,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Signing locally built execution payload envelope"
         );
 
-        let signed_execution_payload_envelope = self
+        let signing = self
             .validator_store
-            .sign_execution_payload_envelope(*validator_pubkey, envelope)
+            .sign_execution_payload_envelope(*validator_pubkey, envelope);
+        let signed_execution_payload_envelope = freshness
+            .wait(self.slot_clock.as_ref(), signing)
             .await
+            .map_err(|error| Self::pq_duty_error(error, None))?
             .map_err(|e| {
                 BlockError::Recoverable(format!(
                     "Error signing execution payload envelope: {:?}",
@@ -1180,6 +1248,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
         proposer_fallback
             .request_proposers_first(|beacon_node| async move {
+                freshness
+                    .check(self.slot_clock.as_ref())
+                    .map_err(|error| Self::pq_duty_error(error, None))?;
                 beacon_node
                     .post_beacon_execution_payload_envelope_contents_ssz(
                         signed_contents,
@@ -2253,6 +2324,7 @@ mod tests {
                 slot,
                 Hash256::default(),
                 &validator_pubkey,
+                &PqDuty::default(),
             )
             .await;
 
@@ -2301,6 +2373,7 @@ mod tests {
                 slot,
                 Hash256::default(),
                 &validator_pubkey,
+                &PqDuty::default(),
             )
             .await;
 

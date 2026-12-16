@@ -577,6 +577,14 @@ impl<E: EthSpec> MockBeaconNode<E> {
     /// Mocks `POST /eth/v1/beacon/pool/payload_attestations` (SSZ) for the messages of the Pq
     /// fork, which must be sent with that fork as consensus version.
     pub fn mock_post_beacon_pool_payload_attestations_pq_ssz(&mut self) -> Mock {
+        self.mock_post_beacon_pool_payload_attestations_pq_ssz_with_reply(200, || {})
+    }
+
+    pub fn mock_post_beacon_pool_payload_attestations_pq_ssz_with_reply(
+        &mut self,
+        status: usize,
+        before_reply: impl Fn() + Send + Sync + 'static,
+    ) -> Mock {
         let path_pattern = Regex::new(r"^/eth/v1/beacon/pool/payload_attestations$").unwrap();
         let payload_attestation_message_pq = Arc::clone(&self.payload_attestation_message_pq);
 
@@ -584,7 +592,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .mock("POST", Matcher::Regex(path_pattern.to_string()))
             .match_header("content-type", "application/octet-stream")
             .match_header(CONSENSUS_VERSION_HEADER, "pq")
-            .with_status(200)
+            .with_status(status)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
                 let chunk_size = <PayloadAttestationMessagePq as Decode>::ssz_fixed_len();
@@ -596,6 +604,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
                     .lock()
                     .unwrap()
                     .extend(messages);
+                before_reply();
                 vec![]
             })
             .create()

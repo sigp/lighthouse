@@ -510,6 +510,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                     validator_pubkey,
                     block.signing_root(domain_hash),
                     pq::PqSlashable::Block { slot: block.slot() },
+                    Some(block.slot()),
                 )
                 .await;
             pq::record_pq_signing_result(
@@ -1568,6 +1569,7 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
                 validator_pubkey,
                 data.signing_root(domain_hash),
                 pq::PqSlashable::No,
+                Some(data.slot),
             )
             .await?;
 
@@ -1601,6 +1603,7 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
                         validator_pubkey,
                         envelope.signing_root(domain_hash),
                         pq::PqSlashable::No,
+                        Some(slot),
                     )
                     .await?;
                 return Ok(SignedExecutionPayloadEnvelope::Pq(
@@ -1683,6 +1686,7 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
                 validator_pubkey,
                 preferences.signing_root(domain_hash),
                 pq::PqSlashable::No,
+                None,
             )
             .await?;
 

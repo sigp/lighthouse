@@ -21,13 +21,10 @@
 //!
 //! ## Lock ordering
 //!
-//! No lock here is held while another is taken, or across an `await`:
-//!
-//! - The validators lock of the store is read to clone a signer, and released.
-//! - `Keys::states` is held to look up or insert the state of a signer.
-//!
-//! A job takes the permits of the work pool before it runs, and the connection of the slashing
-//! protection database while it runs, with none of the locks above held.
+//! The validator registry and `Keys::states` locks each protect a short lookup and are released
+//! before taking another lock or awaiting. XMSS preparation takes the per-key async gate before
+//! work-pool admission and releases it when the blocking job exits. Signing acquires its own work
+//! permit after preparation, then enters the slashing protection transaction.
 
 use super::{
     Error, LighthouseValidatorStore,
@@ -46,12 +43,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use task_executor::RayonPoolType;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::{debug, info, warn};
 use types::{
     AttestationData, Domain, Epoch, EthSpec, Hash256, SignedRoot, SingleAttestationPq, Slot,
     VrfProof, VrfRoot, XmssPublicKey, XmssSignature,
 };
-use validator_store::{AttestationToSign, ValidatorStore};
+use validator_store::{AttestationToSign, PqDuty, ValidatorStore};
 use xmss::{LeafIndex, XmssSecretKey};
 
 /// The leaf of an XMSS key that signs the proof of possession of the key's registration. The
@@ -81,6 +79,8 @@ pub(super) enum PqSlashable {
 
 /// What the store keeps for a signer next to its keys.
 struct KeyState {
+    /// Cold callers wait here before joining the CPU queue. The worker holds this until done.
+    xmss_preparation: Arc<AsyncMutex<()>>,
     /// Whether a failure to prepare the keys was logged, so that it is logged once.
     failure_logged: AtomicBool,
 }
@@ -134,6 +134,7 @@ impl Keys {
             .entry(xmss_public_key)
             .or_insert_with(|| {
                 Arc::new(KeyState {
+                    xmss_preparation: Arc::default(),
                     failure_logged: AtomicBool::new(false),
                 })
             })
@@ -232,35 +233,56 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         }
     }
 
-    /// Run `work` on a blocking thread once the work pool admits a job of `class`.
+    /// A dropped or expired caller stops waiting. Blocking work already running retains its
+    /// permits, and checks that the caller is still waiting before reserving a leaf.
     async fn run_pq_work<R: Send + 'static>(
         &self,
         class: WorkClass,
-        work: impl FnOnce() -> Result<R, Error> + Send + 'static,
+        duty: Arc<PqDuty>,
+        work: impl FnOnce(&dyn Fn() -> Result<(), Error>) -> Result<R, Error> + Send + 'static,
     ) -> Result<R, Error> {
-        let wait_timer = validator_metrics::start_timer_vec(
-            &validator_metrics::PQ_KEY_WORK_WAIT_SECONDS,
-            &[class.label()],
-        );
-        let permit = self
-            .pq_keys
-            .work
-            .admit(class)
-            .await
-            .map_err(|_| Error::ExecutorError)?;
-        drop(wait_timer);
-        self.task_executor
-            .spawn_blocking_handle(
-                move || {
-                    let _permit = permit;
-                    let _running = Running::new(class);
-                    work()
-                },
-                "pq_validator_key",
-            )
-            .ok_or(Error::ExecutorError)?
-            .await
-            .map_err(|_| Error::ExecutorError)?
+        let worker_duty = duty.clone();
+        duty.wait(&self.slot_clock, async {
+            let wait_timer = validator_metrics::start_timer_vec(
+                &validator_metrics::PQ_KEY_WORK_WAIT_SECONDS,
+                &[class.label()],
+            );
+            let permit = self
+                .pq_keys
+                .work
+                .admit(class)
+                .await
+                .map_err(|_| Error::ExecutorError)?;
+            drop(wait_timer);
+            duty.check(&self.slot_clock).map_err(Error::PqDuty)?;
+            let clock = self.slot_clock.clone();
+            let (worker, caller) = oneshot::channel::<()>();
+            let result = self
+                .task_executor
+                .spawn_blocking_handle(
+                    move || {
+                        let _permit = permit;
+                        let _running = Running::new(class);
+                        let check = || {
+                            worker_duty.check(&clock).map_err(Error::PqDuty)?;
+                            if worker.is_closed() {
+                                return Err(Error::ExecutorError);
+                            }
+                            Ok(())
+                        };
+                        check()?;
+                        work(&check)
+                    },
+                    "pq_validator_key",
+                )
+                .ok_or(Error::ExecutorError)?
+                .await
+                .map_err(|_| Error::ExecutorError)?;
+            drop(caller);
+            result
+        })
+        .await
+        .map_err(Error::PqDuty)?
     }
 
     /// Derive the VRF tree of `signer` if it is not derived yet.
@@ -271,37 +293,46 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         &self,
         signer: &Arc<PqSigner>,
         class: WorkClass,
+        duty: Arc<PqDuty>,
     ) -> Result<(), Error> {
         if signer.is_vrf_tree_expanded() {
             return Ok(());
         }
-        let permit = self
-            .pq_keys
-            .work
-            .admit(class)
-            .await
-            .map_err(|_| Error::ExecutorError)?;
-        let rayon_pool = match class {
-            WorkClass::Live => RayonPoolType::HighPriority,
-            WorkClass::Preparation | WorkClass::Maintenance => RayonPoolType::LowPriority,
-        };
-        let signer = signer.clone();
-        self.task_executor
-            .spawn_blocking_with_rayon_async(rayon_pool, move || {
-                let _permit = permit;
-                let _running = Running::new(class);
-                let started = Instant::now();
-                let vrf_root = signer.vrf_root().map_err(Error::SpecificError)?;
-                debug!(
-                    xmss_public_key = %signer.xmss_public_key(),
-                    ?vrf_root,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Derived PQ VRF tree"
-                );
-                Ok(())
-            })
-            .await
-            .map_err(|_| Error::ExecutorError)?
+        let worker_duty = duty.clone();
+        duty.wait(&self.slot_clock, async {
+            let permit = self
+                .pq_keys
+                .work
+                .admit(class)
+                .await
+                .map_err(|_| Error::ExecutorError)?;
+            duty.check(&self.slot_clock).map_err(Error::PqDuty)?;
+            let rayon_pool = match class {
+                WorkClass::Live => RayonPoolType::HighPriority,
+                WorkClass::Preparation | WorkClass::Maintenance => RayonPoolType::LowPriority,
+            };
+            let signer = signer.clone();
+            let clock = self.slot_clock.clone();
+            self.task_executor
+                .spawn_blocking_with_rayon_async(rayon_pool, move || {
+                    let _permit = permit;
+                    let _running = Running::new(class);
+                    worker_duty.check(&clock).map_err(Error::PqDuty)?;
+                    let started = Instant::now();
+                    let vrf_root = signer.vrf_root().map_err(Error::SpecificError)?;
+                    debug!(
+                        xmss_public_key = %signer.xmss_public_key(),
+                        ?vrf_root,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "Derived PQ VRF tree"
+                    );
+                    Ok(())
+                })
+                .await
+                .map_err(|_| Error::ExecutorError)?
+        })
+        .await
+        .map_err(Error::PqDuty)?
     }
 
     /// Start the leaf counters of the XMSS keys of the validators, so that the keys sign.
@@ -384,14 +415,19 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         validator_pubkey: PublicKeyBytes,
         signing_root: Hash256,
         slashable: PqSlashable,
+        duty_slot: Option<Slot>,
     ) -> Result<XmssSignature, Error> {
+        let duty = Arc::new(match duty_slot {
+            Some(slot) => PqDuty::new(true, slot, &self.slot_clock).map_err(Error::PqDuty)?,
+            None => PqDuty::default(),
+        });
         let signer = self.doppelganger_checked_pq_signer(validator_pubkey)?;
-        let state = self.pq_keys.state(&signer);
+        self.prepare_pq_xmss_key(signer.clone(), WorkClass::Live, duty.clone())
+            .await?;
         let slashing_protection = self.slashing_protection.clone();
-        self.run_pq_work(WorkClass::Live, move || {
-            // The key is checked against the identity that its keystore claims before anything
-            // is recorded for it.
-            let xmss_key = state.xmss_key(&signer)?;
+        self.run_pq_work(WorkClass::Live, duty, move |check| {
+            // Preparation has checked the key against the claimed identity.
+            let xmss_key = signer.xmss_key().map_err(Error::SpecificError)?;
             let xmss_public_key = signer.xmss_public_key();
             let (first_leaf, last_leaf) = xmss_key.leaf_indices().into_inner();
             let counter_leaves =
@@ -401,6 +437,11 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             // leaf with this message.
             let leaf_index = slashing_protection
                 .with_transaction(|txn| {
+                    // The exclusive SQLite transaction can take time to enter. An expired
+                    // duty leaves this transaction empty, including its slashing records.
+                    if let Err(error) = check() {
+                        return Ok(Err(error));
+                    }
                     match slashable {
                         PqSlashable::Block { slot } => {
                             slashing_protection.check_and_insert_block_signing_root_txn(
@@ -421,15 +462,19 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                         }
                         PqSlashable::No => {}
                     }
-                    slashing_protection.next_xmss_leaf(
-                        txn,
-                        &validator_pubkey,
-                        &xmss_public_key,
-                        counter_leaves,
-                        signing_root,
-                    )
+                    slashing_protection
+                        .next_xmss_leaf(
+                            txn,
+                            &validator_pubkey,
+                            &xmss_public_key,
+                            counter_leaves,
+                            signing_root,
+                        )
+                        .map(Ok)
                 })
-                .map_err(Error::Slashable)?;
+                .map_err(Error::Slashable)??;
+            // A reservation that committed before expiry stays with the same signing root.
+            check()?;
 
             let _timer = validator_metrics::start_timer_vec(
                 &validator_metrics::SIGNING_TIMES,
@@ -449,9 +494,11 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         validator_pubkey: PublicKeyBytes,
         slot: Slot,
     ) -> Result<VrfProof, Error> {
+        let duty = Arc::new(PqDuty::new(true, slot, &self.slot_clock).map_err(Error::PqDuty)?);
         let signer = self.doppelganger_checked_pq_signer(validator_pubkey)?;
-        self.expand_pq_vrf_tree(&signer, WorkClass::Live).await?;
-        self.run_pq_work(WorkClass::Live, move || {
+        self.expand_pq_vrf_tree(&signer, WorkClass::Live, duty.clone())
+            .await?;
+        self.run_pq_work(WorkClass::Live, duty, move |_| {
             signer.vrf_proof(slot).map_err(Error::SpecificError)
         })
         .await
@@ -483,6 +530,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                 source: data.source.epoch,
                 target: target_epoch,
             },
+            Some(data.slot),
         )
         .await
     }
@@ -548,14 +596,31 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         &self,
         signer: Arc<PqSigner>,
         class: WorkClass,
+        duty: Arc<PqDuty>,
     ) -> Result<(), Error> {
+        if signer.expanded_xmss_key().is_some() {
+            return Ok(());
+        }
         signer
             .identity()
             .check_network(self.spec.deposit_chain_id)
             .map_err(|error| Error::SpecificError(SigningError::PqIdentity(error)))?;
         let state = self.pq_keys.state(&signer);
-        self.run_pq_work(class, move || state.xmss_key(&signer).map(|_| ()))
+        let gate = duty
+            .wait(
+                &self.slot_clock,
+                state.xmss_preparation.clone().lock_owned(),
+            )
             .await
+            .map_err(Error::PqDuty)?;
+        if signer.expanded_xmss_key().is_some() {
+            return Ok(());
+        }
+        self.run_pq_work(class, duty, move |_| {
+            let _gate = gate;
+            state.xmss_key(&signer).map(|_| ())
+        })
+        .await
     }
 
     /// Log a failure to prepare the keys of a validator, the first time as a warning.
@@ -602,7 +667,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let failed = stream::iter(signers)
             .map(|(validator_pubkey, signer)| async move {
                 let result = self
-                    .prepare_pq_xmss_key(signer.clone(), WorkClass::Preparation)
+                    .prepare_pq_xmss_key(signer.clone(), WorkClass::Preparation, Arc::default())
                     .await;
                 if let Err(error) = &result {
                     self.log_pq_preparation_failure(validator_pubkey, &signer, error);
@@ -655,12 +720,12 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             let mut result = Ok(());
             if !xmss_key_is_expanded {
                 result = self
-                    .prepare_pq_xmss_key(signer.clone(), WorkClass::Maintenance)
+                    .prepare_pq_xmss_key(signer.clone(), WorkClass::Maintenance, Arc::default())
                     .await;
             }
             if result.is_ok() {
                 result = self
-                    .expand_pq_vrf_tree(&signer, WorkClass::Maintenance)
+                    .expand_pq_vrf_tree(&signer, WorkClass::Maintenance, Arc::default())
                     .await;
             }
             match result {
