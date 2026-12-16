@@ -440,7 +440,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         initialize_epoch_cache(&mut state, &self.spec)?;
 
         // Block processing applies the parent payload before operations, so check ops against
-        // `ops_state`. The returned `state` must not have it applied, or it would be applied twice.
+        // `ops_state`, which has the payload applied. The returned `state` must not have the
+        // payload applied, or block processing would apply it twice.
         let mut ops_state = state.clone();
         if should_build_on_full {
             apply_parent_execution_payload(&mut ops_state, parent_execution_requests, &self.spec)?;
