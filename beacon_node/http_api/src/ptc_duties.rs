@@ -101,9 +101,8 @@ fn compute_ptc_duties_from_cached_head<T: BeaconChainTypes>(
     )
 }
 
-/// Compute PTC duties while the head is pre-Gloas.
-///
-/// The shuffling cache makes concurrent requests share a single run of the Gloas upgrade.
+/// If the head is pre-Gloas we need to run the fork upgrade to get the PTCs. Use the shuffling
+/// cache so we only do this once instead of once per request.
 fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
     request_epoch: Epoch,
     request_indices: &[u64],
@@ -140,7 +139,7 @@ fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
         })
         .collect();
 
-    // The head is the last block before the fork, so it decides the duties.
+    // The head is pre-Gloas, so it's always the dependent root.
     convert_to_api_response(
         duties,
         head_block_root,
