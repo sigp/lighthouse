@@ -561,6 +561,7 @@ pub fn process_ptc_window<E: EthSpec>(
     // Build a committee cache for the lookahead epoch (beyond the normal Next bound)
     let committee_cache = state.initialize_committee_cache_for_lookahead(next_epoch, spec)?;
     // Collect the effective balances once, as looking up each candidate in the tree is slow.
+    // TODO(gloas): consider using the epoch cache here.
     let effective_balances: Vec<u64> = state
         .validators()
         .iter()
