@@ -6255,13 +6255,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             match attestation {
                 Attestation::Base(attestation) => attestations_base.push(attestation),
                 Attestation::Electra(attestation) => attestations_electra.push(attestation),
-                // Gloas-typed attestations cannot be included in pre-Gloas blocks, and Gloas
-                // blocks are produced via `complete_partial_beacon_block_gloas`.
-                Attestation::Gloas(_) => {
-                    return Err(BlockProductionError::InvalidBlockVariant(
-                        "Gloas attestation in pre-Gloas block production".to_owned(),
-                    ));
-                }
+                // Gloas attestations cannot be included in pre-Gloas blocks.
+                Attestation::Gloas(_) => warn!(
+                    block_slot = %slot,
+                    "Dropping Gloas attestation in pre-Gloas block production"
+                ),
             }
         }
 
