@@ -439,7 +439,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         state.build_total_active_balance_cache(&self.spec)?;
         initialize_epoch_cache(&mut state, &self.spec)?;
 
-        // Block processing applies the parent payload before operations.
+        // Block processing applies the parent payload before operations, so check ops against
+        // `ops_state`. The returned `state` must not have it applied, or it would be applied twice.
         let mut ops_state = state.clone();
         if should_build_on_full {
             apply_parent_execution_payload(&mut ops_state, parent_execution_requests, &self.spec)?;
@@ -571,7 +572,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let sync_aggregate = self
             .op_pool
-            .get_sync_aggregate(&state)
+            .get_sync_aggregate(&ops_state)
             .map_err(BlockProductionError::OpPoolError)?
             .unwrap_or_else(|| {
                 warn!(
