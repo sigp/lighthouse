@@ -249,6 +249,54 @@ async fn ptc_duties_across_fork() {
     assert_eq!(ptc_duty_slots(&post_fork_response.data), expected_duties);
 }
 
+/// The fork epoch PTCs depend on the balances at the fork, so duties must not come from a shuffling
+/// that was cached before the last pre-fork blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ptc_duties_at_fork_ignore_earlier_shuffling() {
+    let validator_count = E::sync_committee_size();
+    let fork_epoch = Epoch::new(2);
+    let mut spec = gloas_spec(fork_epoch);
+    // Slashed validators lose their whole balance, so they can't be in the PTC.
+    spec.min_slashing_penalty_quotient_electra = 1;
+    let tester = InteractiveTester::<E>::new(Some(spec.clone()), validator_count).await;
+    let harness = &tester.harness;
+    let client = &tester.client;
+
+    let all_validators = harness.get_all_validators();
+    let all_validators_u64 = all_validators.iter().map(|x| *x as u64).collect::<Vec<_>>();
+    let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
+    let genesis_state = harness.get_current_state();
+
+    // Attester duties cache the shuffling for the fork epoch.
+    harness.set_current_slot(fork_slot - 1);
+    client
+        .post_validator_duties_attester(fork_epoch, &all_validators_u64)
+        .await
+        .unwrap();
+
+    // The last pre-fork block changes the balances.
+    harness.add_attester_slashing(vec![0, 1, 2, 3]).unwrap();
+    let (pre_fork_block_root, pre_fork_state) = harness
+        .add_attested_block_at_slot(fork_slot - 1, genesis_state.clone(), &all_validators)
+        .await
+        .unwrap();
+
+    let expected_duties =
+        expected_ptc_duty_slots(pre_fork_state, fork_epoch, &all_validators_u64, &spec);
+    assert_ne!(
+        expected_duties,
+        expected_ptc_duty_slots(genesis_state, fork_epoch, &all_validators_u64, &spec)
+    );
+
+    harness.advance_slot();
+    let response = client
+        .post_validator_duties_ptc(fork_epoch, &all_validators_u64)
+        .await
+        .unwrap();
+    assert_eq!(response.dependent_root, Hash256::from(pre_fork_block_root));
+    assert_eq!(ptc_duty_slots(&response.data), expected_duties);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ptc_state_endpoint_bad_requests_across_fork() {
     let validator_count = E::sync_committee_size();

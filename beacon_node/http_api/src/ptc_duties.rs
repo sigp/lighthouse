@@ -1,12 +1,14 @@
 //! Contains the handler for the `POST validator/duties/ptc/{epoch}` endpoint.
 
 use crate::state_id::StateId;
+use beacon_chain::canonical_head::CachedHead;
+use beacon_chain::shuffling_cache::with_cached_shuffling_id;
 use beacon_chain::{BeaconChain, BeaconChainError, BeaconChainTypes};
 use eth2::types::{self as api_types, PtcDuty};
 use slot_clock::SlotClock;
 use state_processing::builder_deposits_cache::OnboardBuildersCache;
 use state_processing::state_advance::partial_state_advance;
-use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256};
+use types::{AttestationShufflingId, BeaconState, ChainSpec, Epoch, EthSpec, Hash256};
 
 type ApiDuties = api_types::DutiesResponse<Vec<PtcDuty>>;
 
@@ -54,7 +56,11 @@ pub fn ptc_duties<T: BeaconChainTypes>(
         || request_epoch == tolerant_current_epoch + 1;
 
     if is_within_clock_tolerance {
-        let cached_head = chain.canonical_head.cached_head();
+        let (cached_head, execution_status) = chain
+            .canonical_head
+            .head_and_execution_status()
+            .map_err(warp_utils::reject::unhandled_error)?;
+        let execution_optimistic = execution_status.is_optimistic_or_invalid();
         let head_state = &cached_head.snapshot.beacon_state;
         let head_epoch = head_state.current_epoch();
 
@@ -62,9 +68,21 @@ pub fn ptc_duties<T: BeaconChainTypes>(
             && (request_epoch == head_epoch || request_epoch == head_epoch + 1);
 
         if head_can_serve_request {
-            compute_ptc_duties_from_cached_head(request_epoch, request_indices, chain)
+            compute_ptc_duties_from_cached_head(
+                request_epoch,
+                request_indices,
+                &cached_head,
+                execution_optimistic,
+                chain,
+            )
         } else if !head_state.fork_name_unchecked().gloas_enabled() {
-            compute_ptc_duties_from_shuffling_cache(request_epoch, request_indices, chain)
+            compute_ptc_duties_from_shuffling_cache(
+                request_epoch,
+                request_indices,
+                &cached_head,
+                execution_optimistic,
+                chain,
+            )
         } else {
             compute_ptc_duties_from_state(request_epoch, request_indices, chain)
         }
@@ -81,12 +99,10 @@ pub fn ptc_duties<T: BeaconChainTypes>(
 fn compute_ptc_duties_from_cached_head<T: BeaconChainTypes>(
     request_epoch: Epoch,
     request_indices: &[u64],
+    cached_head: &CachedHead<T::EthSpec>,
+    execution_optimistic: bool,
     chain: &BeaconChain<T>,
 ) -> Result<ApiDuties, warp::reject::Rejection> {
-    let (cached_head, execution_status) = chain
-        .canonical_head
-        .head_and_execution_status()
-        .map_err(warp_utils::reject::unhandled_error)?;
     let state = &cached_head.snapshot.beacon_state;
     let head_block_root = cached_head.head_block_root();
 
@@ -94,11 +110,7 @@ fn compute_ptc_duties_from_cached_head<T: BeaconChainTypes>(
         .compute_ptc_duties(state, request_epoch, request_indices, head_block_root)
         .map_err(warp_utils::reject::unhandled_error)?;
 
-    convert_to_api_response(
-        duties,
-        dependent_root,
-        execution_status.is_optimistic_or_invalid(),
-    )
+    convert_to_api_response(duties, dependent_root, execution_optimistic)
 }
 
 /// If the head is pre-Gloas we need to run the fork upgrade to get the PTCs. Use the shuffling
@@ -106,22 +118,38 @@ fn compute_ptc_duties_from_cached_head<T: BeaconChainTypes>(
 fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
     request_epoch: Epoch,
     request_indices: &[u64],
+    cached_head: &CachedHead<T::EthSpec>,
+    execution_optimistic: bool,
     chain: &BeaconChain<T>,
 ) -> Result<ApiDuties, warp::reject::Rejection> {
-    let (cached_head, execution_status) = chain
-        .canonical_head
-        .head_and_execution_status()
-        .map_err(warp_utils::reject::unhandled_error)?;
     let head_block_root = cached_head.head_block_root();
 
-    let ptcs = chain
-        .with_committee_cache(head_block_root, request_epoch, |cached_shuffling, _| {
+    let head_block = chain
+        .canonical_head
+        .fork_choice_read_lock()
+        .get_block(&head_block_root)
+        .ok_or(BeaconChainError::MissingBeaconBlock(head_block_root))
+        .map_err(warp_utils::reject::unhandled_error)?;
+
+    // The fork epoch PTCs depend on the last pre-fork block, so key them by the head instead of the
+    // attester shuffling decision root.
+    let shuffling_id = AttestationShufflingId::from_components(request_epoch, head_block_root);
+    let ptcs = with_cached_shuffling_id(
+        &chain.canonical_head,
+        &chain.shuffling_cache,
+        &chain.store,
+        chain.builder_onboarding_cache.as_deref(),
+        &chain.spec,
+        head_block,
+        shuffling_id,
+        |cached_shuffling, _| {
             request_epoch
                 .slot_iter(T::EthSpec::slots_per_epoch())
                 .map(|slot| Ok((slot, cached_shuffling.ptc_for_slot(slot)?)))
                 .collect::<Result<Vec<_>, BeaconChainError>>()
-        })
-        .map_err(warp_utils::reject::unhandled_error)?;
+        },
+    )
+    .map_err(warp_utils::reject::unhandled_error)?;
 
     let pubkeys = chain.head_pubkeys();
     let duties = request_indices
@@ -140,11 +168,7 @@ fn compute_ptc_duties_from_shuffling_cache<T: BeaconChainTypes>(
         .collect();
 
     // The head is pre-Gloas, so it's always the dependent root.
-    convert_to_api_response(
-        duties,
-        head_block_root,
-        execution_status.is_optimistic_or_invalid(),
-    )
+    convert_to_api_response(duties, head_block_root, execution_optimistic)
 }
 
 fn compute_ptc_duties_from_state<T: BeaconChainTypes>(
