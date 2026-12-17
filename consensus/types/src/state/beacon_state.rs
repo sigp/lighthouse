@@ -1440,10 +1440,17 @@ impl<E: EthSpec> BeaconState<E> {
                 let seed = hash(&preimage);
 
                 if gloas_enabled {
-                    self.compute_balance_weighted_selection(indices, &seed, 1, true, spec)?
-                        .first()
-                        .copied()
-                        .ok_or(BeaconStateError::InsufficientValidators)
+                    self.compute_balance_weighted_selection(
+                        indices,
+                        &seed,
+                        1,
+                        true,
+                        |index| self.get_effective_balance(index),
+                        spec,
+                    )?
+                    .first()
+                    .copied()
+                    .ok_or(BeaconStateError::InsufficientValidators)
                 } else {
                     self.compute_proposer_index(indices, &seed, spec)
                 }
@@ -1721,6 +1728,7 @@ impl<E: EthSpec> BeaconState<E> {
                 seed.as_slice(),
                 E::SyncCommitteeSize::to_usize(),
                 true,
+                |index| self.get_effective_balance(index),
                 spec,
             )
         } else {
@@ -3566,19 +3574,14 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(PTC(FixedVector::new(indices)?))
     }
 
-    /// Compute the payload timeliness committee for the given `slot` from scratch.
-    ///
-    /// Requires the committee cache to be initialized for the slot's epoch.
-    pub fn compute_ptc(&self, slot: Slot, spec: &ChainSpec) -> Result<PTC<E>, BeaconStateError> {
-        let committee_cache = self.committee_cache_at_slot(slot)?;
-        self.compute_ptc_with_cache(slot, committee_cache, spec)
-    }
-
     /// Compute the PTC for a slot using a specific committee cache.
+    ///
+    /// `effective_balances` holds the effective balance of every validator in the registry.
     pub fn compute_ptc_with_cache(
         &self,
         slot: Slot,
         committee_cache: &CommitteeCache,
+        effective_balances: &[u64],
         spec: &ChainSpec,
     ) -> Result<PTC<E>, BeaconStateError> {
         let committees = committee_cache.get_beacon_committees_at_slot(slot)?;
@@ -3594,6 +3597,12 @@ impl<E: EthSpec> BeaconState<E> {
             &seed,
             E::ptc_size(),
             false,
+            |index| {
+                effective_balances
+                    .get(index)
+                    .copied()
+                    .ok_or(BeaconStateError::UnknownValidator(index))
+            },
             spec,
         )?;
 
@@ -3646,6 +3655,7 @@ impl<E: EthSpec> BeaconState<E> {
         seed: &[u8],
         size: usize,
         shuffle_indices: bool,
+        get_effective_balance: impl Fn(usize) -> Result<u64, BeaconStateError>,
         spec: &ChainSpec,
     ) -> Result<Vec<usize>, BeaconStateError> {
         let total = indices.len();
@@ -3653,10 +3663,20 @@ impl<E: EthSpec> BeaconState<E> {
             return Err(BeaconStateError::InvalidIndicesCount);
         }
 
+        let max_effective_balance = spec.max_effective_balance_for_fork(self.fork_name_unchecked());
         let mut selected = Vec::with_capacity(size);
+        let mut random_bytes = vec![];
         let mut i = 0usize;
 
         while selected.len() < size {
+            // Each hash provides 16 random values.
+            let offset = i.safe_rem(16)?.safe_mul(2)?;
+            if offset == 0 {
+                let mut preimage = seed.to_vec();
+                preimage.append(&mut int_to_bytes8(i.safe_div(16)? as u64));
+                random_bytes = hash(&preimage);
+            }
+
             let mut next_index = i.safe_rem(total)?;
 
             if shuffle_indices {
@@ -3669,7 +3689,18 @@ impl<E: EthSpec> BeaconState<E> {
                 .get(next_index)
                 .ok_or(BeaconStateError::InvalidIndicesCount)?;
 
-            if self.compute_balance_weighted_acceptance(*candidate_index, seed, i, spec)? {
+            let random_value = random_bytes
+                .get(offset..offset.safe_add(2)?)
+                .ok_or(BeaconStateError::ShuffleIndexOutOfBounds(offset))?
+                .try_into()
+                .map(u16::from_le_bytes)
+                .map(u64::from)
+                .map_err(|_| BeaconStateError::ShuffleIndexOutOfBounds(offset))?;
+
+            // Accept with probability proportional to the effective balance.
+            if get_effective_balance(*candidate_index)?.safe_mul(MAX_RANDOM_VALUE)?
+                >= max_effective_balance.safe_mul(random_value)?
+            {
                 selected.push(*candidate_index);
             }
 
@@ -3677,28 +3708,6 @@ impl<E: EthSpec> BeaconState<E> {
         }
 
         Ok(selected)
-    }
-
-    /// Return whether to accept the selection of the validator `index`, with probability
-    /// proportional to its `effective_balance`, and randomness given by `seed` and `iteration`.
-    fn compute_balance_weighted_acceptance(
-        &self,
-        index: usize,
-        seed: &[u8],
-        iteration: usize,
-        spec: &ChainSpec,
-    ) -> Result<bool, BeaconStateError> {
-        // TODO(EIP-7732): Consider grabbing effective balances from the epoch cache here.
-        // Note that this function will be used in a loop, so using cached values could be nice for performance.
-        // However, post-gloas, this function will be used in `compute_proposer_indices`, `get_next_sync_committee_indices`, and `get_ptc`, which has ~15 call sites in total
-        // so we will need to check each one to ensure epoch cache is initialized first, if we deem a good idea.
-        // Currently, we can't test if making the change would work since the test suite is not ready for gloas.
-        let effective_balance = self.get_effective_balance(index)?;
-        let max_effective_balance = spec.max_effective_balance_for_fork(self.fork_name_unchecked());
-        let random_value = self.shuffling_random_value(iteration, seed)?;
-
-        Ok(effective_balance.safe_mul(MAX_RANDOM_VALUE)?
-            >= max_effective_balance.safe_mul(random_value)?)
     }
 
     pub fn can_builder_cover_bid(
