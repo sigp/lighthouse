@@ -7020,7 +7020,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 if preferences.is_none() {
                     debug!(
                         %proposer,
-                        "No proposer preferences, using the default gas limit"
+                        "No proposer preferences, using preparation data and the default gas limit"
                     );
                 }
                 preferences

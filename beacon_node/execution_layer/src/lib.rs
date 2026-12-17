@@ -840,6 +840,30 @@ impl<E: EthSpec> ExecutionLayer<E> {
         }
     }
 
+    /// Registers each proposer as a local validator, keeping any existing entry.
+    pub async fn insert_proposer_preparation_if_absent<'a, I>(
+        &self,
+        update_epoch: Epoch,
+        proposer_data: I,
+    ) where
+        I: IntoIterator<Item = &'a ProposerPreparationData>,
+    {
+        let mut proposer_preparation_data = self.proposer_preparation_data().await;
+
+        for preparation_entry in proposer_data {
+            if let Entry::Vacant(entry) =
+                proposer_preparation_data.entry(preparation_entry.validator_index)
+            {
+                entry.insert(ProposerPreparationDataEntry {
+                    update_epoch,
+                    preparation_data: preparation_entry.clone(),
+                    gas_limit: None,
+                });
+                metrics::inc_counter(&metrics::EXECUTION_LAYER_PROPOSER_DATA_UPDATED);
+            }
+        }
+    }
+
     /// Delete proposer preparation data for `proposer_index`. This is only useful in tests.
     pub async fn clear_proposer_preparation(&self, proposer_index: u64) {
         self.proposer_preparation_data()

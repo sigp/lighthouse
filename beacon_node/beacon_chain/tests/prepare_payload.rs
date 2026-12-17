@@ -1552,7 +1552,7 @@ async fn prepare_payload_preferred_fee_recipient_wins() {
         .get_beacon_proposer_index(prepare_slot, &spec)
         .unwrap() as u64;
 
-    let registered_fee_recipient = Address::repeat_byte(42);
+    let registered_fee_recipient = Address::repeat_byte(44);
     let preferred_fee_recipient = Address::repeat_byte(43);
     let el = harness.chain.execution_layer.as_ref().unwrap();
     el.update_proposer_preparation(
@@ -1613,6 +1613,22 @@ async fn self_built_payload_uses_preferred_fee_recipient() {
         .unwrap() as u64;
 
     let preferred_fee_recipient = Address::repeat_byte(43);
+    harness
+        .chain
+        .execution_layer
+        .as_ref()
+        .unwrap()
+        .update_proposer_preparation(
+            proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: proposer_index,
+                    fee_recipient: Address::repeat_byte(44),
+                },
+                &None,
+            )],
+        )
+        .await;
     insert_proposer_preferences(
         &harness,
         proposal_slot,
