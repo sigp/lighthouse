@@ -4159,6 +4159,53 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_post_validator_proposer_preferences_registers_proposer(mut self) -> Self {
+        let el = self.chain.execution_layer.clone().unwrap();
+
+        // Preferences first seen through this API.
+        let posted = self.make_valid_signed_proposer_preferences(1);
+        // Preferences first seen on gossip, then posted through this API.
+        let gossiped = self.make_valid_signed_proposer_preferences(2);
+        self.chain
+            .verify_proposer_preferences_for_gossip(Arc::new(gossiped.clone()))
+            .unwrap();
+
+        for signed in [posted, gossiped] {
+            let validator_index = signed.message.validator_index;
+            assert!(!el.has_proposer_preparation_data(validator_index).await);
+
+            let fork_name = self
+                .chain
+                .spec
+                .fork_name_at_slot::<E>(signed.message.proposal_slot);
+            self.client
+                .post_validator_proposer_preferences(&[signed], fork_name)
+                .await
+                .unwrap();
+
+            let mut registered = false;
+            for _ in 0..100 {
+                if el.has_proposer_preparation_data(validator_index).await {
+                    registered = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                registered,
+                "posted preferences should register the proposer"
+            );
+            assert_eq!(
+                el.get_suggested_fee_recipient(validator_index).await,
+                Address::repeat_byte(0xaa)
+            );
+        }
+
+        while self.network_rx.network_recv.try_recv().is_ok() {}
+
+        self
+    }
+
     pub async fn test_get_beacon_proposer_preferences(mut self) -> Self {
         let signed = self.make_valid_signed_proposer_preferences(6);
         let fork_name = self
@@ -12248,6 +12295,17 @@ async fn post_validator_proposer_preferences() {
         .test_post_validator_proposer_preferences_invalid_sig_ssz()
         .await
         .test_post_validator_proposer_preferences_duplicate()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_validator_proposer_preferences_registers_proposer() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_post_validator_proposer_preferences_registers_proposer()
         .await;
 }
 
