@@ -1317,7 +1317,7 @@ async fn validator_pq_consolidation_requests() {
 }
 
 #[tokio::test]
-async fn validator_pq_registration_removal_moves_last_registration() {
+async fn validator_exit_moves_last_pq_registration() {
     let (mut state, spec) = get_heze_state().await;
     let address = Address::repeat_byte(0x42);
     for index in 0..4 {
@@ -1328,33 +1328,37 @@ async fn validator_pq_registration_removal_moves_last_registration() {
             address,
         );
     }
-    let requests = (0..4)
-        .map(|index| {
-            validator_pq_registration_request(
-                &state,
-                index,
-                address,
-                pq_data(index as u8 + 1, 0),
-                0,
-            )
-        })
-        .collect::<Vec<_>>();
-    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+    // Each validator registers at a different slot.
+    for index in 0..4 {
+        *state.slot_mut() = Slot::new(index as u64);
+        let request = validator_pq_registration_request(
+            &state,
+            index,
+            address,
+            pq_data(index as u8 + 1, 0),
+            0,
+        );
+        process_operations::process_validator_pq_registration_requests(
+            &mut state,
+            &[request],
+            &spec,
+        )
         .unwrap();
+    }
 
-    // Removing a registration moves the last registration into its place.
+    // A validator exit moves the last registration into the place of its own, keeping its slot.
     initiate_validator_exit(&mut state, 1, &spec).unwrap();
-    let indices = |state: &BeaconState<Spec>| {
+    let indices_and_slots = |state: &BeaconState<Spec>| {
         validator_pq_registrations(state)
             .iter()
-            .map(|registration| registration.validator_index)
+            .map(|registration| (registration.validator_index, registration.slot.as_u64()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(indices(&state), vec![0, 3, 2]);
+    assert_eq!(indices_and_slots(&state), vec![(0, 0), (3, 3), (2, 2)]);
 
-    // Removing the last registration only drops it.
+    // A validator exit with the last registration only drops it.
     initiate_validator_exit(&mut state, 2, &spec).unwrap();
-    assert_eq!(indices(&state), vec![0, 3]);
+    assert_eq!(indices_and_slots(&state), vec![(0, 0), (3, 3)]);
 }
 
 #[tokio::test]
