@@ -444,7 +444,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // payload applied, or block processing would apply it twice.
         let mut ops_state = state.clone();
         if should_build_on_full {
-            apply_parent_execution_payload(&mut ops_state, parent_execution_requests, &self.spec)?;
+            apply_parent_execution_payload(
+                &mut ops_state,
+                ExecutionRequestsRef::Gloas(parent_execution_requests),
+                &self.spec,
+            )?;
         }
 
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
