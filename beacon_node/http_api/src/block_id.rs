@@ -134,12 +134,11 @@ impl BlockId {
                 } else if chain.early_attester_cache.get_block(*root).is_some() {
                     // Fall back to the early attester cache for blocks that are in fork choice
                     // but haven't been written to disk yet.
-                    let execution_optimistic = chain
-                        .canonical_head
-                        .fork_choice_read_lock()
-                        .is_optimistic_or_invalid_block_assuming_full(root)
-                        .unwrap_or(false);
-                    Ok((*root, execution_optimistic, false))
+                    //
+                    // Only non-optimistic heads are added to the early attester cache. Don't take
+                    // the fork choice lock: block import holds it until the block is persisted,
+                    // which is after the `head` event has been sent.
+                    Ok((*root, false, false))
                 } else {
                     Err(warp_utils::reject::custom_not_found(format!(
                         "beacon block with root {}",
@@ -478,9 +477,8 @@ impl BlockId {
         max_blobs_per_block: usize,
     ) -> Result<BlobSidecarList<T::EthSpec>, Rejection> {
         let blob_sidecar_list = chain
-            .store
-            .get_blobs(&root)
-            .map_err(|e| warp_utils::reject::unhandled_error(BeaconChainError::from(e)))?
+            .get_blobs_checking_early_attester_cache(&root)
+            .map_err(warp_utils::reject::unhandled_error)?
             .blobs()
             .ok_or_else(|| {
                 warp_utils::reject::custom_not_found(format!("no blobs stored for block {root}"))
@@ -505,6 +503,13 @@ impl BlockId {
         root: Hash256,
         block: &SignedBlindedBeaconBlock<<T as BeaconChainTypes>::EthSpec>,
     ) -> Result<Vec<Arc<DataColumnSidecar<T::EthSpec>>>, Rejection> {
+        // Fall back to the early attester cache for blocks that haven't been written to disk yet.
+        if let Some(data_columns) = chain.early_attester_cache.get_data_columns(root)
+            && data_columns.len() >= min_columns_for_reconstruction::<T::EthSpec>()
+        {
+            return Ok(data_columns);
+        }
+
         let column_indices = chain.store.get_data_column_keys(root).map_err(|e| {
             warp_utils::reject::custom_server_error(format!(
                 "Error fetching data columns keys: {e:?}"
@@ -573,12 +578,13 @@ mod tests {
         Spec::slots_per_epoch() as usize
     }
 
-    fn harness() -> TestHarness {
+    fn supernode_harness() -> TestHarness {
         BeaconChainHarness::builder(Spec::default())
             .default_spec()
             .deterministic_keypairs(validator_count())
             .fresh_ephemeral_store()
             .mock_execution_layer()
+            .node_custody_type(NodeCustodyType::Supernode)
             .build()
     }
 
@@ -727,7 +733,8 @@ mod tests {
         else {
             return;
         };
-        let harness = harness();
+        // A supernode samples every column, so blobs can be reconstructed from the cache.
+        let harness = supernode_harness();
         let chain = &harness.chain;
 
         harness.execution_block_generator().set_min_blob_count(1);
@@ -736,7 +743,8 @@ mod tests {
         let (block_contents, post_state) = harness
             .make_block(harness.get_current_state(), harness.get_current_slot())
             .await;
-        let (block, _) = block_contents;
+        let (block, blob_items) = block_contents;
+        let expected_blobs = blob_items.map(|(_, blobs)| blobs);
         let block_root = block.canonical_root();
         let block_fork_name = chain.spec.fork_name_at_epoch(block.epoch());
 
@@ -838,6 +846,40 @@ mod tests {
             BlockId(CoreBlockId::Root(block_root)).root(chain).unwrap(),
             (block_root, false, false)
         );
+
+        // Block import holds the fork choice write lock until the block is persisted, which is
+        // after the `head` event. A lookup by root must not wait for it.
+        let fork_choice_write_guard = chain.canonical_head.fork_choice_write_lock();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_chain = chain.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = sender.send(BlockId(CoreBlockId::Root(block_root)).root(&reader_chain));
+        });
+        let lookup = receiver.recv_timeout(Duration::from_secs(5));
+        drop(fork_choice_write_guard);
+        reader.join().unwrap();
+        assert_eq!(
+            lookup
+                .expect("lookup by root must not wait for the fork choice write lock")
+                .unwrap(),
+            (block_root, false, false)
+        );
+
+        // Blobs must be served from the early attester cache, as the block isn't on disk.
+        // Gloas blocks are imported without blobs, which arrive with the payload envelope.
+        if !fork_name.gloas_enabled() {
+            let expected_blobs = expected_blobs.expect("test block must have blobs");
+            let (_, blob_sidecars, _, _) = BlockId(CoreBlockId::Root(block_root))
+                .get_blinded_block_and_blob_list_filtered(BlobIndicesQuery { indices: None }, chain)
+                .unwrap();
+            assert!(
+                blob_sidecars
+                    .iter()
+                    .map(|sidecar| &sidecar.blob)
+                    .eq(expected_blobs.iter()),
+                "blob sidecars must match the block's blobs"
+            );
+        }
 
         let (blinded_block, execution_optimistic, finalized) =
             BlockId(CoreBlockId::Root(block_root))
