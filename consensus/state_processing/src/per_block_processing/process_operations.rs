@@ -1262,11 +1262,15 @@ fn process_validator_pq_registration_request<E: EthSpec>(
             .get_mut(i)
             .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?;
         registration.pq_data = request.pq_data;
+        registration.target_index = validator_index;
+        registration.sweep_threshold = request.sweep_threshold;
         registration.slot = slot;
     } else {
         registrations.push(ValidatorPqRegistration {
             validator_index,
             pq_data: request.pq_data,
+            target_index: validator_index,
+            sweep_threshold: request.sweep_threshold,
             slot,
         })?;
     }

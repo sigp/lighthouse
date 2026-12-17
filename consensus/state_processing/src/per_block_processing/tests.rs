@@ -1124,18 +1124,19 @@ fn validator_pq_registration_request(
     state: &BeaconState<Spec>,
     index: usize,
     address: Address,
-    pq_data: Bytes72,
+    pq_data: Bytes80,
 ) -> ValidatorPqRegistrationRequest {
     ValidatorPqRegistrationRequest {
         source_address: address,
         validator_pubkey: state.get_validator(index).unwrap().pubkey,
         pq_data,
+        sweep_threshold: 0,
     }
 }
 
 /// PQ data whose first and second 36 bytes are filled with `first` and `second`.
-fn pq_data(first: u8, second: u8) -> Bytes72 {
-    let mut pq_data = Bytes72::ZERO;
+fn pq_data(first: u8, second: u8) -> Bytes80 {
+    let mut pq_data = Bytes80::ZERO;
     pq_data.as_mut_slice()[..36].fill(first);
     pq_data.as_mut_slice()[36..].fill(second);
     pq_data
@@ -1193,11 +1194,15 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 0,
                 pq_data: pq_data(1, 1),
+                target_index: 0,
+                sweep_threshold: 0,
                 slot: Slot::new(0),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: pq_data(2, 2),
+                target_index: 1,
+                sweep_threshold: 0,
                 slot: Slot::new(0),
             },
         ]
@@ -1219,11 +1224,15 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 0,
                 pq_data: pq_data(2, 2),
+                target_index: 0,
+                sweep_threshold: 0,
                 slot: Slot::new(1),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: pq_data(3, 3),
+                target_index: 1,
+                sweep_threshold: 0,
                 slot: Slot::new(1),
             },
         ]
@@ -1248,11 +1257,15 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 0,
                 pq_data: pq_data(2, 2),
+                target_index: 0,
+                sweep_threshold: 0,
                 slot: Slot::new(1),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: matching_first_32_bytes,
+                target_index: 1,
+                sweep_threshold: 0,
                 slot: Slot::new(2),
             },
         ]
@@ -1275,11 +1288,15 @@ async fn validator_pq_registration_requests() {
             ValidatorPqRegistration {
                 validator_index: 3,
                 pq_data: pq_data(5, 5),
+                target_index: 3,
+                sweep_threshold: 0,
                 slot: Slot::new(2),
             },
             ValidatorPqRegistration {
                 validator_index: 1,
                 pq_data: matching_first_32_bytes,
+                target_index: 1,
+                sweep_threshold: 0,
                 slot: Slot::new(2),
             },
         ]
@@ -1326,15 +1343,15 @@ async fn builder_pq_registration_requests() {
     // from the wrong address. Once the first builder overwrites its registration, the second can
     // register the PQ data it gave up.
     let requests = [
-        request(builder_0, address, Bytes36::repeat_byte(1)),
-        request(builder_1, address, Bytes36::repeat_byte(1)),
+        request(builder_0, address, Bytes40::repeat_byte(1)),
+        request(builder_1, address, Bytes40::repeat_byte(1)),
         request(
             builder_1,
             Address::repeat_byte(0x43),
-            Bytes36::repeat_byte(2),
+            Bytes40::repeat_byte(2),
         ),
-        request(builder_0, address, Bytes36::repeat_byte(3)),
-        request(builder_1, address, Bytes36::repeat_byte(1)),
+        request(builder_0, address, Bytes40::repeat_byte(3)),
+        request(builder_1, address, Bytes40::repeat_byte(1)),
     ];
     process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
@@ -1343,12 +1360,12 @@ async fn builder_pq_registration_requests() {
         vec![
             BuilderPqRegistration {
                 builder_pubkey: builder_0,
-                pq_data: Bytes36::repeat_byte(3),
+                pq_data: Bytes40::repeat_byte(3),
                 slot: Slot::new(0),
             },
             BuilderPqRegistration {
                 builder_pubkey: builder_1,
-                pq_data: Bytes36::repeat_byte(1),
+                pq_data: Bytes40::repeat_byte(1),
                 slot: Slot::new(0),
             },
         ]
@@ -1359,8 +1376,8 @@ async fn builder_pq_registration_requests() {
     // active to exit.
     *state.slot_mut() = Slot::new(1);
     let requests = [
-        request(builder_2, address, Bytes36::repeat_byte(4)),
-        request(builder_1, address, Bytes36::repeat_byte(5)),
+        request(builder_2, address, Bytes40::repeat_byte(4)),
+        request(builder_1, address, Bytes40::repeat_byte(5)),
     ];
     process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
@@ -1378,12 +1395,12 @@ async fn builder_pq_registration_requests() {
         vec![
             BuilderPqRegistration {
                 builder_pubkey: builder_2,
-                pq_data: Bytes36::repeat_byte(4),
+                pq_data: Bytes40::repeat_byte(4),
                 slot: Slot::new(1),
             },
             BuilderPqRegistration {
                 builder_pubkey: builder_1,
-                pq_data: Bytes36::repeat_byte(5),
+                pq_data: Bytes40::repeat_byte(5),
                 slot: Slot::new(1),
             },
         ]

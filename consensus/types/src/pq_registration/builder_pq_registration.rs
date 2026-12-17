@@ -5,7 +5,7 @@ use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
 use crate::{
-    core::{Bytes36, Slot},
+    core::{Bytes40, Slot},
     fork::ForkName,
 };
 
@@ -16,7 +16,7 @@ use crate::{
 #[context_deserialize(ForkName)]
 pub struct BuilderPqRegistration {
     pub builder_pubkey: PublicKeyBytes,
-    pub pq_data: Bytes36,
+    pub pq_data: Bytes40,
     pub slot: Slot,
 }
 

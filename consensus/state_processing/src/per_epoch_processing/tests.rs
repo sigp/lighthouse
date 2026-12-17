@@ -7,7 +7,7 @@ use bls::SignatureBytes;
 use std::sync::Arc;
 use types::test_utils::generate_deterministic_keypair;
 use types::{
-    BeaconState, Bytes72, ChainSpec, DepositData, Epoch, ForkName, Hash256, PendingDeposit, Slot,
+    BeaconState, Bytes80, ChainSpec, DepositData, Epoch, ForkName, Hash256, PendingDeposit, Slot,
     ValidatorPqRegistration,
 };
 
@@ -149,7 +149,9 @@ async fn ejected_validator_pq_registration_is_removed() {
             .unwrap()
             .push(ValidatorPqRegistration {
                 validator_index,
-                pq_data: Bytes72::repeat_byte(validator_index as u8),
+                pq_data: Bytes80::repeat_byte(validator_index as u8),
+                target_index: validator_index,
+                sweep_threshold: 0,
                 slot,
             })
             .unwrap();
@@ -165,7 +167,9 @@ async fn ejected_validator_pq_registration_is_removed() {
         state.validator_pq_registrations().unwrap().to_vec(),
         vec![ValidatorPqRegistration {
             validator_index: 1,
-            pq_data: Bytes72::repeat_byte(1),
+            pq_data: Bytes80::repeat_byte(1),
+            target_index: 1,
+            sweep_threshold: 0,
             slot,
         }]
     );
