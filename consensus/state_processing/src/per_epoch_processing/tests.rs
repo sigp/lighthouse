@@ -35,7 +35,7 @@ async fn runs_without_error() {
 }
 
 #[tokio::test]
-async fn ejected_validator_pq_registration_is_removed() {
+async fn ejected_validator_exit_moves_last_pq_registration() {
     let spec = Arc::new(ForkName::Heze.make_genesis_spec(Spec::default_spec()));
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec.clone())
@@ -69,7 +69,7 @@ async fn ejected_validator_pq_registration_is_removed() {
         state.get_validator(0).unwrap().exit_epoch,
         spec.far_future_epoch
     );
-    // The last registration moves into the place of the removed one.
+    // The ejected validator exits, so the last registration moves into the place of its own.
     assert_eq!(
         state.validator_pq_registrations().unwrap().to_vec(),
         vec![registration(2), registration(1)]
