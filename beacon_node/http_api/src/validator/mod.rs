@@ -1544,7 +1544,7 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
         chain.task_executor.spawn(
             async move {
                 execution_layer
-                    .insert_proposer_preparation_if_absent(current_epoch, &local_proposers)
+                    .insert_or_refresh_proposer_preparation(current_epoch, &local_proposers)
                     .await;
             },
             "proposer_preferences_preparation",
