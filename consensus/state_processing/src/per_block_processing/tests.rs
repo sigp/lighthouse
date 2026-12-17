@@ -1134,11 +1134,19 @@ fn validator_pq_registration_request(
     }
 }
 
-/// PQ data whose first and second 36 bytes are filled with `first` and `second`.
+/// PQ data whose first and second 40 bytes are filled with `first` and `second`.
 fn pq_data(first: u8, second: u8) -> Bytes80 {
     let mut pq_data = Bytes80::ZERO;
-    pq_data.as_mut_slice()[..36].fill(first);
-    pq_data.as_mut_slice()[36..].fill(second);
+    pq_data.as_mut_slice()[..40].fill(first);
+    pq_data.as_mut_slice()[40..].fill(second);
+    pq_data
+}
+
+/// PQ data of a consolidation into the validator with `target_pubkey`: 32 zero bytes followed by
+/// the public key.
+fn consolidation_pq_data(target_pubkey: PublicKeyBytes) -> Bytes80 {
+    let mut pq_data = Bytes80::ZERO;
+    pq_data.as_mut_slice()[32..].copy_from_slice(target_pubkey.as_serialized());
     pq_data
 }
 
@@ -1179,7 +1187,7 @@ async fn validator_pq_registration_requests() {
         .unwrap();
     assert!(validator_pq_registrations(&state).is_empty());
 
-    // A second validator cannot register the same first 36 bytes, even with a different second
+    // A second validator cannot register the same first 40 bytes, even with a different second
     // half.
     let requests = [
         validator_pq_registration_request(&state, 0, address, pq_data(1, 1)),
@@ -1208,7 +1216,7 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
-    // A validator can update the second half of its own registration, and the first 36 bytes it
+    // A validator can update the second half of its own registration, and the first 40 bytes it
     // gives up can then be registered by another validator. Each write records its slot.
     *state.slot_mut() = Slot::new(1);
     let requests = [
@@ -1238,11 +1246,11 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
-    // PQ data that matches another registration in its first 32 bytes but not its first 36 is
+    // PQ data that matches another registration in its first 32 bytes but not its first 40 is
     // accepted. The registration that is not rewritten keeps its slot.
     *state.slot_mut() = Slot::new(2);
     let mut matching_first_32_bytes = pq_data(2, 4);
-    matching_first_32_bytes.as_mut_slice()[32..36].fill(4);
+    matching_first_32_bytes.as_mut_slice()[32..40].fill(4);
     let requests = [validator_pq_registration_request(
         &state,
         1,
@@ -1310,6 +1318,225 @@ async fn validator_pq_registration_requests() {
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
     assert_eq!(validator_pq_registrations(&state).len(), 2);
+}
+
+#[tokio::test]
+async fn validator_pq_consolidation_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    for index in [0, 2, 3, 4] {
+        set_withdrawal_address(
+            &mut state,
+            index,
+            spec.compounding_withdrawal_prefix_byte,
+            address,
+        );
+    }
+    set_withdrawal_address(
+        &mut state,
+        1,
+        spec.eth1_address_withdrawal_prefix_byte,
+        address,
+    );
+    // Validator 3 becomes active in the next epoch.
+    let next_epoch = state.current_epoch() + 1;
+    state.get_validator_mut(3).unwrap().activation_epoch = next_epoch;
+    let target_pubkey = state.get_validator(0).unwrap().pubkey;
+    let consolidating_pubkey = state.get_validator(1).unwrap().pubkey;
+    let own_pubkey = state.get_validator(2).unwrap().pubkey;
+    let activating_pubkey = state.get_validator(3).unwrap().pubkey;
+    let unregistered_pubkey = state.get_validator(4).unwrap().pubkey;
+    let unknown_pubkey = KEYPAIRS[VALIDATOR_COUNT].pk.compress();
+    let with_sweep_threshold = |request: ValidatorPqRegistrationRequest, sweep_threshold: u16| {
+        ValidatorPqRegistrationRequest {
+            sweep_threshold,
+            ..request
+        }
+    };
+
+    // A validator can consolidate into a validator that registered for itself earlier in the
+    // same payload. The consolidation records zero PQ data and a zero sweep threshold.
+    // Validators 2 and 3 register for themselves; validator 3 is not active yet.
+    *state.slot_mut() = Slot::new(1);
+    let requests = [
+        with_sweep_threshold(
+            validator_pq_registration_request(&state, 0, address, pq_data(1, 1)),
+            32,
+        ),
+        validator_pq_registration_request(&state, 1, address, consolidation_pq_data(target_pubkey)),
+        validator_pq_registration_request(&state, 2, address, pq_data(2, 2)),
+        validator_pq_registration_request(&state, 3, address, pq_data(3, 3)),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 0,
+                pq_data: pq_data(1, 1),
+                target_index: 0,
+                sweep_threshold: 32,
+                slot: Slot::new(1),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: Bytes80::ZERO,
+                target_index: 0,
+                sweep_threshold: 0,
+                slot: Slot::new(1),
+            },
+            ValidatorPqRegistration {
+                validator_index: 2,
+                pq_data: pq_data(2, 2),
+                target_index: 2,
+                sweep_threshold: 0,
+                slot: Slot::new(1),
+            },
+            ValidatorPqRegistration {
+                validator_index: 3,
+                pq_data: pq_data(3, 3),
+                target_index: 3,
+                sweep_threshold: 0,
+                slot: Slot::new(1),
+            },
+        ]
+    );
+
+    // A consolidation is ignored if its target is unknown (including the zero public key of
+    // all-zero PQ data), is the validator itself, has a non-zero sweep threshold, is not active,
+    // has not registered for itself, or has registered a consolidation. Validator 2 keeps its
+    // registration and its slot.
+    *state.slot_mut() = Slot::new(2);
+    let registrations = validator_pq_registrations(&state);
+    let requests = [
+        validator_pq_registration_request(
+            &state,
+            2,
+            address,
+            consolidation_pq_data(unknown_pubkey),
+        ),
+        validator_pq_registration_request(&state, 2, address, Bytes80::ZERO),
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(own_pubkey)),
+        with_sweep_threshold(
+            validator_pq_registration_request(
+                &state,
+                2,
+                address,
+                consolidation_pq_data(target_pubkey),
+            ),
+            64,
+        ),
+        validator_pq_registration_request(
+            &state,
+            2,
+            address,
+            consolidation_pq_data(activating_pubkey),
+        ),
+        validator_pq_registration_request(
+            &state,
+            2,
+            address,
+            consolidation_pq_data(unregistered_pubkey),
+        ),
+        validator_pq_registration_request(
+            &state,
+            2,
+            address,
+            consolidation_pq_data(consolidating_pubkey),
+        ),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state), registrations);
+
+    // A registration can be overwritten by a consolidation, and a consolidation by a
+    // registration; both keep their position. Validator 2 consolidates into validator 0 while
+    // validator 1 still does: consolidations into the same target are not deduplicated.
+    *state.slot_mut() = Slot::new(3);
+    let requests = [
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(target_pubkey)),
+        with_sweep_threshold(
+            validator_pq_registration_request(&state, 1, address, pq_data(4, 4)),
+            32,
+        ),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 0,
+                pq_data: pq_data(1, 1),
+                target_index: 0,
+                sweep_threshold: 32,
+                slot: Slot::new(1),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: pq_data(4, 4),
+                target_index: 1,
+                sweep_threshold: 32,
+                slot: Slot::new(3),
+            },
+            ValidatorPqRegistration {
+                validator_index: 2,
+                pq_data: Bytes80::ZERO,
+                target_index: 0,
+                sweep_threshold: 0,
+                slot: Slot::new(3),
+            },
+            ValidatorPqRegistration {
+                validator_index: 3,
+                pq_data: pq_data(3, 3),
+                target_index: 3,
+                sweep_threshold: 0,
+                slot: Slot::new(1),
+            },
+        ]
+    );
+
+    // An exit removes only the validator's own registration, moving the last registration into
+    // its position; the consolidation into it is kept. A new consolidation into it is ignored,
+    // since it is no longer registered for itself.
+    initiate_validator_exit(&mut state, 0, &spec).unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            ValidatorPqRegistration {
+                validator_index: 3,
+                pq_data: pq_data(3, 3),
+                target_index: 3,
+                sweep_threshold: 0,
+                slot: Slot::new(1),
+            },
+            ValidatorPqRegistration {
+                validator_index: 1,
+                pq_data: pq_data(4, 4),
+                target_index: 1,
+                sweep_threshold: 32,
+                slot: Slot::new(3),
+            },
+            ValidatorPqRegistration {
+                validator_index: 2,
+                pq_data: Bytes80::ZERO,
+                target_index: 0,
+                sweep_threshold: 0,
+                slot: Slot::new(3),
+            },
+        ]
+    );
+    let registrations = validator_pq_registrations(&state);
+    let requests = [validator_pq_registration_request(
+        &state,
+        4,
+        address,
+        consolidation_pq_data(target_pubkey),
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state), registrations);
 }
 
 #[tokio::test]

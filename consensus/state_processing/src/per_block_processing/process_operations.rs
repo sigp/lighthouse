@@ -6,6 +6,8 @@ use crate::common::{
 };
 use crate::per_block_processing::errors::{BlockProcessingError, ExitInvalid, IntoWithIndex};
 use crate::per_block_processing::verify_payload_attestation::verify_payload_attestation;
+use bls::PublicKeyBytes;
+use ssz::Decode;
 use ssz_types::FixedVector;
 use typenum::U33;
 use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR};
@@ -1242,34 +1244,74 @@ fn process_validator_pq_registration_request<E: EthSpec>(
         return Ok(());
     }
 
+    // A request is a consolidation if the first 32 bytes of its PQ data are zero
+    let is_consolidation = request.pq_data.first_chunk::<32>() == Some(&[0; 32]);
+    let (target_index, pq_data) = if is_consolidation {
+        // The last 48 bytes of the PQ data are the public key of the target
+        let target_pubkey =
+            PublicKeyBytes::from_ssz_bytes(request.pq_data.get(32..).unwrap_or_default())?;
+        let Some(target_index) = state.pubkey_cache().get(&target_pubkey) else {
+            return Ok(());
+        };
+        // Verify the target is another validator
+        if target_index == validator_index {
+            return Ok(());
+        }
+        // Verify the sweep threshold is zero
+        if request.sweep_threshold != 0 {
+            return Ok(());
+        }
+        // Verify the target is active
+        if !state
+            .get_validator(target_index)?
+            .is_active_at(state.current_epoch())
+        {
+            return Ok(());
+        }
+        (target_index as u64, Bytes80::ZERO)
+    } else {
+        (validator_index as u64, request.pq_data)
+    };
+
     let validator_index = validator_index as u64;
     let slot = state.slot();
     let registrations = state.validator_pq_registrations_mut()?;
 
-    // Verify the first 36 bytes of the PQ data are not already registered by another validator,
-    // and find any existing registration for this validator
+    // Find any existing registration for this validator. For a registration, verify the first
+    // 40 bytes of the PQ data are not already registered by another validator. For a
+    // consolidation, verify the target has registered for itself.
     let mut existing_registration = None;
+    let mut target_registered = !is_consolidation;
     for (i, registration) in registrations.iter().enumerate() {
         if registration.validator_index == validator_index {
             existing_registration = Some(i);
-        } else if registration.pq_data.get(..36) == request.pq_data.get(..36) {
+        } else if is_consolidation {
+            if registration.validator_index == target_index
+                && registration.target_index == target_index
+            {
+                target_registered = true;
+            }
+        } else if registration.pq_data.get(..40) == request.pq_data.get(..40) {
             return Ok(());
         }
+    }
+    if !target_registered {
+        return Ok(());
     }
 
     if let Some(i) = existing_registration {
         let registration = registrations
             .get_mut(i)
             .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?;
-        registration.pq_data = request.pq_data;
-        registration.target_index = validator_index;
+        registration.pq_data = pq_data;
+        registration.target_index = target_index;
         registration.sweep_threshold = request.sweep_threshold;
         registration.slot = slot;
     } else {
         registrations.push(ValidatorPqRegistration {
             validator_index,
-            pq_data: request.pq_data,
-            target_index: validator_index,
+            pq_data,
+            target_index,
             sweep_threshold: request.sweep_threshold,
             slot,
         })?;
