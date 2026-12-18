@@ -3,6 +3,7 @@ mod get_attestation_participation;
 mod get_attesting_indices;
 mod get_payload_attesting_indices;
 mod initiate_validator_exit;
+mod remove_pq_registration;
 mod slash_validator;
 
 pub mod altair;
@@ -19,6 +20,9 @@ pub use get_payload_attesting_indices::{
     get_indexed_payload_attestation, get_payload_attesting_indices,
 };
 pub use initiate_validator_exit::initiate_validator_exit;
+pub use remove_pq_registration::{
+    remove_builder_pq_registration, remove_validator_pq_registration,
+};
 pub use slash_validator::slash_validator;
 
 use safe_arith::SafeArith;

@@ -343,7 +343,7 @@ pub struct GetPayloadResponse<E: EthSpec> {
     )]
     pub requests: types::ExecutionRequestsElectra<E>,
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
-    pub requests: types::ExecutionRequestsGloas<E>,
+    pub requests: types::ExecutionRequests<E>,
 }
 
 impl<E: EthSpec> GetPayloadResponse<E> {
@@ -420,13 +420,13 @@ impl<E: EthSpec> From<GetPayloadResponse<E>>
                 ExecutionPayload::Gloas(inner.execution_payload),
                 inner.block_value,
                 Some(inner.blobs_bundle),
-                Some(ExecutionRequests::Gloas(inner.requests)),
+                Some(inner.requests),
             ),
             GetPayloadResponse::Heze(inner) => (
                 ExecutionPayload::Heze(inner.execution_payload),
                 inner.block_value,
                 Some(inner.blobs_bundle),
-                Some(ExecutionRequests::Gloas(inner.requests)),
+                Some(inner.requests),
             ),
         }
     }
@@ -452,7 +452,7 @@ pub struct ExecutionPayloadBodyV1<E: EthSpec> {
 /// The execution payload body returned by `engine_getPayloadBodiesByHashV2`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionPayloadBodyV2<E: EthSpec> {
-    pub transactions: ProgressiveTransactions,
+    pub transactions: ProgressiveTransactions<E>,
     pub withdrawals: Option<ProgressiveWithdrawals<E>>,
     pub block_access_list: Option<BlockAccessList>,
 }

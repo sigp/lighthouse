@@ -2,7 +2,7 @@ use super::*;
 use crate::VerifySignatures;
 use crate::common::{
     get_attestation_participation_flag_indices, increase_balance, initiate_validator_exit,
-    slash_validator,
+    remove_builder_pq_registration, remove_validator_pq_registration, slash_validator,
 };
 use crate::per_block_processing::errors::{BlockProcessingError, ExitInvalid, IntoWithIndex};
 use crate::per_block_processing::verify_payload_attestation::verify_payload_attestation;
@@ -47,7 +47,10 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
         ctxt,
         spec,
     )?;
-    process_deposits(state, block_body.deposits(), spec)?;
+    // [Modified in Heze:EIP8015] the block body no longer carries legacy deposits.
+    if !state.fork_name_unchecked().heze_enabled() {
+        process_deposits(state, block_body.deposits(), spec)?;
+    }
     process_exits(
         state,
         &block_body.voluntary_exits().to_cow_slice(),
@@ -621,6 +624,12 @@ fn initiate_builder_exit<E: EthSpec>(
     // Set builder exit epoch
     builder.withdrawable_epoch = current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
 
+    // [New in Heze:EIP8483]
+    if state.fork_name_unchecked().heze_enabled() {
+        let builder_pubkey = state.get_builder(builder_index)?.pubkey;
+        remove_builder_pq_registration(state, &builder_pubkey)?;
+    }
+
     Ok(())
 }
 
@@ -663,13 +672,13 @@ pub fn process_deposits<E: EthSpec>(
     let deposit_requests_start_index = state.deposit_requests_start_index().unwrap_or(u64::MAX);
     let eth1_deposit_index_limit = std::cmp::min(
         deposit_requests_start_index,
-        state.eth1_data().deposit_count,
+        state.eth1_data()?.deposit_count,
     );
 
-    if state.eth1_deposit_index() < eth1_deposit_index_limit {
+    if state.eth1_deposit_index()? < eth1_deposit_index_limit {
         let expected_deposit_len = std::cmp::min(
             E::MaxDeposits::to_u64(),
-            eth1_deposit_index_limit.safe_sub(state.eth1_deposit_index())?,
+            eth1_deposit_index_limit.safe_sub(state.eth1_deposit_index()?)?,
         );
         block_verify!(
             deposits.len() as u64 == expected_deposit_len,
@@ -696,7 +705,7 @@ pub fn process_deposits<E: EthSpec>(
             verify_deposit_merkle_proof(
                 state,
                 deposit,
-                state.eth1_deposit_index().safe_add(i as u64)?,
+                state.eth1_deposit_index()?.safe_add(i as u64)?,
                 spec,
             )
             .map_err(|e| e.into_with_index(i))
@@ -718,18 +727,18 @@ pub fn apply_deposit<E: EthSpec>(
     increment_eth1_deposit_index: bool,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let deposit_index = state.eth1_deposit_index() as usize;
+    let deposit_index = state.eth1_deposit_index()? as usize;
     if let Some(proof) = proof {
         let deposit = Deposit {
             proof,
             data: deposit_data.clone(),
         };
-        verify_deposit_merkle_proof(state, &deposit, state.eth1_deposit_index(), spec)
+        verify_deposit_merkle_proof(state, &deposit, state.eth1_deposit_index()?, spec)
             .map_err(|e| e.into_with_index(deposit_index))?;
     }
 
     if increment_eth1_deposit_index {
-        state.eth1_deposit_index_mut().safe_add_assign(1)?;
+        state.eth1_deposit_index_mut()?.safe_add_assign(1)?;
     }
 
     // Get an `Option<u64>` where `u64` is the validator index if this deposit public key
@@ -1189,6 +1198,137 @@ pub fn process_consolidation_request<E: EthSpec>(
             source_index: source_index as u64,
             target_index: target_index as u64,
         })?;
+
+    // [New in Heze:EIP8483]
+    if state.fork_name_unchecked().heze_enabled() {
+        remove_validator_pq_registration(state, source_index)?;
+    }
+
+    Ok(())
+}
+
+// Make sure to build the pubkey cache before calling this function
+pub fn process_validator_pq_registration_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[ValidatorPqRegistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    for request in requests {
+        process_validator_pq_registration_request(state, request, spec)?;
+    }
+    Ok(())
+}
+
+fn process_validator_pq_registration_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &ValidatorPqRegistrationRequest,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let Some(validator_index) = state.pubkey_cache().get(&request.validator_pubkey) else {
+        return Ok(());
+    };
+    let validator = state.get_validator(validator_index)?;
+
+    // Verify the validator has not initiated an exit
+    if validator.exit_epoch != spec.far_future_epoch {
+        return Ok(());
+    }
+    // Verify the validator has execution withdrawal credentials
+    if !validator.has_execution_withdrawal_credential(spec) {
+        return Ok(());
+    }
+    // Verify the request comes from the validator's withdrawal address
+    if validator.get_execution_withdrawal_address(spec) != Some(request.source_address) {
+        return Ok(());
+    }
+
+    let validator_index = validator_index as u64;
+    let registrations = state.validator_pq_registrations_mut()?;
+
+    // Verify the first 36 bytes of the PQ data are not already registered by another validator,
+    // and find any existing registration for this validator
+    let mut existing_registration = None;
+    for (i, registration) in registrations.iter().enumerate() {
+        if registration.validator_index == validator_index {
+            existing_registration = Some(i);
+        } else if registration.pq_data.get(..36) == request.pq_data.get(..36) {
+            return Ok(());
+        }
+    }
+
+    if let Some(i) = existing_registration {
+        registrations
+            .get_mut(i)
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?
+            .pq_data = request.pq_data;
+    } else {
+        registrations.push(ValidatorPqRegistration {
+            validator_index,
+            pq_data: request.pq_data,
+        })?;
+    }
+
+    Ok(())
+}
+
+pub fn process_builder_pq_registration_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[BuilderPqRegistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    for request in requests {
+        process_builder_pq_registration_request(state, request, spec)?;
+    }
+    Ok(())
+}
+
+fn process_builder_pq_registration_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &BuilderPqRegistrationRequest,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let Some(builder) = state
+        .builders()?
+        .iter()
+        .find(|builder| builder.pubkey == request.builder_pubkey)
+    else {
+        return Ok(());
+    };
+
+    // Verify the builder has not initiated an exit
+    if builder.withdrawable_epoch != spec.far_future_epoch {
+        return Ok(());
+    }
+    // Verify the request comes from the builder's execution address
+    if builder.execution_address != request.source_address {
+        return Ok(());
+    }
+
+    let registrations = state.builder_pq_registrations_mut()?;
+
+    // Verify the PQ data is not already registered, and find any existing registration for this
+    // builder
+    let mut existing_registration = None;
+    for (i, registration) in registrations.iter().enumerate() {
+        if registration.pq_data == request.pq_data {
+            return Ok(());
+        }
+        if registration.builder_pubkey == request.builder_pubkey {
+            existing_registration = Some(i);
+        }
+    }
+
+    if let Some(i) = existing_registration {
+        registrations
+            .get_mut(i)
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?
+            .pq_data = request.pq_data;
+    } else {
+        registrations.push(BuilderPqRegistration {
+            builder_pubkey: request.builder_pubkey,
+            pq_data: request.pq_data,
+        })?;
+    }
 
     Ok(())
 }

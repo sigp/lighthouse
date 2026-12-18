@@ -171,6 +171,21 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     type MaxBuildersPerWithdrawalsSweep: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxBuilderDepositRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxBuilderExitRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    /*
+     * New in Heze
+     */
+    type MaxValidatorPqRegistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    type MaxBuilderPqRegistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
 
     fn default_spec() -> ChainSpec;
 
@@ -439,6 +454,18 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::MaxBuilderExitRequestsPerPayload::to_usize()
     }
 
+    /// Returns the `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_validator_pq_registration_requests_per_payload() -> usize {
+        Self::MaxValidatorPqRegistrationRequestsPerPayload::to_usize()
+    }
+
+    /// Returns the `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_builder_pq_registration_requests_per_payload() -> usize {
+        Self::MaxBuilderPqRegistrationRequestsPerPayload::to_usize()
+    }
+
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE` constant for this specification.
     fn max_signed_aggregate_and_proof_size() -> usize;
 
@@ -524,6 +551,10 @@ macro_rules! preset_types {
         type MaxBuilderDepositRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
         type MaxBuilderExitRequestsPerPayload = U<{ $spec::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD }>;
+        type MaxValidatorPqRegistrationRequestsPerPayload =
+            U<{ $spec::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        type MaxBuilderPqRegistrationRequestsPerPayload =
+            U<{ $spec::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
     };
 }
 
