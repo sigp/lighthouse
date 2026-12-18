@@ -16,8 +16,9 @@ use std::sync::Arc;
 use types::{
     Address, BeaconBlock, BeaconState, Checkpoint, Epoch, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests, ExecutionRequestsGloas,
-    Hash256, PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadBid, Slot,
-    Spec, WithdrawalRequest, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    ExecutionRequestsRef, Hash256, PayloadAttestationData, PayloadAttestationMessage,
+    SignedExecutionPayloadBid, Slot, Spec, WithdrawalRequest,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 type E = Spec;
@@ -290,7 +291,10 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
         .make_block_with_envelope(parent_state, child_slot)
         .await;
     let body = block_contents.0.message().body();
-    assert_eq!(body.parent_execution_requests().unwrap(), &requests);
+    assert_eq!(
+        body.parent_execution_requests().unwrap(),
+        ExecutionRequestsRef::Gloas(&requests)
+    );
     let included_exits: Vec<_> = body
         .voluntary_exits()
         .iter()

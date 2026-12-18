@@ -914,7 +914,8 @@ impl HttpJsonRpc {
             ),
             new_payload_request_gloas.versioned_hashes,
             new_payload_request_gloas.parent_beacon_block_root,
-            types::ExecutionRequestsRef::Gloas(new_payload_request_gloas.execution_requests)
+            new_payload_request_gloas
+                .execution_requests
                 .get_execution_requests_list(),
         ]);
 
@@ -1090,8 +1091,8 @@ impl HttpJsonRpc {
                         ENGINE_GET_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
                     )
                     .await?;
-                JsonGetPayloadResponse::Gloas(response)
-                    .try_into()
+                response
+                    .into_get_payload_response(fork_name)
                     .map_err(Error::BadResponse)
             }
             _ => Err(Error::UnsupportedForkVariant(format!(
