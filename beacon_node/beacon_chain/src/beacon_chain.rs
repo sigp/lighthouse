@@ -7013,23 +7013,39 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None
             };
 
-            let target_gas_limit = if prepare_slot_fork.gloas_enabled() {
-                let preferred_gas_limit = self
+            let proposer_preferences = if prepare_slot_fork.gloas_enabled() {
+                let preferences = self
                     .gossip_verified_proposer_preferences_cache
-                    .get_preferences(&prepare_slot, proposer_shuffling_decision_root)
-                    .map(|preferences| preferences.message.target_gas_limit);
-                if preferred_gas_limit.is_none() {
+                    .get_preferences(&prepare_slot, proposer_shuffling_decision_root);
+                if preferences.is_none() {
                     debug!(
                         %proposer,
-                        "No proposer preferences, using the default gas limit"
+                        "No proposer preferences, using preparation data and the default gas limit"
                     );
                 }
-                Some(preferred_gas_limit.unwrap_or_else(|| {
-                    self.spec
-                        .default_gas_limit(prepare_slot.epoch(T::EthSpec::slots_per_epoch()))
-                }))
+                preferences
             } else {
                 None
+            };
+
+            let target_gas_limit = if prepare_slot_fork.gloas_enabled() {
+                Some(
+                    proposer_preferences
+                        .as_ref()
+                        .map(|preferences| preferences.message.target_gas_limit)
+                        .unwrap_or_else(|| {
+                            self.spec.default_gas_limit(
+                                prepare_slot.epoch(T::EthSpec::slots_per_epoch()),
+                            )
+                        }),
+                )
+            } else {
+                None
+            };
+
+            let fee_recipient = match proposer_preferences {
+                Some(preferences) => preferences.message.fee_recipient,
+                None => execution_layer.get_suggested_fee_recipient(proposer).await,
             };
 
             let payload_attributes = PayloadAttributes::new(
@@ -7038,7 +7054,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .ok_or(Error::InvalidSlot(prepare_slot))?
                     .as_secs(),
                 pre_payload_attributes.prev_randao,
-                execution_layer.get_suggested_fee_recipient(proposer).await,
+                fee_recipient,
                 withdrawals.map(Into::into),
                 parent_beacon_block_root,
                 slot_number,
