@@ -52,6 +52,8 @@ pub mod api_types;
 mod gossip_cache;
 pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
+#[cfg(test)]
+mod tests;
 pub mod utils;
 
 /// The number of peers we target per subnet for discovery queries.
@@ -176,6 +178,7 @@ pub struct Network<E: EthSpec> {
     /// The interval for updating gossipsub scores
     update_gossipsub_scores: tokio::time::Interval,
     gossip_cache: GossipCache,
+    attester_slashings_disabled: Box<dyn Fn() -> bool + Send + Sync>,
     partial_column_header_tracker: PartialColumnHeaderTracker,
     /// This node's PeerId.
     pub local_peer_id: PeerId,
@@ -527,6 +530,7 @@ impl<E: EthSpec> Network<E> {
             score_settings,
             update_gossipsub_scores,
             gossip_cache,
+            attester_slashings_disabled: ctx.attester_slashings_disabled,
             partial_column_header_tracker: PartialColumnHeaderTracker::new(),
             local_peer_id,
         };
@@ -1485,6 +1489,12 @@ impl<E: EthSpec> Network<E> {
                     // Try to send the cached messages for this topic
                     if let Some(msgs) = self.gossip_cache.retrieve(&topic) {
                         for data in msgs {
+                            // The store can reach Gloas while these messages are waiting for peers.
+                            if topic.kind() == &GossipKind::AttesterSlashing
+                                && (self.attester_slashings_disabled)()
+                            {
+                                break;
+                            }
                             let topic_str: &str = topic.kind().as_ref();
                             match self
                                 .swarm

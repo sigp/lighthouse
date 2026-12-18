@@ -306,11 +306,15 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         ));
 
         // construct the libp2p service context
+        let retry_chain = beacon_chain.clone();
         let service_context = Context {
             config: config.clone(),
             enr_fork_id,
             fork_context: fork_context.clone(),
             chain_spec: beacon_chain.spec.clone(),
+            attester_slashings_disabled: Box::new(move || {
+                retry_chain.attester_slashings_disabled()
+            }),
             libp2p_registry,
         };
 
