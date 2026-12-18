@@ -1,4 +1,5 @@
 use crate::custody_context::NodeCustodyType;
+use sensitive_url::SensitiveUrl;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
@@ -60,6 +61,9 @@ pub struct ChainConfig {
     /// Post-Gloas: timeout of a bid request to a builder, also sent to the builder as
     /// `X-Timeout-Ms`. Bid streams do not use it.
     pub builder_bid_timeout: Duration,
+    /// With `builder_bid_streaming`, the builders that streams are opened to, matched by host and port.
+    /// `None` opens streams to every builder.
+    pub builder_bid_stream_urls: Option<Vec<SensitiveUrl>>,
     /// When set to `true`, forget any valid/invalid/optimistic statuses in fork choice during start
     /// up.
     pub always_reset_payload_statuses: bool,
@@ -166,6 +170,7 @@ impl Default for ChainConfig {
             builder_bid_timeout: Duration::from_millis(
                 builder_client::builder_http_client::DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS,
             ),
+            builder_bid_stream_urls: None,
             always_reset_payload_statuses: false,
             paranoid_block_proposal: false,
             checkpoint_sync_url_timeout: 60,

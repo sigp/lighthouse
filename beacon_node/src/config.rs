@@ -842,6 +842,24 @@ pub fn get_config<E: EthSpec>(
         }
         client_config.chain.builder_bid_timeout = timeout;
     }
+    client_config.chain.builder_bid_stream_urls = cli_args
+        .get_many::<String>("builder-bid-stream-urls")
+        .map(|urls| {
+            urls.map(|url| {
+                let url = SensitiveUrl::parse(url)
+                    .map_err(|e| format!("Invalid --builder-bid-stream-urls URL: {e:?}"))?;
+                // These schemes always have a host and a default port, and their hosts are
+                // normalised the same way as the builder URLs they are matched against.
+                if !matches!(url.expose_full().scheme(), "http" | "https" | "ws" | "wss") {
+                    return Err(format!(
+                        "Invalid --builder-bid-stream-urls URL: {url} is not http, https, ws or wss"
+                    ));
+                }
+                Ok(url)
+            })
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     let builder_fallback_ban_slots: u64 =
         clap_utils::parse_required(cli_args, "builder-fallback-ban-slots")?;
     if builder_fallback_ban_slots < E::slots_per_epoch() {

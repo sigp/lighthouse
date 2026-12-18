@@ -6,8 +6,10 @@
 //! SignedExecutionPayloadBid]`. A later message supersedes earlier ones.
 //!
 //! [`BidStreams`] stores the `builder_preferences` entries the validator client submits for its
-//! upcoming proposals. Once the beacon node knows the parent it will build on, it opens a stream
-//! per entry, connecting `STREAM_LEAD` before the auction end.
+//! upcoming proposals, for every builder or, when limited with [`BidStreams::only_for`], for the
+//! listed builders only; bids from other builders are requested over HTTP. Once the beacon node
+//! knows the parent it will build on, it opens a stream per entry, connecting `STREAM_LEAD`
+//! before the auction end.
 //!
 //! The auction end is when block production is expected to take the bids: the start of the
 //! proposal slot, when the validator client asks for the block. `Date-Milliseconds` and
@@ -43,7 +45,7 @@ use sensitive_url::SensitiveUrl;
 use slot_clock::SlotClock;
 use ssz::Encode;
 use ssz::SszDecoderBuilder;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -199,6 +201,31 @@ impl StreamHandle {
     }
 }
 
+/// A builder that bid streams are limited to, matched against an entry's URL by host and port,
+/// the scheme's default port when none is given. Path, query and credentials are ignored, so the
+/// URL given need not carry secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BidStreamBuilder {
+    host: String,
+    port: u16,
+}
+
+impl BidStreamBuilder {
+    /// The builder at `url`'s host and port, or an error if `url` has no host, or no port and a
+    /// scheme without a default port.
+    pub fn from_url(url: &SensitiveUrl) -> Result<Self, String> {
+        Self::from_parsed(url).ok_or_else(|| format!("builder URL has no host or port: {url}"))
+    }
+
+    fn from_parsed(url: &SensitiveUrl) -> Option<Self> {
+        let url = url.expose_full();
+        Some(Self {
+            host: url.host_str()?.to_string(),
+            port: url.port_or_known_default()?,
+        })
+    }
+}
+
 /// Stored `builder_preferences` entries and the bid streams opened from them.
 ///
 /// Lock ordering: `streams` before `preferences`, and `streams` before a stream's mailbox.
@@ -208,6 +235,8 @@ pub struct BidStreams<E: EthSpec> {
     tls_config: Arc<rustls::ClientConfig>,
     /// `MAX_BYTES_PER_STREAM`, lowered only by tests.
     max_bytes_per_stream: usize,
+    /// The builders that streams are opened to; `None` for every builder.
+    builders: Option<HashSet<BidStreamBuilder>>,
     preferences: Mutex<StoredPreferences>,
     streams: Mutex<HashMap<EntryKey, StreamHandle>>,
     _phantom: PhantomData<E>,
@@ -223,15 +252,35 @@ impl<E: EthSpec> BidStreams<E> {
             user_agent,
             tls_config,
             max_bytes_per_stream: MAX_BYTES_PER_STREAM,
+            builders: None,
             preferences: Mutex::new(BTreeMap::new()),
             streams: Mutex::new(HashMap::new()),
             _phantom: PhantomData,
         })
     }
 
+    /// Open streams only to `builders`, instead of to every builder.
+    pub fn only_for(mut self, builders: impl IntoIterator<Item = BidStreamBuilder>) -> Self {
+        self.builders = Some(builders.into_iter().collect());
+        self
+    }
+
+    /// Whether streams are opened to the builder at `url`.
+    pub(crate) fn streams_to(&self, url: &BuilderUrl) -> bool {
+        let Some(builders) = &self.builders else {
+            return true;
+        };
+        url.to_sensitive_url()
+            .ok()
+            .as_ref()
+            .and_then(BidStreamBuilder::from_parsed)
+            .is_some_and(|builder| builders.contains(&builder))
+    }
+
     /// Store `builder_preferences` entries for proposals in `current_slot..=max_slot`, keyed by
-    /// (proposal slot, proposer, url). A later entry for a key replaces the earlier one. Entries
-    /// for past slots are pruned. Returns the number of entries stored.
+    /// (proposal slot, proposer, url), skipping builders that streams are not opened to. A later
+    /// entry for a key replaces the earlier one. Entries for past slots are pruned. Returns the
+    /// number of entries stored.
     pub fn store_preferences(
         &self,
         entries: &[BuilderPreferenceEntry],
@@ -247,9 +296,14 @@ impl<E: EthSpec> BidStreams<E> {
             .sum();
         let mut stored = 0;
         let mut over_proposal_limit = 0;
+        let mut without_stream = 0;
         for entry in entries {
             let slot = entry.auth.message.slot;
             if slot < current_slot || slot > max_slot {
+                continue;
+            }
+            if !self.streams_to(&entry.url) {
+                without_stream += 1;
                 continue;
             }
             let proposal = preferences
@@ -278,8 +332,10 @@ impl<E: EthSpec> BidStreams<E> {
                 stored,
                 received = entries.len(),
                 over_proposal_limit,
+                without_stream,
                 %current_slot,
-                "Ignored builder preferences outside the stored slot range or above the limits"
+                "Ignored builder preferences outside the stored slot range, above the limits, or for \
+                 builders without bid streams"
             );
         }
         stored

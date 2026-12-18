@@ -36,7 +36,7 @@ pub static BUILDER_BID_STREAM_FALLBACKS: LazyLock<Result<IntCounterVec>> = LazyL
     try_create_int_counter_vec(
         "beacon_builder_bid_stream_fallbacks_total",
         "Count of builder entries without a usable stream bid at block production while bid \
-         streams are enabled, by reason",
+         streams are enabled for them, by reason",
         &["reason"],
     )
 });

@@ -336,6 +336,20 @@ async fn case_with_byte_limit(
     http_requests: usize,
     max_bytes_per_stream: usize,
 ) -> Case {
+    case_with(replies, http, http_requests, |mut bid_streams, _| {
+        bid_streams.max_bytes_per_stream = max_bytes_per_stream;
+        bid_streams
+    })
+    .await
+}
+
+/// A case whose `BidStreams` is changed by `configure`, given the builder's URL.
+async fn case_with(
+    replies: Vec<Reply>,
+    http: Http,
+    http_requests: usize,
+    configure: impl FnOnce(BidStreams<E>, &str) -> BidStreams<E>,
+) -> Case {
     let runtime = TestRuntime::default();
     let ctx = context(parent_a());
     let mut http_server = match http {
@@ -358,10 +372,10 @@ async fn case_with_byte_limit(
         .as_ref()
         .map(|server| server.host_with_port().parse().unwrap());
     let builder = mock_builder(replies, upstream).await;
-    let mut bid_streams =
-        BidStreams::new(runtime.task_executor.clone(), "test-user-agent").unwrap();
-    bid_streams.max_bytes_per_stream = max_bytes_per_stream;
-    let bid_streams = Arc::new(bid_streams);
+    let bid_streams = Arc::new(configure(
+        BidStreams::new(runtime.task_executor.clone(), "test-user-agent").unwrap(),
+        &builder.url,
+    ));
     let builders = Builders::new(Arc::new(BuilderHttpClient::new(None, false).unwrap()))
         .with_bid_streams(bid_streams.clone());
     let preference = preference(&builder.url);
@@ -667,6 +681,98 @@ async fn fallback_request_past_the_bid_deadline_is_not_sent() {
         .await;
     assert!(returned.is_empty());
     case.assert_http_requests();
+}
+
+fn stream_builder(url: &str) -> BidStreamBuilder {
+    BidStreamBuilder::from_url(&SensitiveUrl::parse(url).unwrap()).unwrap()
+}
+
+/// Limited to a list, streams open only to the listed builders. Another builder's bid is requested
+/// over HTTP without counting a fallback.
+#[tokio::test]
+async fn streams_open_only_to_listed_builders() {
+    // The builder's host and port are listed, with another scheme, path and credentials.
+    let case = case_with(
+        vec![Reply::Accept(vec![bid(STREAM_VALUE)])],
+        Http::Unreachable,
+        0,
+        |bid_streams, url| {
+            let listed = url.replacen("http://", "ws://user:secret@", 1) + "/relay";
+            bid_streams.only_for([stream_builder(&listed)])
+        },
+    )
+    .await;
+    assert_eq!(case.open(slot_start_soon()), 1);
+    case.wait_for_state(StreamStatus::Connected, Some(STREAM_VALUE))
+        .await;
+    assert_eq!(case.produce(&[STREAM_VALUE]).await.0, vec![STREAM_VALUE]);
+
+    // Another port on the same host is not listed.
+    let case = case_with(
+        vec![Reply::Accept(vec![bid(STREAM_VALUE)])],
+        Http::Bid(HTTP_VALUE),
+        1,
+        |bid_streams, url| {
+            let port = SensitiveUrl::parse(url)
+                .unwrap()
+                .expose_full()
+                .port()
+                .unwrap();
+            let other = url.replace(&format!(":{port}"), &format!(":{}", port.wrapping_add(1)));
+            bid_streams.only_for([stream_builder(&other)])
+        },
+    )
+    .await;
+    assert_eq!(case.open(slot_start_soon()), 0);
+    assert!(case.bid_streams.preferences.lock().is_empty());
+    let fallbacks = || {
+        [
+            StreamFallback::NoStream,
+            StreamFallback::AuthMismatch,
+            StreamFallback::ContextMismatch,
+            StreamFallback::NotConnected,
+            StreamFallback::NoBid,
+            StreamFallback::InvalidBid,
+        ]
+        .into_iter()
+        .map(|fallback| {
+            metrics::get_int_counter(
+                &crate::metrics::BUILDER_BID_STREAM_FALLBACKS,
+                &[fallback.as_str()],
+            )
+            .map_or(0, |counter| counter.get())
+        })
+        .sum::<u64>()
+    };
+    let fallbacks_before = fallbacks();
+    assert_eq!(case.produce(&[HTTP_VALUE]).await.0, vec![HTTP_VALUE]);
+    assert_eq!(fallbacks(), fallbacks_before);
+    assert_eq!(case.connections(), 0);
+    case.assert_http_requests();
+}
+
+#[test]
+fn stream_builders_match_by_host_and_port() {
+    assert_eq!(
+        stream_builder("https://relay.example"),
+        stream_builder("wss://user:pass@relay.example:443/path?query")
+    );
+    assert_eq!(
+        stream_builder("http://RELAY.example:80"),
+        stream_builder("http://relay.example")
+    );
+    assert_ne!(
+        stream_builder("http://relay.example"),
+        stream_builder("https://relay.example")
+    );
+    assert_ne!(
+        stream_builder("https://relay.example"),
+        stream_builder("https://other.example")
+    );
+    assert!(BidStreamBuilder::from_url(&SensitiveUrl::parse("unix:/run/relay").unwrap()).is_err());
+    assert!(
+        BidStreamBuilder::from_url(&SensitiveUrl::parse("tcp://relay.example").unwrap()).is_err()
+    );
 }
 
 /// A stream that never connected falls back to HTTP: refused, answered with 2xx, still retrying,

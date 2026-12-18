@@ -13,6 +13,7 @@ use lighthouse_network::PeerId;
 use network_utils::unused_port::{
     unused_tcp4_port, unused_tcp6_port, unused_udp4_port, unused_udp6_port,
 };
+use sensitive_url::SensitiveUrl;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -363,6 +364,78 @@ fn builder_bid_timeout_at_deadline() {
 fn builder_bid_timeout_above_deadline() {
     CommandLineTest::new()
         .flag("builder-bid-timeout", Some("2001"))
+        .run_with_zero_port();
+}
+
+#[test]
+fn builder_bid_stream_urls_default() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .run_with_zero_port()
+        .with_config(|config| assert_eq!(config.chain.builder_bid_stream_urls, None));
+}
+
+#[test]
+fn builder_bid_stream_urls_flag() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .flag(
+            "builder-bid-stream-urls",
+            Some("https://a.example,http://b.example:18550"),
+        )
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.builder_bid_stream_urls,
+                Some(vec![
+                    SensitiveUrl::parse("https://a.example").unwrap(),
+                    SensitiveUrl::parse("http://b.example:18550").unwrap(),
+                ])
+            )
+        });
+}
+
+#[test]
+#[should_panic]
+fn builder_bid_stream_urls_requires_streaming() {
+    CommandLineTest::new()
+        .flag("builder-bid-stream-urls", Some("https://a.example"))
+        .run_with_zero_port();
+}
+
+#[test]
+#[should_panic]
+fn builder_bid_stream_urls_rejects_invalid_url() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .flag("builder-bid-stream-urls", Some("not a url"))
+        .run_with_zero_port();
+}
+
+#[test]
+#[should_panic]
+fn builder_bid_stream_urls_rejects_unix_url() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .flag("builder-bid-stream-urls", Some("unix:/run/relay"))
+        .run_with_zero_port();
+}
+
+#[test]
+#[should_panic]
+fn builder_bid_stream_urls_rejects_tcp_url() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .flag("builder-bid-stream-urls", Some("tcp://relay.example"))
+        .run_with_zero_port();
+}
+
+#[test]
+#[should_panic]
+fn builder_bid_stream_urls_rejects_unsupported_scheme() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .flag("builder-bid-stream-urls", Some("foo://Relay.Example:443"))
         .run_with_zero_port();
 }
 

@@ -191,10 +191,15 @@ impl<E: EthSpec> Builders<E> {
         // Block production either uses the stream bids or requests over HTTP, so the streams
         // have nothing left to do: taking the bids closes them.
         let stream_bids: Vec<_> = match self.bid_streams.as_deref() {
+            // A builder not listed for bid streams is requested over HTTP by configuration, so it
+            // gets no stream bid and records no fallback.
             Some(bid_streams) => bid_streams
                 .take_bids(ctx, targets.iter().map(|(_, entry)| *entry))
                 .into_iter()
-                .map(Some)
+                .zip(&targets)
+                .map(|(stream_bid, (_, entry))| {
+                    bid_streams.streams_to(&entry.url).then_some(stream_bid)
+                })
                 .collect(),
             None => targets.iter().map(|_| None).collect(),
         };
@@ -211,7 +216,8 @@ impl<E: EthSpec> Builders<E> {
     }
 
     /// One entry's bid: its stream bid or a request, as described in [`crate::bid_streams`].
-    /// `stream_bid` is `None` without bid streams.
+    /// `stream_bid` is `None` without bid streams, or for a builder that bid streams are not
+    /// opened to.
     async fn bid_for_entry<F, Fut, Err>(
         &self,
         ctx: &BidRequestContext,

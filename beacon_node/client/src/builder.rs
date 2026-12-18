@@ -19,7 +19,7 @@ use beacon_chain::{
 use beacon_chain::{Kzg, LightClientProducerEvent};
 use beacon_processor::{BeaconProcessor, BeaconProcessorChannels};
 use beacon_processor::{BeaconProcessorConfig, BeaconProcessorQueueLengths};
-use builder_client::{BidStreams, BuilderHttpClient, Builders};
+use builder_client::{BidStreamBuilder, BidStreams, BuilderHttpClient, Builders};
 use environment::RuntimeContext;
 use eth2::{
     BeaconNodeHttpClient, Error as ApiError, Timeouts,
@@ -230,11 +230,21 @@ where
             let mut builders =
                 Builders::new(Arc::new(client)).with_bid_timeout(config.chain.builder_bid_timeout);
             if config.chain.builder_bid_streaming {
-                builders = builders.with_bid_streams(Arc::new(BidStreams::new(
-                    context.executor.clone(),
-                    &user_agent,
-                )?));
-                info!("Builder bid streams enabled");
+                let mut bid_streams = BidStreams::new(context.executor.clone(), &user_agent)?;
+                if let Some(urls) = &config.chain.builder_bid_stream_urls {
+                    bid_streams = bid_streams.only_for(
+                        urls.iter()
+                            .map(BidStreamBuilder::from_url)
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                    info!(
+                        builders = urls.len(),
+                        "Builder bid streams enabled for listed builders"
+                    );
+                } else {
+                    info!("Builder bid streams enabled");
+                }
+                builders = builders.with_bid_streams(Arc::new(bid_streams));
             }
             Some(Arc::new(builders))
         } else {

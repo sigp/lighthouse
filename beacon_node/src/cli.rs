@@ -1550,6 +1550,21 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("builder-bid-stream-urls")
+                .long("builder-bid-stream-urls")
+                .value_name("URLS")
+                .help("With --builder-bid-streaming, stream bids only from the builders at these \
+                       comma-separated URLs, matched by host and port (the scheme's default port when \
+                       none is given). Each URL must be http, https, ws or wss. Bids from other \
+                       builders are requested over HTTP. Without this flag, bids are streamed from \
+                       every builder.")
+                .action(ArgAction::Set)
+                .value_delimiter(',')
+                .requires("builder-bid-streaming")
+                .hide(true)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("builder-user-agent")
                 .long("builder-user-agent")
                 .value_name("STRING")
