@@ -2892,8 +2892,13 @@ async fn import_misc_gossip_ops() {
 
     assert_eq!(
         rig.chain.op_pool.num_attester_slashings(),
-        initial_attester_slashings + 1,
-        "op pool should have one more attester slashing"
+        initial_attester_slashings
+            + usize::from(
+                !rig.chain
+                    .config
+                    .attester_slashings_disabled(rig.chain.epoch().unwrap(), &rig.chain.spec)
+            ),
+        "only eligible attester slashings should enter the pool"
     );
 
     /*

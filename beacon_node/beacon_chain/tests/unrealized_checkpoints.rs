@@ -174,6 +174,12 @@ where
     let harness: BeaconChainHarness<EphemeralHarnessType<E>> =
         BeaconChainHarness::builder(E::default())
             .spec(Arc::new(spec))
+            // This regression fixture uses a single block to slash more than a third of the stake.
+            .chain_config(beacon_chain::ChainConfig {
+                allow_attester_slashings: true,
+                verify_envelope_payload_hash_on_cl: false,
+                ..Default::default()
+            })
             .deterministic_keypairs(validator_count)
             .fresh_ephemeral_store()
             .mock_execution_layer()

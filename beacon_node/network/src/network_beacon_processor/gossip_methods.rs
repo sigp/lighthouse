@@ -2277,6 +2277,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 );
                 (MessageAcceptance::Ignore, None)
             }
+            Err(BeaconChainError::AttesterSlashingsDisabled) => (MessageAcceptance::Ignore, None),
             Err(e) => {
                 debug!(
                     %peer_id,
