@@ -836,6 +836,17 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             ));
         }
 
+        if let Some(envelope) = self
+            .chain
+            .pending_payload_cache
+            .get_executed_payload_envelope(&block_root)
+        {
+            return Ok(LookupRequestResult::NoRequestNeeded(
+                "envelope executed, awaiting data",
+                envelope,
+            ));
+        }
+
         let payload_envelopes_by_root_per_peer =
             ActiveRequestsPerPeer::new(&self.payload_envelopes_by_root_requests);
         let Some(peer_id) = lookup_peers
