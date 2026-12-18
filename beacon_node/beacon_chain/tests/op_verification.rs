@@ -12,6 +12,7 @@ use beacon_chain::{
 };
 use bls::Keypair;
 use fork_choice::ForkChoiceStore;
+use state_processing::VerifyOperation;
 use state_processing::per_block_processing::errors::{
     AttesterSlashingInvalid, BlockOperationError, ExitInvalid, ProposerSlashingInvalid,
 };
@@ -579,6 +580,34 @@ async fn eip_8560_ignores_standalone_slashings() {
         }
         assert!(equivocating_indices(&harness).is_empty());
     }
+}
+
+#[tokio::test]
+async fn eip_8560_block_import_gossip_and_production() {
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let unrestricted = slashing_harness(spec.clone(), true);
+    let enforcing = slashing_harness(spec, false);
+    unrestricted.add_attester_slashing(vec![0]).unwrap();
+    let (contents, _, _) = unrestricted
+        .make_block_with_envelope(
+            unrestricted.get_current_state(),
+            unrestricted.get_current_slot(),
+        )
+        .await;
+    assert_eq!(contents.0.message().body().attester_slashings_len(), 1);
+
+    // Even evidence retained from before activation cannot enter a proposal.
+    let retained = enforcing
+        .make_attester_slashing(vec![0])
+        .validate(&enforcing.get_current_state(), &enforcing.spec)
+        .unwrap();
+    enforcing.chain.op_pool.insert_attester_slashing(retained);
+    enforcing.add_proposer_slashing(2).unwrap();
+    let ((block, _), _, _) = enforcing
+        .make_block_with_envelope(enforcing.get_current_state(), enforcing.get_current_slot())
+        .await;
+    assert_eq!(block.message().body().attester_slashings_len(), 0);
+    assert_eq!(block.message().body().proposer_slashings().len(), 1);
 }
 
 #[tokio::test]
