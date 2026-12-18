@@ -1,6 +1,7 @@
-use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
+use beacon_node_fallback::{ApiTopic, BeaconNodeFallback, Errors};
 use bls::PublicKeyBytes;
 use parking_lot::RwLock;
+use reqwest::StatusCode;
 use slot_clock::SlotClock;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -26,6 +27,18 @@ const EPOCHS_PER_VALIDATOR_REGISTRATION_SUBMISSION: u64 = 1;
 
 fn should_publish_validator_registrations<E: EthSpec>(slot: Slot, spec: &ChainSpec) -> bool {
     !spec.fork_name_at_slot::<E>(slot).gloas_enabled()
+}
+
+/// Returns `true` if every failed beacon node answered with `410 Gone`.
+///
+/// From Gloas a beacon node may retire `prepare_beacon_proposer` this way, so it is expected
+/// rather than an error. Other beacon nodes may still use the preparations (e.g. for custody).
+fn all_failures_gone(errors: &Errors<eth2::Error>) -> bool {
+    !errors.0.is_empty()
+        && errors
+            .0
+            .iter()
+            .all(|(_, e)| e.request_failure().and_then(|e| e.status()) == Some(StatusCode::GONE))
 }
 
 /// Builds an `PreparationService`.
@@ -347,6 +360,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> PreparationService<S, 
                 count = preparation_data_len,
                 "Published proposer preparation"
             ),
+            Err(e) if all_failures_gone(&e) => debug!(
+                error = %e,
+                "Beacon node no longer accepts proposer preparations"
+            ),
             Err(e) => error!(
                 error = %e,
                 "Unable to publish proposer preparation to all beacon nodes"
@@ -501,6 +518,36 @@ mod tests {
             first_gloas_slot,
             &spec
         ));
+    }
+
+    #[test]
+    fn gone_from_every_failed_node_is_expected() {
+        use beacon_node_fallback::Error;
+
+        let failure = |status| Error::RequestFailed(eth2::Error::StatusCode(status));
+        let errors = |statuses: &[StatusCode]| {
+            Errors(
+                statuses
+                    .iter()
+                    .map(|status| ("bn".to_string(), failure(*status)))
+                    .collect(),
+            )
+        };
+
+        assert!(all_failures_gone(&errors(&[StatusCode::GONE])));
+        assert!(all_failures_gone(&errors(&[
+            StatusCode::GONE,
+            StatusCode::GONE
+        ])));
+        assert!(!all_failures_gone(&errors(&[
+            StatusCode::GONE,
+            StatusCode::INTERNAL_SERVER_ERROR
+        ])));
+        assert!(!all_failures_gone(&errors(&[])));
+        assert!(!all_failures_gone(&Errors(vec![(
+            "bn".to_string(),
+            Error::CandidateIndexUnknown(0)
+        )])));
     }
 
     #[test]
