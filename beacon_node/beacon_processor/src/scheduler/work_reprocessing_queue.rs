@@ -84,6 +84,11 @@ const MAXIMUM_QUEUED_ENVELOPES: usize = 16;
 /// cannot crowd out the real one.
 const MAXIMUM_QUEUED_ENVELOPES_PER_ROOT: usize = 2;
 
+/// The max number of block roots a builder can have envelopes queued for. This helps prevent a
+/// builder from filling the queue with junk. Queued envelopes time out after one slot, so 2 covers
+/// a builder that wins back-to-back slots.
+const MAXIMUM_QUEUED_ROOTS_PER_BUILDER: usize = 2;
+
 /// How many attestations we keep before new ones get dropped.
 const MAXIMUM_QUEUED_ATTESTATIONS: usize = 16_384;
 
@@ -767,6 +772,24 @@ impl<S: SlotClock> ReprocessQueue<S> {
             // imported, or until the timeout expires.
             InboundEvent::Msg(UnknownBlockForEnvelope(queued_envelope)) => {
                 let block_root = queued_envelope.beacon_block_root;
+
+                let builder_roots = self
+                    .awaiting_envelopes_per_root
+                    .values()
+                    .filter(|(queued, _)| {
+                        queued
+                            .iter()
+                            .any(|queued| queued.builder_index == queued_envelope.builder_index)
+                    })
+                    .count();
+                if builder_roots >= MAXIMUM_QUEUED_ROOTS_PER_BUILDER {
+                    trace!(
+                        ?block_root,
+                        builder_index = queued_envelope.builder_index,
+                        "Builder has too many queued envelopes, dropping"
+                    );
+                    return;
+                }
 
                 if let Some((queued, _)) = self.awaiting_envelopes_per_root.get_mut(&block_root) {
                     if queued.len() >= MAXIMUM_QUEUED_ENVELOPES_PER_ROOT
@@ -2435,6 +2458,71 @@ mod tests {
             ));
         }
         assert!(ready_work_rx.try_recv().is_err());
+    }
+
+    /// One builder can queue envelopes for at most `MAXIMUM_QUEUED_ROOTS_PER_BUILDER` block
+    /// roots, on new roots and on roots other builders already queued. Released roots free up
+    /// space for the builder.
+    #[tokio::test]
+    async fn envelopes_per_builder_limited_across_roots() {
+        create_test_tracing_subscriber();
+
+        let config = BeaconProcessorConfig::default();
+        let (ready_work_tx, _ready_work_rx) =
+            mpsc::channel::<ReadyWork>(config.max_scheduled_work_queue_len);
+        let (_, reprocess_work_rx) =
+            mpsc::channel::<ReprocessQueueMessage>(config.max_scheduled_work_queue_len);
+        let slot_clock = Arc::new(testing_slot_clock(12));
+        let mut queue = ReprocessQueue::new(ready_work_tx, reprocess_work_rx, slot_clock);
+
+        tokio::time::pause();
+
+        let attacker = 7;
+        let mut queue_envelope = |block_root: Hash256, builder_index: u64| {
+            queue.handle_message(InboundEvent::Msg(
+                ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                    beacon_block_slot: Slot::new(1),
+                    beacon_block_root: block_root,
+                    builder_index,
+                    process_fn: Box::pin(async {}),
+                }),
+            ));
+        };
+
+        let other_root = Hash256::repeat_byte(0xee);
+        queue_envelope(other_root, 0);
+        for i in 0..MAXIMUM_QUEUED_ENVELOPES as u8 {
+            queue_envelope(Hash256::repeat_byte(i), attacker);
+        }
+        queue_envelope(other_root, attacker);
+
+        let attacker_roots = |queue: &ReprocessQueue<_>| {
+            queue
+                .awaiting_envelopes_per_root
+                .values()
+                .filter(|(queued, _)| queued.iter().any(|q| q.builder_index == attacker))
+                .count()
+        };
+        assert_eq!(attacker_roots(&queue), MAXIMUM_QUEUED_ROOTS_PER_BUILDER);
+        assert_eq!(
+            queue.awaiting_envelopes_per_root.len(),
+            1 + MAXIMUM_QUEUED_ROOTS_PER_BUILDER
+        );
+        assert_eq!(queue.awaiting_envelopes_per_root[&other_root].0.len(), 1);
+
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: Hash256::repeat_byte(0),
+        }));
+        queue.handle_message(InboundEvent::Msg(
+            ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                beacon_block_slot: Slot::new(1),
+                beacon_block_root: other_root,
+                builder_index: attacker,
+                process_fn: Box::pin(async {}),
+            }),
+        ));
+        assert_eq!(attacker_roots(&queue), MAXIMUM_QUEUED_ROOTS_PER_BUILDER);
+        assert_eq!(queue.awaiting_envelopes_per_root[&other_root].0.len(), 2);
     }
 
     /// Tests that a queued gossip data column is released when its block is imported.
