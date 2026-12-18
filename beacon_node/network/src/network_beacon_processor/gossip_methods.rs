@@ -4569,6 +4569,19 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         "Failed to add payload attestation to pool"
                     );
                 }
+
+                // The PTC saw the payload but we have not: fetch it before we build on this block.
+                let data = &payload_attestation_message.data;
+                if data.payload_present
+                    && !self
+                        .chain
+                        .envelope_is_known_to_fork_choice(&data.beacon_block_root)
+                {
+                    self.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+                        peer_id,
+                        data.beacon_block_root,
+                    ));
+                }
             }
             Err(error) => {
                 self.handle_payload_attestation_verification_failure(
