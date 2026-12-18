@@ -1534,6 +1534,118 @@ async fn prepare_payload_falls_back_to_scheduled_gas_limit_over_registered() {
     .await;
 }
 
+#[tokio::test]
+async fn prepare_payload_preferred_fee_recipient_wins() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, Arc::new(spec.clone()));
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+
+    let prepare_slot = Slot::new(1);
+    let current_slot = prepare_slot - 1;
+    let proposer_index = harness
+        .get_current_state()
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap() as u64;
+
+    let registered_fee_recipient = Address::repeat_byte(44);
+    let preferred_fee_recipient = Address::repeat_byte(43);
+    let el = harness.chain.execution_layer.as_ref().unwrap();
+    el.update_proposer_preparation(
+        prepare_slot.epoch(E::slots_per_epoch()),
+        [(
+            &ProposerPreparationData {
+                validator_index: proposer_index,
+                fee_recipient: registered_fee_recipient,
+            },
+            &None,
+        )],
+    )
+    .await;
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index,
+        preferred_fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+    harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap();
+
+    let attributes = el
+        .payload_attributes(
+            prepare_slot,
+            harness.head_block_root(),
+            PayloadStatus::Empty,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attributes.suggested_fee_recipient(),
+        preferred_fee_recipient
+    );
+}
+
+#[tokio::test]
+async fn self_built_payload_uses_preferred_fee_recipient() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, Arc::new(spec.clone()));
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+
+    let proposal_slot = Slot::new(1);
+    let state = harness.get_current_state();
+    let proposer_index = state
+        .get_beacon_proposer_index(proposal_slot, &spec)
+        .unwrap() as u64;
+
+    let preferred_fee_recipient = Address::repeat_byte(43);
+    harness
+        .chain
+        .execution_layer
+        .as_ref()
+        .unwrap()
+        .update_proposer_preparation(
+            proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: proposer_index,
+                    fee_recipient: Address::repeat_byte(44),
+                },
+                &None,
+            )],
+        )
+        .await;
+    insert_proposer_preferences(
+        &harness,
+        proposal_slot,
+        proposer_index,
+        preferred_fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    harness.set_current_slot(proposal_slot);
+    let (_, envelope, _) = harness.make_block_with_envelope(state, proposal_slot).await;
+    let envelope = envelope.expect("Gloas block should have an envelope");
+    assert_eq!(
+        envelope.message.payload.fee_recipient,
+        preferred_fee_recipient
+    );
+}
+
 fn insert_proposer_preferences(
     harness: &TestHarness,
     proposal_slot: Slot,
