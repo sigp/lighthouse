@@ -3,7 +3,7 @@
 #![cfg(not(debug_assertions))]
 
 use beacon_chain::{
-    BeaconChainError, ChainConfig,
+    BeaconChainError, BlockError, ChainConfig, ChainSegmentResult, NotifyExecutionLayer,
     observed_operations::ObservationOutcome,
     test_utils::{
         AttestationStrategy, BeaconChainHarness, BlockStrategy, DiskHarnessType,
@@ -596,6 +596,34 @@ async fn eip_8560_block_import_gossip_and_production() {
         .await;
     assert_eq!(contents.0.message().body().attester_slashings_len(), 1);
 
+    assert!(matches!(
+        enforcing
+            .chain
+            .verify_block_for_gossip(contents.0.clone())
+            .await
+            .unwrap_err()
+            .into_block_error(),
+        BlockError::AttesterSlashingsDisabled
+    ));
+    assert!(matches!(
+        enforcing.process_block_result(contents.clone()).await,
+        Err(BlockError::AttesterSlashingsDisabled)
+    ));
+    let range_block = enforcing
+        .build_range_sync_block_from_blobs(contents.0.clone(), contents.1.clone())
+        .unwrap();
+    assert!(matches!(
+        enforcing
+            .chain
+            .process_chain_segment(vec![range_block], NotifyExecutionLayer::Yes)
+            .await,
+        ChainSegmentResult::Failed {
+            error: BlockError::AttesterSlashingsDisabled,
+            ..
+        }
+    ));
+    assert!(equivocating_indices(&enforcing).is_empty());
+
     // Even evidence retained from before activation cannot enter a proposal.
     let retained = enforcing
         .make_attester_slashing(vec![0])
@@ -608,6 +636,31 @@ async fn eip_8560_block_import_gossip_and_production() {
         .await;
     assert_eq!(block.message().body().attester_slashings_len(), 0);
     assert_eq!(block.message().body().proposer_slashings().len(), 1);
+
+    // Restart the rejecting node with enforcement disabled. Its saved pool and the
+    // previously rejected block must both be usable under the new policy.
+    enforcing.chain.persist_op_pool().unwrap();
+    let store = enforcing.chain.store.clone();
+    let clock = enforcing.chain.slot_clock.clone();
+    let config = ChainConfig {
+        allow_attester_slashings: true,
+        ..enforcing.chain.config.clone()
+    };
+    drop(enforcing);
+    let resumed = BeaconChainHarness::builder(E::default())
+        .spec(unrestricted.spec.clone())
+        .chain_config(config)
+        .keypairs(KEYPAIRS.to_vec())
+        .resumed_ephemeral_store(store)
+        .testing_slot_clock(clock)
+        .mock_execution_layer()
+        .build();
+    let (_, slashings, _) = resumed
+        .chain
+        .op_pool
+        .get_slashings_and_exits(&resumed.get_current_state(), &resumed.spec);
+    assert_eq!(slashings, vec![resumed.make_attester_slashing(vec![0])]);
+    resumed.process_block_result(contents).await.unwrap();
 }
 
 #[tokio::test]

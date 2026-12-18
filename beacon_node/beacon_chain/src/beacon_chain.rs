@@ -3264,20 +3264,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         filtered_chain_segment.push((block_root, block));
                     }
                 }
-                // The block has a known parent that does not descend from the finalized block.
-                // There is no need to process this block or any children.
-                Err(BlockError::NotFinalizedDescendant { block_parent_root }) => {
+                // Fail the batch for invalid blocks and local errors. Treating these as irrelevant
+                // would report a successful sync after silently truncating the segment.
+                Err(
+                    error @ (BlockError::NotFinalizedDescendant { .. }
+                    | BlockError::AttesterSlashingsDisabled
+                    | BlockError::BeaconChainError(_)),
+                ) => {
                     return Err(Box::new(ChainSegmentResult::Failed {
                         imported_blocks,
-                        error: BlockError::NotFinalizedDescendant { block_parent_root },
-                    }));
-                }
-                // If there was an error whilst determining if the block was invalid, return that
-                // error.
-                Err(BlockError::BeaconChainError(e)) => {
-                    return Err(Box::new(ChainSegmentResult::Failed {
-                        imported_blocks,
-                        error: BlockError::BeaconChainError(e),
+                        error,
                     }));
                 }
                 // If the block was decided to be irrelevant for any other reason, don't include
