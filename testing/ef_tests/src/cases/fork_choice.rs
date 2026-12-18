@@ -688,6 +688,8 @@ impl<E: EthSpec> Tester<E> {
             .chain_config(ChainConfig {
                 archive: true,
                 fast_confirmation: FastConfirmationMode::Enabled,
+                // Upstream fork-choice vectors can import blocks containing attester slashings.
+                allow_attester_slashings: true,
                 ..ChainConfig::default()
             })
             .genesis_state_ephemeral_store(case.anchor_state.clone())

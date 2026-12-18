@@ -7,11 +7,13 @@ use types::Spec;
 #[tokio::test]
 async fn attester_slashing_retries_across_activation() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = NetworkConfig::default();
-    config.network_dir = dir.path().to_owned();
-    config.disable_discovery = true;
-    config.disable_quic_support = true;
-    config.upnp_enabled = false;
+    let mut config = NetworkConfig {
+        network_dir: dir.path().to_owned(),
+        disable_discovery: true,
+        disable_quic_support: true,
+        upnp_enabled: false,
+        ..NetworkConfig::default()
+    };
     config.set_ipv4_listening_address(std::net::Ipv4Addr::LOCALHOST, 0, 0, 0);
     let runtime = TestRuntime::default();
     let spec = Arc::new(Spec::default_spec());
