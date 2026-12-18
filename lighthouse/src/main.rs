@@ -640,7 +640,7 @@ fn run<E: EthSpec>(
             libp2p_discv5_layer
                 .with_filter(
                     EnvFilter::builder()
-                        .with_default_directive(Level::DEBUG.into())
+                        .with_default_directive(Level::INFO.into())
                         .from_env_lossy(),
                 )
                 .boxed(),

@@ -1,8 +1,6 @@
 # Security
 
-Lighthouse takes security seriously. Please see our security policy on GitHub for our PGP key and information on reporting vulnerabilities:
-
-- [GitHub: Security Policy](https://github.com/sigp/lighthouse/blob/stable/SECURITY.md)
+Lighthouse takes security seriously. Lighthouse is part of the [Ethereum Bug Bounty Program](https://ethereum.org/en/bug-bounty/). Please submit vulnerability reports through the [bug submission form](https://bbp-form.ethereum.org/).
 
 ## Past Security Assessments
 
