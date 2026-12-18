@@ -248,6 +248,7 @@ impl<E: EthSpec> From<ReadyWork> for WorkEvent<E> {
                 beacon_block_slot,
                 beacon_block_root,
                 process_fn,
+                ..
             }) => Self {
                 drop_during_sync: false,
                 work: Work::DelayedImportEnvelope {
