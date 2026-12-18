@@ -4,11 +4,12 @@ use educe::Educe;
 use eth2::types::{EventKind, SseExecutionPayloadGossip};
 use parking_lot::{Mutex, RwLock};
 use safe_arith::SafeArith;
+use slot_clock::SlotClock;
 use store::DatabaseBlock;
 use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
-    ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
+    BeaconState, ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
     consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
@@ -34,6 +35,7 @@ pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub canonical_head: &'a CanonicalHead<T>,
     pub store: &'a BeaconStore<T>,
     pub spec: &'a ChainSpec,
+    pub slot_clock: &'a T::SlotClock,
     pub beacon_proposer_cache: &'a Mutex<BeaconProposerCache>,
     pub validator_pubkey_cache: &'a RwLock<ValidatorPubkeyCache<T>>,
     pub builder_onboarding_cache: Option<&'a OnboardBuildersCache>,
@@ -308,6 +310,73 @@ fn verify_payload_withdrawals<E: EthSpec>(
     Ok(())
 }
 
+/// Checks a gossip envelope for an unknown block before it is queued.
+fn verify_unknown_block_envelope<T: BeaconChainTypes>(
+    signed_envelope: &SignedExecutionPayloadEnvelope<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), EnvelopeError> {
+    let block_root = signed_envelope.beacon_block_root();
+    let rejected = |reason| EnvelopeError::UnknownBlockEnvelopeRejected { block_root, reason };
+    let slot = signed_envelope.slot();
+
+    let current_time = ctx
+        .slot_clock
+        .now_duration()
+        .ok_or_else(|| rejected("unable to read slot clock"))?;
+    let disparity = ctx.spec.maximum_gossip_clock_disparity();
+    let (Some(slot_start), Some(slot_end)) = (
+        ctx.slot_clock.start_of(slot),
+        ctx.slot_clock.start_of(slot.saturating_add(1u64)),
+    ) else {
+        return Err(rejected("unable to read slot clock"));
+    };
+    if current_time < slot_start.saturating_sub(disparity)
+        || current_time > slot_end.saturating_add(disparity)
+    {
+        return Err(rejected("not current slot"));
+    }
+
+    let fork = ctx
+        .spec
+        .fork_at_epoch(slot.epoch(T::EthSpec::slots_per_epoch()));
+    let builder_index = signed_envelope.message.builder_index;
+    let head = ctx.canonical_head.cached_head().snapshot;
+    let is_valid = if builder_index == BUILDER_INDEX_SELF_BUILD {
+        let proposer_index = proposer_from_lookahead(&head.beacon_state, slot)
+            .ok_or_else(|| rejected("proposer not in head lookahead"))?;
+        let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
+        let pubkey = pubkeys
+            .get(proposer_index)
+            .ok_or_else(|| rejected("proposer not in head state"))?;
+        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+    } else {
+        let pubkey = head
+            .beacon_state
+            .get_builder(builder_index)
+            .ok()
+            .and_then(|builder| builder.pubkey.decompress().ok())
+            .ok_or_else(|| rejected("builder not in head state"))?;
+        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+    };
+    if !is_valid {
+        return Err(rejected("invalid signature against head state"));
+    }
+    Ok(())
+}
+
+/// The proposer of `slot` from `state`'s proposer lookahead, which covers its current and next
+/// epoch.
+fn proposer_from_lookahead<E: EthSpec>(state: &BeaconState<E>, slot: Slot) -> Option<usize> {
+    let slots_per_epoch = E::slots_per_epoch();
+    let lookahead_start = state.current_epoch().start_slot(slots_per_epoch);
+    let index = slot.as_u64().checked_sub(lookahead_start.as_u64())?;
+    state
+        .proposer_lookahead()
+        .ok()?
+        .get(index as usize)
+        .map(|proposer| *proposer as usize)
+}
+
 /// A wrapper around a `SignedExecutionPayloadEnvelope` that indicates it has been approved for re-gossiping on
 /// the p2p network.
 #[derive(Educe)]
@@ -339,6 +408,10 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         // Presently these two cases are conflated.
         let fork_choice_read_lock = ctx.canonical_head.fork_choice_read_lock();
         let Some(proto_block) = fork_choice_read_lock.get_block(&beacon_block_root) else {
+            drop(fork_choice_read_lock);
+            if ctx.source == EnvelopeSource::Gossip {
+                verify_unknown_block_envelope(&signed_envelope, ctx)?;
+            }
             return Err(EnvelopeError::BlockRootUnknown {
                 block_root: beacon_block_root,
             });
@@ -540,6 +613,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             canonical_head: &self.canonical_head,
             store: &self.store,
             spec: &self.spec,
+            slot_clock: &self.slot_clock,
             beacon_proposer_cache: &self.beacon_proposer_cache,
             validator_pubkey_cache: &self.validator_pubkey_cache,
             builder_onboarding_cache: self.builder_onboarding_cache.as_deref(),
