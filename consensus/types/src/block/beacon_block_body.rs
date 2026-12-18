@@ -11,10 +11,10 @@ use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use superstruct::superstruct;
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
+use typenum::U0;
 
 use crate::{
-    ListRef, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
-    SignedExecutionPayloadBidRef,
+    ListRef, SignedExecutionPayloadBid,
     attestation::{
         AttestationBase, AttestationElectra, AttestationGloas, AttestationRef, AttestationRefMut,
         PayloadAttestation,
@@ -25,11 +25,11 @@ use crate::{
     execution::{
         AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
         BlindedPayloadDeneb, BlindedPayloadElectra, BlindedPayloadFulu, Eth1Data, ExecutionPayload,
-        ExecutionPayloadBellatrix, ExecutionPayloadBidRef, ExecutionPayloadCapella,
-        ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu,
-        ExecutionPayloadGloas, ExecutionRequestsElectra, ExecutionRequestsGloas, FullPayload,
-        FullPayloadBellatrix, FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra,
-        FullPayloadFulu, SignedBlsToExecutionChange,
+        ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
+        ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas,
+        ExecutionRequestsElectra, ExecutionRequestsGloas, FullPayload, FullPayloadBellatrix,
+        FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra, FullPayloadFulu,
+        SignedBlsToExecutionChange,
     },
     exit::SignedVoluntaryExit,
     fork::{ForkName, map_fork_name},
@@ -174,8 +174,11 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
         partial_getter(rename = "deposits_basic")
     )]
     pub deposits: VariableList<Deposit, E::MaxDeposits>,
+    /// [Modified in Gloas] Legacy deposits are no longer processed, and `process_operations`
+    /// asserts `len(body.deposits) == 0`. The `U0` limit enforces this in the type, so the list
+    /// is always empty.
     #[superstruct(only(Gloas, Heze), partial_getter(rename = "deposits_progressive"))]
-    pub deposits: ProgressiveVariableList<Deposit, E::MaxDeposits>,
+    pub deposits: ProgressiveVariableList<Deposit, U0>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
         partial_getter(rename = "voluntary_exits_basic")
@@ -225,16 +228,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     pub blob_kzg_commitments: KzgCommitments<E>,
     #[superstruct(only(Electra, Fulu))]
     pub execution_requests: ExecutionRequestsElectra<E>,
-    #[superstruct(
-        only(Gloas),
-        partial_getter(rename = "signed_execution_payload_bid_gloas")
-    )]
-    pub signed_execution_payload_bid: SignedExecutionPayloadBidGloas<E>,
-    #[superstruct(
-        only(Heze),
-        partial_getter(rename = "signed_execution_payload_bid_heze")
-    )]
-    pub signed_execution_payload_bid: SignedExecutionPayloadBidHeze<E>,
+    #[superstruct(only(Gloas, Heze))]
+    pub signed_execution_payload_bid: SignedExecutionPayloadBid<E>,
     #[superstruct(only(Gloas, Heze))]
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
@@ -258,7 +253,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBody<E, Payload> {
         self.to_ref().proposer_slashings()
     }
 
-    pub fn deposits(&self) -> ListRef<'_, Deposit, E::MaxDeposits> {
+    pub fn deposits(&self) -> &[Deposit] {
         self.to_ref().deposits()
     }
 
@@ -279,12 +274,6 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBody<E, Payload> {
     pub fn fork_name(&self) -> ForkName {
         self.to_ref().fork_name()
     }
-
-    pub fn signed_execution_payload_bid(
-        &self,
-    ) -> Result<SignedExecutionPayloadBidRef<'_, E>, BeaconStateError> {
-        self.to_ref().signed_execution_payload_bid()
-    }
 }
 
 impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, Payload> {
@@ -298,26 +287,6 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             Self::Fulu(body) => Ok(Payload::Ref::from(&body.execution_payload)),
             Self::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
-        }
-    }
-
-    pub fn signed_execution_payload_bid(
-        &self,
-    ) -> Result<SignedExecutionPayloadBidRef<'a, E>, BeaconStateError> {
-        match self {
-            Self::Base(_)
-            | Self::Altair(_)
-            | Self::Bellatrix(_)
-            | Self::Capella(_)
-            | Self::Deneb(_)
-            | Self::Electra(_)
-            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
-            Self::Gloas(body) => Ok(SignedExecutionPayloadBidRef::Gloas(
-                &body.signed_execution_payload_bid,
-            )),
-            Self::Heze(body) => Ok(SignedExecutionPayloadBidRef::Heze(
-                &body.signed_execution_payload_bid,
-            )),
         }
     }
 
@@ -428,16 +397,8 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
     fn gloas_execution_block_hash_proof(&self) -> Result<Vec<Hash256>, BeaconStateError> {
         let signed_bid = self.signed_execution_payload_bid()?;
 
-        let (bid, signature) = match signed_bid {
-            SignedExecutionPayloadBidRef::Gloas(signed_bid) => (
-                ExecutionPayloadBidRef::Gloas(&signed_bid.message),
-                &signed_bid.signature,
-            ),
-            SignedExecutionPayloadBidRef::Heze(signed_bid) => (
-                ExecutionPayloadBidRef::Heze(&signed_bid.message),
-                &signed_bid.signature,
-            ),
-        };
+        let bid = &signed_bid.message;
+        let signature = &signed_bid.signature;
 
         let mut proof = merkle_proof::progressive_container_proof(
             &bid.field_roots(),
@@ -524,10 +485,14 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
         })
     }
 
-    pub fn deposits(&self) -> ListRef<'a, Deposit, E::MaxDeposits> {
+    /// The block's legacy deposits.
+    ///
+    /// This is a slice because the list's limit differs by fork: it is `MaxDeposits` pre-Gloas
+    /// and zero from Gloas onwards.
+    pub fn deposits(&self) -> &'a [Deposit] {
         map_beacon_block_body_ref!(&'a _, self, |inner, cons| {
             cons(inner);
-            ListRef::from(&inner.deposits)
+            &inner.deposits[..]
         })
     }
 

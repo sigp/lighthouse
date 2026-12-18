@@ -5,8 +5,7 @@ use crate::version::{
 use beacon_chain::{BeaconChain, BeaconChainError, BeaconChainTypes};
 use eth2::beacon_response::BeaconResponse;
 use eth2::types::{
-    self as api_types, LightClientUpdate, LightClientUpdateResponseChunk,
-    LightClientUpdateResponseChunkInner, LightClientUpdatesQuery,
+    self as api_types, LightClientUpdate, LightClientUpdateResponseChunk, LightClientUpdatesQuery,
 };
 use ssz::Encode;
 use std::sync::Arc;
@@ -86,7 +85,6 @@ pub fn get_light_client_bootstrap<T: BeaconChainTypes>(
         Some(api_types::Accept::Ssz) => Builder::new()
             .status(200)
             .body(light_client_bootstrap.as_ssz_bytes())
-            .map(|res| add_consensus_version_header(res, fork_name))
             .map(add_ssz_content_type_header)
             .map_err(|e| {
                 warp_utils::reject::custom_server_error(format!("failed to create response: {}", e))
@@ -97,6 +95,7 @@ pub fn get_light_client_bootstrap<T: BeaconChainTypes>(
             Ok(warp::reply::json(&fork_versioned_response).into_response())
         }
     }
+    .map(|resp| add_consensus_version_header(resp, fork_name))
 }
 
 pub fn validate_light_client_updates_request<T: BeaconChainTypes>(
@@ -158,16 +157,9 @@ fn map_light_client_update_to_response_chunk<T: BeaconChainTypes>(
         .epoch(T::EthSpec::slots_per_epoch());
     let fork_digest = chain.compute_fork_digest(epoch);
 
-    let response_chunk_len = fork_digest.len() + light_client_update.ssz_bytes_len();
-
-    let response_chunk = LightClientUpdateResponseChunkInner {
+    LightClientUpdateResponseChunk {
         context: fork_digest,
         payload: light_client_update,
-    };
-
-    LightClientUpdateResponseChunk {
-        response_chunk_len: response_chunk_len as u64,
-        response_chunk,
     }
 }
 
