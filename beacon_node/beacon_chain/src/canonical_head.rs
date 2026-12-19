@@ -365,7 +365,7 @@ impl<E: EthSpec> CachedHead<E> {
             self.snapshot
                 .beacon_state
                 .latest_execution_payload_bid()
-                .map(|bid| bid.prev_randao())
+                .map(|bid| bid.prev_randao)
         } else {
             block.body().execution_payload().map(|p| p.prev_randao())
         }
@@ -628,6 +628,18 @@ impl<T: BeaconChainTypes> CanonicalHead<T> {
         self.cached_head_read_lock().clone()
     }
 
+    /// Apply a synthetic finalized checkpoint to the cached head state for EF test fixtures.
+    ///
+    /// Some gossip fixtures override finalization after producing their block and state files, so
+    /// replaying those files cannot reproduce the state used by the reference implementation.
+    #[cfg(feature = "ef_tests")]
+    pub fn testing_set_cached_head_state_finalized_checkpoint(&self, checkpoint: Checkpoint) {
+        let mut cached_head = self.cached_head_write_lock();
+        *Arc::make_mut(&mut cached_head.snapshot)
+            .beacon_state
+            .finalized_checkpoint_mut() = checkpoint;
+    }
+
     /// Access a read-lock for the cached head.
     ///
     /// This function is **not safe** to be public. See the module-level documentation for more
@@ -754,7 +766,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Execute the fork choice algorithm and enthrone the result as the canonical head.
     ///
     /// This method replaces the old `BeaconChain::fork_choice` method.
-    #[instrument(skip_all, level = "debug")]
+    #[instrument(name = "lh_recompute_head_at_current_slot", skip_all, level = "debug")]
     pub async fn recompute_head_at_current_slot(self: &Arc<Self>) {
         match self.slot() {
             Ok(current_slot) => self.recompute_head_at_slot(current_slot).await,
@@ -1291,6 +1303,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
+        // The cached head changed, so the proposer prep run below may pick a new build parent.
+        if new_view.head_block_root != old_view.head_block_root
+            || new_payload_status != old_payload_status
+        {
+            self.increment_proposer_prep_generation();
+        }
+
         // The execution layer updates might attempt to take a write-lock on fork choice, so it's
         // important to ensure the fork-choice lock isn't being held.
         let el_update_handle = spawn_execution_layer_updates(
@@ -1746,6 +1765,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub fn persist_fork_choice(&self) -> Result<(), Error> {
         let _fork_choice_timer = metrics::start_timer(&metrics::PERSIST_FORK_CHOICE);
 
+        // Check the flag while holding the lock. A failed import write poisons fork choice before
+        // releasing its write lock, so fork choice that is not poisoned here matches the store.
+        let fork_choice = self.canonical_head.fork_choice_read_lock();
         if self.canonical_head.fork_choice_poisoned() {
             crit!(
                 advice = "restarting the node will recover the last consistent fork choice \
@@ -1754,8 +1776,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
             return Err(Error::ForkChoicePoisoned);
         }
+        let fork_choice_op =
+            Self::persist_fork_choice_in_batch_standalone(&fork_choice, self.store.get_config())?;
+        drop(fork_choice);
 
-        let mut batch = vec![self.persist_fork_choice_in_batch()?];
+        let mut batch = vec![fork_choice_op];
         // Written in the same batch as the fork choice that holds the block.
         batch.extend(self.persist_fast_confirmation_roots_in_batch());
         self.store.hot_db.do_atomically(batch)?;

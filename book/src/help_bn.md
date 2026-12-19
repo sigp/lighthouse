@@ -28,8 +28,17 @@ Options:
           network. Multiaddr is also supported.
       --builder <builder>
           The URL of a service compatible with the MEV-boost API.
+      --builder-bid-timeout <MILLISECONDS>
+          After the Gloas fork, the longest wait (in milliseconds) for a bid
+          request to a builder. It is also sent to the builder in the
+          X-Timeout-Ms header. Every bid request ends by the bid deadline, 1667
+          basis points of the slot (2000 ms of a 12 s slot), so a request that
+          starts late waits less. The value cannot exceed the bid deadline.
+          [default: 1000]
       --builder-disable-ssz
-          Disables sending requests using SSZ over the builder API.
+          Disables sending requests using SSZ over the builder API. pre-Gloas,
+          this applies to the --builder URL. post-Gloas, this applies to the
+          builders configured in the validator client.
       --builder-fallback-ban-slots <builder-fallback-ban-slots>
           After the Gloas fork, a builder that fails to reveal its execution
           payload for a block that received sufficient attestations will have
@@ -66,8 +75,10 @@ Options:
           Defines a timeout value (in milliseconds) to use when fetching a block
           header from the builder API. [default: 1000]
       --builder-user-agent <STRING>
-          The HTTP user agent to send alongside requests to the builder URL. The
-          default is Lighthouse's version string.
+          The HTTP user agent to send alongside requests to the builders.
+          pre-Gloas, requests go to the --builder URL. post-Gloas, requests go
+          to the builders configured in the validator client. The default is
+          Lighthouse's version string.
       --checkpoint-blobs <BLOBS_SSZ>
           Set the checkpoint blobs to start syncing from. Must be aligned and
           match --checkpoint-block. Using --checkpoint-sync-url instead is
@@ -330,8 +341,8 @@ Options:
           1/3 of a slot.
       --proof-engine-endpoint <PROOF-ENGINE-ENDPOINT>
           Server endpoint for an EIP-8025 proof engine used to verify execution
-          proofs. When present, the node subscribes to the execution_proof
-          gossip topic and propagates proofs that verify. Experimental.
+          proofs. Proofs decide payload validity if there's no
+          --execution-endpoint. Experimental.
       --proposer-reorg-cutoff <MILLISECONDS>
           DEPRECATED. This flag has no effect.
       --proposer-reorg-disallowed-offsets <N1,N2,...>
@@ -383,7 +394,7 @@ Options:
           Configure how many epochs of history the slasher keeps. Immutable
           after initialization.
       --slasher-max-db-size <GIGABYTES>
-          Maximum size of the MDBX database used by the slasher.
+          Maximum size of the LMDB database used by the slasher.
       --slasher-slot-offset <SECONDS>
           Set the delay from the start of the slot at which the slasher should
           ingest attestations. Only effective if the slasher-update-period is a
@@ -549,8 +560,9 @@ Flags:
           already-subscribed subnets, use with --subscribe-all-subnets to ensure
           all attestations are received for import.
       --log-color [<log-color>]
-          Enables/Disables colors for logs in terminal. Set it to false to
-          disable colors. [default: true] [possible values: true, false]
+          Enables/Disables colors for logs in terminal. If not specified, colors
+          are enabled only when stdout is a terminal. [possible values: true,
+          false]
       --log-extra-info
           If present, show module,file,line in logs
       --logfile-color
