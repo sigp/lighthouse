@@ -61,12 +61,13 @@ impl<const N: usize> FixedBytesExtended for FixedBytes<N> {
         Self::ZERO
     }
 
-    /// Trims FixedBytes<N> to its first 8 bytes and converts to u64
+    /// Converts up to the first 8 bytes of `FixedBytes<N>` to a little-endian `u64`,
+    /// zero-padding high bytes when `N < 8`.
     fn to_low_u64_le(&self) -> u64 {
         let mut result = [0u8; 8];
         let bytes = self.as_slice();
-        // Panic-free because result.len() == bytes[0..8].len()
-        result.copy_from_slice(&bytes[0..8]);
+        let bytes_to_copy = bytes.len().min(result.len());
+        result[..bytes_to_copy].copy_from_slice(&bytes[..bytes_to_copy]);
         u64::from_le_bytes(result)
     }
 }
@@ -156,5 +157,12 @@ mod test {
                 i64::from_le_bytes(value.to_le_bytes()[0..8].try_into().unwrap())
             );
         }
+    }
+
+    #[test]
+    fn to_low_u64_le_short_fixed_bytes() {
+        let bytes = FixedBytes::<4>::from([0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(bytes.to_low_u64_le(), 0x0403_0201);
+        assert_eq!(FixedBytes::<0>::zero().to_low_u64_le(), 0);
     }
 }
