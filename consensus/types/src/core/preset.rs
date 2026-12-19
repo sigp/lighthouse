@@ -370,11 +370,21 @@ impl GloasPreset {
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct HezePreset {}
+pub struct HezePreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_validator_pq_registration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_builder_pq_registration_requests_per_payload: u64,
+}
 
 impl HezePreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+        Self {
+            max_validator_pq_registration_requests_per_payload:
+                E::max_validator_pq_registration_requests_per_payload() as u64,
+            max_builder_pq_registration_requests_per_payload:
+                E::max_builder_pq_registration_requests_per_payload() as u64,
+        }
     }
 }
 

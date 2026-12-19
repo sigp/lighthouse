@@ -103,9 +103,9 @@ use task_executor::JoinHandle;
 use tracing::{Instrument, Span, debug, debug_span, error, info_span, instrument};
 use types::{
     BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
-    DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
-    InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader, Slot,
-    data::DataColumnSidecarError,
+    DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, ExecutionRequestsRef, FullPayload,
+    Hash256, InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock,
+    SignedBeaconBlockHeader, Slot, data::DataColumnSidecarError,
 };
 
 /// Maximum block slot number. Block with slots bigger than this constant will NOT be processed.
@@ -944,8 +944,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         if let Ok(parent_execution_requests) = block.message().body().parent_execution_requests() {
             verify_operation_list_lengths(block.message().body())
                 .map_err(BlockError::PerBlockProcessingError)?;
-            verify_execution_request_list_lengths(parent_execution_requests)
-                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_execution_request_list_lengths(ExecutionRequestsRef::Gloas(
+                parent_execution_requests,
+            ))
+            .map_err(BlockError::PerBlockProcessingError)?;
         }
 
         // Do not gossip a block from a finalized slot.

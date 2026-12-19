@@ -3,7 +3,8 @@
 use crate::per_epoch_processing::process_epoch;
 use beacon_chain::test_utils::BeaconChainHarness;
 use beacon_chain::types::{EthSpec, Spec};
-use types::Slot;
+use std::sync::Arc;
+use types::{Bytes80, ForkName, Slot, ValidatorPqRegistration};
 
 #[tokio::test]
 async fn runs_without_error() {
@@ -31,6 +32,48 @@ async fn runs_without_error() {
     let mut new_head_state = harness.get_current_state();
 
     process_epoch(&mut new_head_state, &harness.spec).unwrap();
+}
+
+#[tokio::test]
+async fn ejected_validator_exit_moves_last_pq_registration() {
+    let spec = Arc::new(ForkName::Heze.make_genesis_spec(Spec::default_spec()));
+    let harness = BeaconChainHarness::builder(Spec::default())
+        .spec(spec.clone())
+        .deterministic_keypairs(Spec::slots_per_epoch() as usize)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    harness
+        .extend_to_slot(Spec::genesis_epoch().end_slot(Spec::slots_per_epoch()))
+        .await;
+
+    let mut state = harness.get_current_state();
+    let registration = |validator_index| ValidatorPqRegistration {
+        validator_index,
+        pq_data: Bytes80::repeat_byte(validator_index as u8 + 1),
+        target_index: validator_index,
+        sweep_threshold: 0,
+        slot: Slot::new(0),
+    };
+    for validator_index in 0..3 {
+        state
+            .validator_pq_registrations_mut()
+            .unwrap()
+            .push(registration(validator_index))
+            .unwrap();
+    }
+    state.get_validator_mut(0).unwrap().effective_balance = spec.ejection_balance;
+
+    process_epoch(&mut state, &spec).unwrap();
+    assert_ne!(
+        state.get_validator(0).unwrap().exit_epoch,
+        spec.far_future_epoch
+    );
+    // The ejected validator exits, so the last registration moves into the place of its own.
+    assert_eq!(
+        state.validator_pq_registrations().unwrap().to_vec(),
+        vec![registration(2), registration(1)]
+    );
 }
 
 mod release_tests {
