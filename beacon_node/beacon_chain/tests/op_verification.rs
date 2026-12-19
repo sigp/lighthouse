@@ -11,9 +11,11 @@ use beacon_chain::{
     },
 };
 use bls::Keypair;
+use fork_choice::ForkChoiceStore;
 use state_processing::per_block_processing::errors::{
     AttesterSlashingInvalid, BlockOperationError, ExitInvalid, ProposerSlashingInvalid,
 };
+use state_processing::state_advance::complete_state_advance;
 use std::sync::{Arc, LazyLock};
 use store::StoreConfig;
 use store::database::interface::BeaconNodeBackend;
@@ -748,5 +750,135 @@ async fn electra_attester_slashing_included_in_gloas_block() {
             .get(slashed_validator as usize)
             .unwrap()
             .slashed
+    );
+}
+
+#[tokio::test]
+async fn equivocating_committee_weight_counts_head_slot_committee() {
+    let harness = get_fork_harness(ForkName::Gloas);
+    harness
+        .extend_chain(
+            3,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let cached_head = harness.chain.canonical_head.cached_head();
+    let head_root = cached_head.head_block_root();
+    let head_committee = cached_head
+        .snapshot
+        .beacon_state
+        .get_beacon_committees_at_slot(cached_head.head_slot())
+        .unwrap()
+        .iter()
+        .flat_map(|committee| committee.committee.iter().copied())
+        .collect::<Vec<_>>();
+    let in_committee = head_committee[0] as u64;
+    let not_in_committee = (0..VALIDATOR_COUNT as u64)
+        .find(|index| !head_committee.contains(&(*index as usize)))
+        .unwrap();
+
+    for validator in [in_committee, not_in_committee] {
+        let slashing = harness.make_attester_slashing(vec![validator]);
+        let ObservationOutcome::New(verified_slashing) = harness
+            .chain
+            .verify_attester_slashing_for_gossip(slashing)
+            .unwrap()
+        else {
+            panic!("slashing should verify");
+        };
+        harness.chain.import_attester_slashing(verified_slashing);
+    }
+
+    let fork_choice = harness.chain.canonical_head.fork_choice_read_lock();
+    let expected_weight = fork_choice
+        .fc_store()
+        .justified_balances()
+        .effective_balances[in_committee as usize];
+    assert!(expected_weight > 0);
+    assert_eq!(
+        harness
+            .chain
+            .head_equivocating_committee_weight(&fork_choice, head_root),
+        expected_weight
+    );
+    assert_eq!(
+        harness
+            .chain
+            .head_equivocating_committee_weight(&fork_choice, Hash256::repeat_byte(1)),
+        0
+    );
+}
+
+#[tokio::test]
+async fn boosted_block_sets_parent_equivocating_committee_weight() {
+    let harness = get_fork_harness(ForkName::Gloas);
+    harness
+        .extend_chain(
+            3,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+    harness.advance_slot();
+
+    let cached_head = harness.chain.canonical_head.cached_head();
+    let parent_root = cached_head.head_block_root();
+    let mut next_state = cached_head.snapshot.beacon_state.clone();
+    complete_state_advance(
+        &mut next_state,
+        None,
+        harness.get_current_slot(),
+        None,
+        &harness.chain.spec,
+    )
+    .unwrap();
+    next_state
+        .build_committee_cache(RelativeEpoch::Current, &harness.chain.spec)
+        .unwrap();
+    let next_proposer = next_state
+        .get_beacon_proposer_index(harness.get_current_slot(), &harness.chain.spec)
+        .unwrap();
+    let slashed_validator = cached_head
+        .snapshot
+        .beacon_state
+        .get_beacon_committees_at_slot(cached_head.head_slot())
+        .unwrap()
+        .iter()
+        .flat_map(|committee| committee.committee.iter().copied())
+        .find(|index| *index != next_proposer)
+        .unwrap() as u64;
+
+    let slashing = harness.make_attester_slashing(vec![slashed_validator]);
+    let ObservationOutcome::New(verified_slashing) = harness
+        .chain
+        .verify_attester_slashing_for_gossip(slashing)
+        .unwrap()
+    else {
+        panic!("slashing should verify");
+    };
+    harness.chain.import_attester_slashing(verified_slashing);
+
+    harness
+        .extend_chain(
+            1,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let fork_choice = harness.chain.canonical_head.fork_choice_read_lock();
+    let expected_weight = fork_choice
+        .fc_store()
+        .justified_balances()
+        .effective_balances[slashed_validator as usize];
+    assert!(expected_weight > 0);
+    assert_eq!(
+        fork_choice
+            .proto_array()
+            .core_proto_array()
+            .equivocating_committee_weight,
+        Some((parent_root, expected_weight))
     );
 }
