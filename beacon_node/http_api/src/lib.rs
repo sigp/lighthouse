@@ -745,13 +745,21 @@ pub async fn serve<T: BeaconChainTypes>(
                                         ))
                                     })?;
 
-                                BlockId::from_root(root)
-                                    .blinded_block(&chain)
-                                    // Ignore this `execution_optimistic` since the first value has
-                                    // more information about the original request.
-                                    .map(|(block, _execution_optimistic, finalized)| {
-                                        (root, block, execution_optimistic, finalized)
-                                    })?
+                                // Ignore this `execution_optimistic` since the first value has
+                                // more information about the original request.
+                                let (block, _execution_optimistic, finalized) =
+                                    BlockId::from_root(root).blinded_block(&chain)?;
+
+                                // When the parent is not canonical, the canonical chain continues
+                                // from another block, so the block found may have another parent.
+                                if block.parent_root() != parent_root {
+                                    return Err(warp_utils::reject::custom_not_found(format!(
+                                        "child of block with root {}",
+                                        parent_root
+                                    )));
+                                }
+
+                                (root, block, execution_optimistic, finalized)
                             }
                             // Slot is supplied, search by slot and optionally filter by
                             // parent root.
