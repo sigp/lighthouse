@@ -1002,6 +1002,91 @@ pub fn post_validator_builder_preferences<T: BeaconChainTypes>(
         .boxed()
 }
 
+/// Registers attached validators with the custody context for PeerDAS CGC.
+///
+/// Shared by `prepare_beacon_proposer` and `beacon_committee_subscriptions`. Errors are logged and
+/// ignored so custody bookkeeping cannot fail the HTTP request.
+fn register_validators_for_custody<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
+    validator_indices: impl IntoIterator<Item = u64>,
+) {
+    if !chain.spec.is_peer_das_scheduled() {
+        return;
+    }
+
+    let mut unique_indices = validator_indices.into_iter().collect::<Vec<_>>();
+    unique_indices.sort_unstable();
+    unique_indices.dedup();
+    if unique_indices.is_empty() {
+        // `register_validators([])` still applies `validator_custody_requirement` and can raise
+        // CGC on a fullnode with no attached validators.
+        return;
+    }
+
+    let Some(current_slot) = chain.slot_clock.now_or_genesis() else {
+        warn!("Unable to read slot clock while registering validators for custody");
+        return;
+    };
+
+    let finalized_beacon_state = match StateId(CoreStateId::Finalized).state(chain) {
+        Ok((state, _, _)) => state,
+        Err(e) => {
+            warn!(
+                error = ?e,
+                "Unable to load finalized state while registering validators for custody"
+            );
+            return;
+        }
+    };
+
+    let validators_and_balances = unique_indices
+        .into_iter()
+        .filter_map(|validator_index| {
+            let validator_index = validator_index as usize;
+            finalized_beacon_state
+                .get_effective_balance(validator_index)
+                .ok()
+                .map(|effective_balance| (validator_index, effective_balance))
+        })
+        .collect::<Vec<_>>();
+
+    if validators_and_balances.is_empty() {
+        return;
+    }
+
+    if let Some(cgc_change) = chain
+        .custody_context
+        .register_validators(validators_and_balances, current_slot)
+    {
+        chain.update_data_column_custody_info(Some(
+            cgc_change
+                .effective_epoch
+                .start_slot(T::EthSpec::slots_per_epoch()),
+        ));
+
+        network_tx
+            .send(NetworkMessage::CustodyCountChanged {
+                new_custody_group_count: cgc_change.new_custody_group_count,
+                sampling_count: cgc_change.sampling_count,
+            })
+            .unwrap_or_else(|e| {
+                debug!(
+                    error = %e,
+                    "Could not send message to the network service. Likely shutdown"
+                )
+            });
+
+        // Write the updated custody context to disk. This happens at most 128 times ever, so the
+        // I/O burden should be extremely minimal. Without a write here we risk forgetting custody
+        // backfill progress upon an unclean shutdown. The custody context is otherwise only
+        // persisted in `BeaconChain::drop`.
+        if let Err(error) = chain.persist_custody_context() {
+            error!(?error, "Failed to persist custody context after CGC update");
+        }
+    }
+}
+
 // POST validator/prepare_beacon_proposer
 pub fn post_validator_prepare_beacon_proposer<T: BeaconChainTypes>(
     eth_v1: EthV1Filter,
@@ -1069,58 +1154,11 @@ pub fn post_validator_prepare_beacon_proposer<T: BeaconChainTypes>(
                             })?;
                     }
 
-                    if chain.spec.is_peer_das_scheduled() {
-                        let (finalized_beacon_state, _, _) =
-                            StateId(CoreStateId::Finalized).state(&chain)?;
-                        let validators_and_balances = preparation_data
-                            .iter()
-                            .filter_map(|preparation| {
-                                if let Ok(effective_balance) = finalized_beacon_state
-                                    .get_effective_balance(preparation.validator_index as usize)
-                                {
-                                    Some((preparation.validator_index as usize, effective_balance))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>();
-
-                        let current_slot = chain
-                            .slot_clock
-                            .now_or_genesis()
-                            .ok_or(BeaconChainError::UnableToReadSlot)
-                            .map_err(warp_utils::reject::unhandled_error)?;
-                        if let Some(cgc_change) = chain
-                            .custody_context
-                            .register_validators(validators_and_balances, current_slot)
-                        {
-                            chain.update_data_column_custody_info(Some(
-                                cgc_change
-                                    .effective_epoch
-                                    .start_slot(T::EthSpec::slots_per_epoch()),
-                            ));
-
-                            network_tx.send(NetworkMessage::CustodyCountChanged {
-                                new_custody_group_count: cgc_change.new_custody_group_count,
-                                sampling_count: cgc_change.sampling_count,
-                            }).unwrap_or_else(|e| {
-                                debug!(error = %e, "Could not send message to the network service. \
-                                Likely shutdown")
-                            });
-
-                            // Write the updated custody context to disk. This happens at most 128
-                            // times ever, so the I/O burden should be extremely minimal. Without a
-                            // write here we risk forgetting custody backfill progress upon an
-                            // unclean shutdown. The custody context is otherwise only persisted in
-                            // `BeaconChain::drop`.
-                            if let Err(error) = chain.persist_custody_context() {
-                                error!(
-                                    ?error,
-                                    "Failed to persist custody context after CGC update"
-                                );
-                            }
-                        }
-                    }
+                    register_validators_for_custody(
+                        &chain,
+                        &network_tx,
+                        preparation_data.iter().map(|data| data.validator_index),
+                    );
 
                     Ok::<_, warp::reject::Rejection>(warp::reply::json(&()).into_response())
                 })
@@ -1134,6 +1172,7 @@ pub fn post_validator_beacon_committee_subscriptions<T: BeaconChainTypes>(
     eth_v1: EthV1Filter,
     chain_filter: ChainFilter<T>,
     validator_subscription_tx_filter: ValidatorSubscriptionTxFilter,
+    network_tx_filter: NetworkTxFilter<T>,
     task_spawner_filter: TaskSpawnerFilter<T>,
 ) -> ResponseFilter {
     eth_v1
@@ -1142,14 +1181,26 @@ pub fn post_validator_beacon_committee_subscriptions<T: BeaconChainTypes>(
         .and(warp::path::end())
         .and(warp_utils::json::json())
         .and(validator_subscription_tx_filter.clone())
+        .and(network_tx_filter.clone())
         .and(task_spawner_filter.clone())
         .and(chain_filter.clone())
         .then(
             |committee_subscriptions: Vec<BeaconCommitteeSubscription>,
              validator_subscription_tx: Sender<ValidatorSubscriptionMessage>,
+             network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    // Use request-body indices before the subnet `BTreeSet` fold, which drops
+                    // `validator_index` (beacon-APIs #608).
+                    register_validators_for_custody(
+                        &chain,
+                        &network_tx,
+                        committee_subscriptions
+                            .iter()
+                            .map(|subscription| subscription.validator_index),
+                    );
+
                     let subscriptions: std::collections::BTreeSet<_> = committee_subscriptions
                         .iter()
                         .map(|subscription| {
