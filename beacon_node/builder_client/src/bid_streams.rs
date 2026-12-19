@@ -814,9 +814,9 @@ impl<S: SlotClock> StreamTask<S> {
         let bid_ssz = message.slice(2..);
         let bid =
             decode_bid_message::<E>(&bid_ssz, self.ctx.fork_name).map_err(|_| "decode_failed")?;
-        if bid.slot() != self.ctx.slot
-            || bid.parent_block_hash() != self.ctx.executed_ancestor_hash
-            || bid.parent_block_root() != self.ctx.parent_root
+        if bid.slot != self.ctx.slot
+            || bid.parent_block_hash != self.ctx.executed_ancestor_hash
+            || bid.parent_block_root != self.ctx.parent_root
         {
             return Err("context_mismatch");
         }

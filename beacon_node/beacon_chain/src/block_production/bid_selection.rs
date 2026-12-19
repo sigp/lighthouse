@@ -17,7 +17,7 @@
 //! then the boosted value, then ties go to the local build, then to the earlier candidate. `min_bid`
 //! is ranked, not filtered, so a below-floor bid is a last resort rather than a dropped one.
 //!
-//! Consumed by `gloas.rs` block production via [`select_payload_bid`].
+//! Consumed by `gloas.rs` block production via [`rank_payload_bids`].
 
 use sensitive_url::SensitiveUrl;
 use std::sync::Arc;
@@ -69,6 +69,16 @@ pub enum BidSource<E: EthSpec> {
         builder_url: SensitiveUrl,
         max_execution_payment: u64,
     },
+}
+
+impl<E: EthSpec> std::fmt::Display for BidSource<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BidSource::Local { .. } => write!(f, "local"),
+            BidSource::Gossip => write!(f, "gossip"),
+            BidSource::Direct { .. } => write!(f, "direct"),
+        }
+    }
 }
 
 /// A payload-bid candidate: the committed bid, the proposer's boost for it, and its [`BidSource`].
@@ -166,15 +176,15 @@ impl<E: EthSpec> BidCandidate<E> {
     /// terms are far below `Uint256::MAX`, so it is exact (a u64 gwei sum could saturate under a
     /// hostile `execution_payment` with the cap disabled).
     fn trusted_value(&self) -> Uint256 {
-        let bid = self.signed_bid.message();
+        let bid = &self.signed_bid.message;
         match &self.source {
             BidSource::Local { block_value, .. } => *block_value,
-            BidSource::Gossip => gwei_to_wei(bid.value()), // gossip `execution_payment` is zero
+            BidSource::Gossip => gwei_to_wei(bid.value), // gossip `execution_payment` is zero
             BidSource::Direct {
                 max_execution_payment,
                 ..
-            } => gwei_to_wei(bid.value()).saturating_add(gwei_to_wei(
-                bid.execution_payment().min(*max_execution_payment),
+            } => gwei_to_wei(bid.value).saturating_add(gwei_to_wei(
+                bid.execution_payment.min(*max_execution_payment),
             )),
         }
     }
@@ -215,10 +225,10 @@ impl<E: EthSpec> BidCandidate<E> {
     /// or the **unclamped** `value + execution_payment` (the proposer's real revenue; the clamp is a
     /// ranking-only trust bound).
     pub fn payload_value(&self) -> Uint256 {
-        let bid = self.signed_bid.message();
+        let bid = &self.signed_bid.message;
         match &self.source {
             BidSource::Local { block_value, .. } => *block_value,
-            _ => gwei_to_wei(bid.value().saturating_add(bid.execution_payment())),
+            _ => gwei_to_wei(bid.value.saturating_add(bid.execution_payment)),
         }
     }
 
@@ -248,21 +258,13 @@ impl<E: EthSpec> BidCandidate<E> {
     }
 }
 
-/// Select the winning payload bid.
-///
+/// Rank the bids in descending order (highest first), so we use Reverse
+/// This keeps all candidates to be logged in debug level
 /// The total order is defined by [`rank_key`](BidCandidate::rank_key). On a full tie the earlier
-/// candidate is kept. Returns `None` only when there are no candidates — the caller treats that as
-/// block-production failure.
-pub fn select_payload_bid<E: EthSpec>(candidates: Vec<BidCandidate<E>>) -> Option<BidCandidate<E>> {
-    // `reduce` keeps `best` unless `candidate` is *strictly* greater, so the earliest of any tied
-    // maxima wins.
-    candidates.into_iter().reduce(|best, candidate| {
-        if candidate.rank_key() > best.rank_key() {
-            candidate
-        } else {
-            best
-        }
-    })
+/// candidate is kept.
+pub fn rank_payload_bids<E: EthSpec>(mut candidates: Vec<BidCandidate<E>>) -> Vec<BidCandidate<E>> {
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.rank_key()));
+    candidates
 }
 
 #[cfg(test)]
@@ -270,7 +272,7 @@ mod tests {
     use super::*;
     use bls::Signature;
     use ssz_types::VariableList;
-    use types::{ExecutionPayloadBidGloas, SignedExecutionPayloadBidGloas, Spec};
+    use types::{ExecutionPayloadBid, SignedExecutionPayloadBid, Spec};
 
     type TestSpec = Spec;
 
@@ -295,17 +297,15 @@ mod tests {
         value_gwei: u64,
         payment_gwei: u64,
     ) -> Arc<SignedExecutionPayloadBid<TestSpec>> {
-        Arc::new(SignedExecutionPayloadBid::Gloas(
-            SignedExecutionPayloadBidGloas {
-                message: ExecutionPayloadBidGloas {
-                    builder_index,
-                    value: value_gwei,
-                    execution_payment: payment_gwei,
-                    ..Default::default()
-                },
-                signature: Signature::empty(),
+        Arc::new(SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid {
+                builder_index,
+                value: value_gwei,
+                execution_payment: payment_gwei,
+                ..Default::default()
             },
-        ))
+            signature: Signature::empty(),
+        })
     }
 
     fn gossip(value_gwei: u64, boost: u64) -> BidCandidate<TestSpec> {
@@ -347,13 +347,13 @@ mod tests {
 
     fn local(block_value_gwei: u64, should_override_builder: bool) -> BidCandidate<TestSpec> {
         BidCandidate::local(
-            SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas {
-                message: ExecutionPayloadBidGloas {
+            SignedExecutionPayloadBid {
+                message: ExecutionPayloadBid {
                     builder_index: LOCAL_BUILDER,
                     ..Default::default()
                 },
                 signature: Signature::empty(),
-            }),
+            },
             ExecutionPayloadData {
                 payload: ExecutionPayloadGloas::default(),
                 execution_requests: ExecutionRequestsGloas::default(),
@@ -374,11 +374,17 @@ mod tests {
             BidSource::Direct { .. } => "direct",
         };
         (
-            win.signed_bid.message().builder_index(),
+            win.signed_bid.message.builder_index,
             win.is_local(),
             win.payload_value(),
             source,
         )
+    }
+
+    /// Select the winning payload bid which it is the first element in rank_payload_bids
+    /// Returns None when there are no candidates in `rank_payload_bids`
+    fn select_payload_bid<E: EthSpec>(candidates: Vec<BidCandidate<E>>) -> Option<BidCandidate<E>> {
+        rank_payload_bids(candidates).into_iter().next()
     }
 
     #[test]
@@ -629,6 +635,6 @@ mod tests {
         low.demote_for_circuit_breaker();
         high.demote_for_circuit_breaker();
         let winner = select_payload_bid(vec![low, high]).unwrap();
-        assert_eq!(winner.signed_bid.message().value(), 1_000);
+        assert_eq!(winner.signed_bid.message.value, 1_000);
     }
 }

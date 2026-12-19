@@ -576,7 +576,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         self.handle_gossip(id, source, message, should_process);
                     }
                     _ => {
-                        // all else is handled by the router
+                        // everything else is dispatched straight to the beacon processor
                         self.handle_gossip(id, source, message, true);
                     }
                 }
@@ -787,9 +787,17 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 new_custody_group_count,
                 sampling_count,
             } => {
-                // subscribe to `sampling_count` subnets
+                // Subscribe to `sampling_count` subnets. Before we are on the core topics, only
+                // record the new sampling subnets: `SubscribeCoreTopics` subscribes to them
+                // along with the other core topics. This has to be checked before the sampling
+                // subnets change, as the new subnets are core topics as well.
+                let fork_digests = if self.subscribed_core_topics() {
+                    self.required_gossip_fork_digests()
+                } else {
+                    vec![]
+                };
                 self.libp2p
-                    .subscribe_new_data_column_subnets(sampling_count);
+                    .subscribe_new_data_column_subnets(sampling_count, &fork_digests);
                 if self
                     .network_globals
                     .config
@@ -1188,12 +1196,13 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             Response::BlocksByHead(_) => {
                 debug!("BlocksByHead response received but not requested by lighthouse");
             }
-            // Light client responses should not be received
+            // Lighthouse only serves light client requests and never issues them, so these
+            // responses should never be received.
             Response::LightClientBootstrap(_)
             | Response::LightClientOptimisticUpdate(_)
             | Response::LightClientFinalityUpdate(_)
             | Response::LightClientUpdatesByRange(_) => {
-                tracing::error!("Should not have reached this match bracket");
+                crit!(%peer_id, "Light client response received but not requested by lighthouse");
             }
         }
     }
@@ -1410,7 +1419,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         )
     }
 
-    /// Handle RPC messages.
+    /// Handle gossip messages.
     /// Note: `should_process` is currently only useful for the `Attestation` variant.
     /// if `should_process` is `false`, we only propagate the message on successful verification,
     /// else, we propagate **and** import into the beacon chain.
@@ -1624,17 +1633,6 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                             peer_id,
                             proposer_preferences,
                         ),
-                )
-            }
-            PubsubMessage::InclusionList(inclusion_list) => {
-                trace!(%peer_id, "Received a signed inclusion list");
-                self.handle_beacon_processor_send_result(
-                    self.network_beacon_processor.send_gossip_inclusion_list(
-                        message_id,
-                        peer_id,
-                        inclusion_list,
-                        seen_timestamp,
-                    ),
                 )
             }
         }
