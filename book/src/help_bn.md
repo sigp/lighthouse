@@ -23,6 +23,11 @@ Options:
       --block-cache-size <SIZE>
           Specifies how many blocks the database should cache in memory
           [default: 0]
+      --block-delay <MILLISECONDS>
+          After the Gloas fork, start block production this many milliseconds
+          into the slot, so that later builder bids can be used. A request that
+          arrives later starts at once. The delay plus the builder bid timeout
+          cannot exceed the bid deadline (2000 ms of a 12 s slot). [default: 0]
       --boot-nodes <ENR/MULTIADDR LIST>
           One or more comma-delimited base64-encoded ENR's to bootstrap the p2p
           network. Multiaddr is also supported.

@@ -60,6 +60,8 @@ pub struct ChainConfig {
     /// Post-Gloas: timeout of a bid request to a builder, also sent to the builder as
     /// `X-Timeout-Ms`. Bid streams do not use it.
     pub builder_bid_timeout: Duration,
+    /// Post-Gloas: how far into the slot block production starts. Zero starts it on request.
+    pub block_delay: Duration,
     /// When set to `true`, forget any valid/invalid/optimistic statuses in fork choice during start
     /// up.
     pub always_reset_payload_statuses: bool,
@@ -166,6 +168,7 @@ impl Default for ChainConfig {
             builder_bid_timeout: Duration::from_millis(
                 builder_client::builder_http_client::DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS,
             ),
+            block_delay: Duration::ZERO,
             always_reset_payload_statuses: false,
             paranoid_block_proposal: false,
             checkpoint_sync_url_timeout: 60,
