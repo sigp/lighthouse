@@ -23,8 +23,7 @@ use tree_hash_derive::TreeHash;
 use typenum::Unsigned;
 
 use crate::{
-    ExecutionBlockHash, ExecutionPayloadBidGloas, ExecutionPayloadBidHeze, ExecutionPayloadBidRef,
-    ExecutionPayloadBidRefMut, Withdrawal,
+    ExecutionBlockHash, ExecutionPayloadBid, Withdrawal,
     attestation::{
         AttestationData, AttestationDuty, BeaconCommittee, Checkpoint, CommitteeIndex, PTC,
         ParticipationFlags, PendingAttestation,
@@ -37,7 +36,7 @@ use crate::{
     execution::{
         Eth1Data, ExecutionPayloadHeaderBellatrix, ExecutionPayloadHeaderCapella,
         ExecutionPayloadHeaderDeneb, ExecutionPayloadHeaderElectra, ExecutionPayloadHeaderFulu,
-        ExecutionPayloadHeaderRef, ExecutionPayloadHeaderRefMut, InclusionListCommittee,
+        ExecutionPayloadHeaderRef, ExecutionPayloadHeaderRefMut,
     },
     fork::{Fork, ForkName, ForkVersionDecode, InconsistentFork, map_fork_name},
     light_client::consts::{
@@ -131,9 +130,6 @@ pub enum BeaconStateError {
     NoCommittee {
         slot: Slot,
         index: CommitteeIndex,
-    },
-    NoInclusionListCommittee {
-        slot: Slot,
     },
     ZeroSlotsPerEpoch,
     PubkeyCacheInconsistent,
@@ -236,10 +232,6 @@ pub enum BeaconStateError {
     },
     ProposerLookaheadOutOfBounds {
         i: usize,
-    },
-    SignedEnvelopeIncorrectEpoch {
-        state_epoch: Epoch,
-        envelope_epoch: Epoch,
     },
     InvalidIndicesCount,
     InvalidBuilderPendingPaymentsIndex(usize),
@@ -786,19 +778,9 @@ where
     pub builder_pending_withdrawals: ProgressiveList<BuilderPendingWithdrawal>,
 
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(
-        only(Gloas),
-        partial_getter(rename = "latest_execution_payload_bid_gloas")
-    )]
+    #[superstruct(only(Gloas, Heze))]
     #[metastruct(exclude_from(tree_lists))]
-    pub latest_execution_payload_bid: ExecutionPayloadBidGloas<E>,
-    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    #[superstruct(
-        only(Heze),
-        partial_getter(rename = "latest_execution_payload_bid_heze")
-    )]
-    #[metastruct(exclude_from(tree_lists))]
-    pub latest_execution_payload_bid: ExecutionPayloadBidHeze<E>,
+    pub latest_execution_payload_bid: ExecutionPayloadBid<E>,
 
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -808,6 +790,7 @@ where
     #[compare_fields(as_iter)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     #[superstruct(only(Gloas, Heze))]
+    #[serde(with = "ssz_types::serde_utils::vec_of_quoted_u64_fixed_vec")]
     pub ptc_window: Vector<FixedVector<u64, E::PTCSize>, E::PtcWindowLength>,
 
     // Caching (not in the spec)
@@ -1230,20 +1213,6 @@ impl<E: EthSpec> BeaconState<E> {
         cache.get_beacon_committees_at_slot(slot)
     }
 
-    /// Get the inclusion list committee for the given `slot`. [New in Heze:EIP7805]
-    ///
-    /// Utilises the committee cache.
-    pub fn get_inclusion_list_committee(
-        &self,
-        slot: Slot,
-    ) -> Result<InclusionListCommittee<E>, BeaconStateError> {
-        let cache = self.committee_cache_at_slot(slot)?;
-        let committee =
-            cache.get_inclusion_list_committee_at_slot(slot, E::inclusion_list_committee_size())?;
-        let committee: Vec<u64> = committee.into_iter().map(|index| index as u64).collect();
-        Ok(FixedVector::new(committee)?)
-    }
-
     /// Get all of the Beacon committees at a given relative epoch.
     ///
     /// Utilises the committee cache.
@@ -1460,10 +1429,17 @@ impl<E: EthSpec> BeaconState<E> {
                 let seed = hash(&preimage);
 
                 if gloas_enabled {
-                    self.compute_balance_weighted_selection(indices, &seed, 1, true, spec)?
-                        .first()
-                        .copied()
-                        .ok_or(BeaconStateError::InsufficientValidators)
+                    self.compute_balance_weighted_selection(
+                        indices,
+                        &seed,
+                        1,
+                        true,
+                        |index| self.get_effective_balance(index),
+                        spec,
+                    )?
+                    .first()
+                    .copied()
+                    .ok_or(BeaconStateError::InsufficientValidators)
                 } else {
                     self.compute_proposer_index(indices, &seed, spec)
                 }
@@ -1566,47 +1542,6 @@ impl<E: EthSpec> BeaconState<E> {
             // TODO(EIP-7732): investigate calling functions
             BeaconState::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             BeaconState::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
-        }
-    }
-
-    /// Convenience accessor for `latest_execution_payload_bid` as an `ExecutionPayloadBidRef`.
-    pub fn latest_execution_payload_bid(
-        &self,
-    ) -> Result<ExecutionPayloadBidRef<'_, E>, BeaconStateError> {
-        match self {
-            BeaconState::Base(_)
-            | BeaconState::Altair(_)
-            | BeaconState::Bellatrix(_)
-            | BeaconState::Capella(_)
-            | BeaconState::Deneb(_)
-            | BeaconState::Electra(_)
-            | BeaconState::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
-            BeaconState::Gloas(state) => Ok(ExecutionPayloadBidRef::Gloas(
-                &state.latest_execution_payload_bid,
-            )),
-            BeaconState::Heze(state) => Ok(ExecutionPayloadBidRef::Heze(
-                &state.latest_execution_payload_bid,
-            )),
-        }
-    }
-
-    pub fn latest_execution_payload_bid_mut(
-        &mut self,
-    ) -> Result<ExecutionPayloadBidRefMut<'_, E>, BeaconStateError> {
-        match self {
-            BeaconState::Base(_)
-            | BeaconState::Altair(_)
-            | BeaconState::Bellatrix(_)
-            | BeaconState::Capella(_)
-            | BeaconState::Deneb(_)
-            | BeaconState::Electra(_)
-            | BeaconState::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
-            BeaconState::Gloas(state) => Ok(ExecutionPayloadBidRefMut::Gloas(
-                &mut state.latest_execution_payload_bid,
-            )),
-            BeaconState::Heze(state) => Ok(ExecutionPayloadBidRefMut::Heze(
-                &mut state.latest_execution_payload_bid,
-            )),
         }
     }
 
@@ -1782,6 +1717,7 @@ impl<E: EthSpec> BeaconState<E> {
                 seed.as_slice(),
                 E::SyncCommitteeSize::to_usize(),
                 true,
+                |index| self.get_effective_balance(index),
                 spec,
             )
         } else {
@@ -3627,19 +3563,14 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(PTC(FixedVector::new(indices)?))
     }
 
-    /// Compute the payload timeliness committee for the given `slot` from scratch.
-    ///
-    /// Requires the committee cache to be initialized for the slot's epoch.
-    pub fn compute_ptc(&self, slot: Slot, spec: &ChainSpec) -> Result<PTC<E>, BeaconStateError> {
-        let committee_cache = self.committee_cache_at_slot(slot)?;
-        self.compute_ptc_with_cache(slot, committee_cache, spec)
-    }
-
     /// Compute the PTC for a slot using a specific committee cache.
+    ///
+    /// `effective_balances` holds the effective balance of every validator in the registry.
     pub fn compute_ptc_with_cache(
         &self,
         slot: Slot,
         committee_cache: &CommitteeCache,
+        effective_balances: &[u64],
         spec: &ChainSpec,
     ) -> Result<PTC<E>, BeaconStateError> {
         let committees = committee_cache.get_beacon_committees_at_slot(slot)?;
@@ -3655,6 +3586,12 @@ impl<E: EthSpec> BeaconState<E> {
             &seed,
             E::ptc_size(),
             false,
+            |index| {
+                effective_balances
+                    .get(index)
+                    .copied()
+                    .ok_or(BeaconStateError::UnknownValidator(index))
+            },
             spec,
         )?;
 
@@ -3707,6 +3644,7 @@ impl<E: EthSpec> BeaconState<E> {
         seed: &[u8],
         size: usize,
         shuffle_indices: bool,
+        get_effective_balance: impl Fn(usize) -> Result<u64, BeaconStateError>,
         spec: &ChainSpec,
     ) -> Result<Vec<usize>, BeaconStateError> {
         let total = indices.len();
@@ -3714,10 +3652,20 @@ impl<E: EthSpec> BeaconState<E> {
             return Err(BeaconStateError::InvalidIndicesCount);
         }
 
+        let max_effective_balance = spec.max_effective_balance_for_fork(self.fork_name_unchecked());
         let mut selected = Vec::with_capacity(size);
+        let mut random_bytes = vec![];
         let mut i = 0usize;
 
         while selected.len() < size {
+            // Each hash provides 16 random values.
+            let offset = i.safe_rem(16)?.safe_mul(2)?;
+            if offset == 0 {
+                let mut preimage = seed.to_vec();
+                preimage.append(&mut int_to_bytes8(i.safe_div(16)? as u64));
+                random_bytes = hash(&preimage);
+            }
+
             let mut next_index = i.safe_rem(total)?;
 
             if shuffle_indices {
@@ -3730,7 +3678,18 @@ impl<E: EthSpec> BeaconState<E> {
                 .get(next_index)
                 .ok_or(BeaconStateError::InvalidIndicesCount)?;
 
-            if self.compute_balance_weighted_acceptance(*candidate_index, seed, i, spec)? {
+            let random_value = random_bytes
+                .get(offset..offset.safe_add(2)?)
+                .ok_or(BeaconStateError::ShuffleIndexOutOfBounds(offset))?
+                .try_into()
+                .map(u16::from_le_bytes)
+                .map(u64::from)
+                .map_err(|_| BeaconStateError::ShuffleIndexOutOfBounds(offset))?;
+
+            // Accept with probability proportional to the effective balance.
+            if get_effective_balance(*candidate_index)?.safe_mul(MAX_RANDOM_VALUE)?
+                >= max_effective_balance.safe_mul(random_value)?
+            {
                 selected.push(*candidate_index);
             }
 
@@ -3738,28 +3697,6 @@ impl<E: EthSpec> BeaconState<E> {
         }
 
         Ok(selected)
-    }
-
-    /// Return whether to accept the selection of the validator `index`, with probability
-    /// proportional to its `effective_balance`, and randomness given by `seed` and `iteration`.
-    fn compute_balance_weighted_acceptance(
-        &self,
-        index: usize,
-        seed: &[u8],
-        iteration: usize,
-        spec: &ChainSpec,
-    ) -> Result<bool, BeaconStateError> {
-        // TODO(EIP-7732): Consider grabbing effective balances from the epoch cache here.
-        // Note that this function will be used in a loop, so using cached values could be nice for performance.
-        // However, post-gloas, this function will be used in `compute_proposer_indices`, `get_next_sync_committee_indices`, and `get_ptc`, which has ~15 call sites in total
-        // so we will need to check each one to ensure epoch cache is initialized first, if we deem a good idea.
-        // Currently, we can't test if making the change would work since the test suite is not ready for gloas.
-        let effective_balance = self.get_effective_balance(index)?;
-        let max_effective_balance = spec.max_effective_balance_for_fork(self.fork_name_unchecked());
-        let random_value = self.shuffling_random_value(iteration, seed)?;
-
-        Ok(effective_balance.safe_mul(MAX_RANDOM_VALUE)?
-            >= max_effective_balance.safe_mul(random_value)?)
     }
 
     pub fn can_builder_cover_bid(
@@ -3781,6 +3718,19 @@ impl<E: EthSpec> BeaconState<E> {
             return Ok(false);
         }
         Ok(builder_balance.safe_sub(min_balance)? >= bid_amount)
+    }
+
+    /// Return the number of bids the builder may submit for each slot and parent.
+    pub fn get_builder_bid_limit(
+        &self,
+        builder_index: BuilderIndex,
+    ) -> Result<u64, BeaconStateError> {
+        let balance = self.get_builder(builder_index)?.balance;
+        let pending_withdrawals_amount =
+            self.get_pending_balance_to_withdraw_for_builder(builder_index)?;
+        Ok(balance
+            .saturating_sub(pending_withdrawals_amount)
+            .safe_div(1_000_000_000)?)
     }
 
     pub fn is_active_builder(

@@ -390,7 +390,7 @@ install-audit:
 	cargo install --force cargo-audit
 
 audit-CI:
-	# crypto-bigint 0.5 is used by alloy-signer via k256 0.13
+	# RUSTSEC-2026-0387: crypto-bigint 0.5 is used by alloy-signer via k256 0.13
 	# Remove the ignore when alloy-signer updates to k256 0.14
 	cargo audit --ignore RUSTSEC-2026-0387
 
