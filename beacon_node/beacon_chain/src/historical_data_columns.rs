@@ -164,7 +164,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                         BeaconChainError::BeaconStateError(e),
                                     ))
                                 })?;
-                            entry.insert((bid.message().blob_kzg_commitments().to_vec(), vec![]))
+                            entry.insert((bid.message.blob_kzg_commitments.to_vec(), vec![]))
                         }
                     };
                     columns.push(data_column);

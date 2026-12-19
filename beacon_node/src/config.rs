@@ -831,6 +831,17 @@ pub fn get_config<E: EthSpec>(
     client_config.chain.builder_fallback_disable_checks =
         cli_args.get_flag("builder-fallback-disable-checks");
     client_config.chain.builder_bid_streaming = cli_args.get_flag("builder-bid-streaming");
+    if let Some(millis) = clap_utils::parse_optional::<u64>(cli_args, "builder-bid-timeout")? {
+        let builder_bid_deadline = spec.get_builder_bid_deadline();
+        let timeout = Duration::from_millis(millis);
+        if timeout > builder_bid_deadline {
+            return Err(format!(
+                "builder-bid-timeout cannot exceed the bid deadline of {}ms",
+                builder_bid_deadline.as_millis()
+            ));
+        }
+        client_config.chain.builder_bid_timeout = timeout;
+    }
     let builder_fallback_ban_slots: u64 =
         clap_utils::parse_required(cli_args, "builder-fallback-ban-slots")?;
     if builder_fallback_ban_slots < E::slots_per_epoch() {
