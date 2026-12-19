@@ -85,14 +85,12 @@ impl<T: BeaconChainTypes> VerifiedLightClientOptimisticUpdate<T> {
             .light_client_server_cache
             .get_latest_broadcasted_optimistic_update()
         {
-            // Ignore the incoming optimistic update if we've already broadcasted it
-            if latest_broadcasted_optimistic_update == rcv_optimistic_update {
-                return Err(Error::Ignore);
-            }
-
-            // Ignore the incoming optimistic update if the latest broadcasted slot
-            // is greater than the incoming slot.
-            if latest_broadcasted_optimistic_update.get_slot() > rcv_optimistic_update.get_slot() {
+            // [IGNORE] The `attested_header.beacon.slot` is greater than that of all
+            // previously forwarded `optimistic_update`s.
+            if !crate::light_client_server_cache::LightClientServerCache::<T>::should_forward_optimistic_update(
+                &latest_broadcasted_optimistic_update,
+                &rcv_optimistic_update,
+            ) {
                 return Err(Error::Ignore);
             }
         }
@@ -147,9 +145,12 @@ impl<T: BeaconChainTypes> VerifiedLightClientOptimisticUpdate<T> {
             });
         }
 
-        chain
+        if !chain
             .light_client_server_cache
-            .set_latest_broadcasted_optimistic_update(rcv_optimistic_update.clone());
+            .try_record_broadcasted_optimistic_update(&rcv_optimistic_update)
+        {
+            return Err(Error::Ignore);
+        }
 
         let parent_root = rcv_optimistic_update.get_parent_root();
         Ok(Self {
