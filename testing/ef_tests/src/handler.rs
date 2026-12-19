@@ -349,6 +349,10 @@ impl<T, E> SszStaticHandler<T, E> {
         Self::for_forks(ForkName::list_all()[0..5].to_vec())
     }
 
+    pub fn pre_heze() -> Self {
+        Self::for_forks(ForkName::list_all()[0..8].to_vec())
+    }
+
     pub fn pre_capella() -> Self {
         Self::for_forks(ForkName::list_all()[0..3].to_vec())
     }
@@ -420,13 +424,20 @@ where
 /// `Attestations`. The spec names these types, so the directory name is given explicitly.
 pub struct SszLimitHandler<T, E> {
     name: &'static str,
+    supported_forks: Vec<ForkName>,
     _phantom: PhantomData<(T, E)>,
 }
 
 impl<T, E> SszLimitHandler<T, E> {
+    /// Run the cases of `name` for Gloas and later.
     pub fn new(name: &'static str) -> Self {
+        Self::for_forks(name, ForkName::list_all()[7..].to_vec())
+    }
+
+    pub fn for_forks(name: &'static str, supported_forks: Vec<ForkName>) -> Self {
         Self {
             name,
+            supported_forks,
             _phantom: PhantomData,
         }
     }
@@ -452,7 +463,7 @@ where
     }
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
-        fork_name.gloas_enabled()
+        self.supported_forks.contains(&fork_name)
     }
 }
 

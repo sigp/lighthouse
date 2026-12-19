@@ -278,11 +278,18 @@ mod ssz_static {
     ssz_static_test!(beacon_block_header, BeaconBlockHeader);
     ssz_static_test!(beacon_state, SszStaticTHCHandler, BeaconState<_>);
     ssz_static_test!(checkpoint, Checkpoint);
-    ssz_static_test!(deposit, Deposit);
+    // [Removed in Heze:EIP8015] `Deposit` and `Eth1Data` have no Heze vectors.
+    #[test]
+    fn deposit() {
+        SszStaticHandler::<Deposit, Spec>::pre_heze().run();
+    }
     ssz_static_test!(deposit_data, DepositData);
     ssz_static_test!(deposit_message, DepositMessage);
     // NOTE: Eth1Block intentionally omitted, see: https://github.com/sigp/lighthouse/issues/1835
-    ssz_static_test!(eth1_data, Eth1Data);
+    #[test]
+    fn eth1_data() {
+        SszStaticHandler::<Eth1Data, Spec>::pre_heze().run();
+    }
     ssz_static_test!(fork, Fork);
     ssz_static_test!(fork_data, ForkData);
     // `HistoricalBatch` was removed in Capella, so test vectors only exist for Base,
@@ -766,7 +773,12 @@ mod ssz_static {
 
         #[test]
         fn deposits() {
-            SszLimitHandler::<Limited<Deposit, U0>, Spec>::new("Deposits").run();
+            // [Removed in Heze:EIP8015] `Deposits` has no Heze vectors.
+            SszLimitHandler::<Limited<Deposit, U0>, Spec>::for_forks(
+                "Deposits",
+                vec![ForkName::Gloas],
+            )
+            .run();
         }
 
         #[test]

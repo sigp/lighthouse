@@ -7,7 +7,7 @@ use bls::SignatureBytes;
 use std::sync::Arc;
 use types::test_utils::generate_deterministic_keypair;
 use types::{
-    BeaconState, Bytes72, ChainSpec, DepositData, Epoch, ForkName, Hash256, PendingDeposit, Slot,
+    BeaconState, Bytes80, ChainSpec, DepositData, Epoch, ForkName, Hash256, PendingDeposit, Slot,
     ValidatorPqRegistration,
 };
 
@@ -129,7 +129,7 @@ async fn new_bls_withdrawal_credentials_deposits_are_skipped_from_heze() {
 }
 
 #[tokio::test]
-async fn ejected_validator_pq_registration_is_removed() {
+async fn ejected_validator_exit_moves_last_pq_registration() {
     let spec = Arc::new(ForkName::Heze.make_genesis_spec(Spec::default_spec()));
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec.clone())
@@ -142,14 +142,18 @@ async fn ejected_validator_pq_registration_is_removed() {
         .await;
 
     let mut state = harness.get_current_state();
-    for validator_index in 0..2 {
+    let registration = |validator_index| ValidatorPqRegistration {
+        validator_index,
+        pq_data: Bytes80::repeat_byte(validator_index as u8 + 1),
+        target_index: validator_index,
+        sweep_threshold: 0,
+        slot: Slot::new(0),
+    };
+    for validator_index in 0..3 {
         state
             .validator_pq_registrations_mut()
             .unwrap()
-            .push(ValidatorPqRegistration {
-                validator_index,
-                pq_data: Bytes72::repeat_byte(validator_index as u8),
-            })
+            .push(registration(validator_index))
             .unwrap();
     }
     state.get_validator_mut(0).unwrap().effective_balance = spec.ejection_balance;
@@ -159,12 +163,10 @@ async fn ejected_validator_pq_registration_is_removed() {
         state.get_validator(0).unwrap().exit_epoch,
         spec.far_future_epoch
     );
+    // The ejected validator exits, so the last registration moves into the place of its own.
     assert_eq!(
         state.validator_pq_registrations().unwrap().to_vec(),
-        vec![ValidatorPqRegistration {
-            validator_index: 1,
-            pq_data: Bytes72::repeat_byte(1),
-        }]
+        vec![registration(2), registration(1)]
     );
 }
 
