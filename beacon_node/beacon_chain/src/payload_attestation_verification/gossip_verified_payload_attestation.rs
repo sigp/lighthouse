@@ -98,16 +98,31 @@ impl<T: BeaconChainTypes> VerifiedPayloadAttestationMessage<T> {
         }
 
         let message_epoch = slot.epoch(T::EthSpec::slots_per_epoch());
-        let ptc = with_cached_shuffling(
-            ctx.canonical_head,
-            ctx.shuffling_cache,
-            ctx.store,
-            ctx.builder_onboarding_cache,
-            ctx.spec,
-            beacon_block_root,
-            message_epoch,
-            |cached_shuffling, _| cached_shuffling.ptc_for_slot(slot),
-        )?;
+        let ptc = if ctx.spec.gloas_fork_epoch == Some(message_epoch) {
+            // The PTCs of the Gloas fork epoch are computed by the upgrade from the state at the
+            // start of that epoch, so they depend on the blocks of the epoch before it. The
+            // shuffling cache keys them by the attester shuffling decision root, which does not
+            // cover those blocks, so read them from the state of the block instead.
+            let (_, state) = ctx
+                .store
+                .get_advanced_hot_state(beacon_block_root, slot, block.state_root)
+                .map_err(BeaconChainError::DBError)?
+                .ok_or(BeaconChainError::MissingBeaconState(block.state_root))?;
+            state
+                .get_ptc(slot, ctx.spec)
+                .map_err(BeaconChainError::from)?
+        } else {
+            with_cached_shuffling(
+                ctx.canonical_head,
+                ctx.shuffling_cache,
+                ctx.store,
+                ctx.builder_onboarding_cache,
+                ctx.spec,
+                beacon_block_root,
+                message_epoch,
+                |cached_shuffling, _| cached_shuffling.ptc_for_slot(slot),
+            )?
+        };
 
         // [REJECT] `validator_index` is within `get_ptc(state, data.slot)`.
         if !ptc.0.contains(&(validator_index as usize)) {
