@@ -16,9 +16,9 @@ use types::{
     PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof,
     SignedAggregateAndProofBase, SignedAggregateAndProofElectra, SignedAggregateAndProofGloas,
     SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedInclusionList,
-    SignedProposerPreferences, SignedVoluntaryExit, SingleAttestation, SubnetId,
-    SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedVoluntaryExit, SingleAttestation, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    execution::SignedExecutionProofEnvelope,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,8 +53,6 @@ pub enum PubsubMessage<E: EthSpec> {
     ProposerPreferences(Arc<SignedProposerPreferences>),
     /// Gossipsub message providing notification of an EIP-8025 execution proof.
     ExecutionProof(Arc<SignedExecutionProofEnvelope>),
-    /// Gossipsub message providing notification of a signed inclusion list.
-    InclusionList(Box<SignedInclusionList>),
     /// Gossipsub message providing notification of a light client finality update.
     LightClientFinalityUpdate(Box<LightClientFinalityUpdate<E>>),
     /// Gossipsub message providing notification of a light client optimistic update.
@@ -156,8 +154,12 @@ impl<E: EthSpec> PubsubMessage<E> {
     /// gossipsub encoding.
     ///
     /// Light client updates take the fork digest of their attested header's epoch. At a fork
-    /// transition, the attested header of the first block is still in the old fork. All other
-    /// messages take the current fork digest.
+    /// transition, the attested header of the first block is still in the old fork.
+    ///
+    /// Proposer preferences and execution payload bids take the fork digest of their slot's epoch.
+    /// Both can be published before the fork that their slot is in.
+    ///
+    /// All other messages take the current fork digest.
     pub fn topics(&self, encoding: GossipEncoding, fork_context: &ForkContext) -> Vec<GossipTopic> {
         let fork_digest = match self {
             PubsubMessage::LightClientFinalityUpdate(update) => fork_context.context_bytes(
@@ -168,6 +170,13 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::LightClientOptimisticUpdate(update) => {
                 fork_context.context_bytes(update.get_slot().epoch(E::slots_per_epoch()))
             }
+            PubsubMessage::ProposerPreferences(preferences) => fork_context.context_bytes(
+                preferences
+                    .message
+                    .proposal_slot
+                    .epoch(E::slots_per_epoch()),
+            ),
+            PubsubMessage::ExecutionPayloadBid(bid) => fork_context.context_bytes(bid.epoch()),
             _ => fork_context.current_fork_digest(),
         };
         vec![GossipTopic::new(self.kind(), encoding, fork_digest)]
@@ -195,7 +204,6 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::ExecutionPayloadBid(_) => GossipKind::ExecutionPayloadBid,
             PubsubMessage::ProposerPreferences(_) => GossipKind::ProposerPreferences,
             PubsubMessage::ExecutionProof(_) => GossipKind::ExecutionProof,
-            PubsubMessage::InclusionList(_) => GossipKind::InclusionList,
             PubsubMessage::LightClientFinalityUpdate(_) => GossipKind::LightClientFinalityUpdate,
             PubsubMessage::LightClientOptimisticUpdate(_) => {
                 GossipKind::LightClientOptimisticUpdate
@@ -411,11 +419,7 @@ impl<E: EthSpec> PubsubMessage<E> {
                                     gossip_topic.fork_digest
                                 )
                             })?;
-                        let max_size = if fork_name.heze_enabled() {
-                            E::max_signed_execution_payload_bid_size_heze()
-                        } else {
-                            E::max_signed_execution_payload_bid_size()
-                        };
+                        let max_size = E::max_signed_execution_payload_bid_size();
                         if data.len() > max_size {
                             return Err(format!(
                                 "SignedExecutionPayloadBid size {} exceeds MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE {}",
@@ -448,18 +452,6 @@ impl<E: EthSpec> PubsubMessage<E> {
                         let execution_proof = SignedExecutionProofEnvelope::from_ssz_bytes(data)
                             .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::ExecutionProof(Arc::new(execution_proof)))
-                    }
-                    GossipKind::InclusionList => {
-                        if data.len() > E::max_signed_inclusion_list_size() {
-                            return Err(format!(
-                                "SignedInclusionList size {} exceeds MAX_SIGNED_INCLUSION_LIST_SIZE {}",
-                                data.len(),
-                                E::max_signed_inclusion_list_size()
-                            ));
-                        }
-                        let inclusion_list = SignedInclusionList::from_ssz_bytes(data)
-                            .map_err(|e| format!("{:?}", e))?;
-                        Ok(PubsubMessage::InclusionList(Box::new(inclusion_list)))
                     }
                     GossipKind::LightClientFinalityUpdate => {
                         let light_client_finality_update = match fork_context
@@ -527,7 +519,6 @@ impl<E: EthSpec> PubsubMessage<E> {
             PubsubMessage::ExecutionPayloadBid(data) => data.as_ssz_bytes(),
             PubsubMessage::ProposerPreferences(data) => data.as_ssz_bytes(),
             PubsubMessage::ExecutionProof(data) => data.as_ssz_bytes(),
-            PubsubMessage::InclusionList(data) => data.as_ssz_bytes(),
             PubsubMessage::LightClientFinalityUpdate(data) => data.as_ssz_bytes(),
             PubsubMessage::LightClientOptimisticUpdate(data) => data.as_ssz_bytes(),
         }
@@ -673,8 +664,7 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                 write!(
                     f,
                     "Execution payload bid: slot: {:?} value: {:?}",
-                    data.message().slot(),
-                    data.message().value()
+                    data.message.slot, data.message.value
                 )
             }
             PubsubMessage::ProposerPreferences(data) => {
@@ -689,13 +679,6 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
                     f,
                     "Execution proof: beacon_block_root: {:?}, proof_type: {:?}, validator_index: {:?}",
                     data.message.beacon_block_root, data.message.proof_type, data.validator_index
-                )
-            }
-            PubsubMessage::InclusionList(data) => {
-                write!(
-                    f,
-                    "Inclusion list: slot: {:?}, validator_index: {:?}",
-                    data.message.slot, data.message.validator_index
                 )
             }
             PubsubMessage::LightClientFinalityUpdate(_data) => {
@@ -763,13 +746,6 @@ mod tests {
         ForkContext::new::<E>(Slot::new(0), Hash256::ZERO, &spec)
     }
 
-    fn heze_fork_context() -> ForkContext {
-        let mut spec = pre_gloas_spec();
-        spec.gloas_fork_epoch = Some(Epoch::new(0));
-        spec.heze_fork_epoch = Some(Epoch::new(0));
-        ForkContext::new::<E>(Slot::new(0), Hash256::ZERO, &spec)
-    }
-
     #[test]
     fn light_client_updates_use_attested_header_fork_digest() {
         let fork_epoch = Epoch::new(2);
@@ -819,6 +795,40 @@ mod tests {
             block.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,
             current_digest
         );
+    }
+
+    #[test]
+    fn proposer_preferences_and_bids_use_slot_epoch_fork_digest() {
+        let gloas_epoch = Epoch::new(2);
+        let mut spec = pre_gloas_spec();
+        spec.gloas_fork_epoch = Some(gloas_epoch);
+        let gloas_slot = gloas_epoch.start_slot(E::slots_per_epoch());
+        let last_pre_gloas_slot = gloas_slot - 1;
+
+        // The digest follows the message's slot on both sides of the fork.
+        for current_slot in [last_pre_gloas_slot, gloas_slot] {
+            let fork_context = ForkContext::new::<E>(current_slot, Hash256::ZERO, &spec);
+            for message_slot in [last_pre_gloas_slot, gloas_slot] {
+                let mut preferences = SignedProposerPreferences::empty();
+                preferences.message.proposal_slot = message_slot;
+                let mut bid = SignedExecutionPayloadBid::<E>::empty();
+                bid.message.slot = message_slot;
+
+                let expected_digest =
+                    fork_context.context_bytes(message_slot.epoch(E::slots_per_epoch()));
+                for message in [
+                    PubsubMessage::<E>::ProposerPreferences(Arc::new(preferences)),
+                    PubsubMessage::ExecutionPayloadBid(Box::new(bid)),
+                ] {
+                    assert_eq!(
+                        message.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,
+                        expected_digest,
+                        "{:?} at slot {current_slot} for slot {message_slot}",
+                        message.kind()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -972,37 +982,5 @@ mod tests {
             !err.contains("MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn heze_execution_payload_bid_size_bound() {
-        let fork_context = heze_fork_context();
-        let gloas_max = E::max_signed_execution_payload_bid_size();
-        let heze_max = E::max_signed_execution_payload_bid_size_heze();
-        assert!(heze_max > gloas_max);
-
-        let err = decode_oversized(&fork_context, GossipKind::ExecutionPayloadBid, heze_max + 1)
-            .unwrap_err();
-        assert!(
-            err.contains("MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE"),
-            "{err}"
-        );
-        let err =
-            decode_oversized(&fork_context, GossipKind::ExecutionPayloadBid, heze_max).unwrap_err();
-        assert!(
-            !err.contains("MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn heze_inclusion_list_size_bound() {
-        let max = E::max_signed_inclusion_list_size();
-        let err = decode_oversized(&gloas_fork_context(), GossipKind::InclusionList, max + 1)
-            .unwrap_err();
-        assert!(err.contains("MAX_SIGNED_INCLUSION_LIST_SIZE"), "{err}");
-        let err =
-            decode_oversized(&gloas_fork_context(), GossipKind::InclusionList, max).unwrap_err();
-        assert!(!err.contains("MAX_SIGNED_INCLUSION_LIST_SIZE"), "{err}");
     }
 }
