@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::string::ToString;
 use std::time::Duration;
 use tempfile::TempDir;
-use types::{Address, Slot};
+use types::{Address, Slot, new_non_zero_usize};
 use validator_client::Config;
 
 /// Returns the `lighthouse validator_client` command.
@@ -658,8 +658,17 @@ fn monitoring_endpoint() {
         .with_config(|config| {
             let api_conf = config.monitoring_api.as_ref().unwrap();
             assert_eq!(api_conf.monitoring_endpoint.as_str(), "http://example:8000");
-            assert_eq!(api_conf.update_period_secs, Some(30));
+            assert_eq!(api_conf.update_period_secs, Some(new_non_zero_usize(30)));
         });
+}
+
+#[test]
+#[should_panic(expected = "invalid value '0' for '--monitoring-endpoint-period <SECONDS>'")]
+fn monitoring_endpoint_rejects_zero_period() {
+    CommandLineTest::new()
+        .flag("monitoring-endpoint", Some("http://example:8000"))
+        .flag("monitoring-endpoint-period", Some("0"))
+        .run();
 }
 
 #[test]
