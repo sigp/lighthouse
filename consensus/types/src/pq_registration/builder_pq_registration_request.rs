@@ -6,7 +6,7 @@ use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
 use crate::{
-    core::{Address, Bytes36},
+    core::{Address, Bytes40},
     fork::ForkName,
 };
 
@@ -17,7 +17,7 @@ pub struct BuilderPqRegistrationRequest {
     #[serde(with = "serde_utils::address_hex")]
     pub source_address: Address,
     pub builder_pubkey: PublicKeyBytes,
-    pub pq_data: Bytes36,
+    pub pq_data: Bytes40,
 }
 
 impl BuilderPqRegistrationRequest {
@@ -25,7 +25,7 @@ impl BuilderPqRegistrationRequest {
         Self {
             source_address: Address::repeat_byte(0),
             builder_pubkey: PublicKeyBytes::empty(),
-            pq_data: Bytes36::ZERO,
+            pq_data: Bytes40::ZERO,
         }
         .as_ssz_bytes()
         .len()
@@ -40,6 +40,6 @@ mod tests {
 
     #[test]
     fn ssz_size() {
-        assert_eq!(BuilderPqRegistrationRequest::max_size(), 104);
+        assert_eq!(BuilderPqRegistrationRequest::max_size(), 108);
     }
 }
