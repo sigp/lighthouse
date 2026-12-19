@@ -20,7 +20,6 @@ fixed_bytes = { workspace = true }
 hashlink = { workspace = true }
 itertools = { workspace = true }
 leveldb = { version = "0.8.6", optional = true, default-features = false }
-logging = { workspace = true }
 metrics = { workspace = true }
 milhouse = { workspace = true }
 parking_lot = { workspace = true }
@@ -33,7 +32,6 @@ state_processing = { workspace = true }
 strum = { workspace = true }
 superstruct = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
 xdelta3 = { workspace = true }

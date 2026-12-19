@@ -162,8 +162,8 @@ pub enum SyncMessage<E: EthSpec> {
     /// manager to attempt to find the block matching the unknown hash.
     UnknownBlockHashFromAttestation(PeerId, Hash256),
 
-    /// A peer has sent a payload-present attestation (`index == 1`) for a block whose execution
-    /// payload envelope we have not seen. This triggers the manager to fetch the payload envelope
+    /// A peer has sent a payload-present attestation (`index == 1`) or PTC vote for a block whose
+    /// execution payload envelope we have not seen. This triggers the manager to fetch the payload envelope
     /// for `block_root` via `ExecutionPayloadEnvelopesByRoot`.
     UnknownPayloadEnvelopeFromAttestation(PeerId, Hash256),
 
@@ -701,7 +701,7 @@ impl<T: BeaconChainTypes> SyncManager<T> {
 
                         // If backfill is complete, check if we have a pending custody backfill to complete
                         let anchor_info = self.chain.store.get_anchor_info();
-                        if anchor_info.block_backfill_complete(self.chain.genesis_backfill_slot) {
+                        if anchor_info.block_backfill_complete(self.chain.genesis_backfill_slot()) {
                             match self.custody_backfill_sync.start(&mut self.network) {
                                 Ok(SyncStart::Syncing {
                                     completed,
