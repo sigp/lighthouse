@@ -101,6 +101,21 @@ fn validators_dir_alias_flags() {
 }
 
 #[test]
+fn validators_dir_flag_sets_log_dir() {
+    let dir = TempDir::new().expect("Unable to create temporary directory");
+    let validators_dir = dir.path().join("validators");
+    CommandLineTest::new()
+        .flag("validators-dir", validators_dir.to_str())
+        .flag("secrets-dir", dir.path().join("secrets").to_str())
+        .run_with_no_datadir()
+        .with_config(|config| {
+            assert_eq!(config.validator_dir, validators_dir);
+        });
+    // Without `--logfile-dir`, the logs are written next to the validators.
+    assert!(validators_dir.join("logs").is_dir());
+}
+
+#[test]
 fn beacon_nodes_flag() {
     CommandLineTest::new()
         .flag(
