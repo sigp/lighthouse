@@ -130,6 +130,11 @@ impl<E: EthSpec> Case for TransitionTest<E> {
         let mut state = self.pre.clone();
         let mut expected = self.post.clone();
         let spec = &self.spec;
+        // Post-Gloas proposer selection reads the slashings cache, which a node builds when it
+        // loads a state. A Gloas pre-state crosses an epoch boundary before any block builds it.
+        state
+            .build_caches(spec)
+            .map_err(|e| Error::InternalError(format!("failed to build caches: {e:?}")))?;
         let mut processed_blocks = 0;
 
         let mut result: Result<_, String> = self
