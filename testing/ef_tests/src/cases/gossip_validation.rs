@@ -12,7 +12,7 @@ use beacon_chain::payload_envelope_verification::gossip_verified_envelope::Gossi
 use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::slot_clock::{SlotClock, TestingSlotClock};
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
-use beacon_chain::{BlockError, NotifyExecutionLayer, PayloadVerificationStatus};
+use beacon_chain::{BlockError, ChainConfig, NotifyExecutionLayer, PayloadVerificationStatus};
 use bls::Signature;
 use execution_layer::{PayloadStatusV1, PayloadStatusV1Status};
 use lighthouse_network::types::{GossipEncoding, GossipKind};
@@ -309,6 +309,11 @@ impl<E: EthSpec> GossipTester<E> {
         let harness_builder = || {
             BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
                 .spec(spec.clone())
+                // The upstream vectors exercise the consensus-spec gossip rules for slashings.
+                .chain_config(ChainConfig {
+                    allow_attester_slashings: true,
+                    ..ChainConfig::default()
+                })
                 .keypairs(vec![])
                 .mock_execution_layer()
                 .recalculate_fork_times_with_genesis(genesis_time)

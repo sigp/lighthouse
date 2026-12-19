@@ -2995,11 +2995,28 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.op_pool.insert_proposer_slashing(proposer_slashing)
     }
 
+    fn store_disables_attester_slashings(&self, fork_choice: &BeaconForkChoice<T>) -> bool {
+        let store_epoch = fork_choice
+            .fc_store()
+            .get_current_slot()
+            .epoch(T::EthSpec::slots_per_epoch());
+        self.config
+            .attester_slashings_disabled(store_epoch, &self.spec)
+    }
+
+    /// Whether the current fork-choice store epoch suspends standalone attester slashings.
+    pub fn attester_slashings_disabled(&self) -> bool {
+        self.store_disables_attester_slashings(&self.canonical_head.fork_choice_read_lock())
+    }
+
     /// Verify an attester slashing before allowing it to propagate on the gossip network.
     pub fn verify_attester_slashing_for_gossip(
         &self,
         attester_slashing: AttesterSlashing<T::EthSpec>,
     ) -> Result<ObservationOutcome<AttesterSlashing<T::EthSpec>, T::EthSpec>, Error> {
+        if self.attester_slashings_disabled() {
+            return Err(Error::AttesterSlashingsDisabled);
+        }
         let wall_clock_state = self.wall_clock_state()?;
 
         Ok(self.observed_attester_slashings.lock().verify_and_observe(
@@ -3017,10 +3034,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         attester_slashing: SigVerifiedOp<AttesterSlashing<T::EthSpec>, T::EthSpec>,
     ) {
-        // Add to fork choice.
-        self.canonical_head
-            .fork_choice_write_lock()
-            .on_attester_slashing(attester_slashing.as_inner().to_ref());
+        {
+            // The slasher also calls this directly, and the store can tick after gossip validation.
+            let mut fork_choice = self.canonical_head.fork_choice_write_lock();
+            if self.store_disables_attester_slashings(&fork_choice) {
+                return;
+            }
+            fork_choice.on_attester_slashing(attester_slashing.as_inner().to_ref());
+        }
 
         if let Some(event_handler) = self.event_handler.as_ref()
             && event_handler.has_attester_slashing_subscribers()
@@ -3243,20 +3264,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         filtered_chain_segment.push((block_root, block));
                     }
                 }
-                // The block has a known parent that does not descend from the finalized block.
-                // There is no need to process this block or any children.
-                Err(BlockError::NotFinalizedDescendant { block_parent_root }) => {
+                // Fail the batch for invalid blocks and local errors. Treating these as irrelevant
+                // would report a successful sync after silently truncating the segment.
+                Err(
+                    error @ (BlockError::NotFinalizedDescendant { .. }
+                    | BlockError::AttesterSlashingsDisabled
+                    | BlockError::BeaconChainError(_)),
+                ) => {
                     return Err(Box::new(ChainSegmentResult::Failed {
                         imported_blocks,
-                        error: BlockError::NotFinalizedDescendant { block_parent_root },
-                    }));
-                }
-                // If there was an error whilst determining if the block was invalid, return that
-                // error.
-                Err(BlockError::BeaconChainError(e)) => {
-                    return Err(Box::new(ChainSegmentResult::Failed {
-                        imported_blocks,
-                        error: BlockError::BeaconChainError(e),
+                        error,
                     }));
                 }
                 // If the block was decided to be irrelevant for any other reason, don't include

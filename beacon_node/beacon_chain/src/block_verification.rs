@@ -325,6 +325,8 @@ pub enum BlockError {
         max_blobs_at_epoch: usize,
         block: usize,
     },
+    /// The block contains an attester slashing while EIP-8560 is active.
+    AttesterSlashingsDisabled,
     /// The bid's parent_block_root does not match the block's parent_root.
     ///
     /// ## Peer scoring
@@ -1117,7 +1119,9 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             validate_execution_payload_for_gossip(&parent_block, block.message(), chain)?;
         }
 
-        // The proposal is stored before the two checks above, so a block that failed them is seen
+        check_block_attester_slashings(block.message(), chain)?;
+
+        // The proposal is stored before the checks above, so a block that failed them is seen
         // as a duplicate when it is received again. Report it as known only after it has passed
         // them, so that it fails with the same error as the first time.
         if matches!(seen_block, SeenBlock::Duplicate) {
@@ -1915,6 +1919,20 @@ pub fn check_block_is_finalized_checkpoint_or_descendant<
     }
 }
 
+fn check_block_attester_slashings<T: BeaconChainTypes>(
+    block: BeaconBlockRef<'_, T::EthSpec>,
+    chain: &BeaconChain<T>,
+) -> Result<(), BlockError> {
+    if block.body().attester_slashings_len() != 0
+        && chain
+            .config
+            .attester_slashings_disabled(block.epoch(), &chain.spec)
+    {
+        return Err(BlockError::AttesterSlashingsDisabled);
+    }
+    Ok(())
+}
+
 /// Performs simple, cheap checks to ensure that the block is relevant to be imported.
 ///
 /// `Ok(block_root)` is returned if the block passes these checks and should progress with
@@ -1963,6 +1981,7 @@ pub fn check_block_relevancy<T: BeaconChainTypes>(
         return Err(BlockError::DuplicateFullyImported(block_root));
     }
 
+    check_block_attester_slashings(block, chain)?;
     Ok(block_root)
 }
 

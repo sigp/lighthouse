@@ -663,6 +663,8 @@ pub fn get_config<E: EthSpec>(
 
     client_config.chain.max_network_size = spec.max_payload_size as usize;
 
+    client_config.chain.allow_attester_slashings = cli_args.get_flag("allow-attester-slashings");
+
     if cli_args.get_flag("slasher") {
         let slasher_dir = if let Some(slasher_dir) = cli_args.get_one::<String>("slasher-dir") {
             PathBuf::from(slasher_dir)

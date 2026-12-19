@@ -125,6 +125,7 @@ pub async fn build_libp2p_instance(
         enr_fork_id: EnrForkId::default(),
         fork_context: Arc::new(fork_context(fork_name, &chain_spec)),
         chain_spec,
+        attester_slashings_disabled: Box::new(|| false),
         libp2p_registry: None,
     };
     Libp2pInstance(

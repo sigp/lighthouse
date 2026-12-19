@@ -2,7 +2,7 @@ use crate::custody_context::NodeCustodyType;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
-use types::{Checkpoint, Hash256};
+use types::{ChainSpec, Checkpoint, Epoch, ForkName, Hash256};
 
 pub const DEFAULT_FORK_CHOICE_BEFORE_PROPOSAL_TIMEOUT: u64 = 250;
 
@@ -120,6 +120,9 @@ pub struct ChainConfig {
     /// Whether the Fast Confirmation Rule (FCR), which feeds `confirmed_root` into the
     /// EL's `safe_block_hash` for faster block confirmation, is enabled.
     pub fast_confirmation: FastConfirmationMode,
+    /// Opt out of EIP-8560 and allow attester slashings during the suspension.
+    #[serde(default)]
+    pub allow_attester_slashings: bool,
     /// Disable proposer re-org
     pub disable_proposer_reorg: bool,
     /// Verify the recomputed execution block hash of Gloas payload envelopes during historical
@@ -145,6 +148,17 @@ impl FastConfirmationMode {
     /// Returns `true` when FCR should run.
     pub fn is_enabled(self) -> bool {
         matches!(self, FastConfirmationMode::Enabled)
+    }
+}
+
+impl ChainConfig {
+    pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
+        // EIP-8560 ends at Izar. Heze is the last supported fork before Izar.
+        !self.allow_attester_slashings
+            && matches!(
+                spec.fork_name_at_epoch(epoch),
+                ForkName::Gloas | ForkName::Heze
+            )
     }
 }
 
@@ -190,6 +204,7 @@ impl Default for ChainConfig {
             enable_partial_columns: true,
             node_custody_type: NodeCustodyType::Fullnode,
             fast_confirmation: FastConfirmationMode::Disabled,
+            allow_attester_slashings: false,
             disable_proposer_reorg: false,
             verify_envelope_payload_hash_on_cl: true,
         }

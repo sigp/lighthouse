@@ -459,6 +459,9 @@ Options:
           Print version
 
 Flags:
+      --allow-attester-slashings
+          Allow attester slashings during the EIP-8560 suspension (Gloas until
+          Izar).
       --allow-insecure-genesis-sync
           Enable syncing from genesis, which is generally insecure and
           incompatible with data availability checks. Checkpoint syncing is the

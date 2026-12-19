@@ -3,7 +3,7 @@
 #![cfg(not(debug_assertions))]
 
 use beacon_chain::{
-    BeaconChainError,
+    BeaconChainError, BlockError, ChainConfig, ChainSegmentResult, NotifyExecutionLayer,
     observed_operations::ObservationOutcome,
     test_utils::{
         AttestationStrategy, BeaconChainHarness, BlockStrategy, DiskHarnessType,
@@ -11,9 +11,12 @@ use beacon_chain::{
     },
 };
 use bls::Keypair;
+use fork_choice::ForkChoiceStore;
+use state_processing::VerifyOperation;
 use state_processing::per_block_processing::errors::{
     AttesterSlashingInvalid, BlockOperationError, ExitInvalid, ProposerSlashingInvalid,
 };
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 use store::StoreConfig;
 use store::database::interface::BeaconNodeBackend;
@@ -407,9 +410,7 @@ async fn slashings_cache_matches_state_after_block_import() {
 
 #[test]
 fn attester_slashing() {
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path);
-    let harness = get_harness(store.clone(), VALIDATOR_COUNT);
+    let harness = get_fork_harness(ForkName::Fulu);
 
     // First third of the validators
     let first_third = (0..VALIDATOR_COUNT as u64 / 3).collect::<Vec<_>>();
@@ -478,9 +479,7 @@ fn attester_slashing() {
 
 #[tokio::test]
 async fn attester_slashing_duplicate_in_state() {
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path);
-    let harness = get_harness(store.clone(), VALIDATOR_COUNT);
+    let harness = get_fork_harness(ForkName::Fulu);
 
     // Slash a validator.
     let slashed_validator = 0;
@@ -534,15 +533,176 @@ async fn attester_slashing_duplicate_in_state() {
 }
 
 fn get_fork_harness(fork_name: ForkName) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    let spec = Arc::new(fork_name.make_genesis_spec(E::default_spec()));
+    slashing_harness(fork_name.make_genesis_spec(E::default_spec()), true)
+}
+
+fn slashing_harness(
+    spec: ChainSpec,
+    allow_attester_slashings: bool,
+) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+    let spec = Arc::new(spec);
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec)
+        .chain_config(ChainConfig {
+            allow_attester_slashings,
+            verify_envelope_payload_hash_on_cl: false,
+            ..Default::default()
+        })
         .keypairs(KEYPAIRS.to_vec())
         .fresh_ephemeral_store()
         .mock_execution_layer()
         .build();
     harness.advance_slot();
     harness
+}
+
+fn equivocating_indices(harness: &BeaconChainHarness<EphemeralHarnessType<E>>) -> BTreeSet<u64> {
+    harness
+        .chain
+        .canonical_head
+        .fork_choice_read_lock()
+        .fc_store()
+        .equivocating_indices()
+        .clone()
+}
+
+#[tokio::test]
+async fn eip_8560_ignores_standalone_slashings() {
+    for fork in [ForkName::Gloas, ForkName::Heze] {
+        let harness = slashing_harness(fork.make_genesis_spec(E::default_spec()), false);
+        for indices in [vec![0], vec![0, 1]] {
+            assert!(matches!(
+                harness
+                    .chain
+                    .verify_attester_slashing_for_gossip(harness.make_attester_slashing(indices)),
+                Err(BeaconChainError::AttesterSlashingsDisabled)
+            ));
+        }
+        assert!(equivocating_indices(&harness).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn eip_8560_block_import_gossip_and_production() {
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let unrestricted = slashing_harness(spec.clone(), true);
+    let enforcing = slashing_harness(spec, false);
+    unrestricted.add_attester_slashing(vec![0]).unwrap();
+    let (contents, _, _) = unrestricted
+        .make_block_with_envelope(
+            unrestricted.get_current_state(),
+            unrestricted.get_current_slot(),
+        )
+        .await;
+    assert_eq!(contents.0.message().body().attester_slashings_len(), 1);
+
+    assert!(matches!(
+        enforcing
+            .chain
+            .verify_block_for_gossip(contents.0.clone())
+            .await
+            .unwrap_err()
+            .into_block_error(),
+        BlockError::AttesterSlashingsDisabled
+    ));
+    assert!(matches!(
+        enforcing.process_block_result(contents.clone()).await,
+        Err(BlockError::AttesterSlashingsDisabled)
+    ));
+    let range_block = enforcing
+        .build_range_sync_block_from_blobs(contents.0.clone(), contents.1.clone())
+        .unwrap();
+    assert!(matches!(
+        enforcing
+            .chain
+            .process_chain_segment(vec![range_block], NotifyExecutionLayer::Yes)
+            .await,
+        ChainSegmentResult::Failed {
+            error: BlockError::AttesterSlashingsDisabled,
+            ..
+        }
+    ));
+    assert!(equivocating_indices(&enforcing).is_empty());
+
+    // Even evidence retained from before activation cannot enter a proposal.
+    let retained = enforcing
+        .make_attester_slashing(vec![0])
+        .validate(&enforcing.get_current_state(), &enforcing.spec)
+        .unwrap();
+    enforcing.chain.op_pool.insert_attester_slashing(retained);
+    enforcing.add_proposer_slashing(2).unwrap();
+    let ((block, _), _, _) = enforcing
+        .make_block_with_envelope(enforcing.get_current_state(), enforcing.get_current_slot())
+        .await;
+    assert_eq!(block.message().body().attester_slashings_len(), 0);
+    assert_eq!(block.message().body().proposer_slashings().len(), 1);
+
+    // Restart the rejecting node with enforcement disabled. Its saved pool and the
+    // previously rejected block must both be usable under the new policy.
+    enforcing.chain.persist_op_pool().unwrap();
+    let store = enforcing.chain.store.clone();
+    let clock = enforcing.chain.slot_clock.clone();
+    let config = ChainConfig {
+        allow_attester_slashings: true,
+        ..enforcing.chain.config.clone()
+    };
+    drop(enforcing);
+    let resumed = BeaconChainHarness::builder(E::default())
+        .spec(unrestricted.spec.clone())
+        .chain_config(config)
+        .keypairs(KEYPAIRS.to_vec())
+        .resumed_ephemeral_store(store)
+        .testing_slot_clock(clock)
+        .mock_execution_layer()
+        .build();
+    let (_, slashings, _) = resumed
+        .chain
+        .op_pool
+        .get_slashings_and_exits(&resumed.get_current_state(), &resumed.spec);
+    assert_eq!(slashings, vec![resumed.make_attester_slashing(vec![0])]);
+    resumed.process_block_result(contents).await.unwrap();
+}
+
+#[tokio::test]
+async fn eip_8560_uses_store_epoch_for_gossip_and_block_epoch_for_import() {
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(Epoch::new(1));
+    let harness = slashing_harness(spec, false);
+    let slashing = harness.make_attester_slashing(vec![0, 1]);
+    let ObservationOutcome::New(verified) = harness
+        .chain
+        .verify_attester_slashing_for_gossip(slashing.clone())
+        .unwrap()
+    else {
+        panic!("expected a new pre-Gloas slashing");
+    };
+    harness
+        .chain
+        .op_pool
+        .insert_attester_slashing(verified.clone());
+    let (contents, _, _) = harness
+        .make_block_with_envelope(harness.get_current_state(), harness.get_current_slot())
+        .await;
+    assert_eq!(contents.0.message().body().attester_slashings_len(), 1);
+
+    let activation_slot = Epoch::new(1).start_slot(E::slots_per_epoch());
+    harness.set_current_slot(activation_slot);
+    harness
+        .chain
+        .canonical_head
+        .fork_choice_write_lock()
+        .update_time(activation_slot)
+        .unwrap();
+    assert!(matches!(
+        harness.chain.verify_attester_slashing_for_gossip(slashing),
+        Err(BeaconChainError::AttesterSlashingsDisabled)
+    ));
+    harness.chain.import_attester_slashing(verified);
+    assert!(equivocating_indices(&harness).is_empty());
+
+    // The same proof still applies when importing its pre-Gloas block.
+    harness.process_block_result(contents).await.unwrap();
+    assert_eq!(equivocating_indices(&harness), BTreeSet::from([0, 1]));
 }
 
 #[tokio::test]
