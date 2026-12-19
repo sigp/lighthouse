@@ -472,24 +472,13 @@ fn log2_int(x: u32) -> u32 {
     31 - x.leading_zeros()
 }
 
-// We only check the size of the `iv` is non-zero as there is no guidance about
-// this on EIP-2335.
-//
-// Reference:
-//
-// - https://github.com/ethereum/EIPs/issues/2339#issuecomment-623865023
+// The `iv` of aes-128-ctr is the initial counter block, so it must be exactly one AES block.
 fn validate_aes_iv(iv: &[u8]) -> Result<(), Error> {
-    if iv.is_empty() {
+    if iv.len() != IV_SIZE {
         return Err(Error::IncorrectIvSize {
             expected: IV_SIZE,
             len: iv.len(),
         });
-    } else if iv.len() != IV_SIZE {
-        eprintln!(
-            "WARN: AES IV length incorrect is {}, should be {}",
-            iv.len(),
-            IV_SIZE
-        );
     }
     Ok(())
 }
