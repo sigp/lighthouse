@@ -2797,6 +2797,7 @@ pub async fn serve<T: BeaconChainTypes>(
             eth_v1.clone(),
             chain_filter.clone(),
             validator_subscription_tx_filter.clone(),
+            network_tx_filter.clone(),
             task_spawner_filter.clone(),
         );
 

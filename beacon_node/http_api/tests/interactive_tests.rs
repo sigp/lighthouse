@@ -14,7 +14,8 @@ use beacon_processor::{Work, WorkEvent, work_reprocessing_queue::ReprocessQueueM
 use eth2::types::DepositContractData;
 use eth2::types::ProduceBlockV3Response;
 use eth2::types::{
-    BroadcastValidation, PublishBlockRequest, SignedExecutionPayloadEnvelopeContents,
+    BeaconCommitteeSubscription, BroadcastValidation, PublishBlockRequest,
+    SignedExecutionPayloadEnvelopeContents,
 };
 use eth2::{BeaconNodeHttpClient, Timeouts};
 use execution_layer::{ForkchoiceState, PayloadAttributes};
@@ -1270,6 +1271,194 @@ async fn prepare_beacon_proposer_before_genesis_sets_cgc_from_genesis() {
     assert_eq!(
         chain.earliest_custodied_data_column_epoch(),
         Some(Epoch::new(0))
+    );
+}
+
+// Test that committee subscriptions alone raise CGC (beacon-APIs #608).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_committee_subscriptions_register_validators_for_custody() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let validator_count = 64;
+    let min_cgc = spec.custody_requirement;
+
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
+    let chain = &tester.harness.chain;
+    let custody_context = &chain.custody_context;
+
+    assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+
+    let subscriptions = (0..validator_count as u64)
+        .map(|validator_index| BeaconCommitteeSubscription {
+            validator_index,
+            committee_index: 0,
+            committees_at_slot: 1,
+            slot: Slot::new(1),
+            is_aggregator: false,
+        })
+        .collect::<Vec<_>>();
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        custody_context.custody_group_count_at_head(),
+        validator_count as u64
+    );
+}
+
+// Test that an empty committee subscription body does not raise CGC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_beacon_committee_subscriptions_do_not_raise_cgc() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let min_cgc = spec.custody_requirement;
+    let tester = InteractiveTester::<E>::new(Some(spec), 8).await;
+    let custody_context = &tester.harness.chain.custody_context;
+
+    assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&[])
+        .await
+        .unwrap();
+
+    assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+}
+
+// Test that validators sharing a committee each count toward CGC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_committee_subscriptions_count_validators_sharing_committee() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    // Exceed `validator_custody_requirement` so CGC equals the registered count.
+    let n = spec.validator_custody_requirement.saturating_add(1);
+    let tester = InteractiveTester::<E>::new(Some(spec), n as usize).await;
+    let custody_context = &tester.harness.chain.custody_context;
+
+    let subscriptions = (0..n)
+        .map(|validator_index| BeaconCommitteeSubscription {
+            validator_index,
+            committee_index: 0,
+            committees_at_slot: 1,
+            slot: Slot::new(1),
+            is_aggregator: validator_index == 0,
+        })
+        .collect::<Vec<_>>();
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+
+    assert_eq!(custody_context.custody_group_count_at_head(), n);
+}
+
+// Test that unknown validator indices are ignored without failing the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_committee_subscriptions_ignore_unknown_validator_indices() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    // Exceed `validator_custody_requirement` so CGC equals the valid count.
+    let n = spec.validator_custody_requirement.saturating_add(1);
+    let tester = InteractiveTester::<E>::new(Some(spec), n as usize).await;
+    let custody_context = &tester.harness.chain.custody_context;
+
+    let mut subscriptions = (0..n)
+        .map(|validator_index| BeaconCommitteeSubscription {
+            validator_index,
+            committee_index: 0,
+            committees_at_slot: 1,
+            slot: Slot::new(1),
+            is_aggregator: false,
+        })
+        .collect::<Vec<_>>();
+    subscriptions.push(BeaconCommitteeSubscription {
+        validator_index: u64::MAX,
+        committee_index: 0,
+        committees_at_slot: 1,
+        slot: Slot::new(1),
+        is_aggregator: false,
+    });
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+
+    assert_eq!(custody_context.custody_group_count_at_head(), n);
+}
+
+// Test that prepare and committee subscription custody registration is idempotent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_and_subscriptions_custody_registration_is_idempotent() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let validator_count = 32;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
+    let custody_context = &tester.harness.chain.custody_context;
+
+    let preparation_data = (0..validator_count as u64)
+        .map(|validator_index| ProposerPreparationData {
+            validator_index,
+            fee_recipient: Address::repeat_byte(1),
+        })
+        .collect::<Vec<_>>();
+    tester
+        .client
+        .post_validator_prepare_beacon_proposer(&preparation_data)
+        .await
+        .unwrap();
+
+    let cgc_after_prepare = custody_context.custody_group_count_at_head();
+    assert_eq!(cgc_after_prepare, validator_count as u64);
+
+    let subscriptions = (0..validator_count as u64)
+        .map(|validator_index| BeaconCommitteeSubscription {
+            validator_index,
+            committee_index: 0,
+            committees_at_slot: 1,
+            slot: Slot::new(1),
+            is_aggregator: false,
+        })
+        .collect::<Vec<_>>();
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        custody_context.custody_group_count_at_head(),
+        cgc_after_prepare
     );
 }
 
