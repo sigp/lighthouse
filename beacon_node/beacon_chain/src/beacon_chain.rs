@@ -6976,13 +6976,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Fetch payload attributes from the execution layer's cache, or compute them from scratch
         // if no matching entry is found. This saves recomputing the withdrawals which can take
         // considerable time to compute if a state load is required.
+        //
+        // Gloas inserts only after the send lock so preference fields can be re-checked before
+        // caching (including if they arrive during the withdrawals computation), and so a
+        // superseded run does not leave a stale entry.
         let head_root = forkchoice_update_params.head_root;
         let prepare_slot_fork = self.spec.fork_name_at_slot::<T::EthSpec>(prepare_slot);
-        let payload_attributes = if let Some(payload_attributes) = execution_layer
+        let (mut payload_attributes, from_cache) = if let Some(payload_attributes) = execution_layer
             .payload_attributes(prepare_slot, head_root, build_payload_status)
             .await
         {
-            payload_attributes
+            (payload_attributes, true)
         } else {
             let withdrawals = if prepare_slot_fork.capella_enabled() {
                 let chain = self.clone();
@@ -7013,39 +7017,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None
             };
 
-            let proposer_preferences = if prepare_slot_fork.gloas_enabled() {
-                let preferences = self
-                    .gossip_verified_proposer_preferences_cache
-                    .get_preferences(&prepare_slot, proposer_shuffling_decision_root);
-                if preferences.is_none() {
-                    debug!(
-                        %proposer,
-                        "No proposer preferences, using preparation data and the default gas limit"
-                    );
-                }
-                preferences
+            let (target_gas_limit, fee_recipient) = if prepare_slot_fork.gloas_enabled() {
+                let (target_gas_limit, fee_recipient) = self
+                    .gloas_payload_preference_fields(
+                        prepare_slot,
+                        proposer_shuffling_decision_root,
+                        proposer,
+                        &execution_layer,
+                    )
+                    .await;
+                (Some(target_gas_limit), fee_recipient)
             } else {
-                None
-            };
-
-            let target_gas_limit = if prepare_slot_fork.gloas_enabled() {
-                Some(
-                    proposer_preferences
-                        .as_ref()
-                        .map(|preferences| preferences.message.target_gas_limit)
-                        .unwrap_or_else(|| {
-                            self.spec.default_gas_limit(
-                                prepare_slot.epoch(T::EthSpec::slots_per_epoch()),
-                            )
-                        }),
+                (
+                    None,
+                    execution_layer.get_suggested_fee_recipient(proposer).await,
                 )
-            } else {
-                None
-            };
-
-            let fee_recipient = match proposer_preferences {
-                Some(preferences) => preferences.message.fee_recipient,
-                None => execution_layer.get_suggested_fee_recipient(proposer).await,
             };
 
             let payload_attributes = PayloadAttributes::new(
@@ -7061,26 +7047,27 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 target_gas_limit,
             );
 
-            execution_layer
-                .insert_proposer(
-                    prepare_slot,
-                    head_root,
-                    build_payload_status,
-                    proposer,
-                    payload_attributes.clone(),
-                )
-                .await;
+            // Insert immediately pre-Gloas. Gloas waits until after the send lock.
+            if !prepare_slot_fork.gloas_enabled() {
+                execution_layer
+                    .insert_proposer(
+                        prepare_slot,
+                        head_root,
+                        build_payload_status,
+                        proposer,
+                        payload_attributes.clone(),
+                    )
+                    .await;
 
-            // Only push a log to the user if this is the first time we've seen this proposer for
-            // this slot.
-            info!(
-                %prepare_slot,
-                validator = proposer,
-                parent_root = ?head_root,
-                payload_status = ?build_payload_status,
-                "Prepared beacon proposer"
-            );
-            payload_attributes
+                info!(
+                    %prepare_slot,
+                    validator = proposer,
+                    parent_root = ?head_root,
+                    payload_status = ?build_payload_status,
+                    "Prepared beacon proposer"
+                );
+            }
+            (payload_attributes, false)
         };
 
         // A change that can move the build parent since this run read fork choice started a newer
@@ -7099,6 +7086,64 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 "Proposer prep build parent changed, skipping payload attributes"
             );
             return Ok(None);
+        }
+
+        // Re-resolve Gloas gas limit and fee recipient under the send lock before caching.
+        if prepare_slot_fork.gloas_enabled() {
+            let (target_gas_limit, fee_recipient) = self
+                .gloas_payload_preference_fields(
+                    prepare_slot,
+                    proposer_shuffling_decision_root,
+                    proposer,
+                    &execution_layer,
+                )
+                .await;
+
+            let refreshed = match &mut payload_attributes {
+                PayloadAttributes::V4(attributes) => {
+                    let gas_changed = attributes.target_gas_limit != target_gas_limit;
+                    let fee_changed = attributes.suggested_fee_recipient != fee_recipient;
+                    if gas_changed || fee_changed {
+                        debug!(
+                            %prepare_slot,
+                            parent_root = ?head_root,
+                            payload_status = ?build_payload_status,
+                            old_target_gas_limit = attributes.target_gas_limit,
+                            new_target_gas_limit = target_gas_limit,
+                            old_fee_recipient = ?attributes.suggested_fee_recipient,
+                            new_fee_recipient = ?fee_recipient,
+                            "Refreshing Gloas payload attributes gas limit or fee recipient"
+                        );
+                        attributes.target_gas_limit = target_gas_limit;
+                        attributes.suggested_fee_recipient = fee_recipient;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+
+            if !from_cache || refreshed {
+                let replaced = execution_layer
+                    .insert_proposer(
+                        prepare_slot,
+                        head_root,
+                        build_payload_status,
+                        proposer,
+                        payload_attributes.clone(),
+                    )
+                    .await;
+                if !replaced {
+                    info!(
+                        %prepare_slot,
+                        validator = proposer,
+                        parent_root = ?head_root,
+                        payload_status = ?build_payload_status,
+                        "Prepared beacon proposer"
+                    );
+                }
+            }
         }
 
         // Push a server-sent event (probably to a block builder or relay).
@@ -7185,6 +7230,38 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
 
         Ok(Some(head_root))
+    }
+
+    /// Gas limit and fee recipient for Gloas payload attributes, matching block production.
+    async fn gloas_payload_preference_fields(
+        &self,
+        proposal_slot: Slot,
+        shuffling_decision_root: Hash256,
+        proposer_index: u64,
+        execution_layer: &ExecutionLayer<T::EthSpec>,
+    ) -> (u64, Address) {
+        let epoch = proposal_slot.epoch(T::EthSpec::slots_per_epoch());
+        match self
+            .gossip_verified_proposer_preferences_cache
+            .get_preferences(&proposal_slot, shuffling_decision_root)
+        {
+            Some(preferences) => (
+                preferences.message.target_gas_limit,
+                preferences.message.fee_recipient,
+            ),
+            None => {
+                debug!(
+                    %proposer_index,
+                    "No proposer preferences, using preparation data and the default gas limit"
+                );
+                (
+                    self.spec.default_gas_limit(epoch),
+                    execution_layer
+                        .get_suggested_fee_recipient(proposer_index)
+                        .await,
+                )
+            }
+        }
     }
 
     /// Records a change that can move the next proposal's build parent. Call it after fork choice
