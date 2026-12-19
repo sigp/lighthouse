@@ -1,3 +1,4 @@
+use crate::Config;
 use account_utils::write_file_via_temporary;
 use bls::PublicKeyBytes;
 use builder_types::{BuilderPubkeys, BuilderUrl, MAX_BUILDER_ENTRIES, RequestAuthData};
@@ -192,6 +193,10 @@ impl ValidatorBuilderConfig {
 /// Holds the global bid-policy defaults plus the list of builders to request bids from directly. It
 /// resolves into the wire `BuilderConfig` at block-production time: the globals govern p2p bids and
 /// fill in any builder that omits `min_bid`/`builder_boost_factor`.
+///
+/// A global that still has its built-in default (`min_bid` 0, `builder_boost_factor` 100, or an
+/// empty `builders` list) is filled from the CLI. Any other file value wins, and CLI values are
+/// not written back to the file.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BuilderConfigFile {
     /// Global minimum total payment (gwei). Applies to p2p bids and is inherited by any builder that
@@ -324,24 +329,48 @@ impl BuilderConfigFile {
     }
 
     /// Resolve the configuration that applies to `validator_pubkey`.
-    pub fn resolved_for(&self, validator_pubkey: &PublicKeyBytes) -> ResolvedBuilderConfig {
+    pub fn resolved_for(
+        &self,
+        validator_pubkey: &PublicKeyBytes,
+        cli_config: &Config,
+    ) -> ResolvedBuilderConfig {
+        let global_min_bid = resolve_global_u64(self.min_bid, cli_config.min_bid, 0);
+        let global_builder_boost_factor = resolve_global_u64(
+            self.builder_boost_factor,
+            cli_config.builder_boost_factor,
+            default_builder_boost_factor(),
+        );
+        // An empty file list is the built-in default, including the list Lighthouse writes when it
+        // creates the file. A non-empty list is an explicit choice and hides `--builder-urls`.
+        let global_builders = if self.builders.is_empty() {
+            cli_config
+                .builders
+                .as_deref()
+                .unwrap_or(self.builders.as_slice())
+        } else {
+            self.builders.as_slice()
+        };
         let validator_config = self.validator_configs.get(&validator_pubkey.to_string());
         let validator_min_bid = validator_config.and_then(|config| config.min_bid);
         let validator_builder_boost_factor =
             validator_config.and_then(|config| config.builder_boost_factor);
-        let min_bid = validator_min_bid.unwrap_or(self.min_bid);
+        let min_bid = validator_min_bid.unwrap_or(global_min_bid);
         let builder_boost_factor =
-            validator_builder_boost_factor.unwrap_or(self.builder_boost_factor);
+            validator_builder_boost_factor.unwrap_or(global_builder_boost_factor);
 
         let builders = match validator_config.and_then(|config| config.builders.as_ref()) {
             Some(builders) => builders
                 .iter()
                 .map(|builder| {
-                    self.resolve_validator_builder(builder, min_bid, builder_boost_factor)
+                    Self::resolve_validator_builder(
+                        builder,
+                        min_bid,
+                        builder_boost_factor,
+                        global_builders,
+                    )
                 })
                 .collect(),
-            None => self
-                .builders
+            None => global_builders
                 .iter()
                 .filter(|builder| {
                     if !builder.enabled {
@@ -373,12 +402,12 @@ impl BuilderConfigFile {
                     builder.min_bid = Some(
                         validator_min_bid
                             .or(builder.min_bid)
-                            .unwrap_or(self.min_bid),
+                            .unwrap_or(global_min_bid),
                     );
                     builder.builder_boost_factor = Some(
                         validator_builder_boost_factor
                             .or(builder.builder_boost_factor)
-                            .unwrap_or(self.builder_boost_factor),
+                            .unwrap_or(global_builder_boost_factor),
                     );
                     builder
                 })
@@ -393,14 +422,14 @@ impl BuilderConfigFile {
     }
 
     fn resolve_validator_builder(
-        &self,
         builder: &ValidatorBuilderDefinition,
         min_bid: u64,
         builder_boost_factor: u64,
+        global_builders: &[BuilderDefinition],
     ) -> BuilderDefinition {
         let max_execution_payment = builder
             .max_execution_payment
-            .or_else(|| self.global_max_execution_payment(builder))
+            .or_else(|| Self::global_max_execution_payment(builder, global_builders))
             .unwrap_or_default();
 
         BuilderDefinition {
@@ -416,14 +445,17 @@ impl BuilderConfigFile {
         }
     }
 
-    fn global_max_execution_payment(&self, builder: &ValidatorBuilderDefinition) -> Option<u64> {
+    fn global_max_execution_payment(
+        builder: &ValidatorBuilderDefinition,
+        global_builders: &[BuilderDefinition],
+    ) -> Option<u64> {
         let auth_data = builder
             .auth_data
             .clone()
             .map(Ok)
             .unwrap_or_else(|| builder.url.to_default_auth_data())
             .ok()?;
-        self.builders
+        global_builders
             .iter()
             .filter(|global| global.enabled)
             .find(|global| {
@@ -436,6 +468,15 @@ impl BuilderConfigFile {
                         .is_ok_and(|global_auth| global_auth == auth_data)
             })
             .map(|global| global.max_execution_payment)
+    }
+}
+
+/// Prefer `file_value` when the operator changed it from `builtin`. Otherwise use the CLI flag.
+fn resolve_global_u64(file_value: u64, cli_value: Option<u64>, builtin: u64) -> u64 {
+    if file_value != builtin {
+        file_value
+    } else {
+        cli_value.unwrap_or(builtin)
     }
 }
 

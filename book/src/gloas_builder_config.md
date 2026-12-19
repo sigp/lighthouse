@@ -17,6 +17,33 @@ The validator client reads its external-builder settings from a YAML file named
 Use `GET`, `POST`, and `DELETE` at `/eth/v1/validator/{pubkey}/builder_config`. `GET` returns the
 configuration in use. `POST` replaces the stored configuration. `DELETE` restores global inheritance.
 
+## CLI parameters
+
+To configure global builder settings without editing `builder_definitions.yml`, pass them on the
+validator client command line:
+
+```sh
+lighthouse vc \
+  --builder-urls https://builder-a.example.com,https://builder-b.example.com \
+  --builder-min-bid 500000000 \
+  --builder-boost-factor 100 \
+  --builder-max-execution-payment 1000000000
+```
+
+Payment amounts are in gwei. `--builder-min-bid` also applies to p2p bids (no `--builder-urls`
+required). `--builder-max-execution-payment` requires `--builder-urls`, applies to each URL, and
+defaults to `0`. CLI builders use the URL hostname as `auth_data` with no pinned `builder_pubkeys`.
+
+- **Precedence:** Per-validator/per-builder settings > non-default global values in
+  `builder_definitions.yml` > CLI flags (when `builder_definitions.yml` has a default value).
+  `--builder-urls` is only used when global `builders` is empty (lists are not combined), and
+  per-validator `builders: []` still disables direct builders.
+- **Persistence:** CLI values are never written to `builder_definitions.yml` (even on keymanager
+  updates).
+- **Scope:** Applies from Gloas without `--builder-proposals` (pre-Gloas behavior is unchanged). Use
+  `builder_definitions.yml` or the keymanager API for custom `auth_data`, pinned `builder_pubkeys`,
+  or per-builder overrides.
+
 ## Example
 
 ```yaml
@@ -57,9 +84,9 @@ builders:
 
 | Field | Required | Default | Meaning |
 | ------- | ---------- | --------- | --------- |
-| `min_bid` | no | `0` | Minimum total payment, in gwei, for a p2p bid. A bid below the floor is ranked behind any floor-clearing candidate (including the local block) and only wins when nothing else is viable. Also the default `min_bid` for any builder that omits it. |
-| `builder_boost_factor` | no | `100` | Percentage multiplier applied to p2p bids when comparing against the local block. Also the default for any builder that omits it. |
-| `builders` | no | `[]` | The list of builders to request bids from directly. |
+| `min_bid` | no | `0` | Minimum total payment, in gwei, for a p2p bid. A bid below the floor is ranked behind any floor-clearing candidate (including the local block) and only wins when nothing else is viable. Also the default `min_bid` for any builder that omits it. If the value in `builder_definitions.yml` is `0` (default, created automatically), `--builder-min-bid` is used if set. |
+| `builder_boost_factor` | no | `100` | Percentage multiplier applied to p2p bids when comparing against the local block. Also the default for any builder that omits it. If the value in `builder_definitions.yml` is `100` (default, created automatically), `--builder-boost-factor` is used if set. |
+| `builders` | no | `[]` | The list of builders to request bids from directly. If the value in `builder_definitions.yml` is `[]` (default, created automatically), `--builder-urls` is used if set. |
 | `validator_configs` | no | `{}` | Builder settings for individual validators. Omitted fields use global values. An empty `builders` list uses no direct builders. |
 
 ### Per builder (each entry under `builders`)
