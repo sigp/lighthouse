@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account_manager"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "bls",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "beacon_node"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "axum_utils",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "boot_node"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "beacon_node",
  "bytes",
@@ -3231,13 +3231,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.2",
  "rfc6979 0.6.0",
  "signature 3.0.0",
  "spki 0.8.1",
@@ -3470,9 +3470,9 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "0ad4496221fcfc21015fd8c0e26fcfab00504832dc0604f52acdd7bad2a8dc81"
 dependencies = [
  "base16ct 1.0.0",
  "crypto-bigint 0.7.11",
@@ -5458,8 +5458,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.2",
  "primeorder",
  "sha2 0.11.0",
  "signature 3.0.0",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "lcli"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "beacon_chain",
@@ -6009,7 +6009,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_manager",
  "account_utils",
@@ -6144,7 +6144,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse_version"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "regex",
 ]
@@ -7568,7 +7568,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.2",
  "once_cell",
  "primefield",
  "serdect 0.4.3",
@@ -8848,9 +8848,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -8868,18 +8868,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9365,7 +9365,7 @@ dependencies = [
 [[package]]
 name = "ssz_types"
 version = "0.14.1"
-source = "git+https://github.com/sigp/ssz_types?rev=043f8b94c381aba694ad645d34a04c1118d1c119#043f8b94c381aba694ad645d34a04c1118d1c119"
+source = "git+https://github.com/sigp/ssz_types?rev=b721193399d065fd863e9e05c06d39a9b9a9b105#b721193399d065fd863e9e05c06d39a9b9a9b105"
 dependencies = [
  "arbitrary",
  "context_deserialize",
@@ -10549,7 +10549,7 @@ dependencies = [
 
 [[package]]
 name = "validator_client"
-version = "8.4.0-rc.1"
+version = "8.4.0-rc.2"
 dependencies = [
  "account_utils",
  "beacon_node_fallback",

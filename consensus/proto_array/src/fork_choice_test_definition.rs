@@ -110,6 +110,22 @@ pub enum Operation {
     ProcessExecutionPayloadEnvelope {
         block_root: Hash256,
     },
+    /// Like `ProcessExecutionPayloadEnvelope`, but the EL answers SYNCING.
+    ProcessOptimisticExecutionPayloadEnvelope {
+        block_root: Hash256,
+    },
+    /// The EL answers VALID for `block_hash`.
+    ValidatePayload {
+        block_hash: ExecutionBlockHash,
+    },
+    AssertPayloadInvalid {
+        block_hash: ExecutionBlockHash,
+        expected: bool,
+    },
+    AssertExecutionStatus {
+        block_root: Hash256,
+        expected: ExecutionStatus,
+    },
     AssertPayloadReceived {
         block_root: Hash256,
         expected: bool,
@@ -588,6 +604,64 @@ impl ForkChoiceTestDefinition {
                             )
                         });
                     check_bytes_round_trip(&fork_choice);
+                }
+                Operation::ProcessOptimisticExecutionPayloadEnvelope { block_root } => {
+                    let block_hash = fork_choice
+                        .get_block(&block_root)
+                        .and_then(|block| block.execution_payload_block_hash)
+                        .unwrap_or_else(|| {
+                            panic!("no Gloas block {:?} at op index {}", block_root, op_index)
+                        });
+                    fork_choice
+                        .on_payload_envelope_received(
+                            block_root,
+                            ExecutionStatus::Optimistic(block_hash),
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "on_execution_payload op at index {} returned error: {}",
+                                op_index, e
+                            )
+                        });
+                    check_bytes_round_trip(&fork_choice);
+                }
+                Operation::ValidatePayload { block_hash } => {
+                    fork_choice
+                        .process_execution_payload_validation(block_hash)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "validate_payload op at index {} returned error: {}",
+                                op_index, e
+                            )
+                        });
+                    check_bytes_round_trip(&fork_choice);
+                }
+                Operation::AssertPayloadInvalid {
+                    block_hash,
+                    expected,
+                } => {
+                    assert_eq!(
+                        fork_choice.proto_array.is_payload_invalid(&block_hash),
+                        expected,
+                        "is_payload_invalid mismatch at op index {}",
+                        op_index
+                    );
+                }
+                Operation::AssertExecutionStatus {
+                    block_root,
+                    expected,
+                } => {
+                    let actual = fork_choice
+                        .get_block(&block_root)
+                        .unwrap_or_else(|| {
+                            panic!("unknown block {:?} at op index {}", block_root, op_index)
+                        })
+                        .execution_status;
+                    assert_eq!(
+                        actual, expected,
+                        "execution status mismatch at op index {}",
+                        op_index
+                    );
                 }
                 Operation::AssertPayloadReceived {
                     block_root,

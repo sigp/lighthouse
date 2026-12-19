@@ -83,7 +83,6 @@ const HTTP_SYNC_DUTIES_TIMEOUT_QUOTIENT: u32 = 4;
 const HTTP_SYNC_AGGREGATOR_TIMEOUT_QUOTIENT: u32 = 24; // For DVT involving middleware only
 // TODO(EIP-7732): Determine what this quotient should be
 const HTTP_PTC_DUTIES_TIMEOUT_QUOTIENT: u32 = 4;
-const HTTP_INCLUSION_LIST_DUTIES_TIMEOUT_QUOTIENT: u32 = 4;
 const HTTP_GET_BEACON_BLOCK_SSZ_TIMEOUT_QUOTIENT: u32 = 4;
 const HTTP_GET_DEBUG_BEACON_STATE_QUOTIENT: u32 = 4;
 const HTTP_GET_DEPOSIT_SNAPSHOT_QUOTIENT: u32 = 4;
@@ -106,7 +105,6 @@ pub struct Timeouts {
     pub sync_duties: Duration,
     pub sync_aggregators: Duration,
     pub ptc_duties: Duration,
-    pub inclusion_list_duties: Duration,
     pub get_beacon_blocks_ssz: Duration,
     pub get_debug_beacon_states: Duration,
     pub get_deposit_snapshot: Duration,
@@ -129,7 +127,6 @@ impl Timeouts {
             sync_duties: timeout,
             sync_aggregators: timeout,
             ptc_duties: timeout,
-            inclusion_list_duties: timeout,
             get_beacon_blocks_ssz: timeout,
             get_debug_beacon_states: timeout,
             get_deposit_snapshot: timeout,
@@ -154,7 +151,6 @@ impl Timeouts {
             sync_duties: base_timeout / HTTP_SYNC_DUTIES_TIMEOUT_QUOTIENT,
             sync_aggregators: base_timeout / HTTP_SYNC_AGGREGATOR_TIMEOUT_QUOTIENT,
             ptc_duties: base_timeout / HTTP_PTC_DUTIES_TIMEOUT_QUOTIENT,
-            inclusion_list_duties: base_timeout / HTTP_INCLUSION_LIST_DUTIES_TIMEOUT_QUOTIENT,
             get_beacon_blocks_ssz: base_timeout / HTTP_GET_BEACON_BLOCK_SSZ_TIMEOUT_QUOTIENT,
             get_debug_beacon_states: base_timeout / HTTP_GET_DEBUG_BEACON_STATE_QUOTIENT,
             get_deposit_snapshot: base_timeout / HTTP_GET_DEPOSIT_SNAPSHOT_QUOTIENT,
@@ -2525,11 +2521,13 @@ impl BeaconNodeHttpClient {
     /// Ask the beacon node to submit builder preferences ahead of the bid request (beacon-APIs #630).
     /// The body is a flat list of entries, each naming its own `proposer_pubkey`, so one request may
     /// cover several proposers. `fork_name` is sent as the required `Eth-Consensus-Version` header.
+    /// Returns the HTTP response, including error responses, so callers can distinguish its status
+    /// from an application-specific error code in the body.
     pub async fn post_validator_builder_preferences(
         &self,
         entries: &SubmittedBuilderPreferences,
         fork_name: ForkName,
-    ) -> Result<(), Error> {
+    ) -> Result<Response, Error> {
         let mut path = self.eth_path(V1)?;
 
         path.path_segments_mut()
@@ -2537,23 +2535,25 @@ impl BeaconNodeHttpClient {
             .push("validator")
             .push("builder_preferences");
 
-        self.post_with_timeout_and_consensus_header(
-            path,
-            &entries,
-            self.timeouts.default,
-            fork_name,
-        )
-        .await?;
-
-        Ok(())
+        self.client
+            .post(path)
+            .timeout(self.timeouts.default)
+            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+            .json(entries)
+            .send()
+            .await
+            .map_err(Into::into)
     }
 
     /// `POST validator/builder_preferences` (SSZ)
+    ///
+    /// Returns the HTTP response, including error responses, as in
+    /// [`Self::post_validator_builder_preferences`].
     pub async fn post_validator_builder_preferences_ssz(
         &self,
         entries: &SubmittedBuilderPreferences,
         fork_name: ForkName,
-    ) -> Result<(), Error> {
+    ) -> Result<Response, Error> {
         let mut path = self.eth_path(V1)?;
 
         path.path_segments_mut()
@@ -2561,11 +2561,15 @@ impl BeaconNodeHttpClient {
             .push("validator")
             .push("builder_preferences");
 
-        let ssz_body = entries.as_ssz_bytes();
-        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
-            .await?;
-
-        Ok(())
+        self.client
+            .post(path)
+            .timeout(self.timeouts.default)
+            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+            .header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+            .body(entries.as_ssz_bytes())
+            .send()
+            .await
+            .map_err(Into::into)
     }
 
     /// `GET config/fork_schedule`
@@ -3816,48 +3820,6 @@ impl BeaconNodeHttpClient {
         AttestationData::from_ssz_bytes(&response_bytes).map_err(Error::InvalidSsz)
     }
 
-    /// `POST validator/inclusion_list`
-    pub async fn post_validator_inclusion_list(
-        &self,
-        signed_inclusion_list: &SignedInclusionList,
-        fork_name: ForkName,
-    ) -> Result<(), Error> {
-        let mut path = self.eth_path(V1)?;
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("validator")
-            .push("inclusion_list");
-
-        // The request body is wrapped in a `data` object, per the beacon-APIs specs
-        let body = serde_json::json!({ "data": signed_inclusion_list });
-        self.post_generic_with_consensus_version(path, &body, None, fork_name)
-            .await?;
-
-        Ok(())
-    }
-
-    /// `POST validator/inclusion_list` (SSZ)
-    pub async fn post_validator_inclusion_list_ssz(
-        &self,
-        signed_inclusion_list: &SignedInclusionList,
-        fork_name: ForkName,
-    ) -> Result<(), Error> {
-        let mut path = self.eth_path(V1)?;
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("validator")
-            .push("inclusion_list");
-
-        let ssz_body = signed_inclusion_list.as_ssz_bytes();
-
-        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
-            .await?;
-
-        Ok(())
-    }
-
     /// `GET validator/payload_attestation_data?slot`
     /// Returns `None` if no block has been received for the requested slot (204).
     pub async fn get_validator_payload_attestation_data(
@@ -4333,29 +4295,6 @@ impl BeaconNodeHttpClient {
             path,
             &ValidatorIndexDataRef(indices),
             self.timeouts.ptc_duties,
-        )
-        .await
-    }
-
-    /// `POST validator/duties/inclusion_list/{epoch}`
-    pub async fn post_validator_duties_inclusion_list(
-        &self,
-        epoch: Epoch,
-        indices: &[u64],
-    ) -> Result<DutiesResponse<Vec<InclusionListDuty>>, Error> {
-        let mut path = self.eth_path(V1)?;
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("validator")
-            .push("duties")
-            .push("inclusion_list")
-            .push(&epoch.to_string());
-
-        self.post_with_timeout_and_response(
-            path,
-            &ValidatorIndexDataRef(indices),
-            self.timeouts.inclusion_list_duties,
         )
         .await
     }
