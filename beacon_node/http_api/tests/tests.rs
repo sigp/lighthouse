@@ -9,6 +9,7 @@ use beacon_chain::{
     },
 };
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, SecretKey, Signature, SignatureBytes};
+use builder_client::{BuilderHttpClient, Builders};
 use eth2::{
     BLOB_DATA_INCLUDED_HEADER, BeaconNodeHttpClient, CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER,
     Error,
@@ -34,6 +35,7 @@ use http_api::{
     test_utils::{ApiServer, create_api_server},
 };
 use lighthouse_network::{Enr, PeerId, types::SyncState};
+use mockito::{Matcher, Server};
 use network::NetworkReceivers;
 use network_utils::enr_ext::EnrExt;
 use operation_pool::attestation_storage::CheckpointKey;
@@ -105,6 +107,7 @@ struct ApiTesterConfig {
     spec: ChainSpec,
     retain_historic_states: bool,
     node_custody_type: NodeCustodyType,
+    enable_builder_service: bool,
 }
 
 struct BuilderStateTestFixture {
@@ -130,6 +133,7 @@ impl Default for ApiTesterConfig {
             spec,
             retain_historic_states: false,
             node_custody_type: NodeCustodyType::Fullnode,
+            enable_builder_service: false,
         }
     }
 }
@@ -155,10 +159,21 @@ impl ApiTester {
         Self::new_from_config(config).await
     }
 
+    /// Like [`Self::new_with_hard_forks`], with a Gloas builder service so preference
+    /// submission can reach the connection-warmup path.
+    pub async fn new_with_hard_forks_and_builder_service() -> Self {
+        let config = ApiTesterConfig {
+            spec: test_spec::<E>(),
+            enable_builder_service: true,
+            ..Default::default()
+        };
+        Self::new_from_config(config).await
+    }
+
     pub async fn new_from_config(config: ApiTesterConfig) -> Self {
         let spec = Arc::new(config.spec);
 
-        let mut harness = BeaconChainHarness::builder(E::default())
+        let mut builder = BeaconChainHarness::builder(E::default())
             .spec(spec.clone())
             .chain_config(ChainConfig {
                 archive: config.retain_historic_states,
@@ -168,8 +183,13 @@ impl ApiTester {
             .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
             .fresh_ephemeral_store()
             .mock_execution_layer()
-            .node_custody_type(config.node_custody_type)
-            .build();
+            .node_custody_type(config.node_custody_type);
+        if config.enable_builder_service {
+            builder = builder.builders(Arc::new(Builders::new(Arc::new(
+                BuilderHttpClient::new(None, false).expect("builder HTTP client"),
+            ))));
+        }
+        let mut harness = builder.build();
 
         harness.advance_slot();
 
@@ -11532,6 +11552,73 @@ async fn envelope_api() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builder_preferences_late_warm_current_slot_builder() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    let tester = ApiTester::new_with_hard_forks_and_builder_service().await;
+    let mut server = Server::new_async().await;
+    let status = server
+        .mock("GET", "/eth/v1/builder/status")
+        .with_status(200)
+        .create();
+    let _preferences = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/eth/v1/builder/builder_preferences/.+$".to_string()),
+        )
+        .with_status(202)
+        .create();
+
+    // The clock is at the start of the current slot, so a current-slot entry is still inside the
+    // late-warmup window. The pre-slot timer is not running, so this is the handler ping.
+    let slot = tester.chain.slot().expect("current slot");
+    let builder_url = server.url();
+    let entry = eth2::types::BuilderPreferenceEntry {
+        proposer_pubkey: PublicKeyBytes::empty(),
+        url: builder_url.parse().expect("builder url"),
+        auth: eth2::types::SignedRequestAuth {
+            message: eth2::types::RequestAuth {
+                data: eth2::types::RequestAuthData::new(builder_url.clone().into_bytes())
+                    .expect("auth data"),
+                slot,
+            },
+            signature: Signature::empty(),
+        },
+        max_execution_payment: 0,
+    };
+
+    let response = reqwest::Client::new()
+        .post(tester.builder_preferences_url())
+        .header(eth2::CONSENSUS_VERSION_HEADER, "gloas")
+        .json(&vec![entry])
+        .send()
+        .await
+        .unwrap();
+    let status_code = response.status();
+    let body = response.text().await.unwrap();
+    assert!(
+        status_code.is_success(),
+        "preference submission failed: {status_code} {body}"
+    );
+
+    // Late warmup is spawned, so the status ping may land after the preference response.
+    let mut warmed = false;
+    for _ in 0..150 {
+        if status.matched_async().await {
+            warmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        warmed,
+        "current-slot preference submission should ping GET /eth/v1/builder/status"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payload_attestation_unavailable_without_envelope() {
     ApiTester::new_with_hard_forks()
         .await
@@ -12100,6 +12187,7 @@ async fn get_blob_sidecars() {
         retain_historic_states: false,
         spec: E::default_spec(),
         node_custody_type: NodeCustodyType::Supernode,
+        enable_builder_service: false,
     };
     config.spec.altair_fork_epoch = Some(Epoch::new(0));
     config.spec.bellatrix_fork_epoch = Some(Epoch::new(0));
@@ -12130,6 +12218,7 @@ async fn get_blobs_post_fulu_supernode() {
         retain_historic_states: false,
         spec: E::default_spec(),
         node_custody_type: NodeCustodyType::Supernode,
+        enable_builder_service: false,
     };
     config.spec.altair_fork_epoch = Some(Epoch::new(0));
     config.spec.bellatrix_fork_epoch = Some(Epoch::new(0));

@@ -11,7 +11,10 @@ mod metrics;
 pub mod pre_gloas_builder_http_client;
 
 pub use bid_streams::BidStreams;
-pub use builder_http_client::BuilderHttpClient;
+pub use builder_http_client::{
+    BUILDER_CONNECTION_WARMUP_BEFORE_SLOT_BPS, BuilderHttpClient, builder_status_timeout,
+    should_warm_builder_slot_now,
+};
 pub use builders::{BidRequestContext, Builders, DirectBid, SubmissionFailure};
 pub use error::{Error, ok_or_error, success_or_error};
 pub use pre_gloas_builder_http_client::PreGloasBuilderHttpClient;
