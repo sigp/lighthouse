@@ -30,12 +30,12 @@ use std::{
     time::Duration,
 };
 
-use futures::FutureExt;
+use futures::{FutureExt, channel::oneshot};
 use futures_timer::Delay;
 use hashlink::LinkedHashMap;
 use libp2p_core::{
     Endpoint, Multiaddr,
-    multiaddr::Protocol::{Ip4, Ip6},
+    multiaddr::Protocol::{Ip4, Ip6, QuicV1},
     transport::PortUse,
 };
 use libp2p_identity::{Keypair, PeerId};
@@ -294,6 +294,17 @@ type PartialPayloadObserver =
 
 type PayloadObserver = Box<dyn Fn(PayloadDirection, &TopicHash, usize) + Send + Sync>;
 
+struct PendingFirstCopy {
+    peer: PeerId,
+    connection: ConnectionId,
+    message_id: MessageId,
+    message: RawMessage,
+    remaining: HashSet<PeerId>,
+    acknowledgement: oneshot::Receiver<()>,
+    deadline: Delay,
+    started: Instant,
+}
+
 /// Network behaviour that handles the gossipsub protocol.
 ///
 /// NOTE: Initialisation requires a [`MessageAuthenticity`] and [`Config`] instance. If
@@ -330,6 +341,8 @@ pub struct Behaviour<
     /// A set of connected peers, indexed by their [`PeerId`] tracking both the [`PeerKind`] and
     /// the set of [`ConnectionId`]s.
     connected_peers: HashMap<PeerId, PeerDetails>,
+    quic_connections: HashSet<ConnectionId>,
+    pending_first_copy: Option<PendingFirstCopy>,
 
     /// A set of all explicit peers. These are peers that remain connected and we unconditionally
     /// forward messages to, outside of the scoring system.
@@ -507,6 +520,8 @@ where
             count_received_ihave: HashMap::new(),
             count_sent_iwant: HashMap::new(),
             connected_peers: HashMap::new(),
+            quic_connections: HashSet::new(),
+            pending_first_copy: None,
             config,
             subscription_filter,
             data_transform,
@@ -687,6 +702,21 @@ where
         topic: impl Into<TopicHash>,
         data: impl Into<Vec<u8>>,
     ) -> Result<MessageId, PublishError> {
+        self.publish_with_first_copy(topic, data, &[], Duration::ZERO)
+    }
+
+    /// Publishes one copy to the eligible QUIC peer with the lowest supplied RTT first.
+    ///
+    /// Acknowledgement uses the existing QUIC stream. A failure or the safety deadline releases
+    /// the remaining recipients without waiting for the first copy. At most one publish can be
+    /// waiting at a time.
+    pub fn publish_with_first_copy(
+        &mut self,
+        topic: impl Into<TopicHash>,
+        data: impl Into<Vec<u8>>,
+        supernodes: &[(PeerId, Duration)],
+        safety_deadline: Duration,
+    ) -> Result<MessageId, PublishError> {
         let data = data.into();
         let topic = topic.into();
 
@@ -733,7 +763,7 @@ where
         let candidates = self.publish_peers(&topic_hash);
 
         #[cfg(feature = "partial-messages")]
-        let candidates = if self
+        let candidates: HashSet<_> = if self
             .partial_messages_extension
             .opts(&topic_hash)
             .supports_partial
@@ -749,21 +779,86 @@ where
             candidates.collect()
         };
         #[cfg(not(feature = "partial-messages"))]
-        let candidates = candidates.collect();
+        let candidates = candidates.collect::<HashSet<_>>();
 
-        let recipients = self.filter_publish_candidates(&topic_hash, candidates);
+        let first = supernodes
+            .iter()
+            .filter(|(peer, _)| self.pending_first_copy.is_none() && candidates.contains(peer))
+            .filter_map(|&(peer, rtt)| {
+                let [connection] = self.connected_peers.get(&peer)?.connections.as_slice() else {
+                    return None;
+                };
+                self.quic_connections
+                    .contains(connection)
+                    .then_some((peer, *connection, rtt))
+            })
+            .min_by_key(|&(peer, _, rtt)| (rtt, peer));
+        let mut recipients = self.filter_publish_candidates(&topic_hash, candidates);
 
         if recipients.is_empty() {
             return Err(PublishError::NoPeersSubscribedToTopic);
         }
 
-        // If the message isn't a duplicate and we have sent it to some peers add it to the
-        // duplicate cache and memcache.
         self.duplicate_cache.insert(msg_id.clone());
-        self.mcache.put(&msg_id, raw_message.clone());
+        if let Some((peer, connection, rtt)) = first
+            && (recipients.len() > 1 || !recipients.contains(&peer))
+        {
+            let (completion, acknowledgement) = oneshot::channel();
+            if self.send_message(
+                peer,
+                RpcOut::FirstCopy {
+                    message_id: msg_id.clone(),
+                    message: raw_message.clone(),
+                    timeout: Delay::new(self.config.publish_queue_duration()),
+                    completion,
+                },
+            ) {
+                recipients.remove(&peer);
+                self.pending_first_copy = Some(PendingFirstCopy {
+                    peer,
+                    connection,
+                    message_id: msg_id.clone(),
+                    message: raw_message,
+                    remaining: recipients,
+                    acknowledgement,
+                    deadline: Delay::new(safety_deadline),
+                    started: Instant::now(),
+                });
+                tracing::debug!(
+                    %peer,
+                    message_id = %msg_id,
+                    rtt_ms = rtt.as_secs_f64() * 1_000.0,
+                    "Queued selected peer for first-copy gossip"
+                );
+                #[cfg(feature = "metrics")]
+                if let Some(metrics) = self.metrics.as_mut() {
+                    metrics.register_published_message(&topic_hash);
+                }
+                return Ok(msg_id);
+            }
+        }
+
+        if !self.publish_to_recipients(&msg_id, raw_message, &recipients) {
+            return Err(PublishError::AllQueuesFull(recipients.len()));
+        }
+
+        #[cfg(feature = "metrics")]
+        if let Some(metrics) = self.metrics.as_mut() {
+            metrics.register_published_message(&topic_hash);
+        }
+        Ok(msg_id)
+    }
+
+    fn publish_to_recipients(
+        &mut self,
+        msg_id: &MessageId,
+        raw_message: RawMessage,
+        recipients: &HashSet<PeerId>,
+    ) -> bool {
+        self.mcache.put(msg_id, raw_message.clone());
 
         // Consider the message as delivered for gossip promises.
-        self.gossip_promises.message_delivered(&msg_id);
+        self.gossip_promises.message_delivered(msg_id);
 
         // Send to peers we know are subscribed to the topic.
         let mut publish_failed = true;
@@ -794,18 +889,47 @@ where
             }
         }
 
-        if publish_failed {
-            return Err(PublishError::AllQueuesFull(recipients.len()));
+        !publish_failed
+    }
+
+    fn poll_first_copy(&mut self, cx: &mut Context<'_>) {
+        let Some(pending) = self.pending_first_copy.as_mut() else {
+            return;
+        };
+        let outcome = if !self.quic_connections.contains(&pending.connection) {
+            "disconnected"
+        } else {
+            match pending.acknowledgement.poll_unpin(cx) {
+                Poll::Ready(Ok(())) => "acknowledged",
+                Poll::Ready(Err(_)) => "send_failed",
+                Poll::Pending if pending.deadline.poll_unpin(cx).is_ready() => "deadline",
+                Poll::Pending => return,
+            }
+        };
+        if let Some(mut pending) = self.pending_first_copy.take() {
+            pending.remaining.retain(|peer| {
+                self.connected_peers.get(peer).is_some_and(|details| {
+                    details.topics.contains(&pending.message.topic)
+                        && !details.dont_send.contains_key(&pending.message_id)
+                })
+            });
+            tracing::debug!(
+                peer = %pending.peer,
+                message_id = %pending.message_id,
+                remaining = pending.remaining.len(),
+                elapsed_ms = pending.started.elapsed().as_secs_f64() * 1_000.0,
+                outcome,
+                "Releasing first-copy gossip fanout"
+            );
+            let sent = self.publish_to_recipients(
+                &pending.message_id,
+                pending.message,
+                &pending.remaining,
+            );
+            if !sent && !pending.remaining.is_empty() {
+                tracing::warn!(message_id = %pending.message_id, "All deferred block queues were full");
+            }
         }
-
-        tracing::debug!(message_id=%msg_id, "Published message");
-
-        #[cfg(feature = "metrics")]
-        if let Some(metrics) = self.metrics.as_mut() {
-            metrics.register_published_message(&topic_hash);
-        }
-
-        Ok(msg_id)
     }
 
     /// Get all peers on the topic that have a sufficiently high score to allow publishing.
@@ -3190,7 +3314,7 @@ where
         if let Some(m) = self.metrics.as_mut() {
             // register bytes sent on the internal metrics.
             match &rpc {
-                RpcOut::Publish { message, .. } => {
+                RpcOut::Publish { message, .. } | RpcOut::FirstCopy { message, .. } => {
                     m.msg_sent(&message.topic, false, message.raw_protobuf_len())
                 }
 
@@ -3223,7 +3347,9 @@ where
         // High priority messages should not fail.
         tracing::debug!(%peer_id, ?rpc, "Sending Rpc");
         let payload = self.payload_observer.as_ref().and_then(|_| match &rpc {
-            RpcOut::Publish { message, .. } => Some((message.topic.clone(), message.data.len())),
+            RpcOut::Publish { message, .. } | RpcOut::FirstCopy { message, .. } => {
+                Some((message.topic.clone(), message.data.len()))
+            }
             _ => None,
         });
         #[cfg(feature = "partial-messages")]
@@ -3277,11 +3403,20 @@ where
         &mut self,
         ConnectionEstablished {
             peer_id,
+            connection_id,
             endpoint,
             other_established,
             ..
         }: ConnectionEstablished,
     ) {
+        if endpoint
+            .get_remote_address()
+            .iter()
+            .any(|part| part == QuicV1)
+        {
+            self.quic_connections.insert(connection_id);
+        }
+
         // Add the IP to the peer scoring system
         if let PeerScoreState::Active(peer_score) = &mut self.peer_score {
             if let Some(ip) = get_ip_addr(endpoint.get_remote_address()) {
@@ -3342,6 +3477,7 @@ where
             ..
         }: ConnectionClosed,
     ) {
+        self.quic_connections.remove(&connection_id);
         // Remove IP from peer scoring system
         if let PeerScoreState::Active(peer_score) = &mut self.peer_score {
             if let Some(ip) = get_ip_addr(endpoint.get_remote_address()) {
@@ -3832,6 +3968,8 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        self.poll_first_copy(cx);
+
         if let Some(event) = self.events.pop_front() {
             return Poll::Ready(event);
         }

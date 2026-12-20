@@ -23,7 +23,9 @@ mod stream;
 
 use std::{
     pin::Pin,
+    sync::{Arc, Weak},
     task::{Context, Poll},
+    time::Duration,
 };
 
 pub use connecting::Connecting;
@@ -36,7 +38,7 @@ use crate::{ConnectionError, Error};
 /// State for a single opened QUIC connection.
 pub struct Connection {
     /// Underlying connection.
-    connection: quinn::Connection,
+    connection: Arc<quinn::Connection>,
     /// Future for accepting a new incoming bidirectional stream.
     incoming: Option<
         BoxFuture<'static, Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>>,
@@ -49,14 +51,38 @@ pub struct Connection {
     closing: Option<BoxFuture<'static, quinn::ConnectionError>>,
 }
 
+/// Read-only access to the smoothed RTT without keeping the connection alive.
+pub struct RttObserver(Weak<quinn::Connection>);
+
+impl RttObserver {
+    /// Whether the associated muxer still exists.
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Sample the current path estimate, ignoring closed connections.
+    pub fn rtt(&self) -> Option<Duration> {
+        let connection = self.0.upgrade()?;
+        connection
+            .close_reason()
+            .is_none()
+            .then(|| connection.rtt())
+    }
+}
+
 impl Connection {
+    /// Obtain an RTT observer before boxing the muxer.
+    pub fn rtt_observer(&self) -> RttObserver {
+        RttObserver(Arc::downgrade(&self.connection))
+    }
+
     /// Build a [`Connection`] from raw components.
     ///
     /// This function assumes that the [`quinn::Connection`] is completely fresh and none of
     /// its methods has ever been called. Failure to comply might lead to logic errors and panics.
     fn new(connection: quinn::Connection) -> Self {
         Self {
-            connection,
+            connection: Arc::new(connection),
             incoming: None,
             outgoing: None,
             closing: None,

@@ -1,0 +1,9 @@
+[package]
+name = "libp2p-write-ack"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+futures = "0.3"

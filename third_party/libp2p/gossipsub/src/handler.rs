@@ -24,7 +24,13 @@ use std::{
 };
 
 use asynchronous_codec::Framed;
-use futures::{StreamExt, future::Either, prelude::*};
+use futures::{
+    StreamExt,
+    channel::oneshot,
+    future::{BoxFuture, Either},
+    prelude::*,
+    stream::FuturesUnordered,
+};
 use libp2p_core::{PeerId, upgrade::DeniedUpgrade};
 use libp2p_swarm::{
     Stream,
@@ -33,6 +39,7 @@ use libp2p_swarm::{
         FullyNegotiatedInbound, FullyNegotiatedOutbound, StreamUpgradeError, SubstreamProtocol,
     },
 };
+use libp2p_write_ack as write_ack;
 #[cfg(feature = "metrics")]
 use prometheus_client::metrics::counter::Counter;
 use web_time::Instant;
@@ -106,6 +113,8 @@ pub struct EnabledHandler {
     /// Queue of dispatched Rpc messages to send.
     message_queue: Queue,
 
+    write_acks: FuturesUnordered<BoxFuture<'static, ()>>,
+
     /// Flag indicating that an outbound substream is being established to prevent duplicate
     /// requests.
     outbound_substream_establishing: bool,
@@ -161,9 +170,13 @@ enum OutboundSubstreamState {
     /// Waiting for the user to send a message. The idle state for an outbound substream.
     WaitingOutput(Framed<Stream, GossipsubCodec>),
     /// Waiting to send a message to the remote.
-    PendingSend(Framed<Stream, GossipsubCodec>, Box<proto::Rpc>),
-    /// Waiting to flush the substream so that the data arrives to the remote.
-    PendingFlush(Framed<Stream, GossipsubCodec>),
+    PendingSend(
+        Framed<Stream, GossipsubCodec>,
+        Box<proto::Rpc>,
+        Option<oneshot::Sender<()>>,
+    ),
+    /// Waiting to flush the substream to the transport.
+    PendingFlush(Framed<Stream, GossipsubCodec>, Option<oneshot::Sender<()>>),
     /// An error occurred during processing.
     Poisoned,
 }
@@ -185,6 +198,7 @@ impl Handler {
             outbound_substream_attempts: 0,
             inbound_substream_attempts: 0,
             message_queue,
+            write_acks: FuturesUnordered::new(),
             peer_kind: None,
             peer_kind_sent: false,
             last_io_activity: Instant::now(),
@@ -268,6 +282,8 @@ impl EnabledHandler {
             ));
         }
 
+        while let Poll::Ready(Some(())) = self.write_acks.poll_next_unpin(cx) {}
+
         // determine if we need to create the outbound stream
         if !self.message_queue.is_empty()
             && self.outbound_substream.is_none()
@@ -292,6 +308,9 @@ impl EnabledHandler {
                         tracing::debug!(peer=%self.peer_id, ?message, "Sending gossipsub message");
                         if let RpcOut::Publish {
                             ref mut timeout, ..
+                        }
+                        | RpcOut::FirstCopy {
+                            ref mut timeout, ..
                         } = message
                             && Pin::new(timeout).poll(cx).is_ready()
                         {
@@ -302,9 +321,11 @@ impl EnabledHandler {
                                 HandlerEvent::MessageDropped(message),
                             ));
                         }
+                        let (rpc, completion) = message.into_rpc_with_completion();
                         self.outbound_substream = Some(OutboundSubstreamState::PendingSend(
                             substream,
-                            Box::new(message.into_protobuf()),
+                            Box::new(rpc),
+                            completion,
                         ));
                         continue;
                     }
@@ -313,13 +334,17 @@ impl EnabledHandler {
                         Some(OutboundSubstreamState::WaitingOutput(substream));
                     break;
                 }
-                Some(OutboundSubstreamState::PendingSend(mut substream, message)) => {
+                Some(OutboundSubstreamState::PendingSend(mut substream, message, completion)) => {
+                    // Expiry releases the fanout. Keep the selected peer's one queued
+                    // publication, but stop tracking its transport acknowledgment.
+                    let completion = completion.filter(|sender| !sender.is_canceled());
                     match Sink::poll_ready(Pin::new(&mut substream), cx) {
                         Poll::Ready(Ok(())) => {
                             match Sink::start_send(Pin::new(&mut substream), *message) {
                                 Ok(()) => {
-                                    self.outbound_substream =
-                                        Some(OutboundSubstreamState::PendingFlush(substream))
+                                    self.outbound_substream = Some(
+                                        OutboundSubstreamState::PendingFlush(substream, completion),
+                                    )
                                 }
                                 Err(e) => {
                                     tracing::debug!(
@@ -336,15 +361,44 @@ impl EnabledHandler {
                             break;
                         }
                         Poll::Pending => {
-                            self.outbound_substream =
-                                Some(OutboundSubstreamState::PendingSend(substream, message));
+                            self.outbound_substream = Some(OutboundSubstreamState::PendingSend(
+                                substream, message, completion,
+                            ));
                             break;
                         }
                     }
                 }
-                Some(OutboundSubstreamState::PendingFlush(mut substream)) => {
-                    match Sink::poll_flush(Pin::new(&mut substream), cx) {
+                Some(OutboundSubstreamState::PendingFlush(mut substream, completion)) => {
+                    let (flushed, acknowledgement) = if completion.is_some() {
+                        write_ack::capture(|| Sink::poll_flush(Pin::new(&mut substream), cx))
+                    } else {
+                        (Sink::poll_flush(Pin::new(&mut substream), cx), None)
+                    };
+                    match flushed {
                         Poll::Ready(Ok(())) => {
+                            if let (Some(completion), Some(acknowledgement)) =
+                                (completion, acknowledgement)
+                            {
+                                self.write_acks.push(Box::pin(async move {
+                                    // A failed transport or canceled publication drops the sender.
+                                    let mut completion = completion;
+                                    let acknowledged = match futures::future::select(
+                                        acknowledgement,
+                                        completion.cancellation(),
+                                    )
+                                    .await
+                                    {
+                                        Either::Left((result, _)) => result.is_ok(),
+                                        Either::Right(_) => false,
+                                    };
+                                    if acknowledged {
+                                        let _ = completion.send(());
+                                    }
+                                }));
+                                // Register the new future with the handler without waiting for
+                                // another outbound or inbound event.
+                                cx.waker().wake_by_ref();
+                            }
                             self.last_io_activity = Instant::now();
                             self.outbound_substream =
                                 Some(OutboundSubstreamState::WaitingOutput(substream))
@@ -356,7 +410,7 @@ impl EnabledHandler {
                         }
                         Poll::Pending => {
                             self.outbound_substream =
-                                Some(OutboundSubstreamState::PendingFlush(substream));
+                                Some(OutboundSubstreamState::PendingFlush(substream, completion));
                             break;
                         }
                     }

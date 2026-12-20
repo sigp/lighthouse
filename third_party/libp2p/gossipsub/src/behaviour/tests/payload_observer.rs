@@ -406,3 +406,40 @@ fn partial_observer_preserves_fields_and_counts_only_admission() {
     assert!(!gs.send_message(peer, rpc(Some(vec![2]), None)));
     assert_eq!(captures.lock().unwrap().len(), before);
 }
+
+#[test]
+fn first_copy_counts_selected_and_deferred_queue_admissions_once() {
+    use std::time::Duration;
+    let (mut gs, observations) = observed();
+    let topic = Topic::new("payload");
+    gs.subscribe(&topic).unwrap();
+    let (preferred, mut queue) = add_peer(&mut gs, &[topic.hash()], false, false);
+    let (_other, _queue) = add_peer(&mut gs, &[topic.hash()], false, false);
+    gs.quic_connections
+        .insert(gs.connected_peers[&preferred].connections[0]);
+    gs.publish_with_first_copy(
+        topic,
+        vec![3; 123],
+        &[(preferred, Duration::from_millis(1))],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(count(&observations, PayloadDirection::Outbound), 1);
+    loop {
+        if let RpcOut::FirstCopy { completion, .. } = queue.try_pop().unwrap() {
+            completion.send(()).unwrap();
+            break;
+        }
+    }
+    gs.poll_first_copy(&mut std::task::Context::from_waker(
+        futures::task::noop_waker_ref(),
+    ));
+    assert_eq!(count(&observations, PayloadDirection::Outbound), 2);
+    assert!(
+        observations
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, bytes)| *bytes == 123)
+    );
+}

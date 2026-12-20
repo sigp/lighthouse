@@ -468,6 +468,7 @@ mod tests {
                     cl_votes::publication(&recorder, vote, || message.signed_vote_root())
                 });
                 ObservedPublication {
+                    locally_proposed: false,
                     message,
                     cl: None,
                     vote,

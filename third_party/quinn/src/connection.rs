@@ -270,6 +270,7 @@ impl Future for ConnectionDriver {
         keep_going |= conn.drive_timer(cx);
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
+        conn.resolve_write_acks();
 
         if !conn.inner.is_drained() {
             if keep_going {
@@ -920,6 +921,7 @@ impl ConnectionRef {
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
                 stopped: FxHashMap::default(),
+                write_acks: FxHashMap::default(),
                 error: None,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
@@ -1002,6 +1004,7 @@ pub(crate) struct State {
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
+    pub(crate) write_acks: FxHashMap<(StreamId, u64), Option<oneshot::Sender<()>>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
     socket: Arc<dyn AsyncUdpSocket>,
@@ -1079,6 +1082,29 @@ impl State {
         }
 
         Ok(false)
+    }
+
+    fn resolve_write_acks(&mut self) {
+        if self.write_acks.is_empty() {
+            return;
+        }
+
+        self.write_acks.retain(|&(stream_id, end), completion| {
+            if self.error.is_some() || completion.as_ref().is_none_or(|sender| sender.is_closed()) {
+                return false;
+            }
+            let Some((_, acknowledged)) = self.inner.send_stream(stream_id).write_ack_offsets()
+            else {
+                return false;
+            };
+            if acknowledged < end {
+                return true;
+            }
+            if let Some(sender) = completion.take() {
+                let _ = sender.send(());
+            }
+            false
+        });
     }
 
     fn forward_endpoint_events(&mut self) {
@@ -1243,6 +1269,7 @@ impl State {
         }
         wake_all_notify(&mut self.stopped);
         shared.closed.notify_waiters();
+        self.write_acks.clear();
     }
 
     fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {

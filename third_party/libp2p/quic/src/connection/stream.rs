@@ -73,7 +73,14 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_flush(cx)
+        let result = Pin::new(&mut self.send).poll_flush(cx);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            libp2p_write_ack::provide(|| {
+                let acknowledged = self.send.acknowledge_written();
+                Box::pin(async move { acknowledged.await.map_err(io::Error::other) })
+            });
+        }
+        result
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {

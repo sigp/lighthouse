@@ -291,6 +291,15 @@ impl<'a> SendStream<'a> {
         Ok(written)
     }
 
+    /// The written and cumulatively acknowledged offsets of a live send stream.
+    pub fn write_ack_offsets(&self) -> Option<(u64, u64)> {
+        let stream = self.state.send.get(&self.id)?.as_ref()?;
+        if stream.is_reset() || stream.stop_reason.is_some() {
+            return None;
+        }
+        Some((stream.pending.offset(), stream.pending.acknowledged_offset()))
+    }
+
     /// Check if this stream was stopped, get the reason if it was
     pub fn stopped(&self) -> Result<Option<VarInt>, ClosedStream> {
         match self.state.send.get(&self.id).as_ref() {

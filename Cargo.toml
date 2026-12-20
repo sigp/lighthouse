@@ -2,6 +2,7 @@
 exclude = [
     "third_party/libp2p/gossipsub",
     "third_party/libp2p/quic",
+    "third_party/libp2p/write-ack",
     "third_party/quinn",
     "third_party/quinn-proto",
 ]

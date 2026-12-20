@@ -10,6 +10,7 @@ repository = "https://github.com/libp2p/rust-libp2p"
 license = "MIT"
 
 [dependencies]
+libp2p-write-ack = { path = "../write-ack" }
 futures = { version = "0.3" }
 futures-timer = { version = "3.0" }
 if-watch = { version = "3.2" }
@@ -46,3 +47,8 @@ tracing-test = { version = "0.2" }
 [[test]]
 name = "stream_compliance"
 required-features = ["tokio"]
+
+# Standalone tests run outside the Lighthouse workspace.
+[patch.crates-io]
+quinn = { path = "../../quinn" }
+quinn-proto = { path = "../../quinn-proto" }

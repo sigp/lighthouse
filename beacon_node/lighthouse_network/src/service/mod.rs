@@ -46,7 +46,7 @@ use types::{
     ChainSpec, DataColumnSubnetId, EnrForkId, EthSpec, ForkContext, ForkName, PartialDataColumn,
     PartialDataColumnRef, Slot, SubnetId, consts::altair::SYNC_COMMITTEE_SUBNET_COUNT,
 };
-use utils::{Context as ServiceContext, build_transport, strip_peer_id};
+use utils::{Context as ServiceContext, build_transport_with_rtts, strip_peer_id};
 
 pub mod api_types;
 pub mod cl_telemetry;
@@ -61,6 +61,7 @@ mod vote_observation;
 pub const TARGET_SUBNET_PEERS: usize = 3;
 
 const MAX_IDENTIFY_ADDRESSES: usize = 10;
+const FIRST_COPY_SAFETY_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// The types of events than can be obtained from polling the behaviour.
 #[derive(Debug)]
@@ -164,6 +165,7 @@ where
 /// behaviours.
 pub struct Network<E: EthSpec> {
     swarm: libp2p::swarm::Swarm<Behaviour<E>>,
+    quic_rtts: utils::QuicRtts,
     /* Auxiliary Fields */
     /// A collections of variables accessible outside the network service.
     network_globals: Arc<NetworkGlobals<E>>,
@@ -185,9 +187,10 @@ pub struct Network<E: EthSpec> {
     vote_observer: Option<vote_observation::Observer>,
 }
 
-/// Implements the combined behaviour for the libp2p service.
+/// A publication with local provenance and optional telemetry.
 #[derive(Debug)]
 pub struct ObservedPublication<E: EthSpec> {
+    pub locally_proposed: bool,
     pub message: PubsubMessage<E>,
     pub cl: Option<eth_telemetry::cl::Publication>,
     pub vote: Option<eth_telemetry::cl_votes::Publication>,
@@ -498,7 +501,7 @@ impl<E: EthSpec> Network<E> {
         };
 
         // Set up the transport - tcp/quic with noise and yamux (mplex optional)
-        let transport = build_transport(
+        let (transport, quic_rtts) = build_transport_with_rtts(
             local_keypair.clone(),
             !config.disable_quic_support,
             config.enable_mplex,
@@ -552,6 +555,7 @@ impl<E: EthSpec> Network<E> {
 
         let mut network = Network {
             swarm,
+            quic_rtts,
             network_globals,
             enr_fork_id,
             network_dir: config.network_dir.clone(),
@@ -919,6 +923,7 @@ impl<E: EthSpec> Network<E> {
     /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
     pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
         self.publish_observed(messages.into_iter().map(|message| ObservedPublication {
+            locally_proposed: false,
             message,
             cl: None,
             vote: None,
@@ -929,6 +934,7 @@ impl<E: EthSpec> Network<E> {
     /// application handoff. The observation never changes what is published or how.
     pub fn publish_observed(&mut self, messages: impl IntoIterator<Item = ObservedPublication<E>>) {
         for ObservedPublication {
+            locally_proposed,
             message,
             cl: cl_publication,
             vote: mut vote_publication,
@@ -936,6 +942,11 @@ impl<E: EthSpec> Network<E> {
         {
             for topic in message.topics(GossipEncoding::default(), &self.fork_context) {
                 let message_data = message.encode(GossipEncoding::default());
+                let supernodes = if locally_proposed && message.kind() == GossipKind::BeaconBlock {
+                    self.first_copy_candidates()
+                } else {
+                    Vec::new()
+                };
                 if let Some(publication) = &cl_publication {
                     publication.invoked();
                 }
@@ -944,9 +955,12 @@ impl<E: EthSpec> Network<E> {
                     let (_, route) = vote_observation::route(&topic, &self.fork_context)?;
                     Some(publication.invoke(route, native_topic.as_str().into()))
                 });
-                let publication_result = self
-                    .gossipsub_mut()
-                    .publish(native_topic, message_data.clone());
+                let publication_result = self.gossipsub_mut().publish_with_first_copy(
+                    native_topic,
+                    message_data.clone(),
+                    &supernodes,
+                    FIRST_COPY_SAFETY_TIMEOUT,
+                );
                 if let (Some(publication), Some(id)) = (vote_publication.take(), vote_id) {
                     let returned = publication.stamp();
                     let (outcome, reason) = cl_telemetry::publication_outcome(&publication_result);
@@ -1012,6 +1026,24 @@ impl<E: EthSpec> Network<E> {
                 }
             }
         }
+    }
+
+    fn first_copy_candidates(&self) -> Vec<(PeerId, Duration)> {
+        let spec = &self.network_globals.spec;
+        let supernodes = self
+            .network_globals
+            .peers
+            .read()
+            .connected_peers()
+            .filter_map(|(id, peer)| {
+                let custody = peer
+                    .meta_data()
+                    .and_then(|metadata| metadata.custody_group_count().copied().ok())
+                    .or_else(|| peer.enr()?.custody_group_count::<E>(spec).ok());
+                (custody == Some(spec.number_of_custody_groups)).then_some(*id)
+            })
+            .collect();
+        self.quic_rtts.sample(&supernodes)
     }
 
     /// Publishes partial data column sidecars to the gossipsub network.

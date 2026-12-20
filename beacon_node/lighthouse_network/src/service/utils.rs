@@ -47,6 +47,28 @@ pub(crate) fn instrument_stream_transport(
         .boxed()
 }
 
+/// Weak observers follow the lifetime of the QUIC muxers, including rejected dials.
+/// Collect them before boxing the transport so block publication can sample live RTTs.
+#[derive(Clone, Default)]
+pub(super) struct QuicRtts(Arc<parking_lot::Mutex<Vec<(PeerId, libp2p::quic::RttObserver)>>>);
+
+impl QuicRtts {
+    fn track(&self, peer: PeerId, muxer: &libp2p::quic::Connection) {
+        let mut observers = self.0.lock();
+        observers.retain(|(_, observer)| observer.is_alive());
+        observers.push((peer, muxer.rtt_observer()));
+    }
+
+    pub(super) fn sample(&self, supernodes: &HashSet<PeerId>) -> Vec<(PeerId, Duration)> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(peer, _)| supernodes.contains(peer))
+            .filter_map(|(peer, observer)| Some((*peer, observer.rtt()?)))
+            .collect()
+    }
+}
+
 /// The implementation supports TCP/IP, QUIC (experimental) over UDP, noise as the encryption layer, and
 /// yamux as the multiplexing layer (when using TCP). Mplex can be optionally enabled.
 pub fn build_transport(
@@ -54,6 +76,15 @@ pub fn build_transport(
     quic_support: bool,
     enable_mplex: bool,
 ) -> std::io::Result<BoxedTransport> {
+    build_transport_with_rtts(local_private_key, quic_support, enable_mplex)
+        .map(|(transport, _)| transport)
+}
+
+pub(super) fn build_transport_with_rtts(
+    local_private_key: Keypair,
+    quic_support: bool,
+    enable_mplex: bool,
+) -> std::io::Result<(BoxedTransport, QuicRtts)> {
     // yamux config
     let yamux_config = yamux::Config::default();
 
@@ -81,16 +112,21 @@ pub fn build_transport(
             .timeout(Duration::from_secs(10))
             .boxed()
     };
+    let rtts = QuicRtts::default();
     let transport = if quic_support {
+        let quic_rtts = rtts.clone();
         // Enables Quic
         // The default quic configuration suits us for now.
         let quic_config = libp2p::quic::Config::new(&local_private_key);
         let quic = libp2p::quic::tokio::Transport::new(quic_config);
         let transport = tcp
             .or_transport(quic)
-            .map(|either_output, _| match either_output {
+            .map(move |either_output, _| match either_output {
                 Either::Left((peer_id, muxer)) => (peer_id, StreamMuxerBox::new(muxer)),
-                Either::Right((peer_id, muxer)) => (peer_id, StreamMuxerBox::new(muxer)),
+                Either::Right((peer_id, muxer)) => {
+                    quic_rtts.track(peer_id, &muxer);
+                    (peer_id, StreamMuxerBox::new(muxer))
+                }
             });
         transport.boxed()
     } else {
@@ -100,7 +136,7 @@ pub fn build_transport(
     // Enables DNS over the transport.
     let transport = libp2p::dns::tokio::Transport::system(transport)?.boxed();
 
-    Ok(transport)
+    Ok((transport, rtts))
 }
 
 fn keypair_from_hex(hex_bytes: &str) -> Result<Keypair, String> {

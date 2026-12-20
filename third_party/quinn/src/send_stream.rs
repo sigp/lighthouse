@@ -268,6 +268,26 @@ impl SendStream {
         }
     }
 
+    /// Observe acknowledgement of all bytes already written to this open stream.
+    ///
+    /// Subsequent writes may proceed without changing the observed boundary. Cancellation,
+    /// stream reset and connection loss close the receiver without reporting completion.
+    pub fn acknowledge_written(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut conn = self.conn.state.lock("SendStream::acknowledge_written");
+        if conn.error.is_some() {
+            return receiver;
+        }
+        if let Some((end, acknowledged)) = conn.inner.send_stream(self.stream).write_ack_offsets() {
+            if acknowledged == end {
+                let _ = sender.send(());
+            } else {
+                conn.write_acks.insert((self.stream, end), Some(sender));
+            }
+        }
+        receiver
+    }
+
     /// Get the identity of this stream
     pub fn id(&self) -> StreamId {
         self.stream

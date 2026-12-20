@@ -17,3 +17,6 @@ genesis.ssz
 
 # VSCode
 /.vscode
+
+# Standalone tests for the patched networking libraries
+/third_party/libp2p/*/Cargo.lock

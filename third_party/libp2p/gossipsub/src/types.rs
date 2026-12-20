@@ -343,6 +343,13 @@ pub enum RpcOut {
         message: RawMessage,
         timeout: Delay,
     },
+    /// A standard publish RPC whose framed bytes need a transport acknowledgement.
+    FirstCopy {
+        message_id: MessageId,
+        message: RawMessage,
+        timeout: Delay,
+        completion: futures::channel::oneshot::Sender<()>,
+    },
     /// Subscribe a topic.
     Subscribe {
         topic: TopicHash,
@@ -380,6 +387,19 @@ impl RpcOut {
         self.into()
     }
 
+    pub(crate) fn into_rpc_with_completion(
+        self,
+    ) -> (proto::Rpc, Option<futures::channel::oneshot::Sender<()>>) {
+        match self {
+            RpcOut::FirstCopy {
+                message,
+                completion,
+                ..
+            } => (publication_rpc(message), Some(completion)),
+            rpc => (rpc.into_protobuf(), None),
+        }
+    }
+
     /// Returns true if the `RpcOut` is priority.
     pub(crate) fn priority(&self) -> bool {
         matches!(
@@ -394,16 +414,22 @@ impl RpcOut {
     }
 }
 
+fn publication_rpc(message: RawMessage) -> proto::Rpc {
+    proto::Rpc {
+        subscriptions: Vec::new(),
+        publish: vec![message.into()],
+        control: None,
+        partial: None,
+    }
+}
+
 impl From<RpcOut> for proto::Rpc {
     /// Converts the RPC into protobuf format.
     fn from(rpc: RpcOut) -> Self {
         match rpc {
-            RpcOut::Publish { message, .. } => proto::Rpc {
-                subscriptions: Vec::new(),
-                publish: vec![message.into()],
-                control: None,
-                partial: None,
-            },
+            RpcOut::Publish { message, .. } | RpcOut::FirstCopy { message, .. } => {
+                publication_rpc(message)
+            }
             RpcOut::Subscribe {
                 topic,
                 requests_partial,

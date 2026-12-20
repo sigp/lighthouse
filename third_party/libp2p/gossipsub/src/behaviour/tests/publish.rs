@@ -243,3 +243,350 @@ fn test_flood_publish() {
         "Message cache should contain published message"
     );
 }
+
+#[test]
+fn first_copy_defers_other_copies_and_cache_until_acknowledged() {
+    use std::{task::Context, time::Duration};
+
+    let topic = Topic::new("first_copy");
+    let config = ConfigBuilder::default()
+        .message_id_fn(|message| crate::MessageId::new(&message.data))
+        .build()
+        .unwrap();
+    let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
+        .peer_no(3)
+        .topics(vec!["first_copy".into()])
+        .to_subscribe(true)
+        .gs_config(config)
+        .create_network();
+    let preferred = peers[0];
+    gs.quic_connections
+        .insert(gs.connected_peers[&preferred].connections[0]);
+    let data = vec![7; 42];
+    let id = gs
+        .publish_with_first_copy(
+            topic.clone(),
+            data.clone(),
+            &[(preferred, Duration::from_millis(15))],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+    assert!(gs.mcache.get(&id).is_none());
+    assert!(gs.publish(topic, data).is_err());
+    for peer in &peers[1..] {
+        let queue = queues.get_mut(peer).unwrap();
+        while let Some(rpc) = queue.try_pop() {
+            assert!(!matches!(
+                rpc,
+                RpcOut::Publish { .. } | RpcOut::FirstCopy { .. }
+            ));
+        }
+    }
+    let chosen = queues.get_mut(&preferred).unwrap();
+    let completion = loop {
+        match chosen
+            .try_pop()
+            .expect("first-copy RPC in the preferred queue")
+        {
+            RpcOut::FirstCopy {
+                message_id,
+                completion,
+                ..
+            } => {
+                assert_eq!(message_id, id);
+                break completion;
+            }
+            RpcOut::Publish { .. } => panic!("ordinary copy queued to preferred peer"),
+            _ => {}
+        }
+    };
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    gs.poll_first_copy(&mut cx);
+    assert!(gs.mcache.get(&id).is_none());
+    completion.send(()).unwrap();
+    gs.poll_first_copy(&mut cx);
+    assert!(gs.mcache.get(&id).is_some());
+    assert!(queues.get_mut(&preferred).unwrap().try_pop().is_none());
+    for peer in &peers[1..] {
+        assert!(
+            matches!(queues.get_mut(peer).unwrap().try_pop(), Some(RpcOut::Publish { message_id, .. }) if message_id == id)
+        );
+        assert!(queues.get_mut(peer).unwrap().try_pop().is_none());
+    }
+}
+
+#[test]
+fn first_copy_falls_back_on_cancellation_or_deadline() {
+    use std::time::{Duration, Instant};
+
+    let deadline = Duration::from_millis(300);
+    for cancel in [false, true] {
+        let topic = Topic::new("fallback");
+        let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
+            .peer_no(3)
+            .topics(vec!["fallback".into()])
+            .to_subscribe(true)
+            .create_network();
+        let preferred = peers[0];
+        gs.quic_connections
+            .insert(gs.connected_peers[&preferred].connections[0]);
+        let started = Instant::now();
+        let id = gs
+            .publish_with_first_copy(
+                topic,
+                vec![8; 42],
+                &[(preferred, Duration::from_millis(5))],
+                deadline,
+            )
+            .unwrap();
+        if cancel {
+            // A canceled target queue entry drops the acknowledgement sender.
+            assert_eq!(
+                queues
+                    .get_mut(&preferred)
+                    .unwrap()
+                    .remove_data_messages([&id]),
+                1
+            );
+        }
+        futures::executor::block_on(futures::future::poll_fn(|cx| {
+            gs.poll_first_copy(cx);
+            if gs.pending_first_copy.is_none() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }));
+        if !cancel {
+            assert!(started.elapsed() >= deadline);
+        }
+        assert!(gs.mcache.get(&id).is_some());
+        for peer in &peers[1..] {
+            let queue = queues.get_mut(peer).unwrap();
+            let mut found = false;
+            while let Some(rpc) = queue.try_pop() {
+                if matches!(rpc, RpcOut::Publish { ref message_id, .. } if message_id == &id) {
+                    assert!(!found, "duplicate fallback copy");
+                    found = true;
+                }
+            }
+            assert!(found);
+        }
+    }
+}
+
+#[test]
+fn first_copy_uses_ordinary_fanout_for_an_ineligible_peer() {
+    use std::time::Duration;
+
+    let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
+        .peer_no(3)
+        .topics(vec!["fallback".into()])
+        .to_subscribe(true)
+        .create_network();
+    let id = gs
+        .publish_with_first_copy(
+            Topic::new("fallback"),
+            vec![9; 42],
+            &[(peers[0], Duration::from_millis(5))],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(gs.pending_first_copy.is_none());
+    assert!(gs.mcache.get(&id).is_some());
+    for queue in queues.values_mut() {
+        let mut copies = 0;
+        while let Some(rpc) = queue.try_pop() {
+            assert!(!matches!(rpc, RpcOut::FirstCopy { .. }));
+            if matches!(rpc, RpcOut::Publish { ref message_id, .. } if message_id == &id) {
+                copies += 1;
+            }
+        }
+        assert_eq!(copies, 1);
+    }
+}
+
+#[test]
+fn first_copy_selects_lowest_rtt_among_eligible_subscribers() {
+    use std::time::Duration;
+
+    let (mut gs, peers, _queues, _) = DefaultBehaviourTestBuilder::default()
+        .peer_no(4)
+        .topics(vec!["rtt".into()])
+        .to_subscribe(true)
+        .create_network();
+    let topic = Topic::new("rtt");
+    // Peer 0 is TCP. Peer 1 uses QUIC but does not subscribe to this topic.
+    // The test builder gives every peer connection 0. Assign distinct IDs as in a real swarm.
+    for (index, peer) in peers.iter().enumerate().skip(1) {
+        let id = libp2p_swarm::ConnectionId::new_unchecked(index);
+        gs.connected_peers.get_mut(peer).unwrap().connections = vec![id];
+        gs.quic_connections.insert(id);
+    }
+    gs.connected_peers
+        .get_mut(&peers[1])
+        .unwrap()
+        .topics
+        .clear();
+    let measured = [
+        (peers[0], Duration::from_millis(1)),
+        (peers[1], Duration::from_millis(2)),
+        (peers[2], Duration::from_millis(60)),
+        (peers[3], Duration::from_millis(9)),
+    ];
+    gs.publish_with_first_copy(topic, vec![7; 42], &measured, Duration::from_millis(300))
+        .unwrap();
+    assert_eq!(gs.pending_first_copy.as_ref().unwrap().peer, peers[3]);
+}
+
+#[test]
+fn first_copy_precedes_queued_data_and_survives_fanout_timeout() {
+    use std::time::Duration;
+    let topic = Topic::new("priority");
+    let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
+        .peer_no(3)
+        .topics(vec!["priority".into()])
+        .to_subscribe(true)
+        .create_network();
+    let preferred = peers[0];
+    gs.quic_connections
+        .insert(gs.connected_peers[&preferred].connections[0]);
+    let earlier = gs.publish(topic.clone(), vec![1; 12]).unwrap();
+    let id = gs
+        .publish_with_first_copy(
+            topic,
+            vec![2; 42],
+            &[(preferred, Duration::from_millis(1))],
+            Duration::ZERO,
+        )
+        .unwrap();
+    futures::executor::block_on(futures::future::poll_fn(|cx| {
+        gs.poll_first_copy(cx);
+        if gs.pending_first_copy.is_none() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }));
+    let queue = queues.get_mut(&preferred).unwrap();
+    let first = loop {
+        match queue.try_pop().unwrap() {
+            RpcOut::Publish { .. } => panic!("ordinary data passed the block"),
+            rpc @ RpcOut::FirstCopy { .. } => break rpc,
+            _ => {}
+        }
+    };
+    assert!(
+        matches!(&first, RpcOut::FirstCopy { message_id, completion, .. } if *message_id == id && completion.is_canceled())
+    );
+    let (rpc, _) = first.into_rpc_with_completion();
+    assert_eq!(rpc.publish.len(), 1);
+    assert_eq!(rpc.publish[0].data.as_deref(), Some(&[2; 42][..]));
+    assert!(
+        matches!(queue.try_pop(), Some(RpcOut::Publish { message_id, .. }) if message_id == earlier)
+    );
+    assert!(queue.try_pop().is_none());
+}
+
+/// Run through the real codec, handler, boxed muxer and UDP transport. Intercept
+/// the completion so a dropped sender or a deadline cannot masquerade as an ACK.
+#[tokio::test]
+async fn first_copy_quic_handler_signals_before_fanout() {
+    use std::time::Duration;
+
+    use futures::{StreamExt, channel::oneshot};
+    use libp2p_core::{Transport, muxing::StreamMuxerBox};
+    use libp2p_identity::Keypair;
+    use libp2p_swarm::{Swarm, SwarmEvent};
+
+    let topic = Topic::new("first-copy-quic");
+    let build = || {
+        let key = Keypair::generate_ed25519();
+        let transport = libp2p_quic::tokio::Transport::new(libp2p_quic::Config::new(&key))
+            .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)))
+            .boxed();
+        let config = ConfigBuilder::default()
+            .max_transmit_size(2_000_000)
+            .build()
+            .unwrap();
+        let mut behaviour =
+            crate::Behaviour::new(crate::MessageAuthenticity::Signed(key.clone()), config).unwrap();
+        behaviour.subscribe(&topic).unwrap();
+        Swarm::new(
+            transport,
+            behaviour,
+            key.public().to_peer_id(),
+            libp2p_swarm::Config::with_tokio_executor()
+                .with_idle_connection_timeout(Duration::from_secs(30)),
+        )
+    };
+    let mut sender: Swarm<crate::Behaviour> = build();
+    let mut preferred = build();
+    let mut other = build();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        sender
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = sender.select_next_some().await {
+                break address;
+            }
+        };
+        preferred.dial(address.clone()).unwrap();
+        other.dial(address).unwrap();
+        let mut subscriptions = 0;
+        while subscriptions < 2 {
+            tokio::select! {
+                event = sender.select_next_some() => {
+                    if let SwarmEvent::Behaviour(crate::Event::Subscribed { .. }) = event {
+                        subscriptions += 1;
+                    }
+                }
+                _ = preferred.select_next_some() => {}
+                _ = other.select_next_some() => {}
+            }
+        }
+        let block = vec![42; 1_100_000];
+        let id = sender
+            .behaviour_mut()
+            .publish_with_first_copy(
+                topic.clone(),
+                block.clone(),
+                &[(*preferred.local_peer_id(), Duration::from_millis(1))],
+                Duration::from_secs(20),
+            )
+            .unwrap();
+        let (release, gate) = oneshot::channel();
+        let pending = sender.behaviour_mut().pending_first_copy.as_mut().unwrap();
+        let mut ack = std::mem::replace(&mut pending.acknowledgement, gate);
+        let mut release = Some(release);
+        let mut got_first = false;
+        let mut got_other = false;
+        while !got_first || !got_other {
+            tokio::select! {
+                _ = sender.select_next_some() => {}
+                result = &mut ack, if release.is_some() => {
+                    result.expect("QUIC acknowledged the frame");
+                    assert!(sender.behaviour().mcache.get(&id).is_none());
+                    release.take().unwrap().send(()).unwrap();
+                }
+                event = preferred.select_next_some() => {
+                    if let SwarmEvent::Behaviour(crate::Event::Message { message, .. }) = event {
+                        assert_eq!(message.data, block);
+                        got_first = true;
+                    }
+                }
+                event = other.select_next_some() => {
+                    if let SwarmEvent::Behaviour(crate::Event::Message { message, .. }) = event {
+                        assert!(release.is_none());
+                        assert_eq!(message.data, block);
+                        got_other = true;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("first-copy delivery timed out");
+}

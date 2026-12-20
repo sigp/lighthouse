@@ -169,8 +169,14 @@ pub async fn publish_block<T: BeaconChainTypes, B: IntoGossipVerifiedBlock<T>>(
     // with the payload), the node must retrieve the block's columns like it does for gossip blocks.
     // The exception is a payload we built ourselves, whose columns the envelope endpoint publishes
     // from the cached blobs, so retrieving them as well would only duplicate that work.
-    let fetch_columns =
-        unverified_blobs.is_none() && !chain.pending_payload_envelopes.read().has_blobs(block_root);
+    let (fetch_columns, locally_proposed) = {
+        let pending = chain.pending_payload_envelopes.read();
+        (
+            unverified_blobs.is_none() && !pending.has_blobs(block_root),
+            block.fork_name_unchecked().pq_enabled()
+                && pending.get_by_block_root(block_root).is_some(),
+        )
+    };
 
     let current_span = Span::current();
     current_span.record("provenance", provenance);
@@ -208,6 +214,7 @@ pub async fn publish_block<T: BeaconChainTypes, B: IntoGossipVerifiedBlock<T>>(
                 messages: vec![PubsubMessage::BeaconBlock(block.clone())],
             },
             Some(block_root),
+            locally_proposed,
         )
         .map_err(|_| BlockError::BeaconChainError(Box::new(BeaconChainError::UnableToPublish)))?;
 

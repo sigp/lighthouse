@@ -16,6 +16,7 @@ metrics = ["prometheus-client"]
 partial-messages = []
 
 [dependencies]
+libp2p-write-ack = { path = "../write-ack" }
 asynchronous-codec = { version = "0.7" }
 base64 = "0.23"
 byteorder = "1.5"
@@ -28,7 +29,7 @@ hashlink = "0.12"
 hex_fmt = "0.3"
 web-time = "1.1"
 libp2p-core = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
-libp2p-identity = { version = "0.3.1", features = ["rand"] }
+libp2p-identity = { version = "0.3.1", features = ["rand", "ed25519"] }
 libp2p-swarm = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 prost = "0.14"
 prost-codec = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
@@ -42,6 +43,7 @@ tracing = "0.1"
 prometheus-client = { version = "0.25", optional = true }
 
 [dev-dependencies]
+libp2p-quic = { path = "../quic", features = ["tokio"] }
 libp2p-core = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 libp2p-swarm-test = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 quickcheck = { package = "quickcheck-ext", git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
@@ -56,3 +58,8 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # More information: https://docs.rs/about/builds#cross-compiling
 [package.metadata.docs.rs]
 all-features = true
+
+# Standalone tests run outside the Lighthouse workspace.
+[patch.crates-io]
+quinn = { path = "../../quinn" }
+quinn-proto = { path = "../../quinn-proto" }

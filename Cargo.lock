@@ -5783,6 +5783,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",
+ "libp2p-write-ack",
  "prometheus-client",
  "prost 0.14.4",
  "prost-codec",
@@ -5918,6 +5919,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "libp2p-tls",
+ "libp2p-write-ack",
  "quinn",
  "quinn-proto",
  "rand 0.10.3",
@@ -6006,6 +6008,13 @@ dependencies = [
  "libp2p-swarm",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "libp2p-write-ack"
+version = "0.1.0"
+dependencies = [
+ "futures",
 ]
 
 [[package]]

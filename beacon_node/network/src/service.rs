@@ -64,24 +64,25 @@ const UNSUBSCRIBE_DELAY_EPOCHS: u64 = 2;
 /// able to run tens of thousands of validators on one BN.
 const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 
-/// Capture the `cl` telemetry application handoff of an API-submitted block before the network
-/// channel send, without touching payload bytes. Returns `message` unchanged unless the `cl`
-/// telemetry-event profile is enabled and the message publishes a beacon block.
+/// Carry local block provenance across the network channel even when telemetry is disabled.
+/// Capture the optional CL and vote handoff observations before sending to the channel.
 pub fn observe_api_publication<E: EthSpec>(
     message: NetworkMessage<E>,
     block_root: Option<Hash256>,
+    locally_proposed: bool,
 ) -> NetworkMessage<E> {
     use lighthouse_network::service::cl_telemetry::block_object;
     let cl_enabled = eth_telemetry::cl_global().is_some();
     let votes = eth_telemetry::cl_votes::recorder();
-    if !cl_enabled && votes.is_none() {
+    if !locally_proposed && !cl_enabled && votes.is_none() {
         return message;
     }
     let profiles = eth_telemetry::cl_votes::profiles();
     match message {
         NetworkMessage::Publish { messages }
             if messages.iter().any(|message| {
-                (cl_enabled && matches!(message, PubsubMessage::BeaconBlock(_)))
+                ((locally_proposed || cl_enabled)
+                    && matches!(message, PubsubMessage::BeaconBlock(_)))
                     || (votes.is_some() && message.vote_metadata(profiles).is_some())
             }) =>
         {
@@ -109,6 +110,8 @@ pub fn observe_api_publication<E: EthSpec>(
                             })
                         });
                         ObservedPublication {
+                            locally_proposed: locally_proposed
+                                && matches!(message, PubsubMessage::BeaconBlock(_)),
                             message,
                             cl: publication,
                             vote,
@@ -159,8 +162,8 @@ pub enum NetworkMessage<E: EthSpec> {
     },
     /// Publish a list of messages to the gossipsub protocol.
     Publish { messages: Vec<PubsubMessage<E>> },
-    /// As `Publish`, with `cl` telemetry publications captured before this channel. Dropping an
-    /// unsent message closes its publication as locally cancelled.
+    /// As `Publish`, with local proposal provenance and optional telemetry captured before
+    /// this channel. Dropping an unsent message closes its observation as locally cancelled.
     PublishObserved {
         messages: Vec<ObservedPublication<E>>,
     },
