@@ -5911,7 +5911,6 @@ dependencies = [
 [[package]]
 name = "libp2p-quic"
 version = "0.15.0"
-source = "git+https://github.com/libp2p/rust-libp2p?rev=9eb8691cd760418305baab4d87c8f4e23573222f#9eb8691cd760418305baab4d87c8f4e23573222f"
 dependencies = [
  "futures",
  "futures-timer",
@@ -7923,8 +7922,6 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -7944,8 +7941,6 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",

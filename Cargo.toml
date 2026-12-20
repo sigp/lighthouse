@@ -1,5 +1,10 @@
 [workspace]
-exclude = ["third_party/libp2p/gossipsub"]
+exclude = [
+    "third_party/libp2p/gossipsub",
+    "third_party/libp2p/quic",
+    "third_party/quinn",
+    "third_party/quinn-proto",
+]
 members = [
     "account_manager",
     "beacon_node",
@@ -319,6 +324,8 @@ inherits = "release"
 debug = true
 
 [patch.crates-io]
+quinn = { path = "third_party/quinn" }
+quinn-proto = { path = "third_party/quinn-proto" }
 # FIXME(eip-7688): EIP-7688 development patches
 ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "b721193399d065fd863e9e05c06d39a9b9a9b105" }
 milhouse = { git = "https://github.com/sigp/milhouse", rev = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38" }
@@ -329,7 +336,7 @@ tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875e
 # Temporary patch until the axum migration is complete
 warp = { git = "https://github.com/macladson/warp", rev = "6f5f21beab6a240e59470caaab56afd46d46b709" }
 
-# Orbit's payload-copy observer changes only GossipSub. All its libp2p dependencies stay
-# on the same upstream revision as the workspace transport stack.
+# Orbit's GossipSub and QUIC hooks use the workspace's pinned libp2p revision.
 [patch."https://github.com/libp2p/rust-libp2p"]
 libp2p-gossipsub = { path = "third_party/libp2p/gossipsub" }
+libp2p-quic = { path = "third_party/libp2p/quic" }
