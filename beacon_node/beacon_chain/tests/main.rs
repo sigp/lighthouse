@@ -1,8 +1,8 @@
 mod attestation_production;
 mod attestation_verification;
+mod backfill;
 mod blob_verification;
 mod block_verification;
-mod circuit_breaker;
 mod column_verification;
 mod gloas_pre_import_rpc_cache;
 mod payload_invalidation;
