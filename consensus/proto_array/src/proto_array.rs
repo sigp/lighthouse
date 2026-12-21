@@ -250,6 +250,22 @@ impl ProtoNode {
         }
     }
 
+    /// The execution block this node is known to carry, for lookups by payload hash.
+    ///
+    /// A Gloas bid's `block_hash` is only a claim until an envelope reveals a payload with that
+    /// hash, so an unrevealed Gloas node answers `None`.
+    pub(crate) fn revealed_block_hash(&self) -> Option<ExecutionBlockHash> {
+        match self {
+            ProtoNode::V17(_) => match self.block_hash() {
+                PayloadBlockHash::Hash(hash) => Some(hash),
+                PayloadBlockHash::PreMerge => None,
+            },
+            ProtoNode::V29(node) => node
+                .payload_received
+                .then_some(node.execution_payload_block_hash),
+        }
+    }
+
     /// Checks if `timely` matches our view of payload timeliness.
     /// Returns whether the execution payload for the node is considered `timely`
     /// (or not `timely` when `timely` is `false`), taking into consideration local
@@ -1350,13 +1366,8 @@ impl ProtoArray {
         let invalid_payloads: HashSet<ExecutionBlockHash> = self
             .nodes
             .iter()
-            .filter_map(|node| match node.execution_status() {
-                ExecutionStatus::Invalid(block_hash) => Some(block_hash),
-                ExecutionStatus::Valid(_)
-                | ExecutionStatus::Optimistic(_)
-                | ExecutionStatus::Irrelevant(_)
-                | ExecutionStatus::NotYetRevealed(_) => None,
-            })
+            .filter(|node| node.is_invalid())
+            .filter_map(ProtoNode::revealed_block_hash)
             .collect();
         let mut excluded = vec![false; self.nodes.len()];
         for i in (start_index + 1)..self.nodes.len() {
@@ -2317,8 +2328,11 @@ impl ProtoArray {
         }
     }
 
-    /// Returns the indices of all nodes which commit to an execution payload with the given
-    /// `block_hash`. More than one block can commit to the same payload, e.g. an equivocation.
+    /// Returns the indices of all nodes known to carry the execution payload `block_hash`. More
+    /// than one block can carry the same payload, e.g. an equivocation.
+    ///
+    /// A Gloas node whose bid claims `block_hash` but whose payload is unrevealed is left out:
+    /// see `ProtoNode::revealed_block_hash`.
     pub fn execution_block_hash_to_node_indices(
         &self,
         block_hash: &ExecutionBlockHash,
@@ -2326,10 +2340,7 @@ impl ProtoArray {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| match node.block_hash() {
-                PayloadBlockHash::Hash(node_block_hash) => node_block_hash == *block_hash,
-                PayloadBlockHash::PreMerge => false,
-            })
+            .filter(|(_, node)| node.revealed_block_hash() == Some(*block_hash))
             .map(|(index, _)| index)
             .collect()
     }
@@ -2348,8 +2359,8 @@ impl ProtoArray {
             })
     }
 
-    /// Returns the first *beacon block root* which contains an execution payload with the given
-    /// `block_hash`, if any.
+    /// Returns the newest *beacon block root* known to carry the execution payload `block_hash`,
+    /// if any.
     pub fn execution_block_hash_to_beacon_block_root(
         &self,
         block_hash: &ExecutionBlockHash,
@@ -2357,10 +2368,7 @@ impl ProtoArray {
         self.nodes
             .iter()
             .rev()
-            .find(|node| match node.block_hash() {
-                PayloadBlockHash::Hash(node_block_hash) => node_block_hash == *block_hash,
-                PayloadBlockHash::PreMerge => false,
-            })
+            .find(|node| node.revealed_block_hash() == Some(*block_hash))
             .map(|node| node.root())
     }
 
