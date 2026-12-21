@@ -39,8 +39,7 @@ use types::{
 type E = MainnetEthSpec;
 
 // The version of the beacon API to test against
-// TODO: change to v5.0.0 when it is released officially
-const BEACON_API_VERSION: &str = "v5.0.0-beta.1";
+const BEACON_API_VERSION: &str = "v5.0.0";
 // Deprecated endpoints are not tested
 const DEPRECATED_ENDPOINTS: &[&str] = &[
     // TODO: delete the following endpoint when https://github.com/sigp/lighthouse/pull/10215 is merged
