@@ -319,10 +319,7 @@ fn builder_bid_timeout_default() {
     CommandLineTest::new()
         .run_with_zero_port()
         .with_config(|config| {
-            assert_eq!(
-                config.chain.builder_bid_timeout,
-                Duration::from_millis(1000)
-            )
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(500))
         });
 }
 
