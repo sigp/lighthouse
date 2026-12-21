@@ -3,11 +3,11 @@ use educe::Educe;
 use parking_lot::RwLock;
 use std::{
     collections::hash_map,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 use types::{
-    BuilderIndex, EthSpec, ExecutionBlockHash, ExecutionPayloadBidRef, Hash256,
+    BuilderIndex, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, Hash256,
     SignedExecutionPayloadBid, Slot,
 };
 
@@ -19,10 +19,10 @@ pub struct BidParent {
 }
 
 impl BidParent {
-    pub fn from_bid<E: EthSpec>(bid: ExecutionPayloadBidRef<'_, E>) -> Self {
+    pub fn from_bid<E: EthSpec>(bid: &ExecutionPayloadBid<E>) -> Self {
         Self {
-            parent_block_hash: bid.parent_block_hash(),
-            parent_block_root: bid.parent_block_root(),
+            parent_block_hash: bid.parent_block_hash,
+            parent_block_root: bid.parent_block_root,
         }
     }
 }
@@ -39,19 +39,17 @@ type HighestBidMap<E> = BTreeMap<Slot, HashMap<BidParent, GossipVerifiedPayloadB
 pub struct GossipBidCacheInner<E: EthSpec> {
     /// The current best bid for each `(slot, BidParent)`.
     highest_bid: HighestBidMap<E>,
-    /// The `(BidParent, BuilderIndex)` pairs for which we have already accepted a gossip-verified
-    /// bid, per slot.
+    /// The number of gossip-verified bids accepted for each `(BidParent, BuilderIndex)`, per slot.
     ///
-    /// Used to enforce one bid per builder per parent per slot: a builder may bid once for each
-    /// parent view compatible with the head.
-    seen_builder_bids: BTreeMap<Slot, HashSet<(BidParent, BuilderIndex)>>,
+    /// Used to enforce the builder bid limit for each parent and slot.
+    builder_bid_counts: BTreeMap<Slot, HashMap<(BidParent, BuilderIndex), u64>>,
 }
 
 /// A cache of gossip-verified payload bids.
 ///
 /// Tracks, per slot, the highest-value bid observed for each parent a bid may build on and the
-/// set of `(parent, builder)` pairs that have already bid, so that duplicate and lower-value
-/// gossip bids can be rejected. Stale entries are removed via [`prune`](Self::prune) as the chain
+/// number of bids from each `(parent, builder)` pair, so that lower-value gossip bids and bids
+/// past the builder bid limit can be rejected. Stale entries are removed via [`prune`](Self::prune) as the chain
 /// advances.
 #[derive(Educe)]
 #[educe(Default(bound = "E: EthSpec"))]
@@ -82,22 +80,24 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
 
     /// Record a gossip-verified `bid` in the cache.
     ///
-    /// This always marks the bid's `(parent, builder)` pair as seen for the bid's slot (see
-    /// [`seen_builder_bid_for_parent`](Self::seen_builder_bid_for_parent)). Additionally, if the
+    /// This always counts the bid for its `(parent, builder)` pair and slot (see
+    /// [`builder_bid_count`](Self::builder_bid_count)). Additionally, if the
     /// bid has a strictly higher value than the currently cached bid for its `(slot, BidParent)`
     /// (or no bid is cached yet), it replaces the cached bid.
     ///
     /// Returns `true` if the bid became the new highest bid for its parent, or `false` if an
     /// existing cached bid had an equal or greater value and was therefore retained.
     pub fn observe_bid(&self, bid: GossipVerifiedPayloadBid<E>) -> bool {
-        let slot = bid.signed_bid.message().slot();
-        let key = BidParent::from_bid(bid.signed_bid.message());
+        let slot = bid.signed_bid.message.slot;
+        let key = BidParent::from_bid(&bid.signed_bid.message);
         let mut inner = self.inner.write();
-        inner
-            .seen_builder_bids
+        let count = inner
+            .builder_bid_counts
             .entry(slot)
             .or_default()
-            .insert((key, bid.signed_bid.message().builder_index()));
+            .entry((key, bid.signed_bid.message.builder_index))
+            .or_default();
+        *count = count.saturating_add(1);
 
         match inner.highest_bid.entry(slot).or_default().entry(key) {
             hash_map::Entry::Vacant(entry) => {
@@ -105,7 +105,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
                 true
             }
             hash_map::Entry::Occupied(mut entry) => {
-                if entry.get().signed_bid.message().value() >= bid.signed_bid.message().value() {
+                if entry.get().signed_bid.message.value >= bid.signed_bid.message.value {
                     return false;
                 }
                 entry.insert(bid);
@@ -114,28 +114,29 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
         }
     }
 
-    /// Returns `true` if a gossip-verified bid from `builder_index` has already been seen for
-    /// `(slot, bid_parent)`.
-    pub fn seen_builder_bid_for_parent(
+    /// Returns the number of gossip-verified bids from `builder_index` for `(slot, bid_parent)`.
+    pub fn builder_bid_count(
         &self,
         slot: &Slot,
         bid_parent: BidParent,
         builder_index: BuilderIndex,
-    ) -> bool {
+    ) -> u64 {
         self.inner
             .read()
-            .seen_builder_bids
+            .builder_bid_counts
             .get(slot)
-            .is_some_and(|seen_builders| seen_builders.contains(&(bid_parent, builder_index)))
+            .and_then(|bid_counts| bid_counts.get(&(bid_parent, builder_index)))
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Removes all cached bids and seen-builder records for slots older than `current_slot`.
+    /// Removes all cached bids and bid counts for slots older than `current_slot`.
     ///
     /// Entries for `current_slot` and later are retained.
     pub fn prune(&self, current_slot: Slot) {
         let mut inner = self.inner.write();
         inner.highest_bid = inner.highest_bid.split_off(&current_slot);
-        inner.seen_builder_bids = inner.seen_builder_bids.split_off(&current_slot);
+        inner.builder_bid_counts = inner.builder_bid_counts.split_off(&current_slot);
     }
 }
 
@@ -145,8 +146,7 @@ mod tests {
 
     use bls::Signature;
     use types::{
-        ExecutionBlockHash, ExecutionPayloadBidGloas, Hash256, SignedExecutionPayloadBid,
-        SignedExecutionPayloadBidGloas, Slot, Spec,
+        ExecutionBlockHash, ExecutionPayloadBid, Hash256, SignedExecutionPayloadBid, Slot, Spec,
     };
 
     use super::{BidParent, GossipVerifiedPayloadBidCache};
@@ -162,24 +162,22 @@ mod tests {
         value: u64,
     ) -> GossipVerifiedPayloadBid<E> {
         GossipVerifiedPayloadBid {
-            signed_bid: Arc::new(SignedExecutionPayloadBid::Gloas(
-                SignedExecutionPayloadBidGloas {
-                    message: ExecutionPayloadBidGloas {
-                        slot,
-                        builder_index,
-                        parent_block_hash,
-                        parent_block_root,
-                        value,
-                        ..ExecutionPayloadBidGloas::default()
-                    },
-                    signature: Signature::empty(),
+            signed_bid: Arc::new(SignedExecutionPayloadBid {
+                message: ExecutionPayloadBid {
+                    slot,
+                    builder_index,
+                    parent_block_hash,
+                    parent_block_root,
+                    value,
+                    ..ExecutionPayloadBid::default()
                 },
-            )),
+                signature: Signature::empty(),
+            }),
         }
     }
 
     #[test]
-    fn seen_builder_for_parent() {
+    fn builder_bid_count_for_parent() {
         let cache = GossipVerifiedPayloadBidCache::<E>::default();
         let slot = Slot::new(1);
         let parent_a = BidParent {
@@ -201,10 +199,22 @@ mod tests {
         cache.observe_bid(verified);
 
         // Seen only for the exact (slot, parent tuple, builder) combination.
-        assert!(cache.seen_builder_bid_for_parent(&slot, parent_a, 0));
-        assert!(!cache.seen_builder_bid_for_parent(&slot, parent_b, 0));
-        assert!(!cache.seen_builder_bid_for_parent(&slot, parent_a, 1));
-        assert!(!cache.seen_builder_bid_for_parent(&Slot::new(2), parent_a, 0));
+        assert_eq!(cache.builder_bid_count(&slot, parent_a, 0), 1);
+        assert_eq!(cache.builder_bid_count(&slot, parent_b, 0), 0);
+        assert_eq!(cache.builder_bid_count(&slot, parent_a, 1), 0);
+        assert_eq!(cache.builder_bid_count(&Slot::new(2), parent_a, 0), 0);
+
+        // Each observed bid adds to the count for its (slot, parent tuple, builder).
+        assert_eq!(cache.builder_bid_count(&slot, parent_a, 0), 1);
+        cache.observe_bid(make_gossip_verified(
+            slot,
+            0,
+            parent_a.parent_block_hash,
+            parent_a.parent_block_root,
+            200,
+        ));
+        assert_eq!(cache.builder_bid_count(&slot, parent_a, 0), 2);
+        assert_eq!(cache.builder_bid_count(&slot, parent_b, 0), 0);
     }
 
     #[test]
@@ -229,19 +239,11 @@ mod tests {
 
         // Each parent tuple keeps its own highest bid.
         assert_eq!(
-            cache
-                .get_highest_bid(slot, parent_a)
-                .unwrap()
-                .message()
-                .value(),
+            cache.get_highest_bid(slot, parent_a).unwrap().message.value,
             100
         );
         assert_eq!(
-            cache
-                .get_highest_bid(slot, parent_b)
-                .unwrap()
-                .message()
-                .value(),
+            cache.get_highest_bid(slot, parent_b).unwrap().message.value,
             50
         );
 
@@ -249,27 +251,19 @@ mod tests {
         // not touch the other tuple.
         assert!(!cache.observe_bid(make_gossip_verified(slot, 2, hash_a, root_a, 60)));
         assert_eq!(
-            cache
-                .get_highest_bid(slot, parent_a)
-                .unwrap()
-                .message()
-                .value(),
+            cache.get_highest_bid(slot, parent_a).unwrap().message.value,
             100
         );
         assert_eq!(
-            cache
-                .get_highest_bid(slot, parent_b)
-                .unwrap()
-                .message()
-                .value(),
+            cache.get_highest_bid(slot, parent_b).unwrap().message.value,
             50
         );
 
         // A higher bid replaces the cached bid for its tuple.
         assert!(cache.observe_bid(make_gossip_verified(slot, 3, hash_b, root_b, 70)));
         let highest_b = cache.get_highest_bid(slot, parent_b).unwrap();
-        assert_eq!(highest_b.message().value(), 70);
-        assert_eq!(highest_b.message().builder_index(), 3);
+        assert_eq!(highest_b.message.value, 70);
+        assert_eq!(highest_b.message.builder_index, 3);
     }
 
     #[test]
@@ -292,12 +286,18 @@ mod tests {
         // Slots 1-7 pruned from both maps.
         for slot in [1, 2, 3, 7] {
             assert!(cache.get_highest_bid(Slot::new(slot), bid_parent).is_none());
-            assert!(!cache.seen_builder_bid_for_parent(&Slot::new(slot), bid_parent, slot));
+            assert_eq!(
+                cache.builder_bid_count(&Slot::new(slot), bid_parent, slot),
+                0
+            );
         }
         // Slots 8-10 retained in both maps.
         for slot in [8, 9, 10] {
             assert!(cache.get_highest_bid(Slot::new(slot), bid_parent).is_some());
-            assert!(cache.seen_builder_bid_for_parent(&Slot::new(slot), bid_parent, slot));
+            assert_eq!(
+                cache.builder_bid_count(&Slot::new(slot), bid_parent, slot),
+                1
+            );
         }
     }
 }

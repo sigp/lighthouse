@@ -464,7 +464,7 @@ pub fn blobs_to_partial_data_columns<E: EthSpec>(
         }
         PartialHeaderOrBid::Bid(bid) => build_partial_data_columns_gloas(
             block_root,
-            bid.slot(),
+            bid.message.slot,
             blob_cells_and_proofs_vec,
             spec,
         )
@@ -762,6 +762,15 @@ fn build_partial_column_cells<E: EthSpec>(
     }
 
     Ok((bitmap, columns, column_kzg_proofs))
+}
+
+/// Returns the minimum number of data columns needed to reconstruct the remaining columns or the
+/// blobs of a block.
+///
+/// Every check of whether reconstruction is possible must use this, so that the code requesting
+/// a reconstruction and the code performing it agree.
+pub fn min_columns_for_reconstruction<E: EthSpec>() -> usize {
+    E::number_of_columns() / 2
 }
 
 fn reconstruct_blobs_with_indices<E: EthSpec>(
