@@ -563,13 +563,16 @@ impl<E: EthSpec> OperationPool<E> {
         .collect()
     }
 
-    /// Prune proposer slashings for validators which are already slashed or exited in the finalized
-    /// epoch.
+    /// Prune proposer slashings for validators which are already slashed or withdrawable in the
+    /// finalized epoch.
+    ///
+    /// Exited validators remain slashable until their withdrawable epoch, so their slashings are kept
+    /// until then.
     pub fn prune_proposer_slashings(&self, finalized_state: &BeaconState<E>) {
         prune_validator_hash_map(
             &mut self.proposer_slashings.write(),
             |_, validator| {
-                validator.slashed || validator.exit_epoch <= finalized_state.current_epoch()
+                validator.slashed || validator.withdrawable_epoch <= finalized_state.current_epoch()
             },
             finalized_state,
         );
@@ -590,8 +593,10 @@ impl<E: EthSpec> OperationPool<E> {
                 slashing.as_inner().to_ref(),
                 |_, validator| {
                     // Declare that a validator is still slashable if they have not been slashed in
-                    // the finalized state, and have not exited at the finalized epoch.
-                    !validator.slashed && validator.exit_epoch > finalized_state.current_epoch()
+                    // the finalized state, and have not reached their withdrawable epoch at the
+                    // finalized epoch. Exited validators remain slashable until then.
+                    !validator.slashed
+                        && validator.withdrawable_epoch > finalized_state.current_epoch()
                 },
             )
             .is_ok_and(|indices| !indices.is_empty());
@@ -1614,6 +1619,71 @@ mod release_tests {
             op_pool.get_slashings_and_exits(&state, &harness.spec).1,
             vec![slashing]
         );
+    }
+
+    /// Keep a proposer slashing for an exited validator until its withdrawable epoch.
+    #[test]
+    fn prune_proposer_slashing_kept_until_withdrawable_epoch() {
+        let harness = get_harness(32, None);
+        let mut state = harness.get_current_state();
+        let op_pool = OperationPool::<Spec>::new();
+
+        let proposer_index = 0;
+        let current_epoch = state.current_epoch();
+        let withdrawable_epoch = current_epoch + 2;
+        let validator = state.get_validator_mut(proposer_index).unwrap();
+        validator.exit_epoch = current_epoch;
+        validator.withdrawable_epoch = withdrawable_epoch;
+
+        let slashing = harness.make_proposer_slashing(proposer_index as u64);
+        op_pool.insert_proposer_slashing(slashing.clone().validate(&state, &harness.spec).unwrap());
+
+        // Exited but not yet withdrawable: the slashing is still includable and must be kept.
+        op_pool.prune_proposer_slashings(&state);
+        assert_eq!(op_pool.num_proposer_slashings(), 1);
+        assert_eq!(
+            op_pool.get_slashings_and_exits(&state, &harness.spec).0,
+            vec![slashing]
+        );
+
+        // Withdrawable: the validator can no longer be slashed, so the slashing is pruned.
+        *state.slot_mut() = withdrawable_epoch.start_slot(Spec::slots_per_epoch());
+        op_pool.prune_proposer_slashings(&state);
+        assert_eq!(op_pool.num_proposer_slashings(), 0);
+    }
+
+    /// Keep an attester slashing for exited validators until their withdrawable epoch.
+    #[test]
+    fn prune_attester_slashing_kept_until_withdrawable_epoch() {
+        let harness = get_harness(32, None);
+        let spec = &harness.spec;
+        let mut state = harness.get_current_state();
+        let op_pool = OperationPool::<Spec>::new();
+
+        let indices = vec![1, 3, 5, 7, 9];
+        let current_epoch = state.current_epoch();
+        let withdrawable_epoch = current_epoch + 2;
+        for &index in &indices {
+            let validator = state.get_validator_mut(index as usize).unwrap();
+            validator.exit_epoch = current_epoch;
+            validator.withdrawable_epoch = withdrawable_epoch;
+        }
+
+        let slashing = harness.make_attester_slashing(indices);
+        op_pool.insert_attester_slashing(slashing.clone().validate(&state, spec).unwrap());
+
+        // Exited but not yet withdrawable: the slashing is still includable and must be kept.
+        op_pool.prune_attester_slashings(&state);
+        assert_eq!(op_pool.num_attester_slashings(), 1);
+        assert_eq!(
+            op_pool.get_slashings_and_exits(&state, spec).1,
+            vec![slashing]
+        );
+
+        // Withdrawable: none of the validators can be slashed, so the slashing is pruned.
+        *state.slot_mut() = withdrawable_epoch.start_slot(Spec::slots_per_epoch());
+        op_pool.prune_attester_slashings(&state);
+        assert_eq!(op_pool.num_attester_slashings(), 0);
     }
 
     // Check that we get maximum coverage for attester slashings (highest qty of validators slashed)
