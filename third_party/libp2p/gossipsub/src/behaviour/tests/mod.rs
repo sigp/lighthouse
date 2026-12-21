@@ -57,6 +57,34 @@ use crate::{
     types::{RpcIn, SubscriptionOpts},
 };
 
+fn delivery_scoring(topics: &[&Topic]) -> PeerScoreParams {
+    PeerScoreParams {
+        topics: topics
+            .iter()
+            .map(|topic| {
+                (
+                    topic.hash(),
+                    TopicScoreParams {
+                        first_message_deliveries_decay: 0.8,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn record_first_deliveries(score: &mut PeerScoreState, peer: PeerId, topic: &Topic, count: usize) {
+    let PeerScoreState::Active(score) = score else {
+        panic!("peer scoring must be active");
+    };
+    for index in 0..count {
+        let id = MessageId::new(format!("{topic}/{peer}/{index}").as_bytes());
+        score.deliver_message(&peer, &id, &topic.hash());
+    }
+}
+
 /// Convenience alias for [`BehaviourTestBuilder`] with default transform and subscription filter.
 pub(super) type DefaultBehaviourTestBuilder =
     BehaviourTestBuilder<IdentityTransform, MaxCountSubscriptionFilter<AllowAllSubscriptionFilter>>;

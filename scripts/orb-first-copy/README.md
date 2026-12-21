@@ -4,22 +4,27 @@ The normal Lighthouse build enables this experiment without flags. It applies
 to API submissions of Orbit blocks whose root is in this node's local payload
 envelope cache. Forwarded blocks and other topics keep their usual fanout.
 
-For each proposal, select the eligible full-custody subscriber with the lowest
-live QUIC RTT. Full custody is advertised via metadata or ENR and does not
-guarantee a fast uplink. Require one connection to avoid ambiguous routing.
-The selected peer can be outside the block mesh.
+For each proposal, rank eligible subscribers by their existing GossipSub P2
+counter for accepted first deliveries on the beacon-block topic. Require at
+least 2.5 points after decay, which takes at least three first deliveries.
+Among qualified peers within 0.5 points of the best score, use the lowest live
+QUIC RTT. The usual publish score threshold applies, and the peer must have
+one QUIC connection to avoid ambiguous routing. The selected peer can be
+outside the block mesh.
 
 Queue the first copy ahead of ordinary data on that peer, keeping control
 priority and the queue bound. Reserve the message ID and defer the other block
 copies and gossip cache until QUIC acknowledges the full framed write, the send
 fails, the connection closes, or 300 ms elapse. The selected peer keeps its
 ordinary queue expiry and never gets a second copy from this fanout. Unrelated
-traffic and in-flight writes can still share the uplink. Without an eligible
+traffic and in-flight writes can still share the uplink. Without a qualified
 peer, use ordinary publication immediately.
 
-Debug logs show the selected peer, RTT, message ID, release reason and elapsed
-time. An ACK confirms transport delivery only. Compare against remote block
-receipts and fork-choice imports to measure the effect.
+An info log per proposal records normal fanout fallback or first-copy fanout
+release. Release logs include the selected peer, first-delivery score, RTT,
+message ID, reason and elapsed time. An ACK confirms transport delivery.
+Compare against remote block receipts and fork-choice imports to measure the
+effect.
 
 ## Source and tests
 

@@ -412,9 +412,12 @@ fn first_copy_counts_selected_and_deferred_queue_admissions_once() {
     use std::time::Duration;
     let (mut gs, observations) = observed();
     let topic = Topic::new("payload");
+    gs.with_peer_score(delivery_scoring(&[&topic]), PeerScoreThresholds::default())
+        .unwrap();
     gs.subscribe(&topic).unwrap();
     let (preferred, mut queue) = add_peer(&mut gs, &[topic.hash()], false, false);
     let (_other, _queue) = add_peer(&mut gs, &[topic.hash()], false, false);
+    record_first_deliveries(&mut gs.peer_score, preferred, &topic, 3);
     gs.quic_connections
         .insert(gs.connected_peers[&preferred].connections[0]);
     gs.publish_with_first_copy(

@@ -942,11 +942,8 @@ impl<E: EthSpec> Network<E> {
         {
             for topic in message.topics(GossipEncoding::default(), &self.fork_context) {
                 let message_data = message.encode(GossipEncoding::default());
-                let supernodes = if locally_proposed && message.kind() == GossipKind::BeaconBlock {
-                    self.first_copy_candidates()
-                } else {
-                    Vec::new()
-                };
+                let quic_rtts = (locally_proposed && message.kind() == GossipKind::BeaconBlock)
+                    .then(|| self.quic_rtts.sample());
                 if let Some(publication) = &cl_publication {
                     publication.invoked();
                 }
@@ -955,12 +952,17 @@ impl<E: EthSpec> Network<E> {
                     let (_, route) = vote_observation::route(&topic, &self.fork_context)?;
                     Some(publication.invoke(route, native_topic.as_str().into()))
                 });
-                let publication_result = self.gossipsub_mut().publish_with_first_copy(
-                    native_topic,
-                    message_data.clone(),
-                    &supernodes,
-                    FIRST_COPY_SAFETY_TIMEOUT,
-                );
+                let publication_result = if let Some(quic_rtts) = quic_rtts {
+                    self.gossipsub_mut().publish_with_first_copy(
+                        native_topic,
+                        message_data.clone(),
+                        &quic_rtts,
+                        FIRST_COPY_SAFETY_TIMEOUT,
+                    )
+                } else {
+                    self.gossipsub_mut()
+                        .publish(native_topic, message_data.clone())
+                };
                 if let (Some(publication), Some(id)) = (vote_publication.take(), vote_id) {
                     let returned = publication.stamp();
                     let (outcome, reason) = cl_telemetry::publication_outcome(&publication_result);
@@ -1026,24 +1028,6 @@ impl<E: EthSpec> Network<E> {
                 }
             }
         }
-    }
-
-    fn first_copy_candidates(&self) -> Vec<(PeerId, Duration)> {
-        let spec = &self.network_globals.spec;
-        let supernodes = self
-            .network_globals
-            .peers
-            .read()
-            .connected_peers()
-            .filter_map(|(id, peer)| {
-                let custody = peer
-                    .meta_data()
-                    .and_then(|metadata| metadata.custody_group_count().copied().ok())
-                    .or_else(|| peer.enr()?.custody_group_count::<E>(spec).ok());
-                (custody == Some(spec.number_of_custody_groups)).then_some(*id)
-            })
-            .collect();
-        self.quic_rtts.sample(&supernodes)
     }
 
     /// Publishes partial data column sidecars to the gossipsub network.

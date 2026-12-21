@@ -20,10 +20,11 @@
 
 //! Tests for publishing and fanout functionality.
 
-use super::DefaultBehaviourTestBuilder;
+use super::{DefaultBehaviourTestBuilder, delivery_scoring, record_first_deliveries};
 use crate::{
     IdentTopic as Topic,
     config::{Config, ConfigBuilder},
+    peer_score::{PeerScoreState, PeerScoreThresholds},
     topic::TopicHash,
     transform::DataTransform,
     types::RpcOut,
@@ -257,9 +258,14 @@ fn first_copy_defers_other_copies_and_cache_until_acknowledged() {
         .peer_no(3)
         .topics(vec!["first_copy".into()])
         .to_subscribe(true)
+        .scoring(Some((
+            delivery_scoring(&[&topic]),
+            PeerScoreThresholds::default(),
+        )))
         .gs_config(config)
         .create_network();
     let preferred = peers[0];
+    record_first_deliveries(&mut gs.peer_score, preferred, &topic, 3);
     gs.quic_connections
         .insert(gs.connected_peers[&preferred].connections[0]);
     let data = vec![7; 42];
@@ -317,20 +323,25 @@ fn first_copy_defers_other_copies_and_cache_until_acknowledged() {
 }
 
 #[test]
-fn first_copy_falls_back_on_cancellation_or_deadline() {
+fn first_copy_releases_fanout_on_cancellation_disconnect_or_deadline() {
     use std::time::{Duration, Instant};
 
     let deadline = Duration::from_millis(300);
-    for cancel in [false, true] {
+    for failure in ["cancellation", "disconnect", "deadline"] {
         let topic = Topic::new("fallback");
         let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
             .peer_no(3)
             .topics(vec!["fallback".into()])
             .to_subscribe(true)
+            .scoring(Some((
+                delivery_scoring(&[&topic]),
+                PeerScoreThresholds::default(),
+            )))
             .create_network();
         let preferred = peers[0];
-        gs.quic_connections
-            .insert(gs.connected_peers[&preferred].connections[0]);
+        let connection = gs.connected_peers[&preferred].connections[0];
+        gs.quic_connections.insert(connection);
+        record_first_deliveries(&mut gs.peer_score, preferred, &topic, 3);
         let started = Instant::now();
         let id = gs
             .publish_with_first_copy(
@@ -340,15 +351,20 @@ fn first_copy_falls_back_on_cancellation_or_deadline() {
                 deadline,
             )
             .unwrap();
-        if cancel {
-            // A canceled target queue entry drops the acknowledgement sender.
-            assert_eq!(
-                queues
-                    .get_mut(&preferred)
-                    .unwrap()
-                    .remove_data_messages([&id]),
-                1
-            );
+        assert!(gs.pending_first_copy.is_some());
+        match failure {
+            "cancellation" => {
+                // A canceled target queue entry drops the acknowledgement sender.
+                assert_eq!(
+                    queues
+                        .get_mut(&preferred)
+                        .unwrap()
+                        .remove_data_messages([&id]),
+                    1
+                );
+            }
+            "disconnect" => assert!(gs.quic_connections.remove(&connection)),
+            _ => {}
         }
         futures::executor::block_on(futures::future::poll_fn(|cx| {
             gs.poll_first_copy(cx);
@@ -358,7 +374,7 @@ fn first_copy_falls_back_on_cancellation_or_deadline() {
                 std::task::Poll::Pending
             }
         }));
-        if !cancel {
+        if failure == "deadline" {
             assert!(started.elapsed() >= deadline);
         }
         assert!(gs.mcache.get(&id).is_some());
@@ -377,19 +393,34 @@ fn first_copy_falls_back_on_cancellation_or_deadline() {
 }
 
 #[test]
-fn first_copy_uses_ordinary_fanout_for_an_ineligible_peer() {
+fn first_copy_uses_ordinary_fanout_when_recent_topic_history_is_insufficient() {
     use std::time::Duration;
 
+    let topic = Topic::new("beacon-block");
+    let other_topic = Topic::new("other-topic");
     let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
         .peer_no(3)
-        .topics(vec!["fallback".into()])
+        .topics(vec!["beacon-block".into(), "other-topic".into()])
         .to_subscribe(true)
+        .scoring(Some((
+            delivery_scoring(&[&topic, &other_topic]),
+            PeerScoreThresholds::default(),
+        )))
         .create_network();
+    let peer = peers[0];
+    gs.quic_connections
+        .insert(gs.connected_peers[&peer].connections[0]);
+    record_first_deliveries(&mut gs.peer_score, peer, &topic, 3);
+    record_first_deliveries(&mut gs.peer_score, peer, &other_topic, 10);
+    let PeerScoreState::Active(score) = &mut gs.peer_score else {
+        panic!("peer scoring must be active");
+    };
+    score.refresh_scores();
     let id = gs
         .publish_with_first_copy(
-            Topic::new("fallback"),
+            topic,
             vec![9; 42],
-            &[(peers[0], Duration::from_millis(5))],
+            &[(peer, Duration::from_millis(5))],
             Duration::from_secs(1),
         )
         .unwrap();
@@ -408,36 +439,96 @@ fn first_copy_uses_ordinary_fanout_for_an_ineligible_peer() {
 }
 
 #[test]
-fn first_copy_selects_lowest_rtt_among_eligible_subscribers() {
+fn first_copy_ranks_comparable_delivery_histories_by_rtt() {
     use std::time::Duration;
 
+    let topic = Topic::new("rtt");
     let (mut gs, peers, _queues, _) = DefaultBehaviourTestBuilder::default()
-        .peer_no(4)
+        .peer_no(3)
         .topics(vec!["rtt".into()])
         .to_subscribe(true)
+        .scoring(Some((
+            delivery_scoring(&[&topic]),
+            PeerScoreThresholds::default(),
+        )))
         .create_network();
-    let topic = Topic::new("rtt");
-    // Peer 0 is TCP. Peer 1 uses QUIC but does not subscribe to this topic.
-    // The test builder gives every peer connection 0. Assign distinct IDs as in a real swarm.
-    for (index, peer) in peers.iter().enumerate().skip(1) {
+    for (index, peer) in peers.iter().enumerate() {
         let id = libp2p_swarm::ConnectionId::new_unchecked(index);
         gs.connected_peers.get_mut(peer).unwrap().connections = vec![id];
         gs.quic_connections.insert(id);
+    }
+    // The strongest raw score is 5. The peer with 4.8 is comparable and has a lower
+    // RTT. The fastest peer's score of 3 is outside that window.
+    record_first_deliveries(&mut gs.peer_score, peers[1], &topic, 6);
+    let PeerScoreState::Active(score) = &mut gs.peer_score else {
+        panic!("peer scoring must be active");
+    };
+    score.refresh_scores();
+    record_first_deliveries(&mut gs.peer_score, peers[0], &topic, 3);
+    record_first_deliveries(&mut gs.peer_score, peers[2], &topic, 5);
+    let measured = [
+        (peers[0], Duration::from_millis(1)),
+        (peers[1], Duration::from_millis(10)),
+        (peers[2], Duration::from_millis(50)),
+    ];
+    gs.publish_with_first_copy(topic, vec![7; 42], &measured, Duration::from_millis(300))
+        .unwrap();
+    assert_eq!(
+        gs.pending_first_copy.as_ref().unwrap().selected.peer,
+        peers[1]
+    );
+}
+
+#[test]
+fn first_copy_keeps_subscription_publish_score_and_single_quic_requirements() {
+    use std::time::Duration;
+
+    let topic = Topic::new("eligibility");
+    let (mut gs, peers, _queues, _) = DefaultBehaviourTestBuilder::default()
+        .peer_no(5)
+        .topics(vec!["eligibility".into()])
+        .to_subscribe(true)
+        .scoring(Some((
+            delivery_scoring(&[&topic]),
+            PeerScoreThresholds::default(),
+        )))
+        .create_network();
+    // Peers 0 through 3 have stronger history and lower RTT but fail one requirement each.
+    for (index, peer) in peers.iter().enumerate() {
+        let id = libp2p_swarm::ConnectionId::new_unchecked(index);
+        gs.connected_peers.get_mut(peer).unwrap().connections = vec![id];
+        if index != 0 {
+            gs.quic_connections.insert(id);
+        }
+        record_first_deliveries(
+            &mut gs.peer_score,
+            *peer,
+            &topic,
+            if index == 4 { 3 } else { 9 },
+        );
     }
     gs.connected_peers
         .get_mut(&peers[1])
         .unwrap()
         .topics
         .clear();
-    let measured = [
-        (peers[0], Duration::from_millis(1)),
-        (peers[1], Duration::from_millis(2)),
-        (peers[2], Duration::from_millis(60)),
-        (peers[3], Duration::from_millis(9)),
-    ];
+    assert!(gs.set_application_score(&peers[2], -100.0));
+    gs.connected_peers
+        .get_mut(&peers[3])
+        .unwrap()
+        .connections
+        .push(libp2p_swarm::ConnectionId::new_unchecked(5));
+    let measured = peers
+        .iter()
+        .enumerate()
+        .map(|(i, peer)| (*peer, Duration::from_millis(i as u64 + 1)))
+        .collect::<Vec<_>>();
     gs.publish_with_first_copy(topic, vec![7; 42], &measured, Duration::from_millis(300))
         .unwrap();
-    assert_eq!(gs.pending_first_copy.as_ref().unwrap().peer, peers[3]);
+    assert_eq!(
+        gs.pending_first_copy.as_ref().unwrap().selected.peer,
+        peers[4]
+    );
 }
 
 #[test]
@@ -448,8 +539,13 @@ fn first_copy_precedes_queued_data_and_survives_fanout_timeout() {
         .peer_no(3)
         .topics(vec!["priority".into()])
         .to_subscribe(true)
+        .scoring(Some((
+            delivery_scoring(&[&topic]),
+            PeerScoreThresholds::default(),
+        )))
         .create_network();
     let preferred = peers[0];
+    record_first_deliveries(&mut gs.peer_score, preferred, &topic, 3);
     gs.quic_connections
         .insert(gs.connected_peers[&preferred].connections[0]);
     let earlier = gs.publish(topic.clone(), vec![1; 12]).unwrap();
@@ -512,6 +608,9 @@ async fn first_copy_quic_handler_signals_before_fanout() {
             .unwrap();
         let mut behaviour =
             crate::Behaviour::new(crate::MessageAuthenticity::Signed(key.clone()), config).unwrap();
+        behaviour
+            .with_peer_score(delivery_scoring(&[&topic]), PeerScoreThresholds::default())
+            .unwrap();
         behaviour.subscribe(&topic).unwrap();
         Swarm::new(
             transport,
@@ -548,6 +647,12 @@ async fn first_copy_quic_handler_signals_before_fanout() {
             }
         }
         let block = vec![42; 1_100_000];
+        record_first_deliveries(
+            &mut sender.behaviour_mut().peer_score,
+            *preferred.local_peer_id(),
+            &topic,
+            6,
+        );
         let id = sender
             .behaviour_mut()
             .publish_with_first_copy(

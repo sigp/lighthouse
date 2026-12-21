@@ -93,6 +93,11 @@ const IDONTWANT_TIMEOUT: Duration = Duration::new(3, 0);
 /// Max allowed PRUNE backoff, 1 hour.
 const MAX_REMOTE_PRUNE_BACKOFF_SECONDS: u64 = 3600;
 
+/// Require at least three first deliveries while allowing for decay between wins.
+const FIRST_COPY_MIN_DELIVERIES: f64 = 2.5;
+/// Prefer lower RTT within half a delivery of the strongest eligible history.
+const FIRST_COPY_DELIVERY_MARGIN: f64 = 0.5;
+
 /// Determines if published messages should be signed or not.
 ///
 /// Without signing, a number of privacy preserving modes can be selected.
@@ -294,9 +299,15 @@ type PartialPayloadObserver =
 
 type PayloadObserver = Box<dyn Fn(PayloadDirection, &TopicHash, usize) + Send + Sync>;
 
-struct PendingFirstCopy {
+struct FirstCopyPeer {
     peer: PeerId,
     connection: ConnectionId,
+    first_message_deliveries: f64,
+    rtt: Duration,
+}
+
+struct PendingFirstCopy {
+    selected: FirstCopyPeer,
     message_id: MessageId,
     message: RawMessage,
     remaining: HashSet<PeerId>,
@@ -702,10 +713,11 @@ where
         topic: impl Into<TopicHash>,
         data: impl Into<Vec<u8>>,
     ) -> Result<MessageId, PublishError> {
-        self.publish_with_first_copy(topic, data, &[], Duration::ZERO)
+        self.publish_inner(topic.into(), data.into(), None)
     }
 
-    /// Publishes one copy to the eligible QUIC peer with the lowest supplied RTT first.
+    /// Publishes one copy to an eligible QUIC peer with strong recent first deliveries on the
+    /// topic, preferring a lower supplied RTT when delivery histories are comparable.
     ///
     /// Acknowledgement uses the existing QUIC stream. A failure or the safety deadline releases
     /// the remaining recipients without waiting for the first copy. At most one publish can be
@@ -714,12 +726,33 @@ where
         &mut self,
         topic: impl Into<TopicHash>,
         data: impl Into<Vec<u8>>,
-        supernodes: &[(PeerId, Duration)],
+        quic_rtts: &[(PeerId, Duration)],
         safety_deadline: Duration,
     ) -> Result<MessageId, PublishError> {
-        let data = data.into();
-        let topic = topic.into();
+        let result = self.publish_inner(
+            topic.into(),
+            data.into(),
+            Some((quic_rtts, safety_deadline)),
+        );
+        if let Err(error) = &result
+            && !matches!(error, PublishError::AllQueuesFull(_))
+        {
+            tracing::info!(
+                target: "lighthouse_network::first_copy",
+                outcome = "publish_failed",
+                %error,
+                "Orbit block first-copy gossip"
+            );
+        }
+        result
+    }
 
+    fn publish_inner(
+        &mut self,
+        topic: TopicHash,
+        data: Vec<u8>,
+        first_copy: Option<(&[(PeerId, Duration)], Duration)>,
+    ) -> Result<MessageId, PublishError> {
         // Transform the data before building a raw_message.
         let transformed_data = self
             .data_transform
@@ -781,18 +814,10 @@ where
         #[cfg(not(feature = "partial-messages"))]
         let candidates = candidates.collect::<HashSet<_>>();
 
-        let first = supernodes
-            .iter()
-            .filter(|(peer, _)| self.pending_first_copy.is_none() && candidates.contains(peer))
-            .filter_map(|&(peer, rtt)| {
-                let [connection] = self.connected_peers.get(&peer)?.connections.as_slice() else {
-                    return None;
-                };
-                self.quic_connections
-                    .contains(connection)
-                    .then_some((peer, *connection, rtt))
-            })
-            .min_by_key(|&(peer, _, rtt)| (rtt, peer));
+        let first = first_copy.map(|(rtts, deadline)| {
+            self.select_first_copy_peer(&topic_hash, &candidates, rtts)
+                .map(|selected| (selected, deadline))
+        });
         let mut recipients = self.filter_publish_candidates(&topic_hash, candidates);
 
         if recipients.is_empty() {
@@ -800,45 +825,59 @@ where
         }
 
         self.duplicate_cache.insert(msg_id.clone());
-        if let Some((peer, connection, rtt)) = first
-            && (recipients.len() > 1 || !recipients.contains(&peer))
-        {
-            let (completion, acknowledgement) = oneshot::channel();
-            if self.send_message(
-                peer,
-                RpcOut::FirstCopy {
-                    message_id: msg_id.clone(),
-                    message: raw_message.clone(),
-                    timeout: Delay::new(self.config.publish_queue_duration()),
-                    completion,
-                },
-            ) {
-                recipients.remove(&peer);
-                self.pending_first_copy = Some(PendingFirstCopy {
-                    peer,
-                    connection,
-                    message_id: msg_id.clone(),
-                    message: raw_message,
-                    remaining: recipients,
-                    acknowledgement,
-                    deadline: Delay::new(safety_deadline),
-                    started: Instant::now(),
-                });
-                tracing::debug!(
-                    %peer,
-                    message_id = %msg_id,
-                    rtt_ms = rtt.as_secs_f64() * 1_000.0,
-                    "Queued selected peer for first-copy gossip"
-                );
-                #[cfg(feature = "metrics")]
-                if let Some(metrics) = self.metrics.as_mut() {
-                    metrics.register_published_message(&topic_hash);
-                }
-                return Ok(msg_id);
+        let fallback = match first {
+            Some(Ok((selected, _)))
+                if recipients.len() == 1 && recipients.contains(&selected.peer) =>
+            {
+                Some(("only_recipient", Some(selected)))
             }
+            Some(Ok((selected, safety_deadline))) => {
+                let (completion, acknowledgement) = oneshot::channel();
+                if self.send_message(
+                    selected.peer,
+                    RpcOut::FirstCopy {
+                        message_id: msg_id.clone(),
+                        message: raw_message.clone(),
+                        timeout: Delay::new(self.config.publish_queue_duration()),
+                        completion,
+                    },
+                ) {
+                    recipients.remove(&selected.peer);
+                    self.pending_first_copy = Some(PendingFirstCopy {
+                        selected,
+                        message_id: msg_id.clone(),
+                        message: raw_message,
+                        remaining: recipients,
+                        acknowledgement,
+                        deadline: Delay::new(safety_deadline),
+                        started: Instant::now(),
+                    });
+                    #[cfg(feature = "metrics")]
+                    if let Some(metrics) = self.metrics.as_mut() {
+                        metrics.register_published_message(&topic_hash);
+                    }
+                    return Ok(msg_id);
+                }
+                Some(("queue_rejected", Some(selected)))
+            }
+            Some(Err(outcome)) => Some((outcome, None)),
+            None => None,
+        };
+
+        let published = self.publish_to_recipients(&msg_id, raw_message, &recipients);
+        if let Some((outcome, selected)) = fallback {
+            tracing::info!(
+                target: "lighthouse_network::first_copy",
+                message_id = %msg_id,
+                peer = selected.as_ref().map(|candidate| tracing::field::display(candidate.peer)),
+                first_message_deliveries = selected.as_ref().map(|candidate| candidate.first_message_deliveries),
+                rtt_ms = selected.as_ref().map(|candidate| candidate.rtt.as_secs_f64() * 1_000.0),
+                outcome,
+                "Orbit block first-copy gossip fallback"
+            );
         }
 
-        if !self.publish_to_recipients(&msg_id, raw_message, &recipients) {
+        if !published {
             return Err(PublishError::AllQueuesFull(recipients.len()));
         }
 
@@ -847,6 +886,50 @@ where
             metrics.register_published_message(&topic_hash);
         }
         Ok(msg_id)
+    }
+
+    fn select_first_copy_peer(
+        &self,
+        topic: &TopicHash,
+        candidates: &HashSet<PeerId>,
+        quic_rtts: &[(PeerId, Duration)],
+    ) -> Result<FirstCopyPeer, &'static str> {
+        if self.pending_first_copy.is_some() {
+            return Err("already_pending");
+        }
+        let PeerScoreState::Active(score) = &self.peer_score else {
+            return Err("scoring_disabled");
+        };
+        let eligible = quic_rtts
+            .iter()
+            .filter(|(peer, _)| candidates.contains(peer))
+            .filter_map(|&(peer, rtt)| {
+                let [connection] = self.connected_peers.get(&peer)?.connections.as_slice() else {
+                    return None;
+                };
+                self.quic_connections
+                    .contains(connection)
+                    .then(|| FirstCopyPeer {
+                        peer,
+                        connection: *connection,
+                        first_message_deliveries: score
+                            .first_message_deliveries(&peer, topic)
+                            .unwrap_or_default(),
+                        rtt,
+                    })
+            })
+            .collect::<Vec<_>>();
+        let best = eligible
+            .iter()
+            .map(|candidate| candidate.first_message_deliveries)
+            .reduce(f64::max)
+            .ok_or("no_eligible_quic_peer")?;
+        let cutoff = FIRST_COPY_MIN_DELIVERIES.max(best - FIRST_COPY_DELIVERY_MARGIN);
+        eligible
+            .into_iter()
+            .filter(|candidate| candidate.first_message_deliveries >= cutoff)
+            .min_by_key(|candidate| (candidate.rtt, candidate.peer))
+            .ok_or("insufficient_history")
     }
 
     fn publish_to_recipients(
@@ -896,7 +979,7 @@ where
         let Some(pending) = self.pending_first_copy.as_mut() else {
             return;
         };
-        let outcome = if !self.quic_connections.contains(&pending.connection) {
+        let outcome = if !self.quic_connections.contains(&pending.selected.connection) {
             "disconnected"
         } else {
             match pending.acknowledgement.poll_unpin(cx) {
@@ -907,24 +990,28 @@ where
             }
         };
         if let Some(mut pending) = self.pending_first_copy.take() {
+            let elapsed_ms = pending.started.elapsed().as_secs_f64() * 1_000.0;
             pending.remaining.retain(|peer| {
                 self.connected_peers.get(peer).is_some_and(|details| {
                     details.topics.contains(&pending.message.topic)
                         && !details.dont_send.contains_key(&pending.message_id)
                 })
             });
-            tracing::debug!(
-                peer = %pending.peer,
-                message_id = %pending.message_id,
-                remaining = pending.remaining.len(),
-                elapsed_ms = pending.started.elapsed().as_secs_f64() * 1_000.0,
-                outcome,
-                "Releasing first-copy gossip fanout"
-            );
             let sent = self.publish_to_recipients(
                 &pending.message_id,
                 pending.message,
                 &pending.remaining,
+            );
+            tracing::info!(
+                target: "lighthouse_network::first_copy",
+                peer = %pending.selected.peer,
+                message_id = %pending.message_id,
+                first_message_deliveries = pending.selected.first_message_deliveries,
+                rtt_ms = pending.selected.rtt.as_secs_f64() * 1_000.0,
+                remaining = pending.remaining.len(),
+                elapsed_ms,
+                outcome,
+                "Orbit block first-copy gossip released"
             );
             if !sent && !pending.remaining.is_empty() {
                 tracing::warn!(message_id = %pending.message_id, "All deferred block queues were full");

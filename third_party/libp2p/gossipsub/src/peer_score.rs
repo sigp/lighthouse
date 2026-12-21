@@ -1002,6 +1002,13 @@ impl PeerScore {
         }
     }
 
+    pub(crate) fn first_message_deliveries(&self, peer: &PeerId, topic: &TopicHash) -> Option<f64> {
+        self.peer_stats
+            .get(peer)
+            .and_then(|s| s.topics.get(topic))
+            .map(|t| t.first_message_deliveries)
+    }
+
     pub(crate) fn mesh_message_deliveries(&self, peer: &PeerId, topic: &TopicHash) -> Option<f64> {
         self.peer_stats
             .get(peer)

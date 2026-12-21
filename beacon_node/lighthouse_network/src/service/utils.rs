@@ -59,11 +59,10 @@ impl QuicRtts {
         observers.push((peer, muxer.rtt_observer()));
     }
 
-    pub(super) fn sample(&self, supernodes: &HashSet<PeerId>) -> Vec<(PeerId, Duration)> {
+    pub(super) fn sample(&self) -> Vec<(PeerId, Duration)> {
         self.0
             .lock()
             .iter()
-            .filter(|(peer, _)| supernodes.contains(peer))
             .filter_map(|(peer, observer)| Some((*peer, observer.rtt()?)))
             .collect()
     }
