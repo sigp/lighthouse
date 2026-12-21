@@ -740,6 +740,7 @@ where
             tracing::info!(
                 target: "lighthouse_network::first_copy",
                 outcome = "publish_failed",
+                fanout_queued = false,
                 %error,
                 "Orbit block first-copy gossip"
             );
@@ -872,6 +873,8 @@ where
                 peer = selected.as_ref().map(|candidate| tracing::field::display(candidate.peer)),
                 first_message_deliveries = selected.as_ref().map(|candidate| candidate.first_message_deliveries),
                 rtt_ms = selected.as_ref().map(|candidate| candidate.rtt.as_secs_f64() * 1_000.0),
+                recipients = recipients.len(),
+                fanout_queued = published,
                 outcome,
                 "Orbit block first-copy gossip fallback"
             );
@@ -1009,6 +1012,7 @@ where
                 first_message_deliveries = pending.selected.first_message_deliveries,
                 rtt_ms = pending.selected.rtt.as_secs_f64() * 1_000.0,
                 remaining = pending.remaining.len(),
+                fanout_queued = sent,
                 elapsed_ms,
                 outcome,
                 "Orbit block first-copy gossip released"

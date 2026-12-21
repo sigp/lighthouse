@@ -439,6 +439,55 @@ fn first_copy_uses_ordinary_fanout_when_recent_topic_history_is_insufficient() {
 }
 
 #[test]
+fn first_copy_queue_rejection_immediately_publishes_to_other_recipients() {
+    use std::time::Duration;
+
+    let topic = Topic::new("queue-rejection");
+    let config = ConfigBuilder::default()
+        .connection_handler_queue_len(1)
+        .build()
+        .unwrap();
+    let (mut gs, peers, mut queues, _) = DefaultBehaviourTestBuilder::default()
+        .peer_no(3)
+        .topics(vec!["queue-rejection".into()])
+        .to_subscribe(true)
+        .scoring(Some((
+            delivery_scoring(&[&topic]),
+            PeerScoreThresholds::default(),
+        )))
+        .gs_config(config)
+        .create_network();
+    let preferred = peers[0];
+    gs.quic_connections
+        .insert(gs.connected_peers[&preferred].connections[0]);
+    record_first_deliveries(&mut gs.peer_score, preferred, &topic, 3);
+    assert!(gs.send_message(preferred, RpcOut::TestExtension));
+
+    let id = gs
+        .publish_with_first_copy(
+            topic,
+            vec![9; 42],
+            &[(preferred, Duration::from_millis(5))],
+            Duration::from_millis(300),
+        )
+        .unwrap();
+    assert!(gs.pending_first_copy.is_none());
+    assert!(gs.mcache.get(&id).is_some());
+    // The full queue rejected both the prioritized send and the ordinary fanout attempt.
+    assert_eq!(gs.failed_messages[&preferred].non_priority, 2);
+    for (peer, queue) in &mut queues {
+        let mut copies = 0;
+        while let Some(rpc) = queue.try_pop() {
+            assert!(!matches!(rpc, RpcOut::FirstCopy { .. }));
+            if matches!(rpc, RpcOut::Publish { ref message_id, .. } if message_id == &id) {
+                copies += 1;
+            }
+        }
+        assert_eq!(copies, usize::from(*peer != preferred));
+    }
+}
+
+#[test]
 fn first_copy_ranks_comparable_delivery_histories_by_rtt() {
     use std::time::Duration;
 
@@ -549,6 +598,8 @@ fn first_copy_precedes_queued_data_and_survives_fanout_timeout() {
     gs.quic_connections
         .insert(gs.connected_peers[&preferred].connections[0]);
     let earlier = gs.publish(topic.clone(), vec![1; 12]).unwrap();
+    assert!(gs.pending_first_copy.is_none());
+    assert!(gs.mcache.get(&earlier).is_some());
     let id = gs
         .publish_with_first_copy(
             topic,

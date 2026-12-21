@@ -22,7 +22,8 @@ peer, use ordinary publication immediately.
 
 An info log per proposal records normal fanout fallback or first-copy fanout
 release. Release logs include the selected peer, first-delivery score, RTT,
-message ID, reason and elapsed time. An ACK confirms transport delivery.
+message ID, reason and elapsed time. Both report whether at least one fanout
+copy queued. An ACK confirms transport delivery.
 Compare against remote block receipts and fork-choice imports to measure the
 effect.
 
