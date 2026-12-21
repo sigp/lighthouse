@@ -664,6 +664,46 @@ async fn eip_8560_block_import_gossip_and_production() {
 }
 
 #[tokio::test]
+async fn eip_8560_rejected_gossip_block_does_not_mark_proposer_seen() {
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let unrestricted = slashing_harness(spec.clone(), true);
+    let enforcing = slashing_harness(spec, false);
+    let slot = enforcing.get_current_slot();
+
+    unrestricted.add_attester_slashing(vec![0]).unwrap();
+    let ((rejected, _), _, _) = unrestricted
+        .make_block_with_envelope(unrestricted.get_current_state(), slot)
+        .await;
+    let ((valid, _), _, _) = enforcing
+        .make_block_with_envelope(enforcing.get_current_state(), slot)
+        .await;
+    let proposer = rejected.message().proposer_index();
+    assert_eq!(valid.message().proposer_index(), proposer);
+
+    assert!(matches!(
+        enforcing
+            .chain
+            .verify_block_for_gossip(rejected)
+            .await
+            .unwrap_err()
+            .into_block_error(),
+        BlockError::AttesterSlashingsDisabled
+    ));
+    enforcing
+        .chain
+        .verify_block_for_gossip(valid)
+        .await
+        .unwrap();
+    assert!(
+        enforcing
+            .chain
+            .observed_slashable
+            .read()
+            .has_equivocation(slot, proposer)
+    );
+}
+
+#[tokio::test]
 async fn eip_8560_uses_store_epoch_for_gossip_and_block_epoch_for_import() {
     let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
     spec.gloas_fork_epoch = Some(Epoch::new(1));

@@ -1087,6 +1087,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             .write()
             .observe_slashable(block.slot(), block.message().proposer_index(), block_root)
             .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+
+        // Keep the signed proposal as slashing evidence even if EIP-8560 rejects it for gossip.
+        check_block_attester_slashings(block.message(), chain)?;
+
         // Now the signature is valid, store the proposal so we don't accept another from this
         // validator and slot.
         //
@@ -1119,9 +1123,7 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             validate_execution_payload_for_gossip(&parent_block, block.message(), chain)?;
         }
 
-        check_block_attester_slashings(block.message(), chain)?;
-
-        // The proposal is stored before the checks above, so a block that failed them is seen
+        // The proposal is stored before the two checks above, so a block that failed them is seen
         // as a duplicate when it is received again. Report it as known only after it has passed
         // them, so that it fails with the same error as the first time.
         if matches!(seen_block, SeenBlock::Duplicate) {
