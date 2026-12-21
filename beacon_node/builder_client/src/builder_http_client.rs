@@ -19,9 +19,9 @@ use ssz::Encode;
 use std::time::Duration;
 use tracing::warn;
 
-/// This is a whole rabbithole.. see discussion:
-/// https://discord.com/channels/595666850260713488/874767108809031740/1529125867484348577
-pub const DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS: u64 = 400;
+/// `BUILDER_PROPOSAL_DELAY_TOLERANCE` of the Gloas builder spec: the `X-Timeout-Ms` of a bid request.
+/// https://github.com/ethereum/builder-specs/pull/205
+pub const DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS: u64 = 500;
 
 /// Default timeout for builder submit requests (preferences and signed block).
 pub const DEFAULT_SUBMIT_TIMEOUT_MILLIS: u64 = 1000;
