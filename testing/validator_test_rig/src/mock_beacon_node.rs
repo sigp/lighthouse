@@ -1,6 +1,6 @@
 use eth2::types::{
-    GenericResponse, ProduceBlockV4Response, PublishBlockRequest, RootData,
-    SignedExecutionPayloadEnvelopeContents, SubmittedBuilderPreferences, SyncingData,
+    DutiesResponse, GenericResponse, ProduceBlockV4Response, ProposerData, PublishBlockRequest,
+    RootData, SignedExecutionPayloadEnvelopeContents, SubmittedBuilderPreferences, SyncingData,
 };
 use eth2::{BLOB_DATA_INCLUDED_HEADER, BeaconNodeHttpClient, CONSENSUS_VERSION_HEADER, Timeouts};
 use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -130,6 +130,36 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(serde_json::to_string(&response).unwrap())
+            .create()
+    }
+
+    /// Mocks `GET /eth/v2/validator/duties/proposer/{epoch}` with an optional `delay`.
+    pub fn mock_get_validator_duties_proposer_v2(
+        &mut self,
+        epoch: Epoch,
+        duties: Vec<ProposerData>,
+        delay: Duration,
+    ) -> Mock {
+        let path_pattern = Regex::new(&format!(
+            r"^/eth/v2/validator/duties/proposer/{}$",
+            epoch.as_u64()
+        ))
+        .unwrap();
+        let response = DutiesResponse {
+            dependent_root: Hash256::ZERO,
+            execution_optimistic: Some(false),
+            data: duties,
+        };
+        let body = serde_json::to_vec(&response).unwrap();
+
+        self.server
+            .mock("GET", Matcher::Regex(path_pattern.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                std::thread::sleep(delay);
+                body.clone()
+            })
             .create()
     }
 
