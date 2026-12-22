@@ -2100,7 +2100,9 @@ async fn notify_block_production_service<S: ValidatorStore>(
 mod test {
     use super::*;
     use std::future::{Ready, ready};
+    use tokio::{sync::mpsc, time::timeout};
     use types::test_utils::generate_deterministic_keypair;
+    use validator_test_rig::validator_client_harness::ValidatorClientHarness;
 
     type PtcDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>>;
     type FetchDutiesResult = Result<DutiesResponse<Vec<PtcDuty>>, ()>;
@@ -2438,5 +2440,72 @@ mod test {
         let (root, duties) = map.get(&epoch).expect("should have duties for epoch");
         assert_eq!(*root, dependent_root);
         assert_eq!(sorted(duties), stored_duties);
+    }
+
+    #[tokio::test]
+    async fn block_notification_does_not_wait_for_next_epoch_proposer_duties() {
+        let mut harness = ValidatorClientHarness::new(1).await;
+        let current_slot = Slot::new(0);
+        let current_epoch = Epoch::new(0);
+        let next_epoch = Epoch::new(1);
+        let pubkey = harness.pubkeys[0];
+
+        let current_epoch_mock = harness
+            .mock_beacon_node_1
+            .mock_get_validator_duties_proposer_v2(
+                current_epoch,
+                vec![ProposerData {
+                    pubkey,
+                    validator_index: 0,
+                    slot: current_slot,
+                }],
+                Duration::ZERO,
+            );
+        // The delay must stay below the 1 second timeout of the mock beacon node client.
+        let next_epoch_mock = harness
+            .mock_beacon_node_1
+            .mock_get_validator_duties_proposer_v2(next_epoch, vec![], Duration::from_millis(500));
+
+        let duties_service = Arc::new(
+            DutiesServiceBuilder::new()
+                .validator_store(harness.validator_store.clone())
+                .slot_clock(harness.slot_clock.clone())
+                .beacon_nodes(harness.beacon_nodes.clone())
+                .executor(harness.test_runtime.task_executor.clone())
+                .spec(harness.spec.clone())
+                .build()
+                .unwrap(),
+        );
+        let (mut block_service_tx, mut block_service_rx) = mpsc::channel(1);
+
+        let (poll_result, (notification, next_epoch_stored)) = tokio::join!(
+            poll_beacon_proposers(&duties_service, &mut block_service_tx),
+            async {
+                let notification = timeout(Duration::from_secs(5), block_service_rx.recv())
+                    .await
+                    .expect("should notify the block service")
+                    .unwrap();
+                let next_epoch_stored = duties_service.proposers.read().contains_key(&next_epoch);
+                (notification, next_epoch_stored)
+            }
+        );
+
+        poll_result.unwrap();
+        assert_eq!(notification.slot, current_slot);
+        assert_eq!(notification.block_proposers, vec![pubkey]);
+        assert!(
+            !next_epoch_stored,
+            "the notification must arrive before the next-epoch duties"
+        );
+
+        timeout(Duration::from_secs(5), async {
+            while !duties_service.proposers.read().contains_key(&next_epoch) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("should store the next-epoch duties");
+        current_epoch_mock.assert();
+        next_epoch_mock.assert();
     }
 }
