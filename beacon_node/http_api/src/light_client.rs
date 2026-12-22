@@ -85,7 +85,6 @@ pub fn get_light_client_bootstrap<T: BeaconChainTypes>(
         Some(api_types::Accept::Ssz) => Builder::new()
             .status(200)
             .body(light_client_bootstrap.as_ssz_bytes())
-            .map(|res| add_consensus_version_header(res, fork_name))
             .map(add_ssz_content_type_header)
             .map_err(|e| {
                 warp_utils::reject::custom_server_error(format!("failed to create response: {}", e))
@@ -96,6 +95,7 @@ pub fn get_light_client_bootstrap<T: BeaconChainTypes>(
             Ok(warp::reply::json(&fork_versioned_response).into_response())
         }
     }
+    .map(|resp| add_consensus_version_header(resp, fork_name))
 }
 
 pub fn validate_light_client_updates_request<T: BeaconChainTypes>(
