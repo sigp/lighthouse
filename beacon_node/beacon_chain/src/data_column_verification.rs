@@ -657,6 +657,13 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
         chain: &BeaconChain<T>,
     ) -> Result<Self, GossipPartialDataColumnError> {
         let column_slot = header.slot();
+        if chain
+            .spec
+            .fork_name_at_slot::<E>(column_slot)
+            .gloas_enabled()
+        {
+            return Err(GossipDataColumnError::UnexpectedDataColumn.into());
+        }
         if header.kzg_commitments.is_empty() {
             return Err(GossipDataColumnError::UnexpectedDataColumn.into());
         }
@@ -1193,6 +1200,13 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
     };
 
     let column_slot = data_column.slot();
+    if chain
+        .spec
+        .fork_name_at_slot::<T::EthSpec>(column_slot)
+        .gloas_enabled()
+    {
+        return Err(GossipDataColumnError::UnexpectedDataColumn);
+    }
 
     verify_data_column_sidecar_with_commitments_len(
         &data_column,
@@ -1964,10 +1978,10 @@ mod test {
     use std::time::UNIX_EPOCH;
     use types::{
         BeaconBlock, BlockImportSource, Cell, CellBitmap, DataColumnSidecar, DataColumnSidecarFulu,
-        DataColumnSidecarGloas, DataColumnSubnetId, EthSpec, ForkName, Hash256, KzgCommitment,
-        PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas, PartialDataColumnHeader,
-        PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas, SignedBeaconBlock, Slot, Spec,
-        test_utils::test_unstructured,
+        DataColumnSidecarGloas, DataColumnSubnetId, Epoch, EthSpec, ForkName, Hash256,
+        KzgCommitment, PartialDataColumn, PartialDataColumnFulu, PartialDataColumnGloas,
+        PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
+        SignedBeaconBlock, Slot, Spec, test_utils::test_unstructured,
     };
 
     type E = Spec;
@@ -2046,6 +2060,81 @@ mod test {
         gloas_column_with_unknown_block_root_is_rejected(&harness, &verify_publishing);
 
         gloas_column_slot_mismatch_is_rejected(&harness, &verify_gossip);
+    }
+
+    /// A Fulu column or partial header with a Gloas slot is rejected before any other check.
+    #[tokio::test]
+    async fn fulu_column_at_gloas_slot_is_rejected() {
+        let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+        spec.gloas_fork_epoch = Some(Epoch::new(1));
+        let harness = BeaconChainHarness::builder(E::default())
+            .spec(spec.into())
+            .deterministic_keypairs(64)
+            .fresh_ephemeral_store()
+            .mock_execution_layer()
+            .build();
+        harness.advance_slot();
+        let gloas_slot = Epoch::new(1).start_slot(E::slots_per_epoch());
+
+        let verify_gossip = |column_sidecar: DataColumnSidecar<E>| {
+            let subnet =
+                DataColumnSubnetId::from_column_index(*column_sidecar.index(), &harness.spec);
+            validate_data_column_sidecar_for_gossip_fulu::<_, Observe>(
+                Arc::new(column_sidecar),
+                subnet,
+                &harness.chain,
+            )
+        };
+
+        let fulu_column = column_sidecar_with_commitment_count(&harness, 1).await;
+        let err = verify_gossip(fulu_column.clone()).err();
+        assert!(
+            !matches!(err, Some(GossipDataColumnError::UnexpectedDataColumn)),
+            "column at a Fulu slot got {err:?}"
+        );
+
+        let DataColumnSidecar::Fulu(mut column_at_gloas_slot) = fulu_column else {
+            panic!("expected a Fulu column");
+        };
+        column_at_gloas_slot.signed_block_header.message.slot = gloas_slot;
+        let err = verify_gossip(DataColumnSidecar::Fulu(column_at_gloas_slot)).err();
+        assert!(
+            matches!(err, Some(GossipDataColumnError::UnexpectedDataColumn)),
+            "expected UnexpectedDataColumn, got {err:?}"
+        );
+
+        let (block_root, header) = add_block_and_header(&harness).await;
+        let result = GossipVerifiedPartialDataColumnHeader::new(
+            block_root,
+            PartialDataColumnHeader::clone(&header),
+            &*harness.chain,
+        );
+        assert!(
+            !matches!(
+                result,
+                Err(GossipPartialDataColumnError::GossipDataColumnError(
+                    GossipDataColumnError::UnexpectedDataColumn
+                ))
+            ),
+            "header at a Fulu slot got {result:?}"
+        );
+
+        let mut header_at_gloas_slot = PartialDataColumnHeader::clone(&header);
+        header_at_gloas_slot.signed_block_header.message.slot = gloas_slot;
+        let result = GossipVerifiedPartialDataColumnHeader::new(
+            block_root,
+            header_at_gloas_slot,
+            &*harness.chain,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(GossipPartialDataColumnError::GossipDataColumnError(
+                    GossipDataColumnError::UnexpectedDataColumn
+                ))
+            ),
+            "expected UnexpectedDataColumn, got {result:?}"
+        );
     }
 
     #[tokio::test]
