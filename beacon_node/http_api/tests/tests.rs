@@ -3999,6 +3999,17 @@ impl ApiTester {
         &self,
         slot_offset: usize,
     ) -> SignedProposerPreferences {
+        self.make_valid_signed_proposer_preferences_with_fee_recipient(
+            slot_offset,
+            Address::repeat_byte(0xaa),
+        )
+    }
+
+    fn make_valid_signed_proposer_preferences_with_fee_recipient(
+        &self,
+        slot_offset: usize,
+        fee_recipient: Address,
+    ) -> SignedProposerPreferences {
         let head = self.chain.head_snapshot();
         let head_slot = head.beacon_block.slot();
         let head_state = &head.beacon_state;
@@ -4032,7 +4043,7 @@ impl ApiTester {
             dependent_root,
             proposal_slot,
             validator_index: validator_index as u64,
-            fee_recipient: Address::repeat_byte(0xaa),
+            fee_recipient,
             target_gas_limit: 30_000_000,
         };
 
@@ -4155,6 +4166,96 @@ impl ApiTester {
             .post_validator_proposer_preferences(&[signed], fork_name)
             .await
             .unwrap();
+
+        self
+    }
+
+    pub async fn test_post_validator_proposer_preferences_registers_proposer(mut self) -> Self {
+        let el = self.chain.execution_layer.clone().unwrap();
+
+        let mut proposers = vec![];
+        for slot_offset in 0..E::slots_per_epoch() as usize {
+            let fee_recipient = Address::repeat_byte(0xb0 + proposers.len() as u8);
+            let signed = self.make_valid_signed_proposer_preferences_with_fee_recipient(
+                slot_offset,
+                fee_recipient,
+            );
+            if proposers.iter().all(|p: &SignedProposerPreferences| {
+                p.message.validator_index != signed.message.validator_index
+            }) {
+                proposers.push(signed);
+            }
+            if proposers.len() == 3 {
+                break;
+            }
+        }
+        let [posted, gossiped, kept] = <[_; 3]>::try_from(proposers).unwrap();
+
+        // Seen on gossip first: gossip alone does not register the proposer.
+        self.chain
+            .verify_proposer_preferences_for_gossip(Arc::new(gossiped.clone()))
+            .unwrap();
+        assert!(
+            !el.has_proposer_preparation_data(gossiped.message.validator_index)
+                .await
+        );
+
+        // Already registered by the VC: the existing fee recipient is kept.
+        let registered_fee_recipient = Address::repeat_byte(0xc0);
+        el.update_proposer_preparation(
+            kept.message.proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: kept.message.validator_index,
+                    fee_recipient: registered_fee_recipient,
+                },
+                &None,
+            )],
+        )
+        .await;
+
+        let fork_name = self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(posted.message.proposal_slot);
+        self.client
+            .post_validator_proposer_preferences(
+                &[kept.clone(), gossiped.clone(), posted.clone()],
+                fork_name,
+            )
+            .await
+            .unwrap();
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if el
+                .has_proposer_preparation_data(posted.message.validator_index)
+                .await
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registered,
+            "posted preferences should register the proposer"
+        );
+
+        for signed in [&posted, &gossiped] {
+            assert_eq!(
+                el.get_suggested_fee_recipient(signed.message.validator_index)
+                    .await,
+                signed.message.fee_recipient
+            );
+        }
+        assert_eq!(
+            el.get_suggested_fee_recipient(kept.message.validator_index)
+                .await,
+            registered_fee_recipient
+        );
+
+        while self.network_rx.network_recv.try_recv().is_ok() {}
 
         self
     }
@@ -12246,6 +12347,17 @@ async fn post_validator_proposer_preferences() {
         .test_post_validator_proposer_preferences_invalid_sig_ssz()
         .await
         .test_post_validator_proposer_preferences_duplicate()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_validator_proposer_preferences_registers_proposer() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_post_validator_proposer_preferences_registers_proposer()
         .await;
 }
 

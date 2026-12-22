@@ -4018,6 +4018,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
                     EnvelopeError::BlockRootUnknown { block_root } => {
                         let envelope_slot = envelope.slot();
+                        let builder_index = envelope.builder_index();
 
                         debug!(
                             ?block_root,
@@ -4070,6 +4071,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                         QueuedGossipEnvelope {
                                             beacon_block_slot: envelope_slot,
                                             beacon_block_root: block_root,
+                                            builder_index,
                                             process_fn,
                                         },
                                     ),
@@ -4086,6 +4088,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     }
 
                     EnvelopeError::PriorToFinalization { .. }
+                    | EnvelopeError::UnknownBlockEnvelopeRejected { .. }
                     | EnvelopeError::EnvelopeAlreadySeen { .. }
                     | EnvelopeError::BeaconChainError(_)
                     | EnvelopeError::BeaconStateError(_)
@@ -4135,6 +4138,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     &metrics::BEACON_PROCESSOR_GOSSIP_PAYLOAD_ENVELOPE_REQUEUED_TOTAL,
                 );
 
+                let builder_index = verified_envelope.signed_envelope.builder_index();
                 let inner_self = self.clone();
                 let process_fn = Box::pin(async move {
                     inner_self
@@ -4152,6 +4156,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             QueuedGossipEnvelope {
                                 beacon_block_slot: envelope_slot,
                                 beacon_block_root,
+                                builder_index,
                                 process_fn,
                             },
                         )),
@@ -4569,6 +4574,19 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                         %peer_id,
                         "Failed to add payload attestation to pool"
                     );
+                }
+
+                // The PTC saw the payload but we have not: fetch it before we build on this block.
+                let data = &payload_attestation_message.data;
+                if data.payload_present
+                    && !self
+                        .chain
+                        .envelope_is_known_to_fork_choice(&data.beacon_block_root)
+                {
+                    self.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+                        peer_id,
+                        data.beacon_block_root,
+                    ));
                 }
             }
             Err(error) => {

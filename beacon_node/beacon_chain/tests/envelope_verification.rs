@@ -4,7 +4,7 @@ use beacon_chain::payload_envelope_verification::{EnvelopeError, EnvelopeSource}
 use beacon_chain::test_utils::{
     BeaconChainHarness, fork_name_from_env, generate_data_column_sidecars_from_block, test_spec,
 };
-use bls::PublicKeyBytes;
+use bls::{PublicKeyBytes, Signature};
 use eth2::types::EventKind;
 use proto_array::ExecutionStatus;
 use std::sync::Arc;
@@ -256,6 +256,56 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
             .get_gas_limit(block_hash),
         None
     );
+}
+
+/// A gossip envelope for an unknown block is only queued if it is for the current slot and its
+/// signature verifies against the head state.
+#[tokio::test]
+async fn gossip_checks_envelope_for_unknown_block() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    let harness = gloas_harness();
+    harness.extend_to_slot(Slot::new(1)).await;
+
+    let state = harness.get_current_state();
+    let target_slot = Slot::new(2);
+    harness.advance_slot();
+    let (_block_contents, opt_envelope, _) =
+        harness.make_block_with_envelope(state, target_slot).await;
+    let signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
+
+    let verify = |envelope| {
+        harness
+            .chain
+            .verify_envelope_for_gossip(Arc::new(envelope), EnvelopeSource::Gossip)
+    };
+
+    assert!(matches!(
+        verify(signed_envelope.clone()).await,
+        Err(EnvelopeError::BlockRootUnknown { .. })
+    ));
+
+    let mut bad_signature = signed_envelope.clone();
+    bad_signature.signature = Signature::empty();
+    assert!(matches!(
+        verify(bad_signature).await,
+        Err(EnvelopeError::UnknownBlockEnvelopeRejected {
+            reason: "invalid signature against head state",
+            ..
+        })
+    ));
+
+    harness.advance_slot();
+    harness.advance_slot();
+    assert!(matches!(
+        verify(signed_envelope).await,
+        Err(EnvelopeError::UnknownBlockEnvelopeRejected {
+            reason: "not current slot",
+            ..
+        })
+    ));
 }
 
 /// Envelopes with a bad block hash are rejected from every source.
