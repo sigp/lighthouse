@@ -45,7 +45,7 @@ use {
 
 pub use sync_methods::{BlockProcessingResult, ChainSegmentProcessId};
 
-pub use gossip_methods::ReprocessAllowance;
+pub use gossip_methods::{PartialGossipOutcome, ReprocessAllowance};
 
 pub type Error<T> = Box<TrySendError<BeaconWorkEvent<T>>>;
 
@@ -257,7 +257,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     seen_timestamp,
                     topic,
                 )
-                .await
+                .await;
         };
 
         self.try_send(BeaconWorkEvent {
@@ -546,30 +546,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         self.try_send(BeaconWorkEvent {
             drop_during_sync: true,
             work: Work::GossipProposerPreferences(Box::new(process_fn)),
-        })
-    }
-
-    /// Create a new `Work` event for some inclusion list
-    pub fn send_gossip_inclusion_list(
-        self: &Arc<Self>,
-        message_id: MessageId,
-        peer_id: PeerId,
-        inclusion_list: Box<SignedInclusionList>,
-        seen_timestamp: Duration,
-    ) -> Result<(), Error<T::EthSpec>> {
-        let processor = self.clone();
-        let process_fn = move || {
-            processor.process_gossip_inclusion_list(
-                message_id,
-                peer_id,
-                inclusion_list,
-                seen_timestamp,
-            )
-        };
-
-        self.try_send(BeaconWorkEvent {
-            drop_during_sync: true,
-            work: Work::GossipInclusionList(Box::new(process_fn)),
         })
     }
 
