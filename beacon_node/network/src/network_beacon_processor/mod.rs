@@ -49,6 +49,7 @@ pub use gossip_methods::{PartialGossipOutcome, ReprocessAllowance};
 
 pub type Error<T> = Box<TrySendError<BeaconWorkEvent<T>>>;
 
+mod envelope_seen_tests;
 mod gossip_methods;
 mod rpc_methods;
 pub(crate) mod sync_methods;

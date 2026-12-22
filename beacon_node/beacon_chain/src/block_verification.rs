@@ -356,6 +356,50 @@ pub enum BlockError {
     EnvelopeError(Box<EnvelopeError>),
 }
 
+impl BlockError {
+    /// Returns `true` if this envelope-import error means the envelope itself is invalid.
+    ///
+    /// Node-side failures (database errors, internal errors, EL request failures, availability
+    /// internals) return `false` so gossip can keep the seen mark.
+    pub fn invalidates_envelope(&self) -> bool {
+        // This match statement should never have a default case so that we are
+        // always forced to consider here whether the envelope is invalid when
+        // we add a new error condition.
+        match self {
+            BlockError::EnvelopeError(e) => e.invalidates_envelope(),
+            BlockError::ExecutionPayloadError(e) => e.payload_is_invalid(),
+            BlockError::ParentUnknown { .. }
+            | BlockError::FutureSlot { .. }
+            | BlockError::StateRootMismatch { .. }
+            | BlockError::GenesisBlock
+            | BlockError::WouldRevertFinalizedSlot { .. }
+            | BlockError::NotFinalizedDescendant { .. }
+            | BlockError::DuplicateFullyImported(_)
+            | BlockError::DuplicateImportStatusUnknown(_)
+            | BlockError::BlockSlotLimitReached
+            | BlockError::IncorrectBlockProposer { .. }
+            | BlockError::UnknownValidator(_)
+            | BlockError::InvalidSignature(_)
+            | BlockError::BlockIsNotLaterThanParent { .. }
+            | BlockError::NonLinearParentRoots
+            | BlockError::NonLinearSlots
+            | BlockError::PerBlockProcessingError(_)
+            | BlockError::BeaconChainError(_)
+            | BlockError::WeakSubjectivityConflict
+            | BlockError::InconsistentFork(_)
+            | BlockError::ParentExecutionPayloadInvalid { .. }
+            | BlockError::KnownInvalidExecutionPayload(_)
+            | BlockError::Slashable
+            | BlockError::AvailabilityCheck(_)
+            | BlockError::InternalError(_)
+            | BlockError::InvalidBlobCount { .. }
+            | BlockError::BidParentRootMismatch { .. }
+            | BlockError::EmptyParentPayloadHashMismatch { .. }
+            | BlockError::DataColumnSlotMismatch { .. } => false,
+        }
+    }
+}
+
 /// Wraps the `BlockError` with the root of the block being computed to avoid
 /// computing it again on error.
 #[derive(Debug)]
@@ -441,6 +485,22 @@ pub enum ExecutionPayloadError {
 }
 
 impl ExecutionPayloadError {
+    /// Returns `true` if this error means the payload itself is invalid.
+    ///
+    /// Request failures and optimistic-sync conditions are node-side and return `false`.
+    pub fn payload_is_invalid(&self) -> bool {
+        // This match statement should never have a default case so that we are
+        // always forced to consider here whether the payload is invalid when
+        // we add a new error condition.
+        match self {
+            ExecutionPayloadError::RequestFailed(_) => false,
+            ExecutionPayloadError::RejectedByExecutionEngine { .. } => true,
+            ExecutionPayloadError::InvalidPayloadTimestamp { .. } => true,
+            ExecutionPayloadError::InvalidActivationEpoch { .. } => true,
+            ExecutionPayloadError::UnverifiedNonOptimisticCandidate => false,
+        }
+    }
+
     pub fn penalize_peer(&self) -> bool {
         // This match statement should never have a default case so that we are
         // always forced to consider here whether or not to penalize a peer when

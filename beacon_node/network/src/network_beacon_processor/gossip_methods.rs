@@ -4192,6 +4192,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ) {
         let _processing_start_time = Instant::now();
         let beacon_block_root = verified_envelope.signed_envelope.beacon_block_root();
+        let slot = verified_envelope.block.slot();
+        let builder_index = verified_envelope.signed_envelope.message.builder_index;
 
         #[allow(clippy::result_large_err)]
         let result = self
@@ -4223,6 +4225,17 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     error = ?e,
                     "Execution payload envelope processing failed"
                 );
+                // Gossip verification marks `(slot, block_root, builder_index)` as seen before
+                // import. If import rejects the envelope as invalid, clear that mark so a later
+                // envelope from the same builder is not ignored. Keep the mark for node-side
+                // failures such as EL timeouts, internal errors, and DB errors.
+                if e.invalidates_envelope() {
+                    self.chain.observed_payload_envelopes.unobserve_envelope(
+                        slot,
+                        beacon_block_root,
+                        builder_index,
+                    );
+                }
             }
         }
     }

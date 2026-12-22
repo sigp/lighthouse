@@ -34,6 +34,23 @@ impl ObservedPayloadEnvelopes {
             .insert((message.beacon_block_root, message.builder_index))
     }
 
+    /// Remove the seen mark for `(slot, block_root, builder_index)`.
+    ///
+    /// Used when a gossip-verified envelope is later rejected as invalid at import, so a
+    /// subsequent envelope from the same builder is not ignored as a duplicate.
+    pub fn unobserve_envelope(&self, slot: Slot, block_root: Hash256, builder_index: BuilderIndex) {
+        let mut seen_envelopes = self.seen_envelopes.write();
+        let slot_is_empty = if let Some(seen) = seen_envelopes.get_mut(&slot) {
+            seen.remove(&(block_root, builder_index));
+            seen.is_empty()
+        } else {
+            false
+        };
+        if slot_is_empty {
+            seen_envelopes.remove(&slot);
+        }
+    }
+
     /// Checks if a payload envelope revealed by `builder_index` at `block_root`
     /// was already seen for `slot`
     pub fn envelope_has_been_observed(
@@ -113,6 +130,22 @@ mod tests {
         assert!(cache.envelope_has_been_observed(slot, block_root, builder_index));
         // Marking the same envelope again reports it as already seen.
         assert!(!cache.observe_envelope(&envelope));
+    }
+
+    #[test]
+    fn unobserve_clears_seen_mark() {
+        let cache = ObservedPayloadEnvelopes::default();
+        let slot = Slot::new(1);
+        let block_root = Hash256::random();
+        let builder_index: BuilderIndex = 1;
+        let envelope = make_verified_envelope(slot, block_root, builder_index);
+
+        assert!(cache.observe_envelope(&envelope));
+        cache.unobserve_envelope(slot, block_root, builder_index);
+
+        assert!(!cache.envelope_has_been_observed(slot, block_root, builder_index));
+        // After clearing, the same envelope can be observed again.
+        assert!(cache.observe_envelope(&envelope));
     }
 
     #[test]

@@ -312,6 +312,45 @@ impl std::fmt::Display for EnvelopeError {
 }
 
 impl EnvelopeError {
+    /// Returns `true` if this error means the envelope itself is invalid.
+    ///
+    /// Node-side failures (database errors, internal errors, EL request failures) return
+    /// `false` so callers can retain gossip deduplication state.
+    pub fn invalidates_envelope(&self) -> bool {
+        // This match statement should never have a default case so that we are
+        // always forced to consider here whether the envelope is invalid when
+        // we add a new error condition.
+        match self {
+            EnvelopeError::BadSignature
+            | EnvelopeError::BuilderIndexMismatch { .. }
+            | EnvelopeError::SlotMismatch { .. }
+            | EnvelopeError::BlockHashMismatch { .. }
+            | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
+            | EnvelopeError::PrevRandaoMismatch { .. }
+            | EnvelopeError::GasLimitMismatch { .. }
+            | EnvelopeError::ParentHashMismatch { .. }
+            | EnvelopeError::IncorrectTimestamp { .. }
+            | EnvelopeError::EmptyTransaction { .. }
+            | EnvelopeError::TooManyTransactions { .. }
+            | EnvelopeError::WithdrawalsMismatch { .. }
+            | EnvelopeError::InvalidPayloadHash(_)
+            | EnvelopeError::ExecutionRequestsRootMismatch { .. }
+            | EnvelopeError::UnknownValidator { .. }
+            | EnvelopeError::IncorrectBlockProposer { .. }
+            | EnvelopeError::OperationListTooLong { .. }
+            | EnvelopeError::EnvelopeProcessingError(_) => true,
+            EnvelopeError::ExecutionPayloadError(e) => e.payload_is_invalid(),
+            EnvelopeError::BlockRootUnknown { .. }
+            | EnvelopeError::UnknownBlockEnvelopeRejected { .. }
+            | EnvelopeError::EnvelopeAlreadySeen { .. }
+            | EnvelopeError::PriorToFinalization { .. }
+            | EnvelopeError::BeaconChainError(_)
+            | EnvelopeError::BeaconStateError(_)
+            | EnvelopeError::BlockRootNotInForkChoice(_)
+            | EnvelopeError::InternalError(_) => false,
+        }
+    }
+
     pub fn penalize_peer(&self) -> bool {
         match self {
             EnvelopeError::BadSignature
@@ -569,5 +608,58 @@ mod payload_hash_tests {
         // Tamper a field that only the hash recompute can catch.
         envelope.message.payload.timestamp += 1;
         assert!(verify_envelope_payload_hash::<E>(&envelope, &block).is_err());
+    }
+}
+
+#[cfg(test)]
+mod import_error_classification_tests {
+    use super::EnvelopeError;
+    use crate::{BeaconChainError, BlockError, ExecutionPayloadError};
+    use execution_layer::PayloadStatus;
+    use types::Hash256;
+
+    #[test]
+    fn invalid_envelope_errors_clear_seen_mark() {
+        assert!(EnvelopeError::BadSignature.invalidates_envelope());
+        assert!(
+            EnvelopeError::WithdrawalsMismatch {
+                expected: Hash256::ZERO,
+                envelope: Hash256::ZERO,
+            }
+            .invalidates_envelope()
+        );
+        assert!(
+            EnvelopeError::ExecutionPayloadError(
+                ExecutionPayloadError::RejectedByExecutionEngine {
+                    status: PayloadStatus::InvalidBlockHash {
+                        validation_error: Some("bad hash".into()),
+                    },
+                }
+            )
+            .invalidates_envelope()
+        );
+        assert!(
+            BlockError::EnvelopeError(Box::new(EnvelopeError::BadSignature)).invalidates_envelope()
+        );
+    }
+
+    #[test]
+    fn node_side_errors_keep_seen_mark() {
+        assert!(
+            !EnvelopeError::BeaconChainError(Box::new(BeaconChainError::RuntimeShutdown))
+                .invalidates_envelope()
+        );
+        assert!(!EnvelopeError::InternalError("db".into()).invalidates_envelope());
+        assert!(
+            !EnvelopeError::ExecutionPayloadError(ExecutionPayloadError::RequestFailed(
+                execution_layer::Error::NotSynced
+            ))
+            .invalidates_envelope()
+        );
+        assert!(
+            !BlockError::BeaconChainError(Box::new(BeaconChainError::RuntimeShutdown))
+                .invalidates_envelope()
+        );
+        assert!(!BlockError::InternalError("db".into()).invalidates_envelope());
     }
 }
