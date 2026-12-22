@@ -1337,4 +1337,208 @@ mod tests {
         }
         .run();
     }
+
+    fn gloas_test_definition(operations: Vec<Operation>) -> ForkChoiceTestDefinition {
+        ForkChoiceTestDefinition {
+            finalized_block_slot: Slot::new(0),
+            justified_checkpoint: get_checkpoint(0),
+            finalized_checkpoint: get_checkpoint(0),
+            operations,
+            execution_payload_parent_hash: Some(get_hash(42)),
+            execution_payload_block_hash: Some(get_hash(0)),
+            spec: Some(gloas_spec()),
+        }
+    }
+
+    /// Two blocks commit to the payload `get_hash(3)`. A reveals it, B never does.
+    ///
+    ///   genesis -> P (revealed) =FULL=> B (bid get_hash(3), never revealed)
+    ///   genesis -> A (revealed get_hash(3))
+    fn unrevealed_bid_ops() -> Vec<Operation> {
+        vec![
+            Operation::ProcessBlock {
+                slot: Slot::new(1),
+                root: get_root(1),
+                parent_root: get_root(0),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(42)),
+                execution_payload_block_hash: Some(get_hash(1)),
+            },
+            Operation::ProcessOptimisticExecutionPayloadEnvelope {
+                block_root: get_root(1),
+            },
+            Operation::ProcessBlock {
+                slot: Slot::new(2),
+                root: get_root(2),
+                parent_root: get_root(1),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(1)),
+                execution_payload_block_hash: Some(get_hash(3)),
+            },
+            Operation::ProcessBlock {
+                slot: Slot::new(3),
+                root: get_root(3),
+                parent_root: get_root(0),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(42)),
+                execution_payload_block_hash: Some(get_hash(3)),
+            },
+            Operation::ProcessOptimisticExecutionPayloadEnvelope {
+                block_root: get_root(3),
+            },
+        ]
+    }
+
+    /// VALID for A's payload must not validate B's branch through B's unrevealed bid.
+    #[test]
+    fn valid_payload_skips_unrevealed_bid() {
+        let mut ops = unrevealed_bid_ops();
+
+        ops.push(Operation::ValidatePayload {
+            block_hash: get_hash(3),
+        });
+        ops.push(Operation::InvalidatePayload {
+            head_hash: get_hash(1),
+            latest_valid_ancestor: None,
+        });
+
+        ops.push(Operation::AssertExecutionStatus {
+            block_root: get_root(1),
+            expected: ExecutionStatus::Invalid(get_hash(1)),
+        });
+        ops.push(Operation::AssertExecutionStatus {
+            block_root: get_root(2),
+            expected: ExecutionStatus::Invalid(get_hash(3)),
+        });
+        ops.push(Operation::AssertExecutionStatus {
+            block_root: get_root(3),
+            expected: ExecutionStatus::Valid(get_hash(3)),
+        });
+
+        gloas_test_definition(ops).run();
+    }
+
+    /// An invalid B must not make A's payload invalid, so A keeps its `FULL` children.
+    #[test]
+    fn invalid_unrevealed_bid_keeps_revealed_payload_valid() {
+        let mut ops = unrevealed_bid_ops();
+
+        ops.push(Operation::InvalidatePayload {
+            head_hash: get_hash(1),
+            latest_valid_ancestor: None,
+        });
+        ops.push(Operation::AssertExecutionStatus {
+            block_root: get_root(2),
+            expected: ExecutionStatus::Invalid(get_hash(3)),
+        });
+        ops.push(Operation::AssertPayloadInvalid {
+            block_hash: get_hash(3),
+            expected: false,
+        });
+
+        // C builds on A's payload.
+        ops.push(Operation::ProcessBlock {
+            slot: Slot::new(4),
+            root: get_root(4),
+            parent_root: get_root(3),
+            justified_checkpoint: get_checkpoint(0),
+            finalized_checkpoint: get_checkpoint(0),
+            execution_payload_parent_hash: Some(get_hash(3)),
+            execution_payload_block_hash: Some(get_hash(4)),
+        });
+        ops.push(Operation::ProcessAttestation {
+            validator_index: 0,
+            block_root: get_root(4),
+            attestation_slot: Slot::new(4),
+        });
+        ops.push(Operation::FindHead {
+            justified_checkpoint: get_checkpoint(0),
+            finalized_checkpoint: get_checkpoint(0),
+            justified_state_balances: vec![1],
+            expected_head: get_root(4),
+            current_slot: Slot::new(4),
+            expected_payload_status: None,
+        });
+
+        gloas_test_definition(ops).run();
+    }
+
+    /// `latest_valid_ancestor` resolves to the block that revealed the payload, not a newer
+    /// block that only bid on it.
+    ///
+    ///   genesis -> A (get_hash(1)) =FULL=> A2 =FULL=> A3
+    ///   genesis -> B (bid get_hash(1), never revealed)
+    #[test]
+    fn latest_valid_ancestor_skips_unrevealed_bid() {
+        let ops = vec![
+            Operation::ProcessBlock {
+                slot: Slot::new(1),
+                root: get_root(1),
+                parent_root: get_root(0),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(42)),
+                execution_payload_block_hash: Some(get_hash(1)),
+            },
+            Operation::ProcessOptimisticExecutionPayloadEnvelope {
+                block_root: get_root(1),
+            },
+            Operation::ProcessBlock {
+                slot: Slot::new(2),
+                root: get_root(2),
+                parent_root: get_root(1),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(1)),
+                execution_payload_block_hash: Some(get_hash(2)),
+            },
+            Operation::ProcessOptimisticExecutionPayloadEnvelope {
+                block_root: get_root(2),
+            },
+            Operation::ProcessBlock {
+                slot: Slot::new(3),
+                root: get_root(3),
+                parent_root: get_root(2),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(2)),
+                execution_payload_block_hash: Some(get_hash(3)),
+            },
+            Operation::ProcessOptimisticExecutionPayloadEnvelope {
+                block_root: get_root(3),
+            },
+            // Imported last, so a newest-first lookup of `get_hash(1)` finds B before A.
+            Operation::ProcessBlock {
+                slot: Slot::new(4),
+                root: get_root(4),
+                parent_root: get_root(0),
+                justified_checkpoint: get_checkpoint(0),
+                finalized_checkpoint: get_checkpoint(0),
+                execution_payload_parent_hash: Some(get_hash(42)),
+                execution_payload_block_hash: Some(get_hash(1)),
+            },
+            // With B taken as the ancestor, only A3 is invalidated.
+            Operation::InvalidatePayload {
+                head_hash: get_hash(3),
+                latest_valid_ancestor: Some(get_hash(1)),
+            },
+            Operation::AssertExecutionStatus {
+                block_root: get_root(1),
+                expected: ExecutionStatus::Optimistic(get_hash(1)),
+            },
+            Operation::AssertExecutionStatus {
+                block_root: get_root(2),
+                expected: ExecutionStatus::Invalid(get_hash(2)),
+            },
+            Operation::AssertExecutionStatus {
+                block_root: get_root(3),
+                expected: ExecutionStatus::Invalid(get_hash(3)),
+            },
+        ];
+
+        gloas_test_definition(ops).run();
+    }
 }

@@ -2699,6 +2699,68 @@ async fn block_in_da_checker_skips_download_gloas() {
     r.assert_no_block_requests();
 }
 
+#[tokio::test]
+/// An envelope lookup for an envelope that is executed and waiting for its data columns fetches
+/// only the columns, not the envelope.
+async fn executed_envelope_awaiting_data_skips_envelope_download() {
+    let Some(mut r) = TestRig::new_after_gloas() else {
+        return;
+    };
+    r.build_chain(1).await;
+    let block = r.block_at_slot(1);
+    let block_root = block.canonical_root();
+    r.import_block_to_da_checker(block).await;
+
+    let envelope = r
+        .network_blocks_by_root
+        .get(&block_root)
+        .and_then(envelope_of)
+        .expect("block should have an envelope");
+    let verified_envelope = r
+        .harness
+        .chain
+        .verify_envelope_for_gossip(
+            envelope,
+            beacon_chain::payload_envelope_verification::EnvelopeSource::Rpc,
+        )
+        .await
+        .expect("envelope should verify");
+    let status = r
+        .harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            verified_envelope,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await
+        .expect("envelope should execute");
+    assert!(
+        matches!(status, AvailabilityProcessingStatus::MissingComponents(..)),
+        "envelope should wait for data columns, got {status:?}"
+    );
+
+    let peer_id = r.new_connected_supernode_peer();
+    r.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+        peer_id, block_root,
+    ));
+    r.simulate(SimulateConfig::happy_path()).await;
+    r.assert_successful_lookup_sync();
+
+    let requests = r.requests_count();
+    assert_eq!(requests.get("PayloadEnvelopesByRoot"), None, "{requests:?}");
+    assert!(requests.contains_key("DataColumnsByRoot"), "{requests:?}");
+    assert!(
+        r.harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .is_payload_received(&block_root)
+    );
+}
+
 macro_rules! fulu_peer_matrix_tests {
     (
         [$($name:ident => $variant:expr),+ $(,)?]
