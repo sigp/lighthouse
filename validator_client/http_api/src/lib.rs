@@ -1458,10 +1458,6 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
         })
         .boxed();
 
-    // Every route above ends in `.boxed()`, as in the beacon node API. Without it, the filter and
-    // future types of the `or` chains below nest every route's full type, and proving their auto
-    // traits exceeds the trait solver's recursion limit
-    // (see https://github.com/rust-lang/rust/issues/159228).
     let routes = warp::any()
         .and(authorization_header_filter)
         // Note: it is critical that the `authorization_header_filter` is applied to all routes.

@@ -124,7 +124,7 @@ impl<E: EthSpec> TaskSpawner<E> {
         func: impl Future<Output = Result<Response, warp::Rejection>> + Send + Sync + 'static,
     ) -> impl Future<Output = Result<Response, warp::Rejection>> {
         // Box `func` so it stays within the recursion limit
-        // (https://github.com/rust-lang/rust/issues/159228)
+        // https://github.com/rust-lang/rust/pull/164209
         let func: Pin<Box<dyn Future<Output = _> + Send + Sync>> = Box::pin(func);
         async move {
             if let Some(beacon_processor_send) = &self.beacon_processor_send {
