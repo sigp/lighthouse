@@ -30,7 +30,7 @@ use strum::AsRefStr;
 use tracing::{instrument, warn};
 use types::{
     BeaconState, BeaconStateError, BuilderIndex, DataColumnSidecarList, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelope, Hash256, SignedExecutionPayloadBidRef,
+    ExecutionBlockHash, ExecutionPayloadEnvelope, Hash256, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, Slot,
 };
 
@@ -70,7 +70,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
     pub fn new<T>(
         envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
         columns: DataColumnSidecarList<E>,
-        bid: SignedExecutionPayloadBidRef<E>,
+        bid: &SignedExecutionPayloadBid<E>,
         custody_context: &CustodyContext<T>,
     ) -> Result<Self, AvailabilityCheckError>
     where
@@ -209,6 +209,12 @@ impl<E: EthSpec> AvailableExecutedEnvelope<E> {
 pub enum EnvelopeError {
     /// The envelope's block root is unknown.
     BlockRootUnknown { block_root: Hash256 },
+    /// The envelope's block root is unknown and the envelope fails the checks needed to queue it
+    /// until the block arrives.
+    UnknownBlockEnvelopeRejected {
+        block_root: Hash256,
+        reason: &'static str,
+    },
     /// A validated envelope for this `block_root` has already been seen from the
     /// builder with `builder_index`, so this one is a duplicate.
     EnvelopeAlreadySeen {
@@ -328,6 +334,8 @@ impl EnvelopeError {
             | EnvelopeError::EnvelopeProcessingError(_) => true,
             EnvelopeError::ExecutionPayloadError(e) => e.penalize_peer(),
             EnvelopeError::BlockRootUnknown { .. }
+            // Checked against the head, which may be on another branch.
+            | EnvelopeError::UnknownBlockEnvelopeRejected { .. }
             | EnvelopeError::EnvelopeAlreadySeen { .. }
             | EnvelopeError::PriorToFinalization { .. }
             | EnvelopeError::BeaconChainError(_)
@@ -439,10 +447,10 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
         .body()
         .signed_execution_payload_bid()
         .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?
-        .message();
+        .message;
 
     let versioned_hashes = bid
-        .blob_kzg_commitments()
+        .blob_kzg_commitments
         .iter()
         .map(state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash)
         .collect();
@@ -482,7 +490,7 @@ mod payload_hash_tests {
     use types::{
         BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, Eth1Data, ExecutionPayloadEnvelope,
         ExecutionPayloadGloas, ExecutionPayloadRef, ExecutionRequestsGloas, ExecutionRequestsRef,
-        Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBidGloas,
+        Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
         SignedExecutionPayloadEnvelope, Slot, Spec, SyncAggregate,
     };
 
@@ -510,7 +518,7 @@ mod payload_hash_tests {
                 sync_aggregate: SyncAggregate::empty(),
                 bls_to_execution_changes: ProgressiveVariableList::empty(),
                 parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBidGloas::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBid::empty(),
                 payload_attestations: ProgressiveVariableList::empty(),
                 _phantom: PhantomData,
             },

@@ -435,7 +435,7 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
                 )?;
                 verify_data_column_sidecar_with_commitments_len(
                     &column_sidecar,
-                    bid.message().blob_kzg_commitments().len(),
+                    bid.message.blob_kzg_commitments.len(),
                     &chain.spec,
                 )?;
                 ColumnBid::Bid(bid)
@@ -1203,13 +1203,20 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
     verify_sidecar_not_from_future_slot(chain, column_slot)?;
     verify_slot_greater_than_latest_finalized_slot(chain, column_slot)?;
     verify_is_unknown_sidecar(chain, &data_column)?;
+    // These checks must run before the DA checker cache lookup below: a cache hit may only compare
+    // cells and proofs, not the header or inclusion proof, and returns `PriorKnownUnpublished`,
+    // which causes the sidecar to be propagated.
+    verify_column_inclusion_proof(&data_column)?;
+    let parent_block = verify_parent_block_and_finalized_descendant(
+        data_column_fulu.block_parent_root(),
+        column_slot,
+        chain,
+    )?;
+    verify_slot_higher_than_parent(&parent_block, column_slot)?;
+    verify_proposer_and_signature(&data_column_fulu.signed_block_header, &parent_block, chain)?;
 
     // Check if the data column is already in the DA checker cache. This happens when data columns
     // are made available through the `engine_getBlobs` method and/or partial messages have arrived.
-    // If it exists in the cache, we know it has already passed the gossip checks, even though this
-    // particular instance hasn't been seen / published on the gossip network yet (passed the
-    // `verify_is_unknown_sidecar` check above). In this case, we should accept it for gossip
-    // propagation.
     let Some(cells_to_kzg_verify) = chain
         .data_availability_checker
         .missing_cells_for_column_sidecar(&data_column)
@@ -1221,15 +1228,6 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
         }
         return Err(GossipDataColumnError::PriorKnownUnpublished);
     };
-
-    verify_column_inclusion_proof(&data_column)?;
-    let parent_block = verify_parent_block_and_finalized_descendant(
-        data_column_fulu.block_parent_root(),
-        column_slot,
-        chain,
-    )?;
-    verify_slot_higher_than_parent(&parent_block, column_slot)?;
-    verify_proposer_and_signature(&data_column_fulu.signed_block_header, &parent_block, chain)?;
 
     let kzg_verified = verify_kzg_for_data_column(
         data_column.clone(),
@@ -1294,13 +1292,13 @@ pub fn validate_data_column_sidecar_for_gossip_gloas<
             slot: column_slot,
         },
     )?;
-    if bid.message().slot() != column_slot {
+    if bid.message.slot != column_slot {
         return Err(GossipDataColumnError::BlockSlotMismatch {
-            block_slot: bid.message().slot(),
+            block_slot: bid.message.slot,
             data_column_slot: column_slot,
         });
     }
-    let kzg_commitments = bid.message().blob_kzg_commitments();
+    let kzg_commitments = &bid.message.blob_kzg_commitments;
     verify_data_column_sidecar_with_commitments_len(
         &data_column,
         kzg_commitments.len(),
@@ -1451,10 +1449,10 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
         }
     };
 
-    if slot != bid.slot() {
+    if slot != bid.message.slot {
         return PartialColumnVerificationResult::Err(GossipPartialDataColumnError::IncorrectSlot {
             group_id_slot: slot,
-            block_slot: bid.slot(),
+            block_slot: bid.message.slot,
         });
     }
 
@@ -1465,7 +1463,7 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
 
     match validate_partial_data_column_common(
         PartialDataColumnRef::Gloas(&column),
-        bid.message().blob_kzg_commitments().as_ref(),
+        bid.message.blob_kzg_commitments.as_ref(),
         chain,
     ) {
         Ok(()) => PartialColumnVerificationResult::Ok(GossipVerifiedPartialDataColumn::PostGloas {
@@ -1541,7 +1539,7 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumn<E> {
     pub fn slot(&self) -> Slot {
         match self {
             Self::PreGloas { header, .. } => header.as_header().slot(),
-            Self::PostGloas { bid, .. } => bid.slot(),
+            Self::PostGloas { bid, .. } => bid.message.slot,
         }
     }
 
@@ -1645,7 +1643,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                 .body()
                 .signed_execution_payload_bid()
                 .map_err(BeaconChainError::BeaconStateError)?
-                .clone_as_signed_execution_payload_bid(),
+                .clone(),
         )
     } else {
         match chain
@@ -1659,7 +1657,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                     .body()
                     .signed_execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
-                    .clone_as_signed_execution_payload_bid(),
+                    .clone(),
             ),
             Some(DatabaseBlock::Blinded(block)) => Arc::new(
                 block
@@ -1667,7 +1665,7 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                     .body()
                     .signed_execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
-                    .clone_as_signed_execution_payload_bid(),
+                    .clone(),
             ),
             None => {
                 return Ok(None);
@@ -2074,7 +2072,7 @@ mod test {
             .body()
             .signed_execution_payload_bid()
             .unwrap()
-            .clone_as_signed_execution_payload_bid();
+            .clone();
 
         // Put the block on disk only, so the bid can only be found via the store fallback.
         harness.chain.store.put_block(&block_root, block).unwrap();
