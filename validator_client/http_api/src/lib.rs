@@ -1445,7 +1445,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         .or(get_graffiti)
                         .or(get_std_keystores)
                         .or(get_std_remotekeys)
-                        .recover(warp_utils::reject::handle_rejection),
+                        .recover(warp_utils::reject::handle_rejection)
+                        .boxed(),
                 )
                 .or(warp::post().and(
                     post_validators
@@ -1460,10 +1461,14 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         .or(post_std_remotekeys)
                         .or(post_graffiti)
                         .or(post_lighthouse_beacon_update)
-                        .recover(warp_utils::reject::handle_rejection),
+                        .recover(warp_utils::reject::handle_rejection)
+                        .boxed(),
                 ))
-                .or(warp::patch()
-                    .and(patch_validators.recover(warp_utils::reject::handle_rejection)))
+                .or(warp::patch().and(
+                    patch_validators
+                        .recover(warp_utils::reject::handle_rejection)
+                        .boxed(),
+                ))
                 .or(warp::delete().and(
                     delete_lighthouse_keystores
                         .or(delete_fee_recipient)
@@ -1472,7 +1477,8 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         .or(delete_std_keystores)
                         .or(delete_std_remotekeys)
                         .or(delete_graffiti)
-                        .recover(warp_utils::reject::handle_rejection),
+                        .recover(warp_utils::reject::handle_rejection)
+                        .boxed(),
                 )),
         )
         // The auth route and logs  are the only routes that are allowed to be accessed without the API token.
