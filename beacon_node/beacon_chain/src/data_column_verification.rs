@@ -180,6 +180,12 @@ pub enum GossipDataColumnError {
     ///
     /// The column sidecar is invalid and the peer is faulty
     UnexpectedDataColumn,
+    /// The column or block is from the wrong fork for the column's slot.
+    ///
+    /// ## Peer scoring
+    ///
+    /// The column sidecar is invalid and the peer is faulty
+    ForkMismatch,
     /// The data column length must be equal to the number of commitments, otherwise the
     /// sidecar is invalid.
     ///
@@ -427,12 +433,12 @@ impl<T: BeaconChainTypes, O: ObservationStrategy> GossipVerifiedDataColumn<T, O>
                 ColumnBid::PreGloas
             }
             DataColumnSidecar::Gloas(_) => {
-                let bid = load_gloas_payload_bid(column_sidecar.block_root(), chain)?.ok_or(
-                    GossipDataColumnError::BlockRootUnknown {
+                let bid = load_gloas_payload_bid(column_sidecar.block_root(), chain)
+                    .map_err(bid_lookup_error)?
+                    .ok_or(GossipDataColumnError::BlockRootUnknown {
                         block_root: column_sidecar.block_root(),
                         slot: column_sidecar.slot(),
-                    },
-                )?;
+                    })?;
                 verify_data_column_sidecar_with_commitments_len(
                     &column_sidecar,
                     bid.message.blob_kzg_commitments.len(),
@@ -662,7 +668,7 @@ impl<E: EthSpec> GossipVerifiedPartialDataColumnHeader<E> {
             .fork_name_at_slot::<E>(column_slot)
             .gloas_enabled()
         {
-            return Err(GossipDataColumnError::UnexpectedDataColumn.into());
+            return Err(GossipDataColumnError::ForkMismatch.into());
         }
         if header.kzg_commitments.is_empty() {
             return Err(GossipDataColumnError::UnexpectedDataColumn.into());
@@ -1205,7 +1211,7 @@ pub fn validate_data_column_sidecar_for_gossip_fulu<T: BeaconChainTypes, O: Obse
         .fork_name_at_slot::<T::EthSpec>(column_slot)
         .gloas_enabled()
     {
-        return Err(GossipDataColumnError::UnexpectedDataColumn);
+        return Err(GossipDataColumnError::ForkMismatch);
     }
 
     verify_data_column_sidecar_with_commitments_len(
@@ -1300,12 +1306,12 @@ pub fn validate_data_column_sidecar_for_gossip_gloas<
     verify_slot_greater_than_latest_finalized_slot(chain, column_slot)?;
     verify_is_unknown_sidecar(chain, &data_column)?;
 
-    let bid = load_gloas_payload_bid(data_column.block_root(), chain)?.ok_or(
-        GossipDataColumnError::BlockRootUnknown {
+    let bid = load_gloas_payload_bid(data_column.block_root(), chain)
+        .map_err(bid_lookup_error)?
+        .ok_or(GossipDataColumnError::BlockRootUnknown {
             block_root: data_column.block_root(),
             slot: column_slot,
-        },
-    )?;
+        })?;
     if bid.message.slot != column_slot {
         return Err(GossipDataColumnError::BlockSlotMismatch {
             block_slot: bid.message.slot,
@@ -1459,7 +1465,7 @@ fn validate_partial_data_column_sidecar_for_gossip_gloas<T: BeaconChainTypes>(
             );
         }
         Err(e) => {
-            return PartialColumnVerificationResult::Err(GossipPartialDataColumnError::from(e));
+            return PartialColumnVerificationResult::Err(bid_lookup_error(e).into());
         }
     };
 
@@ -1688,6 +1694,17 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
     };
 
     Ok(Some(bid))
+}
+
+/// Maps an error from `load_gloas_payload_bid` for a Gloas column. A block from before Gloas has
+/// no bid, so its lookup fails with `IncorrectStateVariant`. The block is from the wrong fork.
+fn bid_lookup_error(e: BeaconChainError) -> GossipDataColumnError {
+    match e {
+        BeaconChainError::BeaconStateError(BeaconStateError::IncorrectStateVariant) => {
+            GossipDataColumnError::ForkMismatch
+        }
+        e => e.into(),
+    }
 }
 
 fn missing_cells_for_column_sidecar<'a, T: BeaconChainTypes>(
@@ -1965,8 +1982,8 @@ mod test {
     };
     use crate::observed_data_sidecars::Observe;
     use crate::test_utils::{
-        BeaconChainHarness, EphemeralHarnessType, NumBlobs, fork_name_from_env,
-        generate_rand_block_and_data_columns, test_spec,
+        AttestationStrategy, BeaconChainHarness, BlockStrategy, EphemeralHarnessType, NumBlobs,
+        fork_name_from_env, generate_rand_block_and_data_columns, test_spec,
     };
     use bls::Signature;
     use eth2::types::BlobsBundle;
@@ -2062,9 +2079,10 @@ mod test {
         gloas_column_slot_mismatch_is_rejected(&harness, &verify_gossip);
     }
 
-    /// A Fulu column or partial header with a Gloas slot is rejected before any other check.
+    /// A column whose fork does not match is rejected with `ForkMismatch`: a Fulu column or partial
+    /// header at a Gloas slot, and a Gloas column or partial column whose block is a Fulu block.
     #[tokio::test]
-    async fn fulu_column_at_gloas_slot_is_rejected() {
+    async fn column_from_wrong_fork_is_rejected() {
         let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
         spec.gloas_fork_epoch = Some(Epoch::new(1));
         let harness = BeaconChainHarness::builder(E::default())
@@ -2089,7 +2107,7 @@ mod test {
         let fulu_column = column_sidecar_with_commitment_count(&harness, 1).await;
         let err = verify_gossip(fulu_column.clone()).err();
         assert!(
-            !matches!(err, Some(GossipDataColumnError::UnexpectedDataColumn)),
+            !matches!(err, Some(GossipDataColumnError::ForkMismatch)),
             "column at a Fulu slot got {err:?}"
         );
 
@@ -2099,8 +2117,8 @@ mod test {
         column_at_gloas_slot.signed_block_header.message.slot = gloas_slot;
         let err = verify_gossip(DataColumnSidecar::Fulu(column_at_gloas_slot)).err();
         assert!(
-            matches!(err, Some(GossipDataColumnError::UnexpectedDataColumn)),
-            "expected UnexpectedDataColumn, got {err:?}"
+            matches!(err, Some(GossipDataColumnError::ForkMismatch)),
+            "expected ForkMismatch, got {err:?}"
         );
 
         let (block_root, header) = add_block_and_header(&harness).await;
@@ -2113,7 +2131,7 @@ mod test {
             !matches!(
                 result,
                 Err(GossipPartialDataColumnError::GossipDataColumnError(
-                    GossipDataColumnError::UnexpectedDataColumn
+                    GossipDataColumnError::ForkMismatch
                 ))
             ),
             "header at a Fulu slot got {result:?}"
@@ -2130,10 +2148,48 @@ mod test {
             matches!(
                 result,
                 Err(GossipPartialDataColumnError::GossipDataColumnError(
-                    GossipDataColumnError::UnexpectedDataColumn
+                    GossipDataColumnError::ForkMismatch
                 ))
             ),
-            "expected UnexpectedDataColumn, got {result:?}"
+            "expected ForkMismatch, got {result:?}"
+        );
+
+        // A Gloas column, full or partial, whose block is a Fulu block.
+        let fulu_root = harness
+            .extend_chain(
+                1,
+                BlockStrategy::OnCanonicalHead,
+                AttestationStrategy::AllValidators,
+            )
+            .await;
+        harness.set_current_slot(gloas_slot);
+        let column = empty_gloas_sidecar(gloas_slot, fulu_root);
+        let subnet = DataColumnSubnetId::from_column_index(*column.index(), &harness.spec);
+        let err = validate_data_column_sidecar_for_gossip_gloas::<_, Observe>(
+            Arc::new(column),
+            subnet,
+            &harness.chain,
+        )
+        .err();
+        assert!(
+            matches!(err, Some(GossipDataColumnError::ForkMismatch)),
+            "expected ForkMismatch, got {err:?}"
+        );
+        let result = validate_partial_data_column_sidecar_for_gossip(
+            Box::new(gloas_partial_column(fulu_root, gloas_slot, 1)),
+            &harness.chain,
+            UNIX_EPOCH.elapsed().unwrap(),
+        );
+        assert!(
+            matches!(
+                result,
+                PartialColumnVerificationResult::Err(
+                    GossipPartialDataColumnError::GossipDataColumnError(
+                        GossipDataColumnError::ForkMismatch
+                    )
+                )
+            ),
+            "expected ForkMismatch for the partial column"
         );
     }
 
