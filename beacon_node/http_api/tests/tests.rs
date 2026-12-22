@@ -1,8 +1,11 @@
 use beacon_chain::custody_context::NodeCustodyType;
+use beacon_chain::data_column_verification::{ColumnBid, GossipVerifiedDataColumn};
+use beacon_chain::kzg_utils::blobs_to_data_column_sidecars_gloas;
+use beacon_chain::pending_payload_envelopes::PendingEnvelopeData;
 use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::test_utils::RelativeSyncCommittee;
 use beacon_chain::{
-    BeaconChain, ChainConfig, StateSkipConfig, WhenSlotSkipped,
+    AvailabilityProcessingStatus, BeaconChain, ChainConfig, StateSkipConfig, WhenSlotSkipped,
     test_utils::{
         AttestationStrategy, BeaconChainHarness, BlockStrategy, EphemeralHarnessType,
         fork_name_from_env, pooled_payload_attestation_bits, ptc_seats, test_spec,
@@ -5861,6 +5864,239 @@ impl ApiTester {
         self
     }
 
+    /// Gossip columns complete the import of an envelope the request parked as missing components
+    /// while the request awaits its own column build. The envelope is integrated, so the request
+    /// must return 200 rather than 202.
+    #[allow(clippy::await_holding_lock)] // This is a test, so it should be fine.
+    pub async fn test_envelope_post_gossip_completed_import_returns_200(mut self) -> Self {
+        if !self.chain.spec.is_gloas_scheduled() {
+            return self;
+        }
+
+        let fork = self.chain.canonical_head.cached_head().head_fork();
+        let genesis_validators_root = self.chain.genesis_validators_root;
+        let Some((slot, epoch, fork_name)) = self.advance_to_gloas_slot() else {
+            return self;
+        };
+
+        let (sk, _, envelope) = self
+            .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
+            .await;
+        let block_root = envelope.beacon_block_root;
+
+        // Copy the cached blobs without consuming them, so the stateful post still attaches them.
+        let blobs = {
+            let mut pending_envelopes = self.chain.pending_payload_envelopes.write();
+            let blobs = pending_envelopes
+                .take_blobs(block_root)
+                .expect("blobs should be cached for local building");
+            let cached_envelope = pending_envelopes
+                .get_by_block_root(block_root)
+                .cloned()
+                .expect("envelope should exist in pending cache for local building");
+            pending_envelopes.insert(PendingEnvelopeData {
+                envelope: cached_envelope,
+                blobs: Some(blobs.clone()),
+            });
+            blobs
+        };
+        assert!(
+            !blobs.is_empty(),
+            "precondition: the block should commit to blobs"
+        );
+
+        // The columns gossip delivers. Unlike gossip, `__new_for_testing` does not observe them, so
+        // the request's build later finds its sampling columns cached rather than prior known.
+        let bid = self
+            .chain
+            .pending_payload_cache
+            .get_bid(&block_root)
+            .expect("bid should be cached for the published block");
+        let blob_refs = blobs.iter().collect::<Vec<_>>();
+        let gossip_columns = blobs_to_data_column_sidecars_gloas(
+            &blob_refs,
+            block_root,
+            slot,
+            &self.chain.kzg,
+            &self.chain.spec,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|column| {
+            GossipVerifiedDataColumn::__new_for_testing(column, ColumnBid::Bid(bid.clone()))
+        })
+        .collect::<Vec<_>>();
+
+        let signed_envelope =
+            self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
+
+        while self.network_rx.network_recv.recv().now_or_never().is_some() {}
+
+        // Verifying each built column reads the observed columns, so holding this lock parks the
+        // request's column build while its envelope import still runs to missing components.
+        let observed_columns_guard = self.chain.observed_column_sidecars.write();
+
+        let url = self
+            .client
+            .post_beacon_execution_payload_envelopes_path(None)
+            .unwrap();
+        let request = tokio::spawn(
+            reqwest::Client::new()
+                .post(url)
+                .header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+                .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+                .header(BLOB_DATA_INCLUDED_HEADER, "false")
+                .json(&signed_envelope)
+                .send(),
+        );
+
+        let mut envelope_parked = false;
+        for _ in 0..500 {
+            if self
+                .chain
+                .pending_payload_cache
+                .get_executed_payload_envelope(&block_root)
+                .is_some()
+            {
+                envelope_parked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            envelope_parked,
+            "the request should park the envelope awaiting columns"
+        );
+
+        // Gossip completes the import before the request's own columns can.
+        let status = self
+            .chain
+            .process_gossip_data_columns(gossip_columns, || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            AvailabilityProcessingStatus::Imported(slot, block_root)
+        );
+        assert!(self.chain.is_block_data_imported(block_root));
+
+        // The request's column build resumes with nothing left to import.
+        drop(observed_columns_guard);
+
+        let response = request.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        while self.network_rx.network_recv.recv().now_or_never().is_some() {}
+
+        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
+
+        self
+    }
+
+    /// The block is known but its envelope is still incomplete: the sampling columns have been
+    /// seen on gossip but not delivered. The envelope is not integrated, so the request must
+    /// return 202.
+    pub async fn test_envelope_post_incomplete_envelope_returns_202(mut self) -> Self {
+        if !self.chain.spec.is_gloas_scheduled() {
+            return self;
+        }
+
+        let fork = self.chain.canonical_head.cached_head().head_fork();
+        let genesis_validators_root = self.chain.genesis_validators_root;
+        let Some((slot, epoch, fork_name)) = self.advance_to_gloas_slot() else {
+            return self;
+        };
+
+        let (sk, _, envelope) = self
+            .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
+            .await;
+        let block_root = envelope.beacon_block_root;
+
+        // Copy the cached blobs without consuming them, so the stateful post still attaches them.
+        let blobs = {
+            let mut pending_envelopes = self.chain.pending_payload_envelopes.write();
+            let blobs = pending_envelopes
+                .take_blobs(block_root)
+                .expect("blobs should be cached for local building");
+            let cached_envelope = pending_envelopes
+                .get_by_block_root(block_root)
+                .cloned()
+                .expect("envelope should exist in pending cache for local building");
+            pending_envelopes.insert(PendingEnvelopeData {
+                envelope: cached_envelope,
+                blobs: Some(blobs.clone()),
+            });
+            blobs
+        };
+        assert!(
+            !blobs.is_empty(),
+            "precondition: the block should commit to blobs"
+        );
+
+        // Mark the sampling columns as seen on gossip without caching them, so the request's
+        // build drops them as prior known and nothing completes the envelope.
+        let blob_refs = blobs.iter().collect::<Vec<_>>();
+        let columns = blobs_to_data_column_sidecars_gloas(
+            &blob_refs,
+            block_root,
+            slot,
+            &self.chain.kzg,
+            &self.chain.spec,
+        )
+        .unwrap();
+        {
+            let sampling_columns = self.chain.custody_context.sampling_columns_for_epoch(epoch);
+            let mut observed_columns = self.chain.observed_column_sidecars.write();
+            for column in columns
+                .iter()
+                .filter(|column| sampling_columns.contains(column.index()))
+            {
+                observed_columns.observe_sidecar(column).unwrap();
+            }
+        }
+
+        let signed_envelope =
+            self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
+
+        while self.network_rx.network_recv.recv().now_or_never().is_some() {}
+
+        let url = self
+            .client
+            .post_beacon_execution_payload_envelopes_path(None)
+            .unwrap();
+        let response = reqwest::Client::new()
+            .post(url)
+            .header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
+            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+            .header(BLOB_DATA_INCLUDED_HEADER, "false")
+            .json(&signed_envelope)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        // The block is known, but its envelope is parked awaiting columns and not integrated.
+        assert!(
+            self.chain
+                .canonical_head
+                .fork_choice_read_lock()
+                .contains_block(&block_root)
+        );
+        assert!(
+            self.chain
+                .pending_payload_cache
+                .get_executed_payload_envelope(&block_root)
+                .is_some()
+        );
+        assert!(!self.chain.is_block_data_imported(block_root));
+
+        while self.network_rx.network_recv.recv().now_or_never().is_some() {}
+
+        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
+
+        self
+    }
+
     pub async fn test_envelope_post_equivocation_returns_400(mut self) -> Self {
         if !self.chain.spec.is_gloas_scheduled() {
             return self;
@@ -11520,6 +11756,10 @@ async fn envelope_api() {
         .test_envelope_post_consensus_invalid_returns_400_no_broadcast()
         .await
         .test_envelope_post_gossip_partial_pass_returns_202()
+        .await
+        .test_envelope_post_gossip_completed_import_returns_200()
+        .await
+        .test_envelope_post_incomplete_envelope_returns_202()
         .await
         .test_envelope_post_equivocation_returns_400()
         .await

@@ -402,7 +402,9 @@ pub async fn publish_execution_payload_envelope<T: BeaconChainTypes>(
     // Return 202 when broadcast succeeds but integration does not. Unlike the block path,
     // 202 applies at every validation level: missing components here are node-cached columns
     // rather than request-supplied blobs, so incomplete import is not the submitter's fault.
-    if envelope_imported {
+    // Gossip can complete this envelope's import while the request awaits its column build,
+    // leaving none of the request's own columns to import, so check fork choice as well.
+    if envelope_imported || chain.is_block_data_imported(beacon_block_root) {
         chain.recompute_head_at_current_slot().await;
         Ok(warp::reply().into_response())
     } else {
