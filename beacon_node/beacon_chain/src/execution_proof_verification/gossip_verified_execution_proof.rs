@@ -18,7 +18,9 @@ use types::execution::{
     ExecutionProof, ExecutionProofEnvelope, NewPayloadRequest, PublicInput,
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
-use types::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, ForkName, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+};
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub chain: &'a Arc<BeaconChain<T>>,
@@ -145,7 +147,7 @@ impl GossipVerifiedExecutionProof {
         let execution_proof = ctx
             .chain
             .spawn_blocking_handle(
-                move || get_execution_proof(&chain, &signed_proof.message, block_root),
+                move || get_execution_proof(&chain, &signed_proof.message, block_root, fork_name),
                 "get_execution_proof",
             )
             .await
@@ -235,15 +237,22 @@ fn get_execution_proof<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     proof_envelope: &ExecutionProofEnvelope,
     block_root: Hash256,
+    fork_name: ForkName,
 ) -> Result<ExecutionProof, Error> {
-    let payload_envelope = chain
+    let signed_envelope = chain
         .store
-        .get_signed_payload_envelope(&block_root)
+        .get_signed_payload_envelope(&block_root, fork_name)
         .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,
-        })?
-        .message;
+        })?;
+    // TODO(EIP8025): EIP-8025 is only specified on Gloas, so Heze envelopes are not supported yet.
+    let SignedExecutionPayloadEnvelope::Gloas(signed_envelope) = signed_envelope else {
+        return Err(Error::BeaconChainError(Box::new(
+            BeaconChainError::UnsupportedFork,
+        )));
+    };
+    let payload_envelope = signed_envelope.message;
 
     // Commitments live on the bid, not the envelope.
     let bid = load_gloas_payload_bid(block_root, chain)

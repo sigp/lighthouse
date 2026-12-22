@@ -38,7 +38,7 @@ impl<E: EthSpec> ActiveRequestItems for PayloadEnvelopesByRootRequestItems<E> {
     /// Append a response to the single chunk request. We expect exactly one envelope per
     /// block root. Returns `true` when the single expected item has been received.
     fn add(&mut self, envelope: Self::Item) -> Result<bool, LookupVerifyError> {
-        let block_root = envelope.message.beacon_block_root;
+        let block_root = envelope.beacon_block_root();
         if self.request.block_root != block_root {
             return Err(LookupVerifyError::UnrequestedBlockRoot(block_root));
         }

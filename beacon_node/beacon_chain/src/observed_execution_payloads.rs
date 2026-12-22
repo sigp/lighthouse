@@ -77,7 +77,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .gloas_genesis_parent_hash
                 .set(bid.parent_block_hash);
         } else if let Some(envelope) = head.snapshot.execution_envelope.as_ref() {
-            let payload_header = &envelope.payload_header;
+            let payload_header = envelope.payload_header();
             self.observed_execution_payloads
                 .insert(payload_header.block_hash, payload_header.gas_limit);
         }

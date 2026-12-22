@@ -49,8 +49,8 @@ use types::builder::BuilderBid;
 use types::execution::BlockProductionVersion;
 use types::kzg_ext::{KzgCommitments, ProgressiveKzgCommitments};
 use types::{
-    AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, KzgProofs, SignedBlindedBeaconBlock,
+    AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra, KzgProofs,
+    SignedBlindedBeaconBlock,
 };
 use types::{
     BeaconStateError, BlindedPayload, ChainSpec, ColumnIndex, Epoch, ExecutionPayloadGloas,
@@ -208,7 +208,7 @@ pub struct BlockProposalContentsGloas<E: EthSpec> {
     pub payload_value: Uint256,
     pub blob_kzg_commitments: ProgressiveKzgCommitments<E>,
     pub blobs_and_proofs: (BlobsList<E>, KzgProofs<E>),
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    pub execution_requests: ExecutionRequests<E>,
     pub should_override_builder: bool,
 }
 
@@ -293,7 +293,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> TryFrom<GetPayloadResponse<E>>
                 // Gloas payloads are handled via `BlockProposalContentsGloas`, not this path.
                 requests: match maybe_requests {
                     Some(ExecutionRequests::Electra(requests)) => Some(requests),
-                    Some(ExecutionRequests::Gloas(_)) => {
+                    Some(ExecutionRequests::Gloas(_) | ExecutionRequests::Heze(_)) => {
                         return Err(Error::InvalidPayloadConversion);
                     }
                     None => None,

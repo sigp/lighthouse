@@ -3987,6 +3987,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     EnvelopeError::BadSignature
                     | EnvelopeError::BuilderIndexMismatch { .. }
                     | EnvelopeError::SlotMismatch { .. }
+                    | EnvelopeError::InconsistentFork(_)
                     | EnvelopeError::BlockHashMismatch { .. }
                     | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
                     | EnvelopeError::PrevRandaoMismatch { .. }
@@ -4017,7 +4018,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
                     EnvelopeError::BlockRootUnknown { block_root } => {
                         let envelope_slot = envelope.slot();
-                        let builder_index = envelope.message.builder_index;
+                        let builder_index = envelope.builder_index();
 
                         debug!(
                             ?block_root,
@@ -4137,7 +4138,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     &metrics::BEACON_PROCESSOR_GOSSIP_PAYLOAD_ENVELOPE_REQUEUED_TOTAL,
                 );
 
-                let builder_index = verified_envelope.signed_envelope.message.builder_index;
+                let builder_index = verified_envelope.signed_envelope.builder_index();
                 let inner_self = self.clone();
                 let process_fn = Box::pin(async move {
                     inner_self

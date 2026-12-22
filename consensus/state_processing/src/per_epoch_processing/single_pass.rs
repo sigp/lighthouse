@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        decrease_balance, increase_balance,
+        decrease_balance, increase_balance, remove_validator_pq_registration,
         update_progressive_balances_cache::initialize_progressive_balances_cache,
     },
     epoch_cache::{PreEpochCache, initialize_epoch_cache},
@@ -197,6 +197,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     let mut earliest_exit_epoch = state.earliest_exit_epoch().ok();
     let mut exit_balance_to_consume = state.exit_balance_to_consume().ok();
     let validators_in_consolidations = get_validators_in_consolidations(state);
+    let mut ejected_validators = vec![];
 
     // Split the state into several disjoint mutable borrows.
     let (
@@ -311,6 +312,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             let activation_queue_refs = activation_queues
                 .as_mut()
                 .map(|(current_queue, next_queue)| (&*current_queue, next_queue));
+            let exit_epoch = validator.exit_epoch;
             process_single_registry_update(
                 &mut validator,
                 validator_info,
@@ -321,6 +323,10 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                 exit_balance_to_consume.as_mut(),
                 spec,
             )?;
+            // [New in Heze:EIP8483]
+            if fork_name.heze_enabled() && validator.exit_epoch != exit_epoch {
+                ejected_validators.push(validator_info.index);
+            }
         }
 
         // `process_slashings`
@@ -371,6 +377,11 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             *exit_balance_to_consume_state =
                 exit_balance_to_consume.ok_or(Error::MissingExitBalanceToConsume)?;
         }
+    }
+
+    // [New in Heze:EIP8483] Remove the PQ registrations of the validators ejected above.
+    for validator_index in ejected_validators {
+        remove_validator_pq_registration(state, validator_index)?;
     }
 
     // Finish processing pending balance deposits if relevant.
