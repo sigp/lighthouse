@@ -6259,9 +6259,9 @@ impl ApiTester {
             .chain
             .pending_payload_envelopes
             .write()
-            .take_blobs(envelope.beacon_block_root);
+            .take_blobs_and_proofs(envelope.beacon_block_root);
         assert!(
-            drained_blobs.is_some_and(|blobs| !blobs.is_empty()),
+            drained_blobs.is_some_and(|(blobs, _)| !blobs.is_empty()),
             "precondition: the block should commit to blobs"
         );
 
