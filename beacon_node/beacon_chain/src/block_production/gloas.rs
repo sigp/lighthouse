@@ -865,7 +865,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .write()
                 .insert(PendingEnvelopeData {
                     envelope: envelope.clone(),
-                    blobs: Some(blobs.clone()),
+                    blobs_and_proofs: Some((blobs.clone(), kzg_proofs.clone())),
                 });
 
             debug!(
