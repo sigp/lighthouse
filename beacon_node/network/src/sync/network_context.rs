@@ -22,6 +22,7 @@ use beacon_chain::block_verification_types::{AsBlock, LookupBlock, RangeSyncBloc
 use beacon_chain::{BeaconChain, BeaconChainTypes, BlockProcessStatus, EngineState};
 use custody::CustodyRequestResult;
 use fnv::FnvHashMap;
+use itertools::Itertools;
 use lighthouse_network::rpc::methods::{
     BlobsByRangeRequest, DataColumnsByRangeRequest, PayloadEnvelopesByRangeRequest,
 };
@@ -54,7 +55,7 @@ use task_executor::TaskExecutor;
 use tokio::sync::mpsc;
 use tracing::{Span, debug, debug_span, error, warn};
 use types::{
-    BlobSidecar, ChainSpec, ColumnIndex, DataColumnSidecar, DataColumnSidecarList, Epoch, EthSpec,
+    BlobSidecar, ChainSpec, ColumnIndex, DataColumnSidecar, DataColumnSidecarList, EthSpec,
     ForkContext, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
 };
 
@@ -835,6 +836,17 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             ));
         }
 
+        if let Some(envelope) = self
+            .chain
+            .pending_payload_cache
+            .get_executed_payload_envelope(&block_root)
+        {
+            return Ok(LookupRequestResult::NoRequestNeeded(
+                "envelope executed, awaiting data",
+                envelope,
+            ));
+        }
+
         let payload_envelopes_by_root_per_peer =
             ActiveRequestsPerPeer::new(&self.payload_envelopes_by_root_requests);
         let Some(peer_id) = lookup_peers
@@ -924,7 +936,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
 
         debug!(
             method = "DataColumnsByRoot",
-            block_roots = ?request.block_roots,
+            block_roots = ?request.blocks.iter().map(|(root, _)| root).collect::<Vec<_>>(),
             indices = ?request.indices,
             peer = %peer_id,
             %id,
@@ -949,15 +961,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     /// node. A custody request is a "super request" that may trigger 0 or more `data_columns_by_root`
     /// requests.
     ///
-    /// A single request may span multiple `block_roots`; callers must ensure all of them are within
-    /// `block_epoch`. When `ignore_cache` is true, the DA checker cache is not consulted and all
+    /// A single request may span multiple `blocks`; callers must ensure all of them are within the
+    /// same epoch. When `ignore_cache` is true, the DA checker cache is not consulted and all
     /// custody columns are fetched. This is used by range sync where blocks are historical and
     /// won't have gossip-imported columns in the cache.
     pub fn custody_lookup_request(
         &mut self,
         requester: CustodyRequester,
-        block_roots: &[Hash256],
-        block_epoch: Epoch,
+        blocks: &[(Hash256, Slot)],
         ignore_cache: bool,
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
     ) -> Result<LookupRequestResult<DataColumnSidecarList<T::EthSpec>>, RpcRequestSendError> {
@@ -968,14 +979,33 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             return Ok(LookupRequestResult::Pending("no peers"));
         }
 
+        let epoch = match blocks
+            .iter()
+            .map(|(_, slot)| slot.epoch(T::EthSpec::slots_per_epoch()))
+            .all_equal_value()
+        {
+            Ok(epoch) => epoch,
+            Err(None) => {
+                // No blocks, do not issue any request
+                return Ok(LookupRequestResult::NoRequestNeeded(
+                    "no blocks to fetch",
+                    vec![],
+                ));
+            }
+            Err(Some((epoch, other_epoch))) => {
+                return Err(RpcRequestSendError::InternalError(format!(
+                    "Custody request spans multiple epochs: {epoch} and {other_epoch}"
+                )));
+            }
+        };
+
         let custody_indexes_imported = if ignore_cache {
             Default::default()
         } else {
-            block_roots
+            blocks
                 .first()
-                .and_then(|block_root| {
-                    self.chain
-                        .cached_data_column_indexes(block_root, block_epoch)
+                .and_then(|(block_root, _)| {
+                    self.chain.cached_data_column_indexes(block_root, epoch)
                 })
                 .unwrap_or_default()
         };
@@ -984,14 +1014,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         let mut custody_indexes_to_fetch = self
             .chain
             .custody_context
-            .sampling_columns_for_epoch(block_epoch)
+            .sampling_columns_for_epoch(epoch)
             .iter()
             .copied()
             .filter(|index| !custody_indexes_imported.contains(index))
             .collect::<Vec<_>>();
         custody_indexes_to_fetch.sort_unstable();
 
-        if block_roots.is_empty() || custody_indexes_to_fetch.is_empty() {
+        if custody_indexes_to_fetch.is_empty() {
             // No indexes required, do not issue any request
             return Ok(LookupRequestResult::NoRequestNeeded(
                 "no indices to fetch",
@@ -1000,7 +1030,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         }
 
         debug!(
-            blocks = block_roots.len(),
+            blocks = blocks.len(),
             indices = ?custody_indexes_to_fetch,
             %requester,
             "Starting custody columns request"
@@ -1015,8 +1045,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         };
 
         let mut request = ActiveCustodyRequest::new(
-            block_roots.to_vec(),
-            block_epoch.start_slot(T::EthSpec::slots_per_epoch()),
+            blocks.to_vec(),
             CustodyId { requester },
             &custody_indexes_to_fetch,
             lookup_peers,
@@ -1386,6 +1415,13 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 }
             })
         });
+        // A peer may not have the envelope yet: retry elsewhere without penalty.
+        if let Some(Err(RpcResponseError::VerifyError(
+            LookupVerifyError::NotEnoughResponsesReturned { actual: 0 },
+        ))) = &resp
+        {
+            return resp;
+        }
         self.on_rpc_response_result(resp, peer_id)
     }
 
