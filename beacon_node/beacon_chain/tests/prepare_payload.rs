@@ -1383,7 +1383,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         Some(GraffitiPolicy::PreserveUserGraffiti),
     );
 
-    let (block, _post_state, _value, _payload_value, _payload_contents, _builder_url) = harness
+    let (block, _post_state, _value, _payload_value, payload_contents, _builder_url) = harness
         .chain
         .produce_block_on_state_gloas(
             state,
@@ -1400,7 +1400,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         .await
         .unwrap();
 
-    // The envelope + blobs should now be in the pending cache, keyed by the block root.
+    // The envelope, blobs and proofs should now be in the pending cache, keyed by the block root.
     let block_root = block.canonical_root();
     assert!(
         harness
@@ -1412,33 +1412,41 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         "Pending cache should contain an envelope for the produced block"
     );
 
-    // Take the blobs from the cache — this is what publish_execution_payload_envelope does.
-    let blobs = harness
+    // Take the blobs and proofs from the cache — this is what publish_execution_payload_envelope
+    // does.
+    let blobs_and_proofs = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
 
     assert!(
-        blobs.is_some(),
-        "Blobs should be cached alongside the envelope"
+        blobs_and_proofs.is_some(),
+        "Blobs and proofs should be cached alongside the envelope"
     );
 
-    let blobs = blobs.unwrap();
+    let (blobs, kzg_proofs) = blobs_and_proofs.unwrap();
     assert!(
         !blobs.is_empty(),
         "Blobs should be non-empty when min_blob_count >= 1"
     );
 
-    // Verify take_blobs is consume-once.
+    let (_, expected_proofs, _) =
+        payload_contents.expect("self-build should return the payload contents");
+    assert_eq!(
+        kzg_proofs, expected_proofs,
+        "Cached proofs should match the ones returned by block production"
+    );
+
+    // Verify take_blobs_and_proofs is consume-once.
     let second_take = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
     assert!(
         second_take.is_none(),
-        "Blobs should only be consumable once"
+        "Blobs and proofs should only be consumable once"
     );
 
     // The envelope should still be in the cache after taking blobs.
