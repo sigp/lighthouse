@@ -167,6 +167,12 @@ pub struct SlotAttestationWeight {
     /// Distinct validators counted for this slot, including any with no justified balance.
     #[serde(with = "serde_utils::quoted_u64")]
     pub voters: u64,
+    /// The justified effective balance of the equivocating validators that voted in this slot, each
+    /// counted once. Their votes add nothing to `weights`, but the spec's `is_head_weak` adds the
+    /// equivocating validators of the slot's committees to the weight of the block proposed in the
+    /// slot.
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub equivocating_weight_gwei: u64,
     pub weights: Vec<BlockAttestationWeight>,
 }
 

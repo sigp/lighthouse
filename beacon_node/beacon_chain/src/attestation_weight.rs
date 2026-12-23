@@ -19,8 +19,8 @@ use types::{ChainSpec, EthSpec, Slot};
 /// arrive up to the gossip clock disparity early).
 ///
 /// Each validator counts once per slot, with its effective balance in the justified state.
-/// Validators fork choice knows to have equivocated aren't counted, as fork choice gives their
-/// votes no weight.
+/// Validators fork choice knows to have equivocated get no block weight, as fork choice gives their
+/// votes none; their balance goes to the slot's `equivocating_weight_gwei` instead.
 pub fn attestation_weights<E: EthSpec>(
     queued_attestations: &BTreeMap<Slot, Vec<QueuedAttestation>>,
     current_slot: Slot,
@@ -37,13 +37,11 @@ pub fn attestation_weights<E: EthSpec>(
             observed_validators.clear();
             observed_validators.resize(justified_balances.effective_balances.len(), false);
             let mut voters = 0u64;
+            let mut equivocating_weight_gwei = 0u64;
             let mut weights = Vec::<BlockAttestationWeight>::new();
             for attestation in attestations {
                 let mut added_gwei = 0u64;
                 for &validator_index in &attestation.attesting_indices {
-                    if equivocating_indices.contains(&validator_index) {
-                        continue;
-                    }
                     let index = validator_index as usize;
                     if observed_validators.len() <= index {
                         observed_validators.resize(index.saturating_add(1), false);
@@ -51,14 +49,24 @@ pub fn attestation_weights<E: EthSpec>(
                     if observed_validators.replace(index, true) {
                         continue;
                     }
-                    voters = voters.saturating_add(1);
+                    let fork_choice_balance =
+                        justified_balances.effective_balances.get(index).copied();
+                    if equivocating_indices.contains(&validator_index) {
+                        // Once its slashing is in the justified state, an equivocating validator
+                        // has no fork choice balance, but it sits in committees until it exits.
+                        let balance = justified_balances
+                            .slashed_balances
+                            .get(&validator_index)
+                            .copied()
+                            .or(fork_choice_balance)
+                            .unwrap_or(0);
+                        equivocating_weight_gwei = equivocating_weight_gwei.saturating_add(balance);
+                        continue;
+                    }
                     // A validator activated after the justified epoch has no balance, as in fork
                     // choice.
-                    let balance = justified_balances
-                        .effective_balances
-                        .get(index)
-                        .copied()
-                        .unwrap_or(0);
+                    let balance = fork_choice_balance.unwrap_or(0);
+                    voters = voters.saturating_add(1);
                     added_gwei = added_gwei.saturating_add(balance);
                 }
                 if added_gwei == 0 {
@@ -80,6 +88,7 @@ pub fn attestation_weights<E: EthSpec>(
             SlotAttestationWeight {
                 slot,
                 voters,
+                equivocating_weight_gwei,
                 weights,
             }
         })
@@ -167,6 +176,7 @@ mod tests {
             [SlotAttestationWeight {
                 slot: Slot::new(1),
                 voters: 4,
+                equivocating_weight_gwei: 0,
                 weights: vec![
                     BlockAttestationWeight {
                         block_root: Hash256::from_low_u64_be(1),
@@ -220,6 +230,49 @@ mod tests {
         assert_eq!(slot.voters, 2);
         assert_eq!(slot.weights[0].weight_gwei, GWEI_32_ETH);
         assert_eq!(slot.weights[1].weight_gwei, GWEI_32_ETH);
+        // validator 2 voted for both blocks but counts once
+        assert_eq!(slot.equivocating_weight_gwei, GWEI_32_ETH);
+    }
+
+    #[test]
+    fn equivocating_weight_is_per_slot() {
+        // index 100 is beyond the justified balances, so it adds nothing
+        let queue = queue([
+            queued(1, 1, false, &[1, 2, 100]),
+            queued(1, 2, false, &[3]),
+            queued(2, 2, false, &[1, 3]),
+        ]);
+        let slots = weights_with(&queue, 1, &[2, 3, 100], &E::default_spec()).slots;
+        assert_eq!(slots[0].voters, 1);
+        assert_eq!(slots[0].equivocating_weight_gwei, 2 * GWEI_32_ETH);
+        assert_eq!(slots[0].weights.len(), 1);
+        assert_eq!(slots[0].weights[0].weight_gwei, GWEI_32_ETH);
+        assert_eq!(slots[1].voters, 1);
+        assert_eq!(slots[1].equivocating_weight_gwei, GWEI_32_ETH);
+
+        let slot = &weights(&queue, 1).slots[0];
+        assert_eq!(slot.equivocating_weight_gwei, 0);
+    }
+
+    #[test]
+    fn equivocating_weight_counts_slashed_balance() {
+        // validator 2's slashing is in the justified state: no fork choice balance, but still
+        // active
+        let mut balances = balances();
+        balances.effective_balances[2] = 0;
+        balances.total_effective_balance -= GWEI_32_ETH;
+        balances.slashed_balances.insert(2, GWEI_32_ETH);
+        let queue = queue([queued(1, 1, false, &[1, 2])]);
+        let slot = &attestation_weights::<E>(
+            &queue,
+            Slot::new(1),
+            &balances,
+            &[2].into_iter().collect(),
+            &E::default_spec(),
+        )
+        .slots[0];
+        assert_eq!(slot.equivocating_weight_gwei, GWEI_32_ETH);
+        assert_eq!(slot.weights[0].weight_gwei, GWEI_32_ETH);
     }
 
     #[test]

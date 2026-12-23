@@ -9739,6 +9739,7 @@ impl ApiTester {
             .find(|s| s.slot == slot)
             .expect("slot of the posted attestations");
         assert_eq!(slot_weights.voters, attestations.len() as u64);
+        assert_eq!(slot_weights.equivocating_weight_gwei, 0);
         assert_eq!(slot_weights.weights.len(), 1);
         assert_eq!(
             slot_weights.weights[0].block_root,
