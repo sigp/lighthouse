@@ -1,16 +1,22 @@
 //! Lighthouse bindings for [leanXMSS](https://github.com/ethereum/lean-xmss).
 //!
+//! Each leaf of an XMSS key is a one-time signing key. The caller must durably reserve
+//! the leaf before signing and never use it for another message, even after a restart.
+//! This crate does not track used leaves.
+//!
 //! For SSZ and tree hashing, public keys and signatures are fixed byte vectors of 40
 //! and 2264 bytes respectively. A signature carries its own big-endian leaf index.
 
 pub use lean_xmss::LeafIndex;
-use lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
+use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature};
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use ssz_derive::{Decode, Encode};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 use tree_hash::{Hash256, PackedEncoding, TreeHash, TreeHashType};
+use zeroize::Zeroizing;
 
 /// Length of a serialized public key (public parameter followed by Merkle root).
 pub const XMSS_PUBLIC_KEY_BYTES_LEN: usize = lean_xmss::PUB_KEY_SIZE;
@@ -27,6 +33,16 @@ pub enum Error {
     InvalidByteLength { len: usize, expected: usize },
     #[error("invalid hex string: {0}")]
     InvalidHex(String),
+    #[error("signing failed")]
+    SigningFailed,
+    #[error("a key needs at least one leaf")]
+    EmptyLeafRange,
+    #[error("leaf {leaf_index} is outside the leaves {first}..={last} of the key")]
+    LeafOutOfRange {
+        leaf_index: LeafIndex,
+        first: LeafIndex,
+        last: LeafIndex,
+    },
 }
 
 fn decode_hex<const N: usize>(string: &str) -> Result<[u8; N], Error> {
@@ -159,6 +175,71 @@ impl XmssSignature {
     /// The leaf index claimed by this signature.
     pub fn leaf_index(&self) -> LeafIndex {
         LeanXmssSignature::from_bytes(&self.0).leaf_index()
+    }
+}
+
+/// A seed expanded for signing. Deliberately neither `Clone` nor serializable.
+pub struct XmssSecretKey(LeanXmssExpandedSecretKey);
+
+impl XmssSecretKey {
+    /// Builds the key for the inclusive range of leaves. The range affects the public key.
+    /// Use `0..=LeafIndex::MAX` for a full key and smaller ranges for testing.
+    ///
+    /// This hashes every one-time key in the range and can take hours for a full key.
+    /// Run it off the async executor.
+    pub fn from_seed_pruned(
+        seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
+        leaf_indices: RangeInclusive<LeafIndex>,
+    ) -> Result<Self, Error> {
+        LeanXmssExpandedSecretKey::pruned(seed, leaf_indices)
+            .map(Self)
+            .ok_or(Error::EmptyLeafRange)
+    }
+
+    /// As [`Self::from_seed_pruned`], from a slice.
+    pub fn from_seed_bytes_pruned(
+        seed: &[u8],
+        leaf_indices: RangeInclusive<LeafIndex>,
+    ) -> Result<Self, Error> {
+        let seed = Zeroizing::new(fixed_bytes::<XMSS_SECRET_KEY_BYTES_LEN>(seed)?);
+        Self::from_seed_pruned(&seed, leaf_indices)
+    }
+
+    pub fn public_key(&self) -> XmssPublicKey {
+        XmssPublicKey(self.0.public_key().to_bytes())
+    }
+
+    pub fn leaf_indices(&self) -> RangeInclusive<LeafIndex> {
+        self.0.leaf_indices()
+    }
+
+    /// Signs deterministically. Never sign two different messages at the same leaf.
+    pub fn sign(
+        &self,
+        message: &[u8; XMSS_MESSAGE_BYTES_LEN],
+        leaf_index: LeafIndex,
+    ) -> Result<XmssSignature, Error> {
+        let leaves = self.leaf_indices();
+        if !leaves.contains(&leaf_index) {
+            return Err(Error::LeafOutOfRange {
+                leaf_index,
+                first: *leaves.start(),
+                last: *leaves.end(),
+            });
+        }
+        // The upstream signer can panic if it exhausts all randomizer trials.
+        std::panic::catch_unwind(|| lean_xmss::sign(&self.0, message, leaf_index))
+            .map(|signature| XmssSignature(signature.to_bytes()))
+            .map_err(|_| Error::SigningFailed)
+    }
+}
+
+impl fmt::Debug for XmssSecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XmssSecretKey")
+            .field("public_key", &self.public_key())
+            .field("leaf_indices", &self.leaf_indices())
+            .finish_non_exhaustive()
     }
 }
 

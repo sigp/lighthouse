@@ -288,6 +288,13 @@ zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14"
 
+# Keep key generation and signing practical in debug builds and tests.
+[profile.dev.package.keccak256]
+opt-level = 3
+
+[profile.dev.package.lean_xmss]
+opt-level = 3
+
 [profile.maxperf]
 inherits = "release"
 lto = "fat"

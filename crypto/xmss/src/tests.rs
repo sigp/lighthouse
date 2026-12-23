@@ -2,6 +2,24 @@ use super::*;
 use ethereum_hashing::hash32_concat;
 use ssz::{Decode, DecodeError, Encode};
 
+/// The leaves of the pyspec's test keys (`TEST_KEY_FIRST_LEAF`, `TEST_KEY_LEAVES`).
+const FIRST_LEAF: LeafIndex = (1 << 15) - (1 << 9);
+const LAST_LEAF: LeafIndex = FIRST_LEAF + (1 << 10) - 1;
+const LEAVES: RangeInclusive<LeafIndex> = FIRST_LEAF..=LAST_LEAF;
+const LEAF: LeafIndex = FIRST_LEAF + 7;
+
+fn seed(byte: u8) -> [u8; XMSS_SECRET_KEY_BYTES_LEN] {
+    [byte; XMSS_SECRET_KEY_BYTES_LEN]
+}
+
+fn message(byte: u8) -> [u8; XMSS_MESSAGE_BYTES_LEN] {
+    [byte; XMSS_MESSAGE_BYTES_LEN]
+}
+
+fn secret_key(seed_byte: u8) -> XmssSecretKey {
+    XmssSecretKey::from_seed_pruned(&seed(seed_byte), LEAVES).unwrap()
+}
+
 /// Merkleizes `bytes` as an SSZ byte vector without using `tree_hash`: split into 32-byte
 /// chunks (the last zero-padded), pad the chunk list with zero chunks to a power of two,
 /// then hash pairwise up to the root.
@@ -38,6 +56,65 @@ fn sizes_match_the_spec() {
     assert_eq!(XMSS_SIGNATURE_BYTES_LEN.div_ceil(32), 71);
 }
 
+#[test]
+fn sign_and_verify() {
+    let secret_key = secret_key(1);
+    let public_key = secret_key.public_key();
+    assert_eq!(secret_key.leaf_indices(), LEAVES);
+
+    for leaf in [FIRST_LEAF, LEAF, LAST_LEAF] {
+        let signature = secret_key.sign(&message(2), leaf).unwrap();
+        assert_eq!(signature.leaf_index(), leaf);
+        assert!(verify(&public_key, &message(2), &signature));
+        // Deterministic.
+        assert_eq!(secret_key.sign(&message(2), leaf).unwrap(), signature);
+    }
+}
+
+#[test]
+fn signing_outside_the_leaves_of_the_key_is_an_error() {
+    let secret_key = secret_key(1);
+    for leaf_index in [0, FIRST_LEAF - 1, LAST_LEAF + 1, LeafIndex::MAX] {
+        assert_eq!(
+            secret_key.sign(&message(2), leaf_index).unwrap_err(),
+            Error::LeafOutOfRange {
+                leaf_index,
+                first: FIRST_LEAF,
+                last: LAST_LEAF
+            }
+        );
+    }
+}
+
+#[test]
+fn a_key_needs_a_leaf() {
+    #[allow(clippy::reversed_empty_ranges)]
+    let empty = 5..=4;
+    assert_eq!(
+        XmssSecretKey::from_seed_pruned(&seed(1), empty).unwrap_err(),
+        Error::EmptyLeafRange
+    );
+    let single = XmssSecretKey::from_seed_pruned(&seed(1), 5..=5).unwrap();
+    let signature = single.sign(&message(2), 5).unwrap();
+    assert!(verify(&single.public_key(), &message(2), &signature));
+    assert!(single.sign(&message(2), 4).is_err());
+    assert!(single.sign(&message(2), 6).is_err());
+}
+
+#[test]
+fn the_public_key_depends_on_the_leaves() {
+    let public_key = secret_key(1).public_key();
+    for leaf_indices in [
+        FIRST_LEAF..=LAST_LEAF - 1,
+        FIRST_LEAF + 1..=LAST_LEAF,
+        0..=LAST_LEAF - FIRST_LEAF,
+    ] {
+        let other = XmssSecretKey::from_seed_pruned(&seed(1), leaf_indices).unwrap();
+        assert_ne!(other.public_key(), public_key);
+    }
+    assert_eq!(secret_key(1).public_key(), public_key);
+}
+
 /// Fixture from leanVM bindings-v0.25.0, crates/lean_xmss/tests/lean_xmss/known_answer.hex.
 /// The message follows known_seed_and_message in crates/lean_xmss/src/scheme.rs.
 #[test]
@@ -65,6 +142,62 @@ fn verifies_the_lean_xmss_known_answer() {
     // A signature one byte short is not a signature.
     let truncated = &signature.as_bytes()[..XMSS_SIGNATURE_BYTES_LEN - 1];
     assert!(XmssSignature::from_bytes(truncated).is_err());
+}
+
+#[test]
+fn verify_binds_key_leaf_and_message() {
+    let secret_key = secret_key(1);
+    let public_key = secret_key.public_key();
+    let signature = secret_key.sign(&message(2), LEAF).unwrap();
+
+    // Another message.
+    assert!(!verify(&public_key, &message(3), &signature));
+    // Another key.
+    let other_key = XmssSecretKey::from_seed_pruned(&seed(9), LEAVES)
+        .unwrap()
+        .public_key();
+    assert_ne!(other_key, public_key);
+    assert!(!verify(&other_key, &message(2), &signature));
+    // The same seed over other leaves.
+    let other_leaves = XmssSecretKey::from_seed_pruned(&seed(1), FIRST_LEAF..=LAST_LEAF - 1)
+        .unwrap()
+        .public_key();
+    assert!(!verify(&other_leaves, &message(2), &signature));
+    // The leaf rewritten to another one: the signature no longer verifies.
+    let mut bytes = signature.to_bytes();
+    bytes[..4].copy_from_slice(&(LEAF + 1).to_be_bytes());
+    let relabelled = XmssSignature::from(bytes);
+    assert_eq!(relabelled.leaf_index(), LEAF + 1);
+    assert!(!verify(&public_key, &message(2), &relabelled));
+    // The signature of another leaf.
+    let other_leaf = secret_key.sign(&message(2), LEAF + 1).unwrap();
+    assert_ne!(other_leaf, signature);
+    // A flipped bit at the end of the signature.
+    let mut bytes = signature.to_bytes();
+    bytes[XMSS_SIGNATURE_BYTES_LEN - 1] ^= 1;
+    assert_ne!(XmssSignature::from(bytes), signature);
+    assert!(!verify(
+        &public_key,
+        &message(2),
+        &XmssSignature::from(bytes)
+    ));
+}
+
+#[test]
+fn secret_key_from_seed_bytes() {
+    assert_eq!(
+        XmssSecretKey::from_seed_bytes_pruned(&[0; 31], LEAVES).unwrap_err(),
+        Error::InvalidByteLength {
+            len: 31,
+            expected: 32
+        }
+    );
+    let from_slice = XmssSecretKey::from_seed_bytes_pruned(&seed(6), LEAVES).unwrap();
+    assert_eq!(from_slice.public_key(), secret_key(6).public_key());
+    // `Debug` shows the public key and nothing of the seed.
+    let debug = format!("{from_slice:?}");
+    assert!(debug.contains(&from_slice.public_key().to_string()));
+    assert!(!debug.contains(&hex::encode(seed(6))));
 }
 
 #[test]

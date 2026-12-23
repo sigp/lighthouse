@@ -15,6 +15,7 @@ lean_xmss = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tree_hash = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 ethereum_hashing = { workspace = true }
