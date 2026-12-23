@@ -48,8 +48,9 @@ defaults to `0`. CLI builders use the URL hostname as `auth_data` with no pinned
 
   `prefer_builder_proposals` sets the boost factor to the maximum value. A `builder_boost_factor` on
   a global builder entry is a global value: levels 1 and 2 override it.
-- **Persistence:** CLI values are never written to `builder_definitions.yml` (even on keymanager
-  updates).
+- **Persistence:** Lighthouse does not write CLI values to `builder_definitions.yml`. `GET` returns
+  the resolved configuration, so a `POST` of that body stores the CLI and
+  `validator_definitions.yml` values as per-validator settings.
 - **Scope:** Applies from Gloas without `--builder-proposals` (pre-Gloas behavior is unchanged). Use
   `builder_definitions.yml` or the keymanager API for custom `auth_data`, pinned `builder_pubkeys`,
   or per-builder overrides.
