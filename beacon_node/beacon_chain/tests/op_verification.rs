@@ -548,7 +548,6 @@ fn slashing_harness(
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec)
         .chain_config(ChainConfig {
-            allow_attester_slashings,
             verify_envelope_payload_hash_on_cl: false,
             ..Default::default()
         })
@@ -647,7 +646,7 @@ async fn eip_8560_block_import_gossip_and_production() {
     let store = enforcing.chain.store.clone();
     let clock = enforcing.chain.slot_clock.clone();
     let config = ChainConfig {
-        allow_attester_slashings: true,
+        attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
         ..enforcing.chain.config.clone()
     };
     drop(enforcing);

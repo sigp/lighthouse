@@ -2525,18 +2525,9 @@ fn attester_slashings_default() {
     CommandLineTest::new()
         .run_with_zero_port()
         .with_config_and_spec::<MainnetEthSpec, _>(|config, spec| {
-            assert!(!config.chain.allow_attester_slashings);
             assert_eq!(config.chain.attester_slashings_disabled_epoch, None);
             assert_eq!(spec.attester_slashings_disabled_epoch, Epoch::new(501248));
         });
-}
-
-#[test]
-fn allow_attester_slashings_flag() {
-    CommandLineTest::new()
-        .flag("allow-attester-slashings", None)
-        .run_with_zero_port()
-        .with_config(|config| assert!(config.chain.allow_attester_slashings));
 }
 
 #[test]
@@ -2548,6 +2539,22 @@ fn attester_slashings_disabled_epoch_flag() {
             assert_eq!(
                 config.chain.attester_slashings_disabled_epoch,
                 Some(Epoch::new(1234))
+            )
+        });
+}
+
+#[test]
+fn attester_slashings_disabled_epoch_flag_opt_out() {
+    CommandLineTest::new()
+        .flag(
+            "attester-slashings-disabled-epoch",
+            Some("18446744073709551615"),
+        )
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.attester_slashings_disabled_epoch,
+                Some(Epoch::max_value())
             )
         });
 }

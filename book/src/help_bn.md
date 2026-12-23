@@ -10,7 +10,8 @@ Usage: lighthouse beacon_node [OPTIONS]
 Options:
       --attester-slashings-disabled-epoch <EPOCH>
           Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config.
-          Attester slashings are disabled from this epoch (EIP-8560).
+          Attester slashings are disabled from this epoch (EIP-8560). Set it to
+          18446744073709551615 to allow attester slashings.
       --auto-compact-db <auto-compact-db>
           Enable or disable automatic compaction of the database on
           finalization. [default: true]
@@ -462,9 +463,6 @@ Options:
           Print version
 
 Flags:
-      --allow-attester-slashings
-          Allow attester slashings during the EIP-8560 suspension (Gloas until
-          Izar).
       --allow-insecure-genesis-sync
           Enable syncing from genesis, which is generally insecure and
           incompatible with data availability checks. Checkpoint syncing is the

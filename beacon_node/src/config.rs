@@ -663,7 +663,6 @@ pub fn get_config<E: EthSpec>(
 
     client_config.chain.max_network_size = spec.max_payload_size as usize;
 
-    client_config.chain.allow_attester_slashings = cli_args.get_flag("allow-attester-slashings");
     client_config.chain.attester_slashings_disabled_epoch =
         clap_utils::parse_optional::<u64>(cli_args, "attester-slashings-disabled-epoch")?
             .map(Epoch::new);

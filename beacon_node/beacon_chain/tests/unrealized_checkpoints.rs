@@ -176,7 +176,7 @@ where
             .spec(Arc::new(spec))
             // This regression fixture uses a single block to slash more than a third of the stake.
             .chain_config(beacon_chain::ChainConfig {
-                allow_attester_slashings: true,
+                attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
                 verify_envelope_payload_hash_on_cl: false,
                 ..Default::default()
             })

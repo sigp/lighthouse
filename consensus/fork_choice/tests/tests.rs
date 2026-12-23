@@ -62,7 +62,7 @@ impl ForkChoiceTest {
 
     fn with_attester_slashings() -> Self {
         Self::new_with_chain_config(ChainConfig {
-            allow_attester_slashings: true,
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
             ..ChainConfig::default()
         })
     }

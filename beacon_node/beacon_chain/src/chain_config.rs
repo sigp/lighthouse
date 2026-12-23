@@ -120,9 +120,6 @@ pub struct ChainConfig {
     /// Whether the Fast Confirmation Rule (FCR), which feeds `confirmed_root` into the
     /// EL's `safe_block_hash` for faster block confirmation, is enabled.
     pub fast_confirmation: FastConfirmationMode,
-    /// Opt out of EIP-8560 and allow attester slashings during the suspension.
-    #[serde(default)]
-    pub allow_attester_slashings: bool,
     /// Overrides `ChainSpec::attester_slashings_disabled_epoch` (EIP-8560).
     #[serde(default)]
     pub attester_slashings_disabled_epoch: Option<Epoch>,
@@ -156,11 +153,10 @@ impl FastConfirmationMode {
 
 impl ChainConfig {
     pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
-        !self.allow_attester_slashings
-            && epoch
-                >= self
-                    .attester_slashings_disabled_epoch
-                    .unwrap_or(spec.attester_slashings_disabled_epoch)
+        epoch
+            >= self
+                .attester_slashings_disabled_epoch
+                .unwrap_or(spec.attester_slashings_disabled_epoch)
     }
 }
 
@@ -206,7 +202,6 @@ impl Default for ChainConfig {
             enable_partial_columns: true,
             node_custody_type: NodeCustodyType::Fullnode,
             fast_confirmation: FastConfirmationMode::Disabled,
-            allow_attester_slashings: false,
             attester_slashings_disabled_epoch: None,
             disable_proposer_reorg: false,
             verify_envelope_payload_hash_on_cl: true,
@@ -242,7 +237,7 @@ mod attester_slashings_tests {
         assert!(early.attester_slashings_disabled(Epoch::new(2), &spec));
 
         let allow = ChainConfig {
-            allow_attester_slashings: true,
+            attester_slashings_disabled_epoch: Some(Epoch::max_value()),
             ..ChainConfig::default()
         };
         assert!(!allow.attester_slashings_disabled(Epoch::new(10), &spec));

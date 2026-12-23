@@ -772,7 +772,7 @@ async fn get_invalid_sigs_harness(
         VALIDATOR_COUNT,
         NodeCustodyType::Fullnode,
         ChainConfig {
-            allow_attester_slashings: true,
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
             ..ChainConfig::default()
         },
     );
