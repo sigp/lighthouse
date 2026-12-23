@@ -537,9 +537,13 @@ fn get_fork_harness(fork_name: ForkName) -> BeaconChainHarness<EphemeralHarnessT
 }
 
 fn slashing_harness(
-    spec: ChainSpec,
+    mut spec: ChainSpec,
     allow_attester_slashings: bool,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+    // The enforcing tests start EIP-8560 at Gloas.
+    if !allow_attester_slashings && let Some(gloas) = spec.gloas_fork_epoch {
+        spec.attester_slashings_disabled_epoch = gloas;
+    }
     let spec = Arc::new(spec);
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec)

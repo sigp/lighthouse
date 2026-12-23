@@ -284,6 +284,12 @@ pub struct ChainSpec {
     pub heze_fork_epoch: Option<Epoch>,
 
     /*
+     * EIP-8560
+     */
+    /// The first epoch at which attester slashings are disabled. `u64::MAX` means never.
+    pub attester_slashings_disabled_epoch: Epoch,
+
+    /*
      * Networking
      */
     pub boot_nodes: Vec<String>,
@@ -1398,6 +1404,7 @@ impl ChainSpec {
                 .expect("terminal_total_difficulty is a valid integer"),
             terminal_block_hash: ExecutionBlockHash::zero(),
             terminal_block_hash_activation_epoch: Epoch::new(u64::MAX),
+            attester_slashings_disabled_epoch: Epoch::new(u64::MAX),
 
             /*
              * Capella hard fork params
@@ -1855,6 +1862,7 @@ impl ChainSpec {
                 .expect("terminal_total_difficulty is a valid integer"),
             terminal_block_hash: ExecutionBlockHash::zero(),
             terminal_block_hash_activation_epoch: Epoch::new(u64::MAX),
+            attester_slashings_disabled_epoch: Epoch::new(u64::MAX),
 
             /*
              * Capella hard fork params
@@ -2195,6 +2203,9 @@ pub struct Config {
     pub terminal_block_hash: ExecutionBlockHash,
     #[serde(default = "default_terminal_block_hash_activation_epoch")]
     pub terminal_block_hash_activation_epoch: Epoch,
+    #[serde(default = "default_attester_slashings_disabled_epoch")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attester_slashings_disabled_epoch: Epoch,
 
     #[serde(with = "serde_utils::quoted_u64")]
     min_genesis_active_validator_count: u64,
@@ -2532,6 +2543,10 @@ fn default_terminal_block_hash() -> ExecutionBlockHash {
 }
 
 fn default_terminal_block_hash_activation_epoch() -> Epoch {
+    Epoch::new(u64::MAX)
+}
+
+fn default_attester_slashings_disabled_epoch() -> Epoch {
     Epoch::new(u64::MAX)
 }
 
@@ -2898,6 +2913,7 @@ impl Config {
             terminal_total_difficulty: spec.terminal_total_difficulty,
             terminal_block_hash: spec.terminal_block_hash,
             terminal_block_hash_activation_epoch: spec.terminal_block_hash_activation_epoch,
+            attester_slashings_disabled_epoch: spec.attester_slashings_disabled_epoch,
 
             min_genesis_active_validator_count: spec.min_genesis_active_validator_count,
             min_genesis_time: spec.min_genesis_time,
@@ -3053,6 +3069,7 @@ impl Config {
             terminal_total_difficulty,
             terminal_block_hash,
             terminal_block_hash_activation_epoch,
+            attester_slashings_disabled_epoch,
             min_genesis_active_validator_count,
             min_genesis_time,
             genesis_fork_version,
@@ -3243,6 +3260,7 @@ impl Config {
             terminal_total_difficulty,
             terminal_block_hash,
             terminal_block_hash_activation_epoch,
+            attester_slashings_disabled_epoch,
             max_payload_size,
             min_epochs_for_block_requests,
             ttfb_timeout,
@@ -4163,6 +4181,7 @@ mod yaml_tests {
         check_default!(terminal_total_difficulty);
         check_default!(terminal_block_hash);
         check_default!(terminal_block_hash_activation_epoch);
+        check_default!(attester_slashings_disabled_epoch);
         check_default!(bellatrix_fork_version);
         check_default!(max_payload_size);
         check_default!(min_epochs_for_block_requests);

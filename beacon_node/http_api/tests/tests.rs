@@ -11196,8 +11196,9 @@ async fn beacon_pools_post_attester_slashings_invalid_v1() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gloas_api_refuses_attester_slashing_without_broadcast() {
-    let mut tester =
-        ApiTester::new_from_genesis(ForkName::Gloas.make_genesis_spec(E::default_spec())).await;
+    let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    spec.attester_slashings_disabled_epoch = Epoch::new(0);
+    let mut tester = ApiTester::new_from_genesis(spec).await;
     let slashing = tester.harness.make_attester_slashing(vec![0]);
     let error = tester
         .client

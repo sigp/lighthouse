@@ -155,10 +155,36 @@ impl ChainConfig {
     pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
         // EIP-8560 ends at Izar. Heze is the last supported fork before Izar.
         !self.allow_attester_slashings
-            && matches!(
-                spec.fork_name_at_epoch(epoch),
-                ForkName::Gloas | ForkName::Heze
-            )
+            && epoch >= spec.attester_slashings_disabled_epoch
+            && spec.fork_name_at_epoch(epoch) <= ForkName::Heze
+    }
+}
+
+#[cfg(test)]
+mod attester_slashings_tests {
+    use super::*;
+    use types::{EthSpec, MainnetEthSpec};
+
+    #[test]
+    fn disabled_from_configured_epoch() {
+        let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
+        spec.gloas_fork_epoch = Some(Epoch::new(10));
+        let config = ChainConfig::default();
+
+        // The default epoch is never, also after Gloas.
+        assert!(!config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The configured epoch does not have to be a fork epoch.
+        spec.attester_slashings_disabled_epoch = Epoch::new(5);
+        assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        let allow = ChainConfig {
+            allow_attester_slashings: true,
+            ..ChainConfig::default()
+        };
+        assert!(!allow.attester_slashings_disabled(Epoch::new(10), &spec));
     }
 }
 
