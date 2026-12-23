@@ -716,6 +716,58 @@ async fn eip_8560_rejected_gossip_block_does_not_mark_proposer_seen() {
 }
 
 #[tokio::test]
+async fn eip_8560_activation_before_gloas() {
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(Epoch::new(2));
+    let unrestricted = slashing_harness(spec.clone(), Epoch::max_value());
+    let enforcing = slashing_harness(spec, Epoch::new(0));
+
+    assert!(matches!(
+        enforcing
+            .chain
+            .verify_attester_slashing_for_gossip(enforcing.make_attester_slashing(vec![0])),
+        Err(BeaconChainError::AttesterSlashingsDisabled)
+    ));
+
+    // A Fulu block with an attester slashing is invalid.
+    unrestricted.add_attester_slashing(vec![0]).unwrap();
+    let (contents, _, _) = unrestricted
+        .make_block_with_envelope(
+            unrestricted.get_current_state(),
+            unrestricted.get_current_slot(),
+        )
+        .await;
+    assert_eq!(contents.0.fork_name_unchecked(), ForkName::Fulu);
+    assert_eq!(contents.0.message().body().attester_slashings_len(), 1);
+    assert!(matches!(
+        enforcing
+            .chain
+            .verify_block_for_gossip(contents.0.clone())
+            .await
+            .unwrap_err()
+            .into_block_error(),
+        BlockError::AttesterSlashingsDisabled
+    ));
+    assert!(matches!(
+        enforcing.process_block_result(contents).await,
+        Err(BlockError::AttesterSlashingsDisabled)
+    ));
+    assert!(equivocating_indices(&enforcing).is_empty());
+
+    // Fulu block production leaves out attester slashings.
+    let retained = enforcing
+        .make_attester_slashing(vec![0])
+        .validate(&enforcing.get_current_state(), &enforcing.spec)
+        .unwrap();
+    enforcing.chain.op_pool.insert_attester_slashing(retained);
+    let ((block, _), _, _) = enforcing
+        .make_block_with_envelope(enforcing.get_current_state(), enforcing.get_current_slot())
+        .await;
+    assert_eq!(block.fork_name_unchecked(), ForkName::Fulu);
+    assert_eq!(block.message().body().attester_slashings_len(), 0);
+}
+
+#[tokio::test]
 async fn eip_8560_uses_store_epoch_for_gossip_and_block_epoch_for_import() {
     let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
     spec.gloas_fork_epoch = Some(Epoch::new(1));
