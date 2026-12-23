@@ -2333,6 +2333,85 @@ async fn payload_present_ptc_vote_triggers_envelope_lookup() {
     assert!(requested, "PTC vote should trigger an envelope lookup");
 }
 
+/// Ensure that a payload envelope arriving before its block is queued without a gossipsub
+/// validation result, and is propagated once the block is imported. Gossipsub drops a message
+/// that it is told to ignore, so an early `Ignore` would keep the envelope from being forwarded.
+#[tokio::test]
+async fn gossip_payload_envelope_to_unknown_block_propagated_after_block() {
+    // Only test when the Gloas fork is scheduled
+    if test_spec::<E>().gloas_fork_epoch.is_none() {
+        return;
+    }
+
+    let mut rig = TestRig::new(SMALL_CHAIN).await;
+    let block_root = rig.next_block.canonical_root();
+
+    // Send the envelope but not the block, and check that it was queued.
+    rig.enqueue_gossip_envelope();
+    rig.assert_event_journal_completes(&[WorkType::GossipExecutionPayload])
+        .await;
+    assert!(
+        rig.chain
+            .pending_payload_cache
+            .get_executed_payload_envelope(&block_root)
+            .is_none(),
+        "The envelope should not have been processed without its block."
+    );
+
+    // The gossipsub validation result should be withheld while the envelope is queued for
+    // re-processing.
+    assert!(
+        rig.receive_network_messages_with_timeout(Duration::from_millis(100), None)
+            .await
+            .is_none(),
+        "no validation result should be sent while the envelope is queued"
+    );
+
+    // Send the block and ensure that the envelope is received back and processed.
+    rig.enqueue_gossip_block();
+    rig.assert_event_journal_contains_ordered(&[
+        WorkType::GossipBlock,
+        WorkType::DelayedImportEnvelope,
+    ])
+    .await;
+    assert!(
+        rig.chain
+            .pending_payload_cache
+            .get_executed_payload_envelope(&block_root)
+            .is_some(),
+        "The envelope should have been re-processed into the data availability checker."
+    );
+
+    // Both the block and the re-processed envelope should have been propagated with an `Accept`
+    // validation result, and nothing should have been ignored.
+    let messages = rig
+        .receive_network_messages_with_timeout(Duration::from_millis(100), None)
+        .await
+        .expect("should receive validation results after block import");
+    let count = |acceptance: fn(&MessageAcceptance) -> bool| {
+        messages
+            .iter()
+            .filter(|msg| {
+                matches!(
+                    msg,
+                    NetworkMessage::ValidationResult { validation_result, .. }
+                        if acceptance(validation_result)
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        count(|result| matches!(result, MessageAcceptance::Accept)),
+        2,
+        "the block and the re-processed envelope should be propagated"
+    );
+    assert_eq!(
+        count(|result| !matches!(result, MessageAcceptance::Accept)),
+        0,
+        "the re-processed envelope should not be ignored"
+    );
+}
+
 /// Ensure that a payload envelope arriving before its slot (e.g. due to clock drift) is re-queued
 /// and re-processed once the slot arrives.
 #[tokio::test]
