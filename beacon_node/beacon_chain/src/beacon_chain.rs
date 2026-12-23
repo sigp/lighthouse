@@ -2995,15 +2995,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.op_pool.insert_proposer_slashing(proposer_slashing)
     }
 
-    fn store_disables_attester_slashings(&self, fork_choice: &BeaconForkChoice<T>) -> bool {
-        let store_epoch = fork_choice
-            .fc_store()
-            .get_current_slot()
-            .epoch(T::EthSpec::slots_per_epoch());
-        self.config
-            .attester_slashings_disabled(store_epoch, &self.spec)
-    }
-
     /// Verify an attester slashing before allowing it to propagate on the gossip network.
     pub fn verify_attester_slashing_for_gossip(
         &self,
@@ -3041,7 +3032,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         {
             // The slasher also calls this directly, and the store can tick after gossip validation.
             let mut fork_choice = self.canonical_head.fork_choice_write_lock();
-            if self.store_disables_attester_slashings(&fork_choice) {
+            let store_epoch = fork_choice
+                .fc_store()
+                .get_current_slot()
+                .epoch(T::EthSpec::slots_per_epoch());
+            if self
+                .config
+                .attester_slashings_disabled(store_epoch, &self.spec)
+            {
                 return;
             }
             fork_choice.on_attester_slashing(attester_slashing.as_inner().to_ref());
