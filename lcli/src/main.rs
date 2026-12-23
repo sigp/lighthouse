@@ -700,34 +700,27 @@ fn run<E: EthSpec>(env_builder: EnvironmentBuilder<E>, matches: &ArgMatches) -> 
         eprintln!("Failed to initialize logger: {e}");
     }
 
-    // Determine testnet-dir path or network name depending on CLI flags.
-    let (testnet_dir, network_name) =
-        if let Some(testnet_dir) = parse_optional::<PathBuf>(matches, "testnet-dir")? {
-            (Some(testnet_dir), None)
-        } else {
-            let network_name = parse_optional(matches, "network")?
-                .or_else(|| default_hardcoded_network().map(ToString::to_string))
-                .ok_or_else(|| {
-                    "This lcli binary was compiled for the minimal preset, which has no default \
-                     hardcoded network. Please specify --network or --testnet-dir."
-                        .to_string()
-                })?;
-            (None, Some(network_name))
-        };
-
+    // Loads the network chosen by the CLI flags.
+    // The minimal preset has no default network, so it fails if neither flag is given.
     let get_network_config = || {
-        let network_config = if let Some(testnet_dir) = &testnet_dir {
-            Eth2NetworkConfig::load(testnet_dir.clone()).map_err(|e| {
-                format!(
-                    "Unable to open testnet dir at {}: {}",
-                    testnet_dir.display(),
-                    e
-                )
-            })?
-        } else {
-            let network_name = network_name.ok_or("no network name or testnet-dir provided")?;
-            Eth2NetworkConfig::constant(&network_name)?.ok_or("invalid network name")?
-        };
+        let network_config =
+            if let Some(testnet_dir) = parse_optional::<PathBuf>(matches, "testnet-dir")? {
+                Eth2NetworkConfig::load(testnet_dir.clone()).map_err(|e| {
+                    format!(
+                        "Unable to open testnet dir at {}: {}",
+                        testnet_dir.display(),
+                        e
+                    )
+                })?
+            } else {
+                let network_name = parse_optional(matches, "network")?
+                    .or_else(|| default_hardcoded_network().map(ToString::to_string))
+                    .ok_or(
+                        "This lcli binary was compiled for the minimal preset, which has no \
+                         default hardcoded network. Please specify --network or --testnet-dir.",
+                    )?;
+                Eth2NetworkConfig::constant(&network_name)?.ok_or("invalid network name")?
+            };
         check_network_preset(&network_config)?;
         Ok::<_, String>(network_config)
     };

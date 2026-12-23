@@ -4,6 +4,16 @@
 //! When a simulation runs, there are checks made to ensure that all components are operating
 //! as expected. If any of these checks fail, the simulation will exit immediately.
 //!
+//! ## Running a simulation
+//!
+//! Build the simulator for the minimal preset, as CI does:
+//!
+//! ```text
+//! cargo run --release --features spec-minimal --bin simulator basic-sim
+//! ```
+//!
+//! Without `spec-minimal` it runs on the mainnet preset, where each epoch takes 8 times as long.
+//!
 //! ## Future works
 //!
 //! Presently all the beacon nodes and validator clients all log to stdout. Additionally, the

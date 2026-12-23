@@ -193,6 +193,7 @@ test-spec-minimal:
 		-p beacon_node_fallback \
 		-p beacon_processor \
 		-p builder_client \
+		-p clap_utils \
 		-p deposit_contract \
 		-p doppelganger_service \
 		-p environment \

@@ -218,3 +218,37 @@ pub fn get_color_style() -> Styles {
 pub fn parse_flag(matches: &ArgMatches, name: &str) -> bool {
     *matches.get_one::<bool>(name).unwrap_or(&false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hardcoded_network(name: &str) -> Eth2NetworkConfig {
+        Eth2NetworkConfig::constant(name)
+            .expect("should decode hardcoded network")
+            .expect("hardcoded network should exist")
+    }
+
+    #[test]
+    fn check_network_preset_accepts_only_compiled_preset() {
+        // No hardcoded network uses the minimal preset, so relabel one.
+        let mut minimal_network = hardcoded_network("mainnet");
+        minimal_network.config.preset_base = EthSpecId::Minimal.to_string();
+
+        for (name, network, preset) in [
+            ("mainnet", hardcoded_network("mainnet"), EthSpecId::Mainnet),
+            ("sepolia", hardcoded_network("sepolia"), EthSpecId::Mainnet),
+            ("gnosis", hardcoded_network("gnosis"), EthSpecId::Gnosis),
+            ("chiado", hardcoded_network("chiado"), EthSpecId::Gnosis),
+            ("minimal", minimal_network, EthSpecId::Minimal),
+        ] {
+            let result = check_network_preset(&network);
+            assert_eq!(
+                result.is_ok(),
+                preset == Spec::SPEC_ID,
+                "{name} network on a {} build: {result:?}",
+                Spec::SPEC_ID
+            );
+        }
+    }
+}
