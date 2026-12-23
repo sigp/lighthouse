@@ -1404,7 +1404,7 @@ impl ChainSpec {
                 .expect("terminal_total_difficulty is a valid integer"),
             terminal_block_hash: ExecutionBlockHash::zero(),
             terminal_block_hash_activation_epoch: Epoch::new(u64::MAX),
-            attester_slashings_disabled_epoch: Epoch::new(u64::MAX),
+            attester_slashings_disabled_epoch: Epoch::new(501248),
 
             /*
              * Capella hard fork params
@@ -1582,6 +1582,7 @@ impl ChainSpec {
             min_genesis_time: 1578009600,
             eth1_follow_distance: 16,
             genesis_fork_version: [0x00, 0x00, 0x00, 0x01],
+            attester_slashings_disabled_epoch: Epoch::new(u64::MAX),
             shard_committee_period: 64,
             genesis_delay: 300,
             seconds_per_slot: 6,
@@ -4830,6 +4831,9 @@ mod yaml_tests {
         if upstream_config.seconds_per_slot.is_none() {
             upstream_config.seconds_per_slot = our_config.seconds_per_slot;
         }
+        // ATTESTER_SLASHINGS_DISABLED_EPOCH is a Lighthouse key for EIP-8560 and is not upstream.
+        upstream_config.attester_slashings_disabled_epoch =
+            our_config.attester_slashings_disabled_epoch;
         assert_eq!(
             upstream_config, our_config,
             "Config mismatch for {config_name}"
