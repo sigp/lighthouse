@@ -3004,17 +3004,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .attester_slashings_disabled(store_epoch, &self.spec)
     }
 
-    /// Whether the current fork-choice store epoch suspends standalone attester slashings.
-    pub fn attester_slashings_disabled(&self) -> bool {
-        self.store_disables_attester_slashings(&self.canonical_head.fork_choice_read_lock())
-    }
-
     /// Verify an attester slashing before allowing it to propagate on the gossip network.
     pub fn verify_attester_slashing_for_gossip(
         &self,
         attester_slashing: AttesterSlashing<T::EthSpec>,
     ) -> Result<ObservationOutcome<AttesterSlashing<T::EthSpec>, T::EthSpec>, Error> {
-        if self.attester_slashings_disabled() {
+        // EIP-8560: the gossip check uses the wall clock with the gossip clock disparity.
+        let wall_clock_epoch = self
+            .slot_clock
+            .now_with_future_tolerance(self.spec.maximum_gossip_clock_disparity())
+            .ok_or(Error::UnableToReadSlot)?
+            .epoch(T::EthSpec::slots_per_epoch());
+        if self
+            .config
+            .attester_slashings_disabled(wall_clock_epoch, &self.spec)
+        {
             return Err(Error::AttesterSlashingsDisabled);
         }
         let wall_clock_state = self.wall_clock_state()?;
