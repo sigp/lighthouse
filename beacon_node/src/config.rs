@@ -663,9 +663,20 @@ pub fn get_config<E: EthSpec>(
 
     client_config.chain.max_network_size = spec.max_payload_size as usize;
 
-    client_config.chain.attester_slashings_disabled_epoch =
+    if let Some(epoch) =
         clap_utils::parse_optional::<u64>(cli_args, "attester-slashings-disabled-epoch")?
-            .map(Epoch::new);
+            .map(Epoch::new)
+    {
+        // The override can only disable attester slashings earlier than the network config.
+        if epoch > spec.attester_slashings_disabled_epoch {
+            return Err(format!(
+                "--attester-slashings-disabled-epoch {epoch} is later than the network's \
+                 ATTESTER_SLASHINGS_DISABLED_EPOCH {}",
+                spec.attester_slashings_disabled_epoch
+            ));
+        }
+        client_config.chain.attester_slashings_disabled_epoch = Some(epoch);
+    }
 
     if cli_args.get_flag("slasher") {
         let slasher_dir = if let Some(slasher_dir) = cli_args.get_one::<String>("slasher-dir") {

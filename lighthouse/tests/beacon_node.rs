@@ -2544,19 +2544,24 @@ fn attester_slashings_disabled_epoch_flag() {
 }
 
 #[test]
-fn attester_slashings_disabled_epoch_flag_opt_out() {
+fn attester_slashings_disabled_epoch_flag_equal_to_network() {
     CommandLineTest::new()
-        .flag(
-            "attester-slashings-disabled-epoch",
-            Some("18446744073709551615"),
-        )
+        .flag("attester-slashings-disabled-epoch", Some("501248"))
         .run_with_zero_port()
         .with_config(|config| {
             assert_eq!(
                 config.chain.attester_slashings_disabled_epoch,
-                Some(Epoch::max_value())
+                Some(Epoch::new(501248))
             )
         });
+}
+
+#[test]
+#[should_panic(expected = "is later than the network's ATTESTER_SLASHINGS_DISABLED_EPOCH")]
+fn attester_slashings_disabled_epoch_flag_later_than_network() {
+    CommandLineTest::new()
+        .flag("attester-slashings-disabled-epoch", Some("501249"))
+        .run_with_zero_port();
 }
 
 #[test]
