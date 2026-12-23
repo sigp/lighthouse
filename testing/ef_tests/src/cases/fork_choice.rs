@@ -689,6 +689,8 @@ impl<E: EthSpec> Tester<E> {
                 archive: true,
                 fast_confirmation: FastConfirmationMode::Enabled,
                 // The vectors disable attester slashings from the Gloas fork epoch.
+                // TODO: read ATTESTER_SLASHINGS_DISABLED_EPOCH from the case config. The v1.7.2 vectors do
+                // not have the key. It comes with consensus-specs#6072.
                 attester_slashings_disabled_epoch: spec.gloas_fork_epoch,
                 ..ChainConfig::default()
             })
