@@ -358,7 +358,7 @@ async fn populate_chain_data(harness: &BeaconChainHarness<EphemeralHarnessType<E
         .write()
         .insert(PendingEnvelopeData {
             envelope: Arc::new(signed_envelope.message.clone()),
-            blobs: None,
+            blobs_and_proofs: None,
         });
 
     // For POST /eth/v1/beacon/execution_payload_envelopes
