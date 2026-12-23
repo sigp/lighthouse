@@ -450,9 +450,9 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
         // introduced in Fulu makes this consistent with the specification from Fulu onward.
         // See: https://github.com/ethereum/consensus-specs/pull/5547
         const IGNORED_PRE_FULU_CASES: &[&str] = &["epoch_boundary"];
-        // The compliance generator applies block attestations after it imports queued child
-        // blocks, so the expected checks do not match the documented step order.
-        const IGNORED_COMPLIANCE_CASES: &[&str] = &["block_tree_test_5_196133628_1"];
+        // The compliance generator applies a block's attestations again each time the block is
+        // delivered again. Lighthouse applies them only at the first import.
+        const IGNORED_COMPLIANCE_CASES: &[&str] = &["block_tree_test_79_745638541_1"];
 
         if IGNORED_FAST_CONFIRMATION_CASES.contains(&self.description.as_str())
             || IGNORED_COMPLIANCE_CASES.contains(&self.description.as_str())
