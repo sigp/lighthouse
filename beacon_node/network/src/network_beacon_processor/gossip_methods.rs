@@ -870,6 +870,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | GossipDataColumnError::InvalidKzgProof { .. }
                     | GossipDataColumnError::MismatchesCachedColumn
                     | GossipDataColumnError::UnexpectedDataColumn
+                    | GossipDataColumnError::ForkMismatch
                     | GossipDataColumnError::InvalidColumnIndex(_)
                     | GossipDataColumnError::MaxBlobsPerBlockExceeded { .. }
                     | GossipDataColumnError::InconsistentCommitmentsLength { .. }
@@ -1244,6 +1245,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 | GossipDataColumnError::InvalidKzgProof { .. }
                 | GossipDataColumnError::MismatchesCachedColumn
                 | GossipDataColumnError::UnexpectedDataColumn
+                | GossipDataColumnError::ForkMismatch
                 | GossipDataColumnError::InvalidColumnIndex(_)
                 | GossipDataColumnError::MaxBlobsPerBlockExceeded { .. }
                 | GossipDataColumnError::InconsistentCommitmentsLength { .. }
@@ -3989,6 +3991,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     EnvelopeError::BadSignature
                     | EnvelopeError::BuilderIndexMismatch { .. }
                     | EnvelopeError::SlotMismatch { .. }
+                    | EnvelopeError::ForkMismatch
                     | EnvelopeError::BlockHashMismatch { .. }
                     | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
                     | EnvelopeError::PrevRandaoMismatch { .. }
