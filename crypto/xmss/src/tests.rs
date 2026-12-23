@@ -38,6 +38,35 @@ fn sizes_match_the_spec() {
     assert_eq!(XMSS_SIGNATURE_BYTES_LEN.div_ceil(32), 71);
 }
 
+/// Fixture from leanVM bindings-v0.25.0, crates/lean_xmss/tests/lean_xmss/known_answer.hex.
+/// The message follows known_seed_and_message in crates/lean_xmss/src/scheme.rs.
+#[test]
+fn verifies_the_lean_xmss_known_answer() {
+    let mut lines = include_str!("../test_vectors/known_answer.hex").lines();
+    let public_key =
+        XmssPublicKey::from_bytes(&hex::decode(lines.next().unwrap()).unwrap()).unwrap();
+    let signature =
+        XmssSignature::from_bytes(&hex::decode(lines.next().unwrap()).unwrap()).unwrap();
+    let message = std::array::from_fn(|i| (7 * i + 3) as u8);
+    assert_eq!(signature.leaf_index(), 0xA5C3_7E19);
+    assert!(verify(&public_key, &message, &signature));
+    assert!(!verify(
+        &public_key,
+        &[0; XMSS_MESSAGE_BYTES_LEN],
+        &signature
+    ));
+    let mut other_key = public_key.to_bytes();
+    other_key[0] ^= 1;
+    assert!(!verify(
+        &XmssPublicKey::from(other_key),
+        &message,
+        &signature
+    ));
+    // A signature one byte short is not a signature.
+    let truncated = &signature.as_bytes()[..XMSS_SIGNATURE_BYTES_LEN - 1];
+    assert!(XmssSignature::from_bytes(truncated).is_err());
+}
+
 #[test]
 fn ssz_round_trip() {
     let raw_key = [7; XMSS_PUBLIC_KEY_BYTES_LEN];

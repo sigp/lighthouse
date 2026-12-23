@@ -4,7 +4,7 @@
 //! and 2264 bytes respectively. A signature carries its own big-endian leaf index.
 
 pub use lean_xmss::LeafIndex;
-use lean_xmss::LeanXmssSignature;
+use lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use ssz_derive::{Decode, Encode};
@@ -148,7 +148,7 @@ pub struct XmssPublicKey([u8; XMSS_PUBLIC_KEY_BYTES_LEN]);
 
 impl_bytes_traits!(XmssPublicKey, XMSS_PUBLIC_KEY_BYTES_LEN);
 
-/// The 2264-byte signature.
+/// The 2264-byte signature. Call [`verify`] after decoding to check its validity.
 #[derive(Clone, PartialEq, Eq, Hash, Encode, Decode)]
 #[ssz(struct_behaviour = "transparent")]
 pub struct XmssSignature([u8; XMSS_SIGNATURE_BYTES_LEN]);
@@ -160,6 +160,20 @@ impl XmssSignature {
     pub fn leaf_index(&self) -> LeafIndex {
         LeanXmssSignature::from_bytes(&self.0).leaf_index()
     }
+}
+
+/// Verifies the signature using the leaf index encoded in it.
+#[must_use]
+pub fn verify(
+    public_key: &XmssPublicKey,
+    message: &[u8; XMSS_MESSAGE_BYTES_LEN],
+    signature: &XmssSignature,
+) -> bool {
+    lean_xmss::verify(
+        &LeanXmssPublicKey::from_bytes(public_key.as_bytes()),
+        message,
+        &LeanXmssSignature::from_bytes(signature.as_bytes()),
+    )
 }
 
 #[cfg(test)]
