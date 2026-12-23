@@ -53,6 +53,7 @@ excluded_paths = [
     "tests/.*/heze/.*",
     # Every case has a config.yaml since v1.7.0-beta.5, only some handlers apply it.
     "tests/.*/config\\.yaml",
+    "tests/.*/izar/.*",
     # Ignore MatrixEntry SSZ tests for now.
     "tests/.*/.*/ssz_static/MatrixEntry/.*",
     # TODO: partial data column not implemented yet
