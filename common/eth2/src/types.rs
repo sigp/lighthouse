@@ -13,7 +13,7 @@ use bls::{PublicKeyBytes, SecretKey, Signature, SignatureBytes};
 use context_deserialize::{ContextDeserialize, context_deserialize};
 #[cfg(feature = "network")]
 use enr::{CombinedKey, Enr};
-use fork_choice::PayloadStatus;
+use fork_choice::{ExecutionVerdict, PayloadStatus};
 #[cfg(feature = "network")]
 use libp2p::multiaddr::Multiaddr;
 use lighthouse_version::{COMMIT_PREFIX, client_name};
@@ -915,14 +915,6 @@ pub struct PtcDuty {
     pub slot: Slot,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InclusionListDuty {
-    pub pubkey: PublicKeyBytes,
-    #[serde(with = "serde_utils::quoted_u64")]
-    pub validator_index: u64,
-    pub slot: Slot,
-}
-
 #[derive(Clone, Deserialize)]
 pub struct ValidatorBlocksQuery {
     pub randao_reveal: SignatureBytes,
@@ -981,9 +973,23 @@ pub struct LightClientUpdatesQuery {
     pub count: u64,
 }
 
+/// A chunk of the SSZ response to `GET /eth/v1/beacon/light_client/updates`:
+/// `response_chunk_len (u64 LE) ++ context ++ payload`, where `response_chunk_len` covers
+/// `context ++ payload`.
+///
+/// `Encode` is manual.
+/// A derived container would add offsets, and it panics on
+/// `LightClientUpdate` because some variants are fixed-size.
 pub struct LightClientUpdateResponseChunk<E: EthSpec> {
-    pub response_chunk_len: u64,
-    pub response_chunk: LightClientUpdateResponseChunkInner<E>,
+    pub context: [u8; 4],
+    pub payload: LightClientUpdate<E>,
+}
+
+impl<E: EthSpec> LightClientUpdateResponseChunk<E> {
+    /// The byte length of `context ++ payload`.
+    fn response_chunk_len(&self) -> usize {
+        self.context.len() + self.payload.ssz_bytes_len()
+    }
 }
 
 impl<E: EthSpec> Encode for LightClientUpdateResponseChunk<E> {
@@ -992,21 +998,14 @@ impl<E: EthSpec> Encode for LightClientUpdateResponseChunk<E> {
     }
 
     fn ssz_bytes_len(&self) -> usize {
-        0_u64.ssz_bytes_len()
-            + self.response_chunk.context.len()
-            + self.response_chunk.payload.ssz_bytes_len()
+        size_of::<u64>() + self.response_chunk_len()
     }
 
     fn ssz_append(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(&self.response_chunk_len.to_le_bytes());
-        buf.extend_from_slice(&self.response_chunk.context);
-        self.response_chunk.payload.ssz_append(buf);
+        buf.extend_from_slice(&(self.response_chunk_len() as u64).to_le_bytes());
+        buf.extend_from_slice(&self.context);
+        self.payload.ssz_append(buf);
     }
-}
-
-pub struct LightClientUpdateResponseChunkInner<E: EthSpec> {
-    pub context: [u8; 4],
-    pub payload: LightClientUpdate<E>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -1322,7 +1321,6 @@ pub type VersionedSseExecutionPayloadBid<E> = ForkVersionedResponse<SignedExecut
 pub type VersionedSseProposerPreferences = ForkVersionedResponse<SignedProposerPreferences>;
 pub type VersionedSsePayloadAttestationMessage = ForkVersionedResponse<PayloadAttestationMessage>;
 pub type VersionedSseHeadV2 = ForkVersionedResponse<SseHeadV2>;
-pub type VersionedSseInclusionList = ForkVersionedResponse<SignedInclusionList>;
 
 impl<'de> ContextDeserialize<'de, ForkName> for SsePayloadAttributes {
     fn context_deserialize<D>(deserializer: D, context: ForkName) -> Result<Self, D::Error>
@@ -1412,7 +1410,6 @@ pub enum EventKind<E: EthSpec> {
     ProposerPreferences(Box<VersionedSseProposerPreferences>),
     PayloadAttestationMessage(Box<VersionedSsePayloadAttestationMessage>),
     FastConfirmation(SseFastConfirmation),
-    InclusionList(Box<VersionedSseInclusionList>),
 }
 
 impl<E: EthSpec> EventKind<E> {
@@ -1443,7 +1440,6 @@ impl<E: EthSpec> EventKind<E> {
             EventKind::ProposerPreferences(_) => "proposer_preferences",
             EventKind::PayloadAttestationMessage(_) => "payload_attestation_message",
             EventKind::FastConfirmation(_) => "fast_confirmation",
-            EventKind::InclusionList(_) => "inclusion_list",
         }
     }
 
@@ -1578,11 +1574,6 @@ impl<E: EthSpec> EventKind<E> {
                     ServerError::InvalidServerSentEvent(format!("Fast Confirmation: {:?}", e))
                 })?,
             )),
-            "inclusion_list" => Ok(EventKind::InclusionList(Box::new(
-                serde_json::from_str(data).map_err(|e| {
-                    ServerError::InvalidServerSentEvent(format!("Inclusion List: {:?}", e))
-                })?,
-            ))),
             _ => Err(ServerError::InvalidServerSentEvent(
                 "Could not parse event tag".to_string(),
             )),
@@ -1625,7 +1616,6 @@ pub enum EventTopic {
     ProposerPreferences,
     PayloadAttestationMessage,
     FastConfirmation,
-    InclusionList,
 }
 
 impl FromStr for EventTopic {
@@ -1658,7 +1648,6 @@ impl FromStr for EventTopic {
             "proposer_preferences" => Ok(EventTopic::ProposerPreferences),
             "payload_attestation_message" => Ok(EventTopic::PayloadAttestationMessage),
             "fast_confirmation" => Ok(EventTopic::FastConfirmation),
-            "inclusion_list" => Ok(EventTopic::InclusionList),
             _ => Err("event topic cannot be parsed.".to_string()),
         }
     }
@@ -1696,7 +1685,6 @@ impl fmt::Display for EventTopic {
                 write!(f, "payload_attestation_message")
             }
             EventTopic::FastConfirmation => write!(f, "fast_confirmation"),
-            EventTopic::InclusionList => write!(f, "inclusion_list"),
         }
     }
 }
@@ -1843,6 +1831,56 @@ pub struct ForkChoiceExtraData {
     pub execution_status: String,
     pub best_child: Option<Hash256>,
     pub best_descendant: Option<Hash256>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForkChoiceV2 {
+    pub justified_checkpoint: Checkpoint,
+    pub finalized_checkpoint: Checkpoint,
+    pub fork_choice_nodes: Vec<ForkChoiceNodeV2>,
+    pub extra_data: ForkChoiceExtraDataV2,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkChoiceExtraDataV2 {
+    pub head_root: Hash256,
+    pub head_payload_status: PayloadStatus,
+    pub proposer_boost_root: Hash256,
+    pub unrealized_justified_checkpoint: Checkpoint,
+    pub unrealized_finalized_checkpoint: Checkpoint,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkChoiceNodeV2 {
+    pub slot: Slot,
+    pub block_root: Hash256,
+    pub payload_status: PayloadStatus,
+    pub parent_root: Hash256,
+    pub parent_payload_status: Option<PayloadStatus>,
+    pub justified_checkpoint: Checkpoint,
+    pub finalized_checkpoint: Checkpoint,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub weight: u64,
+    // v1 reports the block's raw `ExecutionStatus` whereas `ExecutionVerdict` is the validity of
+    // the node's chain as resolved by fork choice
+    pub validity: ExecutionVerdict,
+    pub execution_block_hash: ExecutionBlockHash,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub payload_attester_count: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub payload_availability_yes_count: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub payload_data_availability_yes_count: u64,
+    pub extra_data: ForkChoiceNodeExtraDataV2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkChoiceNodeExtraDataV2 {
+    pub target_root: Hash256,
+    pub state_root: Hash256,
+    pub unrealized_justified_checkpoint: Option<Checkpoint>,
+    pub unrealized_finalized_checkpoint: Option<Checkpoint>,
+    pub execution_status: String,
 }
 
 #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2793,6 +2831,28 @@ mod test {
     use arbitrary::Arbitrary;
 
     use super::*;
+
+    #[test]
+    fn light_client_update_response_chunk_encoding() {
+        let mut u = types::test_utils::test_unstructured();
+        let updates: [LightClientUpdate<MainnetEthSpec>; 2] = [
+            LightClientUpdate::Altair(<_>::arbitrary(&mut u).unwrap()),
+            LightClientUpdate::Fulu(<_>::arbitrary(&mut u).unwrap()),
+        ];
+        for update in updates {
+            let context = [1, 2, 3, 4];
+            let payload = update.as_ssz_bytes();
+            let chunk = LightClientUpdateResponseChunk {
+                context,
+                payload: update,
+            };
+
+            let response_chunk_len = (context.len() + payload.len()) as u64;
+            let expected = [&response_chunk_len.to_le_bytes()[..], &context, &payload].concat();
+            assert_eq!(chunk.as_ssz_bytes(), expected);
+            assert_eq!(chunk.ssz_bytes_len(), expected.len());
+        }
+    }
 
     #[test]
     fn sse_block_json_fields() {
