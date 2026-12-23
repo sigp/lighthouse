@@ -2741,7 +2741,7 @@ mod optimistic_sync_tests {
     #[test]
     fn gloas_latest_valid_hash_gap_spares_empty_branch() {
         let mut rig = Rig::new();
-        // The anchor is created optimistic. Record its envelope as received.
+        // Reveal the anchor envelope so the latest valid hash can be looked up.
         rig.reveal_optimistic(1);
         assert_eq!(rig.status(1), ExecutionStatus::Optimistic(hash(1)));
 
@@ -2752,6 +2752,10 @@ mod optimistic_sync_tests {
         // Full child executes B. Empty child names A's payload instead.
         rig.add_block(4, 3, 3, 3);
         rig.add_block(5, 3, 3, 1);
+
+        // B and its full child received their payloads. The gap and the empty child did not.
+        rig.reveal_optimistic(3);
+        rig.reveal_optimistic(4);
 
         rig.invalidate_many(4, 1);
         // A later empty vote makes the spared branch the head.
@@ -2787,6 +2791,9 @@ mod optimistic_sync_tests {
         rig.add_block(3, 2, 2, 1);
         rig.add_block(4, 2, 2, 2);
         rig.add_block(6, 1, 1, 99);
+        // The parent, full child, and sibling received their payloads.
+        rig.reveal_optimistic(2);
+        rig.reveal_optimistic(4);
         rig.reveal_optimistic(6);
 
         // Later than every block slot, so the votes are Empty and Full rather than Pending.
@@ -2834,6 +2841,9 @@ mod optimistic_sync_tests {
         rig.add_block(2, 1, 1, 1);
         rig.add_block(3, 2, 2, 1);
         rig.add_block(4, 2, 2, 2);
+        // The parent and full child received their payloads.
+        rig.reveal_optimistic(2);
+        rig.reveal_optimistic(4);
         rig.vote(0, 3, 5, false);
         rig.vote(1, 4, 5, true);
         rig.head();
