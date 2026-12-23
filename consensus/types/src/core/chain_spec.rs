@@ -4831,7 +4831,7 @@ mod yaml_tests {
         if upstream_config.seconds_per_slot.is_none() {
             upstream_config.seconds_per_slot = our_config.seconds_per_slot;
         }
-        // ATTESTER_SLASHINGS_DISABLED_EPOCH is a Lighthouse key for EIP-8560 and is not upstream.
+        // TODO: remove this when consensus-specs#6072 adds ATTESTER_SLASHINGS_DISABLED_EPOCH upstream.
         upstream_config.attester_slashings_disabled_epoch =
             our_config.attester_slashings_disabled_epoch;
         assert_eq!(
