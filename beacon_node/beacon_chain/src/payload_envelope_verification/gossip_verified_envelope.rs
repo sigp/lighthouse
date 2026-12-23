@@ -455,7 +455,9 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
         let execution_bid = &block
             .message()
             .body()
-            .signed_execution_payload_bid()?
+            .signed_execution_payload_bid()
+            // A block from before Gloas has no bid, so it has no envelope.
+            .map_err(|_| EnvelopeError::ForkMismatch)?
             .message;
 
         verify_envelope_consistency(envelope, &block, execution_bid, latest_finalized_slot)?;
