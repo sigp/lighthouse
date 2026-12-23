@@ -1325,7 +1325,9 @@ async fn empty_beacon_committee_subscriptions_do_not_raise_cgc() {
     }
 
     let min_cgc = spec.custody_requirement;
-    let tester = InteractiveTester::<E>::new(Some(spec), 8).await;
+    // Gloas genesis needs at least one validator per slot to compute the PTC window.
+    let validator_count = 64;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
     let custody_context = &tester.harness.chain.custody_context;
 
     assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
@@ -1351,7 +1353,9 @@ async fn beacon_committee_subscriptions_count_validators_sharing_committee() {
 
     // Exceed `validator_custody_requirement` so CGC equals the registered count.
     let n = spec.validator_custody_requirement.saturating_add(1);
-    let tester = InteractiveTester::<E>::new(Some(spec), n as usize).await;
+    // Gloas genesis needs at least one validator per slot to compute the PTC window.
+    let validator_count = 64;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
     let custody_context = &tester.harness.chain.custody_context;
 
     let subscriptions = (0..n)
@@ -1384,7 +1388,9 @@ async fn beacon_committee_subscriptions_ignore_unknown_validator_indices() {
 
     // Exceed `validator_custody_requirement` so CGC equals the valid count.
     let n = spec.validator_custody_requirement.saturating_add(1);
-    let tester = InteractiveTester::<E>::new(Some(spec), n as usize).await;
+    // Gloas genesis needs at least one validator per slot to compute the PTC window.
+    let validator_count = 64;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
     let custody_context = &tester.harness.chain.custody_context;
 
     let mut subscriptions = (0..n)
