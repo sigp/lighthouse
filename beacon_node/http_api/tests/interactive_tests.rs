@@ -1418,6 +1418,40 @@ async fn beacon_committee_subscriptions_ignore_unknown_validator_indices() {
     assert_eq!(custody_context.custody_group_count_at_head(), n);
 }
 
+// Test that committee subscriptions with only unknown validator indices do not raise CGC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_committee_subscriptions_unknown_only_do_not_raise_cgc() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let min_cgc = spec.custody_requirement;
+    // Gloas genesis needs at least one validator per slot to compute the PTC window.
+    let validator_count = 64;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
+    let custody_context = &tester.harness.chain.custody_context;
+
+    assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+
+    let subscriptions = vec![BeaconCommitteeSubscription {
+        validator_index: u64::MAX,
+        committee_index: 0,
+        committees_at_slot: 1,
+        slot: Slot::new(1),
+        is_aggregator: false,
+    }];
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+
+    assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+}
+
 // Test that prepare and committee subscription custody registration is idempotent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepare_and_subscriptions_custody_registration_is_idempotent() {
