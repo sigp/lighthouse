@@ -267,7 +267,7 @@ fn make_light_client_update<E: EthSpec>(
             update.signature_slot = marker_slot;
             LightClientUpdate::Fulu(update)
         }
-        ForkName::Gloas | ForkName::Heze | ForkName::Izar | ForkName::Izar => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
             let mut update = test_arbitrary_instance::<LightClientUpdateGloas<E>>();
             update.signature_slot = marker_slot;
             LightClientUpdate::Gloas(update)
@@ -411,7 +411,7 @@ async fn light_client_finality_update_across_next_fork() {
     // Heze yet.
     if matches!(
         next_fork_name,
-        ForkName::Bellatrix | ForkName::Heze | ForkName::Izar | ForkName::Izar
+        ForkName::Bellatrix | ForkName::Heze | ForkName::Izar
     ) {
         return;
     }
@@ -486,7 +486,6 @@ fn set_fork_epoch(spec: &mut ChainSpec, fork_name: ForkName, epoch: Epoch) {
         ForkName::Fulu => spec.fulu_fork_epoch = Some(epoch),
         ForkName::Gloas => spec.gloas_fork_epoch = Some(epoch),
         ForkName::Heze => spec.heze_fork_epoch = Some(epoch),
-        ForkName::Izar => spec.izar_fork_epoch = Some(epoch),
         ForkName::Izar => spec.izar_fork_epoch = Some(epoch),
     }
 }
