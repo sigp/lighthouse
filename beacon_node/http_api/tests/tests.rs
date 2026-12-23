@@ -37,7 +37,7 @@ use lighthouse_network::{Enr, PeerId, types::SyncState};
 use network::NetworkReceivers;
 use network_utils::enr_ext::EnrExt;
 use operation_pool::attestation_storage::CheckpointKey;
-use proto_array::{ExecutionStatus, PayloadBlockHash, core::ProtoNode};
+use proto_array::{ExecutionStatus, ParentPayloadStatus, PayloadBlockHash, core::ProtoNode};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use sensitive_url::SensitiveUrl;
 use serde_utils::quoted_u64::Quoted;
@@ -3999,6 +3999,17 @@ impl ApiTester {
         &self,
         slot_offset: usize,
     ) -> SignedProposerPreferences {
+        self.make_valid_signed_proposer_preferences_with_fee_recipient(
+            slot_offset,
+            Address::repeat_byte(0xaa),
+        )
+    }
+
+    fn make_valid_signed_proposer_preferences_with_fee_recipient(
+        &self,
+        slot_offset: usize,
+        fee_recipient: Address,
+    ) -> SignedProposerPreferences {
         let head = self.chain.head_snapshot();
         let head_slot = head.beacon_block.slot();
         let head_state = &head.beacon_state;
@@ -4032,7 +4043,7 @@ impl ApiTester {
             dependent_root,
             proposal_slot,
             validator_index: validator_index as u64,
-            fee_recipient: Address::repeat_byte(0xaa),
+            fee_recipient,
             target_gas_limit: 30_000_000,
         };
 
@@ -4155,6 +4166,96 @@ impl ApiTester {
             .post_validator_proposer_preferences(&[signed], fork_name)
             .await
             .unwrap();
+
+        self
+    }
+
+    pub async fn test_post_validator_proposer_preferences_registers_proposer(mut self) -> Self {
+        let el = self.chain.execution_layer.clone().unwrap();
+
+        let mut proposers = vec![];
+        for slot_offset in 0..E::slots_per_epoch() as usize {
+            let fee_recipient = Address::repeat_byte(0xb0 + proposers.len() as u8);
+            let signed = self.make_valid_signed_proposer_preferences_with_fee_recipient(
+                slot_offset,
+                fee_recipient,
+            );
+            if proposers.iter().all(|p: &SignedProposerPreferences| {
+                p.message.validator_index != signed.message.validator_index
+            }) {
+                proposers.push(signed);
+            }
+            if proposers.len() == 3 {
+                break;
+            }
+        }
+        let [posted, gossiped, kept] = <[_; 3]>::try_from(proposers).unwrap();
+
+        // Seen on gossip first: gossip alone does not register the proposer.
+        self.chain
+            .verify_proposer_preferences_for_gossip(Arc::new(gossiped.clone()))
+            .unwrap();
+        assert!(
+            !el.has_proposer_preparation_data(gossiped.message.validator_index)
+                .await
+        );
+
+        // Already registered by the VC: the existing fee recipient is kept.
+        let registered_fee_recipient = Address::repeat_byte(0xc0);
+        el.update_proposer_preparation(
+            kept.message.proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: kept.message.validator_index,
+                    fee_recipient: registered_fee_recipient,
+                },
+                &None,
+            )],
+        )
+        .await;
+
+        let fork_name = self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(posted.message.proposal_slot);
+        self.client
+            .post_validator_proposer_preferences(
+                &[kept.clone(), gossiped.clone(), posted.clone()],
+                fork_name,
+            )
+            .await
+            .unwrap();
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if el
+                .has_proposer_preparation_data(posted.message.validator_index)
+                .await
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registered,
+            "posted preferences should register the proposer"
+        );
+
+        for signed in [&posted, &gossiped] {
+            assert_eq!(
+                el.get_suggested_fee_recipient(signed.message.validator_index)
+                    .await,
+                signed.message.fee_recipient
+            );
+        }
+        assert_eq!(
+            el.get_suggested_fee_recipient(kept.message.validator_index)
+                .await,
+            registered_fee_recipient
+        );
+
+        while self.network_rx.network_recv.try_recv().is_ok() {}
 
         self
     }
@@ -4648,8 +4749,8 @@ impl ApiTester {
         self
     }
 
-    pub async fn test_get_debug_fork_choice(self) -> Self {
-        let result = self.client.get_debug_fork_choice().await.unwrap();
+    pub async fn test_get_debug_fork_choice_v1(self) -> Self {
+        let result = self.client.get_debug_fork_choice_v1().await.unwrap();
 
         let beacon_fork_choice = self.chain.canonical_head.fork_choice_read_lock();
 
@@ -4722,6 +4823,167 @@ impl ApiTester {
             .collect();
 
         assert_eq!(result.fork_choice_nodes, expected_fork_choice_nodes);
+
+        // need to drop beacon_fork_choice here, else borrow checker will complain
+        // that self cannot be moved out since beacon_fork_choice borrowed self.chain
+        // and might still live after self is moved out
+        drop(beacon_fork_choice);
+        self
+    }
+
+    pub async fn test_get_debug_fork_choice_v2(self) -> Self {
+        let result = self.client.get_debug_fork_choice().await.unwrap().data;
+
+        // Read before taking the fork choice lock, so the two locks are never held together.
+        let cached_head = self.chain.canonical_head.cached_head();
+        let beacon_fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+        let proto_array_fork_choice = beacon_fork_choice.proto_array();
+        let proto_array = proto_array_fork_choice.core_proto_array();
+
+        assert_eq!(
+            result.justified_checkpoint,
+            beacon_fork_choice.justified_checkpoint()
+        );
+        assert_eq!(
+            result.finalized_checkpoint,
+            beacon_fork_choice.finalized_checkpoint()
+        );
+
+        let head_root = cached_head.head_block_root();
+        let expected_extra_data = ForkChoiceExtraDataV2 {
+            head_root,
+            // Fork choice tracks a pre-Gloas head as `Empty`, but the response shows it as its
+            // single `Full` node.
+            head_payload_status: match proto_array.get_block(head_root) {
+                Some(ProtoNode::V17(_)) => PayloadStatus::Full,
+                _ => cached_head.head_payload_status(),
+            },
+            proposer_boost_root: beacon_fork_choice.proposer_boost_root(),
+            unrealized_justified_checkpoint: beacon_fork_choice.unrealized_justified_checkpoint(),
+            unrealized_finalized_checkpoint: beacon_fork_choice.unrealized_finalized_checkpoint(),
+        };
+        assert_eq!(result.extra_data, expected_extra_data);
+
+        // Each proto-array node expands into its block's `(block_root, payload_status)` nodes, in
+        // the order the handler pushes them.
+        let mut expected_fork_choice_nodes = vec![];
+        for proto_node in &proto_array.nodes {
+            let block_root = proto_node.root();
+            let parent = proto_node
+                .parent()
+                .and_then(|index| proto_array.nodes.get(index));
+            // A pruned parent gives a zero root.
+            let parent_root = parent.map_or_else(Hash256::zero, |parent| parent.root());
+            let extra_data = ForkChoiceNodeExtraDataV2 {
+                target_root: proto_node.target_root(),
+                state_root: proto_node.state_root(),
+                unrealized_justified_checkpoint: proto_node.unrealized_justified_checkpoint(),
+                unrealized_finalized_checkpoint: proto_node.unrealized_finalized_checkpoint(),
+                execution_status: proto_node.execution_status().to_string(),
+            };
+
+            match proto_node {
+                // A pre-Gloas block is a single `Full` node.
+                ProtoNode::V17(_) => expected_fork_choice_nodes.push(ForkChoiceNodeV2 {
+                    slot: proto_node.slot(),
+                    block_root,
+                    payload_status: PayloadStatus::Full,
+                    parent_root,
+                    parent_payload_status: parent.map(|_| PayloadStatus::Full),
+                    justified_checkpoint: *proto_node.justified_checkpoint(),
+                    finalized_checkpoint: *proto_node.finalized_checkpoint(),
+                    weight: proto_node.weight(),
+                    validity: proto_array_fork_choice
+                        .get_block_execution_status_assuming_full(&block_root)
+                        .unwrap(),
+                    execution_block_hash: match proto_node.block_hash() {
+                        PayloadBlockHash::Hash(block_hash) => block_hash,
+                        PayloadBlockHash::PreMerge => ExecutionBlockHash::zero(),
+                    },
+                    payload_attester_count: 0,
+                    payload_availability_yes_count: 0,
+                    payload_data_availability_yes_count: 0,
+                    extra_data,
+                }),
+                // A Gloas block is a `Pending` node, with `Empty` below it and `Full` once the
+                // payload arrives.
+                ProtoNode::V29(gloas_node) => {
+                    let pending = ForkChoiceNodeV2 {
+                        slot: proto_node.slot(),
+                        block_root,
+                        payload_status: PayloadStatus::Pending,
+                        parent_root,
+                        parent_payload_status: parent.map(|_| {
+                            match gloas_node.parent_payload_status {
+                                ParentPayloadStatus::Empty => PayloadStatus::Empty,
+                                ParentPayloadStatus::Full | ParentPayloadStatus::PreGloas => {
+                                    PayloadStatus::Full
+                                }
+                            }
+                        }),
+                        justified_checkpoint: *proto_node.justified_checkpoint(),
+                        finalized_checkpoint: *proto_node.finalized_checkpoint(),
+                        weight: gloas_node.weight,
+                        validity: proto_array.inherited_execution_status(block_root).unwrap(),
+                        execution_block_hash: gloas_node.execution_payload_parent_hash,
+                        payload_attester_count: gloas_node.ptc_participation.num_set_bits() as u64,
+                        payload_availability_yes_count: gloas_node
+                            .payload_timeliness_votes
+                            .num_set_bits()
+                            as u64,
+                        payload_data_availability_yes_count: gloas_node
+                            .payload_data_availability_votes
+                            .num_set_bits()
+                            as u64,
+                        extra_data,
+                    };
+                    let empty = ForkChoiceNodeV2 {
+                        payload_status: PayloadStatus::Empty,
+                        parent_root: block_root,
+                        parent_payload_status: Some(PayloadStatus::Pending),
+                        weight: gloas_node.empty_payload_weight,
+                        ..pending.clone()
+                    };
+                    expected_fork_choice_nodes.push(pending);
+                    expected_fork_choice_nodes.push(empty.clone());
+                    if gloas_node.payload_received {
+                        expected_fork_choice_nodes.push(ForkChoiceNodeV2 {
+                            payload_status: PayloadStatus::Full,
+                            weight: gloas_node.full_payload_weight,
+                            validity: proto_array_fork_choice
+                                .get_block_execution_status_assuming_full(&block_root)
+                                .unwrap(),
+                            execution_block_hash: gloas_node.execution_payload_block_hash,
+                            ..empty
+                        });
+                    }
+                }
+            }
+        }
+        assert_eq!(result.fork_choice_nodes, expected_fork_choice_nodes);
+
+        let has_node = |block_root: Hash256, payload_status: PayloadStatus| {
+            result
+                .fork_choice_nodes
+                .iter()
+                .any(|node| node.block_root == block_root && node.payload_status == payload_status)
+        };
+
+        // The head and every parent link name a node in the response.
+        assert!(has_node(
+            result.extra_data.head_root,
+            result.extra_data.head_payload_status
+        ));
+        for node in &result.fork_choice_nodes {
+            if let Some(parent_payload_status) = node.parent_payload_status {
+                assert!(
+                    has_node(node.parent_root, parent_payload_status),
+                    "dangling parent link on {:?} {:?}",
+                    node.block_root,
+                    node.payload_status
+                );
+            }
+        }
 
         // need to drop beacon_fork_choice here, else borrow checker will complain
         // that self cannot be moved out since beacon_fork_choice borrowed self.chain
@@ -6158,9 +6420,9 @@ impl ApiTester {
             .chain
             .pending_payload_envelopes
             .write()
-            .take_blobs(envelope.beacon_block_root);
+            .take_blobs_and_proofs(envelope.beacon_block_root);
         assert!(
-            drained_blobs.is_some_and(|blobs| !blobs.is_empty()),
+            drained_blobs.is_some_and(|(blobs, _)| !blobs.is_empty()),
             "precondition: the block should commit to blobs"
         );
 
@@ -11003,13 +11265,15 @@ async fn config_get() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn debug_get() {
-    ApiTester::new()
+    ApiTester::new_with_hard_forks()
         .await
         .test_get_debug_beacon_states()
         .await
         .test_get_debug_beacon_heads()
         .await
-        .test_get_debug_fork_choice()
+        .test_get_debug_fork_choice_v1()
+        .await
+        .test_get_debug_fork_choice_v2()
         .await;
 }
 
@@ -12248,6 +12512,17 @@ async fn post_validator_proposer_preferences() {
         .test_post_validator_proposer_preferences_invalid_sig_ssz()
         .await
         .test_post_validator_proposer_preferences_duplicate()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_validator_proposer_preferences_registers_proposer() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_post_validator_proposer_preferences_registers_proposer()
         .await;
 }
 
