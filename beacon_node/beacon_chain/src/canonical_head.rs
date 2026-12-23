@@ -365,7 +365,7 @@ impl<E: EthSpec> CachedHead<E> {
             self.snapshot
                 .beacon_state
                 .latest_execution_payload_bid()
-                .map(|bid| bid.prev_randao())
+                .map(|bid| bid.prev_randao)
         } else {
             block.body().execution_payload().map(|p| p.prev_randao())
         }
@@ -1301,6 +1301,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 error = ?e,
                 "Error updating finalization"
             );
+        }
+
+        // The cached head changed, so the proposer prep run below may pick a new build parent.
+        if new_view.head_block_root != old_view.head_block_root
+            || new_payload_status != old_payload_status
+        {
+            self.increment_proposer_prep_generation();
         }
 
         // The execution layer updates might attempt to take a write-lock on fork choice, so it's
