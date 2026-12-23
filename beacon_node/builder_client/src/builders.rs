@@ -1,4 +1,7 @@
-use crate::{BuilderHttpClient, Error as BuilderClientError};
+use crate::bid_streams::{StreamBid, StreamFallback};
+use crate::builder_http_client::DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS;
+use crate::metrics;
+use crate::{BidStreams, BuilderHttpClient, Error as BuilderClientError};
 use bls::PublicKeyBytes;
 use eth2::types::{
     BuilderEntry, BuilderPreferenceEntry, BuilderPreferences, BuilderPreferencesRequest,
@@ -10,6 +13,7 @@ use sensitive_url::SensitiveUrl;
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 /// A validated direct builder bid, with the provenance and per-builder policy needed to turn it into
@@ -51,13 +55,25 @@ pub struct BidRequestContext {
     pub fork_name: ForkName,
 }
 
+impl BidRequestContext {
+    /// Whether `other` builds on the same parent block and execution payload.
+    pub(crate) fn same_parent_as(&self, other: &Self) -> bool {
+        self.executed_ancestor_hash == other.executed_ancestor_hash
+            && self.parent_root == other.parent_root
+    }
+}
+
 /// Orchestrates direct builder bid requests.
 ///
 /// Fans `getExecutionPayloadBid` out to the builders a proposer configured and returns the validated
-/// bids for the block producer to rank against the local and gossip payloads. Stateless — it holds
-/// no bids between requests.
-pub struct Builders {
+/// bids for the block producer to rank against the local and gossip payloads. With bid streams
+/// enabled, an entry's stream bid can stand in for the request (see [`BidStreams`]).
+pub struct Builders<E: EthSpec> {
     client: Arc<BuilderHttpClient>,
+    bid_streams: Option<Arc<BidStreams<E>>>,
+    /// Longest wait for a bid request, also sent to the builder as `X-Timeout-Ms`. The bid deadline
+    /// can shorten it.
+    bid_timeout: Duration,
 }
 
 /// A single failed builder-preference submission, identified by its position in the submitted list.
@@ -68,9 +84,30 @@ pub struct SubmissionFailure {
     pub error: BuilderClientError,
 }
 
-impl Builders {
+impl<E: EthSpec> Builders<E> {
     pub fn new(client: Arc<BuilderHttpClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            bid_streams: None,
+            bid_timeout: Duration::from_millis(DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS),
+        }
+    }
+
+    /// Defaults to `DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS`.
+    pub fn with_bid_timeout(mut self, bid_timeout: Duration) -> Self {
+        self.bid_timeout = bid_timeout;
+        self
+    }
+
+    /// Use `bid_streams` for the entries that have a stream bid at block production.
+    pub fn with_bid_streams(mut self, bid_streams: Arc<BidStreams<E>>) -> Self {
+        self.bid_streams = Some(bid_streams);
+        self
+    }
+
+    /// The bid streams, when enabled.
+    pub fn bid_streams(&self) -> Option<&BidStreams<E>> {
+        self.bid_streams.as_deref()
     }
 
     /// Forward a signed beacon block to the builder that won this slot's bid, via
@@ -78,7 +115,7 @@ impl Builders {
     ///
     /// Submitted as JSON: the builder's SSZ preference from bid time isn't carried across the
     /// `Eth-Builder-Url` header round-trip, and builders must accept JSON.
-    pub async fn forward_signed_block<E: EthSpec>(
+    pub async fn forward_signed_block(
         &self,
         builder_url: &SensitiveUrl,
         block: &SignedBeaconBlock<E>,
@@ -109,12 +146,22 @@ impl Builders {
     /// does not hold up the others. A failure, timeout, empty (204) response, or validation error
     /// for one builder is isolated: it is logged and that bid is skipped.
     ///
+    /// With bid streams enabled, an entry's bid comes from its stream or a request, as described
+    /// in [`crate::bid_streams`], and the proposal's streams are closed.
+    ///
+    /// `bid_deadline` is when every bid request must have ended. Each request waits for the bid
+    /// timeout or until `bid_deadline`, whichever is sooner, and sends that wait as
+    /// `X-Timeout-Ms`. A request that would start at or after `bid_deadline` is not sent, and that
+    /// builder gives no bid. The deadline bounds the request only, not the validation after it.
+    /// With `None`, each request waits for the bid timeout.
+    ///
     /// Returns every bid that passed validation; the block producer turns each into a selection
     /// candidate and ranks them.
-    pub async fn request_and_validate_bids<E: EthSpec, F, Fut, Err>(
+    pub async fn request_and_validate_bids<F, Fut, Err>(
         &self,
         ctx: &BidRequestContext,
         entries: &[BuilderEntry],
+        bid_deadline: Option<Instant>,
         validate: F,
     ) -> Vec<DirectBid<E>>
     where
@@ -141,54 +188,135 @@ impl Builders {
             targets.push((url, entry));
         }
 
-        // Run one pipeline per builder — request, then the producer's `validate` callback — and let
-        // them run concurrently across builders. Each request carries its own timeout, so a slow
-        // builder cannot delay the others.
-        let client = &self.client;
-        let validate = &validate;
-        let pipelines = targets.iter().map(|(url, entry)| async move {
-            let response = client
-                .get_execution_payload_bid::<E>(
-                    url,
-                    ctx.slot,
-                    ctx.executed_ancestor_hash,
-                    ctx.parent_root,
-                    &ctx.proposer_pubkey,
-                    &entry.auth,
-                    ctx.fork_name,
-                )
+        // Block production either uses the stream bids or requests over HTTP, so the streams
+        // have nothing left to do: taking the bids closes them.
+        let stream_bids: Vec<_> = match self.bid_streams.as_deref() {
+            Some(bid_streams) => bid_streams
+                .take_bids(ctx, targets.iter().map(|(_, entry)| *entry))
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => targets.iter().map(|_| None).collect(),
+        };
+
+        // Run one pipeline per builder and let them run concurrently across builders. Each
+        // request carries its own timeout, so a slow builder cannot delay the others.
+        let pipelines = targets
+            .iter()
+            .zip(stream_bids)
+            .map(|((url, entry), stream_bid)| {
+                self.bid_for_entry(ctx, url, entry, stream_bid, bid_deadline, &validate)
+            });
+        join_all(pipelines).await.into_iter().flatten().collect()
+    }
+
+    /// One entry's bid: its stream bid or a request, as described in [`crate::bid_streams`].
+    /// `stream_bid` is `None` without bid streams.
+    async fn bid_for_entry<F, Fut, Err>(
+        &self,
+        ctx: &BidRequestContext,
+        url: &SensitiveUrl,
+        entry: &BuilderEntry,
+        stream_bid: Option<Result<StreamBid, StreamFallback>>,
+        bid_deadline: Option<Instant>,
+        validate: &F,
+    ) -> Option<DirectBid<E>>
+    where
+        F: Fn(Arc<SignedExecutionPayloadBid<E>>, BuilderPubkeys) -> Fut,
+        Fut: Future<Output = Result<(), Err>>,
+        Err: Display,
+    {
+        let (Some(bid_streams), Some(stream_bid)) = (self.bid_streams.as_deref(), stream_bid)
+        else {
+            return self
+                .request_bid(ctx, url, entry, bid_deadline, validate)
                 .await;
-
-            match response {
-                Ok(Some(bid)) => {
-                    let direct_bid = DirectBid {
-                        signed_bid: Arc::new(bid),
-                        builder_url: url.clone(),
-                        max_execution_payment: entry.max_execution_payment,
-                        builder_boost_factor: entry.builder_boost_factor,
-                        min_bid: entry.min_bid,
-                    };
-
-                    if let Err(error) =
-                        validate(direct_bid.signed_bid.clone(), entry.builder_pubkeys.clone()).await
-                    {
-                        warn!(url = ?url, %error, "Builder bid failed validation");
-                        return None;
+        };
+        match stream_bid {
+            Ok(stream_bid) => {
+                match validate_stream_bid(bid_streams, ctx, url, entry, stream_bid, validate).await
+                {
+                    Ok(direct_bid) => return Some(direct_bid),
+                    Err(error) => {
+                        warn!(url = ?url, %error, "Streamed builder bid failed validation");
+                        record_fallback(url, StreamFallback::InvalidBid);
                     }
-                    Some(direct_bid)
-                }
-                Ok(None) => {
-                    debug!(url = ?url, "Builder returned no bid");
-                    None
-                }
-                Err(error) => {
-                    warn!(url = ?url, error = %error, "Builder bid request failed");
-                    None
                 }
             }
-        });
+            Err(StreamFallback::NoBid) => {
+                record_fallback(url, StreamFallback::NoBid);
+                return None;
+            }
+            Err(fallback) => record_fallback(url, fallback),
+        }
+        self.request_bid(ctx, url, entry, bid_deadline, validate)
+            .await
+    }
 
-        join_all(pipelines).await.into_iter().flatten().collect()
+    /// Request a bid from the entry's builder and validate it. The request is not sent once
+    /// `bid_deadline` has passed.
+    async fn request_bid<F, Fut, Err>(
+        &self,
+        ctx: &BidRequestContext,
+        url: &SensitiveUrl,
+        entry: &BuilderEntry,
+        bid_deadline: Option<Instant>,
+        validate: &F,
+    ) -> Option<DirectBid<E>>
+    where
+        F: Fn(Arc<SignedExecutionPayloadBid<E>>, BuilderPubkeys) -> Fut,
+        Fut: Future<Output = Result<(), Err>>,
+        Err: Display,
+    {
+        let Some(timeout) = self.bid_request_timeout(bid_deadline) else {
+            warn!(url = ?url, slot = %ctx.slot, "Skipping builder bid request past the bid deadline");
+            metrics::inc_counter(&metrics::BUILDER_BID_REQUESTS_PAST_DEADLINE);
+            return None;
+        };
+        let response = self
+            .client
+            .get_execution_payload_bid::<E>(
+                url,
+                ctx.slot,
+                ctx.executed_ancestor_hash,
+                ctx.parent_root,
+                &ctx.proposer_pubkey,
+                &entry.auth,
+                ctx.fork_name,
+                timeout,
+            )
+            .await;
+
+        match response {
+            Ok(Some(bid)) => validate_bid(url, entry, Arc::new(bid), "http", validate)
+                .await
+                .inspect_err(|error| {
+                    warn!(url = ?url, %error, "Builder bid failed validation");
+                })
+                .ok(),
+            Ok(None) => {
+                debug!(url = ?url, "Builder returned no bid");
+                None
+            }
+            Err(error) => {
+                warn!(url = ?url, error = %error, "Builder bid request failed");
+                None
+            }
+        }
+    }
+
+    /// The wait for a bid request sent now: the bid timeout, cut to whole milliseconds left before
+    /// `bid_deadline`. `None` when less than a millisecond is left.
+    fn bid_request_timeout(&self, bid_deadline: Option<Instant>) -> Option<Duration> {
+        let Some(bid_deadline) = bid_deadline else {
+            return Some(self.bid_timeout);
+        };
+        let left = Duration::from_millis(
+            bid_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        );
+        (!left.is_zero()).then(|| self.bid_timeout.min(left))
     }
 
     /// Submit a proposer's builder preferences to each entry's builder, concurrently and
@@ -244,14 +372,72 @@ impl Builders {
     }
 }
 
+/// Validate `signed_bid` as the entry's bid, counting its `source` when it passes.
+async fn validate_bid<E, F, Fut, Err>(
+    url: &SensitiveUrl,
+    entry: &BuilderEntry,
+    signed_bid: Arc<SignedExecutionPayloadBid<E>>,
+    source: &'static str,
+    validate: &F,
+) -> Result<DirectBid<E>, Err>
+where
+    E: EthSpec,
+    F: Fn(Arc<SignedExecutionPayloadBid<E>>, BuilderPubkeys) -> Fut,
+    Fut: Future<Output = Result<(), Err>>,
+{
+    validate(signed_bid.clone(), entry.builder_pubkeys.clone()).await?;
+    metrics::inc_counter_vec(&metrics::BUILDER_BID_SOURCE, &[source]);
+    Ok(DirectBid {
+        signed_bid,
+        builder_url: url.clone(),
+        max_execution_payment: entry.max_execution_payment,
+        builder_boost_factor: entry.builder_boost_factor,
+        min_bid: entry.min_bid,
+    })
+}
+
+/// Decode and validate a stream bid, observing its age when it passes.
+async fn validate_stream_bid<E, F, Fut, Err>(
+    bid_streams: &BidStreams<E>,
+    ctx: &BidRequestContext,
+    url: &SensitiveUrl,
+    entry: &BuilderEntry,
+    stream_bid: StreamBid,
+    validate: &F,
+) -> Result<DirectBid<E>, String>
+where
+    E: EthSpec,
+    F: Fn(Arc<SignedExecutionPayloadBid<E>>, BuilderPubkeys) -> Fut,
+    Fut: Future<Output = Result<(), Err>>,
+    Err: Display,
+{
+    let signed_bid = bid_streams
+        .decode_bid(stream_bid.bid_ssz, ctx.fork_name)
+        .await?;
+    let direct_bid = validate_bid(url, entry, signed_bid, "stream", validate)
+        .await
+        .map_err(|error| error.to_string())?;
+    metrics::observe_duration(
+        &metrics::BUILDER_BID_STREAM_BID_AGE,
+        stream_bid.received_at.elapsed(),
+    );
+    Ok(direct_bid)
+}
+
+fn record_fallback(url: &SensitiveUrl, fallback: StreamFallback) {
+    debug!(url = ?url, reason = fallback.as_str(), "No usable builder stream bid");
+    metrics::inc_counter_vec(&metrics::BUILDER_BID_STREAM_FALLBACKS, &[fallback.as_str()]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder_http_client::X_TIMEOUT_MS;
     use bls::Signature;
     use eth2::types::beacon_response::EmptyMetadata;
     use eth2::types::{
-        ExecutionPayloadBidGloas, ForkName, ForkVersionedResponse, RequestAuth, RequestAuthData,
-        SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedRequestAuth, Spec,
+        ExecutionPayloadBid, ForkName, ForkVersionedResponse, RequestAuth, RequestAuthData,
+        SignedExecutionPayloadBid, SignedRequestAuth, Spec,
     };
     use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
     use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -281,28 +467,32 @@ mod tests {
         let body = ForkVersionedResponse {
             version: ForkName::Gloas,
             metadata: EmptyMetadata {},
-            data: SignedExecutionPayloadBid::<E>::Gloas(SignedExecutionPayloadBidGloas {
-                message: ExecutionPayloadBidGloas {
+            data: SignedExecutionPayloadBid::<E> {
+                message: ExecutionPayloadBid {
                     slot: Slot::new(1),
                     parent_block_hash: ExecutionBlockHash::zero(),
                     parent_block_root: Hash256::ZERO,
                     value,
-                    ..ExecutionPayloadBidGloas::default()
+                    ..ExecutionPayloadBid::default()
                 },
                 signature: Signature::empty(),
-            }),
+            },
         };
         serde_json::to_string(&body).unwrap()
     }
 
-    fn mock_bid(server: &mut ServerGuard, value: u64) -> Mock {
+    /// A bid mock for `server`, not yet created.
+    fn bid_mock(server: &mut ServerGuard, value: u64) -> Mock {
         server
             .mock("POST", Matcher::Regex(BID_PATH.to_string()))
             .with_header(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER)
             .with_header(CONSENSUS_VERSION_HEADER, "gloas")
             .with_body(bid_body(value))
             .with_status(200)
-            .create()
+    }
+
+    fn mock_bid(server: &mut ServerGuard, value: u64) -> Mock {
+        bid_mock(server, value).create()
     }
 
     fn context() -> BidRequestContext {
@@ -315,7 +505,7 @@ mod tests {
         }
     }
 
-    fn builders() -> Builders {
+    fn builders() -> Builders<E> {
         Builders::new(Arc::new(BuilderHttpClient::new(None, false).unwrap()))
     }
 
@@ -330,14 +520,11 @@ mod tests {
         let entries = vec![entry(&server_a.url(), 1000), entry(&server_b.url(), 1000)];
 
         let bids: Vec<DirectBid<E>> = builders
-            .request_and_validate_bids(&context(), &entries, |_bid, _expected| async {
+            .request_and_validate_bids(&context(), &entries, None, |_bid, _expected| async {
                 Ok::<(), String>(())
             })
             .await;
-        let mut values: Vec<u64> = bids
-            .iter()
-            .map(|b| b.signed_bid.message().value())
-            .collect();
+        let mut values: Vec<u64> = bids.iter().map(|b| b.signed_bid.message.value).collect();
         values.sort_unstable();
         assert_eq!(values, vec![100, 200]);
     }
@@ -349,7 +536,7 @@ mod tests {
         let entries = vec![entry("", 1000)];
 
         let bids: Vec<DirectBid<E>> = builders
-            .request_and_validate_bids(&context(), &entries, |_bid, _expected| async {
+            .request_and_validate_bids(&context(), &entries, None, |_bid, _expected| async {
                 Ok::<(), String>(())
             })
             .await;
@@ -369,7 +556,7 @@ mod tests {
         let entries = vec![entry_a, entry_b];
 
         let bids: Vec<DirectBid<E>> = builders
-            .request_and_validate_bids(&context(), &entries, |_bid, _expected| async {
+            .request_and_validate_bids(&context(), &entries, None, |_bid, _expected| async {
                 Ok::<(), String>(())
             })
             .await;
@@ -390,12 +577,111 @@ mod tests {
         let entries = vec![entry];
 
         let bids: Vec<DirectBid<E>> = builders
-            .request_and_validate_bids(&context(), &entries, |_bid, _expected| async {
+            .request_and_validate_bids(&context(), &entries, None, |_bid, _expected| async {
                 Ok::<(), String>(())
             })
             .await;
         assert_eq!(bids.len(), 1);
         assert_eq!(bids[0].min_bid, 500);
+    }
+
+    async fn request_with_deadline(
+        builders: &Builders<E>,
+        entries: &[BuilderEntry],
+        bid_deadline: Option<Instant>,
+    ) -> Vec<DirectBid<E>> {
+        builders
+            .request_and_validate_bids(&context(), entries, bid_deadline, |_bid, _expected| async {
+                Ok::<(), String>(())
+            })
+            .await
+    }
+
+    /// With the bid deadline further away than the bid timeout, the request waits for the full bid
+    /// timeout and sends it as `X-Timeout-Ms`.
+    #[tokio::test]
+    async fn bid_request_far_from_deadline_uses_full_timeout() {
+        let mut server = Server::new_async().await;
+        let mock = bid_mock(&mut server, 100)
+            .match_header(X_TIMEOUT_MS.as_str(), "400")
+            .create();
+
+        let builders = builders().with_bid_timeout(Duration::from_millis(400));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let bids =
+            request_with_deadline(&builders, &[entry(&server.url(), 1000)], Some(deadline)).await;
+        assert_eq!(bids.len(), 1);
+        mock.assert_async().await;
+    }
+
+    /// With less time left before the bid deadline than the bid timeout, the request waits only
+    /// for the time left and sends that as `X-Timeout-Ms`.
+    #[tokio::test]
+    async fn bid_request_near_deadline_waits_for_time_left() {
+        let mut server = Server::new_async().await;
+        // Some of the 300 ms left passes before the request is sent.
+        let mock = bid_mock(&mut server, 100)
+            .match_header(
+                X_TIMEOUT_MS.as_str(),
+                Matcher::Regex(r"^(2\d\d|300)$".to_string()),
+            )
+            .create();
+
+        let builders = builders().with_bid_timeout(Duration::from_millis(1000));
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let bids =
+            request_with_deadline(&builders, &[entry(&server.url(), 1000)], Some(deadline)).await;
+        assert_eq!(bids.len(), 1);
+        mock.assert_async().await;
+    }
+
+    /// Past the bid deadline no request is sent to that builder, and it gives no bid.
+    #[tokio::test]
+    async fn bid_request_past_deadline_is_not_sent() {
+        let mut server = Server::new_async().await;
+        let mock = bid_mock(&mut server, 100).expect(0).create();
+
+        let builders = builders();
+        let bids = request_with_deadline(
+            &builders,
+            &[entry(&server.url(), 1000)],
+            Some(Instant::now()),
+        )
+        .await;
+        assert!(bids.is_empty());
+        mock.assert_async().await;
+    }
+
+    /// A request that fails or times out at the bid deadline costs only that builder its bid.
+    #[tokio::test]
+    async fn slow_builder_cut_at_deadline_keeps_other_bids() {
+        let mut fast = Server::new_async().await;
+        mock_bid(&mut fast, 100);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", listener.local_addr().unwrap());
+        // Hold accepted connections open without ever writing a response.
+        let _slow = tokio::spawn(async move {
+            let mut connections = vec![];
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let builders = builders().with_bid_timeout(Duration::from_millis(1000));
+        let entries = vec![entry(&fast.url(), 1000), entry(&slow_url, 1000)];
+        let started = Instant::now();
+        let bids = request_with_deadline(
+            &builders,
+            &entries,
+            Some(started + Duration::from_millis(200)),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the deadline cut the wait"
+        );
+        assert_eq!(bids.len(), 1);
+        assert_eq!(bids[0].signed_bid.message.value, 100);
     }
 
     #[tokio::test]
@@ -407,7 +693,7 @@ mod tests {
         let entries = vec![entry(&server.url(), 1000)];
         // The producer callback rejects the bid (e.g. a failed signature or ineligible builder).
         let bids: Vec<DirectBid<E>> = builders
-            .request_and_validate_bids(&context(), &entries, |_bid, _expected| async {
+            .request_and_validate_bids(&context(), &entries, None, |_bid, _expected| async {
                 Err::<(), String>("rejected by producer".to_string())
             })
             .await;

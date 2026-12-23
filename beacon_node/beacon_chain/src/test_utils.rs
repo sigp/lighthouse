@@ -54,7 +54,7 @@ use rand::seq::SliceRandom;
 use rayon::prelude::*;
 use sensitive_url::SensitiveUrl;
 use slot_clock::{SlotClock, TestingSlotClock};
-use ssz::{BitVector, Encode};
+use ssz::Encode;
 use ssz_types::{ProgressiveVariableList, RuntimeVariableList, VariableList};
 use state_processing::ConsensusContext;
 use state_processing::per_block_processing::compute_timestamp_at_slot;
@@ -281,6 +281,7 @@ pub struct Builder<T: BeaconChainTypes> {
     execution_layer: Option<ExecutionLayer<T::EthSpec>>,
     mock_execution_layer: Option<MockExecutionLayer<T::EthSpec>>,
     proof_engine: Option<Arc<ProofEngine>>,
+    builders: Option<Arc<builder_client::Builders<T::EthSpec>>>,
     testing_slot_clock: Option<TestingSlotClock>,
     validator_monitor_config: Option<ValidatorMonitorConfig>,
     genesis_state_builder: Option<InteropGenesisBuilder<T::EthSpec>>,
@@ -476,6 +477,7 @@ where
             execution_layer: None,
             mock_execution_layer: None,
             proof_engine: None,
+            builders: None,
             testing_slot_clock: None,
             validator_monitor_config: None,
             genesis_state_builder: None,
@@ -655,6 +657,12 @@ where
         self
     }
 
+    /// Run with this Gloas builder service.
+    pub fn builders(mut self, builders: Arc<builder_client::Builders<E>>) -> Self {
+        self.builders = Some(builders);
+        self
+    }
+
     /// Run with an EIP-8025 proof engine, which makes the proofs a payload's validity. The engine
     /// is never contacted.
     pub fn proof_engine(mut self) -> Self {
@@ -721,6 +729,7 @@ where
             .task_executor(self.runtime.task_executor.clone())
             .execution_layer(self.execution_layer)
             .proof_engine(self.proof_engine)
+            .builders(self.builders)
             .shutdown_sender(shutdown_tx)
             .chain_config(chain_config)
             .node_custody_type(self.node_custody_type)
@@ -882,6 +891,38 @@ fn pack_payload_attestation_vote(
     }
 
     packs.pop().flatten()
+}
+
+/// Aggregation bits pooled for exactly `data`. Bits rather than a pool count, because aggregation
+/// on insert means a second attester voting the same `data` sets a bit in the existing aggregate
+/// instead of adding a new one.
+pub fn pooled_payload_attestation_bits<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    data: &PayloadAttestationData,
+) -> usize {
+    chain
+        .op_pool
+        .get_all_payload_attestations(|pooled| pooled == data)
+        .iter()
+        .map(|attestation| attestation.aggregation_bits.num_set_bits())
+        .sum()
+}
+
+/// Number of PTC positions held by `validator_index`, which is how many bits its message sets.
+pub fn ptc_seats<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    slot: Slot,
+    validator_index: u64,
+) -> usize {
+    chain
+        .head_snapshot()
+        .beacon_state
+        .get_ptc(slot, &chain.spec)
+        .expect("should get PTC")
+        .0
+        .iter()
+        .filter(|index| **index as u64 == validator_index)
+        .count()
 }
 
 impl<E, Hot, Cold> BeaconChainHarness<BaseHarnessType<E, Hot, Cold>>
@@ -1305,9 +1346,9 @@ where
             .latest_execution_payload_bid()
             .expect("gossip bids require a Gloas state");
         let parent_block_hash = if parent_payload_status == PayloadStatus::Full {
-            parent_bid.block_hash()
+            parent_bid.block_hash
         } else {
-            parent_bid.parent_block_hash()
+            parent_bid.parent_block_hash
         };
         let parent_block_root = *state
             .get_block_root(slot - 1)
@@ -1319,37 +1360,20 @@ where
             &self.rng.lock().random::<[u8; 32]>(),
         ));
 
-        let bid = match &state {
-            BeaconState::Heze(_) => ExecutionPayloadBid::Heze(ExecutionPayloadBidHeze {
-                parent_block_hash,
-                parent_block_root,
-                block_hash,
-                prev_randao,
-                fee_recipient: Address::zero(),
-                gas_limit: 30_000_000,
-                builder_index,
-                slot,
-                value,
-                execution_payment: 0,
-                blob_kzg_commitments: Default::default(),
-                // Commit to empty execution requests so an envelope answering this bid can exist.
-                execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
-                inclusion_list_bits: BitVector::new(),
-            }),
-            _ => ExecutionPayloadBid::Gloas(ExecutionPayloadBidGloas {
-                parent_block_hash,
-                parent_block_root,
-                block_hash,
-                prev_randao,
-                fee_recipient: Address::zero(),
-                gas_limit: 30_000_000,
-                builder_index,
-                slot,
-                value,
-                execution_payment: 0,
-                blob_kzg_commitments: Default::default(),
-                execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
-            }),
+        let bid = ExecutionPayloadBid {
+            parent_block_hash,
+            parent_block_root,
+            block_hash,
+            prev_randao,
+            fee_recipient: Address::zero(),
+            gas_limit: 30_000_000,
+            builder_index,
+            slot,
+            value,
+            execution_payment: 0,
+            blob_kzg_commitments: Default::default(),
+            // Commit to empty execution requests so an envelope answering this bid can exist.
+            execution_requests_root: ExecutionRequestsGloas::<E>::default().tree_hash_root(),
         };
 
         let builder_pubkey = state
@@ -1369,19 +1393,9 @@ where
             state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(bid.signing_root(domain));
-        match bid {
-            ExecutionPayloadBid::Gloas(message) => {
-                SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas {
-                    message,
-                    signature,
-                })
-            }
-            ExecutionPayloadBid::Heze(message) => {
-                SignedExecutionPayloadBid::Heze(SignedExecutionPayloadBidHeze {
-                    message,
-                    signature,
-                })
-            }
+        SignedExecutionPayloadBid {
+            message: bid,
+            signature,
         }
     }
 
@@ -1411,24 +1425,24 @@ where
             parent_hash: *post_state
                 .latest_block_hash()
                 .expect("Gloas state should have a latest block hash"),
-            prev_randao: bid.prev_randao(),
-            gas_limit: bid.gas_limit(),
+            prev_randao: bid.prev_randao,
+            gas_limit: bid.gas_limit,
             timestamp,
             withdrawals,
-            block_hash: bid.block_hash(),
+            block_hash: bid.block_hash,
             slot_number: post_state.slot(),
             ..Default::default()
         };
         let envelope = ExecutionPayloadEnvelope {
             payload,
             execution_requests: ExecutionRequestsGloas::default(),
-            builder_index: bid.builder_index(),
+            builder_index: bid.builder_index,
             beacon_block_root: block.canonical_root(),
             parent_beacon_block_root: post_state.latest_block_header().parent_root,
         };
 
         let builder_pubkey = post_state
-            .get_builder(bid.builder_index())
+            .get_builder(bid.builder_index)
             .expect("builder should be registered")
             .pubkey;
         let keypair = self
@@ -1481,8 +1495,8 @@ where
                 .body()
                 .signed_execution_payload_bid()
                 .expect("Gloas block should carry a bid")
-                .message()
-                .builder_index(),
+                .message
+                .builder_index,
             builder_index,
             "the external bid should have won block production"
         );
@@ -1733,7 +1747,7 @@ where
     /// Only works for a builder registered from `validator_keypairs[builder_index]`.
     pub fn sign_payload_bid(
         &self,
-        bid: ExecutionPayloadBidGloas<E>,
+        bid: ExecutionPayloadBid<E>,
         state: &BeaconState<E>,
     ) -> Arc<SignedExecutionPayloadBid<E>> {
         let domain = self.spec.get_domain(
@@ -1744,14 +1758,12 @@ where
         );
         let signature = self.validator_keypairs[bid.builder_index as usize]
             .sk
-            .sign(ExecutionPayloadBidRef::Gloas(&bid).signing_root(domain));
+            .sign(bid.signing_root(domain));
 
-        Arc::new(SignedExecutionPayloadBid::Gloas(
-            SignedExecutionPayloadBidGloas {
-                message: bid,
-                signature,
-            },
-        ))
+        Arc::new(SignedExecutionPayloadBid {
+            message: bid,
+            signature,
+        })
     }
 
     /// Sign a beacon block using the proposer's key.
@@ -3423,15 +3435,15 @@ where
             .expect("should read block from store")
             .expect("block should exist in store");
 
-        let bid = block
+        let bid = &block
             .message()
             .body()
             .signed_execution_payload_bid()
             .expect("Gloas block should have a payload bid")
-            .message();
+            .message;
 
         let versioned_hashes = bid
-            .blob_kzg_commitments()
+            .blob_kzg_commitments
             .iter()
             .map(kzg_commitment_to_versioned_hash)
             .collect();
@@ -4542,13 +4554,13 @@ pub fn generate_data_column_sidecars_from_block<E: EthSpec>(
     // Load the precomputed column sidecar to avoid computing them for every block in the tests.
     // Then repeat the cells and proofs for every blob
     if block.fork_name_unchecked().gloas_enabled() {
-        let kzg_commitments = block
+        let kzg_commitments = &block
             .message()
             .body()
             .signed_execution_payload_bid()
             .expect("Gloas block should have a payload bid")
-            .message()
-            .blob_kzg_commitments();
+            .message
+            .blob_kzg_commitments;
         if kzg_commitments.is_empty() {
             return vec![];
         }

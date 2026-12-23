@@ -28,7 +28,7 @@ use lighthouse_network::discovery::CombinedKey;
 use lighthouse_network::{
     NetworkConfig, NetworkGlobals, PeerAction, PeerId,
     rpc::{RPCError, RequestType},
-    service::api_types::{AppRequestId, SyncRequestId},
+    service::api_types::SyncRequestId,
     types::SyncState,
 };
 use slot_clock::{SlotClock, TestingSlotClock};
@@ -518,9 +518,9 @@ impl TestRig {
                     NetworkMessage::SendRequest {
                         peer_id,
                         request,
-                        app_request_id,
+                        sync_request_id,
                     } => {
-                        self.simulate_on_request(peer_id, request, app_request_id);
+                        self.simulate_on_request(peer_id, request, sync_request_id);
                     }
                     NetworkMessage::ReportPeer { peer_id, msg, .. } => {
                         self.penalties.push(ReportedPenalty { peer_id, msg });
@@ -558,11 +558,11 @@ impl TestRig {
         &mut self,
         peer_id: PeerId,
         request: RequestType<E>,
-        app_req_id: AppRequestId,
+        sync_request_id: Option<SyncRequestId>,
     ) {
-        self.requests.push((request.clone(), app_req_id));
+        self.requests.push((request.clone(), sync_request_id));
 
-        if let AppRequestId::Sync(req_id) = app_req_id
+        if let Some(req_id) = sync_request_id
             && let Some(error) = self.complete_strategy.return_rpc_error.take()
         {
             self.log(&format!(
@@ -576,8 +576,8 @@ impl TestRig {
             return;
         }
 
-        match (request, app_req_id) {
-            (RequestType::BlocksByRoot(req), AppRequestId::Sync(req_id)) => {
+        match (request, sync_request_id) {
+            (RequestType::BlocksByRoot(req), Some(req_id)) => {
                 let blocks =
                     req.block_roots()
                         .iter()
@@ -602,7 +602,7 @@ impl TestRig {
                 self.send_rpc_blocks_response(req_id, peer_id, &blocks);
             }
 
-            (RequestType::DataColumnsByRoot(req), AppRequestId::Sync(req_id)) => {
+            (RequestType::DataColumnsByRoot(req), Some(req_id)) => {
                 if self.complete_strategy.return_no_data_n_times > 0 {
                     self.complete_strategy.return_no_data_n_times -= 1;
                     return self.send_rpc_columns_response(req_id, peer_id, &[]);
@@ -682,7 +682,7 @@ impl TestRig {
                 self.send_rpc_columns_response(req_id, peer_id, &columns);
             }
 
-            (RequestType::PayloadEnvelopesByRoot(req), AppRequestId::Sync(req_id)) => {
+            (RequestType::PayloadEnvelopesByRoot(req), Some(req_id)) => {
                 // Lookup sync requests one envelope root at a time.
                 let block_root = req
                     .beacon_block_roots
@@ -700,7 +700,7 @@ impl TestRig {
                 self.send_rpc_envelope_response(req_id, peer_id, envelope);
             }
 
-            (RequestType::BlocksByRange(req), AppRequestId::Sync(req_id)) => {
+            (RequestType::BlocksByRange(req), Some(req_id)) => {
                 if self.complete_strategy.skip_by_range_routes {
                     return;
                 }
@@ -766,7 +766,7 @@ impl TestRig {
                 }
             }
 
-            (RequestType::BlobsByRange(req), AppRequestId::Sync(req_id)) => {
+            (RequestType::BlobsByRange(req), Some(req_id)) => {
                 if self.complete_strategy.skip_by_range_routes {
                     return;
                 }
@@ -789,7 +789,7 @@ impl TestRig {
                 self.send_rpc_blobs_response(req_id, peer_id, &blobs);
             }
 
-            (RequestType::DataColumnsByRange(req), AppRequestId::Sync(req_id)) => {
+            (RequestType::DataColumnsByRange(req), Some(req_id)) => {
                 if self.complete_strategy.skip_by_range_routes {
                     return;
                 }
@@ -879,7 +879,7 @@ impl TestRig {
                 self.send_rpc_columns_response(req_id, peer_id, &columns);
             }
 
-            (RequestType::PayloadEnvelopesByRange(req), AppRequestId::Sync(req_id)) => {
+            (RequestType::PayloadEnvelopesByRange(req), Some(req_id)) => {
                 if self.complete_strategy.skip_by_range_routes {
                     return;
                 }
@@ -898,11 +898,11 @@ impl TestRig {
                 self.send_rpc_envelopes_response(req_id, peer_id, &envelopes);
             }
 
-            (RequestType::Status(_req), AppRequestId::Status) => {
+            (RequestType::Status(_req), None) => {
                 // Ignore Status requests for now
             }
 
-            other => panic!("Request not supported: {app_req_id:?} {other:?}"),
+            other => panic!("Request not supported: {sync_request_id:?} {other:?}"),
         }
     }
 
@@ -1556,7 +1556,7 @@ impl TestRig {
                 .iter()
                 .filter(|(request, _)| matches!(request, RequestType::BlocksByRoot(_)))
                 .collect::<Vec<_>>(),
-            Vec::<&(RequestType<E>, AppRequestId)>::new(),
+            Vec::<&(RequestType<E>, Option<SyncRequestId>)>::new(),
             "There should be no block requests"
         );
     }
@@ -2697,6 +2697,68 @@ async fn block_in_da_checker_skips_download_gloas() {
     r.simulate(SimulateConfig::happy_path()).await;
     r.assert_successful_lookup_sync();
     r.assert_no_block_requests();
+}
+
+#[tokio::test]
+/// An envelope lookup for an envelope that is executed and waiting for its data columns fetches
+/// only the columns, not the envelope.
+async fn executed_envelope_awaiting_data_skips_envelope_download() {
+    let Some(mut r) = TestRig::new_after_gloas() else {
+        return;
+    };
+    r.build_chain(1).await;
+    let block = r.block_at_slot(1);
+    let block_root = block.canonical_root();
+    r.import_block_to_da_checker(block).await;
+
+    let envelope = r
+        .network_blocks_by_root
+        .get(&block_root)
+        .and_then(envelope_of)
+        .expect("block should have an envelope");
+    let verified_envelope = r
+        .harness
+        .chain
+        .verify_envelope_for_gossip(
+            envelope,
+            beacon_chain::payload_envelope_verification::EnvelopeSource::Rpc,
+        )
+        .await
+        .expect("envelope should verify");
+    let status = r
+        .harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            verified_envelope,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Lookup,
+            || Ok(()),
+        )
+        .await
+        .expect("envelope should execute");
+    assert!(
+        matches!(status, AvailabilityProcessingStatus::MissingComponents(..)),
+        "envelope should wait for data columns, got {status:?}"
+    );
+
+    let peer_id = r.new_connected_supernode_peer();
+    r.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+        peer_id, block_root,
+    ));
+    r.simulate(SimulateConfig::happy_path()).await;
+    r.assert_successful_lookup_sync();
+
+    let requests = r.requests_count();
+    assert_eq!(requests.get("PayloadEnvelopesByRoot"), None, "{requests:?}");
+    assert!(requests.contains_key("DataColumnsByRoot"), "{requests:?}");
+    assert!(
+        r.harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .is_payload_received(&block_root)
+    );
 }
 
 macro_rules! fulu_peer_matrix_tests {

@@ -257,10 +257,11 @@ mod ssz_static {
     use types::state::HistoricalSummary;
     use types::{
         AttesterSlashingBase, AttesterSlashingElectra, Builder, BuilderPendingPayment,
-        BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadEnvelope,
-        IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
-        PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadEnvelope, WithdrawalRequest, *,
+        BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
+        ExecutionPayloadEnvelope, IndexedPayloadAttestation, LightClientBootstrapAltair,
+        PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
+        PendingPartialWithdrawal, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+        WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -368,6 +369,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientBootstrapDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientBootstrapElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientBootstrapFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientBootstrapGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientHeader has no internal indicator of which fork it is for, so we test it separately.
@@ -381,6 +383,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientHeaderDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientHeaderElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientHeaderFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientHeaderGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientOptimisticUpdate has no internal indicator of which fork it is for, so we test it separately.
@@ -392,6 +395,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientOptimisticUpdateDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientOptimisticUpdateElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientOptimisticUpdateFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientOptimisticUpdateGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientFinalityUpdate has no internal indicator of which fork it is for, so we test it separately.
@@ -403,6 +407,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientFinalityUpdateDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientFinalityUpdateElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientFinalityUpdateFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientFinalityUpdateGloas<Spec>, Spec>::gloas_only().run();
     }
 
     // LightClientUpdate has no internal indicator of which fork it is for, so we test it separately.
@@ -414,6 +419,7 @@ mod ssz_static {
         SszStaticHandler::<LightClientUpdateDeneb<Spec>, Spec>::deneb_only().run();
         SszStaticHandler::<LightClientUpdateElectra<Spec>, Spec>::electra_only().run();
         SszStaticHandler::<LightClientUpdateFulu<Spec>, Spec>::fulu_only().run();
+        SszStaticHandler::<LightClientUpdateGloas<Spec>, Spec>::gloas_only().run();
     }
 
     #[test]
@@ -469,14 +475,12 @@ mod ssz_static {
 
     #[test]
     fn execution_payload_bid() {
-        SszStaticHandler::<ExecutionPayloadBidGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<ExecutionPayloadBidHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<ExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
     }
 
     #[test]
     fn signed_execution_payload_bid() {
-        SszStaticHandler::<SignedExecutionPayloadBidGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<SignedExecutionPayloadBidHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
     }
 
     #[test]
@@ -960,31 +964,66 @@ fn gossip_attester_slashing() {
 
 #[test]
 fn gossip_voluntary_exit() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_voluntary_exit").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_voluntary_exit").run();
 }
 
 #[test]
 fn gossip_beacon_attestation() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_beacon_attestation").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_attestation").run();
 }
 
 #[test]
 fn gossip_beacon_aggregate_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_beacon_aggregate_and_proof").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_aggregate_and_proof")
+        .run();
 }
 
 #[test]
 fn gossip_bls_to_execution_change() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_bls_to_execution_change").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_bls_to_execution_change")
+        .run();
 }
 
 #[test]
 fn gossip_sync_committee_message() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_sync_committee_message").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_sync_committee_message").run();
 }
 
 #[test]
 fn gossip_sync_committee_contribution_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable("gossip_sync_committee_contribution_and_proof")
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas(
+        "gossip_sync_committee_contribution_and_proof",
+    )
+    .run();
+}
+
+#[test]
+fn gossip_data_column_sidecar() {
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_data_column_sidecar").run();
+}
+
+#[test]
+fn gossip_partial_data_column_sidecar() {
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_partial_data_column_sidecar")
         .run();
+}
+
+#[test]
+fn gossip_execution_payload_bid() {
+    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_bid").run();
+}
+
+#[test]
+fn gossip_execution_payload_envelope() {
+    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_envelope").run();
+}
+
+#[test]
+fn gossip_payload_attestation_message() {
+    GossipValidationHandler::<Spec>::gloas_only("gossip_payload_attestation_message").run();
+}
+
+#[test]
+fn gossip_proposer_preferences() {
+    GossipValidationHandler::<Spec>::gloas_only("gossip_proposer_preferences").run();
 }

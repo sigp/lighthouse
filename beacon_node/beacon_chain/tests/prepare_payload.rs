@@ -11,14 +11,19 @@ use beacon_chain::{
     graffiti_calculator::GraffitiSettings,
 };
 use bls::{Keypair, Signature};
-use eth2::types::{GraffitiPolicy, ProposerPreparationData};
-use execution_layer::http::{ENGINE_FORKCHOICE_UPDATED_V4, ENGINE_FORKCHOICE_UPDATED_V5};
-use execution_layer::json_structures::{
-    JsonForkchoiceStateV1, JsonPayloadAttributesV4, JsonPayloadAttributesV5,
+use builder_client::{BidStreams, BuilderHttpClient, Builders};
+use eth2::types::{
+    BuilderConfig, BuilderEntry, BuilderPreferenceEntry, BuilderPubkeys, RequestAuth,
+    RequestAuthData, SignedRequestAuth,
 };
-use execution_layer::{DEFAULT_GAS_LIMIT, PayloadAttributes};
+use eth2::types::{EventKind, GraffitiPolicy, ProposerPreparationData};
+use execution_layer::json_structures::JsonForkchoiceStateV1;
+use execution_layer::{DEFAULT_GAS_LIMIT, PayloadAttributes, PayloadAttributesV4};
 use fork_choice::PayloadStatus;
+use futures::{SinkExt, StreamExt};
 use logging::create_test_tracing_subscriber;
+use parking_lot::Mutex;
+use slot_clock::SlotClock;
 use ssz_types::ProgressiveVariableList;
 use state_processing::{
     per_block_processing::{
@@ -27,10 +32,19 @@ use state_processing::{
     },
     state_advance::complete_state_advance,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use store::database::interface::BeaconNodeBackend;
 use store::{HotColdDB, StoreConfig};
+use task_executor::test_utils::TestRuntime;
 use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use types::*;
 
 // Should ideally be divisible by 3.
@@ -143,7 +157,7 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
         let parent_slot = parent_state.slot();
         let slot = parent_slot + 1;
         let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
-        assert_ne!(parent_bid.block_hash(), parent_bid.parent_block_hash());
+        assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
 
         // The head's full branch has attestation weight, but negative PTC votes should make the
         // next proposer build on empty. Looking up the grandparent (as the buggy code did) instead
@@ -216,13 +230,13 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
                 .body()
                 .signed_execution_payload_bid()
                 .unwrap()
-                .message()
-                .parent_block_hash(),
-            parent_bid.parent_block_hash(),
+                .message
+                .parent_block_hash,
+            parent_bid.parent_block_hash,
         );
         let (envelope, _, _) = payload_contents.unwrap();
         assert_eq!(envelope.parent_beacon_block_root, parent_root);
-        assert_eq!(envelope.payload.parent_hash, parent_bid.parent_block_hash());
+        assert_eq!(envelope.payload.parent_hash, parent_bid.parent_block_hash);
     }
 }
 
@@ -254,7 +268,7 @@ async fn prepare_payload_on_full_parent_with_negative_ptc() {
     let parent_slot = parent_state.slot();
     let prepare_slot = parent_slot + 1;
     let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
-    assert_ne!(parent_bid.block_hash(), parent_bid.parent_block_hash());
+    assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
 
     let (messages, _) = harness.make_payload_attestation_messages(
         &parent_state,
@@ -317,8 +331,7 @@ async fn prepare_payload_on_full_parent_with_negative_ptc() {
     let forkchoice_state: JsonForkchoiceStateV1 =
         serde_json::from_value(params.get(0).expect("no forkchoice state param").clone()).unwrap();
     assert_eq!(
-        forkchoice_state.head_block_hash,
-        parent_bid.parent_block_hash(),
+        forkchoice_state.head_block_hash, parent_bid.parent_block_hash,
         "prep FCU must advertise the Empty parent when PTC votes against a Full payload"
     );
 
@@ -328,6 +341,412 @@ async fn prepare_payload_on_full_parent_with_negative_ptc() {
             .await
             .is_some(),
         "prepare should cache attributes under Empty when PTC votes against a Full payload"
+    );
+}
+
+/// A Gloas chain two blocks long whose head payload was received, with no PTC votes yet.
+async fn gloas_chain_with_full_head() -> Option<(TempDir, TestHarness)> {
+    let spec = Arc::new(test_spec::<E>());
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return None;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
+    harness
+        .execution_block_generator()
+        .set_generate_blobs(false);
+    harness
+        .extend_chain(
+            2,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+    assert_eq!(
+        harness
+            .chain
+            .canonical_head
+            .cached_head()
+            .head_payload_status(),
+        PayloadStatus::Full
+    );
+    Some((db_path, harness))
+}
+
+/// Registers the proposer of `prepare_slot` with the execution layer, so proposer prep runs.
+async fn register_proposer(harness: &TestHarness, state: &BeaconState<E>, prepare_slot: Slot) {
+    let mut advanced_state = state.clone();
+    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &harness.spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(prepare_slot, &harness.spec)
+        .unwrap();
+    harness
+        .chain
+        .execution_layer
+        .as_ref()
+        .unwrap()
+        .update_proposer_preparation(
+            prepare_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: proposer_index as u64,
+                    fee_recipient: Address::repeat_byte(42),
+                },
+                &None,
+            )],
+        )
+        .await;
+}
+
+/// Each PTC member for `slot` with the number of PTC positions it holds, in PTC order.
+fn ptc_weights(state: &BeaconState<E>, slot: Slot, spec: &ChainSpec) -> Vec<(usize, usize)> {
+    let mut weights: Vec<(usize, usize)> = vec![];
+    for &validator_index in state.get_ptc(slot, spec).unwrap().0.iter() {
+        match weights
+            .iter_mut()
+            .find(|(index, _)| *index == validator_index)
+        {
+            Some((_, weight)) => *weight += 1,
+            None => weights.push((validator_index, 1)),
+        }
+    }
+    weights
+}
+
+/// Imports PTC votes against the head's payload one PTC member at a time. Proposer prep must send
+/// payload attributes and an fcU on the empty parent once the votes against the payload pass the
+/// threshold, not before, and the remaining votes must not prepare the proposer again.
+async fn ptc_votes_against_full_parent_prepare_proposer(
+    payload_present: bool,
+    blob_data_available: bool,
+) {
+    let Some((_db_path, harness)) = gloas_chain_with_full_head().await else {
+        return;
+    };
+    let head = harness.chain.canonical_head.cached_head();
+    let parent_root = head.head_block_root();
+    let parent_state = head.snapshot.beacon_state.clone();
+    drop(head);
+    let parent_slot = parent_state.slot();
+    let prepare_slot = parent_slot + 1;
+    let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
+    assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
+    register_proposer(&harness, &parent_state, prepare_slot).await;
+
+    // Inside the lookahead, so the prep run the votes start also sends an fcU.
+    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+    let mock_execution_layer = &harness.mock_execution_layer.as_ref().unwrap().server;
+    mock_execution_layer.take_previous_request();
+
+    let threshold = if payload_present {
+        E::data_availability_timely_threshold()
+    } else {
+        E::payload_timely_threshold()
+    };
+    let fork = harness
+        .spec
+        .fork_at_epoch(parent_slot.epoch(E::slots_per_epoch()));
+    let data = PayloadAttestationData {
+        beacon_block_root: parent_root,
+        slot: parent_slot,
+        payload_present,
+        blob_data_available,
+    };
+    let mut payload_attributes_events = harness
+        .chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_payload_attributes();
+
+    let mut votes_against = 0;
+    let mut prepared = false;
+    for (validator_index, weight) in ptc_weights(&parent_state, parent_slot, &harness.spec) {
+        harness
+            .import_payload_attestation_message(harness.make_payload_attestation_message(
+                validator_index,
+                data.clone(),
+                &fork,
+            ))
+            .unwrap();
+        votes_against += weight;
+
+        if votes_against <= threshold || prepared {
+            assert!(
+                timeout(Duration::from_millis(100), payload_attributes_events.recv())
+                    .await
+                    .is_err(),
+                "no payload attributes expected with {votes_against} PTC votes against the payload"
+            );
+            continue;
+        }
+
+        let event = timeout(Duration::from_secs(5), payload_attributes_events.recv())
+            .await
+            .expect("PTC votes passing the threshold should prepare the proposer")
+            .unwrap();
+        let EventKind::PayloadAttributes(attributes) = event else {
+            panic!("unexpected event {event:?}");
+        };
+        assert_eq!(attributes.data.proposal_slot, prepare_slot);
+        assert_eq!(attributes.data.parent_block_root, parent_root);
+        assert_eq!(
+            attributes.data.parent_block_hash, parent_bid.parent_block_hash,
+            "payload attributes must build on the empty parent"
+        );
+
+        let forkchoice_updated = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(request) = mock_execution_layer.take_previous_request()
+                    && request["method"]
+                        .as_str()
+                        .is_some_and(|method| method.starts_with("engine_forkchoiceUpdated"))
+                {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prep should send forkchoiceUpdated");
+        let forkchoice_state: JsonForkchoiceStateV1 =
+            serde_json::from_value(forkchoice_updated["params"][0].clone()).unwrap();
+        assert_eq!(
+            forkchoice_state.head_block_hash, parent_bid.parent_block_hash,
+            "prep fcU must build on the empty parent"
+        );
+        prepared = true;
+    }
+    assert!(
+        prepared,
+        "PTC votes against the payload never passed the threshold"
+    );
+}
+
+#[tokio::test]
+async fn ptc_votes_against_timeliness_prepare_proposer_on_empty_parent() {
+    ptc_votes_against_full_parent_prepare_proposer(false, true).await;
+}
+
+#[tokio::test]
+async fn ptc_votes_against_data_availability_prepare_proposer_on_empty_parent() {
+    ptc_votes_against_full_parent_prepare_proposer(true, false).await;
+}
+
+/// Imports PTC votes against `block_root`'s payload from the whole PTC and checks that proposer
+/// prep sends no payload attributes.
+async fn assert_ptc_votes_do_not_prepare_proposer(
+    harness: &TestHarness,
+    block_root: Hash256,
+    block_state: &BeaconState<E>,
+) {
+    let slot = block_state.slot();
+    register_proposer(harness, block_state, slot + 1).await;
+    let mut payload_attributes_events = harness
+        .chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_payload_attributes();
+
+    let (messages, _) = harness.make_payload_attestation_messages(
+        block_state,
+        block_root,
+        slot,
+        vec![PayloadAttestationVote {
+            validator_count: E::ptc_size(),
+            payload_present: false,
+            blob_data_available: false,
+        }],
+    );
+    harness
+        .import_payload_attestation_messages(messages)
+        .unwrap();
+    assert!(
+        !harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .should_build_on_full(&block_root, PayloadStatus::Full, slot + 1)
+            .unwrap(),
+        "the votes should count against the payload"
+    );
+
+    assert!(
+        timeout(Duration::from_millis(500), payload_attributes_events.recv())
+            .await
+            .is_err(),
+        "no payload attributes expected"
+    );
+}
+
+#[tokio::test]
+async fn ptc_votes_against_a_block_that_is_not_the_head_do_not_prepare_proposer() {
+    let Some((_db_path, harness)) = gloas_chain_with_full_head().await else {
+        return;
+    };
+    let parent_state = harness.get_current_state();
+    let slot = parent_state.slot() + 1;
+    harness.set_current_slot(slot);
+
+    // Two blocks for `slot`, on the full and on the empty parent. One of them becomes the head.
+    let mut children = vec![];
+    for parent_payload_status in [PayloadStatus::Full, PayloadStatus::Empty] {
+        let (block_contents, envelope, state) = harness
+            .make_block_with_envelope_on(parent_state.clone(), slot, parent_payload_status)
+            .await;
+        let block_root = block_contents.0.canonical_root();
+        let block_state_root = block_contents.0.state_root();
+        harness
+            .process_block(slot, block_root, block_contents)
+            .await
+            .unwrap();
+        harness
+            .process_envelope(block_root, envelope.unwrap(), &state, block_state_root)
+            .await;
+        children.push((block_root, state));
+    }
+    let head_root = harness.head_block_root();
+    let (block_root, block_state) = children
+        .into_iter()
+        .find(|(block_root, _)| *block_root != head_root)
+        .expect("one block should not be the head");
+
+    assert_ptc_votes_do_not_prepare_proposer(&harness, block_root, &block_state).await;
+}
+
+#[tokio::test]
+async fn ptc_votes_against_a_payload_that_was_not_received_do_not_prepare_proposer() {
+    let Some((_db_path, harness)) = gloas_chain_with_full_head().await else {
+        return;
+    };
+    let parent_state = harness.get_current_state();
+    let slot = parent_state.slot() + 1;
+    harness.set_current_slot(slot);
+
+    let (block_contents, _envelope, state) = harness
+        .make_block_with_envelope_on(parent_state, slot, PayloadStatus::Full)
+        .await;
+    let block_root = block_contents.0.canonical_root();
+    harness
+        .process_block(slot, block_root, block_contents)
+        .await
+        .unwrap();
+    assert_eq!(harness.head_block_root(), block_root);
+
+    assert_ptc_votes_do_not_prepare_proposer(&harness, block_root, &state).await;
+}
+
+// A prep run that read fork choice before PTC votes moved the build parent to empty must send
+// neither payload attributes nor an fcU, leaving both to the run the votes started.
+#[tokio::test]
+async fn proposer_prep_run_started_before_ptc_votes_sends_nothing() {
+    assert_stale_proposer_prep_run_sends_nothing(false).await;
+}
+
+// As above, but the stale run only resumes after the run the votes started has sent, and the
+// proposal slot has started.
+#[tokio::test]
+async fn proposer_prep_run_resumed_after_slot_start_sends_nothing() {
+    assert_stale_proposer_prep_run_sends_nothing(true).await;
+}
+
+async fn assert_stale_proposer_prep_run_sends_nothing(resume_late: bool) {
+    let Some((_db_path, harness)) = gloas_chain_with_full_head().await else {
+        return;
+    };
+    let parent_root = harness.head_block_root();
+    let parent_state = harness.get_current_state();
+    let parent_slot = parent_state.slot();
+    let prepare_slot = parent_slot + 1;
+    let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
+    register_proposer(&harness, &parent_state, prepare_slot).await;
+    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+
+    let forkchoice_updated_head_hashes = Arc::new(Mutex::new(vec![]));
+    let head_hashes = forkchoice_updated_head_hashes.clone();
+    harness
+        .mock_execution_layer
+        .as_ref()
+        .unwrap()
+        .server
+        .ctx
+        .hook
+        .lock()
+        .set_forkchoice_updated_hook(Box::new(move |state, payload_attributes| {
+            if payload_attributes.is_some() {
+                head_hashes.lock().push(state.head_block_hash);
+            }
+            None
+        }));
+    let mut payload_attributes_events = harness
+        .chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_payload_attributes();
+
+    // Poll the run once, so it reads its generation before the votes arrive. Holding the fork
+    // choice lock keeps its blocking task waiting to read the build parent, so it can't send
+    // anything until it is polled again. Without the lock, a loaded machine can run the whole prep
+    // within the poll and send on the full parent before the votes exist.
+    let mut stale_run = Box::pin(harness.chain.prepare_beacon_proposer(parent_slot));
+    {
+        let _fork_choice = harness.chain.canonical_head.fork_choice_write_lock();
+        assert!(futures::poll!(&mut stale_run).is_pending());
+    }
+    let (messages, _) = harness.make_payload_attestation_messages(
+        &parent_state,
+        parent_root,
+        parent_slot,
+        vec![PayloadAttestationVote {
+            validator_count: E::ptc_size(),
+            payload_present: false,
+            blob_data_available: false,
+        }],
+    );
+    harness
+        .import_payload_attestation_messages(messages)
+        .unwrap();
+    if !resume_late {
+        assert_eq!((&mut stale_run).await.unwrap(), None);
+    }
+
+    let event = timeout(Duration::from_secs(5), payload_attributes_events.recv())
+        .await
+        .expect("PTC votes against the payload should prepare the proposer")
+        .unwrap();
+    let EventKind::PayloadAttributes(attributes) = event else {
+        panic!("unexpected event {event:?}");
+    };
+    assert_eq!(
+        attributes.data.parent_block_hash,
+        parent_bid.parent_block_hash
+    );
+    timeout(Duration::from_secs(5), async {
+        while forkchoice_updated_head_hashes.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run the votes started should send an fcU");
+    if resume_late {
+        harness.advance_to_slot_lookahead(prepare_slot, Duration::ZERO);
+        assert_eq!(stale_run.await.unwrap(), None);
+    }
+    assert!(
+        timeout(Duration::from_millis(200), payload_attributes_events.recv())
+            .await
+            .is_err(),
+        "only the run the votes started should send payload attributes"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *forkchoice_updated_head_hashes.lock(),
+        vec![parent_bid.parent_block_hash],
+        "only the run the votes started should send an fcU, on the empty parent"
     );
 }
 
@@ -599,24 +1018,21 @@ async fn prepare_payload_generic(
         carried_withdrawals
     };
 
-    let expected_attributes = PayloadAttributes::new(
-        compute_timestamp_at_slot(&advanced_empty_state, prepare_slot, &spec).unwrap(),
-        *advanced_empty_state
-            .get_randao_mix(advanced_empty_state.current_epoch())
-            .unwrap(),
-        suggested_fee_recipient,
-        Some(expected_withdrawals),
-        Some(advanced_empty_state.latest_block_header().canonical_root()),
-        Some(prepare_slot.as_u64()),
-        Some(target_gas_limit),
-        spec.fork_name_at_slot::<E>(prepare_slot)
-            .heze_enabled()
-            .then(ProgressiveTransactions::default),
-    );
-
     assert_eq!(
-        attributes, expected_attributes,
-        "prepare_beacon_proposer should cache the expected payload attributes for the \
+        attributes,
+        PayloadAttributes::V4(PayloadAttributesV4 {
+            timestamp: compute_timestamp_at_slot(&advanced_empty_state, prepare_slot, &spec)
+                .unwrap(),
+            prev_randao: *advanced_empty_state
+                .get_randao_mix(advanced_empty_state.current_epoch())
+                .unwrap(),
+            suggested_fee_recipient,
+            withdrawals: expected_withdrawals,
+            parent_beacon_block_root: advanced_empty_state.latest_block_header().canonical_root(),
+            slot_number: prepare_slot.as_u64(),
+            target_gas_limit,
+        }),
+        "prepare_beacon_proposer should cache the expected V4 payload attributes for the \
          {parent_payload_status:?} parent"
     );
 
@@ -658,8 +1074,8 @@ async fn prepare_payload_generic(
         .body()
         .signed_execution_payload_bid()
         .unwrap()
-        .message()
-        .parent_block_hash();
+        .message
+        .parent_block_hash;
     assert_eq!(
         produced_execution_parent_hash, expected_execution_parent_hash,
         "block production should independently select the {parent_payload_status:?} parent"
@@ -919,133 +1335,6 @@ async fn prepare_payload_on_fork_boundary(
 }
 
 #[tokio::test]
-async fn prepare_payload_on_heze_boundary() {
-    let heze_fork_epoch = Epoch::new(1);
-    prepare_payload_around_heze_boundary(
-        heze_fork_epoch.start_slot(E::slots_per_epoch()),
-        heze_fork_epoch,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn prepare_payload_before_heze_boundary() {
-    let heze_fork_epoch = Epoch::new(1);
-    prepare_payload_around_heze_boundary(
-        heze_fork_epoch.start_slot(E::slots_per_epoch()) - 1,
-        heze_fork_epoch,
-    )
-    .await;
-}
-
-/// Prepare a payload for `prepare_slot` on a chain with a Heze fork at `heze_fork_epoch` and
-/// verify that the fcU sent to the execution layer uses the engine API version required for the
-/// fork of `prepare_slot`: `engine_forkchoiceUpdatedV5` with `PayloadAttributesV5` from Heze
-/// onwards, `V4` before
-async fn prepare_payload_around_heze_boundary(prepare_slot: Slot, heze_fork_epoch: Epoch) {
-    let mut spec = test_spec::<E>();
-    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
-        return;
-    }
-    spec.gloas_fork_epoch = Some(Epoch::new(0));
-    spec.heze_fork_epoch = Some(heze_fork_epoch);
-    let spec = Arc::new(spec);
-
-    let prepare_slot_is_heze = spec.fork_name_at_slot::<E>(prepare_slot).heze_enabled();
-
-    // Only produce blocks up to the parent slot, so no Heze block production is required
-    let num_blocks_produced = (prepare_slot - 1).as_u64();
-    let db_path = tempdir().unwrap();
-    let store = get_store(&db_path, spec.clone());
-    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
-
-    harness
-        .extend_chain(
-            num_blocks_produced as usize,
-            BlockStrategy::OnCanonicalHead,
-            AttestationStrategy::AllValidators,
-        )
-        .await;
-
-    let cached_head = harness.chain.canonical_head.cached_head();
-    let parent_payload_status = cached_head.head_payload_status();
-
-    let mut advanced_state = cached_head.snapshot.beacon_state.clone();
-    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
-
-    // Call `prepare_beacon_proposer` for the next slot.
-    // This sends a fcU with the payload attributes to the execution layer
-    // which validates the method version against the fork at the attributes' timestamp
-    let current_slot = prepare_slot - 1;
-    let proposer_index = advanced_state
-        .get_beacon_proposer_index(prepare_slot, &spec)
-        .unwrap();
-
-    let el = harness.chain.execution_layer.as_ref().unwrap();
-    el.update_proposer_preparation(
-        prepare_slot.epoch(E::slots_per_epoch()),
-        [(
-            &ProposerPreparationData {
-                validator_index: proposer_index as u64,
-                fee_recipient: Address::repeat_byte(42),
-            },
-            &None,
-        )],
-    )
-    .await;
-
-    // Advance the slot clock to just before the prepare slot so the lookahead check passes
-    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
-
-    harness
-        .chain
-        .prepare_beacon_proposer(current_slot)
-        .await
-        .unwrap();
-
-    // Inspect the fcU request received by the mock execution layer
-    let request = harness
-        .mock_execution_layer
-        .as_ref()
-        .unwrap()
-        .server
-        .take_previous_request()
-        .expect("no previous request");
-    let method = request.get("method").expect("no method");
-    let params = request.get("params").expect("no params");
-    let payload_attributes_json = params.get(1).expect("no payload attributes param");
-
-    if prepare_slot_is_heze {
-        assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V5);
-        let attributes: JsonPayloadAttributesV5 =
-            serde_json::from_value(payload_attributes_json.clone()).unwrap();
-        // We are currently sending the V5 shape with an empty inclusion list
-        assert!(attributes.inclusion_list_transactions.is_empty());
-    } else {
-        assert_eq!(method, ENGINE_FORKCHOICE_UPDATED_V4);
-        let _attributes: JsonPayloadAttributesV4 =
-            serde_json::from_value(payload_attributes_json.clone()).unwrap();
-        assert!(
-            payload_attributes_json
-                .get("inclusionListTransactions")
-                .is_none()
-        );
-    }
-
-    // The cached payload attributes must use the matching variant
-    let head_root = harness.head_block_root();
-    let attributes = el
-        .payload_attributes(prepare_slot, head_root, parent_payload_status)
-        .await
-        .unwrap();
-    if prepare_slot_is_heze {
-        assert!(matches!(attributes, PayloadAttributes::V5(_)));
-    } else {
-        assert!(matches!(attributes, PayloadAttributes::V4(_)));
-    }
-}
-
-#[tokio::test]
 async fn gloas_block_production_caches_blobs_for_column_publishing() {
     let spec = Arc::new(test_spec::<E>());
     if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
@@ -1094,7 +1383,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         Some(GraffitiPolicy::PreserveUserGraffiti),
     );
 
-    let (block, _post_state, _value, _payload_value, _payload_contents, _builder_url) = harness
+    let (block, _post_state, _value, _payload_value, payload_contents, _builder_url) = harness
         .chain
         .produce_block_on_state_gloas(
             state,
@@ -1111,7 +1400,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         .await
         .unwrap();
 
-    // The envelope + blobs should now be in the pending cache, keyed by the block root.
+    // The envelope, blobs and proofs should now be in the pending cache, keyed by the block root.
     let block_root = block.canonical_root();
     assert!(
         harness
@@ -1123,33 +1412,41 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         "Pending cache should contain an envelope for the produced block"
     );
 
-    // Take the blobs from the cache — this is what publish_execution_payload_envelope does.
-    let blobs = harness
+    // Take the blobs and proofs from the cache — this is what publish_execution_payload_envelope
+    // does.
+    let blobs_and_proofs = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
 
     assert!(
-        blobs.is_some(),
-        "Blobs should be cached alongside the envelope"
+        blobs_and_proofs.is_some(),
+        "Blobs and proofs should be cached alongside the envelope"
     );
 
-    let blobs = blobs.unwrap();
+    let (blobs, kzg_proofs) = blobs_and_proofs.unwrap();
     assert!(
         !blobs.is_empty(),
         "Blobs should be non-empty when min_blob_count >= 1"
     );
 
-    // Verify take_blobs is consume-once.
+    let (_, expected_proofs, _) =
+        payload_contents.expect("self-build should return the payload contents");
+    assert_eq!(
+        kzg_proofs, expected_proofs,
+        "Cached proofs should match the ones returned by block production"
+    );
+
+    // Verify take_blobs_and_proofs is consume-once.
     let second_take = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
     assert!(
         second_take.is_none(),
-        "Blobs should only be consumable once"
+        "Blobs and proofs should only be consumable once"
     );
 
     // The envelope should still be in the cache after taking blobs.
@@ -1243,6 +1540,118 @@ async fn prepare_payload_falls_back_to_scheduled_gas_limit_over_registered() {
         scheduled_gas_limit,
     )
     .await;
+}
+
+#[tokio::test]
+async fn prepare_payload_preferred_fee_recipient_wins() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, Arc::new(spec.clone()));
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+
+    let prepare_slot = Slot::new(1);
+    let current_slot = prepare_slot - 1;
+    let proposer_index = harness
+        .get_current_state()
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap() as u64;
+
+    let registered_fee_recipient = Address::repeat_byte(44);
+    let preferred_fee_recipient = Address::repeat_byte(43);
+    let el = harness.chain.execution_layer.as_ref().unwrap();
+    el.update_proposer_preparation(
+        prepare_slot.epoch(E::slots_per_epoch()),
+        [(
+            &ProposerPreparationData {
+                validator_index: proposer_index,
+                fee_recipient: registered_fee_recipient,
+            },
+            &None,
+        )],
+    )
+    .await;
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index,
+        preferred_fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+    harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap();
+
+    let attributes = el
+        .payload_attributes(
+            prepare_slot,
+            harness.head_block_root(),
+            PayloadStatus::Empty,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attributes.suggested_fee_recipient(),
+        preferred_fee_recipient
+    );
+}
+
+#[tokio::test]
+async fn self_built_payload_uses_preferred_fee_recipient() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, Arc::new(spec.clone()));
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+
+    let proposal_slot = Slot::new(1);
+    let state = harness.get_current_state();
+    let proposer_index = state
+        .get_beacon_proposer_index(proposal_slot, &spec)
+        .unwrap() as u64;
+
+    let preferred_fee_recipient = Address::repeat_byte(43);
+    harness
+        .chain
+        .execution_layer
+        .as_ref()
+        .unwrap()
+        .update_proposer_preparation(
+            proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: proposer_index,
+                    fee_recipient: Address::repeat_byte(44),
+                },
+                &None,
+            )],
+        )
+        .await;
+    insert_proposer_preferences(
+        &harness,
+        proposal_slot,
+        proposer_index,
+        preferred_fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    harness.set_current_slot(proposal_slot);
+    let (_, envelope, _) = harness.make_block_with_envelope(state, proposal_slot).await;
+    let envelope = envelope.expect("Gloas block should have an envelope");
+    assert_eq!(
+        envelope.message.payload.fee_recipient,
+        preferred_fee_recipient
+    );
 }
 
 fn insert_proposer_preferences(
@@ -1350,4 +1759,403 @@ async fn prepare_payload_gas_limit_generic(
         panic!("expected V4 payload attributes, got {attributes:?}");
     };
     assert_eq!(attributes.target_gas_limit, expected_gas_limit);
+}
+
+/// A builder serving bid streams and bid requests on one address. It records the path of each
+/// stream and bid request, answers bid requests with 204, and sends no bids.
+struct MockBuilder {
+    url: String,
+    stream_paths: Arc<Mutex<Vec<String>>>,
+    bid_paths: Arc<Mutex<Vec<String>>>,
+    /// Streams the client is reading: it answered a ping.
+    reading: Arc<AtomicUsize>,
+}
+
+async fn mock_builder() -> MockBuilder {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let builder = MockBuilder {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        stream_paths: Arc::new(Mutex::new(Vec::new())),
+        bid_paths: Arc::new(Mutex::new(Vec::new())),
+        reading: Arc::new(AtomicUsize::new(0)),
+    };
+    let stream_paths = builder.stream_paths.clone();
+    let bid_paths = builder.bid_paths.clone();
+    let reading = builder.reading.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let stream_paths = stream_paths.clone();
+            let bid_paths = bid_paths.clone();
+            let reading = reading.clone();
+            tokio::spawn(async move {
+                let mut prefix = [0u8; 4];
+                loop {
+                    match stream.peek(&mut prefix).await {
+                        Ok(n) if n >= prefix.len() => break,
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    }
+                }
+                if &prefix == b"POST" {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&head);
+                    if let Some(path) = request.split_whitespace().nth(1) {
+                        bid_paths.lock().push(path.to_string());
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let callback = move |request: &Request, response: Response| {
+                    stream_paths.lock().push(request.uri().path().to_string());
+                    Ok(response)
+                };
+                let Ok(mut ws_stream) = accept_hdr_async(stream, callback).await else {
+                    return;
+                };
+                let _ = ws_stream.send(Message::Ping(Default::default())).await;
+                while let Some(Ok(message)) = ws_stream.next().await {
+                    if message.is_pong() {
+                        reading.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    builder
+}
+
+async fn wait_for(mut condition: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition not met in time");
+}
+
+/// Proposer prep opens the bid stream for the proposal block production makes.
+#[tokio::test]
+async fn bid_stream_matches_block_production() {
+    bid_stream_generic(false, true).await;
+}
+
+/// As above, building on the Empty parent of a Full head after PTC votes.
+#[tokio::test]
+async fn bid_stream_matches_block_production_on_empty_parent() {
+    bid_stream_generic(true, true).await;
+}
+
+/// Block production without direct builders closes the proposal's bid streams.
+#[tokio::test]
+async fn bid_stream_closed_when_production_skips_direct_bids() {
+    bid_stream_generic(false, false).await;
+}
+
+async fn bid_stream_generic(negative_ptc: bool, direct_bids: bool) {
+    let spec = Arc::new(test_spec::<E>());
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let runtime = TestRuntime::default();
+    let bid_streams =
+        Arc::new(BidStreams::<E>::new(runtime.task_executor.clone(), "test-user-agent").unwrap());
+    let builders = Arc::new(
+        Builders::new(Arc::new(BuilderHttpClient::new(None, false).unwrap()))
+            .with_bid_streams(bid_streams.clone()),
+    );
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = TestHarness::builder(Spec::default())
+        .spec(store.get_chain_spec().clone())
+        .keypairs(KEYPAIRS[0..LOW_VALIDATOR_COUNT].to_vec())
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .chain_config(ChainConfig {
+            archive: true,
+            ..ChainConfig::default()
+        })
+        .node_custody_type(NodeCustodyType::Fullnode)
+        .builders(builders)
+        .build();
+    harness.advance_slot();
+    harness
+        .execution_block_generator()
+        .set_generate_blobs(false);
+    harness
+        .extend_chain(
+            2,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let parent_root = harness.head_block_root();
+    let parent_state = harness.get_current_state();
+    let parent_slot = parent_state.slot();
+    let prepare_slot = parent_slot + 1;
+    let current_slot = prepare_slot - 1;
+    let parent_bid = parent_state.latest_execution_payload_bid().unwrap();
+    // The Full and Empty parents must build on different hashes for the comparison to mean
+    // anything.
+    assert_ne!(parent_bid.block_hash, parent_bid.parent_block_hash);
+    if negative_ptc {
+        let (messages, _) = harness.make_payload_attestation_messages(
+            &parent_state,
+            parent_root,
+            parent_slot,
+            vec![PayloadAttestationVote {
+                validator_count: E::ptc_size(),
+                payload_present: false,
+                blob_data_available: false,
+            }],
+        );
+        harness
+            .import_payload_attestation_messages(messages)
+            .unwrap();
+    }
+    harness.set_current_slot(current_slot);
+    harness.chain.recompute_head_at_current_slot().await;
+    // The head is still Full; only the negative PTC makes the proposer build on Empty.
+    assert_eq!(
+        harness
+            .chain
+            .canonical_head
+            .cached_head()
+            .head_payload_status(),
+        PayloadStatus::Full
+    );
+    let executed_ancestor_hash = if negative_ptc {
+        parent_bid.parent_block_hash
+    } else {
+        parent_bid.block_hash
+    };
+
+    let mut advanced_state = harness.get_current_state();
+    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap();
+    let proposer_pubkey = advanced_state.get_validator(proposer_index).unwrap().pubkey;
+
+    let fee_recipient = Address::repeat_byte(42);
+    let el = harness.chain.execution_layer.as_ref().unwrap();
+    el.update_proposer_preparation(
+        prepare_slot.epoch(E::slots_per_epoch()),
+        [(
+            &ProposerPreparationData {
+                validator_index: proposer_index as u64,
+                fee_recipient,
+            },
+            &None,
+        )],
+    )
+    .await;
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index as u64,
+        fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    // The validator client's `builder_preferences` entry for the proposal.
+    let builder = mock_builder().await;
+    let auth = SignedRequestAuth {
+        message: RequestAuth {
+            data: RequestAuthData::new(b"request auth data".to_vec()).unwrap(),
+            slot: prepare_slot,
+        },
+        signature: Signature::empty(),
+    };
+    let preference = BuilderPreferenceEntry {
+        proposer_pubkey,
+        url: builder.url.parse().unwrap(),
+        auth: auth.clone(),
+        max_execution_payment: 0,
+    };
+    assert_eq!(
+        bid_streams.store_preferences(&[preference], current_slot, prepare_slot),
+        1
+    );
+
+    // Streams connect a second before the slot starts. With a 4s lookahead, block production runs
+    // before the stream connects.
+    let lookahead = Duration::from_secs(if direct_bids { 2 } else { 4 });
+    harness.advance_to_slot_lookahead(prepare_slot, lookahead);
+    harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap();
+    let expected_path = format!(
+        "{prepare_slot}/{executed_ancestor_hash:?}/{parent_root:?}/{}",
+        proposer_pubkey.as_hex_string()
+    );
+    if direct_bids {
+        wait_for(|| builder.reading.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(
+            *builder.stream_paths.lock(),
+            vec![format!(
+                "/eth/v1/builder/execution_payload_bid_stream/{expected_path}"
+            )]
+        );
+    }
+
+    let mut builder_config = BuilderConfig::empty();
+    if direct_bids {
+        builder_config.builders = vec![BuilderEntry {
+            url: builder.url.parse().unwrap(),
+            auth,
+            builder_pubkeys: BuilderPubkeys::default(),
+            max_execution_payment: 0,
+            min_bid: 0,
+            builder_boost_factor: 100,
+        }]
+        .try_into()
+        .unwrap();
+    }
+    let randao_reveal = harness.sign_randao_reveal(&advanced_state, proposer_index, prepare_slot);
+    harness
+        .chain
+        .produce_block_with_verification_gloas(
+            randao_reveal,
+            prepare_slot,
+            GraffitiSettings::Unspecified,
+            ProduceBlockVerification::VerifyRandao,
+            builder_config,
+        )
+        .await
+        .unwrap();
+
+    // A stream for the produced proposal that connected without a bid means no bid request. A
+    // stream for another proposal or parent would have been requested over HTTP.
+    assert!(builder.bid_paths.lock().is_empty());
+
+    // Block production forgot the proposal's entries, so preparing again opens no stream. When
+    // production skipped direct bids before the stream connected, it closed that stream too.
+    harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap();
+    tokio::time::sleep(lookahead).await;
+    assert_eq!(builder.stream_paths.lock().len(), usize::from(direct_bids));
+}
+
+/// Block production at the start of the slot requests a bid from a direct builder.
+#[tokio::test]
+async fn direct_bid_requested_before_bid_deadline() {
+    direct_bid_deadline_generic(false).await;
+}
+
+/// Block production past the bid deadline sends no bid request and still produces a block.
+#[tokio::test]
+async fn direct_bid_not_requested_past_bid_deadline() {
+    direct_bid_deadline_generic(true).await;
+}
+
+async fn direct_bid_deadline_generic(past_deadline: bool) {
+    let spec = Arc::new(test_spec::<E>());
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let builders = Arc::new(Builders::new(Arc::new(
+        BuilderHttpClient::new(None, false).unwrap(),
+    )));
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = TestHarness::builder(Spec::default())
+        .spec(store.get_chain_spec().clone())
+        .keypairs(KEYPAIRS[0..LOW_VALIDATOR_COUNT].to_vec())
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .chain_config(ChainConfig {
+            archive: true,
+            ..ChainConfig::default()
+        })
+        .node_custody_type(NodeCustodyType::Fullnode)
+        .builders(builders)
+        .build();
+    harness.advance_slot();
+    harness
+        .execution_block_generator()
+        .set_generate_blobs(false);
+    harness
+        .extend_chain(
+            2,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let prepare_slot = harness.get_current_state().slot() + 1;
+    let mut advanced_state = harness.get_current_state();
+    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap();
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index as u64,
+        Address::repeat_byte(42),
+        DEFAULT_GAS_LIMIT,
+    );
+
+    let builder = mock_builder().await;
+    let mut builder_config = BuilderConfig::empty();
+    builder_config.builders = vec![BuilderEntry {
+        url: builder.url.parse().unwrap(),
+        auth: SignedRequestAuth {
+            message: RequestAuth {
+                data: RequestAuthData::new(b"request auth data".to_vec()).unwrap(),
+                slot: prepare_slot,
+            },
+            signature: Signature::empty(),
+        },
+        builder_pubkeys: BuilderPubkeys::default(),
+        max_execution_payment: 0,
+        min_bid: 0,
+        builder_boost_factor: 100,
+    }]
+    .try_into()
+    .unwrap();
+
+    let slot_start = harness.chain.slot_clock.start_of(prepare_slot).unwrap();
+    let time_into_slot = if past_deadline {
+        spec.get_builder_bid_deadline() + Duration::from_millis(1)
+    } else {
+        Duration::ZERO
+    };
+    harness
+        .chain
+        .slot_clock
+        .set_current_time(slot_start + time_into_slot);
+
+    let randao_reveal = harness.sign_randao_reveal(&advanced_state, proposer_index, prepare_slot);
+    harness
+        .chain
+        .produce_block_with_verification_gloas(
+            randao_reveal,
+            prepare_slot,
+            GraffitiSettings::Unspecified,
+            ProduceBlockVerification::VerifyRandao,
+            builder_config,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(builder.bid_paths.lock().len(), usize::from(!past_deadline));
 }

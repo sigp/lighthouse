@@ -6,11 +6,11 @@
 //!  signs, and publishes the envelope.
 use std::collections::HashMap;
 use std::sync::Arc;
-use types::{BlobsList, EthSpec, ExecutionPayloadEnvelope, Hash256, Slot};
+use types::{BlobsList, EthSpec, ExecutionPayloadEnvelope, Hash256, KzgProofs, Slot};
 
 pub struct PendingEnvelopeData<E: EthSpec> {
     pub envelope: Arc<ExecutionPayloadEnvelope<E>>,
-    pub blobs: Option<Arc<BlobsList<E>>>,
+    pub blobs_and_proofs: Option<(Arc<BlobsList<E>>, KzgProofs<E>)>,
 }
 
 /// Cache for pending execution payload envelopes awaiting publishing.
@@ -57,11 +57,22 @@ impl<E: EthSpec> PendingPayloadEnvelopes<E> {
             .map(|data| &data.envelope)
     }
 
-    /// Remove and return the blobs for a beacon block root, leaving the envelope in place.
-    pub fn take_blobs(&mut self, beacon_block_root: Hash256) -> Option<Arc<BlobsList<E>>> {
+    /// Returns true if the blobs for a beacon block root are cached and have not been taken yet.
+    pub fn has_blobs(&self, beacon_block_root: Hash256) -> bool {
+        self.envelopes
+            .get(&beacon_block_root)
+            .is_some_and(|data| data.blobs_and_proofs.is_some())
+    }
+
+    /// Remove and return the blobs and their cell proofs for a beacon block root, leaving the
+    /// envelope in place.
+    pub fn take_blobs_and_proofs(
+        &mut self,
+        beacon_block_root: Hash256,
+    ) -> Option<(Arc<BlobsList<E>>, KzgProofs<E>)> {
         self.envelopes
             .get_mut(&beacon_block_root)
-            .and_then(|data| data.blobs.take())
+            .and_then(|data| data.blobs_and_proofs.take())
     }
 
     /// Remove and return a pending envelope by the beacon block root it commits to.
@@ -113,7 +124,7 @@ mod tests {
                 beacon_block_root,
                 parent_beacon_block_root: Hash256::ZERO,
             }),
-            blobs: None,
+            blobs_and_proofs: None,
         }
     }
 
@@ -170,24 +181,27 @@ mod tests {
     }
 
     #[test]
-    fn take_blobs_returns_once() {
+    fn take_blobs_and_proofs_returns_once() {
         let mut cache = PendingPayloadEnvelopes::<E>::default();
         let slot = Slot::new(1);
         let block_root = Hash256::repeat_byte(42);
 
         let blobs = Arc::new(BlobsList::<E>::default());
+        let kzg_proofs = KzgProofs::<E>::default();
         let data = PendingEnvelopeData {
             envelope: make_envelope(slot, block_root).envelope,
-            blobs: Some(blobs),
+            blobs_and_proofs: Some((blobs, kzg_proofs)),
         };
         cache.insert(data);
+        assert!(cache.has_blobs(block_root));
 
-        // First take returns the blobs
-        let taken = cache.take_blobs(block_root);
+        // First take returns the blobs and proofs
+        let taken = cache.take_blobs_and_proofs(block_root);
         assert!(taken.is_some());
+        assert!(!cache.has_blobs(block_root));
 
-        // Second take returns None — blobs are consumed
-        let taken_again = cache.take_blobs(block_root);
+        // Second take returns None — blobs and proofs are consumed
+        let taken_again = cache.take_blobs_and_proofs(block_root);
         assert!(taken_again.is_none());
 
         // Envelope is still in the cache
@@ -195,17 +209,23 @@ mod tests {
     }
 
     #[test]
-    fn take_blobs_returns_none_when_absent() {
+    fn take_blobs_and_proofs_returns_none_when_absent() {
         let mut cache = PendingPayloadEnvelopes::<E>::default();
         let slot = Slot::new(1);
         let block_root = Hash256::repeat_byte(42);
 
         // Insert with no blobs
         cache.insert(make_envelope(slot, block_root));
-        assert!(cache.take_blobs(block_root).is_none());
+        assert!(!cache.has_blobs(block_root));
+        assert!(cache.take_blobs_and_proofs(block_root).is_none());
 
         // Non-existent block root
-        assert!(cache.take_blobs(Hash256::repeat_byte(99)).is_none());
+        assert!(!cache.has_blobs(Hash256::repeat_byte(99)));
+        assert!(
+            cache
+                .take_blobs_and_proofs(Hash256::repeat_byte(99))
+                .is_none()
+        );
     }
 
     #[test]
