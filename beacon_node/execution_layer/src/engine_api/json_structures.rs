@@ -1536,7 +1536,7 @@ mod tests {
             let gloas = ExecutionRequestsGloas::<Spec>::try_from(json.clone()).unwrap();
             assert_eq!(gloas.deposits.to_vec(), deposits);
 
-            for fork in [ForkName::Fulu, ForkName::Heze] {
+            for fork in [ForkName::Fulu, ForkName::Heze, ForkName::Izar] {
                 let parsed = parse_execution_requests::<Spec>(json.clone(), fork);
                 match fork {
                     ForkName::Fulu if count > max => {
