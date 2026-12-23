@@ -582,6 +582,15 @@ async fn eip_8560_ignores_standalone_slashings() {
             ));
         }
         assert!(equivocating_indices(&harness).is_empty());
+
+        // A slashing from our own slasher goes to the op pool, not to fork choice.
+        let verified = harness
+            .make_attester_slashing(vec![0])
+            .validate(&harness.get_current_state(), &harness.spec)
+            .unwrap();
+        harness.chain.import_attester_slashing(verified);
+        assert!(equivocating_indices(&harness).is_empty());
+        assert_eq!(harness.chain.op_pool.num_attester_slashings(), 1);
     }
 }
 

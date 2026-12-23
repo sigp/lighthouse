@@ -3040,9 +3040,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .config
                 .attester_slashings_disabled(store_epoch, &self.spec)
             {
-                return;
+                // EIP-8560: keep the slashing in the op pool as a record. Block production leaves
+                // it out while slashings are disabled.
+                info!(
+                    slashing = ?attester_slashing.as_inner(),
+                    "Storing attester slashing while EIP-8560 is active"
+                );
+            } else {
+                fork_choice.on_attester_slashing(attester_slashing.as_inner().to_ref());
             }
-            fork_choice.on_attester_slashing(attester_slashing.as_inner().to_ref());
         }
 
         if let Some(event_handler) = self.event_handler.as_ref()
