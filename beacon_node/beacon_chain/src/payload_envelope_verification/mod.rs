@@ -227,6 +227,8 @@ pub enum EnvelopeError {
     BuilderIndexMismatch { committed_bid: u64, envelope: u64 },
     /// The envelope slot doesn't match the block
     SlotMismatch { block: Slot, envelope: Slot },
+    /// The envelope's block is from before Gloas, so it has no envelope.
+    ForkMismatch,
     /// The validator index is unknown
     UnknownValidator { proposer_index: u64 },
     /// The block hash doesn't match the committed bid
@@ -317,6 +319,7 @@ impl EnvelopeError {
             EnvelopeError::BadSignature
             | EnvelopeError::BuilderIndexMismatch { .. }
             | EnvelopeError::SlotMismatch { .. }
+            | EnvelopeError::ForkMismatch
             | EnvelopeError::BlockHashMismatch { .. }
             | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
             | EnvelopeError::PrevRandaoMismatch { .. }
