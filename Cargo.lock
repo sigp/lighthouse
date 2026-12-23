@@ -11444,6 +11444,7 @@ name = "xmss"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
+ "criterion",
  "ethereum_hashing",
  "ethereum_ssz",
  "ethereum_ssz_derive",

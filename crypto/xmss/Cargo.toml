@@ -18,5 +18,10 @@ tree_hash = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 ethereum_hashing = { workspace = true }
 serde_json = { workspace = true }
+
+[[bench]]
+name = "benchmark"
+harness = false
