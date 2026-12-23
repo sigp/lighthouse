@@ -123,6 +123,9 @@ pub struct ChainConfig {
     /// Opt out of EIP-8560 and allow attester slashings during the suspension.
     #[serde(default)]
     pub allow_attester_slashings: bool,
+    /// Overrides `ChainSpec::attester_slashings_disabled_epoch` (EIP-8560).
+    #[serde(default)]
+    pub attester_slashings_disabled_epoch: Option<Epoch>,
     /// Disable proposer re-org
     pub disable_proposer_reorg: bool,
     /// Verify the recomputed execution block hash of Gloas payload envelopes during historical
@@ -155,7 +158,10 @@ impl ChainConfig {
     pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
         // EIP-8560 ends at Izar. Heze is the last supported fork before Izar.
         !self.allow_attester_slashings
-            && epoch >= spec.attester_slashings_disabled_epoch
+            && epoch
+                >= self
+                    .attester_slashings_disabled_epoch
+                    .unwrap_or(spec.attester_slashings_disabled_epoch)
             && spec.fork_name_at_epoch(epoch) <= ForkName::Heze
     }
 }
@@ -179,6 +185,13 @@ mod attester_slashings_tests {
         assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
         assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
         assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The CLI override wins over the network config.
+        let early = ChainConfig {
+            attester_slashings_disabled_epoch: Some(Epoch::new(2)),
+            ..ChainConfig::default()
+        };
+        assert!(early.attester_slashings_disabled(Epoch::new(2), &spec));
 
         let allow = ChainConfig {
             allow_attester_slashings: true,
@@ -231,6 +244,7 @@ impl Default for ChainConfig {
             node_custody_type: NodeCustodyType::Fullnode,
             fast_confirmation: FastConfirmationMode::Disabled,
             allow_attester_slashings: false,
+            attester_slashings_disabled_epoch: None,
             disable_proposer_reorg: false,
             verify_envelope_payload_hash_on_cl: true,
         }
