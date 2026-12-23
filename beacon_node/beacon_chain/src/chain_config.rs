@@ -166,41 +166,6 @@ impl ChainConfig {
     }
 }
 
-#[cfg(test)]
-mod attester_slashings_tests {
-    use super::*;
-    use types::{EthSpec, MainnetEthSpec};
-
-    #[test]
-    fn disabled_from_configured_epoch() {
-        let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
-        spec.gloas_fork_epoch = Some(Epoch::new(10));
-        let config = ChainConfig::default();
-
-        // The default epoch is never, also after Gloas.
-        assert!(!config.attester_slashings_disabled(Epoch::new(10), &spec));
-
-        // The configured epoch does not have to be a fork epoch.
-        spec.attester_slashings_disabled_epoch = Epoch::new(5);
-        assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
-        assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
-        assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
-
-        // The CLI override wins over the network config.
-        let early = ChainConfig {
-            attester_slashings_disabled_epoch: Some(Epoch::new(2)),
-            ..ChainConfig::default()
-        };
-        assert!(early.attester_slashings_disabled(Epoch::new(2), &spec));
-
-        let allow = ChainConfig {
-            allow_attester_slashings: true,
-            ..ChainConfig::default()
-        };
-        assert!(!allow.attester_slashings_disabled(Epoch::new(10), &spec));
-    }
-}
-
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
@@ -248,5 +213,40 @@ impl Default for ChainConfig {
             disable_proposer_reorg: false,
             verify_envelope_payload_hash_on_cl: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod attester_slashings_tests {
+    use super::*;
+    use types::{EthSpec, MainnetEthSpec};
+
+    #[test]
+    fn disabled_from_configured_epoch() {
+        let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
+        spec.gloas_fork_epoch = Some(Epoch::new(10));
+        let config = ChainConfig::default();
+
+        // The default epoch is never, also after Gloas.
+        assert!(!config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The configured epoch does not have to be a fork epoch.
+        spec.attester_slashings_disabled_epoch = Epoch::new(5);
+        assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The CLI override wins over the network config.
+        let early = ChainConfig {
+            attester_slashings_disabled_epoch: Some(Epoch::new(2)),
+            ..ChainConfig::default()
+        };
+        assert!(early.attester_slashings_disabled(Epoch::new(2), &spec));
+
+        let allow = ChainConfig {
+            allow_attester_slashings: true,
+            ..ChainConfig::default()
+        };
+        assert!(!allow.attester_slashings_disabled(Epoch::new(10), &spec));
     }
 }
