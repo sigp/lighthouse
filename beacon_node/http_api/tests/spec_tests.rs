@@ -42,9 +42,6 @@ type E = MainnetEthSpec;
 const BEACON_API_VERSION: &str = "v5.0.0";
 // Deprecated endpoints are not tested
 const DEPRECATED_ENDPOINTS: &[&str] = &[
-    // TODO: delete the following endpoint when https://github.com/sigp/lighthouse/pull/10215 is merged
-    "/eth/v2/debug/fork_choice",
-    // The following endpoints are deprecated
     "/eth/v3/validator/blocks/{slot}",
     "/eth/v1/beacon/blinded_blocks/{block_id}",
     "/eth/v2/beacon/blinded_blocks",
