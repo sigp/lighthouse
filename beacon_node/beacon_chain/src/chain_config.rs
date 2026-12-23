@@ -2,7 +2,7 @@ use crate::custody_context::NodeCustodyType;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
-use types::{ChainSpec, Checkpoint, Epoch, ForkName, Hash256};
+use types::{ChainSpec, Checkpoint, Epoch, Hash256};
 
 pub const DEFAULT_FORK_CHOICE_BEFORE_PROPOSAL_TIMEOUT: u64 = 250;
 
@@ -156,13 +156,11 @@ impl FastConfirmationMode {
 
 impl ChainConfig {
     pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
-        // EIP-8560 ends at Izar. Heze is the last supported fork before Izar.
         !self.allow_attester_slashings
             && epoch
                 >= self
                     .attester_slashings_disabled_epoch
                     .unwrap_or(spec.attester_slashings_disabled_epoch)
-            && spec.fork_name_at_epoch(epoch) <= ForkName::Heze
     }
 }
 
@@ -219,7 +217,7 @@ impl Default for ChainConfig {
 #[cfg(test)]
 mod attester_slashings_tests {
     use super::*;
-    use types::{EthSpec, MainnetEthSpec};
+    use types::{EthSpec, ForkName, MainnetEthSpec};
 
     #[test]
     fn disabled_from_configured_epoch() {
