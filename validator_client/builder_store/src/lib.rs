@@ -82,6 +82,7 @@ impl BuilderStore {
     pub async fn builder_config<F, Fut, E>(
         &self,
         validator_pubkey: &bls::PublicKeyBytes,
+        validator_definitions_boost_factor: Option<u64>,
         sign: F,
     ) -> BuilderConfig
     where
@@ -93,7 +94,11 @@ impl BuilderStore {
         // it, so the lock is never held across an `.await`.
         let (definitions, min_bid, builder_boost_factor) = {
             let config = self.config.read();
-            let resolved = config.resolved_for(validator_pubkey, &self.cli_config);
+            let resolved = config.resolved_for(
+                validator_pubkey,
+                validator_definitions_boost_factor,
+                &self.cli_config,
+            );
             (
                 resolved.builders,
                 resolved.min_bid,
@@ -191,10 +196,13 @@ impl BuilderStore {
     pub fn get_validator_config(
         &self,
         validator_pubkey: &bls::PublicKeyBytes,
+        validator_definitions_boost_factor: Option<u64>,
     ) -> ResolvedBuilderConfig {
-        self.config
-            .read()
-            .resolved_for(validator_pubkey, &self.cli_config)
+        self.config.read().resolved_for(
+            validator_pubkey,
+            validator_definitions_boost_factor,
+            &self.cli_config,
+        )
     }
 
     /// Replace the per-validator configuration and persist it atomically.
@@ -289,6 +297,79 @@ mod tests {
     }
 
     #[test]
+    fn builder_boost_factor_precedence() {
+        let validator = Keypair::random().pk.compress();
+        let url = "https://builder.example";
+        let cli_config = Config {
+            builder_boost_factor: Some(125),
+            ..Default::default()
+        };
+        let boosts = |store: &BuilderStore, validator_definitions: Option<u64>| {
+            let resolved = store.get_validator_config(&validator, validator_definitions);
+            (
+                resolved.builder_boost_factor,
+                resolved.builders[0].builder_boost_factor,
+            )
+        };
+
+        let directory = tempdir().unwrap();
+        BuilderConfigFile {
+            builders: vec![global_builder(url, 0)],
+            ..Default::default()
+        }
+        .save(directory.path())
+        .unwrap();
+        let store = BuilderStore::open_or_create(directory.path()).unwrap();
+        assert_eq!(boosts(&store, None), (100, Some(100)));
+
+        let store =
+            BuilderStore::open_or_create_with_config(directory.path(), cli_config.clone()).unwrap();
+        assert_eq!(boosts(&store, None), (125, Some(125)));
+
+        let directory = tempdir().unwrap();
+        let mut file_builder = global_builder(url, 0);
+        file_builder.builder_boost_factor = Some(95);
+        BuilderConfigFile {
+            builder_boost_factor: 90,
+            builders: vec![file_builder],
+            ..Default::default()
+        }
+        .save(directory.path())
+        .unwrap();
+        let store = BuilderStore::open_or_create_with_config(directory.path(), cli_config).unwrap();
+        assert_eq!(boosts(&store, None), (90, Some(95)));
+        assert_eq!(boosts(&store, Some(50)), (50, Some(50)));
+        assert_eq!(boosts(&store, Some(u64::MAX)), (u64::MAX, Some(u64::MAX)));
+
+        store
+            .set_validator_config(
+                &validator,
+                ValidatorBuilderConfig {
+                    builder_boost_factor: Some(30),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(boosts(&store, Some(50)), (30, Some(30)));
+
+        let signed = futures::executor::block_on(store.builder_config(
+            &validator,
+            Some(50),
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
+        assert_eq!(signed.builder_boost_factor, 30);
+
+        store.delete_validator_config(&validator).unwrap();
+        let signed = futures::executor::block_on(store.builder_config(
+            &validator,
+            Some(50),
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
+        assert_eq!(signed.builder_boost_factor, 50);
+        assert_eq!(signed.builders[0].builder_boost_factor, 50);
+    }
+
+    #[test]
     fn cli_defaults_fill_builtin_file_globals_without_persisting() {
         let validator = Keypair::random().pk.compress();
         let cli_config = Config {
@@ -324,7 +405,7 @@ mod tests {
             let store =
                 BuilderStore::open_or_create_with_config(directory.path(), cli_config.clone())
                     .unwrap();
-            let resolved = store.get_validator_config(&validator);
+            let resolved = store.get_validator_config(&validator, None);
             assert_eq!(
                 (resolved.min_bid, resolved.builder_boost_factor),
                 (min_bid, boost),
@@ -341,10 +422,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let store =
             BuilderStore::open_or_create_with_config(directory.path(), cli_config.clone()).unwrap();
-        let signed =
-            futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                Ok::<_, ()>(signed_auth(data))
-            }));
+        let signed = futures::executor::block_on(store.builder_config(
+            &validator,
+            None,
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
         assert_eq!((signed.min_bid, signed.builder_boost_factor), (10, 125));
         assert_eq!(signed.builders[0].max_execution_payment, 20);
         assert_eq!(
@@ -362,7 +444,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let overridden = store.get_validator_config(&validator);
+        let overridden = store.get_validator_config(&validator, None);
         assert_eq!(
             (overridden.min_bid, overridden.builder_boost_factor),
             (0, 0)
@@ -370,13 +452,16 @@ mod tests {
         assert!(overridden.builders.is_empty());
 
         store.delete_validator_config(&validator).unwrap();
-        assert_eq!(store.get_validator_config(&validator).builders.len(), 1);
+        assert_eq!(
+            store.get_validator_config(&validator, None).builders.len(),
+            1
+        );
 
         let saved = BuilderConfigFile::open(directory.path()).unwrap();
         assert_eq!((saved.min_bid, saved.builder_boost_factor), (0, 100));
         assert!(saved.builders.is_empty());
         let without_flags = BuilderStore::open_or_create(directory.path()).unwrap();
-        let restored = without_flags.get_validator_config(&validator);
+        let restored = without_flags.get_validator_config(&validator, None);
         assert_eq!((restored.min_bid, restored.builder_boost_factor), (0, 100));
         assert!(restored.builders.is_empty());
     }
@@ -408,14 +493,15 @@ mod tests {
         };
         let store =
             BuilderStore::open_or_create_with_config(directory.path(), cli_config.clone()).unwrap();
-        let inherited = store.get_validator_config(&validator);
+        let inherited = store.get_validator_config(&validator, None);
         assert_eq!((inherited.min_bid, inherited.builder_boost_factor), (5, 90));
         assert_eq!(inherited.builders, file.builders);
 
-        let signed =
-            futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                Ok::<_, ()>(signed_auth(data))
-            }));
+        let signed = futures::executor::block_on(store.builder_config(
+            &validator,
+            None,
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
         assert_eq!((signed.min_bid, signed.builder_boost_factor), (5, 90));
         assert_eq!(&*signed.builders[0].auth.message.data, b"file-auth");
 
@@ -429,7 +515,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let overridden = store.get_validator_config(&validator);
+        let overridden = store.get_validator_config(&validator, None);
         assert_eq!(
             (overridden.min_bid, overridden.builder_boost_factor),
             (3, 80)
@@ -439,9 +525,9 @@ mod tests {
 
         let restarted =
             BuilderStore::open_or_create_with_config(directory.path(), cli_config).unwrap();
-        assert_eq!(restarted.get_validator_config(&validator), overridden);
+        assert_eq!(restarted.get_validator_config(&validator, None), overridden);
         restarted.delete_validator_config(&validator).unwrap();
-        assert_eq!(restarted.get_validator_config(&validator), inherited);
+        assert_eq!(restarted.get_validator_config(&validator, None), inherited);
 
         let saved = BuilderConfigFile::open(directory.path()).unwrap();
         assert_eq!(
@@ -478,7 +564,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             cli_store
-                .get_validator_config(&validator)
+                .get_validator_config(&validator, None)
                 .builders
                 .iter()
                 .map(|b| b.max_execution_payment)
@@ -497,7 +583,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            cli_store.get_validator_config(&validator).builders[0].max_execution_payment,
+            cli_store.get_validator_config(&validator, None).builders[0].max_execution_payment,
             30
         );
 
@@ -533,7 +619,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let file_resolved = file_store.get_validator_config(&validator);
+        let file_resolved = file_store.get_validator_config(&validator, None);
         assert_eq!(
             file_resolved
                 .builders
@@ -572,7 +658,7 @@ mod tests {
             )
             .unwrap();
 
-        let inherited = store.get_validator_config(&validator);
+        let inherited = store.get_validator_config(&validator, None);
         assert_eq!(inherited.min_bid, 5);
         assert_eq!(inherited.builder_boost_factor, 125);
         assert_eq!(inherited.builders.len(), 1);
@@ -590,10 +676,15 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(store.get_validator_config(&validator).builders.is_empty());
+        assert!(
+            store
+                .get_validator_config(&validator, None)
+                .builders
+                .is_empty()
+        );
 
         store.delete_validator_config(&validator).unwrap();
-        let restored = store.get_validator_config(&validator);
+        let restored = store.get_validator_config(&validator, None);
         assert_eq!(restored.min_bid, 0);
         assert_eq!(restored.builder_boost_factor, 100);
         assert_eq!(restored.builders.len(), 1);
@@ -616,8 +707,8 @@ mod tests {
 
         let restarted = BuilderStore::open_or_create(directory.path()).unwrap();
         assert_eq!(
-            restarted.get_validator_config(&validator),
-            store.get_validator_config(&validator)
+            restarted.get_validator_config(&validator, None),
+            store.get_validator_config(&validator, None)
         );
 
         restarted.delete_validator_config(&validator).unwrap();
@@ -642,7 +733,12 @@ mod tests {
                 .insert(global_builder("https://global-builder.example", 7))
                 .is_err()
         );
-        assert!(store.get_validator_config(&validator).builders.is_empty());
+        assert!(
+            store
+                .get_validator_config(&validator, None)
+                .builders
+                .is_empty()
+        );
     }
 
     #[test]
@@ -667,12 +763,12 @@ mod tests {
         for handle in handles {
             handle.join().unwrap().unwrap();
         }
-        assert_eq!(store.get_validator_config(&first).min_bid, 11);
-        assert_eq!(store.get_validator_config(&second).min_bid, 22);
+        assert_eq!(store.get_validator_config(&first, None).min_bid, 11);
+        assert_eq!(store.get_validator_config(&second, None).min_bid, 22);
 
         let restarted = BuilderStore::open_or_create(directory.path()).unwrap();
-        assert_eq!(restarted.get_validator_config(&first).min_bid, 11);
-        assert_eq!(restarted.get_validator_config(&second).min_bid, 22);
+        assert_eq!(restarted.get_validator_config(&first, None).min_bid, 11);
+        assert_eq!(restarted.get_validator_config(&second, None).min_bid, 22);
     }
 
     #[test]
@@ -693,17 +789,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let empty =
-            futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                Ok::<_, ()>(signed_auth(data))
-            }));
+        let empty = futures::executor::block_on(store.builder_config(
+            &validator,
+            None,
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
         assert!(empty.builders.is_empty());
 
         store.delete_validator_config(&validator).unwrap();
-        let inherited =
-            futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                Ok::<_, ()>(signed_auth(data))
-            }));
+        let inherited = futures::executor::block_on(store.builder_config(
+            &validator,
+            None,
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
         assert_eq!(inherited.builders.len(), 1);
         assert_eq!(inherited.builders[0].max_execution_payment, 7);
     }
@@ -716,10 +814,11 @@ mod tests {
         let url = "HTTPS://Builder.Example:443/path?query#fragment";
         store.insert(global_builder(url, 9)).unwrap();
 
-        let inherited =
-            futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                Ok::<_, ()>(signed_auth(data))
-            }));
+        let inherited = futures::executor::block_on(store.builder_config(
+            &validator,
+            None,
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
         assert_eq!(
             &*inherited.builders[0].auth.message.data,
             b"builder.example"
@@ -745,10 +844,11 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let config =
-                futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                    Ok::<_, ()>(signed_auth(data))
-                }));
+            let config = futures::executor::block_on(store.builder_config(
+                &validator,
+                None,
+                |data| async move { Ok::<_, ()>(signed_auth(data)) },
+            ));
             assert_eq!(&*config.builders[0].auth.message.data, expected.as_slice());
             assert_eq!(
                 config.builders[0].max_execution_payment,
@@ -781,10 +881,11 @@ mod tests {
         store.insert(global).unwrap();
         config.builders.as_mut().unwrap()[0].auth_data = Some(explicit.clone());
         store.set_validator_config(&validator, config).unwrap();
-        let signed =
-            futures::executor::block_on(store.builder_config(&validator, |data| async move {
-                Ok::<_, ()>(signed_auth(data))
-            }));
+        let signed = futures::executor::block_on(store.builder_config(
+            &validator,
+            None,
+            |data| async move { Ok::<_, ()>(signed_auth(data)) },
+        ));
         assert_eq!(signed.builders[0].auth.message.data, explicit);
         assert_eq!(signed.builders[0].max_execution_payment, 9);
     }
@@ -822,7 +923,7 @@ mod tests {
             )
             .unwrap();
 
-        let resolved = store.get_validator_config(&validator);
+        let resolved = store.get_validator_config(&validator, None);
         assert_eq!(resolved.builders[0].max_execution_payment, 9);
         assert_eq!(resolved.builders[1].max_execution_payment, 0);
     }

@@ -490,9 +490,9 @@ pub struct ValidatorClient {
         help = "Defines the boost factor, \
                 a percentage multiplier to apply to the builder's payload value \
                 when choosing between a builder payload header and payload from \
-                the local execution node. From Gloas, supplies the global builder_boost_factor \
-                when builder_definitions.yml leaves it at 100. Any other file value takes \
-                precedence.",
+                the local execution node. From Gloas, used when builder_definitions.yml \
+                leaves the global builder_boost_factor at 100. Per-validator values in \
+                builder_definitions.yml and validator_definitions.yml take precedence.",
         conflicts_with = "prefer_builder_proposals",
         display_order = 0
     )]
@@ -501,7 +501,8 @@ pub struct ValidatorClient {
     #[clap(
         long,
         help = "If this flag is set, Lighthouse will always prefer blocks \
-                constructed by builders, regardless of payload value.",
+                constructed by builders, regardless of payload value. From Gloas, used \
+                when builder_definitions.yml leaves the global builder_boost_factor at 100.",
         display_order = 0,
         help_heading = FLAG_HEADER
     )]

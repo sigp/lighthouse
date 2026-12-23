@@ -38,6 +38,16 @@ defaults to `0`. CLI builders use the URL hostname as `auth_data` with no pinned
   `builder_definitions.yml` > CLI flags (when `builder_definitions.yml` has a default value).
   `--builder-urls` is only used when global `builders` is empty (lists are not combined), and
   per-validator `builders: []` still disables direct builders.
+- **Boost factor precedence:**
+  1. The validator's entry in `builder_definitions.yml`, or the value set with the keymanager API.
+  2. The validator's `builder_boost_factor` or `prefer_builder_proposals` in
+     `validator_definitions.yml`.
+  3. The global `builder_boost_factor` in `builder_definitions.yml`.
+  4. `--builder-boost-factor` or `--prefer-builder-proposals`.
+  5. The default, `100`.
+
+  `prefer_builder_proposals` sets the boost factor to the maximum value. A `builder_boost_factor` on
+  a global builder entry is a global value: levels 1 and 2 override it.
 - **Persistence:** CLI values are never written to `builder_definitions.yml` (even on keymanager
   updates).
 - **Scope:** Applies from Gloas without `--builder-proposals` (pre-Gloas behavior is unchanged). Use

@@ -24,9 +24,10 @@ Options:
       --builder-boost-factor <UINT64>
           Defines the boost factor, a percentage multiplier to apply to the
           builder's payload value when choosing between a builder payload header
-          and payload from the local execution node. From Gloas, supplies the
-          global builder_boost_factor when builder_definitions.yml leaves it at
-          100. Any other file value takes precedence.
+          and payload from the local execution node. From Gloas, used when
+          builder_definitions.yml leaves the global builder_boost_factor at 100.
+          Per-validator values in builder_definitions.yml and
+          validator_definitions.yml take precedence.
       --builder-max-execution-payment <GWEI>
           Maximum trusted execution payment in gwei for each URL in
           --builder-urls. Defaults to 0. Applies from Gloas when
@@ -312,7 +313,8 @@ Flags:
           Enable the Prometheus metrics HTTP server. Disabled by default.
       --prefer-builder-proposals
           If this flag is set, Lighthouse will always prefer blocks constructed
-          by builders, regardless of payload value.
+          by builders, regardless of payload value. From Gloas, used when
+          builder_definitions.yml leaves the global builder_boost_factor at 100.
       --stateless-block-production
           Request the execution payload with each Gloas block and publish the
           self-built payload envelope from that response, so it can be published

@@ -395,7 +395,11 @@ impl Config {
         config.validator_store.builder_boost_factor = validator_client_config.builder_boost_factor;
         config.builder_config = BuilderStoreConfig {
             min_bid: validator_client_config.builder_min_bid,
-            builder_boost_factor: validator_client_config.builder_boost_factor,
+            builder_boost_factor: if validator_client_config.prefer_builder_proposals {
+                Some(u64::MAX)
+            } else {
+                validator_client_config.builder_boost_factor
+            },
             builders: validator_client_config
                 .builder_urls
                 .as_ref()

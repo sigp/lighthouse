@@ -712,7 +712,10 @@ fn prefer_builder_proposals_flag() {
     CommandLineTest::new()
         .flag("prefer-builder-proposals", None)
         .run()
-        .with_config(|config| assert!(config.validator_store.prefer_builder_proposals));
+        .with_config(|config| {
+            assert!(config.validator_store.prefer_builder_proposals);
+            assert_eq!(config.builder_config.builder_boost_factor, Some(u64::MAX));
+        });
 }
 #[test]
 fn no_prefer_builder_proposals_flag() {

@@ -226,18 +226,24 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BuilderPreferencesServ
                 let config = self
                     .inner
                     .configured_builders
-                    .builder_config(&pubkey, |auth_data| {
-                        self.inner.request_auth_cache.get_or_sign(
-                            slot,
-                            pubkey,
-                            auth_data,
-                            |request_auth_v1| {
-                                self.inner
-                                    .validator_store
-                                    .sign_request_auth_v1(pubkey, request_auth_v1)
-                            },
-                        )
-                    })
+                    .builder_config(
+                        &pubkey,
+                        self.inner
+                            .validator_store
+                            .validator_definitions_builder_boost_factor(&pubkey),
+                        |auth_data| {
+                            self.inner.request_auth_cache.get_or_sign(
+                                slot,
+                                pubkey,
+                                auth_data,
+                                |request_auth_v1| {
+                                    self.inner
+                                        .validator_store
+                                        .sign_request_auth_v1(pubkey, request_auth_v1)
+                                },
+                            )
+                        },
+                    )
                     .await;
 
                 // A `BuilderPreferenceEntry` is a `BuilderEntry` narrowed to what a builder may see:

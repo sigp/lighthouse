@@ -332,6 +332,7 @@ impl BuilderConfigFile {
     pub fn resolved_for(
         &self,
         validator_pubkey: &PublicKeyBytes,
+        validator_definitions_boost_factor: Option<u64>,
         cli_config: &Config,
     ) -> ResolvedBuilderConfig {
         let global_min_bid = resolve_global_u64(self.min_bid, cli_config.min_bid, 0);
@@ -352,8 +353,9 @@ impl BuilderConfigFile {
         };
         let validator_config = self.validator_configs.get(&validator_pubkey.to_string());
         let validator_min_bid = validator_config.and_then(|config| config.min_bid);
-        let validator_builder_boost_factor =
-            validator_config.and_then(|config| config.builder_boost_factor);
+        let validator_builder_boost_factor = validator_config
+            .and_then(|config| config.builder_boost_factor)
+            .or(validator_definitions_boost_factor);
         let min_bid = validator_min_bid.unwrap_or(global_min_bid);
         let builder_boost_factor =
             validator_builder_boost_factor.unwrap_or(global_builder_boost_factor);
