@@ -309,9 +309,9 @@ impl<E: EthSpec> GossipTester<E> {
         let harness_builder = || {
             BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
                 .spec(spec.clone())
-                // The upstream vectors exercise the consensus-spec gossip rules for slashings.
+                // The vectors disable attester slashings from the Gloas fork epoch.
                 .chain_config(ChainConfig {
-                    allow_attester_slashings: true,
+                    attester_slashings_disabled_epoch: spec.gloas_fork_epoch,
                     ..ChainConfig::default()
                 })
                 .keypairs(vec![])
