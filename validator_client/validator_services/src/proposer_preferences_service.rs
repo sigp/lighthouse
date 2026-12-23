@@ -121,6 +121,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
         current_epoch: Epoch,
         published_preferences: &mut PublishedPreferences,
     ) {
+        let Some(current_slot) = self.slot_clock.now() else {
+            error!("Failed to read slot clock");
+            return;
+        };
+
         for (epoch, fork_name) in [
             (
                 current_epoch,
@@ -135,13 +140,16 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
                 continue;
             }
 
-            let (dependent_root, duties) = {
+            let (dependent_root, mut duties) = {
                 let proposers = self.duties_service.proposers.read();
                 match proposers.get(&epoch) {
                     Some((root, duties)) => (*root, duties.clone()),
                     None => continue,
                 }
             };
+
+            // Do not send duties for passed slots
+            duties.retain(|duty| duty.slot >= current_slot);
 
             let published = published_preferences
                 .entry((epoch, dependent_root))
@@ -900,5 +908,27 @@ mod tests {
 
         // The mock BN should be called once for each poll_and_publish_preferences call
         mock_ssz.expect(2).assert();
+    }
+
+    #[tokio::test]
+    async fn poll_does_not_publish_passed_slots() {
+        let mut test_harness = TestHarness::new_with_validators(1).await;
+
+        // Assign the duty to the first slot of the epoch (slot 0), which has passed by slot 1.
+        let current_epoch = Epoch::new(0);
+        test_harness.insert_proposer_duties(current_epoch);
+        test_harness.service.slot_clock.set_slot(1);
+
+        let mock_ssz = test_harness
+            .harness
+            .mock_beacon_node_1
+            .mock_post_validator_proposer_preferences_ssz();
+
+        test_harness
+            .service
+            .poll_and_publish_preferences(current_epoch, &mut HashMap::new())
+            .await;
+        // beacon node isn't called since it has passed the slot
+        mock_ssz.expect(0).assert();
     }
 }
