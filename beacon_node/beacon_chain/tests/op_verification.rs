@@ -533,17 +533,17 @@ async fn attester_slashing_duplicate_in_state() {
 }
 
 fn get_fork_harness(fork_name: ForkName) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    slashing_harness(fork_name.make_genesis_spec(E::default_spec()), true)
+    slashing_harness(
+        fork_name.make_genesis_spec(E::default_spec()),
+        Epoch::max_value(),
+    )
 }
 
 fn slashing_harness(
     mut spec: ChainSpec,
-    allow_attester_slashings: bool,
+    attester_slashings_disabled_epoch: Epoch,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    // The enforcing tests start EIP-8560 at Gloas.
-    if !allow_attester_slashings && let Some(gloas) = spec.gloas_fork_epoch {
-        spec.attester_slashings_disabled_epoch = gloas;
-    }
+    spec.attester_slashings_disabled_epoch = attester_slashings_disabled_epoch;
     let spec = Arc::new(spec);
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec)
@@ -572,7 +572,7 @@ fn equivocating_indices(harness: &BeaconChainHarness<EphemeralHarnessType<E>>) -
 #[tokio::test]
 async fn eip_8560_ignores_standalone_slashings() {
     for fork in [ForkName::Gloas, ForkName::Heze] {
-        let harness = slashing_harness(fork.make_genesis_spec(E::default_spec()), false);
+        let harness = slashing_harness(fork.make_genesis_spec(E::default_spec()), Epoch::new(0));
         for indices in [vec![0], vec![0, 1]] {
             assert!(matches!(
                 harness
@@ -588,8 +588,8 @@ async fn eip_8560_ignores_standalone_slashings() {
 #[tokio::test]
 async fn eip_8560_block_import_gossip_and_production() {
     let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
-    let unrestricted = slashing_harness(spec.clone(), true);
-    let enforcing = slashing_harness(spec, false);
+    let unrestricted = slashing_harness(spec.clone(), Epoch::max_value());
+    let enforcing = slashing_harness(spec, Epoch::new(0));
     unrestricted.add_attester_slashing(vec![0]).unwrap();
     let (contents, _, _) = unrestricted
         .make_block_with_envelope(
@@ -669,8 +669,8 @@ async fn eip_8560_block_import_gossip_and_production() {
 #[tokio::test]
 async fn eip_8560_rejected_gossip_block_does_not_mark_proposer_seen() {
     let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
-    let unrestricted = slashing_harness(spec.clone(), true);
-    let enforcing = slashing_harness(spec, false);
+    let unrestricted = slashing_harness(spec.clone(), Epoch::max_value());
+    let enforcing = slashing_harness(spec, Epoch::new(0));
     let slot = enforcing.get_current_slot();
 
     unrestricted.add_attester_slashing(vec![0]).unwrap();
@@ -710,7 +710,7 @@ async fn eip_8560_rejected_gossip_block_does_not_mark_proposer_seen() {
 async fn eip_8560_uses_store_epoch_for_gossip_and_block_epoch_for_import() {
     let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
     spec.gloas_fork_epoch = Some(Epoch::new(1));
-    let harness = slashing_harness(spec, false);
+    let harness = slashing_harness(spec, Epoch::new(1));
     let slashing = harness.make_attester_slashing(vec![0, 1]);
     let ObservationOutcome::New(verified) = harness
         .chain
