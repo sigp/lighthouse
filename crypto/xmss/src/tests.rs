@@ -144,6 +144,125 @@ fn verifies_the_lean_xmss_known_answer() {
     assert!(XmssSignature::from_bytes(truncated).is_err());
 }
 
+/// Cross-check public keys and SHA-256 digests of signatures and caches against
+/// py-lean-pq 0.25.0 for the same seed, leaf range, message and leaf index.
+#[test]
+fn matches_python_bindings() {
+    let vectors = [
+        (
+            0x01,
+            0x02,
+            LEAVES,
+            LEAF,
+            "0xebca437c4df3c3e6cf2d7f5f56f72d62021a6ce5b1980b7268e2fdd18d339125486cd62e4492a8b1",
+            "8a46e2104db01e5c358f9db51d32f5a077876ffdd07c1f58bb7005b0eb2bcecd",
+            "87b08de2be12d830f627151edf29a1d9e73e5f1b26714e7b798e97a0cb1a2101",
+        ),
+        (
+            0x34,
+            0xf2,
+            LEAVES,
+            LAST_LEAF,
+            "0x4cd49bb45e83d27fcda0fd3dcfd4a227435b16d47df7718833ffcec2be394ef2ed9d446231a56193",
+            "41cdfe1000f85846d99b0683c4a37544aecedba0f4b8727a1bdf2a6ec825820d",
+            "05fddbddf95ec6823dcc2d2749315e5fae1da6362a5f70b86b5937c115735f26",
+        ),
+        (
+            0x34,
+            0xf2,
+            0..=15,
+            3,
+            "0x13bb80d0acbf1419e2bc24cc8770229036f262b06852db0526b7f3fe67601bc02cf56bb642ccd43e",
+            "9c47332a8b83a735bcfc4820752430841dd68eeef5d59a040ff13d6977add341",
+            "68a3779a9e4117f550d06fe3fa4dc8a819291da7afe90916ae8156b774904a36",
+        ),
+        // A range that spans two of the subtrees that a signature recomputes.
+        (
+            0x34,
+            0xf2,
+            1020..=1030,
+            1024,
+            "0x6d0f963fd81d1d83efbca902dc75845340e7c89240d4a35eb16c3ea0b3b4e8931db558d536b269b2",
+            "2e67006e9c3425aace150f6628f02fe5e3df2e990feb5a6ab37d42813ab499e5",
+            "0245d1c3009f55a68eb67841538090b27e583bbb2ec6844765035f5ff2244682",
+        ),
+    ];
+    for (seed_byte, message_byte, leaf_indices, leaf, public_key, signature_digest, cache_digest) in
+        vectors
+    {
+        let secret_key = XmssSecretKey::from_seed_pruned(&seed(seed_byte), leaf_indices).unwrap();
+        assert_eq!(secret_key.public_key().to_string(), public_key);
+
+        let signature = secret_key.sign(&message(message_byte), leaf).unwrap();
+        assert_eq!(signature.leaf_index(), leaf);
+        assert_eq!(
+            hex::encode(ethereum_hashing::hash_fixed(signature.as_bytes())),
+            signature_digest
+        );
+        assert!(verify(
+            &secret_key.public_key(),
+            &message(message_byte),
+            &signature
+        ));
+        assert_eq!(
+            hex::encode(ethereum_hashing::hash_fixed(&secret_key.cache_to_bytes())),
+            cache_digest
+        );
+    }
+}
+
+#[test]
+fn cache_reloads_the_key() {
+    let seed = seed(0x34);
+    let message = message(0xf2);
+    let leaf_indices = 1020..=1030;
+    let key = XmssSecretKey::from_seed_pruned(&seed, leaf_indices.clone()).unwrap();
+    let bytes = key.cache_to_bytes();
+    assert_eq!(bytes[..4], 1020_u32.to_le_bytes());
+    assert_eq!(bytes[4..8], 1030_u32.to_le_bytes());
+
+    let restored = XmssSecretKey::from_cache_bytes(&seed, key.public_key(), &bytes).unwrap();
+    assert_eq!(restored.public_key(), key.public_key());
+    assert_eq!(restored.leaf_indices(), leaf_indices);
+    assert_eq!(restored.cache_to_bytes(), bytes);
+    for leaf in [1020, 1023, 1024, 1030] {
+        assert_eq!(
+            restored.sign(&message, leaf).unwrap(),
+            key.sign(&message, leaf).unwrap(),
+            "leaf {leaf}"
+        );
+    }
+    assert!(restored.sign(&message, 1031).is_err());
+
+    let reload = |data: &[u8]| XmssSecretKey::from_cache_bytes(&seed, key.public_key(), data);
+    // Truncated, extended, another range, an empty range.
+    assert!(reload(&bytes[..bytes.len() - 1]).is_none());
+    assert!(reload(&bytes[..7]).is_none());
+    let mut extended = bytes.clone();
+    extended.push(0);
+    assert!(reload(&extended).is_none());
+    let mut other_range = bytes.clone();
+    other_range[0] ^= 1;
+    assert!(reload(&other_range).is_none());
+    let mut empty_range = bytes.clone();
+    empty_range[..4].copy_from_slice(&1031_u32.to_le_bytes());
+    assert!(reload(&empty_range).is_none());
+    // Another seed, another public key.
+    assert!(XmssSecretKey::from_cache_bytes(&[0x35; 32], key.public_key(), &bytes).is_none());
+    assert!(XmssSecretKey::from_cache_bytes(&seed, XmssPublicKey::empty(), &bytes).is_none());
+}
+
+#[test]
+fn cache_with_a_tampered_tree_level_is_refused() {
+    let seed = seed(0x34);
+    let key = XmssSecretKey::from_seed_pruned(&seed, 1020..=1030).unwrap();
+    let mut bytes = key.cache_to_bytes();
+    // The two ends of the range, then one 20-byte node for each of the two subtrees.
+    assert_eq!(bytes.len(), 8 + 2 * 20);
+    bytes[8] ^= 1;
+    assert!(XmssSecretKey::from_cache_bytes(&seed, key.public_key(), &bytes).is_none());
+}
+
 #[test]
 fn verify_binds_key_leaf_and_message() {
     let secret_key = secret_key(1);

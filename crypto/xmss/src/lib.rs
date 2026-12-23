@@ -186,7 +186,7 @@ impl XmssSecretKey {
     /// Use `0..=LeafIndex::MAX` for a full key and smaller ranges for testing.
     ///
     /// This hashes every one-time key in the range and can take hours for a full key.
-    /// Run it off the async executor.
+    /// Run it off the async executor and save the public tree cache for future use.
     pub fn from_seed_pruned(
         seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
         leaf_indices: RangeInclusive<LeafIndex>,
@@ -203,6 +203,24 @@ impl XmssSecretKey {
     ) -> Result<Self, Error> {
         let seed = Zeroizing::new(fixed_bytes::<XMSS_SECRET_KEY_BYTES_LEN>(seed)?);
         Self::from_seed_pruned(&seed, leaf_indices)
+    }
+
+    /// Reloads a key from its seed and public tree cache. Returns `None` on mismatch.
+    ///
+    /// The caller must authenticate `public_key` independently of the cache. An attacker
+    /// who can replace both could cause reuse of a one-time key.
+    pub fn from_cache_bytes(
+        seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
+        public_key: XmssPublicKey,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        let public_key = LeanXmssPublicKey::from_bytes(public_key.as_bytes());
+        LeanXmssExpandedSecretKey::from_cache_bytes(seed, &public_key, bytes).map(Self)
+    }
+
+    /// The public leaf range and cached tree nodes. This contains no signing history.
+    pub fn cache_to_bytes(&self) -> Vec<u8> {
+        self.0.cache_to_bytes()
     }
 
     pub fn public_key(&self) -> XmssPublicKey {
