@@ -1,7 +1,7 @@
 use crate::attestation_verification::{
     Error as AttestationError, VerifiedAggregatedAttestation, VerifiedAttestation,
-    VerifiedUnaggregatedAttestation, batch_verify_aggregated_attestations,
-    batch_verify_unaggregated_attestations,
+    VerifiedSingleAttestationIzar, VerifiedUnaggregatedAttestation,
+    batch_verify_aggregated_attestations, batch_verify_unaggregated_attestations,
 };
 use crate::attestation_weight;
 use crate::beacon_block_streamer::{BeaconBlockStreamer, CheckCaches};
@@ -2349,6 +2349,45 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_SUCCESSES);
             },
         )
+    }
+
+    /// Accepts a `SingleAttestationIzar` from the network and attempts to verify it, returning
+    /// `Ok(_)` if it is valid to be (re)broadcast on the gossip network.
+    ///
+    /// This verifies an XMSS signature: do not call it on an async executor thread.
+    pub fn verify_single_attestation_izar_for_gossip(
+        &self,
+        single_attestation: &SingleAttestationIzar,
+        subnet_id: Option<SubnetId>,
+    ) -> Result<VerifiedSingleAttestationIzar<T>, AttestationError> {
+        metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer =
+            metrics::start_timer(&metrics::UNAGGREGATED_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        VerifiedSingleAttestationIzar::verify(single_attestation, subnet_id, self).inspect(|_| {
+            metrics::inc_counter(&metrics::UNAGGREGATED_ATTESTATION_PROCESSING_SUCCESSES);
+        })
+    }
+
+    /// Adds a verified attestation of the Izar fork to the pool that block production builds the
+    /// attestations of a block from.
+    ///
+    /// An attestation that is too old for the pool, or already in it, is dropped.
+    pub fn add_to_single_attestation_pool(&self, verified: &VerifiedSingleAttestationIzar<T>) {
+        let _timer = metrics::start_timer(&metrics::ATTESTATION_PROCESSING_APPLY_TO_AGG_POOL);
+
+        let single_attestation = verified.single_attestation();
+        let outcome = self.single_attestation_pool.write().insert::<T::EthSpec>(
+            single_attestation,
+            verified.xmss_pubkey(),
+            verified.signing_root(),
+        );
+        trace!(
+            ?outcome,
+            attester_index = single_attestation.attester_index,
+            slot = single_attestation.data.slot.as_u64(),
+            "Stored single attestation"
+        );
     }
 
     /// Performs the same validation as `Self::verify_aggregated_attestation_for_gossip`, but for

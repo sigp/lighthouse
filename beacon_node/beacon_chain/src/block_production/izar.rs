@@ -499,8 +499,7 @@ mod tests {
     type E = MinimalEthSpec;
     type H = BeaconChainHarness<EphemeralHarnessType<E>>;
 
-    #[tokio::test]
-    async fn reimport_local_block_and_envelope() {
+    fn genesis_harness() -> (H, Vec<xmss::XmssSecretKey>) {
         let mut spec = ForkName::Izar.make_genesis_spec(E::default_spec());
         spec.core_size = 16;
         spec.orbit_size = 16;
@@ -551,6 +550,70 @@ mod tests {
             .mock_execution_layer()
             .build();
         harness.advance_slot();
+        (harness, keys)
+    }
+
+    #[tokio::test]
+    async fn single_attestation_gossip() {
+        use crate::attestation_verification::Error;
+        use types::{AttestationData, Checkpoint, SingleAttestationIzar, SubnetId};
+        let (harness, keys) = genesis_harness();
+        let chain = &harness.chain;
+        let slot = Slot::new(1);
+        let head = chain.canonical_head.cached_head();
+        let root = head.head_block_root();
+        let state = &head.snapshot.beacon_state;
+        let committee = state.get_beacon_committee(slot, 0).unwrap();
+        let i = committee.committee[0];
+        let data = AttestationData {
+            slot,
+            beacon_block_root: root,
+            target: Checkpoint {
+                root,
+                epoch: E::genesis_epoch(),
+            },
+            ..Default::default()
+        };
+        let domain = chain.spec.get_domain(
+            data.target.epoch,
+            Domain::BeaconAttester,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let signature = xmss_sign(&keys[i], data.signing_root(domain), 0).unwrap();
+        let mut vote = SingleAttestationIzar {
+            committee_index: 0,
+            attester_index: i as u64,
+            data,
+            signature: XmssSignature::empty(),
+        };
+        assert!(matches!(
+            chain.verify_single_attestation_izar_for_gossip(&vote, None),
+            Err(Error::InvalidSignature)
+        ));
+        vote.signature = signature;
+        assert!(matches!(
+            chain.verify_single_attestation_izar_for_gossip(&vote, Some(SubnetId::from(u64::MAX))),
+            Err(Error::InvalidSubnetId { .. })
+        ));
+        let verified = chain
+            .verify_single_attestation_izar_for_gossip(&vote, None)
+            .unwrap();
+        chain.apply_attestation_to_fork_choice(&verified).unwrap();
+        chain.add_to_single_attestation_pool(&verified);
+        assert_eq!(chain.single_attestation_pool.read().num_signatures(), 1);
+        assert!(matches!(
+            chain.verify_single_attestation_izar_for_gossip(&vote, None),
+            Err(Error::PriorAttestationKnown { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn reimport_local_block_and_envelope() {
+        let (harness, keys) = genesis_harness();
+        let spec = harness.spec.clone();
+        let slot = Slot::new(1);
+        let proof = VrfProof::default();
         let mut pre = harness.get_current_state();
         complete_state_advance(&mut pre, None, slot, None, &spec).unwrap();
         pre.build_caches(&spec).unwrap();
