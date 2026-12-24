@@ -1471,6 +1471,19 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         seen_timestamp,
                     ),
                 ),
+            // There are no aggregators from Izar on: every attestation is imported, whatever
+            // `should_process` says.
+            PubsubMessage::AttestationIzar(subnet_attestation) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_unaggregated_attestation_izar(
+                            message_id,
+                            peer_id,
+                            subnet_attestation.1,
+                            subnet_attestation.0,
+                            seen_timestamp,
+                        ),
+                ),
             PubsubMessage::BeaconBlock(block) => self.handle_beacon_processor_send_result(
                 self.network_beacon_processor.send_gossip_beacon_block(
                     message_id,
@@ -1513,6 +1526,25 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         proposer_slashing,
                     ),
                 )
+            }
+            PubsubMessage::ProposerSlashingIzar(proposer_slashing) => {
+                debug!(
+                    %peer_id,
+                    "Received a proposer slashing"
+                );
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_proposer_slashing_izar(message_id, peer_id, proposer_slashing),
+                )
+            }
+            // The beacon chain does not verify the builder bids and the proposer preferences of
+            // the Izar fork, which carry XMSS signatures. They are neither forwarded nor held
+            // against the peer.
+            PubsubMessage::ExecutionPayloadBidIzar(_) => {
+                self.ignore_unverified_izar_gossip(message_id, peer_id, "execution_payload_bid")
+            }
+            PubsubMessage::ProposerPreferencesIzar(_) => {
+                self.ignore_unverified_izar_gossip(message_id, peer_id, "proposer_preferences")
             }
             PubsubMessage::AttesterSlashing(attester_slashing) => {
                 debug!(
@@ -1628,6 +1660,17 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         ),
                 )
             }
+            PubsubMessage::PayloadAttestationIzar(payload_attestation_message) => {
+                trace!(%peer_id, "Received a payload attestation message");
+                self.handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_payload_attestation_izar(
+                            message_id,
+                            peer_id,
+                            payload_attestation_message,
+                        ),
+                )
+            }
             PubsubMessage::ExecutionPayloadBid(execution_payload_bid) => {
                 trace!(%peer_id, "Received a signed execution payload bid");
                 self.handle_beacon_processor_send_result(
@@ -1651,6 +1694,22 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 )
             }
         }
+    }
+
+    /// Tells gossipsub to neither forward nor penalise a message of the Izar fork that the beacon
+    /// chain has no verification for.
+    fn ignore_unverified_izar_gossip(
+        &mut self,
+        message_id: MessageId,
+        peer_id: PeerId,
+        kind: &'static str,
+    ) {
+        trace!(%peer_id, kind, "Ignoring a gossip message of the Izar fork");
+        self.libp2p.report_message_validation_result(
+            &peer_id,
+            message_id,
+            MessageAcceptance::Ignore,
+        );
     }
 
     fn handle_beacon_processor_send_result(

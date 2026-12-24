@@ -130,6 +130,34 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    /// Create a new `Work` event for an attestation of the Izar fork, which carries the XMSS
+    /// signature of its one attester.
+    pub fn send_unaggregated_attestation_izar(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        attestation: SingleAttestationIzar,
+        subnet_id: SubnetId,
+        seen_timestamp: Duration,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_attestation_izar(
+                message_id,
+                peer_id,
+                Box::new(attestation),
+                subnet_id,
+                ReprocessAllowance::BlockAndPayload,
+                seen_timestamp,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipAttestationIzar(Box::new(process_fn)),
+        })
+    }
+
     /// Create a new `Work` event for some aggregated attestation.
     pub fn send_aggregated_attestation(
         self: &Arc<Self>,
@@ -351,6 +379,28 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         })
     }
 
+    /// Create a new `Work` event for some proposer slashing of the Izar fork.
+    pub fn send_gossip_proposer_slashing_izar(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        proposer_slashing: Box<ProposerSlashingIzar>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_proposer_slashing_izar(
+                message_id,
+                peer_id,
+                *proposer_slashing,
+            );
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: false,
+            work: Work::GossipProposerSlashing(Box::new(process_fn)),
+        })
+    }
+
     /// Create a new `Work` event for some light client finality update.
     pub fn send_gossip_light_client_finality_update(
         self: &Arc<Self>,
@@ -518,6 +568,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let processor = self.clone();
         let process_fn = move || {
             processor.process_gossip_payload_attestation(
+                message_id,
+                peer_id,
+                payload_attestation_message,
+                ReprocessAllowance::BlockOnly,
+            )
+        };
+
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipPayloadAttestation(Box::new(process_fn)),
+        })
+    }
+
+    /// Create a new `Work` event for a payload attestation message of the Izar fork.
+    pub fn send_gossip_payload_attestation_izar(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        payload_attestation_message: Box<PayloadAttestationMessageIzar>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_gossip_payload_attestation_izar(
                 message_id,
                 peer_id,
                 payload_attestation_message,
