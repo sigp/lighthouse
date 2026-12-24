@@ -688,7 +688,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(body)
+                let envelope = <SignedExecutionPayloadEnvelope<E> as types::ForkVersionDecode>::from_ssz_bytes_by_fork(body,types::ForkName::Gloas)
                     .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
                 execution_payload_envelope.lock().unwrap().push(envelope);
                 vec![]
@@ -704,7 +704,11 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let contents = SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes(body)
+                let contents =
+                    SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes_for_fork(
+                        body,
+                        types::ForkName::Gloas,
+                    )
                     .expect(
                         "Failed to deserialize SignedExecutionPayloadEnvelopeContents from SSZ",
                     );

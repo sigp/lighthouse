@@ -292,19 +292,12 @@ pub fn execution_payload_envelope_xmss_signature_set<'a, E: EthSpec>(
             .map_err(|_| Error::BuilderUnknown(builder_index))?
     };
 
-    // Ensure the state's epoch matches the message's epoch before determining the fork.
+    // Backfill can use a state from an earlier epoch. The envelope slot determines the domain.
     let envelope_epoch = envelope.slot().epoch(E::slots_per_epoch());
-    if envelope_epoch != state.current_epoch() {
-        return Err(Error::SignedEnvelopeIncorrectEpoch {
-            state_epoch: state.current_epoch(),
-            envelope_epoch,
-        });
-    }
-
     let domain = spec.get_domain(
         envelope_epoch,
         Domain::BeaconBuilder,
-        &state.fork(),
+        &spec.fork_at_epoch(envelope_epoch),
         state.genesis_validators_root(),
     );
     let message = envelope.signing_root(domain);

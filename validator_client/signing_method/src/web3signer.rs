@@ -259,7 +259,8 @@ mod tests {
 
     #[test]
     fn execution_payload_envelope_request_shape() {
-        let envelope = ExecutionPayloadEnvelope::<E>::empty();
+        let envelope =
+            ExecutionPayloadEnvelope::<E>::Gloas(types::ExecutionPayloadEnvelopeGloas::empty());
         let value = serialize(
             MessageType::ExecutionPayloadEnvelope,
             Some(dummy_fork_info()),

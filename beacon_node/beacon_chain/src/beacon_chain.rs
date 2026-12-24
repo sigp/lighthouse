@@ -139,7 +139,7 @@ use state_processing::{
     epoch_cache::initialize_epoch_cache,
     per_block_processing,
     per_block_processing::{
-        apply_parent_execution_payload, errors::AttestationValidationError,
+        apply_parent_execution_requests, errors::AttestationValidationError,
         get_expected_withdrawals,
     },
     per_slot_processing,
@@ -3830,7 +3830,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .any(|c| matches!(c.as_ref(), DataColumnSidecar::Gloas(_)))
         {
             let bid = self.get_or_load_gloas_payload_bid(block_root).await?;
-            let block_slot = bid.message.slot;
+            let block_slot = bid.slot;
             if let Some(column) = custody_columns.iter().find(|c| c.slot() != block_slot) {
                 return Err(BlockError::DataColumnSlotMismatch {
                     column_index: *column.index(),
@@ -4369,7 +4369,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         slot: Slot,
         block_root: Hash256,
         custody_columns: DataColumnSidecarList<T::EthSpec>,
-        bid: Option<Arc<SignedExecutionPayloadBid<T::EthSpec>>>,
+        bid: Option<Arc<ExecutionPayloadBid<T::EthSpec>>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         // TODO(gloas) ensure that this check is no longer relevant post gloas
         self.check_data_column_sidecar_header_signature_and_slashability(
@@ -4411,7 +4411,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub(crate) async fn get_or_load_gloas_payload_bid(
         self: &Arc<Self>,
         block_root: Hash256,
-    ) -> Result<Arc<SignedExecutionPayloadBid<T::EthSpec>>, BlockError> {
+    ) -> Result<Arc<ExecutionPayloadBid<T::EthSpec>>, BlockError> {
         if let Some(bid) = self.pending_payload_cache.get_bid(&block_root) {
             return Ok(bid);
         }
@@ -5586,26 +5586,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // For Gloas, when the head payload is Full, we need to apply the parent's
         // execution requests to the state to get the correct withdrawals.
         if parent_payload_status == Some(fork_choice::PayloadStatus::Full) {
-            let cached_execution_requests = if parent_block_root == head_block_root {
-                cached_head
-                    .snapshot
-                    .execution_envelope
-                    .as_ref()
-                    .map(|summary| summary.execution_requests.clone())
+            let cached_envelope = if parent_block_root == head_block_root {
+                cached_head.snapshot.execution_envelope.clone()
             } else {
                 None
             };
-            let execution_requests = match cached_execution_requests {
-                Some(requests) => requests,
-                None => self
-                    .store
-                    .get_payload_envelope_summary(&parent_block_root)?
-                    .map(|summary| summary.execution_requests)
-                    .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
+            let envelope = match cached_envelope {
+                Some(envelope) => envelope,
+                None => Arc::new(
+                    self.store
+                        .get_payload_envelope_summary(&parent_block_root)?
+                        .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
+                ),
             };
 
-            apply_parent_execution_payload(&mut advanced_state, &execution_requests, &self.spec)
-                .map_err(Error::PrepareProposerFailed)?;
+            apply_parent_execution_requests(
+                &mut advanced_state,
+                envelope.execution_requests(),
+                &self.spec,
+            )
+            .map_err(Error::PrepareProposerFailed)?;
         }
 
         get_expected_withdrawals(&advanced_state, &self.spec)

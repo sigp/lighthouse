@@ -1128,3 +1128,15 @@ pub struct NewPayloadRequest<E: EthSpec> {
     pub parent_beacon_block_root: Hash256,
     pub execution_requests: ExecutionRequestsGloas<E>,
 }
+
+/// Spec type `NewPayloadRequestIzar`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode, TreeHash)]
+#[serde(bound = "E: EthSpec")]
+#[context_deserialize(ForkName)]
+#[tree_hash(struct_behaviour = "progressive_container", active_fields(1, 1, 1, 1))]
+pub struct NewPayloadRequestIzar<E: EthSpec> {
+    pub execution_payload: ExecutionPayloadGloas<E>,
+    pub versioned_hashes: VersionedHashes<E>,
+    pub parent_beacon_block_root: Hash256,
+    pub execution_requests: crate::ExecutionRequestsIzar<E>,
+}

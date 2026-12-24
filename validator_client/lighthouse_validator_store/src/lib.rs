@@ -1484,6 +1484,10 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             envelope.slot().epoch(E::slots_per_epoch()),
         );
 
+        if !matches!(envelope, ExecutionPayloadEnvelope::Gloas(_)) {
+            return Err(Error::UnsupportedBlockSignature);
+        }
+
         // Execution payload envelope signing is not slashable, bypass doppelganger protection.
         let signing_method = self.doppelganger_bypassed_signing_method(validator_pubkey)?;
 
@@ -1497,10 +1501,12 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await
             .map_err(Error::SpecificError)?;
 
-        Ok(SignedExecutionPayloadEnvelope {
-            message: envelope,
-            signature,
-        })
+        let ExecutionPayloadEnvelope::Gloas(message) = envelope else {
+            return Err(Error::UnsupportedBlockSignature);
+        };
+        Ok(SignedExecutionPayloadEnvelope::Gloas(
+            types::SignedExecutionPayloadEnvelopeGloas { message, signature },
+        ))
     }
 
     async fn sign_proposer_preferences(

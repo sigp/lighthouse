@@ -11,9 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use tracing::{debug, warn};
-use types::{
-    ChainSpec, ColumnIndex, Epoch, EthSpec, SignedBeaconBlock, SignedExecutionPayloadBid, Slot,
-};
+use types::{ChainSpec, ColumnIndex, Epoch, EthSpec, ExecutionPayloadBid, SignedBeaconBlock, Slot};
 
 /// A delay before making the CGC change effective to the data availability checker.
 pub const CUSTODY_CHANGE_DA_EFFECTIVE_DELAY_SECONDS: u64 = 30;
@@ -596,10 +594,7 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
         block.num_expected_blobs() > 0 && self.data_columns_required_for_epoch(block.epoch())
     }
 
-    pub fn data_columns_required_for_bid(
-        &self,
-        bid: &SignedExecutionPayloadBid<T::EthSpec>,
-    ) -> bool {
+    pub fn data_columns_required_for_bid(&self, bid: &ExecutionPayloadBid<T::EthSpec>) -> bool {
         bid.num_blobs_expected() > 0 && self.data_columns_required_for_epoch(bid.epoch())
     }
 

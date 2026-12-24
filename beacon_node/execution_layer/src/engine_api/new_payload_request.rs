@@ -10,7 +10,7 @@ use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionPayloadIzar, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsRef,
+    ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsRef,
 };
 
 #[superstruct(
@@ -47,7 +47,7 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
     #[superstruct(only(Heze), partial_getter(rename = "execution_payload_heze"))]
     pub execution_payload: &'block ExecutionPayloadHeze<E>,
     #[superstruct(only(Izar), partial_getter(rename = "execution_payload_izar"))]
-    pub execution_payload: &'block ExecutionPayloadIzar<E>,
+    pub execution_payload: &'block ExecutionPayloadGloas<E>,
     #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
     pub versioned_hashes: Vec<VersionedHash>,
     #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
@@ -85,7 +85,7 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Fulu(request) => ExecutionPayloadRef::Fulu(request.execution_payload),
             Self::Gloas(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
             Self::Heze(request) => ExecutionPayloadRef::Heze(request.execution_payload),
-            Self::Izar(request) => ExecutionPayloadRef::Izar(request.execution_payload),
+            Self::Izar(request) => ExecutionPayloadRef::Gloas(request.execution_payload),
         }
     }
 

@@ -208,7 +208,7 @@ where
     T: BeaconChainTypes<EthSpec = E>,
 {
     let block_root = block.canonical_root();
-    if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+    if let Ok(bid) = block.message().body().execution_payload_bid() {
         let columns = match data_sidecars {
             Some(DataSidecars::DataColumns(columns)) => columns
                 .iter()
@@ -342,8 +342,9 @@ fn update_proposal_signatures(
 fn update_envelope_block_root(snapshot: &mut SegmentSnapshot) {
     if let Some(envelope) = snapshot.execution_envelope.as_ref() {
         let mut envelope = envelope.as_ref().clone();
-        envelope.message.beacon_block_root = snapshot.beacon_block.canonical_root();
-        envelope.message.parent_beacon_block_root = snapshot.beacon_block.parent_root();
+        *envelope.message_mut().beacon_block_root_mut() = snapshot.beacon_block.canonical_root();
+        *envelope.message_mut().parent_beacon_block_root_mut() =
+            snapshot.beacon_block.parent_root();
         snapshot.execution_envelope = Some(Arc::new(envelope));
     }
 }
@@ -2496,11 +2497,7 @@ async fn range_sync_block_new_gloas_accepts_matching_envelope() {
     else {
         return;
     };
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2535,12 +2532,8 @@ async fn range_sync_block_new_gloas_rejects_slot_mismatch() {
         return;
     };
 
-    envelope.message.payload.slot_number += 1;
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    envelope.message_mut().payload_mut().slot_number += 1;
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2560,12 +2553,8 @@ async fn range_sync_block_new_gloas_rejects_builder_index_mismatch() {
         return;
     };
 
-    envelope.message.builder_index += 1;
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    *envelope.message_mut().builder_index_mut() += 1;
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2585,12 +2574,8 @@ async fn range_sync_block_new_gloas_rejects_block_hash_mismatch() {
         return;
     };
 
-    envelope.message.payload.block_hash = ExecutionBlockHash::repeat_byte(0x22);
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    envelope.message_mut().payload_mut().block_hash = ExecutionBlockHash::repeat_byte(0x22);
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2845,7 +2830,7 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
     let bid = checkpoint_block
         .message()
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .unwrap();
     let columns = generate_data_column_sidecars_from_block(&checkpoint_block, &harness.chain.spec);
     let available_envelope = AvailableEnvelope::new(
@@ -3144,14 +3129,10 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     let mut envelope = envelope.unwrap();
 
     // Manually modify the envelope signature
-    envelope.signature = junk_signature();
+    *envelope.signature_mut().unwrap() = junk_signature();
 
     let columns = generate_data_column_sidecars_from_block(&block, &harness.chain.spec);
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope = AvailableEnvelope::new(
         Arc::new(envelope),
         columns,
@@ -3213,11 +3194,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     );
     let envelope1 = chain_dump[0].execution_envelope.clone().unwrap();
     let columns1 = generate_data_column_sidecars_from_block(&block1, &harness.chain.spec);
-    let bid1 = block1
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid1 = block1.message().body().execution_payload_bid().unwrap();
     let available_envelope1 = AvailableEnvelope::new(
         envelope1,
         columns1,
@@ -3244,13 +3221,9 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let mut envelope2 =
         SignedExecutionPayloadEnvelope::clone(chain_dump[1].execution_envelope.as_ref().unwrap());
     // modify the envelope signature to make the envelope invalid
-    envelope2.signature = junk_signature();
+    *envelope2.signature_mut().unwrap() = junk_signature();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
-    let bid2 = block2
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid2 = block2.message().body().execution_payload_bid().unwrap();
     let available_envelope2 = AvailableEnvelope::new(
         Arc::new(envelope2),
         columns2,
@@ -3348,11 +3321,7 @@ async fn process_chain_segment_import_fails_without_parent_envelope() {
     );
     let envelope2 = chain_dump[1].execution_envelope.clone().unwrap();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
-    let bid2 = block2
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid2 = block2.message().body().execution_payload_bid().unwrap();
     let available_envelope2 = AvailableEnvelope::new(
         envelope2,
         columns2,
@@ -3448,11 +3417,7 @@ async fn process_chain_segment_full_and_empty_transitions() {
 
     // block1 with envelope
     let columns1 = generate_data_column_sidecars_from_block(&block1, &harness.chain.spec);
-    let bid1 = block1
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid1 = block1.message().body().execution_payload_bid().unwrap();
     let available_envelope1 = AvailableEnvelope::new(
         envelope1,
         columns1,
@@ -3482,11 +3447,7 @@ async fn process_chain_segment_full_and_empty_transitions() {
     // block3 has a valid envelope.
     let envelope3 = envelope3.unwrap();
     let columns3 = generate_data_column_sidecars_from_block(&block3, &harness.chain.spec);
-    let bid3 = block3
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid3 = block3.message().body().execution_payload_bid().unwrap();
     let available_envelope3 = AvailableEnvelope::new(
         Arc::new(envelope3),
         columns3,
@@ -3573,11 +3534,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_columns() {
 
     let import_harness = get_harness(VALIDATOR_COUNT, NodeCustodyType::Supernode);
 
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope = AvailableEnvelope::new(
         envelope,
         columns,

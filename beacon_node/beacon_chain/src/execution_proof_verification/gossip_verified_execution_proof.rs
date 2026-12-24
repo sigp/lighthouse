@@ -18,7 +18,9 @@ use types::execution::{
     ExecutionProof, ExecutionProofEnvelope, NewPayloadRequest, PublicInput,
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
-use types::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot, Slot};
+use types::{
+    ChainSpec, Domain, EthSpec, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+};
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
     pub chain: &'a Arc<BeaconChain<T>>,
@@ -242,9 +244,7 @@ fn get_execution_proof<T: BeaconChainTypes>(
         .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,
-        })?
-        .message;
-
+        })?;
     // Commitments live on the bid, not the envelope.
     let bid = load_gloas_payload_bid(block_root, chain)
         .map_err(|e| Error::BeaconChainError(Box::new(e)))?
@@ -253,26 +253,36 @@ fn get_execution_proof<T: BeaconChainTypes>(
         })?;
 
     let versioned_hashes = VersionedHashes::<T::EthSpec>::new(
-        bid.message
-            .blob_kzg_commitments
+        bid.blob_kzg_commitments
             .iter()
             .map(kzg_commitment_to_versioned_hash)
             .collect(),
     )
     .map_err(|e| Error::BeaconChainError(Box::new(BeaconChainError::SszTypesError(e))))?;
 
-    let new_payload_request = NewPayloadRequest::<T::EthSpec> {
-        execution_payload: payload_envelope.payload,
-        versioned_hashes,
-        parent_beacon_block_root: payload_envelope.parent_beacon_block_root,
-        execution_requests: payload_envelope.execution_requests,
+    let new_payload_request_root = match payload_envelope {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => NewPayloadRequest::<T::EthSpec> {
+            execution_payload: envelope.message.payload,
+            versioned_hashes,
+            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+            execution_requests: envelope.message.execution_requests,
+        }
+        .tree_hash_root(),
+        SignedExecutionPayloadEnvelope::Izar(envelope) => {
+            types::execution::NewPayloadRequestIzar::<T::EthSpec> {
+                execution_payload: envelope.message.payload,
+                versioned_hashes,
+                parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                execution_requests: envelope.message.execution_requests,
+            }
+            .tree_hash_root()
+        }
     };
-
     Ok(ExecutionProof {
         proof_data: proof_envelope.proof_data.clone(),
         proof_type: proof_envelope.proof_type,
         public_input: PublicInput {
-            new_payload_request_root: new_payload_request.tree_hash_root(),
+            new_payload_request_root,
             successful_validation: true,
             chain_id: chain.spec.deposit_chain_id,
             schema_id: STATELESS_INPUT_SCHEMA_ID,

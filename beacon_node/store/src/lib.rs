@@ -561,6 +561,54 @@ mod tests {
     }
 
     #[test]
+    fn izar_block_round_trip() {
+        type E = Spec;
+
+        let spec = Arc::new(ForkName::Izar.make_genesis_spec(E::default_spec()));
+        let mut block = BeaconBlockIzar::<E>::empty(&spec);
+        block.slot = Slot::new(3);
+        block.parent_root = Hash256::repeat_byte(0x11);
+        block.body.randao_reveal = VrfProof::from_elem(Bytes40::repeat_byte(0x22));
+        let signature =
+            XmssSignature::from_bytes(&[0x33; consts::pq::XMSS_SIGNATURE_SIZE]).unwrap();
+        let signed_block =
+            SignedBeaconBlock::from_block_izar(BeaconBlock::Izar(block), signature).unwrap();
+        let block_root = signed_block.canonical_root();
+
+        // With and without the block cache, which holds the full block.
+        for block_cache_size in [0, 1] {
+            let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
+                StoreConfig {
+                    block_cache_size,
+                    ..StoreConfig::default()
+                },
+                spec.clone(),
+            )
+            .unwrap();
+            store.put_block(&block_root, signed_block.clone()).unwrap();
+
+            // The blinded block is read back as the Izar variant, with its XMSS signature.
+            let blinded_block = store
+                .get_blinded_block(&block_root)
+                .unwrap()
+                .expect("block should exist");
+            assert!(matches!(blinded_block, SignedBeaconBlock::Izar(_)));
+            assert_eq!(blinded_block, signed_block.clone_as_blinded());
+            assert_eq!(blinded_block.canonical_root(), block_root);
+
+            // An Izar block has no payload to add: the full block is reconstructed from it alone.
+            assert_eq!(
+                store.get_full_block(&block_root).unwrap(),
+                Some(signed_block.clone())
+            );
+            assert_eq!(
+                store.make_full_block(&block_root, blinded_block).unwrap(),
+                signed_block
+            );
+        }
+    }
+
+    #[test]
     fn payload_envelope_summary_survives_payload_pruning() {
         type E = Spec;
 
@@ -572,65 +620,77 @@ mod tests {
         let block_root = Hash256::repeat_byte(0x11);
         let payload_hash = ExecutionBlockHash::repeat_byte(0x22);
         let slot = Slot::new(42);
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
-                payload: ExecutionPayloadGloas {
-                    block_hash: payload_hash,
-                    slot_number: slot,
-                    ..Default::default()
-                },
-                execution_requests: Default::default(),
-                builder_index: 42,
-                beacon_block_root: block_root,
-                parent_beacon_block_root: Hash256::repeat_byte(0x33),
-            },
-            signature: Signature::empty(),
+        let payload = ExecutionPayloadGloas {
+            block_hash: payload_hash,
+            slot_number: slot,
+            ..Default::default()
         };
+        let gloas_envelope =
+            SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas {
+                    payload: payload.clone(),
+                    execution_requests: Default::default(),
+                    builder_index: 42,
+                    beacon_block_root: block_root,
+                    parent_beacon_block_root: Hash256::repeat_byte(0x33),
+                },
+                signature: Signature::empty(),
+            });
+        let izar_envelope =
+            SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
+                message: ExecutionPayloadEnvelopeIzar {
+                    payload,
+                    execution_requests: Default::default(),
+                    builder_index: 42,
+                    beacon_block_root: block_root,
+                    parent_beacon_block_root: Hash256::repeat_byte(0x33),
+                },
+                signature: XmssSignature::empty(),
+            });
 
-        store.put_payload_envelope(&block_root, &envelope).unwrap();
-        let summary = store
-            .get_payload_envelope_summary(&block_root)
-            .unwrap()
-            .expect("summary should exist");
-        assert_eq!(summary.block_hash(), payload_hash);
-        assert_eq!(summary.slot(), slot);
-        assert!(store.get_payload_body(&block_root).unwrap().is_some());
-        assert!(
-            store
-                .get_signed_payload_envelope(&block_root)
-                .unwrap()
-                .is_some()
-        );
-
-        store
-            .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayload(block_root)])
-            .unwrap();
-        assert!(
-            store
+        // The store reads back the variant it was given, whatever the fork of the slot.
+        for envelope in [gloas_envelope, izar_envelope] {
+            store.put_payload_envelope(&block_root, &envelope).unwrap();
+            let summary = store
                 .get_payload_envelope_summary(&block_root)
                 .unwrap()
-                .is_some()
-        );
-        assert!(store.get_payload_body(&block_root).unwrap().is_none());
-        assert!(
-            store
-                .get_signed_payload_envelope(&block_root)
-                .unwrap()
-                .is_none()
-        );
-        assert!(store.payload_envelope_summary_exists(&block_root).unwrap());
+                .expect("summary should exist");
+            assert_eq!(summary.block_hash(), payload_hash);
+            assert_eq!(summary.slot(), slot);
+            assert!(store.get_payload_body(&block_root).unwrap().is_some());
+            assert_eq!(
+                store.get_signed_payload_envelope(&block_root).unwrap(),
+                Some(envelope)
+            );
 
-        store
-            .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayloadWithSummary(
-                block_root,
-            )])
-            .unwrap();
-        assert!(
             store
-                .get_payload_envelope_summary(&block_root)
-                .unwrap()
-                .is_none()
-        );
-        assert!(!store.payload_envelope_summary_exists(&block_root).unwrap());
+                .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayload(block_root)])
+                .unwrap();
+            assert_eq!(
+                store.get_payload_envelope_summary(&block_root).unwrap(),
+                Some(summary)
+            );
+            assert!(store.get_payload_body(&block_root).unwrap().is_none());
+            assert!(
+                store
+                    .get_signed_payload_envelope(&block_root)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.payload_envelope_summary_exists(&block_root).unwrap());
+
+            store
+                .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeletePayloadWithSummary(
+                    block_root,
+                )])
+                .unwrap();
+            assert!(
+                store
+                    .get_payload_envelope_summary(&block_root)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!store.payload_envelope_summary_exists(&block_root).unwrap());
+        }
     }
 }

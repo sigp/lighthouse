@@ -540,6 +540,7 @@ impl<E: EthSpec> GossipTester<E> {
             )?,
             Topic::ExecutionPayload => {
                 return self.process_execution_payload_envelope(
+                    fork_name,
                     path,
                     message_meta,
                     message_id,
@@ -633,6 +634,7 @@ impl<E: EthSpec> GossipTester<E> {
 
     fn process_execution_payload_envelope(
         &self,
+        fork_name: ForkName,
         path: &Path,
         message_meta: &MessageMeta,
         message_id: MessageId,
@@ -640,7 +642,9 @@ impl<E: EthSpec> GossipTester<E> {
     ) -> Result<MessageAcceptance, Error> {
         let bytes = snappy_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
         // The network rejects malformed SSZ, including oversized lists, before gossip processing.
-        let Ok(envelope) = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&bytes) else {
+        let Ok(envelope) =
+            SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(&bytes, fork_name)
+        else {
             return Ok(MessageAcceptance::Reject);
         };
         let seen_duration = self.set_message_time(message_meta)?;
@@ -879,10 +883,14 @@ impl<E: EthSpec> GossipTester<E> {
             .message
             .starts_with("execution_payload_envelope_")
         {
-            let envelope: SignedExecutionPayloadEnvelope<E> =
-                ssz_decode_file(&path.join(format!("{}.ssz_snappy", message_meta.message)))?;
+            let envelope: SignedExecutionPayloadEnvelope<E> = ssz_decode_file_with(
+                &path.join(format!("{}.ssz_snappy", message_meta.message)),
+                |bytes| {
+                    SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(bytes, fork_name)
+                },
+            )?;
             self.set_message_time(message_meta)?;
-            let payload = &envelope.message.payload;
+            let payload = envelope.payload();
             self.harness
                 .chain
                 .observed_execution_payloads
@@ -1179,7 +1187,12 @@ impl<E: EthSpec> GossipTester<E> {
         payload: &str,
     ) -> Result<(), Error> {
         let envelope: SignedExecutionPayloadEnvelope<E> =
-            ssz_decode_file(&path.join(format!("{payload}.ssz_snappy")))?;
+            ssz_decode_file_with(&path.join(format!("{payload}.ssz_snappy")), |bytes| {
+                SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    bytes,
+                    block.fork_name_unchecked(),
+                )
+            })?;
         let block_root = envelope.beacon_block_root();
         if block.canonical_root() != block_root {
             return Err(Error::FailedToParseTest(format!(
@@ -1188,7 +1201,7 @@ impl<E: EthSpec> GossipTester<E> {
             )));
         }
 
-        let execution_payload = &envelope.message.payload;
+        let execution_payload = envelope.payload();
         // Only replayed envelope messages populate the observed payload cache, which lets
         // `ignore_parent_block_hash_unknown` import a parent payload whose hash is not yet known.
         self.harness
@@ -1237,7 +1250,12 @@ impl<E: EthSpec> GossipTester<E> {
         payload_status: Option<PayloadStatus>,
     ) -> Result<(), Error> {
         let envelope: SignedExecutionPayloadEnvelope<E> =
-            ssz_decode_file(&path.join(format!("{payload}.ssz_snappy")))?;
+            ssz_decode_file_with(&path.join(format!("{payload}.ssz_snappy")), |bytes| {
+                SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    bytes,
+                    block.fork_name_unchecked(),
+                )
+            })?;
         let block_root = envelope.beacon_block_root();
         if block.canonical_root() != block_root {
             return Err(Error::FailedToParseTest(format!(
@@ -1245,7 +1263,7 @@ impl<E: EthSpec> GossipTester<E> {
                 block.canonical_root()
             )));
         }
-        let payload_block_hash = envelope.message.payload.block_hash;
+        let payload_block_hash = envelope.block_hash();
 
         // Setup payloads are preconditions, not under test, and have a zero block hash that fails
         // gossip verification. Skip it and import them directly.

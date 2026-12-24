@@ -22,7 +22,8 @@ use types::{
     LightClientBootstrap, LightClientBootstrapAltair, LightClientFinalityUpdate,
     LightClientFinalityUpdateAltair, LightClientOptimisticUpdate,
     LightClientOptimisticUpdateAltair, LightClientUpdate, MainnetEthSpec, MinimalEthSpec,
-    SignedBeaconBlockAltair, SignedBeaconBlockBase, SignedExecutionPayloadEnvelope,
+    SignedBeaconBlockAltair, SignedBeaconBlockBase, SignedExecutionPayloadEnvelopeGloas,
+    SignedExecutionPayloadEnvelopeIzar,
 };
 
 // Note: Hardcoding the `EthSpec` type for `SignedBeaconBlock` as min/max values is
@@ -64,10 +65,14 @@ pub static SIGNED_BEACON_BLOCK_BELLATRIX_MAX: LazyLock<usize> =
     + ssz::BYTES_PER_LENGTH_OFFSET); // Adding the additional ssz offset for the `ExecutionPayload` field
 
 pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN: LazyLock<usize> =
-    LazyLock::new(SignedExecutionPayloadEnvelope::<MainnetEthSpec>::min_size);
+    LazyLock::new(SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::min_size);
 
 pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX: LazyLock<usize> =
-    LazyLock::new(SignedExecutionPayloadEnvelope::<MainnetEthSpec>::max_size);
+    LazyLock::new(SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::max_size);
+
+/// The Izar envelope carries an XMSS signature and more request lists than the Gloas envelope.
+pub static SIGNED_EXECUTION_PAYLOAD_ENVELOPE_IZAR_MAX: LazyLock<usize> =
+    LazyLock::new(SignedExecutionPayloadEnvelopeIzar::<MainnetEthSpec>::max_size);
 
 pub static BLOB_SIDECAR_SIZE: LazyLock<usize> =
     LazyLock::new(BlobSidecar::<MainnetEthSpec>::max_size);
@@ -163,11 +168,20 @@ pub fn rpc_block_limits_by_fork(current_fork: ForkName) -> RpcLimits {
 }
 
 /// Returns the rpc limits for payload_envelope_by_range and payload_envelope_by_root responses.
-pub fn rpc_payload_limits() -> RpcLimits {
-    RpcLimits::new(
-        *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
-        *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX,
-    )
+///
+/// Note: As for blocks, the limits account for the envelopes of all previous valid forks.
+pub fn rpc_payload_limits(current_fork: ForkName) -> RpcLimits {
+    if current_fork.izar_enabled() {
+        RpcLimits::new(
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, // Gloas envelope is smaller than Izar envelopes
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_IZAR_MAX, // Izar envelope is larger than Gloas envelopes
+        )
+    } else {
+        RpcLimits::new(
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
+            *SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MAX,
+        )
+    }
 }
 
 fn rpc_light_client_updates_by_range_limits_by_fork(current_fork: ForkName) -> RpcLimits {
@@ -632,8 +646,12 @@ impl ProtocolId {
             Protocol::BlocksByRange => rpc_block_limits_by_fork(fork_context.current_fork_name()),
             Protocol::BlocksByRoot => rpc_block_limits_by_fork(fork_context.current_fork_name()),
             Protocol::BlocksByHead => rpc_block_limits_by_fork(fork_context.current_fork_name()),
-            Protocol::PayloadEnvelopesByRange => rpc_payload_limits(),
-            Protocol::PayloadEnvelopesByRoot => rpc_payload_limits(),
+            Protocol::PayloadEnvelopesByRange => {
+                rpc_payload_limits(fork_context.current_fork_name())
+            }
+            Protocol::PayloadEnvelopesByRoot => {
+                rpc_payload_limits(fork_context.current_fork_name())
+            }
             Protocol::BlobsByRange => rpc_blob_limits::<E>(),
             Protocol::BlobsByRoot => rpc_blob_limits::<E>(),
             Protocol::DataColumnsByRoot => {

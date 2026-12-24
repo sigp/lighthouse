@@ -1022,7 +1022,7 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
         envelope: &SignedExecutionPayloadEnvelope<E>,
         ops: &mut Vec<KeyValueStoreOp>,
     ) {
-        let payload = &envelope.message.payload;
+        let payload = envelope.payload();
         ops.push(KeyValueStoreOp::PutKeyValue(
             DBColumn::PayloadBody,
             key.as_slice().into(),
@@ -4057,8 +4057,8 @@ mod tests {
         let split_block_root = Hash256::repeat_byte(0x11);
         let withheld_block_root = Hash256::repeat_byte(0x22);
         let full_block_root = Hash256::repeat_byte(0x33);
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload: ExecutionPayloadGloas {
                     slot_number: Slot::new(2),
                     ..Default::default()
@@ -4069,7 +4069,7 @@ mod tests {
                 parent_beacon_block_root: Hash256::ZERO,
             },
             signature: Signature::empty(),
-        };
+        });
         store
             .put_payload_envelope(&full_block_root, &envelope)
             .expect("envelope should be stored");

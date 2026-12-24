@@ -279,7 +279,7 @@ mod get_blobs_v2 {
         let processing_status = fetch_and_process_engine_blobs_inner(
             mock_adapter,
             block_root,
-            PartialHeaderOrBid::Bid(bid.clone()),
+            PartialHeaderOrBid::Bid(Arc::new(bid.message.clone())),
             &custody_columns,
             publish_fn,
         )
@@ -648,7 +648,7 @@ mod get_blobs_v4 {
         let processing_status = fetch_and_process_engine_blobs_inner(
             mock_adapter,
             block_root,
-            PartialHeaderOrBid::Bid(bid),
+            PartialHeaderOrBid::Bid(Arc::new(bid.message.clone())),
             &CUSTODY_COLUMNS,
             publish_fn,
         )
@@ -690,7 +690,7 @@ mod get_blobs_v4 {
         let processing_status = fetch_and_process_engine_blobs_inner(
             mock_adapter,
             block_root,
-            PartialHeaderOrBid::Bid(bid),
+            PartialHeaderOrBid::Bid(Arc::new(bid.message.clone())),
             &CUSTODY_COLUMNS,
             publish_fn,
         )

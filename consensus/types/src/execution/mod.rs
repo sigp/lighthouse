@@ -27,7 +27,10 @@ pub use execution_payload::{
     WithdrawalsRef,
 };
 pub use execution_payload_bid::{EXECUTION_PAYLOAD_BID_ACTIVE_FIELDS, ExecutionPayloadBid};
-pub use execution_payload_envelope::ExecutionPayloadEnvelope;
+pub use execution_payload_envelope::{
+    ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeIzar,
+    ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
+};
 pub use execution_payload_header::{
     ExecutionPayloadHeader, ExecutionPayloadHeaderBellatrix, ExecutionPayloadHeaderCapella,
     ExecutionPayloadHeaderDeneb, ExecutionPayloadHeaderElectra, ExecutionPayloadHeaderFulu,
@@ -42,17 +45,19 @@ pub use execution_requests::{
     ExecutionRequests, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsIzar,
     ExecutionRequestsRef, RequestType, WithdrawalRequests,
 };
-pub use izar_payload_envelope::{ExecutionPayloadEnvelopeIzar, SignedExecutionPayloadEnvelopeIzar};
 pub use payload::{
     AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
     BlindedPayloadDeneb, BlindedPayloadElectra, BlindedPayloadFulu, BlindedPayloadRef,
     BlockProductionVersion, BlockType, ExecPayload, FullPayload, FullPayloadBellatrix,
     FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra, FullPayloadFulu, FullPayloadRef,
-    NewPayloadRequest, OwnedExecPayload, VersionedHashes,
+    NewPayloadRequest, NewPayloadRequestIzar, OwnedExecPayload, VersionedHashes,
 };
 pub use signed_bls_to_execution_change::SignedBlsToExecutionChange;
 pub use signed_execution_payload_bid::{SignedExecutionPayloadBid, SignedExecutionPayloadBidIzar};
 pub use signed_execution_payload_envelope::{
     ExecutionPayloadBody, ExecutionPayloadHeaderGloas, SignedExecutionPayloadEnvelope,
-    SignedExecutionPayloadEnvelopeSummary,
+    SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeIzar,
+    SignedExecutionPayloadEnvelopeRef, SignedExecutionPayloadEnvelopeRefMut,
+    SignedExecutionPayloadEnvelopeSummary, SignedExecutionPayloadEnvelopeSummaryGloas,
+    SignedExecutionPayloadEnvelopeSummaryIzar, SignedExecutionPayloadEnvelopeSummaryRef,
 };

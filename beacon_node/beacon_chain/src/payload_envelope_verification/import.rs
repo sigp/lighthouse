@@ -14,7 +14,7 @@ use state_processing::{
 use store::StoreOp;
 use tracing::{debug, error, info, info_span, instrument, warn};
 use types::{
-    BlockImportSource, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
+    BlockImportSource, ExecutionPayloadBid, Hash256, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope,
 };
 
@@ -67,10 +67,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .block
                 .message()
                 .body()
-                .signed_execution_payload_bid()?
+                .execution_payload_bid()?
                 .clone(),
         );
-        let builder_index = bid.message.builder_index;
+        let builder_index = bid.builder_index;
 
         // Set observed time if not already set. Usually this should be set by gossip or RPC,
         // but just in case we set it again here (useful for tests).
@@ -178,7 +178,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     async fn check_envelope_availability_and_import(
         self: &Arc<Self>,
         envelope: AvailabilityPendingExecutedEnvelope<T::EthSpec>,
-        bid: &Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        bid: &Arc<ExecutionPayloadBid<T::EthSpec>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         let slot = envelope.envelope.slot();
         let availability = self
@@ -280,7 +280,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .on_payload_envelope_received(
                 block_root,
                 payload_verification_status,
-                signed_envelope.message().payload.block_hash,
+                signed_envelope.message().block_hash(),
             )
             .map_err(|e| EnvelopeError::InternalError(format!("{e:?}")))?;
 
@@ -330,8 +330,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         drop(fork_choice);
 
         self.observed_execution_payloads.insert(
-            signed_envelope.message.payload.block_hash,
-            signed_envelope.message.payload.gas_limit,
+            signed_envelope.payload().block_hash,
+            signed_envelope.payload().gas_limit,
         );
 
         // We're declaring the envelope "imported" at this point, since fork choice and the DB know
@@ -392,7 +392,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
             event_handler.register(EventKind::ExecutionPayload(SseExecutionPayload {
                 slot: envelope_slot,
-                builder_index: signed_envelope.message.builder_index,
+                builder_index: signed_envelope.builder_index(),
                 block_hash: signed_envelope.block_hash(),
                 block_root,
                 execution_optimistic,

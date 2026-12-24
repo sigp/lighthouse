@@ -19,9 +19,8 @@ use state_processing::signature_sets::{
 };
 use tracing::debug;
 use types::{
-    BeaconState, Builder, ChainSpec, EthSpec, ExecutionPayloadBid, ExecutionRequestsGloas,
-    SignedExecutionPayloadBid, SignedProposerPreferences, Slot,
-    consts::gloas::PAYLOAD_BUILDER_VERSION,
+    BeaconState, Builder, ChainSpec, EthSpec, ExecutionPayloadBid, SignedExecutionPayloadBid,
+    SignedProposerPreferences, Slot, consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 pub(crate) fn verify_bid_slot(bid_slot: Slot, current_slot: Slot) -> Result<(), PayloadBidError> {
@@ -245,17 +244,22 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
             parent_block_hash: bid.parent_block_hash,
         })?;
 
-    Ok(builder_exit_requested(
-        builder,
-        &parent_summary.execution_requests,
-    ))
+    let builder_exits = match &parent_summary {
+        types::SignedExecutionPayloadEnvelopeSummary::Gloas(summary) => {
+            &summary.execution_requests.builder_exits[..]
+        }
+        types::SignedExecutionPayloadEnvelopeSummary::Izar(summary) => {
+            &summary.execution_requests.builder_exits[..]
+        }
+    };
+    Ok(builder_exit_requested(builder, builder_exits))
 }
 
-pub(crate) fn builder_exit_requested<E: EthSpec>(
+pub(crate) fn builder_exit_requested(
     builder: &Builder,
-    execution_requests: &ExecutionRequestsGloas<E>,
+    builder_exits: &[types::BuilderExitRequest],
 ) -> bool {
-    execution_requests.builder_exits.iter().any(|request| {
+    builder_exits.iter().any(|request| {
         request.pubkey == builder.pubkey && request.source_address == builder.execution_address
     })
 }

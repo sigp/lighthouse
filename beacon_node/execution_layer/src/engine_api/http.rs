@@ -901,6 +901,38 @@ impl HttpJsonRpc {
         Ok(response.into())
     }
 
+    /// The payload of an Izar envelope is a Gloas payload, sent with the execution requests of Izar.
+    /// The request lists that are new in Izar are left out when they are empty, as every empty
+    /// list is, so an execution engine that knows the Gloas requests only accepts the call
+    /// unless the payload has any of them.
+    pub async fn new_payload_v5_izar<E: EthSpec>(
+        &self,
+        new_payload_request_izar: NewPayloadRequestIzar<'_, E>,
+    ) -> Result<PayloadStatusV1, Error> {
+        let params = json!([
+            JsonExecutionPayload::Gloas(
+                new_payload_request_izar
+                    .execution_payload
+                    .clone()
+                    .try_into()?
+            ),
+            new_payload_request_izar.versioned_hashes,
+            new_payload_request_izar.parent_beacon_block_root,
+            types::ExecutionRequestsRef::Izar(new_payload_request_izar.execution_requests)
+                .get_execution_requests_list(),
+        ]);
+
+        let response: JsonPayloadStatusV1 = self
+            .rpc_request(
+                ENGINE_NEW_PAYLOAD_V5,
+                params,
+                ENGINE_NEW_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+            )
+            .await?;
+
+        Ok(response.into())
+    }
+
     pub async fn new_payload_v5_gloas<E: EthSpec>(
         &self,
         new_payload_request_gloas: NewPayloadRequestGloas<'_, E>,
@@ -1441,9 +1473,13 @@ impl HttpJsonRpc {
             NewPayloadRequest::Heze(_) => Err(Error::UnsupportedForkVariant(
                 "newPayload not implemented for Heze".to_string(),
             )),
-            NewPayloadRequest::Izar(_) => Err(Error::UnsupportedForkVariant(
-                "newPayload not implemented for Izar".to_string(),
-            )),
+            NewPayloadRequest::Izar(new_payload_request_izar) => {
+                if engine_capabilities.new_payload_v5 {
+                    self.new_payload_v5_izar(new_payload_request_izar).await
+                } else {
+                    Err(Error::RequiredMethodUnsupported("engine_newPayloadV5"))
+                }
+            }
         }
     }
 
