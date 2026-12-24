@@ -57,11 +57,10 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
         partial_getter(rename = "execution_requests_electra")
     )]
     pub execution_requests: &'block ExecutionRequestsElectra<E>,
-    #[superstruct(
-        only(Gloas, Heze, Izar),
-        partial_getter(rename = "execution_requests_gloas")
-    )]
+    #[superstruct(only(Gloas, Heze), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: &'block ExecutionRequestsGloas<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    pub execution_requests: &'block types::ExecutionRequestsIzar<E>,
 }
 
 impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
@@ -115,7 +114,7 @@ impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
             Self::Fulu(r) => Some(ExecutionRequestsRef::Electra(r.execution_requests)),
             Self::Gloas(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
             Self::Heze(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
-            Self::Izar(r) => Some(ExecutionRequestsRef::Gloas(r.execution_requests)),
+            Self::Izar(r) => Some(ExecutionRequestsRef::Izar(r.execution_requests)),
         }
     }
 

@@ -946,13 +946,19 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
         }
 
         let block_hash = if let PayloadAttributes::V4(attributes) = attributes {
-            let default_execution_requests = ExecutionRequests::Gloas(Default::default());
+            let default_execution_requests =
+                if matches!(execution_payload, ExecutionPayload::Izar(_)) {
+                    ExecutionRequests::Izar(Default::default())
+                } else {
+                    ExecutionRequests::Gloas(Default::default())
+                };
             let execution_requests = execution_requests
                 .as_ref()
                 .unwrap_or(&default_execution_requests);
             let execution_requests_ref = match execution_requests {
                 ExecutionRequests::Electra(requests) => ExecutionRequestsRef::Electra(requests),
                 ExecutionRequests::Gloas(requests) => ExecutionRequestsRef::Gloas(requests),
+                ExecutionRequests::Izar(requests) => ExecutionRequestsRef::Izar(requests),
             };
             calculate_execution_block_hash(
                 execution_payload.to_ref(),

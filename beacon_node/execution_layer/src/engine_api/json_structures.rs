@@ -7,8 +7,8 @@ use strum::EnumString;
 use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
-    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ProgressiveTransactions,
-    RequestType,
+    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsIzar,
+    ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -657,7 +657,9 @@ fn parse_execution_requests<E: EthSpec>(
         })
     }
 
-    let mut requests = if fork_name.gloas_enabled() {
+    let mut requests = if fork_name.izar_enabled() {
+        ExecutionRequests::Izar(ExecutionRequestsIzar::<E>::default())
+    } else if fork_name.gloas_enabled() {
         ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
     } else {
         ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default())
@@ -697,7 +699,7 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit | RequestType::BuilderExit => {
+                _ => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
@@ -717,6 +719,28 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::BuilderExit => {
                     requests.builder_exits = decode(request_bytes, current_prefix)?;
                 }
+                _ => return Err(RequestsError::VariantMismatch),
+            },
+            ExecutionRequests::Izar(requests) => match current_prefix {
+                RequestType::Deposit => requests.deposits = decode(request_bytes, current_prefix)?,
+                RequestType::Withdrawal => {
+                    requests.withdrawals = decode(request_bytes, current_prefix)?
+                }
+                RequestType::Consolidation => {
+                    requests.consolidations = decode(request_bytes, current_prefix)?
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode(request_bytes, current_prefix)?
+                }
+                RequestType::BuilderExit => {
+                    requests.builder_exits = decode(request_bytes, current_prefix)?
+                }
+                RequestType::ValidatorPqRegistration => {
+                    requests.validator_pq_registrations = decode(request_bytes, current_prefix)?
+                }
+                RequestType::BuilderPqRegistration => {
+                    requests.builder_pq_registrations = decode(request_bytes, current_prefix)?
+                }
             },
         }
     }
@@ -730,7 +754,7 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsElectra<E> 
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Electra)? {
             ExecutionRequests::Electra(requests) => Ok(requests),
-            ExecutionRequests::Gloas(_) => Err(RequestsError::VariantMismatch),
+            _ => Err(RequestsError::VariantMismatch),
         }
     }
 }
@@ -741,7 +765,18 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsGloas<E> {
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Gloas)? {
             ExecutionRequests::Gloas(requests) => Ok(requests),
-            ExecutionRequests::Electra(_) => Err(RequestsError::VariantMismatch),
+            _ => Err(RequestsError::VariantMismatch),
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsIzar<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::Izar)? {
+            ExecutionRequests::Izar(requests) => Ok(requests),
+            _ => Err(RequestsError::VariantMismatch),
         }
     }
 }
@@ -1546,6 +1581,10 @@ mod tests {
                         parsed.unwrap(),
                         ExecutionRequests::Electra(requests) if requests.deposits.to_vec() == deposits
                     )),
+                    ForkName::Izar => assert!(matches!(
+                        parsed.unwrap(),
+                        ExecutionRequests::Izar(requests) if requests.deposits.to_vec() == deposits
+                    )),
                     _ => assert!(matches!(
                         parsed.unwrap(),
                         ExecutionRequests::Gloas(requests) if requests.deposits.to_vec() == deposits
@@ -1553,6 +1592,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn izar_rejects_retired_request_prefixes() {
+        for (prefix, size) in [(7, 40), (8, 68)] {
+            let wire = JsonExecutionRequests(vec![format!("0x{prefix:02x}{}", "00".repeat(size))]);
+            assert!(matches!(
+                parse_execution_requests::<Spec>(wire, ForkName::Izar),
+                Err(RequestsError::InvalidPrefix(actual)) if actual == prefix
+            ));
+        }
+    }
+
+    #[test]
+    fn izar_request_order_and_lengths() {
+        let wire = JsonExecutionRequests(
+            [150, 108]
+                .into_iter()
+                .enumerate()
+                .map(|(i, len)| format!("0x{:02x}{}", i + 5, "00".repeat(len)))
+                .collect(),
+        );
+        let requests = parse_execution_requests::<Spec>(wire.clone(), ForkName::Izar).unwrap();
+        assert_eq!(JsonExecutionRequests::from(requests), wire);
+        assert!(parse_execution_requests::<Spec>(wire.clone(), ForkName::Gloas).is_err());
+        let mut invalid = wire.clone();
+        invalid.0.swap(0, 1);
+        assert!(matches!(
+            parse_execution_requests::<Spec>(invalid, ForkName::Izar),
+            Err(RequestsError::InvalidOrdering)
+        ));
+        let mut invalid = wire;
+        invalid.0[0].truncate(4 + 2 * 148);
+        assert!(matches!(
+            parse_execution_requests::<Spec>(invalid, ForkName::Izar),
+            Err(RequestsError::DecodeError(_))
+        ));
     }
 
     /// Tests all error conditions except ssz decoding errors
