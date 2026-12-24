@@ -100,6 +100,8 @@ pub struct Config {
     #[serde(flatten)]
     pub initialized_validators: InitializedValidatorsConfig,
     pub disable_attesting: bool,
+    #[serde(default)]
+    pub telemetry_orbit: bool,
     /// Fetch proposer duties using the v1 endpoint instead of v2.
     pub disable_proposer_duties_v2: bool,
 }
@@ -153,6 +155,7 @@ impl Default for Config {
             stateless_block_production: false,
             initialized_validators: <_>::default(),
             disable_attesting: false,
+            telemetry_orbit: false,
             disable_proposer_duties_v2: false,
         }
     }
@@ -166,6 +169,10 @@ impl Config {
         validator_client_config: &ValidatorClient,
     ) -> Result<Config, String> {
         let mut config = Config::default();
+        if validator_client_config.telemetry_events.is_some() {
+            eth_telemetry::client::validate_env()?;
+            config.telemetry_orbit = true;
+        }
 
         let default_root_dir = dirs::home_dir()
             .map(|home| home.join(DEFAULT_ROOT_DIR))

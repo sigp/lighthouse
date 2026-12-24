@@ -23,6 +23,17 @@ pub static INVALID_HOLESKY_BLOCK_ROOT: LazyLock<Hash256> = LazyLock::new(|| {
 
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize)]
 pub struct ChainConfig {
+    /// Export consensus-object lifecycle events (`--telemetry-events=cl`). Observation only:
+    /// never changes subscriptions, custody, validation or peer behaviour.
+    #[serde(default)]
+    pub telemetry_cl: bool,
+    /// Export gossip traffic counters (`--telemetry-events=bandwidth`). Observation only.
+    #[serde(default)]
+    pub telemetry_bandwidth: bool,
+    #[serde(default)]
+    pub telemetry_orbit: bool,
+    #[serde(default)]
+    pub telemetry_votes: eth_telemetry::cl_votes::Profiles,
     /// Maximum number of slots to skip when importing an attestation.
     ///
     /// If `None`, there is no limit.
@@ -151,6 +162,10 @@ impl FastConfirmationMode {
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
+            telemetry_cl: false,
+            telemetry_bandwidth: false,
+            telemetry_orbit: false,
+            telemetry_votes: Default::default(),
             import_max_skip_slots: None,
             weak_subjectivity_checkpoint: None,
             archive: false,

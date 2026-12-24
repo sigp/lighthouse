@@ -420,9 +420,22 @@ Options:
           database.
       --target-peers <target-peers>
           The target number of peers.
+      --telemetry-attestation-slots <POSITIONS>
+          Sample individual attestation publication and receipt at these
+          comma-separated zero-based slots within each epoch. The cl-attestation
+          profile defaults to every slot.
       --telemetry-collector-url <URL>
           URL of the OpenTelemetry collector to export tracing spans (e.g.,
           http://localhost:4317). If not set, tracing export is disabled.
+      --telemetry-events <FAMILIES>
+          Select comma-separated measurement event families from cl, orbit,
+          bandwidth, cl-attestation, and cl-ptc. Configure export with the
+          standard OTEL_EXPORTER_OTLP_* variables and set eth.node.id in
+          OTEL_RESOURCE_ATTRIBUTES. This selector controls measurement events
+          only.
+      --telemetry-ptc-slots <POSITIONS>
+          Sample PTC publication and receipt at these comma-separated zero-based
+          slots within each epoch. The cl-ptc profile defaults to every slot.
       --telemetry-service-name <NAME>
           Override the OpenTelemetry service name. Defaults to 'lighthouse-bn'
           for beacon node, 'lighthouse-vc' for validator client, or 'lighthouse'
