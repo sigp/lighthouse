@@ -1458,7 +1458,7 @@ impl ChainSpec {
              * Gloas hard fork params
              */
             gloas_fork_version: [0x07, 0x00, 0x00, 0x00],
-            gloas_fork_epoch: None,
+            gloas_fork_epoch: Some(Epoch::new(505600)),
             builder_payment_threshold_numerator: 6,
             builder_payment_threshold_denominator: 10,
             min_builder_withdrawability_delay: Epoch::new(64),
@@ -1470,7 +1470,10 @@ impl ChainSpec {
                 u64::checked_pow(2, 8)?.checked_mul(u64::checked_pow(10, 9)?)
             })
             .expect("calculation does not overflow"),
-            gas_limit_schedule: GasLimitSchedule::default(),
+            gas_limit_schedule: GasLimitSchedule::new(vec![GasLimitScheduleEntry {
+                epoch: Epoch::new(505600),
+                gas_limit: 200000000,
+            }]),
             max_request_payloads: 128,
             min_transaction_gas: 4096,
 

@@ -10964,6 +10964,7 @@ async fn get_head_v2_events_pre_gloas() {
     config.spec.deneb_fork_epoch = Some(Epoch::new(0));
     config.spec.electra_fork_epoch = Some(Epoch::new(0));
     config.spec.fulu_fork_epoch = Some(Epoch::new(0));
+    config.spec.gloas_fork_epoch = None;
     ApiTester::new_from_config(config)
         .await
         .test_get_head_v2_events_pre_gloas()
