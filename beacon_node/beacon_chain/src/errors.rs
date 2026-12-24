@@ -346,6 +346,7 @@ pub enum BlockProductionError {
     // TODO(heze): Remove this once Heze is implemented
     HezeNotImplemented(String),
     IzarNotImplemented(String),
+    IncorrectRandaoReveal(types::ForkName),
 }
 
 easy_from_to!(BlockProcessingError, BlockProductionError);

@@ -1496,6 +1496,7 @@ dependencies = [
  "typenum",
  "types",
  "zstd",
+ "xmss",
 ]
 
 [[package]]

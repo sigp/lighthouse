@@ -72,7 +72,7 @@ pub type PayloadEnvelopeContents<E> = (
 /// bid value when committing to a builder bid.
 type ExecutionPayloadValue = Uint256;
 
-type BlockProductionResult<E> = (
+pub(super) type BlockProductionResult<E> = (
     BeaconBlock<E>,
     BeaconState<E>,
     ConsensusBlockValue,
@@ -119,7 +119,7 @@ pub struct LocalBuildResult<E: EthSpec> {
 impl<T: BeaconChainTypes> BeaconChain<T> {
     pub async fn produce_block_with_verification_gloas(
         self: &Arc<Self>,
-        randao_reveal: Signature,
+        randao_reveal: impl Into<types::RandaoReveal> + Send,
         slot: Slot,
         graffiti_settings: GraffitiSettings,
         verification: ProduceBlockVerification,
@@ -176,11 +176,35 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         parent_payload_status: PayloadStatus,
         parent_envelope: Option<Arc<SignedExecutionPayloadEnvelopeSummary<T::EthSpec>>>,
         produce_at_slot: Slot,
-        randao_reveal: Signature,
+        randao_reveal: impl Into<types::RandaoReveal> + Send,
         graffiti_settings: GraffitiSettings,
         verification: ProduceBlockVerification,
         builder_config: BuilderConfig,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
+        let randao_reveal = randao_reveal.into();
+        let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
+        if fork_name.izar_enabled() {
+            let randao_reveal = randao_reveal
+                .into_vrf_proof()
+                .ok_or(BlockProductionError::IncorrectRandaoReveal(fork_name))?;
+            return self
+                .produce_block_on_state_izar(
+                    state,
+                    state_root_opt,
+                    parent_root,
+                    parent_payload_status,
+                    parent_envelope,
+                    produce_at_slot,
+                    randao_reveal,
+                    graffiti_settings,
+                    verification,
+                )
+                .await;
+        }
+        let randao_reveal = randao_reveal
+            .into_signature()
+            .ok_or(BlockProductionError::IncorrectRandaoReveal(fork_name))?;
+
         debug!(
             slot = %produce_at_slot,
             direct_builders = builder_config.builders.len(),
