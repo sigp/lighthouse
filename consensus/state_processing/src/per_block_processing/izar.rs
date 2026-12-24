@@ -1,6 +1,16 @@
 //! Izar operations. Registration requests are only handled before Izar.
+use super::{
+    ParentBidFields, finish_parent_execution_payload,
+    process_operations::{
+        process_builder_exit_requests, process_consolidation_requests, process_withdrawal_requests,
+    },
+    settle_parent_builder_payment,
+};
 use super::{errors::BlockProcessingError, process_operations::initiate_builder_exit};
 use safe_arith::SafeArith;
+use tree_hash::TreeHash;
+use typenum::Unsigned;
+use types::{AbstractExecPayload, BeaconBlockRef, ExecutionRequestsIzar};
 use types::{
     BeaconState, BeaconStateError, BuilderDepositRequest, ChainSpec, DepositRequest, EthSpec,
     PendingDeposit, compute_deposit_pubkey, consts::gloas::PAYLOAD_BUILDER_VERSION,
@@ -84,6 +94,118 @@ pub fn process_builder_deposit_request_izar<E: EthSpec>(
     Ok(())
 }
 
+/// The spec's `process_parent_execution_payload` of Izar.
+pub fn process_parent_execution_payload_izar<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    state: &mut BeaconState<E>,
+    block: BeaconBlockRef<'_, E, Payload>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let bid_parent_block_hash = block.body().execution_payload_bid()?.parent_block_hash;
+    let parent_bid = state.latest_execution_payload_bid()?;
+    let requests = block.body().parent_execution_requests_izar()?;
+
+    if bid_parent_block_hash != parent_bid.block_hash {
+        // Parent was EMPTY -- no execution requests expected
+        block_verify!(
+            *requests == ExecutionRequestsIzar::default(),
+            BlockProcessingError::NonEmptyParentExecutionRequests
+        );
+        return Ok(());
+    }
+
+    let requests_root = requests.tree_hash_root();
+
+    // Parent was FULL -- verify the bid commitment and apply the payload
+    block_verify!(
+        requests_root == parent_bid.execution_requests_root,
+        BlockProcessingError::ExecutionRequestsRootMismatch {
+            expected: parent_bid.execution_requests_root,
+            found: requests_root,
+        }
+    );
+
+    apply_parent_execution_payload_izar(state, requests, spec)
+}
+
+/// The spec's `apply_parent_execution_payload` of Izar: settles the builder payment of the
+/// parent, processes the execution requests of its payload, and marks the payload available.
+///
+/// The PQ registration requests of validators and builders are not processed. The requests
+/// that name a validator or a builder do so by `XMSS_DEPOSIT_PREFIX` and its XMSS public key,
+/// which is what the `pubkey` of its record holds, see `process_operations`.
+pub fn apply_parent_execution_payload_izar<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &ExecutionRequestsIzar<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let mut parent_bid = ParentBidFields::from_state(state)?;
+    parent_bid.slot = state.latest_block_header().slot;
+
+    verify_execution_request_list_lengths_izar(requests)?;
+
+    // Settle the builder payment before the requests so a builder exit is rejected while the
+    // payment is pending
+    settle_parent_builder_payment(state, &parent_bid)?;
+
+    state.update_pubkey_cache()?;
+
+    for deposit_request in requests.deposits.iter() {
+        process_deposit_request_izar(state, deposit_request)?;
+    }
+    process_withdrawal_requests(state, &requests.withdrawals, spec)?;
+    process_consolidation_requests(state, &requests.consolidations, spec)?;
+    for request in requests.builder_deposits.iter() {
+        process_builder_deposit_request_izar(state, request, spec)?;
+    }
+    process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    finish_parent_execution_payload(state, &parent_bid)
+}
+
+/// Deposit requests are deliberately unbounded, as in Gloas.
+pub fn verify_execution_request_list_lengths_izar<E: EthSpec>(
+    requests: &ExecutionRequestsIzar<E>,
+) -> Result<(), BlockProcessingError> {
+    let checks = [
+        (
+            "withdrawal_requests",
+            requests.withdrawals.len(),
+            E::MaxWithdrawalRequestsPerPayload::to_usize(),
+        ),
+        (
+            "consolidation_requests",
+            requests.consolidations.len(),
+            E::MaxConsolidationRequestsPerPayload::to_usize(),
+        ),
+        (
+            "builder_deposit_requests",
+            requests.builder_deposits.len(),
+            E::MaxBuilderDepositRequestsPerPayload::to_usize(),
+        ),
+        (
+            "builder_exit_requests",
+            requests.builder_exits.len(),
+            E::MaxBuilderExitRequestsPerPayload::to_usize(),
+        ),
+        (
+            "validator_pq_registration_requests",
+            requests.validator_pq_registrations.len(),
+            E::max_validator_pq_registration_requests_per_payload(),
+        ),
+        (
+            "builder_pq_registration_requests",
+            requests.builder_pq_registrations.len(),
+            E::max_builder_pq_registration_requests_per_payload(),
+        ),
+    ];
+    for (kind, length, max) in checks {
+        block_verify!(
+            length <= max,
+            BlockProcessingError::OperationListTooLong { kind, length, max }
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,7 +277,6 @@ mod tests {
 
     #[test]
     fn full_withdrawal_requires_authorization_and_a_full_committee_period() {
-        use crate::per_block_processing::process_operations::process_withdrawal_requests;
         for epoch in [255, 256] {
             let (mut state, spec) = active_pair(epoch);
             let mut request = types::WithdrawalRequest {

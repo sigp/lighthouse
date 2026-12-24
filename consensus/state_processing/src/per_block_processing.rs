@@ -566,11 +566,18 @@ pub fn compute_timestamp_at_slot<E: EthSpec>(
 ///
 /// `process_parent_execution_payload` must be called before `process_execution_payload_bid`
 /// (which overwrites `state.latest_execution_payload_bid`).
+///
+/// The parent execution requests of an Izar block are of the Izar type, see
+/// `izar::process_parent_execution_payload_izar`.
 pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block: BeaconBlockRef<'_, E, Payload>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if block.fork_name_unchecked().izar_enabled() {
+        return izar::process_parent_execution_payload_izar(state, block, spec);
+    }
+
     let bid_parent_block_hash = block
         .body()
         .signed_execution_payload_bid()?
@@ -612,18 +619,85 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     requests: &ExecutionRequestsGloas<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let parent_bid = state.latest_execution_payload_bid()?;
-    let parent_slot = parent_bid.slot;
-    let parent_value = parent_bid.value;
-    let parent_fee_recipient = parent_bid.fee_recipient;
-    let parent_builder_index = parent_bid.builder_index;
-    let parent_block_hash = parent_bid.block_hash;
-    let parent_epoch = parent_slot.epoch(E::slots_per_epoch());
+    let parent_bid = ParentBidFields::from_state(state)?;
 
     verify_execution_request_list_lengths(requests)?;
 
     // Settle the builder payment before the requests so a builder exit is rejected while the
     // payment is pending
+    settle_parent_builder_payment(state, &parent_bid)?;
+
+    // Process execution requests from the parent's payload
+    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
+    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
+    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
+    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
+    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+
+    finish_parent_execution_payload(state, &parent_bid)
+}
+
+/// Applies the deferred effects of the parent's execution payload, whose execution requests are
+/// of the type of the fork of its envelope: `apply_parent_execution_payload` for those of
+/// Gloas, `izar::apply_parent_execution_payload_izar` for those of Izar.
+pub fn apply_parent_execution_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: ExecutionRequestsRef<'_, E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    match requests {
+        ExecutionRequestsRef::Gloas(requests) => {
+            apply_parent_execution_payload(state, requests, spec)
+        }
+        ExecutionRequestsRef::Izar(requests) => {
+            izar::apply_parent_execution_payload_izar(state, requests, spec)
+        }
+        ExecutionRequestsRef::Electra(_) => Err(BlockProcessingError::BeaconStateError(
+            BeaconStateError::IncorrectStateVariant,
+        )),
+    }
+}
+
+/// The fields of the bid of the parent that `apply_parent_execution_payload` needs, copied out of
+/// the state so that the bid is not cloned while the state is mutated.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParentBidFields {
+    slot: Slot,
+    value: u64,
+    fee_recipient: Address,
+    builder_index: u64,
+    block_hash: ExecutionBlockHash,
+}
+
+impl ParentBidFields {
+    /// Copies the fields from `state.latest_execution_payload_bid`.
+    pub(crate) fn from_state<E: EthSpec>(state: &BeaconState<E>) -> Result<Self, BeaconStateError> {
+        let parent_bid = state.latest_execution_payload_bid()?;
+        Ok(Self {
+            slot: parent_bid.slot,
+            value: parent_bid.value,
+            fee_recipient: parent_bid.fee_recipient,
+            builder_index: parent_bid.builder_index,
+            block_hash: parent_bid.block_hash,
+        })
+    }
+}
+
+/// The first step of the spec's `apply_parent_execution_payload`: moves the payment that the
+/// bid of the parent promised into `builder_pending_withdrawals`.
+pub(crate) fn settle_parent_builder_payment<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    parent_bid: &ParentBidFields,
+) -> Result<(), BlockProcessingError> {
+    let ParentBidFields {
+        slot: parent_slot,
+        value: parent_value,
+        fee_recipient: parent_fee_recipient,
+        builder_index: parent_builder_index,
+        block_hash: _,
+    } = *parent_bid;
+    let parent_epoch = parent_slot.epoch(E::slots_per_epoch());
+
     if parent_epoch == state.current_epoch() {
         let payment_index = E::slots_per_epoch()
             .safe_add(parent_slot.as_u64().safe_rem(E::slots_per_epoch())?)?
@@ -646,15 +720,18 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
             .map_err(|e| BlockProcessingError::BeaconStateError(e.into()))?;
     }
 
-    // Process execution requests from the parent's payload
-    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
-    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
-    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
-    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
-    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    Ok(())
+}
 
+/// The last step of the spec's `apply_parent_execution_payload`: marks the payload of the
+/// parent available and makes its block hash the latest one.
+pub(crate) fn finish_parent_execution_payload<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    parent_bid: &ParentBidFields,
+) -> Result<(), BlockProcessingError> {
     // Update execution payload availability for the parent slot
-    let availability_index = parent_slot
+    let availability_index = parent_bid
+        .slot
         .as_usize()
         .safe_rem(E::slots_per_historical_root())?;
     state
@@ -663,7 +740,7 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
         .map_err(BlockProcessingError::BitfieldError)?;
 
     // Update latest_block_hash to the parent bid's block_hash
-    *state.latest_block_hash_mut()? = parent_block_hash;
+    *state.latest_block_hash_mut()? = parent_bid.block_hash;
 
     Ok(())
 }
