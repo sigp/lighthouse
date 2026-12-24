@@ -235,6 +235,15 @@ async fn single_attestation_gossip() {
 #[tokio::test]
 async fn reimport_local_block_and_envelope() {
     let (harness, keys) = genesis_harness();
+    let expected = *harness.get_current_state().latest_block_hash().unwrap();
+    assert!(matches!(
+        harness
+            .chain
+            .check_genesis_execution_payload_is_correct()
+            .await
+            .unwrap(),
+        crate::bellatrix_readiness::GenesisExecutionPayloadStatus::Correct(hash) if hash == expected
+    ));
     make_and_import(&harness, &keys, Slot::new(1)).await;
 }
 
@@ -640,4 +649,82 @@ async fn checkpoint_backfill_and_cold_reopen() {
             harness.chain.get_payload_envelope(&root).unwrap().unwrap()
         );
     }
+}
+
+/// Exercise the network-config loader and cold-start path against an independently built
+/// Izar genesis. The external fixture need only contain config.yaml, genesis.ssz and
+/// deposit_contract_block.txt. Validator keystores are not used by the node.
+#[tokio::test]
+#[ignore = "requires an external minimal Izar testnet"]
+async fn external_izar_genesis() {
+    use eth2_network_config::Eth2NetworkConfig;
+    use ssz::Encode;
+    use std::time::Duration;
+    use types::RelativeEpoch;
+
+    let dir = std::path::PathBuf::from(std::env::var_os("IZAR_TESTNET_DIR").unwrap());
+    let network = Eth2NetworkConfig::load(dir.clone()).unwrap();
+    let spec = network.chain_spec::<E>().unwrap();
+    assert_eq!(spec.fork_name_at_epoch(E::genesis_epoch()), ForkName::Izar);
+    let mut state = network
+        .genesis_state::<E>(None, Duration::ZERO)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.as_ssz_bytes(),
+        std::fs::read(dir.join("genesis.ssz")).unwrap()
+    );
+    let root = state.canonical_root().unwrap();
+    let genesis_validators_root = state.genesis_validators_root();
+    println!("state={root:?} validators={genesis_validators_root:?}");
+    assert_eq!(
+        state.update_validators_tree_hash_cache().unwrap(),
+        genesis_validators_root
+    );
+    assert_eq!(state.slot(), spec.genesis_slot);
+    let block = state_processing::genesis::genesis_block(&state, &spec).unwrap();
+    assert_eq!(state.latest_block_header().body_root, block.body_root());
+    let bid = state.latest_execution_payload_bid().unwrap();
+    assert_eq!(bid.parent_block_hash, *state.latest_block_hash().unwrap());
+    assert_eq!(
+        bid.execution_requests_root,
+        ExecutionRequestsIzar::<E>::default().tree_hash_root()
+    );
+    let mut recomputed = state.clone();
+    initialize_attesting_sets(&mut recomputed, &spec).unwrap();
+    for epoch in [E::genesis_epoch(), E::genesis_epoch() + 1] {
+        let set = state.get_attesting_set(epoch).unwrap();
+        println!("{epoch} core={:?} orbit={:?}", set.core(), set.orbit());
+        assert_eq!(set, recomputed.get_attesting_set(epoch).unwrap());
+    }
+    state.build_caches(&spec).unwrap();
+    let mut attesters = state
+        .get_beacon_committees_at_epoch(RelativeEpoch::Current)
+        .unwrap()
+        .into_iter()
+        .flat_map(|committee| committee.committee.iter().map(|index| *index as u64))
+        .collect::<Vec<_>>();
+    attesters.sort_unstable();
+    let set = state.get_attesting_set(E::genesis_epoch()).unwrap();
+    let mut assigned = set
+        .core()
+        .iter()
+        .chain(set.orbit().iter())
+        .copied()
+        .collect::<Vec<_>>();
+    assigned.sort_unstable();
+    assert_eq!(attesters, assigned);
+    let slot = state.slot() + 1;
+    let proposer = state.get_beacon_proposer_index(slot, &spec).unwrap();
+    let ptc = state.get_ptc(slot, &spec).unwrap();
+    println!("{slot} proposer={proposer} ptc={ptc:?}");
+    let harness = H::builder(E::default())
+        .spec(spec.into())
+        .deterministic_keypairs(state.validators().len())
+        .node_custody_type(crate::custody_context::NodeCustodyType::Supernode)
+        .genesis_state_ephemeral_store(state)
+        .mock_execution_layer()
+        .build();
+    assert_eq!(harness.chain.head_snapshot().beacon_state_root(), root);
 }
