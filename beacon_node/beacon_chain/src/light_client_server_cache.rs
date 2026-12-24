@@ -176,12 +176,19 @@ impl<T: BeaconChainTypes> LightClientServerCache<T> {
             }
         }
 
+        let finality_branch =
+            if maybe_finalized_block.is_none() && !cached_parts.finalized_block_root.is_zero() {
+                vec![Hash256::ZERO; cached_parts.finality_branch.len()]
+            } else {
+                cached_parts.finality_branch
+            };
+
         let new_light_client_update = LightClientUpdate::new(
             sync_aggregate,
             block_slot,
             cached_parts.next_sync_committee,
             cached_parts.next_sync_committee_branch,
-            cached_parts.finality_branch,
+            finality_branch,
             &attested_block,
             maybe_finalized_block.as_ref(),
             chain_spec,
