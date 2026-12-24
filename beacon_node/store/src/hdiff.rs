@@ -510,6 +510,7 @@ impl ValidatorsDiff {
                             } else {
                                 Epoch::new(0)
                             },
+                            ..Validator::default()
                         }
                     }
                 } else {
@@ -944,6 +945,7 @@ mod tests {
             activation_epoch: Epoch::max_value(),
             exit_epoch: Epoch::max_value(),
             withdrawable_epoch: Epoch::max_value(),
+            ..Validator::default()
         }
     }
 

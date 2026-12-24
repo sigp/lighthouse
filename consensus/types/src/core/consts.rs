@@ -45,6 +45,7 @@ pub mod gloas {
 
 /// Post-quantum signature and VRF parameters of Izar.
 pub mod pq {
+    pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
     pub const XMSS_SIGNATURE_SIZE: usize = xmss::XMSS_SIGNATURE_BYTES_LEN;
     pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
     pub const VRF_TREE_DEPTH: usize = 32;

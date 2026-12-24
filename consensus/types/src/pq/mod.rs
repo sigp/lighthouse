@@ -1,6 +1,8 @@
 //! Signature and VRF types for Izar.
 
+mod keys;
 mod signatures;
+pub use keys::{deposit_xmss_pubkey, is_legacy_pubkey, pubkey_xmss_bytes, xmss_deposit_pubkey};
 mod vrf;
 
 pub use signatures::{RandaoReveal, XmssSignatures, xmss_sign, xmss_verify};

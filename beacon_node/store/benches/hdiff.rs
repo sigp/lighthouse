@@ -91,6 +91,7 @@ fn rand_validator(mut rng: impl Rng) -> Validator {
         activation_epoch: Epoch::max_value(),
         exit_epoch: Epoch::max_value(),
         withdrawable_epoch: Epoch::max_value(),
+        ..Validator::default()
     }
 }
 

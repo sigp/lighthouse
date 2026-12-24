@@ -83,6 +83,7 @@ mod tests {
             activation_epoch: Epoch::new(0),
             exit_epoch: Epoch::new(0),
             withdrawable_epoch: Epoch::new(0),
+            ..Validator::default()
         }
     }
 

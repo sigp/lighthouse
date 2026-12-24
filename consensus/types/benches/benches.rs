@@ -38,6 +38,7 @@ fn get_state<E: EthSpec>(validator_count: usize) -> BeaconState<E> {
             activation_epoch: Epoch::new(0),
             exit_epoch: Epoch::from(u64::MAX),
             withdrawable_epoch: Epoch::from(u64::MAX),
+            ..Validator::default()
         })
         .collect();
     state.set_validators_from_iter(validators).unwrap();
