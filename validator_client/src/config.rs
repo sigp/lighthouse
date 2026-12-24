@@ -47,6 +47,10 @@ pub struct Config {
     pub disable_auto_discover: bool,
     /// If true, re-register existing validators in definitions.yml for slashing protection.
     pub init_slashing_protection: bool,
+    /// A local eth2-val-tools package for an Izar genesis.
+    pub izar_key_package: Option<PathBuf>,
+    /// Initialize or advance, never rewind, the durable counter of every Izar key.
+    pub xmss_leaf_counter_start: Option<u32>,
     /// If true, use longer timeouts for requests made to the beacon node.
     pub use_long_timeouts: bool,
     /// Multiplier to use for long timeouts.
@@ -125,6 +129,8 @@ impl Default for Config {
             allow_unsynced_beacon_node: false,
             disable_auto_discover: false,
             init_slashing_protection: false,
+            izar_key_package: None,
+            xmss_leaf_counter_start: None,
             use_long_timeouts: false,
             long_timeouts_multiplier: 1,
             graffiti: None,
@@ -214,6 +220,8 @@ impl Config {
 
         config.disable_auto_discover = validator_client_config.disable_auto_discover;
         config.init_slashing_protection = validator_client_config.init_slashing_protection;
+        config.izar_key_package = validator_client_config.izar_key_package.clone();
+        config.xmss_leaf_counter_start = validator_client_config.xmss_leaf_counter_start;
         config.use_long_timeouts = validator_client_config.use_long_timeouts;
         config.long_timeouts_multiplier = validator_client_config.long_timeouts_multiplier;
 

@@ -221,6 +221,31 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                 }
             })?;
 
+        let validators = if let Some(manifest) = config.izar_key_package.clone() {
+            let network = context
+                .eth2_network_config
+                .as_ref()
+                .ok_or("An Izar key package requires --testnet-dir with a local genesis.ssz")?;
+            let spec = context.eth2_config.spec.clone();
+            let mut genesis = network
+                .genesis_state::<E>(None, Duration::ZERO)
+                .await?
+                .ok_or("An Izar key package requires a local genesis.ssz")?;
+            tokio::task::spawn_blocking(move || {
+                let root = genesis
+                    .update_validators_tree_hash_cache()
+                    .map_err(|e| format!("Invalid Izar genesis registry: {e:?}"))?;
+                if genesis.genesis_validators_root() != root {
+                    return Err("Izar genesis validator root mismatch".into());
+                }
+                validators.with_izar_package(&manifest, &genesis, &spec)
+            })
+            .await
+            .map_err(|e| format!("Izar key loader stopped: {e}"))??
+        } else {
+            validators
+        };
+
         let voting_pubkeys: Vec<_> = validators.iter_voting_pubkeys().collect();
 
         info!(
@@ -460,6 +485,22 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
             &config.validator_store,
             context.executor.clone(),
         ));
+
+        if config.izar_key_package.is_some() {
+            let counters = validator_store
+                .start_izar_leaf_counters(config.xmss_leaf_counter_start)
+                .map_err(|e| format!("Unable to initialize XMSS counters: {e:?}"))?;
+            if counters.not_started != 0 {
+                return Err(format!(
+                    "Missing durable XMSS counters for {} validators. Restore the correct slashing database or supply a known unused leaf range.",
+                    counters.not_started
+                ));
+            }
+            info!(
+                validators = counters.started,
+                "Loaded Izar validator package"
+            );
+        }
 
         // Ensure all validators are registered in doppelganger protection.
         validator_store.register_all_in_doppelganger_protection_if_enabled()?;

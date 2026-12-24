@@ -89,6 +89,26 @@ pub struct ValidatorClient {
 
     #[clap(
         long,
+        value_name = "MANIFEST",
+        requires = "suggested_fee_recipient",
+        help = "Izar devnets only. Load the eth2-val-tools leanVM 0.25 validator package selected by this JSON manifest. Requires a local testnet with an Izar genesis state. Keep the keys and secrets directories beside the manifest, separate from validators-dir."
+    )]
+    pub izar_key_package: Option<PathBuf>,
+
+    #[clap(
+        long,
+        value_name = "LEAF",
+        requires = "izar_key_package",
+        value_parser = clap::value_parser!(u32).range(1..),
+        help = "Initialize or raise the XMSS leaf counters for the assigned Izar keys. \
+                Use 1 only for fresh keys. Every previous signature must use a lower leaf. \
+                Never reuse leaves or run another signer for these keys. Omit when restarting \
+                with the same slashing protection database."
+    )]
+    pub xmss_leaf_counter_start: Option<u32>,
+
+    #[clap(
+        long,
         help = "If present, do not attempt to discover new validators in the validators-dir. Validators \
                 will need to be manually added to the validator_definitions.yml file.",
         display_order = 0,
@@ -555,4 +575,40 @@ pub struct ValidatorClient {
         display_order = 0
     )]
     pub web3_signer_max_idle_connections: Option<usize>,
+}
+
+#[cfg(test)]
+mod izar_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<ValidatorClient, clap::Error> {
+        // The Lighthouse parent command supplies this global argument.
+        let matches = ValidatorClient::command()
+            .arg(clap::Arg::new("datadir").long("datadir"))
+            .try_get_matches_from(args)?;
+        ValidatorClient::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn package_and_counter_flags_are_explicit() {
+        let args = [
+            "vc",
+            "--izar-key-package",
+            "fixture.json",
+            "--suggested-fee-recipient",
+            "0x0000000000000000000000000000000000000001",
+        ];
+        let restart = parse(args).unwrap();
+        assert_eq!(
+            restart.izar_key_package,
+            Some(PathBuf::from("fixture.json"))
+        );
+        assert_eq!(restart.xmss_leaf_counter_start, None);
+        assert!(parse(args[..3].iter().copied()).is_err());
+        assert!(parse(["vc", "--xmss-leaf-counter-start", "1"]).is_err());
+        assert!(parse(args.into_iter().chain(["--xmss-leaf-counter-start", "0"])).is_err());
+        let fresh = parse(args.into_iter().chain(["--xmss-leaf-counter-start", "1"])).unwrap();
+        assert_eq!(fresh.xmss_leaf_counter_start, Some(1));
+    }
 }

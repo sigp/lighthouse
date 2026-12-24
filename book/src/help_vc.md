@@ -158,6 +158,16 @@ Options:
       --web3-signer-max-idle-connections <COUNT>
           Maximum number of idle connections to maintain per web3signer host.
           Default is unlimited.
+      --izar-key-package <MANIFEST>
+          Izar devnets only. Load the eth2-val-tools leanVM 0.25 validator
+          package selected by this JSON manifest. Requires a local testnet with
+          an Izar genesis state. Keep the keys and secrets directories beside
+          the manifest, separate from validators-dir.
+      --xmss-leaf-counter-start <LEAF>
+          Initialize or raise the XMSS leaf counters for the assigned Izar keys.
+          Use 1 only for fresh keys. Every previous signature must use a lower
+          leaf. Never reuse leaves or run another signer for these keys. Omit
+          when restarting with the same slashing protection database.
 
 Flags:
       --beacon-nodes-sync-tolerances <SYNC_TOLERANCES>
