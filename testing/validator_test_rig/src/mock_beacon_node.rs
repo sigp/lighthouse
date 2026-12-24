@@ -15,9 +15,9 @@ use std::time::Duration;
 use tracing::info;
 use types::{
     ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName, Hash256,
-    PayloadAttestationData, PayloadAttestationMessage, SignedBlindedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncDuty,
+    PayloadAttestationData, PayloadAttestationMessage, PayloadAttestationMessageIzar,
+    SignedBlindedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot,
+    SyncCommitteeContribution, SyncCommitteeMessage, SyncDuty,
 };
 
 pub struct MockBeaconNode<E: EthSpec> {
@@ -30,6 +30,7 @@ pub struct MockBeaconNode<E: EthSpec> {
     pub execution_payload_envelope_contents:
         Arc<Mutex<Vec<SignedExecutionPayloadEnvelopeContents<E>>>>,
     pub payload_attestation_message: Arc<Mutex<Vec<PayloadAttestationMessage>>>,
+    pub payload_attestation_message_izar: Arc<Mutex<Vec<PayloadAttestationMessageIzar>>>,
     pub builder_preferences: Arc<Mutex<Vec<SubmittedBuilderPreferences>>>,
     pub sync_committee_messages: Arc<Mutex<Vec<SyncCommitteeMessage>>>,
     pub sync_committee_contributions: Arc<Mutex<Vec<SignedContributionAndProof<E>>>>,
@@ -52,6 +53,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
             execution_payload_envelope: Arc::new(Mutex::new(Vec::new())),
             execution_payload_envelope_contents: Arc::new(Mutex::new(Vec::new())),
             payload_attestation_message: Arc::new(Mutex::new(Vec::new())),
+            payload_attestation_message_izar: Arc::new(Mutex::new(Vec::new())),
             builder_preferences: Arc::new(Mutex::new(Vec::new())),
             sync_committee_messages: Arc::new(Mutex::new(Vec::new())),
             sync_committee_contributions: Arc::new(Mutex::new(Vec::new())),
@@ -652,6 +654,42 @@ impl<E: EthSpec> MockBeaconNode<E> {
     }
 
     /// Mocks `POST /eth/v1/beacon/pool/payload_attestations` (SSZ) returning error
+    /// Mocks `POST /eth/v1/beacon/pool/payload_attestations` (SSZ) for the messages of the Izar
+    /// fork, which must be sent with that fork as consensus version.
+    pub fn mock_post_beacon_pool_payload_attestations_izar_ssz(&mut self) -> Mock {
+        self.mock_post_beacon_pool_payload_attestations_izar_ssz_with_reply(200, || {})
+    }
+
+    pub fn mock_post_beacon_pool_payload_attestations_izar_ssz_with_reply(
+        &mut self,
+        status: usize,
+        before_reply: impl Fn() + Send + Sync + 'static,
+    ) -> Mock {
+        let path_pattern = Regex::new(r"^/eth/v1/beacon/pool/payload_attestations$").unwrap();
+        let payload_attestation_message_izar = Arc::clone(&self.payload_attestation_message_izar);
+
+        self.server
+            .mock("POST", Matcher::Regex(path_pattern.to_string()))
+            .match_header("content-type", "application/octet-stream")
+            .match_header(CONSENSUS_VERSION_HEADER, "izar")
+            .with_status(status)
+            .with_body_from_request(move |request| {
+                let body = request.body().expect("Failed to get request body");
+                let chunk_size = <PayloadAttestationMessageIzar as Decode>::ssz_fixed_len();
+                let messages = body.chunks(chunk_size).map(|chunk| {
+                    PayloadAttestationMessageIzar::from_ssz_bytes(chunk)
+                        .expect("Failed to deserialize PayloadAttestationMessageIzar from SSZ")
+                });
+                payload_attestation_message_izar
+                    .lock()
+                    .unwrap()
+                    .extend(messages);
+                before_reply();
+                vec![]
+            })
+            .create()
+    }
+
     pub fn mock_post_beacon_pool_payload_attestations_ssz_error(&mut self) -> Mock {
         let path_pattern = Regex::new(r"^/eth/v1/beacon/pool/payload_attestations$").unwrap();
 

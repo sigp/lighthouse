@@ -4,10 +4,11 @@ use futures::Stream;
 use std::sync::{Arc, Mutex};
 use types::{
     Address, Epoch, ExecutionPayloadEnvelope, Graffiti, Hash256, PayloadAttestationData,
-    PayloadAttestationMessage, ProposerPreferences, SelectionProof, SignedAggregateAndProof,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedValidatorRegistrationData, SingleAttestation, Slot, SyncCommitteeMessage,
-    SyncSelectionProof, SyncSubnetId, ValidatorRegistrationData,
+    PayloadAttestationMessage, PayloadAttestationMessageIzar, ProposerPreferences, SelectionProof,
+    SignedAggregateAndProof, SignedContributionAndProof, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SignedProposerPreferencesIzar, SignedValidatorRegistrationData,
+    SingleAttestation, SingleAttestationIzar, Slot, SyncCommitteeMessage, SyncSelectionProof,
+    SyncSubnetId, ValidatorRegistrationData, VrfProof,
 };
 use validator_store::{
     AggregateToSign, AttestationToSign, ContributionToSign, DoppelgangerStatus,
@@ -106,6 +107,14 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
             .await
     }
 
+    async fn randao_vrf_proof(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        slot: Slot,
+    ) -> Result<VrfProof, StoreError<Self::Error>> {
+        self.inner.randao_vrf_proof(validator_pubkey, slot).await
+    }
+
     fn set_validator_index(&self, validator_pubkey: &PublicKeyBytes, index: u64) {
         self.inner.set_validator_index(validator_pubkey, index)
     }
@@ -136,6 +145,14 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
         attestations: Vec<AttestationToSign>,
     ) -> impl Stream<Item = Result<Vec<SingleAttestation>, StoreError<Self::Error>>> + Send {
         self.inner.sign_attestations(attestations)
+    }
+
+    fn sign_izar_attestations(
+        self: &Arc<Self>,
+        attestations: Vec<AttestationToSign>,
+    ) -> impl Stream<Item = Result<Vec<SingleAttestationIzar>, StoreError<Self::Error>>> + Send
+    {
+        self.inner.sign_izar_attestations(attestations)
     }
 
     async fn sign_validator_registration_data(
@@ -221,6 +238,16 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
             .await
     }
 
+    async fn sign_izar_payload_attestation(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        data: PayloadAttestationData,
+    ) -> Result<PayloadAttestationMessageIzar, StoreError<Self::Error>> {
+        self.inner
+            .sign_izar_payload_attestation(validator_pubkey, data)
+            .await
+    }
+
     async fn sign_proposer_preferences(
         &self,
         validator_pubkey: PublicKeyBytes,
@@ -228,6 +255,16 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
     ) -> Result<SignedProposerPreferences, StoreError<Self::Error>> {
         self.inner
             .sign_proposer_preferences(validator_pubkey, preferences)
+            .await
+    }
+
+    async fn sign_izar_proposer_preferences(
+        &self,
+        validator_pubkey: PublicKeyBytes,
+        preferences: ProposerPreferences,
+    ) -> Result<SignedProposerPreferencesIzar, StoreError<Self::Error>> {
+        self.inner
+            .sign_izar_proposer_preferences(validator_pubkey, preferences)
             .await
     }
 
