@@ -16,7 +16,7 @@ BUILD_PATH_RISCV64 = "target/$(RISCV64_TAG)/release"
 PINNED_NIGHTLY ?= nightly
 
 # List of features to use when cross-compiling. Can be overridden via the environment.
-CROSS_FEATURES ?= gnosis,slasher-lmdb,slasher-mdbx,slasher-redb,beacon-node-leveldb,beacon-node-redb
+CROSS_FEATURES ?= gnosis,slasher-lmdb,slasher-redb,beacon-node-leveldb,beacon-node-redb
 
 # Cargo profile for Cross builds. Default is for local builds, CI uses an override.
 CROSS_PROFILE ?= release
@@ -114,8 +114,8 @@ JEMALLOC_OVERRIDE = /usr/lib/$(JEMALLOC_LIB_ARCH)-linux-gnu/libjemalloc.a
 RUST_TARGET ?= x86_64-unknown-linux-gnu
 
 # Default images for different architectures
-RUST_IMAGE_AMD64 ?= rust:1.91-bookworm@sha256:8322627e69ba7780b54f39e9f4d3758c006a3ae0123ea01d63b91f0626169891
-RUST_IMAGE_ARM64 ?= rust:1.91-bookworm@sha256:20262682d0201e219012287e8c1e6a7a14b6ebd46bb2b280714f23c06678c285
+RUST_IMAGE_AMD64 ?= rust:1.95-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb
+RUST_IMAGE_ARM64 ?= rust:1.95-bookworm@sha256:8e45ae5b178fa788bbbd818b42a1f93a6e2c03e7144badd5e0a37087537177e1
 
 .PHONY: build-reproducible
 build-reproducible: ## Build the lighthouse binary into `target` directory with reproducible builds
@@ -190,14 +190,26 @@ test-debug:
 # is converted.
 test-spec-minimal:
 	cargo nextest run --release --features "spec-minimal,$(TEST_FEATURES)" \
+		-p beacon_node_fallback \
 		-p beacon_processor \
 		-p builder_client \
+		-p deposit_contract \
+		-p doppelganger_service \
+		-p eth2 \
 		-p execution_layer \
+		-p fast_confirmation \
 		-p genesis \
 		-p http_metrics \
 		-p lighthouse_network \
+		-p lighthouse_validator_store \
+		-p proto_array \
+		-p signing_method \
+		-p slasher \
+		-p state_processing \
 		-p store \
-		-p types
+		-p types \
+		-p validator_dir \
+		-p validator_services
 
 # Runs cargo-fmt (linter).
 cargo-fmt:
@@ -282,8 +294,7 @@ test-network-%:
 test-slasher:
 	cargo nextest run --release -p slasher --features "lmdb,$(TEST_FEATURES)"
 	cargo nextest run --release -p slasher --no-default-features --features "redb,$(TEST_FEATURES)"
-	cargo nextest run --release -p slasher --no-default-features --features "mdbx,$(TEST_FEATURES)"
-	cargo nextest run --release -p slasher --features "lmdb,mdbx,redb,$(TEST_FEATURES)" # all backends enabled
+	cargo nextest run --release -p slasher --features "lmdb,redb,$(TEST_FEATURES)" # all backends enabled
 
 # Runs only the tests/state_transition_vectors tests.
 run-state-transition-tests:
@@ -379,7 +390,7 @@ install-audit:
 	cargo install --force cargo-audit
 
 audit-CI:
-	# crypto-bigint 0.5 is used by alloy-signer via k256 0.13
+	# RUSTSEC-2026-0387: crypto-bigint 0.5 is used by alloy-signer via k256 0.13
 	# Remove the ignore when alloy-signer updates to k256 0.14
 	cargo audit --ignore RUSTSEC-2026-0387
 

@@ -1,14 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Instant;
 
 use proto_array::PayloadStatus;
 
-use bls::{PublicKeyBytes, Signature};
+use bls::Signature;
 use execution_layer::{BlockProposalContentsGloas, PayloadAttributes, PayloadParameters};
 use futures::future::OptionFuture;
 use operation_pool::CompactAttestationRef;
-use ssz::{BitVector, Encode, ProgressiveBitList, TryFromIter};
+use ssz::{Encode, ProgressiveBitList, TryFromIter};
 use ssz_types::ProgressiveVariableList;
 use state_processing::common::{get_attesting_indices_from_state, get_indexed_payload_attestation};
 use state_processing::envelope_processing::verify_execution_payload_envelope;
@@ -16,12 +17,11 @@ use state_processing::epoch_cache::initialize_epoch_cache;
 use state_processing::per_block_processing::is_valid_indexed_payload_attestation;
 use state_processing::per_block_processing::{
     apply_parent_execution_payload, compute_timestamp_at_slot, get_expected_withdrawals,
-    verify_attestation_for_block_inclusion,
 };
+use state_processing::state_advance::complete_state_advance;
 use state_processing::{
     BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot, VerifySignatures,
 };
-use state_processing::{VerifyOperation, state_advance::complete_state_advance};
 use task_executor::JoinHandle;
 use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
 use tree_hash::TreeHash;
@@ -30,18 +30,18 @@ use types::{
     Address, Attestation, AttestationGloas, AttesterSlashing, AttesterSlashingGloas, BeaconBlock,
     BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockGloas, BeaconBlockHeze, BeaconState,
     BeaconStateError, BlobsList, BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadBidGloas, ExecutionPayloadBidHeze, ExecutionPayloadEnvelope,
-    ExecutionRequestsGloas, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
-    PayloadAttestation, ProposerSlashing, RelativeEpoch, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas,
-    SignedExecutionPayloadBidHeze, SignedExecutionPayloadEnvelope,
-    SignedExecutionPayloadEnvelopeSummary, SignedProposerPreferences, SignedVoluntaryExit, Slot,
-    SyncAggregate, Uint256, Withdrawal, Withdrawals,
+    ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequestsGloas, FullPayload, Graffiti,
+    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
+    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
+    SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
+    Withdrawals,
 };
 
 use builder_client::BidRequestContext;
 use eth2::types::BuilderConfig;
 use sensitive_url::SensitiveUrl;
+use slot_clock::SlotClock;
 
 use crate::block_production::bid_selection::{self, BidCandidate, BidSource, ExecutionPayloadData};
 use crate::payload_bid_verification::PayloadBidError;
@@ -252,9 +252,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Distinct from the beacon-chain parent (`parent_root`); on the wire this becomes the
         // bid's `parent_block_hash` and the builder request's `parent_hash` path parameter.
         let executed_ancestor_hash = if should_build_on_full || parent_is_pre_gloas {
-            parent_bid.block_hash()
+            parent_bid.block_hash
         } else {
-            parent_bid.parent_block_hash()
+            parent_bid.parent_block_hash
         };
 
         // The per-proposal context addressing each `getExecutionPayloadBid`.
@@ -342,8 +342,37 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             }
         }
 
-        let winning_bid = bid_selection::select_payload_bid(candidates)
+        for candidate in &candidates {
+            let execution_payload_bid = &candidate.signed_bid.message;
+            debug!(
+                slot = %produce_at_slot,
+                source = %candidate.source,
+                builder_index = execution_payload_bid.builder_index,
+                bid_value_gwei = execution_payload_bid.value,
+                execution_payment_gwei = execution_payload_bid.execution_payment,
+                payload_value_wei = %candidate.payload_value(),
+                "Execution payload bid candidate"
+            );
+        }
+
+        let mut ranked_candidates = bid_selection::rank_payload_bids(candidates).into_iter();
+        let winning_bid = ranked_candidates
+            .next()
             .ok_or(BlockProductionError::NoViablePayloadBid)?;
+        let runner_up_bid = ranked_candidates.next();
+
+        let execution_payload_bid = &winning_bid.signed_bid.message;
+        info!(
+            slot = %produce_at_slot,
+            source = %winning_bid.source,
+            builder_index = execution_payload_bid.builder_index,
+            bid_value_gwei = execution_payload_bid.value,
+            execution_payment_gwei = execution_payload_bid.execution_payment,
+            payload_value_wei = %winning_bid.payload_value(),
+            runner_up_source = runner_up_bid.as_ref().map(|bid| bid.source.to_string()),
+            runner_up_payload_value_wei = runner_up_bid.as_ref().map(|bid| bid.payload_value().to_string()),
+            "Winning execution payload bid"
+        );
 
         // Part 3/3 (blocking)
         //
@@ -406,18 +435,23 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         state.build_committee_cache(RelativeEpoch::Current, &self.spec)?;
         state.apply_pending_mutations()?;
 
+        // Epoch cache and total balance cache are required for op pool packing.
+        state.build_total_active_balance_cache(&self.spec)?;
+        initialize_epoch_cache(&mut state, &self.spec)?;
+
+        // Block processing applies the parent payload before operations, so check ops against
+        // `ops_state`, which has the payload applied. The returned `state` must not have the
+        // payload applied, or block processing would apply it twice.
+        let mut ops_state = state.clone();
+        if should_build_on_full {
+            apply_parent_execution_payload(&mut ops_state, parent_execution_requests, &self.spec)?;
+        }
+
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
 
         let slashings_and_exits_span = debug_span!("get_slashings_and_exits").entered();
         let (mut proposer_slashings, mut attester_slashings, mut voluntary_exits) =
-            self.op_pool.get_slashings_and_exits(&state, &self.spec);
-
-        filter_voluntary_exits_for_parent_execution_requests(
-            &mut voluntary_exits,
-            parent_execution_requests,
-            |idx| state.validators().get(idx as usize).map(|v| v.pubkey),
-        );
-
+            self.op_pool.get_slashings_and_exits(&ops_state, &self.spec);
         drop(slashings_and_exits_span);
 
         let eth1_data = state.eth1_data().clone();
@@ -425,9 +459,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let deposits = vec![];
 
         let bls_changes_span = debug_span!("get_bls_to_execution_changes").entered();
-        let bls_to_execution_changes = self
+        let mut bls_to_execution_changes = self
             .op_pool
-            .get_bls_to_execution_changes(&state, &self.spec);
+            .get_bls_to_execution_changes(&ops_state, &self.spec);
         drop(bls_changes_span);
 
         // Iterate through the naive aggregation pool and ensure all the attestations from there
@@ -439,7 +473,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             for attestation in self.naive_aggregation_pool.read().iter() {
                 let import = |attestation: &Attestation<T::EthSpec>| {
                     let attesting_indices =
-                        get_attesting_indices_from_state(&state, attestation.to_ref())?;
+                        get_attesting_indices_from_state(&ops_state, attestation.to_ref())?;
                     self.op_pool
                         .insert_attestation(attestation.clone(), attesting_indices)
                 };
@@ -458,35 +492,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let _attestation_packing_timer =
                 metrics::start_timer(&metrics::BLOCK_PRODUCTION_ATTESTATION_TIMES);
 
-            // Epoch cache and total balance cache are required for op pool packing.
-            state.build_total_active_balance_cache(&self.spec)?;
-            initialize_epoch_cache(&mut state, &self.spec)?;
-
-            // [New in Gloas:EIP7732] Since payload processing is deferred to the next block, the
-            // state doesn't have the parent's payload availability bit set yet. Set it here (if
-            // building on the parent's payload) so that attestation packing scores head votes like
-            // block processing does.
-            if should_build_on_full {
-                let parent_slot = state.latest_execution_payload_bid()?.slot();
-                let availability_index =
-                    parent_slot.as_usize() % T::EthSpec::slots_per_historical_root();
-                state
-                    .execution_payload_availability_mut()?
-                    .set(availability_index, true)?;
-            }
-
             let mut prev_filter_cache = HashMap::new();
             let prev_attestation_filter = |att: &CompactAttestationRef<T::EthSpec>| {
-                self.filter_op_pool_attestation(&mut prev_filter_cache, att, &state)
+                self.filter_op_pool_attestation(&mut prev_filter_cache, att, &ops_state)
             };
             let mut curr_filter_cache = HashMap::new();
             let curr_attestation_filter = |att: &CompactAttestationRef<T::EthSpec>| {
-                self.filter_op_pool_attestation(&mut curr_filter_cache, att, &state)
+                self.filter_op_pool_attestation(&mut curr_filter_cache, att, &ops_state)
             };
 
             self.op_pool
                 .get_attestations(
-                    &state,
+                    &ops_state,
                     prev_attestation_filter,
                     curr_attestation_filter,
                     &self.spec,
@@ -494,105 +511,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .map_err(BlockProductionError::OpPoolError)?
         };
 
-        let mut payload_attestations = self.op_pool.get_payload_attestations(&state, parent_root);
+        let mut payload_attestations = self
+            .op_pool
+            .get_payload_attestations(&ops_state, parent_root);
 
-        // If paranoid mode is enabled re-check the signatures of every included message.
-        // This will be a lot slower but guards against bugs in block production and can be
-        // quickly rolled out without a release.
-        if self.config.paranoid_block_proposal {
-            let mut tmp_ctxt = ConsensusContext::new(state.slot());
-            attestations.retain(|att| {
-                verify_attestation_for_block_inclusion(
-                    &state,
-                    att.to_ref(),
-                    &mut tmp_ctxt,
-                    VerifySignatures::True,
-                    &self.spec,
-                )
-                .map_err(|e| {
-                    warn!(
-                        err = ?e,
-                        block_slot = %state.slot(),
-                        attestation = ?att,
-                        "Attempted to include an invalid attestation"
-                    );
-                })
-                .is_ok()
-            });
+        self.filter_invalid_block_operations(
+            &ops_state,
+            &mut attestations,
+            &mut proposer_slashings,
+            &mut attester_slashings,
+            &mut voluntary_exits,
+            &mut bls_to_execution_changes,
+        );
 
-            payload_attestations.retain(|att| {
-                match get_indexed_payload_attestation(&state, att, &self.spec) {
-                    Ok(indexed) => is_valid_indexed_payload_attestation(
-                        &state,
-                        &indexed,
-                        VerifySignatures::True,
-                        &self.spec,
-                    )
-                    .map_err(|e| {
-                        warn!(
-                            err = ?e,
-                            block_slot = %state.slot(),
-                            ?att,
-                            "Attempted to include a payload attestation with invalid signature"
-                        );
-                    })
-                    .is_ok(),
-                    Err(e) => {
-                        warn!(
-                            err = ?e,
-                            block_slot = %state.slot(),
-                            ?att,
-                            "Failed to index payload attestation for verification"
-                        );
-                        false
-                    }
-                }
-            });
-
-            proposer_slashings.retain(|slashing| {
-                slashing
-                    .clone()
-                    .validate(&state, &self.spec)
-                    .map_err(|e| {
-                        warn!(
-                            err = ?e,
-                            block_slot = %state.slot(),
-                            ?slashing,
-                            "Attempted to include an invalid proposer slashing"
-                        );
-                    })
-                    .is_ok()
-            });
-
-            attester_slashings.retain(|slashing| {
-                slashing
-                    .clone()
-                    .validate(&state, &self.spec)
-                    .map_err(|e| {
-                        warn!(
-                            err = ?e,
-                            block_slot = %state.slot(),
-                            ?slashing,
-                            "Attempted to include an invalid attester slashing"
-                        );
-                    })
-                    .is_ok()
-            });
-
-            voluntary_exits.retain(|exit| {
-                exit.clone()
-                    .validate(&state, &self.spec)
-                    .map_err(|e| {
-                        warn!(
-                            err = ?e,
-                            block_slot = %state.slot(),
-                            ?exit,
-                            "Attempted to include an invalid voluntary exit"
-                        );
-                    })
-                    .is_ok()
-            });
-        }
+        self.filter_invalid_payload_attestations(&ops_state, &mut payload_attestations);
 
         let attester_slashings = attester_slashings
             .into_iter()
@@ -641,7 +573,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let sync_aggregate = self
             .op_pool
-            .get_sync_aggregate(&state)
+            .get_sync_aggregate(&ops_state)
             .map_err(BlockProductionError::OpPoolError)?
             .unwrap_or_else(|| {
                 warn!(
@@ -670,6 +602,48 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             },
             state,
         ))
+    }
+
+    /// Drop op pool payload attestations that are invalid on top of `state`.
+    #[instrument(skip_all, level = "debug")]
+    fn filter_invalid_payload_attestations(
+        &self,
+        state: &BeaconState<T::EthSpec>,
+        payload_attestations: &mut Vec<PayloadAttestation<T::EthSpec>>,
+    ) {
+        let verify_signatures = if self.config.paranoid_block_proposal {
+            VerifySignatures::True
+        } else {
+            VerifySignatures::False
+        };
+        payload_attestations.retain(|att| {
+            match get_indexed_payload_attestation(state, att, &self.spec) {
+                Ok(indexed) => is_valid_indexed_payload_attestation(
+                    state,
+                    &indexed,
+                    verify_signatures,
+                    &self.spec,
+                )
+                .map_err(|e| {
+                    warn!(
+                        err = ?e,
+                        block_slot = %state.slot(),
+                        ?att,
+                        "Attempted to include an invalid payload attestation"
+                    );
+                })
+                .is_ok(),
+                Err(e) => {
+                    warn!(
+                        err = ?e,
+                        block_slot = %state.slot(),
+                        ?att,
+                        "Failed to index payload attestation for verification"
+                    );
+                    false
+                }
+            }
+        });
     }
 
     /// Complete a block by computing its state root, and
@@ -735,104 +709,74 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     "Cannot construct a block pre-Gloas".to_owned(),
                 ));
             }
-            BeaconState::Gloas(_) => {
-                let SignedExecutionPayloadBid::Gloas(signed_execution_payload_bid) =
-                    signed_execution_payload_bid
-                else {
-                    return Err(BlockProductionError::InvalidBlockVariant(
-                        "Cannot construct a Gloas block with a non-Gloas execution payload bid"
-                            .to_string(),
-                    ));
-                };
-
-                BeaconBlock::Gloas(BeaconBlockGloas {
-                    slot,
-                    proposer_index,
-                    parent_root,
-                    state_root: Hash256::ZERO,
-                    body: BeaconBlockBodyGloas {
-                        randao_reveal,
-                        eth1_data,
-                        graffiti,
-                        // The operation list lengths are bounded by the op pool packing limits above.
-                        proposer_slashings: ProgressiveVariableList::try_from_iter(
-                            proposer_slashings,
-                        )
+            BeaconState::Gloas(_) => BeaconBlock::Gloas(BeaconBlockGloas {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Hash256::ZERO,
+                body: BeaconBlockBodyGloas {
+                    randao_reveal,
+                    eth1_data,
+                    graffiti,
+                    // The operation list lengths are bounded by the op pool packing limits above.
+                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attester_slashings: ProgressiveVariableList::try_from_iter(
-                            attester_slashings,
-                        )
+                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attestations: ProgressiveVariableList::try_from_iter(attestations)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        deposits: ProgressiveVariableList::try_from_iter(deposits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        sync_aggregate,
-                        bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
-                            bls_to_execution_changes,
-                        )
+                    attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        parent_execution_requests,
-                        signed_execution_payload_bid,
-                        payload_attestations: ProgressiveVariableList::try_from_iter(
-                            payload_attestations,
-                        )
+                    deposits: ProgressiveVariableList::try_from_iter(deposits)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        _phantom: PhantomData::<FullPayload<T::EthSpec>>,
-                    },
-                })
-            }
-            BeaconState::Heze(_) => {
-                let SignedExecutionPayloadBid::Heze(signed_execution_payload_bid) =
-                    signed_execution_payload_bid
-                else {
-                    return Err(BlockProductionError::InvalidBlockVariant(
-                        "Cannot construct a Heze block with a non-Heze execution payload bid"
-                            .to_string(),
-                    ));
-                };
-
-                BeaconBlock::Heze(BeaconBlockHeze {
-                    slot,
-                    proposer_index,
-                    parent_root,
-                    state_root: Hash256::ZERO,
-                    body: BeaconBlockBodyHeze {
-                        randao_reveal,
-                        eth1_data,
-                        graffiti,
-                        // The operation list lengths are bounded by the op pool packing limits above.
-                        proposer_slashings: ProgressiveVariableList::try_from_iter(
-                            proposer_slashings,
-                        )
+                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attester_slashings: ProgressiveVariableList::try_from_iter(
-                            attester_slashings,
-                        )
+                    sync_aggregate,
+                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
+                        bls_to_execution_changes,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    parent_execution_requests,
+                    signed_execution_payload_bid,
+                    payload_attestations: ProgressiveVariableList::try_from_iter(
+                        payload_attestations,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+                },
+            }),
+            BeaconState::Heze(_) => BeaconBlock::Heze(BeaconBlockHeze {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Hash256::ZERO,
+                body: BeaconBlockBodyHeze {
+                    randao_reveal,
+                    eth1_data,
+                    graffiti,
+                    // The operation list lengths are bounded by the op pool packing limits above.
+                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attestations: ProgressiveVariableList::try_from_iter(attestations)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        deposits: ProgressiveVariableList::try_from_iter(deposits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        sync_aggregate,
-                        bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
-                            bls_to_execution_changes,
-                        )
+                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        parent_execution_requests,
-                        signed_execution_payload_bid,
-                        payload_attestations: ProgressiveVariableList::try_from_iter(
-                            payload_attestations,
-                        )
+                    attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        _phantom: PhantomData::<FullPayload<T::EthSpec>>,
-                    },
-                })
-            }
+                    deposits: ProgressiveVariableList::try_from_iter(deposits)
+                        .map_err(BlockProductionError::SszTypesError)?,
+                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
+                        .map_err(BlockProductionError::SszTypesError)?,
+                    sync_aggregate,
+                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
+                        bls_to_execution_changes,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    parent_execution_requests,
+                    signed_execution_payload_bid,
+                    payload_attestations: ProgressiveVariableList::try_from_iter(
+                        payload_attestations,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+                },
+            }),
         };
 
         let signed_beacon_block = SignedBeaconBlock::from_block(
@@ -921,7 +865,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .write()
                 .insert(PendingEnvelopeData {
                     envelope: envelope.clone(),
-                    blobs: Some(blobs.clone()),
+                    blobs_and_proofs: Some((blobs.clone(), kzg_proofs.clone())),
                 });
 
             debug!(
@@ -997,6 +941,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let preferred_gas_limit =
             proposer_preferences.map(|preferences| preferences.message.target_gas_limit);
+        let preferred_fee_recipient =
+            proposer_preferences.map(|preferences| preferences.message.fee_recipient);
 
         let prepare_payload_handle = get_execution_payload_gloas(
             self.clone(),
@@ -1007,6 +953,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             proposer_index,
             state.slot(),
             preferred_gas_limit,
+            preferred_fee_recipient,
         )?;
 
         let block_proposal_contents = prepare_payload_handle
@@ -1023,63 +970,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             should_override_builder,
         } = block_proposal_contents;
 
-        let signature = Signature::infinity().map_err(BlockProductionError::BlsError)?;
-        let signed_execution_payload_bid = match state {
-            BeaconState::Base(_)
-            | BeaconState::Altair(_)
-            | BeaconState::Bellatrix(_)
-            | BeaconState::Capella(_)
-            | BeaconState::Deneb(_)
-            | BeaconState::Electra(_)
-            | BeaconState::Fulu(_) => {
-                return Err(BlockProductionError::InvalidBlockVariant(
-                    "Cannot produce an execution payload bid pre-Gloas".to_owned(),
-                ));
-            }
-            BeaconState::Gloas(_) => {
-                let bid = ExecutionPayloadBidGloas::<T::EthSpec> {
-                    parent_block_hash: executed_ancestor_hash,
-                    parent_block_root: parent_root,
-                    block_hash: payload.block_hash,
-                    prev_randao: payload.prev_randao,
-                    fee_recipient: Address::ZERO,
-                    gas_limit: payload.gas_limit,
-                    builder_index,
-                    slot: produce_at_slot,
-                    value: bid_value,
-                    execution_payment: EXECUTION_PAYMENT_TRUSTLESS_BUILD,
-                    blob_kzg_commitments,
-                    execution_requests_root: execution_requests.tree_hash_root(),
-                };
-
-                SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas {
-                    message: bid,
-                    signature,
-                })
-            }
-            BeaconState::Heze(_) => {
-                let bid = ExecutionPayloadBidHeze::<T::EthSpec> {
-                    parent_block_hash: executed_ancestor_hash,
-                    parent_block_root: parent_root,
-                    block_hash: payload.block_hash,
-                    prev_randao: payload.prev_randao,
-                    fee_recipient: Address::ZERO,
-                    gas_limit: payload.gas_limit,
-                    builder_index,
-                    slot: produce_at_slot,
-                    value: bid_value,
-                    execution_payment: EXECUTION_PAYMENT_TRUSTLESS_BUILD,
-                    blob_kzg_commitments,
-                    execution_requests_root: execution_requests.tree_hash_root(),
-                    // TODO(heze): set the bits based on the IL committee members whose
-                    // inclusion lists were considered when building the payload
-                    inclusion_list_bits: BitVector::new(),
-                };
-                SignedExecutionPayloadBid::Heze(SignedExecutionPayloadBidHeze {
-                    message: bid,
-                    signature,
-                })
-            }
+        let bid = ExecutionPayloadBid::<T::EthSpec> {
+            parent_block_hash: executed_ancestor_hash,
+            parent_block_root: parent_root,
+            block_hash: payload.block_hash,
+            prev_randao: payload.prev_randao,
+            fee_recipient: Address::ZERO,
+            gas_limit: payload.gas_limit,
+            builder_index,
+            slot: produce_at_slot,
+            value: bid_value,
+            execution_payment: EXECUTION_PAYMENT_TRUSTLESS_BUILD,
+            blob_kzg_commitments,
+            execution_requests_root: execution_requests.tree_hash_root(),
         };
 
         // Store payload data for envelope construction after block is created
@@ -1092,7 +995,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         };
 
         Ok((
-            signed_execution_payload_bid,
+            SignedExecutionPayloadBid {
+                message: bid,
+                signature: Signature::infinity().map_err(BlockProductionError::BlsError)?,
+            },
             LocalBuildResult {
                 payload_data,
                 payload_value,
@@ -1106,7 +1012,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Fans `getExecutionPayloadBid` out to every configured direct builder (validating each
     /// returned bid against `state` via [`verify_direct_bid`]), then reads the highest direct bid
     /// and the highest gossip-verified bid from their caches and returns them as external
-    /// [`BidCandidate`]s for [`bid_selection::select_payload_bid`](super::bid_selection) to rank
+    /// [`BidCandidate`]s for [`bid_selection::rank_payload_bids`](super::bid_selection) to rank
     /// against the local build.
     ///
     /// Direct bids are requested only when there are configured builders to contact and the proposer
@@ -1201,7 +1107,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // eligibility or coverage can go stale before production. Re-check against the production
             // state and drop it if it would now fail `per_block_processing`, so a stale gossip bid
             // can't outrank a viable candidate and sink the whole proposal.
-            match verify_bid_state_conditions(gossip_bid.message(), state, &self.spec) {
+            match verify_bid_state_conditions(&gossip_bid.message, state, &self.spec) {
                 Ok(_) => {
                     externals.push(BidCandidate::gossip(
                         gossip_bid,
@@ -1218,24 +1124,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             }
         }
 
-        // Filter out any bid whose variant doesn't match the fork at its slot, making sure
-        // that we don't fail block production
-        externals.retain(|candidate| {
-            if let Err(error) = candidate.signed_bid.fork_name(&self.spec) {
-                warn!(
-                    ?error,
-                    "Skipping bid with a variant inconsistent with its fork"
-                );
-                return false;
-            }
-            true
-        });
-
         // Drop bids that would fail `process_execution_payload_bid` or that the circuit breaker
         // refuses. Only external candidates pass through here: the local self-build is pushed by
         // the caller afterwards and is never filtered.
         externals.retain(|candidate| {
-            let builder_index = candidate.signed_bid.message().builder_index();
+            let builder_index = candidate.signed_bid.message.builder_index;
             let Ok(builder) = state.get_builder(builder_index) else {
                 warn!(
                     builder_index,
@@ -1288,6 +1181,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
     }
 
+    /// The instant by which every builder bid request for `slot` must have ended: the bid deadline
+    /// into `slot`. `None`, meaning no deadline, when the slot clock cannot read the time or the
+    /// deadline overflows; the bid timeout still bounds each request.
+    fn builder_bid_deadline_instant(&self, slot: Slot) -> Option<Instant> {
+        let deadline = self
+            .slot_clock
+            .start_of(slot)?
+            .checked_add(self.spec.get_builder_bid_deadline())?;
+        let now = self.slot_clock.now_duration()?;
+        Instant::now().checked_add(deadline.saturating_sub(now))
+    }
+
     /// Get direct bids from the configured builders, from a bid stream or a request, and return
     /// each valid one as a selection candidate.
     ///
@@ -1330,6 +1235,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let executed_ancestor_gas_limit = self
             .observed_execution_payloads
             .get_gas_limit(executed_ancestor_hash);
+        let bid_deadline = self.builder_bid_deadline_instant(slot);
 
         // Fan `getExecutionPayloadBid` out to the configured builders, validating each returned bid
         // against the production state, then turn each valid bid into a `Direct` selection candidate.
@@ -1337,6 +1243,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .request_and_validate_bids(
                 ctx,
                 &builder_config.builders,
+                bid_deadline,
                 move |signed_bid, expected_builder_pubkeys| {
                     let state = state.clone();
                     let spec = spec.clone();
@@ -1416,6 +1323,7 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
     proposer_index: u64,
     slot: Slot,
     preferred_gas_limit: Option<u64>,
+    preferred_fee_recipient: Option<Address>,
 ) -> Result<PreparePayloadHandle<T::EthSpec>, BlockProductionError> {
     // Compute all required values from the `state` now to avoid needing to pass it into a spawned
     // task.
@@ -1426,7 +1334,7 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
     let random = *state.get_randao_mix(current_epoch)?;
 
     let parent_bid = state.latest_execution_payload_bid()?;
-    let is_parent_block_full = parent_block_hash == parent_bid.block_hash();
+    let is_parent_block_full = parent_block_hash == parent_bid.block_hash;
     let target_gas_limit =
         preferred_gas_limit.unwrap_or_else(|| spec.default_gas_limit(current_epoch));
 
@@ -1465,6 +1373,7 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
                     parent_block_hash,
                     slot,
                     target_gas_limit,
+                    preferred_fee_recipient,
                     withdrawals,
                     parent_beacon_block_root,
                 )
@@ -1493,6 +1402,7 @@ async fn prepare_execution_payload<T>(
     parent_block_hash: ExecutionBlockHash,
     slot: Slot,
     target_gas_limit: u64,
+    preferred_fee_recipient: Option<Address>,
     withdrawals: Vec<Withdrawal>,
     parent_beacon_block_root: Hash256,
 ) -> Result<BlockProposalContentsGloas<T::EthSpec>, BlockProductionError>
@@ -1525,28 +1435,13 @@ where
         .await
         .map_err(|e| BlockProductionError::BeaconChain(Box::new(e)))?;
 
-    let suggested_fee_recipient = execution_layer
-        .get_suggested_fee_recipient(proposer_index)
-        .await;
-    let inclusion_list_transactions = if fork.heze_enabled() {
-        let inner_chain = chain.clone();
-        let transactions = chain
-            .spawn_blocking_handle(
-                move || {
-                    inner_chain.proposer_inclusion_list_transactions(parent_beacon_block_root, slot)
-                },
-                "prepare_execution_payload_inclusion_list_transactions",
-            )
-            .instrument(debug_span!("proposer_inclusion_list_transactions"))
-            .await
-            .map_err(|e| BlockProductionError::BeaconChain(Box::new(e)))?;
-        metrics::inc_counter_by(
-            &metrics::INCLUSION_LIST_TRANSACTIONS_PREPARE_EXECUTION_PAYLOAD_TOTAL,
-            transactions.len() as u64,
-        );
-        Some(transactions)
-    } else {
-        None
+    let suggested_fee_recipient = match preferred_fee_recipient {
+        Some(fee_recipient) => fee_recipient,
+        None => {
+            execution_layer
+                .get_suggested_fee_recipient(proposer_index)
+                .await
+        }
     };
 
     let payload_attributes = PayloadAttributes::new(
@@ -1557,7 +1452,6 @@ where
         Some(parent_beacon_block_root),
         Some(slot.as_u64()),
         Some(target_gas_limit),
-        inclusion_list_transactions,
     );
     let payload_parameters = PayloadParameters {
         parent_hash: parent_block_hash,
@@ -1574,180 +1468,4 @@ where
         .map_err(BlockProductionError::GetPayloadFailed)?;
 
     Ok(block_contents)
-}
-
-/// Drop voluntary exits whose target validators will be made ineligible to exit by the parent
-/// envelope's execution requests.
-///
-/// In Gloas the parent execution payload is processed before voluntary exits during block
-/// processing. EL-triggered withdrawal requests (EIP-7002) can completely exit validators or
-/// add pending partial withdrawals, making voluntary exits fail with `AlreadyExited` or
-/// `PendingWithdrawalInQueue`, respectively.
-///
-/// Similarly consolidation request processing (EIP-7251) can call `initiate_validator_exit`,
-/// setting the target's `exit_epoch`. A voluntary exit for the same validator would then fail with
-/// `AlreadyExited`.
-///
-/// This filter is conservative: it excludes matching exits even if request processing would
-/// ignore the request after checking the validator's credentials, balance, or other conditions.
-fn filter_voluntary_exits_for_parent_execution_requests<E: EthSpec>(
-    voluntary_exits: &mut Vec<SignedVoluntaryExit>,
-    parent_execution_requests: &ExecutionRequestsGloas<E>,
-    pubkey_at_index: impl Fn(u64) -> Option<PublicKeyBytes>,
-) {
-    let mut ineligible_pubkeys = HashSet::with_capacity(
-        parent_execution_requests.withdrawals.len()
-            + parent_execution_requests.consolidations.len(),
-    );
-    for req in &parent_execution_requests.withdrawals {
-        // Any withdrawal amount can make a validator ineligible to exit.
-        ineligible_pubkeys.insert(req.validator_pubkey);
-    }
-    for req in &parent_execution_requests.consolidations {
-        if req.source_pubkey != req.target_pubkey {
-            ineligible_pubkeys.insert(req.source_pubkey);
-        }
-    }
-    if !ineligible_pubkeys.is_empty() {
-        voluntary_exits.retain(|exit| {
-            pubkey_at_index(exit.message.validator_index)
-                .map(|pk| !ineligible_pubkeys.contains(&pk))
-                .unwrap_or(false)
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ssz_types::ProgressiveVariableList;
-    use types::{ConsolidationRequest, Epoch, Spec, VoluntaryExit, WithdrawalRequest};
-
-    type TestSpec = Spec;
-
-    fn pubkey(byte: u8) -> PublicKeyBytes {
-        PublicKeyBytes::deserialize(&[byte; 48]).expect("valid pubkey byte length")
-    }
-
-    fn exit(validator_index: u64) -> SignedVoluntaryExit {
-        SignedVoluntaryExit {
-            message: VoluntaryExit {
-                epoch: Epoch::new(0),
-                validator_index,
-            },
-            signature: Signature::empty(),
-        }
-    }
-
-    fn requests(
-        withdrawals: Vec<WithdrawalRequest>,
-        consolidations: Vec<ConsolidationRequest>,
-    ) -> ExecutionRequestsGloas<TestSpec> {
-        ExecutionRequestsGloas {
-            deposits: ProgressiveVariableList::empty(),
-            withdrawals: ProgressiveVariableList::new(withdrawals).unwrap(),
-            consolidations: ProgressiveVariableList::new(consolidations).unwrap(),
-            builder_deposits: ProgressiveVariableList::empty(),
-            builder_exits: ProgressiveVariableList::empty(),
-        }
-    }
-
-    fn run_filter(
-        exits: &mut Vec<SignedVoluntaryExit>,
-        requests: &ExecutionRequestsGloas<TestSpec>,
-        validator_pubkeys: &[PublicKeyBytes],
-    ) {
-        filter_voluntary_exits_for_parent_execution_requests(exits, requests, |idx| {
-            validator_pubkeys.get(idx as usize).copied()
-        });
-    }
-
-    #[test]
-    fn full_exit_withdrawal_request_filters_matching_voluntary_exit() {
-        let spec = TestSpec::default_spec();
-        let validators = vec![pubkey(1), pubkey(2)];
-        let mut exits = vec![exit(0), exit(1)];
-        let reqs = requests(
-            vec![WithdrawalRequest {
-                source_address: Address::repeat_byte(0xaa),
-                validator_pubkey: validators[0],
-                amount: spec.full_exit_request_amount,
-            }],
-            vec![],
-        );
-
-        run_filter(&mut exits, &reqs, &validators);
-
-        assert_eq!(exits.len(), 1);
-        assert_eq!(exits[0].message.validator_index, 1);
-    }
-
-    #[test]
-    fn partial_withdrawal_request_filters_matching_voluntary_exit() {
-        let spec = TestSpec::default_spec();
-        let validators = vec![pubkey(1), pubkey(2)];
-        let mut exits = vec![exit(0), exit(1)];
-        let reqs = requests(
-            vec![WithdrawalRequest {
-                source_address: Address::repeat_byte(0xaa),
-                validator_pubkey: validators[0],
-                amount: spec.full_exit_request_amount + 1,
-            }],
-            vec![],
-        );
-
-        run_filter(&mut exits, &reqs, &validators);
-
-        assert_eq!(exits.len(), 1);
-        assert_eq!(exits[0].message.validator_index, 1);
-    }
-
-    #[test]
-    fn cross_pubkey_consolidation_filters_voluntary_exit_for_source_only() {
-        let validators = vec![pubkey(1), pubkey(2), pubkey(3)];
-        let mut exits = vec![exit(0), exit(1), exit(2)];
-        let reqs = requests(
-            vec![],
-            vec![ConsolidationRequest {
-                source_address: Address::repeat_byte(0xaa),
-                source_pubkey: validators[1],
-                target_pubkey: validators[2],
-            }],
-        );
-
-        run_filter(&mut exits, &reqs, &validators);
-
-        // The source (validator 1) is exited; the target (validator 2) is not.
-        let remaining: Vec<u64> = exits.iter().map(|e| e.message.validator_index).collect();
-        assert_eq!(remaining, vec![0, 2]);
-    }
-
-    #[test]
-    fn self_consolidation_does_not_filter_voluntary_exit() {
-        let validators = vec![pubkey(1)];
-        let mut exits = vec![exit(0)];
-        let reqs = requests(
-            vec![],
-            vec![ConsolidationRequest {
-                source_address: Address::repeat_byte(0xaa),
-                source_pubkey: validators[0],
-                target_pubkey: validators[0],
-            }],
-        );
-
-        run_filter(&mut exits, &reqs, &validators);
-
-        assert_eq!(exits.len(), 1);
-    }
-
-    #[test]
-    fn empty_parent_requests_preserve_voluntary_exits() {
-        let validators = vec![pubkey(1), pubkey(2)];
-        let mut exits = vec![exit(0), exit(1)];
-        let reqs = requests(vec![], vec![]);
-
-        run_filter(&mut exits, &reqs, &validators);
-
-        assert_eq!(exits.len(), 2);
-    }
 }
