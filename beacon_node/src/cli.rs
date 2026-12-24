@@ -1354,8 +1354,7 @@ pub fn cli_app() -> Command {
             Arg::new("attester-slashings-disabled-epoch")
                 .long("attester-slashings-disabled-epoch")
                 .help("Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config. \
-                    Attester slashings are disabled from this epoch (EIP-8560). \
-                    Set it to 18446744073709551615 to allow attester slashings.")
+                    Attester slashings are disabled from this epoch (EIP-8560).")
                 .value_name("EPOCH")
                 .action(ArgAction::Set)
                 .display_order(0)
