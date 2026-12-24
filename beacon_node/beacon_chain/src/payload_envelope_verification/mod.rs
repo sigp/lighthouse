@@ -209,6 +209,12 @@ impl<E: EthSpec> AvailableExecutedEnvelope<E> {
 pub enum EnvelopeError {
     /// The envelope's block root is unknown.
     BlockRootUnknown { block_root: Hash256 },
+    /// The envelope's block root is unknown and the envelope fails the checks needed to queue it
+    /// until the block arrives.
+    UnknownBlockEnvelopeRejected {
+        block_root: Hash256,
+        reason: &'static str,
+    },
     /// A validated envelope for this `block_root` has already been seen from the
     /// builder with `builder_index`, so this one is a duplicate.
     EnvelopeAlreadySeen {
@@ -221,6 +227,8 @@ pub enum EnvelopeError {
     BuilderIndexMismatch { committed_bid: u64, envelope: u64 },
     /// The envelope slot doesn't match the block
     SlotMismatch { block: Slot, envelope: Slot },
+    /// The envelope's block is from before Gloas, so it has no envelope.
+    ForkMismatch,
     /// The validator index is unknown
     UnknownValidator { proposer_index: u64 },
     /// The block hash doesn't match the committed bid
@@ -311,6 +319,7 @@ impl EnvelopeError {
             EnvelopeError::BadSignature
             | EnvelopeError::BuilderIndexMismatch { .. }
             | EnvelopeError::SlotMismatch { .. }
+            | EnvelopeError::ForkMismatch
             | EnvelopeError::BlockHashMismatch { .. }
             | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
             | EnvelopeError::PrevRandaoMismatch { .. }
@@ -328,6 +337,8 @@ impl EnvelopeError {
             | EnvelopeError::EnvelopeProcessingError(_) => true,
             EnvelopeError::ExecutionPayloadError(e) => e.penalize_peer(),
             EnvelopeError::BlockRootUnknown { .. }
+            // Checked against the head, which may be on another branch.
+            | EnvelopeError::UnknownBlockEnvelopeRejected { .. }
             | EnvelopeError::EnvelopeAlreadySeen { .. }
             | EnvelopeError::PriorToFinalization { .. }
             | EnvelopeError::BeaconChainError(_)
