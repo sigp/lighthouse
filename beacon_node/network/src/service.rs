@@ -787,9 +787,17 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 new_custody_group_count,
                 sampling_count,
             } => {
-                // subscribe to `sampling_count` subnets
+                // Subscribe to `sampling_count` subnets. Before we are on the core topics, only
+                // record the new sampling subnets: `SubscribeCoreTopics` subscribes to them
+                // along with the other core topics. This has to be checked before the sampling
+                // subnets change, as the new subnets are core topics as well.
+                let fork_digests = if self.subscribed_core_topics() {
+                    self.required_gossip_fork_digests()
+                } else {
+                    vec![]
+                };
                 self.libp2p
-                    .subscribe_new_data_column_subnets(sampling_count);
+                    .subscribe_new_data_column_subnets(sampling_count, &fork_digests);
                 if self
                     .network_globals
                     .config
