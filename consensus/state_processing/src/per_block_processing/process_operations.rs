@@ -10,7 +10,7 @@ use ssz_types::FixedVector;
 use typenum::U33;
 use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR};
 use types::consts::gloas::PAYLOAD_BUILDER_VERSION;
-use types::is_builder_withdrawal_credential;
+use types::{is_builder_withdrawal_credential, is_legacy_pubkey};
 
 pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
@@ -812,7 +812,11 @@ pub fn process_withdrawal_requests<E: EthSpec>(
     requests: &[WithdrawalRequest],
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    let fork = state.fork_name_unchecked();
     for request in requests {
+        if fork.izar_enabled() && is_legacy_pubkey(&request.validator_pubkey) {
+            continue;
+        }
         let amount = request.amount;
         let is_full_exit_request = amount == spec.full_exit_request_amount;
 
@@ -830,13 +834,7 @@ pub fn process_withdrawal_requests<E: EthSpec>(
 
         let validator = state.get_validator(validator_index)?;
         // Verify withdrawal credentials
-        let has_correct_credential = validator.has_execution_withdrawal_credential(spec);
-        let is_correct_source_address = validator
-            .get_execution_withdrawal_address(spec)
-            .map(|addr| addr == request.source_address)
-            .unwrap_or(false);
-
-        if !(has_correct_credential && is_correct_source_address) {
+        if validator.withdrawal_address_for_fork(spec, fork) != Some(request.source_address) {
             continue;
         }
 
@@ -877,7 +875,7 @@ pub fn process_withdrawal_requests<E: EthSpec>(
                 .safe_add(pending_balance_to_withdraw)?;
 
         // Only allow partial withdrawals with compounding withdrawal credentials
-        if validator.has_compounding_withdrawal_credential(spec)
+        if (fork.izar_enabled() || validator.has_compounding_withdrawal_credential(spec))
             && has_sufficient_effective_balance
             && has_excess_balance
         {
@@ -1010,6 +1008,10 @@ fn process_builder_exit_request<E: EthSpec>(
     builder_exit_request: &BuilderExitRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if state.fork_name_unchecked().izar_enabled() && is_legacy_pubkey(&builder_exit_request.pubkey)
+    {
+        return Ok(());
+    }
     let Some(builder_index) = state
         .builders()?
         .iter()
@@ -1109,7 +1111,14 @@ pub fn process_consolidation_request<E: EthSpec>(
     consolidation_request: &ConsolidationRequest,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    if is_valid_switch_to_compounding_request(state, consolidation_request, spec)? {
+    let fork = state.fork_name_unchecked();
+    if fork.izar_enabled() {
+        if is_legacy_pubkey(&consolidation_request.source_pubkey)
+            || is_legacy_pubkey(&consolidation_request.target_pubkey)
+        {
+            return Ok(());
+        }
+    } else if is_valid_switch_to_compounding_request(state, consolidation_request, spec)? {
         let Some(source_index) = state
             .pubkey_cache()
             .get(&consolidation_request.source_pubkey)
@@ -1152,19 +1161,25 @@ pub fn process_consolidation_request<E: EthSpec>(
     };
 
     let source_validator = state.get_validator(source_index)?;
-    // Verify the source withdrawal credentials
-    if let Some(withdrawal_address) = source_validator.get_execution_withdrawal_address(spec) {
-        if withdrawal_address != consolidation_request.source_address {
-            return Ok(());
-        }
-    } else {
-        // Source doen't have execution withdrawal credentials
+    if source_validator.withdrawal_address_for_fork(spec, fork)
+        != Some(consolidation_request.source_address)
+    {
         return Ok(());
     }
 
     let target_validator = state.get_validator(target_index)?;
-    // Verify the target has compounding withdrawal credentials
-    if !target_validator.has_compounding_withdrawal_credential(spec) {
+    if fork.izar_enabled() {
+        // A consolidation may exceed the target's threshold by one increment at most.
+        let combined = state
+            .get_balance(source_index)?
+            .safe_add(state.get_balance(target_index)?)?;
+        let limit = target_validator
+            .max_effective_balance
+            .safe_add(spec.effective_balance_increment)?;
+        if combined > limit {
+            return Ok(());
+        }
+    } else if !target_validator.has_compounding_withdrawal_credential(spec) {
         return Ok(());
     }
 

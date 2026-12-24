@@ -127,4 +127,75 @@ mod tests {
             assert!(v.is_partially_withdrawable_validator(9000 * ETH, &spec, ForkName::Izar));
         }
     }
+
+    fn active_pair(epoch: u64) -> (BeaconState<E>, ChainSpec) {
+        let mut spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        spec.shard_committee_period = 256;
+        spec.consolidation_churn_limit_quotient = 1;
+        let mut state = BeaconState::<E>::from_ssz_bytes(&empty_izar_state_bytes(), &spec).unwrap();
+        for i in [1, 2] {
+            let mut credentials = Hash256::ZERO;
+            credentials[1] = 64;
+            credentials[12..].fill(i);
+            let index = state
+                .add_izar_validator_to_registry(
+                    &XmssPublicKey::from([i; 40]),
+                    VrfRoot::ZERO,
+                    credentials,
+                    32 * ETH,
+                    &spec,
+                )
+                .unwrap();
+            state.get_validator_mut(index).unwrap().activation_epoch = types::Epoch::new(0);
+        }
+        *state.slot_mut() = types::Epoch::new(epoch).start_slot(E::slots_per_epoch());
+        state.set_total_active_balance(state.current_epoch(), 64 * ETH, &spec);
+        (state, spec)
+    }
+
+    #[test]
+    fn full_withdrawal_requires_authorization_and_a_full_committee_period() {
+        use crate::per_block_processing::process_operations::process_withdrawal_requests;
+        for epoch in [255, 256] {
+            let (mut state, spec) = active_pair(epoch);
+            let mut request = types::WithdrawalRequest {
+                source_address: Address::repeat_byte(2),
+                validator_pubkey: state.get_validator(0).unwrap().pubkey,
+                amount: spec.full_exit_request_amount,
+            };
+            process_withdrawal_requests(&mut state, std::slice::from_ref(&request), &spec).unwrap();
+            assert_eq!(
+                state.get_validator(0).unwrap().exit_epoch,
+                spec.far_future_epoch
+            );
+            request.source_address = Address::repeat_byte(1);
+            process_withdrawal_requests(&mut state, &[request], &spec).unwrap();
+            assert_eq!(
+                state.get_validator(0).unwrap().exit_epoch != spec.far_future_epoch,
+                epoch == 256
+            );
+        }
+    }
+
+    #[test]
+    fn consolidation_accepts_exactly_one_increment_in_excess() {
+        use crate::per_block_processing::process_operations::process_consolidation_request;
+        for extra in [ETH, ETH + 1] {
+            let (mut state, spec) = active_pair(256);
+            *state.get_balance_mut(0).unwrap() += extra;
+            let mut request = types::ConsolidationRequest {
+                source_address: Address::repeat_byte(2),
+                source_pubkey: state.get_validator(0).unwrap().pubkey,
+                target_pubkey: state.get_validator(1).unwrap().pubkey,
+            };
+            process_consolidation_request(&mut state, &request, &spec).unwrap();
+            assert!(state.pending_consolidations().unwrap().is_empty());
+            request.source_address = Address::repeat_byte(1);
+            process_consolidation_request(&mut state, &request, &spec).unwrap();
+            assert_eq!(
+                !state.pending_consolidations().unwrap().is_empty(),
+                extra == ETH
+            );
+        }
+    }
 }
