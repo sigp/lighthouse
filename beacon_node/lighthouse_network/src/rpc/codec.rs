@@ -958,10 +958,17 @@ mod tests {
     use crate::types::{EnrAttestationBitfield, EnrSyncCommitteeBitfield};
     use bls::Signature;
     use fixed_bytes::FixedBytesExtended;
+    use ssz::ProgressiveBitList;
+    use ssz_types::{BitVector, ProgressiveVariableList, typenum::Unsigned};
     use types::{
-        BeaconBlock, BeaconBlockAltair, BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader,
-        DataColumnsByRootIdentifier, EmptyBlock, Epoch, FullPayload, KzgCommitment, KzgProof,
-        SignedBeaconBlockHeader, Slot, Spec,
+        AttestationData, AttestationIzar, AttesterSlashingIzar, BeaconBlock, BeaconBlockAltair,
+        BeaconBlockBase, BeaconBlockBellatrix, BeaconBlockHeader, DataColumnsByRootIdentifier,
+        EmptyBlock, Epoch, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeIzar,
+        FullPayload, IndexedAttestationIzar, KzgCommitment, KzgProof, MainnetEthSpec,
+        ProposerSlashingIzar, SignedBeaconBlockHeader, SignedBeaconBlockHeaderIzar,
+        SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeIzar, Slot, Spec,
+        XmssSignature,
+        consts::pq::XMSS_SIGNATURE_SIZE,
         data::{BlobIdentifier, Cell},
     };
     use types::{BlobSidecar, DataColumnSidecarFulu};
@@ -1944,6 +1951,201 @@ mod tests {
                 );
             }
         }
+    }
+
+    // An Izar block with as many attestation signatures as a block may carry, and full slashing
+    // lists, is within the limits of a block response and round-trips.
+    #[test]
+    fn test_izar_block_with_max_attestation_signatures() {
+        let chain_spec = ForkName::Izar.make_genesis_spec(Spec::default_spec());
+        let max_payload_size = chain_spec.max_payload_size as usize;
+
+        let BeaconBlock::Izar(mut block) = BeaconBlock::<Spec>::empty(&chain_spec) else {
+            panic!("the genesis fork is Izar");
+        };
+
+        // The mainnet `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, spread over the
+        // attestations.
+        let max_signatures =
+            MainnetEthSpec::default_spec().max_attestation_signatures_per_block as usize;
+        assert_eq!(max_signatures, 1024);
+        let max_attestations = <Spec as EthSpec>::MaxAttestationsIzar::to_usize();
+        let signatures_per_attestation = max_signatures / max_attestations;
+        let mut aggregation_bits = ProgressiveBitList::with_capacity(signatures_per_attestation);
+        for position in 0..signatures_per_attestation {
+            aggregation_bits.set(position, true).unwrap();
+        }
+        let attestation = AttestationIzar::<Spec> {
+            aggregation_bits,
+            data: AttestationData::default(),
+            signature: ProgressiveVariableList::new(vec![
+                XmssSignature::from(
+                    [0xaa; XMSS_SIGNATURE_SIZE]
+                );
+                signatures_per_attestation
+            ])
+            .unwrap(),
+            committee_bits: BitVector::default(),
+        };
+        block.body.attestations =
+            ProgressiveVariableList::new(vec![attestation; max_attestations]).unwrap();
+        assert_eq!(
+            block
+                .body
+                .attestations
+                .iter()
+                .map(|attestation| attestation.signatures().len())
+                .sum::<usize>(),
+            max_signatures
+        );
+
+        let signed_header = SignedBeaconBlockHeaderIzar {
+            message: BeaconBlockHeader::empty(),
+            signature: XmssSignature::empty(),
+        };
+        block.body.proposer_slashings = ProgressiveVariableList::new(vec![
+            ProposerSlashingIzar {
+                signed_header_1: signed_header.clone(),
+                signed_header_2: signed_header,
+            };
+            <Spec as EthSpec>::MaxProposerSlashings::to_usize()
+        ])
+        .unwrap();
+        let indexed_attestation = IndexedAttestationIzar::<Spec> {
+            attesting_indices: ProgressiveVariableList::new(vec![0]).unwrap(),
+            data: AttestationData::default(),
+            signature: ProgressiveVariableList::new(vec![XmssSignature::from(
+                [0xbb; XMSS_SIGNATURE_SIZE],
+            )])
+            .unwrap(),
+        };
+        block.body.attester_slashings = ProgressiveVariableList::new(vec![
+            AttesterSlashingIzar {
+                attestation_1: indexed_attestation.clone(),
+                attestation_2: indexed_attestation,
+            };
+            <Spec as EthSpec>::MaxAttesterSlashingsIzar::to_usize()
+        ])
+        .unwrap();
+
+        let block = Arc::new(
+            SignedBeaconBlock::from_block_izar(BeaconBlock::Izar(block), XmssSignature::empty())
+                .unwrap(),
+        );
+        let block_len = block.as_ssz_bytes().len();
+        assert!(block_len > max_signatures * XMSS_SIGNATURE_SIZE);
+        assert!(block_len <= max_payload_size);
+
+        // The limits of the fork do not bound a block below the general limit of a payload.
+        let limits = rpc_block_limits_by_fork(ForkName::Izar);
+        assert!(!limits.is_out_of_bounds(block_len, max_payload_size));
+        assert!(!limits.is_out_of_bounds(max_payload_size, max_payload_size));
+
+        for (protocol, response) in [
+            (
+                SupportedProtocol::BlocksByRangeV2,
+                RpcSuccessResponse::BlocksByRange(block.clone()),
+            ),
+            (
+                SupportedProtocol::BlocksByRootV2,
+                RpcSuccessResponse::BlocksByRoot(block.clone()),
+            ),
+        ] {
+            assert_eq!(
+                encode_then_decode_response(
+                    protocol,
+                    RpcResponse::Success(response.clone()),
+                    ForkName::Izar,
+                    &chain_spec,
+                ),
+                Ok(Some(response)),
+                "{protocol:?} must round-trip a full Izar block"
+            );
+        }
+    }
+
+    // Each payload envelope response must be the envelope variant that the context bytes select.
+    #[test]
+    fn test_payload_envelope_responses_decode_by_fork() {
+        let gloas_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Gloas(
+            SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas::empty(),
+                signature: Signature::empty(),
+            },
+        ));
+        let izar_envelope = Arc::new(SignedExecutionPayloadEnvelope::<Spec>::Izar(
+            SignedExecutionPayloadEnvelopeIzar {
+                message: ExecutionPayloadEnvelopeIzar::empty(),
+                signature: XmssSignature::empty(),
+            },
+        ));
+
+        for (fork, envelope, other_envelope) in [
+            (ForkName::Gloas, &gloas_envelope, &izar_envelope),
+            (ForkName::Heze, &gloas_envelope, &izar_envelope),
+            (ForkName::Izar, &izar_envelope, &gloas_envelope),
+        ] {
+            let chain_spec = fork.make_genesis_spec(Spec::default_spec());
+            for (protocol, response, other_response) in [
+                (
+                    SupportedProtocol::PayloadEnvelopesByRangeV1,
+                    RpcSuccessResponse::PayloadEnvelopesByRange(envelope.clone()),
+                    RpcSuccessResponse::PayloadEnvelopesByRange(other_envelope.clone()),
+                ),
+                (
+                    SupportedProtocol::PayloadEnvelopesByRootV1,
+                    RpcSuccessResponse::PayloadEnvelopesByRoot(envelope.clone()),
+                    RpcSuccessResponse::PayloadEnvelopesByRoot(other_envelope.clone()),
+                ),
+            ] {
+                assert_eq!(
+                    encode_then_decode_response(
+                        protocol,
+                        RpcResponse::Success(response.clone()),
+                        fork,
+                        &chain_spec,
+                    ),
+                    Ok(Some(response)),
+                    "{protocol:?} must round-trip a {fork} envelope"
+                );
+                assert!(
+                    encode_then_decode_response(
+                        protocol,
+                        RpcResponse::Success(other_response),
+                        fork,
+                        &chain_spec,
+                    )
+                    .is_err(),
+                    "{protocol:?} must not decode the envelope variant of another fork at {fork}"
+                );
+            }
+        }
+    }
+
+    // The limits of a payload envelope response cover the envelopes of all forks so far.
+    #[test]
+    fn test_payload_envelope_limits_by_fork() {
+        // The limits are those of the mainnet preset, whatever the preset of the tests.
+        let gloas_min = SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::min_size();
+        let gloas_max = SignedExecutionPayloadEnvelopeGloas::<MainnetEthSpec>::max_size();
+        let izar_min = SignedExecutionPayloadEnvelopeIzar::<MainnetEthSpec>::min_size();
+        let izar_max = SignedExecutionPayloadEnvelopeIzar::<MainnetEthSpec>::max_size();
+        assert!(gloas_min < izar_min);
+        assert!(gloas_max < izar_max);
+
+        for fork in [ForkName::Gloas, ForkName::Heze] {
+            let limits = rpc_payload_limits(fork);
+            assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+            assert!(!limits.is_out_of_bounds(gloas_max, usize::MAX));
+            assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+            assert!(limits.is_out_of_bounds(gloas_max + 1, usize::MAX));
+        }
+
+        let limits = rpc_payload_limits(ForkName::Izar);
+        assert!(!limits.is_out_of_bounds(gloas_min, usize::MAX));
+        assert!(!limits.is_out_of_bounds(izar_max, usize::MAX));
+        assert!(limits.is_out_of_bounds(gloas_min - 1, usize::MAX));
+        assert!(limits.is_out_of_bounds(izar_max + 1, usize::MAX));
     }
 
     // Test RPCResponse encoding/decoding for V2 messages
