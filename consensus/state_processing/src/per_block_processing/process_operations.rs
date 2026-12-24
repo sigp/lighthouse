@@ -292,6 +292,7 @@ pub mod altair_deneb {
                             flag_index,
                             validator_effective_balance,
                             validator_slashed,
+                            true,
                         )?;
                     }
                 }
@@ -391,6 +392,7 @@ pub mod gloas {
             .withdrawal
             .amount;
 
+        let weights = state.fork_name_unchecked().participation_flag_weights();
         // Update epoch participation flags.
         let mut proposer_reward_numerator = 0;
         for index in indexed_att.attesting_indices_iter() {
@@ -398,6 +400,18 @@ pub mod gloas {
 
             let validator_effective_balance = state.epoch_cache().get_effective_balance(index)?;
             let validator_slashed = state.slashings_cache().is_slashed(index);
+
+            let (validator_is_core, attester_base_reward) =
+                if state.fork_name_unchecked().izar_enabled() {
+                    let set = state.get_attesting_set(data.target.epoch)?;
+                    let reward = state.get_base_reward(index)?;
+                    (
+                        set.is_core(index as u64),
+                        set.attester_base_reward(index as u64, reward)?,
+                    )
+                } else {
+                    (true, state.get_base_reward(index)?)
+                };
 
             // [New in Gloas:EIP7732]
             let had_no_participation = state
@@ -410,7 +424,7 @@ pub mod gloas {
             // [New in Gloas:EIP7732]
             let mut will_set_new_flag = false;
 
-            for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+            for (flag_index, &weight) in weights.iter().enumerate() {
                 let mut epoch_participation = state.get_epoch_participation_mut(
                     data.target.epoch,
                     previous_epoch,
@@ -425,7 +439,7 @@ pub mod gloas {
                     if !validator_participation.has_flag(flag_index)? {
                         validator_participation.add_flag(flag_index)?;
                         proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                            .safe_add_assign(attester_base_reward.safe_mul(weight)?)?;
                         will_set_new_flag = true;
 
                         update_progressive_balances_on_attestation(
@@ -434,6 +448,7 @@ pub mod gloas {
                             flag_index,
                             validator_effective_balance,
                             validator_slashed,
+                            validator_is_core,
                         )?;
                     }
                 }

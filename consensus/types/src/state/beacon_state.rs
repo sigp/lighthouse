@@ -1,5 +1,6 @@
 use std::{fmt, hash::Hash, mem, sync::Arc};
 
+use crate::state::CountedParticipation;
 use bls::{AggregatePublicKey, PublicKeyBytes, Signature};
 use compare_fields::CompareFields;
 use context_deserialize::ContextDeserialize;
@@ -46,7 +47,7 @@ use crate::{
         FINALIZED_ROOT_INDEX, FINALIZED_ROOT_INDEX_ELECTRA, NEXT_SYNC_COMMITTEE_FIELD_INDEX,
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
-    pq::{AttestingSet, AttestingSetIndices, VrfRoot, XmssPublicKey},
+    pq::{AttestingSet, AttestingSetIndices, AttestingValidators, VrfRoot, XmssPublicKey},
     state::{
         BlockRootsIter, BuildersGloas, BuildersIzar, BuildersMut, BuildersRef, CommitteeCache,
         EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
@@ -1286,6 +1287,46 @@ impl<E: EthSpec> BeaconState<E> {
     ) -> Result<u64, BeaconStateError> {
         let cache = self.committee_cache(relative_epoch)?;
         Ok(cache.epoch_committee_count()? as u64)
+    }
+
+    /// The test for the validators that attest at `epoch`: the validators that are active then
+    /// before Izar, those of the attesting set of `epoch` from Izar on (the membership test of the
+    /// spec's `get_active_validator_indices`).
+    ///
+    /// From Izar on this fails for an epoch whose attesting set the state does not hold, see
+    /// [`Self::get_attesting_set`].
+    pub fn attesting_validators(
+        &self,
+        epoch: Epoch,
+    ) -> Result<AttestingValidators<'_, E>, BeaconStateError> {
+        if self.fork_name_unchecked().izar_enabled() {
+            Ok(AttestingValidators::Set(self.get_attesting_set(epoch)?))
+        } else {
+            Ok(AttestingValidators::Active(epoch))
+        }
+    }
+
+    /// The participation `flags` of the validator at `validator_index` at `epoch`, as the
+    /// totals of the progressive balances cache count them: those of a validator that attests
+    /// at `epoch`, and whether its target vote justifies.
+    ///
+    /// From Izar on this fails for an epoch whose attesting set the state does not hold.
+    pub fn counted_participation(
+        &self,
+        validator_index: usize,
+        epoch: Epoch,
+        flags: ParticipationFlags,
+    ) -> Result<CountedParticipation, BeaconStateError> {
+        if self.fork_name_unchecked().izar_enabled() {
+            Ok(self
+                .get_attesting_set(epoch)?
+                .counted_participation(validator_index as u64, flags))
+        } else {
+            Ok(CountedParticipation {
+                flags,
+                is_core: true,
+            })
+        }
     }
 
     /// The validators that can be in the attesting set at `epoch`, and that the proposers of
@@ -2948,6 +2989,25 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(block_root == slot_block_root && block_root != prev_block_root)
     }
 
+    /// The combined effective balance of every validator that is active at the current epoch,
+    /// those outside the attesting set included (the spec's `get_total_active_stake`).
+    ///
+    /// Returns minimum `EFFECTIVE_BALANCE_INCREMENT`, to avoid div by 0. Iterates over the
+    /// validator registry.
+    pub fn get_total_active_stake(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
+        let current_epoch = self.current_epoch();
+        let mut total_active_stake = 0u64;
+        for validator in self.validators() {
+            if validator.is_active_at(current_epoch) {
+                total_active_stake.safe_add_assign(validator.effective_balance)?;
+            }
+        }
+        Ok(std::cmp::max(
+            total_active_stake,
+            spec.effective_balance_increment,
+        ))
+    }
+
     /// Compute the total active balance cache from scratch.
     ///
     /// This method should rarely be invoked because single-pass epoch processing keeps the total
@@ -2960,9 +3020,18 @@ impl<E: EthSpec> BeaconState<E> {
 
         let mut total_active_balance = 0;
 
-        for validator in self.validators() {
-            if validator.is_active_at(current_epoch) {
-                total_active_balance.safe_add_assign(validator.effective_balance)?;
+        if self.fork_name_unchecked().izar_enabled() {
+            // From Izar on the total active balance is that of the attesting set of the epoch,
+            // its core and its orbit.
+            for validator_index in self.get_active_validator_indices_unchecked(current_epoch)? {
+                total_active_balance
+                    .safe_add_assign(self.get_validator(validator_index)?.effective_balance)?;
+            }
+        } else {
+            for validator in self.validators() {
+                if validator.is_active_at(current_epoch) {
+                    total_active_balance.safe_add_assign(validator.effective_balance)?;
+                }
             }
         }
         Ok(std::cmp::max(

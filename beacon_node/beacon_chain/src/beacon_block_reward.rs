@@ -16,7 +16,7 @@ use state_processing::{
 use std::collections::HashSet;
 use store::{
     RelativeEpoch,
-    consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
+    consts::altair::{PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
 };
 use tracing::error;
 use types::{AbstractExecPayload, BeaconBlockRef, BeaconState, BeaconStateError, EthSpec};
@@ -294,6 +294,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .safe_mul(WEIGHT_DENOMINATOR)?
             .safe_div(PROPOSER_WEIGHT)?;
 
+        let weights = state.fork_name_unchecked().participation_flag_weights();
         let mut current_epoch_participation = state.current_epoch_participation()?.to_owned_list();
         let mut previous_epoch_participation =
             state.previous_epoch_participation()?.to_owned_list();
@@ -320,7 +321,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let mut proposer_reward_numerator = 0;
             for index in attesting_indices {
                 let index = index as usize;
-                for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+                let reward = state.get_base_reward(index)?;
+                let reward = if state.fork_name_unchecked().izar_enabled() {
+                    state
+                        .get_attesting_set(data.target.epoch)?
+                        .attester_base_reward(index as u64, reward)?
+                } else {
+                    reward
+                };
+                for (flag_index, &weight) in weights.iter().enumerate() {
                     let epoch_participation = if data.target.epoch == state.current_epoch() {
                         &mut current_epoch_participation
                     } else {
@@ -336,8 +345,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         && !validator_participation.has_flag(flag_index)?
                     {
                         validator_participation.add_flag(flag_index)?;
-                        proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                        proposer_reward_numerator.safe_add_assign(reward.safe_mul(weight)?)?;
                     }
                 }
             }

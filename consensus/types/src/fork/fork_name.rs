@@ -262,6 +262,15 @@ impl ForkName {
         self >= ForkName::Izar
     }
 
+    /// Weights in timely source, target and head order (EIP-8390).
+    pub fn participation_flag_weights(self) -> [u64; crate::consts::altair::NUM_FLAG_INDICES] {
+        if self.izar_enabled() {
+            crate::consts::pq::PARTICIPATION_FLAG_WEIGHTS
+        } else {
+            crate::consts::altair::PARTICIPATION_FLAG_WEIGHTS
+        }
+    }
+
     pub fn fork_ascii(self) {
         if self == ForkName::Fulu {
             println!(

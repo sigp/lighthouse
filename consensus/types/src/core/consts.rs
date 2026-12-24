@@ -45,6 +45,10 @@ pub mod gloas {
 
 /// Post-quantum signature and VRF parameters of Izar.
 pub mod pq {
+    /// Reallocate the two sync committee reward points to source and head (EIP-8390).
+    pub const PARTICIPATION_FLAG_WEIGHTS: [u64; super::altair::NUM_FLAG_INDICES] =
+        [15, super::altair::TIMELY_TARGET_WEIGHT, 15];
+
     pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
     pub const XMSS_SIGNATURE_SIZE: usize = xmss::XMSS_SIGNATURE_BYTES_LEN;
     pub const XMSS_KEY_LEAVES: u64 = 1 << 32;

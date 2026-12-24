@@ -1,9 +1,10 @@
+use crate::per_epoch_processing::izar::process_attesting_set_update;
 use crate::{
     common::{
         decrease_balance, increase_balance,
         update_progressive_balances_cache::initialize_progressive_balances_cache,
     },
-    epoch_cache::{PreEpochCache, initialize_epoch_cache},
+    epoch_cache::{EpochStake, PreEpochCache, initialize_epoch_cache},
     per_block_processing::is_valid_deposit_signature,
     per_epoch_processing::{Delta, Error, ParticipationEpochSummary},
 };
@@ -18,12 +19,12 @@ use std::sync::Arc;
 use tracing::instrument;
 use typenum::Unsigned;
 use types::{
-    ActivationQueue, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec, Checkpoint,
-    CommitteeCache, DepositData, Epoch, EthSpec, ExitCache, ForkName, ParticipationFlags,
-    PendingDeposit, ProgressiveBalancesCache, RelativeEpoch, Validator,
+    ActivationQueue, AttestingSet, BeaconState, BeaconStateError, BuilderPendingPayment, ChainSpec,
+    Checkpoint, CommitteeCache, CountedParticipation, DepositData, Epoch, EthSpec, ExitCache,
+    ForkName, ParticipationFlags, PendingDeposit, ProgressiveBalancesCache, RelativeEpoch,
+    Validator,
     consts::altair::{
-        NUM_FLAG_INDICES, PARTICIPATION_FLAG_WEIGHTS, TIMELY_HEAD_FLAG_INDEX,
-        TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
+        NUM_FLAG_INDICES, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
     },
 };
 
@@ -38,6 +39,8 @@ pub struct SinglePassConfig {
     pub proposer_lookahead: bool,
     pub builder_pending_payments: bool,
     pub ptc_window: bool,
+    /// [New in Izar] `process_attesting_set_update`.
+    pub attesting_set_update: bool,
 }
 
 impl Default for SinglePassConfig {
@@ -59,6 +62,7 @@ impl SinglePassConfig {
             proposer_lookahead: true,
             builder_pending_payments: true,
             ptc_window: true,
+            attesting_set_update: true,
         }
     }
 
@@ -74,6 +78,7 @@ impl SinglePassConfig {
             proposer_lookahead: false,
             builder_pending_payments: false,
             ptc_window: false,
+            attesting_set_update: false,
         }
     }
 }
@@ -87,6 +92,68 @@ struct StateContext {
     total_active_balance: u64,
     churn_limit: u64,
     fork_name: ForkName,
+    /// [New in Izar] The validators of the attesting set of the next epoch, in the order of
+    /// their indices. `None` before Izar.
+    next_epoch_attesting_indices: Option<Vec<usize>>,
+    /// [New in Izar] What the flag rewards of the validators of the previous epoch's attesting
+    /// set are computed with. `None` before Izar.
+    previous_epoch_attesting: Option<PreviousEpochAttesting>,
+}
+
+/// [New in Izar] The values of the attesting set of the previous epoch that the flag rewards
+/// are computed with (the spec's `get_flag_index_deltas`).
+struct PreviousEpochAttesting {
+    /// The combined effective balance of the set, which the participating balance of a flag
+    /// is weighed against. At least `EFFECTIVE_BALANCE_INCREMENT`.
+    total_balance: u64,
+    /// The number of validators that the orbit was drawn from.
+    orbit_candidate_count: u64,
+    /// The number of validators of the orbit.
+    orbit_len: u64,
+}
+
+impl PreviousEpochAttesting {
+    fn new<E: EthSpec>(state: &BeaconState<E>, spec: &ChainSpec) -> Result<Self, Error> {
+        let attesting_set = state.get_attesting_set(state.previous_epoch())?;
+        let mut total_balance = 0u64;
+        for validator_index in attesting_set
+            .core()
+            .iter()
+            .chain(attesting_set.orbit().iter())
+        {
+            total_balance
+                .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
+        }
+        Ok(Self {
+            total_balance: max(total_balance, spec.effective_balance_increment),
+            orbit_candidate_count: attesting_set.orbit_candidate_count,
+            orbit_len: attesting_set.orbit().len() as u64,
+        })
+    }
+
+    /// Multiplies a flag reward or penalty of a validator of the orbit by the number of orbit
+    /// candidates for each validator of the orbit, rounding down.
+    fn scale_orbit_amount(&self, amount: u64) -> Result<u64, Error> {
+        Ok(amount
+            .safe_mul(self.orbit_candidate_count)?
+            .safe_div(self.orbit_len)?)
+    }
+}
+
+impl StateContext {
+    /// How the effective balance of `validator`, the validator at `validator_index`, counts
+    /// in the totals of the next epoch.
+    fn next_epoch_stake(&self, validator_index: usize, validator: &Validator) -> EpochStake {
+        let is_active = validator.is_active_at(self.next_epoch);
+        let is_attesting = match &self.next_epoch_attesting_indices {
+            None => is_active,
+            Some(attesting_indices) => attesting_indices.binary_search(&validator_index).is_ok(),
+        };
+        EpochStake {
+            is_attesting,
+            is_active,
+        }
+    }
 }
 
 struct RewardsAndPenaltiesContext {
@@ -127,6 +194,9 @@ pub struct ValidatorInfo {
     pub is_slashed: bool,
     pub is_active_current_epoch: bool,
     pub is_active_previous_epoch: bool,
+    /// [New in Izar] Whether the validator is in the orbit of the previous epoch, whose flag
+    /// rewards and penalties are multiplied. Always `false` before Izar.
+    pub is_orbit_previous_epoch: bool,
     // Used for determining rewards.
     pub previous_epoch_participation: ParticipationFlags,
     // Used for updating the progressive balances cache for next epoch.
@@ -176,6 +246,28 @@ pub fn process_epoch_single_pass<E: EthSpec>(
     let finalized_checkpoint = state.finalized_checkpoint();
     let fork_name = state.fork_name_unchecked();
 
+    // [New in Izar] The validators that votes and rewards count at an epoch are those of its
+    // attesting set. A validator can be active outside of it.
+    let izar_enabled = fork_name.izar_enabled();
+    let attesting_sets = if izar_enabled {
+        Some((
+            state.get_attesting_set(previous_epoch)?.clone(),
+            state.get_attesting_set(current_epoch)?.clone(),
+        ))
+    } else {
+        None
+    };
+    let next_epoch_attesting_indices = if izar_enabled {
+        Some(state.get_attesting_set(next_epoch)?.validator_indices())
+    } else {
+        None
+    };
+    let previous_epoch_attesting = if izar_enabled {
+        Some(PreviousEpochAttesting::new(state, spec)?)
+    } else {
+        None
+    };
+
     let state_ctxt = &StateContext {
         current_epoch,
         next_epoch,
@@ -184,6 +276,8 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         total_active_balance,
         churn_limit,
         fork_name,
+        next_epoch_attesting_indices,
+        previous_epoch_attesting,
     };
 
     // Contexts that require immutable access to `state`.
@@ -261,8 +355,35 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             .next_cow()
             .ok_or(BeaconStateError::UnknownValidator(index))?;
 
-        let is_active_current_epoch = validator.is_active_at(current_epoch);
-        let is_active_previous_epoch = validator.is_active_at(previous_epoch);
+        // [Modified in Izar] The validators that attest at an epoch are those of its attesting
+        // set, and the totals of the epoch count the participation of those only.
+        let (
+            is_active_current_epoch,
+            is_active_previous_epoch,
+            is_orbit_previous_epoch,
+            counted_current_epoch_participation,
+        ) = match &attesting_sets {
+            Some((previous_attesting_set, current_attesting_set)) => {
+                let is_orbit_previous_epoch = previous_attesting_set.is_orbit(index as u64);
+                let counted_participation = current_attesting_set
+                    .counted_participation(index as u64, current_epoch_participation);
+                (
+                    current_attesting_set.contains(index as u64),
+                    is_orbit_previous_epoch || previous_attesting_set.is_core(index as u64),
+                    is_orbit_previous_epoch,
+                    counted_participation,
+                )
+            }
+            None => (
+                validator.is_active_at(current_epoch),
+                validator.is_active_at(previous_epoch),
+                false,
+                CountedParticipation {
+                    flags: current_epoch_participation,
+                    is_core: true,
+                },
+            ),
+        };
         let is_eligible = is_active_previous_epoch
             || (validator.slashed && previous_epoch.safe_add(1)? < validator.withdrawable_epoch);
 
@@ -280,6 +401,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
             is_slashed: validator.slashed,
             is_active_current_epoch,
             is_active_previous_epoch,
+            is_orbit_previous_epoch,
             previous_epoch_participation,
             current_epoch_participation,
         };
@@ -353,7 +475,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     validator_info.index,
                     *balance,
                     &mut validator,
-                    validator_info.current_epoch_participation,
+                    counted_current_epoch_participation,
                     &mut next_epoch_cache,
                     progressive_balances,
                     effective_balances_ctxt,
@@ -446,7 +568,11 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     *validator_index,
                     balance,
                     &mut validator,
-                    validator_current_epoch_participation,
+                    counted_participation(
+                        attesting_sets.as_ref().map(|(_, current)| current),
+                        *validator_index,
+                        validator_current_epoch_participation,
+                    ),
                     &mut next_epoch_cache,
                     progressive_balances,
                     effective_balances_ctxt,
@@ -463,6 +589,7 @@ pub fn process_epoch_single_pass<E: EthSpec>(
         process_pending_consolidations(
             state,
             &validators_in_consolidations,
+            attesting_sets.as_ref().map(|(_, current)| current),
             &mut next_epoch_cache,
             effective_balances_ctxt,
             conf.effective_balance_updates,
@@ -490,6 +617,12 @@ pub fn process_epoch_single_pass<E: EthSpec>(
 
     if conf.proposer_lookahead && fork_name.fulu_enabled() {
         process_proposer_lookahead(state, spec)?;
+    }
+
+    // [New in Izar] The attesting set of the epoch after the next one, whose committees the PTC
+    // window reads.
+    if conf.attesting_set_update && izar_enabled {
+        process_attesting_set_update(state, spec)?;
     }
 
     let lookahead_committee_cache = if conf.ptc_window && fork_name.gloas_enabled() {
@@ -711,13 +844,32 @@ fn process_single_reward_and_penalty(
 
     let mut delta = Delta::default();
     for flag_index in 0..NUM_FLAG_INDICES {
-        get_flag_index_delta(
-            &mut delta,
-            validator_info,
-            flag_index,
-            rewards_ctxt,
-            state_ctxt,
-        )?;
+        match &state_ctxt.previous_epoch_attesting {
+            // [New in Izar] The reward and the penalty of each flag are multiplied for a
+            // validator of the orbit.
+            Some(previous_epoch_attesting)
+                if validator_info.is_orbit_previous_epoch && !validator_info.is_slashed =>
+            {
+                let mut flag_delta = Delta::default();
+                get_flag_index_delta(
+                    &mut flag_delta,
+                    validator_info,
+                    flag_index,
+                    rewards_ctxt,
+                    state_ctxt,
+                )?;
+                delta.reward(previous_epoch_attesting.scale_orbit_amount(flag_delta.rewards)?)?;
+                delta
+                    .penalize(previous_epoch_attesting.scale_orbit_amount(flag_delta.penalties)?)?;
+            }
+            _ => get_flag_index_delta(
+                &mut delta,
+                validator_info,
+                flag_index,
+                rewards_ctxt,
+                state_ctxt,
+            )?,
+        }
     }
     get_inactivity_penalty_delta(
         &mut delta,
@@ -744,7 +896,7 @@ fn get_flag_index_delta(
     state_ctxt: &StateContext,
 ) -> Result<(), Error> {
     let base_reward = validator_info.base_reward;
-    let weight = get_flag_weight(flag_index)?;
+    let weight = get_flag_weight(flag_index, state_ctxt.fork_name)?;
     let unslashed_participating_increments =
         rewards_ctxt.get_unslashed_participating_increments(flag_index)?;
 
@@ -767,9 +919,10 @@ fn get_flag_index_delta(
     Ok(())
 }
 
-/// Get the weight for a `flag_index` from the constant list of all weights.
-fn get_flag_weight(flag_index: usize) -> Result<u64, Error> {
-    PARTICIPATION_FLAG_WEIGHTS
+/// Get the weight for a `flag_index` from the constant list of all weights of the fork.
+fn get_flag_weight(flag_index: usize, fork_name: ForkName) -> Result<u64, Error> {
+    fork_name
+        .participation_flag_weights()
         .get(flag_index)
         .copied()
         .ok_or(Error::InvalidFlagIndex(flag_index))
@@ -811,9 +964,13 @@ impl RewardsAndPenaltiesContext {
                 .get_mut(flag_index)
                 .ok_or(Error::InvalidFlagIndex(flag_index))? = unslashed_participating_increments;
         }
-        let active_increments = state_ctxt
-            .total_active_balance
-            .safe_div(spec.effective_balance_increment)?;
+        // [Modified in Izar] The participating balance of the previous epoch is weighed against
+        // the stake of the attesting set of that epoch.
+        let active_balance = state_ctxt.previous_epoch_attesting.as_ref().map_or(
+            state_ctxt.total_active_balance,
+            |previous_epoch_attesting| previous_epoch_attesting.total_balance,
+        );
+        let active_increments = active_balance.safe_div(spec.effective_balance_increment)?;
 
         Ok(Self {
             unslashed_participating_increments_array,
@@ -1283,9 +1440,11 @@ fn get_validators_in_consolidations<E: EthSpec>(state: &BeaconState<E>) -> BTree
 /// the effective balances for affected validators.
 ///
 /// This is safe because processing consolidations does not depend on the `effective_balance`.
+#[allow(clippy::too_many_arguments)]
 fn process_pending_consolidations<E: EthSpec>(
     state: &mut BeaconState<E>,
     validators_in_consolidations: &BTreeSet<usize>,
+    current_attesting_set: Option<&AttestingSet<E>>,
     next_epoch_cache: &mut PreEpochCache,
     effective_balances_ctxt: &EffectiveBalancesContext,
     perform_effective_balance_updates: bool,
@@ -1351,7 +1510,11 @@ fn process_pending_consolidations<E: EthSpec>(
             validator_index,
             balance,
             &mut validator,
-            validator_current_epoch_participation,
+            counted_participation(
+                current_attesting_set,
+                validator_index,
+                validator_current_epoch_participation,
+            ),
             next_epoch_cache,
             progressive_balances,
             effective_balances_ctxt,
@@ -1390,23 +1553,43 @@ fn process_single_dummy_effective_balance_update(
 ) -> Result<(), Error> {
     // Populate the effective balance cache with the current effective balance. This will be
     // overriden when `process_single_effective_balance_update` is called.
-    let is_active_next_epoch = validator.is_active_at(state_ctxt.next_epoch);
+    let next_epoch_stake = state_ctxt.next_epoch_stake(validator_index, validator);
     let temporary_effective_balance = validator.effective_balance;
     next_epoch_cache.update_effective_balance(
         validator_index,
         temporary_effective_balance,
-        is_active_next_epoch,
+        next_epoch_stake,
     )?;
     Ok(())
 }
 
+/// The participation `flags` of the validator at `validator_index` at the current epoch, as
+/// the progressive balances count them: those of a validator of `current_attesting_set` from
+/// Izar on, those of any validator before (`None`).
+fn counted_participation<E: EthSpec>(
+    current_attesting_set: Option<&AttestingSet<E>>,
+    validator_index: usize,
+    flags: ParticipationFlags,
+) -> CountedParticipation {
+    match current_attesting_set {
+        Some(attesting_set) => attesting_set.counted_participation(validator_index as u64, flags),
+        None => CountedParticipation {
+            flags,
+            is_core: true,
+        },
+    }
+}
+
 /// This function abstracts over phase0 and Electra effective balance processing.
+///
+/// `validator_current_epoch_participation` is the participation of the validator that the
+/// progressive balances of the current epoch count.
 #[allow(clippy::too_many_arguments)]
 fn process_single_effective_balance_update(
     validator_index: usize,
     balance: u64,
     validator: &mut types::ValidatorCow<'_>,
-    validator_current_epoch_participation: ParticipationFlags,
+    validator_current_epoch_participation: CountedParticipation,
     next_epoch_cache: &mut PreEpochCache,
     progressive_balances: &mut ProgressiveBalancesCache,
     eb_ctxt: &EffectiveBalancesContext,
@@ -1433,7 +1616,7 @@ fn process_single_effective_balance_update(
         validator.effective_balance
     };
 
-    let is_active_next_epoch = validator.is_active_at(state_ctxt.next_epoch);
+    let next_epoch_stake = state_ctxt.next_epoch_stake(validator_index, validator);
 
     if new_effective_balance != old_effective_balance {
         validator.make_mut()?.effective_balance = new_effective_balance;
@@ -1452,7 +1635,7 @@ fn process_single_effective_balance_update(
     next_epoch_cache.update_effective_balance(
         validator_index,
         new_effective_balance,
-        is_active_next_epoch,
+        next_epoch_stake,
     )?;
 
     Ok(())

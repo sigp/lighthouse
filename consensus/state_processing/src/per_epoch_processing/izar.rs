@@ -410,4 +410,75 @@ mod tests {
             assert_eq!(hash_fixed(&bytes), digest);
         }
     }
+    #[test]
+    fn recompute_balances_after_attestations_slashing_and_missed_slots() {
+        use crate::common::update_progressive_balances_cache::{
+            initialize_progressive_balances_cache, update_progressive_balances_on_attestation,
+            update_progressive_balances_on_epoch_transition,
+            update_progressive_balances_on_slashing,
+        };
+        use types::consts::altair::TIMELY_TARGET_FLAG_INDEX;
+        let (mut state, mut spec) = fixture(std::iter::repeat_n(32, 8));
+        spec.core_size = 3;
+        spec.orbit_size = 2;
+        initialize_attesting_sets(&mut state, &spec).unwrap();
+        let epoch = E::genesis_epoch();
+        let set = state.get_attesting_set(epoch).unwrap().clone();
+        assert_eq!(state.get_total_active_stake(&spec).unwrap(), 256 * ETH);
+        assert_eq!(
+            state.compute_total_active_balance_slow(&spec).unwrap(),
+            160 * ETH
+        );
+        assert_eq!(set.scale_orbit_amount(3).unwrap(), 7);
+        // Allocate zeroed participation for both epochs.
+        state.rotate_participation_flags().unwrap();
+        state.rotate_participation_flags().unwrap();
+        let check = |state: &BeaconState<E>| {
+            let mut rebuilt = state.clone();
+            *rebuilt.progressive_balances_cache_mut() = Default::default();
+            initialize_progressive_balances_cache(&mut rebuilt, &spec).unwrap();
+            assert_eq!(
+                state.progressive_balances_cache(),
+                rebuilt.progressive_balances_cache()
+            );
+        };
+        initialize_progressive_balances_cache(&mut state, &spec).unwrap();
+        for i in set.validator_indices() {
+            state
+                .current_epoch_participation_mut()
+                .unwrap()
+                .get_mut(i)
+                .unwrap()
+                .add_flag(TIMELY_TARGET_FLAG_INDEX)
+                .unwrap();
+            update_progressive_balances_on_attestation(
+                &mut state,
+                epoch,
+                TIMELY_TARGET_FLAG_INDEX,
+                32 * ETH,
+                false,
+                set.is_core(i as u64),
+            )
+            .unwrap();
+        }
+        check(&state);
+        assert_eq!(
+            state
+                .progressive_balances_cache()
+                .current_epoch_core_target_attesting_balance()
+                .unwrap(),
+            96 * ETH
+        );
+        for i in [set.core().first().unwrap(), set.orbit().first().unwrap()] {
+            state.get_validator_mut(*i as usize).unwrap().slashed = true;
+            update_progressive_balances_on_slashing(&mut state, *i as usize, 32 * ETH).unwrap();
+            check(&state);
+        }
+        for e in [1, 2] {
+            update_progressive_balances_on_epoch_transition(&mut state, &spec).unwrap();
+            state.rotate_participation_flags().unwrap();
+            *state.slot_mut() = Epoch::new(e).start_slot(E::slots_per_epoch());
+            check(&state);
+        }
+    }
 }
