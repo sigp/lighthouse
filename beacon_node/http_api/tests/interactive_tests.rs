@@ -1704,6 +1704,37 @@ async fn lighthouse_restart_custody_backfill() {
     assert_eq!(cgc_at_previous_epoch, min_cgc);
 }
 
+// Test that `lighthouse/custody/backfill` waits for an in-progress CGC change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lighthouse_restart_custody_backfill_waits_for_cgc_change() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let tester = InteractiveTester::<E>::new(Some(spec), 64).await;
+    let chain = &tester.harness.chain;
+
+    let request = {
+        let _cgc_change_guard = chain.custody_context.lock_cgc_changes();
+        let client = tester.client.clone();
+        let request = tokio::spawn(async move { client.post_lighthouse_custody_backfill().await });
+        // Give the request time to run. This blocks the test's thread, not the runtime's workers.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!request.is_finished());
+        assert_eq!(chain.earliest_custodied_data_column_epoch(), None);
+        request
+    };
+
+    request.await.unwrap().unwrap();
+    assert_eq!(
+        chain.earliest_custodied_data_column_epoch(),
+        Some(Epoch::new(1))
+    );
+}
+
 // Test that a request for next epoch proposer duties suceeds when the current slot clock is within
 // gossip clock disparity (500ms) of the new epoch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

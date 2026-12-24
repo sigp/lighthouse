@@ -7815,7 +7815,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .map(|duration| (next_digest_epoch, duration))
     }
 
-    /// Update data column custody info with the slot at which cgc was changed.
+    /// Set the earliest slot from which the node has met its custody requirements.
+    ///
+    /// Once the node is running, callers must hold `CustodyContext::lock_cgc_changes`.
     pub fn update_data_column_custody_info(&self, slot: Option<Slot>) {
         self.store
             .put_data_column_custody_info(slot)
@@ -7872,10 +7874,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// - cgc values at the updated epoch and the earliest custodied column epoch are equal
     /// - we are only decrementing the earliest custodied data column epoch by one epoch
     /// - the new earliest data column slot is set to the first slot in `effective_epoch`.
+    ///
+    /// This takes `CustodyContext::lock_cgc_changes`, so callers must not already hold it.
     pub fn safely_backfill_data_column_custody_info(
         &self,
         effective_epoch: Epoch,
     ) -> Result<(), Error> {
+        let _cgc_change_guard = self.custody_context.lock_cgc_changes();
+
         let Some(earliest_data_column_epoch) = self.earliest_custodied_data_column_epoch() else {
             return Ok(());
         };
@@ -7912,6 +7918,31 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
 
         Ok(())
+    }
+
+    /// Clear the data column custody info if custody backfill has reached the column data
+    /// availability boundary.
+    ///
+    /// Returns `false` and leaves the info untouched if it hasn't, e.g. because a concurrent CGC
+    /// change requires another backfill.
+    ///
+    /// This takes `CustodyContext::lock_cgc_changes`, so callers must not already hold it.
+    pub fn complete_data_column_custody_backfill(&self) -> bool {
+        let _cgc_change_guard = self.custody_context.lock_cgc_changes();
+
+        let Some(column_da_boundary) = self.custody_context.column_data_availability_boundary()
+        else {
+            return false;
+        };
+        if self
+            .earliest_custodied_data_column_epoch()
+            .is_some_and(|earliest_epoch| earliest_epoch > column_da_boundary)
+        {
+            return false;
+        }
+
+        self.update_data_column_custody_info(None);
+        true
     }
 
     /// Compare columns custodied for `epoch` versus columns custodied for the head of the chain

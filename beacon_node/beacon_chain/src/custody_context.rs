@@ -252,7 +252,7 @@ impl NodeCustodyType {
 #[derive(Educe)]
 #[educe(Debug(bound(T: BeaconChainTypes)))]
 pub struct CustodyContext<T: BeaconChainTypes> {
-    /// Serialises validator registrations together with the side effects of a CGC change.
+    /// Serialises CGC changes, including their side effects, with updates to `DataColumnCustodyInfo`.
     ///
     /// Lock ordering: acquire this *before* `validator_registrations` or any store lock. See
     /// [`Self::lock_cgc_changes`].
@@ -405,6 +405,9 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
     /// Hold this from before reading the slot passed to [`Self::register_validators`] until the
     /// resulting [`CustodyCountChanged`] has been stored and sent to the network. Otherwise, a
     /// concurrent registration could overwrite a newer CGC change with an older one.
+    ///
+    /// Custody backfill must also hold this while it checks and updates `DataColumnCustodyInfo`, so
+    /// that it doesn't overwrite the slot recorded by a concurrent CGC change.
     ///
     /// The lock is not re-entrant, and must not be held across an `await`.
     pub fn lock_cgc_changes(&self) -> MutexGuard<'_, ()> {

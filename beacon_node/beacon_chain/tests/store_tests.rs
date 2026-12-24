@@ -8053,6 +8053,71 @@ async fn test_safely_backfill_data_column_custody_info() {
     }
 }
 
+/// Runs `backfill_update` while a CGC change effective from `cgc_change_epoch` is in progress, and
+/// returns its result. Custody is complete from `earliest_epoch` before the CGC change.
+fn run_during_cgc_change<R: Send>(
+    chain: &BeaconChain<DiskHarnessType<E>>,
+    earliest_epoch: Epoch,
+    cgc_change_epoch: Epoch,
+    backfill_update: impl FnOnce() -> R + Send,
+) -> R {
+    let start_slot = |epoch: Epoch| Some(epoch.start_slot(E::slots_per_epoch()));
+    chain.update_data_column_custody_info(start_slot(earliest_epoch));
+
+    std::thread::scope(|scope| {
+        let cgc_change_guard = chain.custody_context.lock_cgc_changes();
+        let backfill_thread = scope.spawn(backfill_update);
+        // Give the backfill update time to run, which it must not do until the CGC change is done.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!backfill_thread.is_finished());
+        chain.update_data_column_custody_info(start_slot(cgc_change_epoch));
+        drop(cgc_change_guard);
+        backfill_thread.join().unwrap()
+    })
+}
+
+/// Custody backfill must not overwrite the custody info of a concurrent CGC change, or the node
+/// would claim to have columns that it doesn't, and never backfill them.
+#[tokio::test]
+async fn custody_backfill_does_not_overwrite_concurrent_cgc_change() {
+    if !test_spec::<E>().is_fulu_scheduled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path);
+    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
+    let chain = &harness.chain;
+    let cgc_change_epoch = Epoch::new(5);
+
+    // Backfilling one more epoch.
+    run_during_cgc_change(chain, Epoch::new(2), cgc_change_epoch, || {
+        chain.safely_backfill_data_column_custody_info(Epoch::new(1))
+    })
+    .unwrap_err();
+    assert_eq!(
+        chain.earliest_custodied_data_column_epoch(),
+        Some(cgc_change_epoch)
+    );
+
+    // Completing backfill.
+    assert!(!run_during_cgc_change(
+        chain,
+        Epoch::new(0),
+        cgc_change_epoch,
+        || chain.complete_data_column_custody_backfill()
+    ));
+    assert_eq!(
+        chain.earliest_custodied_data_column_epoch(),
+        Some(cgc_change_epoch)
+    );
+
+    // Without a CGC change, backfill completes once it reaches the DA boundary.
+    chain.update_data_column_custody_info(Some(Slot::new(0)));
+    assert!(chain.complete_data_column_custody_backfill());
+    assert_eq!(chain.earliest_custodied_data_column_epoch(), None);
+}
+
 /// Checks that two chains are the same, for the purpose of these tests.
 ///
 /// Several fields that are hard/impossible to check are ignored (e.g., the store).
