@@ -777,14 +777,29 @@ impl<E: EthSpec> Network<E> {
         }
     }
 
-    /// Subscribe to all data columns determined by the cgc.
-    pub fn subscribe_new_data_column_subnets(&mut self, sampling_column_count: u64) {
+    /// Subscribe to all data columns determined by the cgc, on the topics of all given fork
+    /// digests.
+    ///
+    /// Close to a change of the fork digest, `fork_digests` must include the next fork digest:
+    /// the topics of the next fork digest have already been subscribed to at that point, so the
+    /// new subnets would otherwise be lost as soon as we unsubscribe from the topics of the
+    /// current fork digest.
+    pub fn subscribe_new_data_column_subnets(
+        &mut self,
+        sampling_column_count: u64,
+        fork_digests: &[[u8; 4]],
+    ) {
         self.network_globals
             .update_data_column_subnets(sampling_column_count);
 
         for column in self.network_globals.sampling_subnets() {
-            let kind = GossipKind::DataColumnSidecar(column);
-            self.subscribe_kind(kind);
+            for &fork_digest in fork_digests {
+                self.subscribe(GossipTopic::new(
+                    GossipKind::DataColumnSidecar(column),
+                    GossipEncoding::default(),
+                    fork_digest,
+                ));
+            }
         }
     }
 
