@@ -508,7 +508,7 @@ mod tests {
         let proof = VrfProof::default();
         let root = compute_vrf_proof_root(&proof, slot).unwrap();
         let keys = (1..=32)
-            .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=1).unwrap())
+            .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=2).unwrap())
             .collect::<Vec<_>>();
         for key in &keys {
             let index = state
@@ -747,5 +747,42 @@ mod tests {
             harness.chain.canonical_head.cached_head().head_block_root(),
             root
         );
+
+        use crate::payload_attestation_verification::Error;
+        use types::{PayloadAttestationData, PayloadAttestationMessageIzar};
+        let voter = pre.get_ptc(slot, &spec).unwrap().0[0];
+        let data = PayloadAttestationData {
+            slot,
+            beacon_block_root: root,
+            payload_present: true,
+            blob_data_available: true,
+        };
+        let domain = spec.get_domain(
+            pre.current_epoch(),
+            Domain::PTCAttester,
+            &pre.fork(),
+            pre.genesis_validators_root(),
+        );
+        let mut vote = PayloadAttestationMessageIzar {
+            data,
+            validator_index: voter as u64,
+            signature: XmssSignature::empty(),
+        };
+        let chain = &harness.chain;
+        assert!(matches!(
+            chain.verify_payload_attestation_message_izar_for_gossip(vote.clone()),
+            Err(Error::InvalidSignature)
+        ));
+        vote.signature = xmss_sign(&keys[voter], vote.data.signing_root(domain), 2).unwrap();
+        let verified = chain
+            .verify_payload_attestation_message_izar_for_gossip(vote.clone())
+            .unwrap();
+        chain
+            .apply_payload_attestation_message_izar_to_fork_choice(&verified)
+            .unwrap();
+        assert!(matches!(
+            chain.verify_payload_attestation_message_izar_for_gossip(vote),
+            Err(Error::PriorPayloadAttestationMessageKnown { .. })
+        ));
     }
 }

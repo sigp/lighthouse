@@ -67,7 +67,10 @@ use crate::observed_execution_payloads::ObservedExecutionPayloads;
 use crate::observed_operations::{ObservationOutcome, ObservedOperations};
 use crate::observed_slashable::ObservedSlashable;
 use crate::partial_data_column_assembler::PartialMergeResult;
-use crate::payload_attestation_verification::VerifiedPayloadAttestationMessage;
+use crate::payload_attestation_verification::{
+    Error as PayloadAttestationError, VerifiedPayloadAttestationMessage,
+    VerifiedPayloadAttestationMessageIzar,
+};
 use crate::payload_bid_verification::payload_bid_cache::GossipVerifiedPayloadBidCache;
 #[cfg(not(test))]
 use crate::payload_envelope_streamer::{EnvelopeRequestSource, launch_payload_envelope_stream};
@@ -2465,9 +2468,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         indexed_payload_attestation: &IndexedPayloadAttestation<T::EthSpec>,
         ptc: &PTC<T::EthSpec>,
     ) -> Result<(), Error> {
+        self.apply_payload_votes_to_fork_choice(
+            &indexed_payload_attestation.data,
+            &indexed_payload_attestation.attesting_indices,
+            ptc,
+        )
+    }
+
+    /// Apply verified payload timeliness votes and update proposer preparation if they
+    /// change the build parent for the current head to empty.
+    fn apply_payload_votes_to_fork_choice(
+        self: &Arc<Self>,
+        data: &PayloadAttestationData,
+        attesting_indices: &[u64],
+        ptc: &PTC<T::EthSpec>,
+    ) -> Result<(), Error> {
         let current_slot = self.slot()?;
-        let block_root = indexed_payload_attestation.data.beacon_block_root;
-        let attestation_slot = indexed_payload_attestation.data.slot;
+        let block_root = data.beacon_block_root;
+        let attestation_slot = data.slot;
         let proposal_slot = attestation_slot + 1;
 
         // Only votes for the current slot's block can change the next proposal's build parent.
@@ -2486,8 +2504,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .unwrap_or(false);
             fork_choice.on_payload_attestation(
                 current_slot,
-                &indexed_payload_attestation.data,
-                &indexed_payload_attestation.attesting_indices,
+                data,
+                attesting_indices,
                 AttestationFromBlock::False,
                 &ptc.0,
             )?;
@@ -2529,6 +2547,39 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
 
         Ok(())
+    }
+
+    /// Accepts a `PayloadAttestationMessageIzar` from the network and attempts to verify it,
+    /// returning `Ok(_)` if it is valid to be (re)broadcast on the gossip network.
+    ///
+    /// This verifies an XMSS signature: do not call it on an async executor thread.
+    pub fn verify_payload_attestation_message_izar_for_gossip(
+        &self,
+        payload_attestation_message: PayloadAttestationMessageIzar,
+    ) -> Result<VerifiedPayloadAttestationMessageIzar<T>, PayloadAttestationError> {
+        metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_REQUESTS);
+        let _timer = metrics::start_timer(&metrics::PAYLOAD_ATTESTATION_GOSSIP_VERIFICATION_TIMES);
+
+        let ctx = self.payload_attestation_gossip_context();
+        VerifiedPayloadAttestationMessageIzar::new(payload_attestation_message, &ctx).inspect(
+            |_| {
+                metrics::inc_counter(&metrics::PAYLOAD_ATTESTATION_PROCESSING_SUCCESSES);
+            },
+        )
+    }
+
+    /// Applies a verified payload timeliness vote of the Izar fork to fork choice. From Izar on
+    /// blocks carry no payload attestations, so the votes reach fork choice only this way.
+    pub fn apply_payload_attestation_message_izar_to_fork_choice(
+        self: &Arc<Self>,
+        verified: &VerifiedPayloadAttestationMessageIzar<T>,
+    ) -> Result<(), Error> {
+        let message = verified.payload_attestation_message();
+        self.apply_payload_votes_to_fork_choice(
+            &message.data,
+            &[message.validator_index],
+            verified.ptc(),
+        )
     }
 
     /// Add a verified payload attestation message to the operation pool for block inclusion.
