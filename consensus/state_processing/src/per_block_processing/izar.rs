@@ -6,6 +6,10 @@ use super::{
     },
     settle_parent_builder_payment,
 };
+use super::{
+    apply_execution_payload_bid, errors::ExecutionPayloadBidInvalid, verify_bid_builder,
+    xmss_signature_sets::execution_payload_bid_xmss_signature_set,
+};
 use super::{errors::BlockProcessingError, process_operations::initiate_builder_exit};
 use super::{
     errors::{BlockOperationError, IntoWithIndex, ProposerSlashingInvalid},
@@ -30,6 +34,9 @@ use types::{
     BeaconState, BeaconStateError, BuilderDepositRequest, ChainSpec, DepositRequest, EthSpec,
     PendingDeposit, compute_deposit_pubkey, consts::gloas::PAYLOAD_BUILDER_VERSION,
     is_builder_withdrawal_credential, is_legacy_pubkey, xmss_deposit_pubkey,
+};
+use types::{
+    SignedExecutionPayloadBidIzar, XmssSignature, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
 /// The number of attestation signatures that `body` carries, in its attestations and its
@@ -348,6 +355,42 @@ pub fn process_builder_deposit_request_izar<E: EthSpec>(
     }
 
     Ok(())
+}
+/// The spec's `process_execution_payload_bid` of Izar.
+///
+/// A self-build carries the empty XMSS signature. The bid of a builder is verified against
+/// the XMSS key that the builder registered.
+pub fn process_execution_payload_bid_izar<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    signed_bid: &SignedExecutionPayloadBidIzar<E>,
+    verify_signatures: VerifySignatures,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let bid = &signed_bid.message;
+
+    if bid.builder_index == BUILDER_INDEX_SELF_BUILD {
+        block_verify!(
+            bid.value == 0,
+            ExecutionPayloadBidInvalid::SelfBuildNonZeroAmount.into()
+        );
+        block_verify!(
+            signed_bid.signature == XmssSignature::empty(),
+            ExecutionPayloadBidInvalid::BadSignature.into()
+        );
+    } else {
+        verify_bid_builder(state, bid, spec)?;
+
+        if verify_signatures.is_true() {
+            block_verify!(
+                execution_payload_bid_xmss_signature_set(state, signed_bid, spec)?
+                    .ok_or(ExecutionPayloadBidInvalid::BadSignature)?
+                    .verify(),
+                ExecutionPayloadBidInvalid::BadSignature.into()
+            );
+        }
+    }
+
+    apply_execution_payload_bid(state, bid, spec)
 }
 
 /// The spec's `process_parent_execution_payload` of Izar.

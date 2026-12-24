@@ -136,11 +136,10 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         .fork_name(spec)
         .map_err(BlockProcessingError::InconsistentStateFork)?;
 
-    // Izar has its own block and signature formats. Do not run a Heze transition
-    // on the new state while those checks are unavailable.
-    if fork_name.izar_enabled() {
-        return Err(BlockProcessingError::UnsupportedIzarBlock);
-    }
+    // Capture the parent slot before process_block_header advances latest_block_header.
+    let mut parent_slot = fork_name
+        .izar_enabled()
+        .then(|| state.latest_block_header().slot);
 
     // Process deferred execution requests from the parent's envelope.
     if fork_name.gloas_enabled() {
@@ -195,7 +194,6 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state.build_committee_cache(RelativeEpoch::Previous, spec)?;
     state.build_committee_cache(RelativeEpoch::Current, spec)?;
 
-    let mut parent_slot = None;
     // The call to the `process_execution_payload` must happen before the call to the
     // `process_randao` as the former depends on the `randao_mix` computed with the reveal of the
     // previous block.
@@ -203,9 +201,22 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         let body = block.body();
         if state.fork_name_unchecked().gloas_enabled() {
             withdrawals::gloas::process_withdrawals::<E>(state, spec)?;
-            let signed_bid = block.body().signed_execution_payload_bid()?;
-            parent_slot = Some(state.latest_execution_payload_bid()?.slot);
-            process_execution_payload_bid(state, signed_bid, verify_signatures, spec)?;
+            if fork_name.izar_enabled() {
+                izar::process_execution_payload_bid_izar(
+                    state,
+                    body.signed_execution_payload_bid_izar()?,
+                    verify_signatures,
+                    spec,
+                )?;
+            } else {
+                parent_slot = Some(state.latest_execution_payload_bid()?.slot);
+                process_execution_payload_bid(
+                    state,
+                    body.signed_execution_payload_bid()?,
+                    verify_signatures,
+                    spec,
+                )?;
+            }
         } else {
             if state.fork_name_unchecked().capella_enabled() {
                 withdrawals::capella_electra::process_withdrawals::<E, Payload>(
@@ -219,7 +230,9 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
-    process_eth1_data(state, block.body().eth1_data()?)?;
+    if !fork_name.izar_enabled() {
+        process_eth1_data(state, block.body().eth1_data()?)?;
+    }
     process_operations(
         state,
         block.body(),
@@ -316,6 +329,23 @@ pub fn verify_block_signature<E: EthSpec, Payload: AbstractExecPayload<E>>(
 ) -> Result<(), BlockOperationError<HeaderInvalid>> {
     let block_root = Some(ctxt.get_current_block_root(block)?);
     let proposer_index = Some(ctxt.get_proposer_index(state, spec)?);
+
+    // [Modified in Izar] The block carries the XMSS signature of its proposer.
+    if block.fork_name_unchecked().izar_enabled() {
+        verify!(
+            xmss_signature_sets::block_proposal_xmss_signature_set(
+                state,
+                block,
+                block_root,
+                proposer_index,
+                spec
+            )?
+            .verify(),
+            HeaderInvalid::ProposalSignatureInvalid
+        );
+        return Ok(());
+    }
+
     verify!(
         block_proposal_signature_set(
             state,
@@ -334,6 +364,9 @@ pub fn verify_block_signature<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
 /// Verifies the `randao_reveal` against the block's proposer pubkey and updates
 /// `state.latest_randao_mixes`.
+///
+/// The RANDAO reveal of an Izar block is the VRF proof of the proposer for the slot rather than a
+/// BLS signature, see `izar::process_randao_izar`.
 pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state: &mut BeaconState<E>,
     block: BeaconBlockRef<'_, E, Payload>,
@@ -341,6 +374,11 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if let Ok(randao_reveal) = block.body().randao_reveal_izar() {
+        return izar::process_randao_izar(state, randao_reveal, verify_signatures, ctxt, spec);
+    }
+    let randao_reveal = block.body().randao_reveal()?;
+
     if verify_signatures.is_true() {
         // Verify RANDAO reveal signature.
         let proposer_index = ctxt.get_proposer_index(state, spec)?;
@@ -358,7 +396,7 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     // Update the current epoch RANDAO mix.
-    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal()?)?;
+    state.update_randao_mix(state.current_epoch(), randao_reveal)?;
 
     Ok(())
 }
@@ -833,34 +871,7 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             ExecutionPayloadBidInvalid::BadSignature.into()
         );
     } else {
-        let builder = state.get_builder(builder_index)?;
-
-        // Verify that the builder is active
-        block_verify!(
-            state.is_active_builder(builder_index, spec)?,
-            ExecutionPayloadBidInvalid::BuilderNotActive(builder_index).into()
-        );
-
-        // Verify that the builder is a payload builder
-        block_verify!(
-            builder.version == PAYLOAD_BUILDER_VERSION,
-            ExecutionPayloadBidInvalid::InvalidBuilderVersion {
-                builder_index,
-                version: builder.version,
-            }
-            .into()
-        );
-
-        // Verify that the builder has funds to cover the bid
-        block_verify!(
-            state.can_builder_cover_bid(builder_index, amount, spec)?,
-            ExecutionPayloadBidInvalid::InsufficientBalance {
-                builder_index,
-                builder_balance: builder.balance,
-                bid_value: amount,
-            }
-            .into()
-        );
+        verify_bid_builder(state, bid, spec)?;
 
         if verify_signatures.is_true() {
             block_verify!(
@@ -878,6 +889,62 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             );
         }
     }
+
+    apply_execution_payload_bid(state, bid, spec)
+}
+
+/// The checks of the spec's `process_execution_payload_bid` on the builder of a bid that is not
+/// a self-build, other than its signature: it is an active payload builder that can cover the
+/// bid.
+pub(crate) fn verify_bid_builder<E: EthSpec>(
+    state: &BeaconState<E>,
+    bid: &ExecutionPayloadBid<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let builder_index = bid.builder_index;
+    let amount = bid.value;
+    let builder = state.get_builder(builder_index)?;
+
+    // Verify that the builder is active
+    block_verify!(
+        state.is_active_builder(builder_index, spec)?,
+        ExecutionPayloadBidInvalid::BuilderNotActive(builder_index).into()
+    );
+
+    // Verify that the builder is a payload builder
+    block_verify!(
+        builder.version == PAYLOAD_BUILDER_VERSION,
+        ExecutionPayloadBidInvalid::InvalidBuilderVersion {
+            builder_index,
+            version: builder.version,
+        }
+        .into()
+    );
+
+    // Verify that the builder has funds to cover the bid
+    block_verify!(
+        state.can_builder_cover_bid(builder_index, amount, spec)?,
+        ExecutionPayloadBidInvalid::InsufficientBalance {
+            builder_index,
+            builder_balance: builder.balance,
+            bid_value: amount,
+        }
+        .into()
+    );
+
+    Ok(())
+}
+
+/// The rest of the spec's `process_execution_payload_bid`, after the checks on the builder and
+/// on the signature: verifies that `bid` is for the slot and the parent of `state`, records the
+/// pending payment and caches the bid.
+pub(crate) fn apply_execution_payload_bid<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    bid: &ExecutionPayloadBid<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let amount = bid.value;
+    let builder_index = bid.builder_index;
 
     // Verify commitments are under limit
     let max_blobs_per_block = spec.max_blobs_per_block(state.current_epoch()) as usize;
