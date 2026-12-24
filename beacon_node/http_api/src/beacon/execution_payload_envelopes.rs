@@ -220,14 +220,14 @@ pub async fn publish_execution_payload_envelope<T: BeaconChainTypes>(
                     kzg_proofs.len()
                 )));
             }
-            (envelope, Some((Arc::new(blobs), Some(kzg_proofs))))
+            (envelope, Some((Arc::new(blobs), kzg_proofs)))
         }
         SignedEnvelopeSubmission::EnvelopeOnly(envelope) => {
-            let blobs = chain
+            let blobs_and_proofs = chain
                 .pending_payload_envelopes
                 .write()
-                .take_blobs(envelope.message.beacon_block_root);
-            (*envelope, blobs.map(|blobs| (blobs, None)))
+                .take_blobs_and_proofs(envelope.message.beacon_block_root);
+            (*envelope, blobs_and_proofs)
         }
     };
 
@@ -241,7 +241,7 @@ pub async fn publish_execution_payload_envelope<T: BeaconChainTypes>(
         "Publishing signed execution payload envelope to network"
     );
 
-    // Spawn the column-build task (CPU-bound KZG cell-and-proof computation) before
+    // Spawn the column-build task (CPU-bound KZG cell computation) before
     // publishing the envelope so it runs in parallel with envelope gossip, narrowing
     // the window in which peers see envelope-without-columns. If envelope import
     // fails below, dropping this future drops the spawned `JoinHandle` (the running
@@ -304,7 +304,7 @@ pub async fn publish_execution_payload_envelope<T: BeaconChainTypes>(
                     "block missing execution payload bid: {e:?}"
                 ))
             })?;
-        Some(bid.message().blob_kzg_commitments().to_vec())
+        Some(bid.message.blob_kzg_commitments.to_vec())
     } else {
         None
     };
@@ -554,7 +554,7 @@ fn spawn_build_gloas_data_column_sidecars_task<T: BeaconChainTypes>(
     beacon_block_root: types::Hash256,
     slot: types::Slot,
     blobs: Arc<types::BlobsList<T::EthSpec>>,
-    cell_proofs: Option<KzgProofs<T::EthSpec>>,
+    cell_proofs: KzgProofs<T::EthSpec>,
 ) -> Result<impl Future<Output = Result<DataColumnSidecarList<T::EthSpec>, Rejection>>, Rejection> {
     let chain_for_build = chain.clone();
     let handle = chain
@@ -616,26 +616,17 @@ fn build_gloas_data_column_sidecars<T: BeaconChainTypes>(
     beacon_block_root: types::Hash256,
     slot: types::Slot,
     blobs: &types::BlobsList<T::EthSpec>,
-    cell_proofs: Option<KzgProofs<T::EthSpec>>,
+    cell_proofs: KzgProofs<T::EthSpec>,
 ) -> Result<DataColumnSidecarList<T::EthSpec>, Rejection> {
     let blob_refs: Vec<_> = blobs.iter().collect();
-    match cell_proofs {
-        Some(proofs) => beacon_chain::kzg_utils::blobs_to_data_column_sidecars_gloas_with_proofs(
-            &blob_refs,
-            proofs.to_vec(),
-            beacon_block_root,
-            slot,
-            &chain.kzg,
-            &chain.spec,
-        ),
-        None => beacon_chain::kzg_utils::blobs_to_data_column_sidecars_gloas(
-            &blob_refs,
-            beacon_block_root,
-            slot,
-            &chain.kzg,
-            &chain.spec,
-        ),
-    }
+    beacon_chain::kzg_utils::blobs_to_data_column_sidecars_gloas_with_proofs(
+        &blob_refs,
+        cell_proofs.to_vec(),
+        beacon_block_root,
+        slot,
+        &chain.kzg,
+        &chain.spec,
+    )
     .map_err(|e| {
         error!(
             error = ?e,
