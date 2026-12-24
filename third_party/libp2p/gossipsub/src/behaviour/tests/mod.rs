@@ -38,6 +38,7 @@ mod idontwant;
 mod mesh;
 #[cfg(feature = "partial-messages")]
 mod partial;
+mod payload_observer;
 mod peer_queues;
 mod publish;
 mod scoring;

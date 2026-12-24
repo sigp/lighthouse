@@ -279,6 +279,21 @@ impl From<MessageAuthenticity> for PublishConfig {
     }
 }
 
+/// Boundary at which a complete publish payload copy was observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadDirection {
+    /// Decoder-delivered copy, before behaviour filtering, data transformation and deduplication.
+    Inbound,
+    /// Copy accepted by one peer's outbound queue, not confirmed delivery.
+    Outbound,
+}
+
+#[cfg(feature = "partial-messages")]
+type PartialPayloadObserver =
+    Box<dyn Fn(PayloadDirection, &TopicHash, Option<usize>, Option<usize>) + Send + Sync>;
+
+type PayloadObserver = Box<dyn Fn(PayloadDirection, &TopicHash, usize) + Send + Sync>;
+
 /// Network behaviour that handles the gossipsub protocol.
 ///
 /// NOTE: Initialisation requires a [`MessageAuthenticity`] and [`Config`] instance. If
@@ -296,6 +311,11 @@ pub struct Behaviour<
 > {
     /// Configuration providing gossipsub performance parameters.
     config: Config,
+
+    /// Optional, synchronous observer of complete publish payload copies.
+    payload_observer: Option<PayloadObserver>,
+    #[cfg(feature = "partial-messages")]
+    partial_payload_observer: Option<PartialPayloadObserver>,
 
     /// Events that need to be yielded to the outside when polling.
     events: VecDeque<ToSwarm<Event, HandlerIn>>,
@@ -461,6 +481,9 @@ where
         validate_config(&privacy, config.validation_mode())?;
 
         Ok(Behaviour {
+            payload_observer: None,
+            #[cfg(feature = "partial-messages")]
+            partial_payload_observer: None,
             #[cfg(feature = "metrics")]
             metrics: None,
             events: VecDeque::new(),
@@ -492,6 +515,44 @@ where
             #[cfg(feature = "partial-messages")]
             partial_messages_extension: Default::default(),
         })
+    }
+
+    /// Observe complete publish payload copies without changing gossip processing.
+    ///
+    /// The callback receives the topic and exact payload byte length after any outbound
+    /// transform, or before the inbound transform. For a compression transform this is the
+    /// compressed length. RPC framing, control messages and partial messages are excluded.
+    /// Empty payloads count as zero-byte copies. Inbound callbacks include decoder-invalid,
+    /// duplicate and graylisted copies, but not frames rejected before decoder delivery.
+    /// Outbound callbacks occur once per successful peer queue insertion, outside the queue
+    /// lock. Later expiry, removal or transport failure does not undo that observation.
+    ///
+    /// The callback runs synchronously on the behaviour polling path and must return promptly,
+    /// without blocking or panicking. No observer is installed by default. No payload is copied,
+    /// hashed or recompressed for observation; enabled outbound observation retains a topic clone
+    /// across queue insertion. Installing another observer replaces the previous one.
+    pub fn with_payload_observer(
+        mut self,
+        observer: impl Fn(PayloadDirection, &TopicHash, usize) + Send + Sync + 'static,
+    ) -> Self {
+        self.payload_observer = Some(Box::new(observer));
+        self
+    }
+
+    /// Observe actual partial body/metadata fields at the same pre-filter RX and successful
+    /// per-peer queue-acceptance TX boundaries as `with_payload_observer`. Option preserves
+    /// absent versus empty fields. Lengths exclude protobuf framing; no reassembly is counted.
+    /// The callback must not block. No payload serialization/copy is performed for measurement.
+    #[cfg(feature = "partial-messages")]
+    pub fn with_partial_payload_observer(
+        mut self,
+        observer: impl Fn(PayloadDirection, &TopicHash, Option<usize>, Option<usize>)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.partial_payload_observer = Some(Box::new(observer));
+        self
     }
 
     /// Allow the [`Behaviour`] to also record metrics.
@@ -3161,8 +3222,35 @@ where
         // Try sending the message to the connection handler,
         // High priority messages should not fail.
         tracing::debug!(%peer_id, ?rpc, "Sending Rpc");
+        let payload = self.payload_observer.as_ref().and_then(|_| match &rpc {
+            RpcOut::Publish { message, .. } => Some((message.topic.clone(), message.data.len())),
+            _ => None,
+        });
+        #[cfg(feature = "partial-messages")]
+        let partial = self
+            .partial_payload_observer
+            .as_ref()
+            .and_then(|_| match &rpc {
+                RpcOut::PartialMessage(message) => Some((
+                    message.topic_hash.clone(),
+                    message.body.as_ref().map(Vec::len),
+                    message.metadata.as_ref().map(Vec::len),
+                )),
+                _ => None,
+            });
         match peer.messages.try_push(rpc) {
-            Ok(()) => true,
+            Ok(()) => {
+                if let (Some(observer), Some((topic, bytes))) = (&self.payload_observer, payload) {
+                    observer(PayloadDirection::Outbound, &topic, bytes);
+                }
+                #[cfg(feature = "partial-messages")]
+                if let (Some(observer), Some((topic, body, metadata))) =
+                    (&self.partial_payload_observer, partial)
+                {
+                    observer(PayloadDirection::Outbound, &topic, body, metadata);
+                }
+                true
+            }
             Err(rpc) => {
                 // Sending failed because the channel is full.
                 tracing::warn!(%peer_id, ?rpc, "Send Queue full. Could not send Rpc.");
@@ -3555,6 +3643,30 @@ where
                 rpc,
                 invalid_messages,
             } => {
+                if let Some(observer) = &self.payload_observer {
+                    for message in rpc
+                        .messages
+                        .iter()
+                        .chain(invalid_messages.iter().map(|(message, _)| message))
+                    {
+                        observer(
+                            PayloadDirection::Inbound,
+                            &message.topic,
+                            message.data.len(),
+                        );
+                    }
+                }
+                #[cfg(feature = "partial-messages")]
+                if let (Some(observer), Some(message)) =
+                    (&self.partial_payload_observer, &rpc.partial_message)
+                {
+                    observer(
+                        PayloadDirection::Inbound,
+                        &message.topic_hash,
+                        message.body.as_ref().map(Vec::len),
+                        message.metadata.as_ref().map(Vec::len),
+                    );
+                }
                 tracing::debug!(peer=%propagation_source, message=?rpc, "Received gossipsub message");
                 // Handle the gossipsub RPC
                 tracing::debug!(rpc = ?rpc, "Received RPC");
