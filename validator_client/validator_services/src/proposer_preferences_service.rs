@@ -93,9 +93,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
             return;
         };
 
-        let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
-
-        self.poll_and_publish_preferences(current_epoch, published_preferences)
+        self.poll_and_publish_preferences(current_slot, published_preferences)
             .await;
 
         self.sleep_until_next_slot().await;
@@ -118,13 +116,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
     /// fail to sign or publish are retried on later polls without re-publishing their siblings.
     async fn poll_and_publish_preferences(
         &self,
-        current_epoch: Epoch,
+        current_slot: Slot,
         published_preferences: &mut PublishedPreferences,
     ) {
-        let Some(current_slot) = self.slot_clock.now() else {
-            error!("Failed to read slot clock");
-            return;
-        };
+        let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
 
         for (epoch, fork_name) in [
             (
@@ -779,7 +774,7 @@ mod tests {
 
         test_harness
             .service
-            .poll_and_publish_preferences(Epoch::new(0), &mut HashMap::new())
+            .poll_and_publish_preferences(Slot::new(0), &mut HashMap::new())
             .await;
 
         mock_json.expect(1).assert();
@@ -807,7 +802,7 @@ mod tests {
 
         test_harness
             .service
-            .poll_and_publish_preferences(current_epoch, &mut HashMap::new())
+            .poll_and_publish_preferences(Slot::new(0), &mut HashMap::new())
             .await;
 
         mock_json.expect(1).assert();
@@ -830,13 +825,13 @@ mod tests {
         // First call publishes
         test_harness
             .service
-            .poll_and_publish_preferences(current_epoch, &mut published_preferences)
+            .poll_and_publish_preferences(Slot::new(0), &mut published_preferences)
             .await;
 
         // Second call with same epoch and same dependent root should be skipped
         test_harness
             .service
-            .poll_and_publish_preferences(current_epoch, &mut published_preferences)
+            .poll_and_publish_preferences(Slot::new(0), &mut published_preferences)
             .await;
 
         // Only one call to BN is expected despite two poll_and_publish_preferences calls
@@ -860,7 +855,7 @@ mod tests {
         // First call publishes with default dependent_root: Hash256::ZERO
         test_harness
             .service
-            .poll_and_publish_preferences(current_epoch, &mut published_preferences)
+            .poll_and_publish_preferences(Slot::new(0), &mut published_preferences)
             .await;
 
         // Update duties with a different dependent root
@@ -870,7 +865,7 @@ mod tests {
         // Second call should publish again because dependent root has changed
         test_harness
             .service
-            .poll_and_publish_preferences(current_epoch, &mut published_preferences)
+            .poll_and_publish_preferences(Slot::new(0), &mut published_preferences)
             .await;
 
         // The BN should be called twice because poll_and_publish_preferences will call publish_proposer_preferences to insert the preferences
@@ -892,7 +887,7 @@ mod tests {
         test_harness.insert_proposer_duties(Epoch::new(0));
         test_harness
             .service
-            .poll_and_publish_preferences(Epoch::new(0), &mut published_preferences)
+            .poll_and_publish_preferences(Slot::new(0), &mut published_preferences)
             .await;
         assert!(published_preferences.contains_key(&(Epoch::new(0), Hash256::ZERO)));
 
@@ -901,7 +896,7 @@ mod tests {
         test_harness.insert_proposer_duties(Epoch::new(1));
         test_harness
             .service
-            .poll_and_publish_preferences(Epoch::new(1), &mut published_preferences)
+            .poll_and_publish_preferences(Epoch::new(1).start_slot(Spec::slots_per_epoch()), &mut published_preferences)
             .await;
         assert!(published_preferences.contains_key(&(Epoch::new(1), Hash256::ZERO)));
         assert!(!published_preferences.contains_key(&(Epoch::new(0), Hash256::ZERO)));
@@ -916,6 +911,7 @@ mod tests {
 
         // Assign the duty to the first slot of the epoch (slot 0), which has passed by slot 1.
         let current_epoch = Epoch::new(0);
+        let current_slot = Slot::new(1);
         test_harness.insert_proposer_duties(current_epoch);
         test_harness.service.slot_clock.set_slot(1);
 
@@ -926,7 +922,7 @@ mod tests {
 
         test_harness
             .service
-            .poll_and_publish_preferences(current_epoch, &mut HashMap::new())
+            .poll_and_publish_preferences(current_slot, &mut HashMap::new())
             .await;
         // beacon node isn't called since it has passed the slot
         mock_ssz.expect(0).assert();
