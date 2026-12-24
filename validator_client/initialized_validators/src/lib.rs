@@ -22,7 +22,7 @@ use metrics::set_gauge;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use reqwest::{Certificate, Client, Error as ReqwestError, Identity};
 use serde::{Deserialize, Serialize};
-use signing_method::SigningMethod;
+use signing_method::{PqSigner, SigningMethod};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -137,6 +137,8 @@ pub enum Error {
     UnableToSaveKeyCache(key_cache::Error),
     UnableToDecryptKeyCache(key_cache::Error),
     UnableToDeletePasswordFile(PathBuf, io::Error),
+    DuplicatePqPublicKey(types::XmssPublicKey),
+    DuplicatePqSigner(PublicKeyBytes),
 }
 
 impl From<LockfileError> for Error {
@@ -147,7 +149,11 @@ impl From<LockfileError> for Error {
 
 /// A validator that is ready to sign messages.
 pub struct InitializedValidator {
-    signing_method: Arc<SigningMethod>,
+    /// Signs with the validator's BLS key. `None` for a validator that holds only post-quantum
+    /// keys.
+    signing_method: Option<Arc<SigningMethod>>,
+    /// Signs with the validator's post-quantum keys, from the Izar fork on.
+    pq: Option<Arc<PqSigner>>,
     graffiti: Option<Graffiti>,
     suggested_fee_recipient: Option<Address>,
     gas_limit: Option<u64>,
@@ -159,19 +165,25 @@ pub struct InitializedValidator {
 }
 
 impl InitializedValidator {
-    /// Return a reference to this validator's lockfile if it has one.
+    /// Return a reference to the lockfile of this validator's BLS keystore if it has one.
     pub fn keystore_lockfile(&self) -> Option<MappedMutexGuard<'_, Lockfile>> {
-        match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore {
+        match self.signing_method.as_deref() {
+            Some(SigningMethod::LocalKeystore {
                 voting_keystore_lockfile,
                 ..
-            } => MutexGuard::try_map(voting_keystore_lockfile.lock(), |option_lockfile| {
+            }) => MutexGuard::try_map(voting_keystore_lockfile.lock(), |option_lockfile| {
                 option_lockfile.as_mut()
             })
             .ok(),
-            // Web3Signer validators do not have any lockfiles.
-            SigningMethod::Web3Signer { .. } => None,
+            // Web3Signer validators do not have any lockfiles, and a validator without a BLS
+            // key has no BLS keystore.
+            Some(SigningMethod::Web3Signer { .. }) | None => None,
         }
+    }
+
+    /// The validator's post-quantum signer, if it has one.
+    pub fn pq_signer(&self) -> Option<&Arc<PqSigner>> {
+        self.pq.as_ref()
     }
 
     pub fn get_suggested_fee_recipient(&self) -> Option<Address> {
@@ -366,7 +378,8 @@ impl InitializedValidator {
         };
 
         Ok(Self {
-            signing_method: Arc::new(signing_method),
+            signing_method: Some(Arc::new(signing_method)),
+            pq: None,
             graffiti: def.graffiti.map(Into::into),
             suggested_fee_recipient: def.suggested_fee_recipient,
             gas_limit: def.gas_limit,
@@ -377,13 +390,14 @@ impl InitializedValidator {
         })
     }
 
-    /// Returns the voting public key for this validator.
-    pub fn voting_public_key(&self) -> &PublicKey {
-        match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore { voting_keypair, .. } => &voting_keypair.pk,
+    /// Returns the BLS voting public key for this validator. `None` for a validator that holds
+    /// only post-quantum keys.
+    pub fn voting_public_key(&self) -> Option<&PublicKey> {
+        match self.signing_method.as_deref()? {
+            SigningMethod::LocalKeystore { voting_keypair, .. } => Some(&voting_keypair.pk),
             SigningMethod::Web3Signer {
                 voting_public_key, ..
-            } => voting_public_key,
+            } => Some(voting_public_key),
         }
     }
 }
@@ -523,6 +537,9 @@ pub struct InitializedValidators {
     definitions: ValidatorDefinitions,
     /// The directory that the `self.definitions` will be saved into.
     validators_dir: PathBuf,
+    /// Map XMSS deposit identities to voting keys. Update under the same write lock
+    /// as the validator set, including when a signer is disabled or deleted.
+    pq_registry_names: HashMap<PublicKeyBytes, PublicKeyBytes>,
     /// The canonical set of validators.
     validators: HashMap<PublicKeyBytes, InitializedValidator>,
     /// The clients used for communications with a remote signer.
@@ -538,6 +555,7 @@ impl InitializedValidators {
         config: Config,
     ) -> Result<Self, Error> {
         let mut this = Self {
+            pq_registry_names: HashMap::default(),
             validators_dir,
             definitions,
             validators: HashMap::default(),
@@ -548,6 +566,85 @@ impl InitializedValidators {
         Ok(this)
     }
 
+    /// Attach an authenticated signer to a voting key. A standalone Izar validator
+    /// has no BLS method. Slashing and doppelganger registration remain mandatory.
+    pub fn set_pq_signer(
+        &mut self,
+        validator_pubkey: PublicKeyBytes,
+        signer: Arc<PqSigner>,
+    ) -> Result<(), Error> {
+        let registry_name = signer.identity().deposit_pubkey();
+        if self.pq_registry_names.contains_key(&registry_name) {
+            return Err(Error::DuplicatePqPublicKey(signer.xmss_public_key()));
+        }
+        let v = self
+            .validators
+            .entry(validator_pubkey)
+            .or_insert_with(|| InitializedValidator {
+                signing_method: None,
+                pq: None,
+                graffiti: None,
+                suggested_fee_recipient: None,
+                gas_limit: None,
+                builder_proposals: None,
+                builder_boost_factor: None,
+                prefer_builder_proposals: None,
+                index: None,
+            });
+        if v.pq.is_some() {
+            return Err(Error::DuplicatePqSigner(validator_pubkey));
+        }
+        self.pq_registry_names
+            .insert(registry_name, validator_pubkey);
+        v.pq = Some(signer);
+        Ok(())
+    }
+
+    /// Resolve a registry identity without scanning or cloning all local signers.
+    pub fn pq_voting_pubkey(&self, registry_name: &PublicKeyBytes) -> Option<PublicKeyBytes> {
+        self.pq_registry_names.get(registry_name).copied()
+    }
+
+    // Borrow both maps separately so the caller can iterate over definitions.
+    fn remove_validator(
+        validators: &mut HashMap<PublicKeyBytes, InitializedValidator>,
+        pq_registry_names: &mut HashMap<PublicKeyBytes, PublicKeyBytes>,
+        pubkey: &PublicKeyBytes,
+    ) -> Option<InitializedValidator> {
+        let validator = validators.remove(pubkey)?;
+        if let Some(signer) = validator.pq_signer() {
+            pq_registry_names.remove(&signer.identity().deposit_pubkey());
+        }
+        Some(validator)
+    }
+
+    /// The post-quantum signer of the validator named by `validator_pubkey`, if the validator
+    /// is enabled and has one.
+    pub fn pq_signer(&self, validator_pubkey: &PublicKeyBytes) -> Option<Arc<PqSigner>> {
+        self.validators
+            .get(validator_pubkey)
+            .and_then(|validator| validator.pq_signer().cloned())
+    }
+
+    /// The post-quantum signers of the enabled validators, each with the public key that names
+    /// its validator.
+    pub fn pq_signers(&self) -> Vec<(PublicKeyBytes, Arc<PqSigner>)> {
+        self.validators
+            .iter()
+            .filter_map(|(pubkey, validator)| Some((*pubkey, validator.pq_signer()?.clone())))
+            .collect()
+    }
+
+    pub fn check_pq_network(&self, chain_id: u64) -> Result<(), String> {
+        for (_, signer) in self.pq_signers() {
+            signer
+                .identity()
+                .check_network(chain_id)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// The count of enabled validators contained in `self`.
     pub fn num_enabled(&self) -> usize {
         self.validators.len()
@@ -555,7 +652,12 @@ impl InitializedValidators {
 
     /// The total count of enabled and disabled validators contained in `self`.
     pub fn num_total(&self) -> usize {
-        self.definitions.as_slice().len()
+        self.definitions.as_slice().len().saturating_add(
+            self.validators
+                .values()
+                .filter(|v| v.signing_method.is_none())
+                .count(),
+        )
     }
 
     /// Iterate through all voting public keys in `self` that should be used when querying for duties.
@@ -563,14 +665,15 @@ impl InitializedValidators {
         self.validators.keys()
     }
 
-    /// Returns the voting `Keypair` for a given voting `PublicKey`, if all are true:
+    /// Returns the BLS signing method for a given voting `PublicKey`, if all are true:
     ///
     ///  - The validator is known to `self`.
     ///  - The validator is enabled.
+    ///  - The validator has a BLS key.
     pub fn signing_method(&self, voting_public_key: &PublicKeyBytes) -> Option<Arc<SigningMethod>> {
         self.validators
             .get(voting_public_key)
-            .map(|v| v.signing_method.clone())
+            .and_then(|v| v.signing_method.clone())
     }
 
     /// Add a validator definition to `self`, replacing any disabled definition with the same
@@ -695,13 +798,16 @@ impl InitializedValidators {
 
         // 3. Delete from `self.validators`, which holds the signing method.
         //    Delete the keystore files.
-        if let Some(initialized_validator) = self.validators.remove(&pubkey.compress())
-            && let SigningMethod::LocalKeystore {
-                ref voting_keystore_path,
-                ref voting_keystore_lockfile,
-                ref voting_keystore,
-                ..
-            } = *initialized_validator.signing_method
+        if let Some(initialized_validator) = Self::remove_validator(
+            &mut self.validators,
+            &mut self.pq_registry_names,
+            &pubkey.compress(),
+        ) && let Some(SigningMethod::LocalKeystore {
+            voting_keystore_path,
+            voting_keystore_lockfile,
+            voting_keystore,
+            ..
+        }) = initialized_validator.signing_method.as_deref()
         {
             // Drop the lock file so that it may be deleted. This is particularly important on
             // Windows where the lockfile will fail to be deleted if it is still open.
@@ -1294,8 +1400,7 @@ impl InitializedValidators {
                                     .filter(|l| l.file_existed())
                                     .map(|l| l.path().to_owned());
 
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(pubkey_bytes, init);
                                 info!(
                                     signing_method = "local_keystore",
                                     voting_pubkey = format!("{:?}", def.voting_public_key),
@@ -1336,8 +1441,7 @@ impl InitializedValidators {
                         .await
                         {
                             Ok(init) => {
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(pubkey_bytes, init);
 
                                 info!(
                                     signing_method = "remote_signer",
@@ -1360,7 +1464,11 @@ impl InitializedValidators {
                     }
                 }
             } else {
-                self.validators.remove(&def.voting_public_key.compress());
+                Self::remove_validator(
+                    &mut self.validators,
+                    &mut self.pq_registry_names,
+                    &def.voting_public_key.compress(),
+                );
                 match &def.signing_definition {
                     SigningDefinition::LocalKeystore {
                         voting_keystore_path,
@@ -1459,5 +1567,79 @@ impl InitializedValidators {
     /// definition manually may result in inconsistencies.
     pub fn as_mut_slice_testing_only(&mut self) -> &mut [ValidatorDefinition] {
         self.definitions.as_mut_slice()
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+    use signing_method::{PqSeeds, PqValidatorIdentity};
+    use types::XmssPublicKey;
+    use zeroize::Zeroizing;
+    fn signer(byte: u8) -> Arc<PqSigner> {
+        Arc::new(PqSigner::new(
+            PqValidatorIdentity::new(XmssPublicKey::from([byte; 40]), None),
+            PqSeeds::new(Zeroizing::new([byte; 32]), Zeroizing::new([byte; 32])),
+            0..=15,
+            4,
+        ))
+    }
+
+    fn validator_pubkey(byte: u8) -> PublicKeyBytes {
+        let mut bytes = [byte; 48];
+        // A compressed BLS public key has the top bit of its first byte set.
+        bytes[0] |= 0x80;
+        PublicKeyBytes::deserialize(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pq_signers_and_validators_are_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut validators = InitializedValidators::from_definitions(
+            Vec::<ValidatorDefinition>::new().into(),
+            dir.path().to_owned(),
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        let (first, second) = (validator_pubkey(1), validator_pubkey(2));
+        validators.set_pq_signer(first, signer(1)).unwrap();
+        assert_eq!(validators.num_enabled(), 1);
+        assert_eq!(
+            validators
+                .pq_signer(&first)
+                .map(|signer| signer.xmss_public_key()),
+            Some(XmssPublicKey::from([1; 40]))
+        );
+        assert!(validators.pq_signer(&second).is_none());
+        validators.check_pq_network(1).unwrap();
+        assert_eq!(validators.num_total(), 1);
+        assert!(validators.signing_method(&first).is_none());
+
+        assert!(matches!(
+            validators.set_pq_signer(first, signer(2)),
+            Err(Error::DuplicatePqSigner(pubkey)) if pubkey == first
+        ));
+        assert!(matches!(
+            validators.set_pq_signer(second, signer(1)),
+            Err(Error::DuplicatePqPublicKey(key)) if key == XmssPublicKey::from([1; 40])
+        ));
+        assert_eq!(validators.num_enabled(), 1);
+        validators.set_pq_signer(second, signer(2)).unwrap();
+        assert_eq!(validators.pq_signers().len(), 2);
+
+        let old_name = signer(1).identity().deposit_pubkey();
+        let new_name = signer(3).identity().deposit_pubkey();
+        assert_eq!(validators.pq_voting_pubkey(&old_name), Some(first));
+        InitializedValidators::remove_validator(
+            &mut validators.validators,
+            &mut validators.pq_registry_names,
+            &first,
+        )
+        .unwrap();
+        validators.set_pq_signer(first, signer(3)).unwrap();
+        assert_eq!(validators.num_enabled(), 2);
+        assert_eq!(validators.pq_voting_pubkey(&old_name), None);
+        assert_eq!(validators.pq_voting_pubkey(&new_name), Some(first));
     }
 }

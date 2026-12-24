@@ -27,3 +27,6 @@ url = { workspace = true }
 validator_dir = { workspace = true }
 validator_metrics = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
