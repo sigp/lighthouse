@@ -42,3 +42,11 @@ pub mod gloas {
     pub const PTC_TIMELINESS_INDEX: usize = 1;
     pub const NUM_BLOCK_TIMELINESS_DEADLINES: usize = 2;
 }
+
+/// Post-quantum signature and VRF parameters of Izar.
+pub mod pq {
+    pub const XMSS_SIGNATURE_SIZE: usize = xmss::XMSS_SIGNATURE_BYTES_LEN;
+    pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
+    pub const VRF_TREE_DEPTH: usize = 32;
+    pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
+}

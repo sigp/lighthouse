@@ -51,6 +51,8 @@ pub(crate) use chain_spec::{
 };
 
 pub type Hash256 = alloy_primitives::B256;
+/// A node or root of an Izar VRF tree.
+pub type Bytes40 = alloy_primitives::FixedBytes<40>;
 pub type Uint256 = alloy_primitives::U256;
 pub type Hash64 = alloy_primitives::B64;
 pub type Address = alloy_primitives::Address;

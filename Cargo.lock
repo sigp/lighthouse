@@ -5584,6 +5584,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lean_vrf"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=9e2be15fa108cebd2b374f20e7e5955af6cacdbf#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
 name = "lean_xmss"
 version = "0.1.0"
 source = "git+https://github.com/leanEthereum/leanVM?rev=9e2be15fa108cebd2b374f20e7e5955af6cacdbf#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
@@ -10379,6 +10387,7 @@ dependencies = [
  "int_to_bytes",
  "itertools 0.14.0",
  "kzg",
+ "lean_vrf",
  "maplit",
  "merkle_proof",
  "metastruct",
@@ -10394,6 +10403,7 @@ dependencies = [
  "safe_arith",
  "serde",
  "serde_json",
+ "sha3 0.11.0",
  "smallvec",
  "ssz_types",
  "superstruct",
@@ -10405,6 +10415,7 @@ dependencies = [
  "tree_hash_derive",
  "typenum",
  "types",
+ "xmss",
  "yaml_serde",
 ]
 
