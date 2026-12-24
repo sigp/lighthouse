@@ -1088,6 +1088,7 @@ pub fn post_validator_beacon_committee_subscriptions<T: BeaconChainTypes>(
     chain_filter: ChainFilter<T>,
     validator_subscription_tx_filter: ValidatorSubscriptionTxFilter,
     network_tx_filter: NetworkTxFilter<T>,
+    not_while_syncing_filter: NotWhileSyncingFilter,
     task_spawner_filter: TaskSpawnerFilter<T>,
 ) -> ResponseFilter {
     eth_v1
@@ -1097,25 +1098,17 @@ pub fn post_validator_beacon_committee_subscriptions<T: BeaconChainTypes>(
         .and(warp_utils::json::json())
         .and(validator_subscription_tx_filter.clone())
         .and(network_tx_filter.clone())
+        .and(not_while_syncing_filter.clone())
         .and(task_spawner_filter.clone())
         .and(chain_filter.clone())
         .then(
             |committee_subscriptions: Vec<BeaconCommitteeSubscription>,
              validator_subscription_tx: Sender<ValidatorSubscriptionMessage>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
+             not_synced_filter: Result<(), Rejection>,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
-                    // Use request-body indices before the subnet `BTreeSet` fold, which drops
-                    // `validator_index` (beacon-APIs #608).
-                    register_validators_for_custody(
-                        &chain,
-                        &network_tx,
-                        committee_subscriptions
-                            .iter()
-                            .map(|subscription| subscription.validator_index),
-                    );
-
                     let subscriptions: std::collections::BTreeSet<_> = committee_subscriptions
                         .iter()
                         .map(|subscription| {
@@ -1145,6 +1138,22 @@ pub fn post_validator_beacon_committee_subscriptions<T: BeaconChainTypes>(
                                 .to_string(),
                         ));
                     }
+
+                    // Register after queueing the subscription, which is time-sensitive. Skip this
+                    // while syncing, as the finalized balances are out of date. Validators will be
+                    // registered by a later subscription instead.
+                    //
+                    // Use the request-body indices, as the subnet `BTreeSet` fold drops
+                    // `validator_index` (beacon-APIs #608).
+                    if not_synced_filter.is_ok() {
+                        register_validators_for_custody(
+                            &chain,
+                            &network_tx,
+                            committee_subscriptions
+                                .iter()
+                                .map(|subscription| subscription.validator_index),
+                        );
+                    }
                     Ok(())
                 })
             },
@@ -1168,11 +1177,6 @@ fn register_validators_for_custody<T: BeaconChainTypes>(
     let mut unique_indices = validator_indices.into_iter().collect::<Vec<_>>();
     unique_indices.sort_unstable();
     unique_indices.dedup();
-
-    let Some(current_slot) = chain.slot_clock.now_or_genesis() else {
-        warn!("Unable to read slot clock while registering validators for custody");
-        return;
-    };
 
     let finalized_beacon_state = match StateId(CoreStateId::Finalized).state(chain) {
         Ok((state, _, _)) => state,
@@ -1201,6 +1205,15 @@ fn register_validators_for_custody<T: BeaconChainTypes>(
         // validator list and can raise CGC on a fullnode.
         return;
     }
+
+    // Hold this until the end of the function, so that concurrent requests read the slot, register
+    // and publish their CGC changes in the same order.
+    let _cgc_change_guard = chain.custody_context.lock_cgc_changes();
+
+    let Some(current_slot) = chain.slot_clock.now_or_genesis() else {
+        warn!("Unable to read slot clock while registering validators for custody");
+        return;
+    };
 
     if let Some(cgc_change) = chain
         .custody_context

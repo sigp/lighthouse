@@ -21,7 +21,7 @@ use eth2::{BeaconNodeHttpClient, Timeouts};
 use execution_layer::{ForkchoiceState, PayloadAttributes};
 use fixed_bytes::FixedBytesExtended;
 use http_api::{Config, test_utils::InteractiveTester};
-use lighthouse_network::PubsubMessage;
+use lighthouse_network::{PubsubMessage, types::SyncState};
 use network::NetworkMessage;
 use parking_lot::Mutex;
 use sensitive_url::SensitiveUrl;
@@ -1450,6 +1450,147 @@ async fn beacon_committee_subscriptions_unknown_only_do_not_raise_cgc() {
         .unwrap();
 
     assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+}
+
+// Test that committee subscriptions are accepted while syncing, but only raise CGC once synced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_committee_subscriptions_do_not_raise_cgc_while_syncing() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let validator_count = 64;
+    let min_cgc = spec.custody_requirement;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
+    let chain = &tester.harness.chain;
+    let custody_context = &chain.custody_context;
+    let network_globals = tester.ctx.network_globals.as_ref().unwrap();
+
+    // Put the head (genesis) further behind the wall clock than the sync tolerance.
+    let sync_tolerance_slots = chain.config.sync_tolerance_epochs * E::slots_per_epoch();
+    let current_slot = Slot::new(sync_tolerance_slots + 1);
+    chain.slot_clock.set_slot(current_slot.as_u64());
+    *network_globals.sync_state.write() = SyncState::SyncingFinalized {
+        start_slot: Slot::new(0),
+        target_slot: current_slot,
+    };
+
+    let subscriptions = (0..validator_count as u64)
+        .map(|validator_index| BeaconCommitteeSubscription {
+            validator_index,
+            committee_index: 0,
+            committees_at_slot: 1,
+            slot: current_slot,
+            is_aggregator: false,
+        })
+        .collect::<Vec<_>>();
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+    assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+
+    *network_globals.sync_state.write() = SyncState::Synced;
+    tester
+        .client
+        .post_validator_beacon_committee_subscriptions(&subscriptions)
+        .await
+        .unwrap();
+    assert_eq!(
+        custody_context.custody_group_count_at_head(),
+        validator_count as u64
+    );
+}
+
+// Test that concurrent registrations publish their CGC changes in increasing order. The network
+// service and store keep the last value they are given, so a late, lower CGC would stick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_beacon_committee_subscriptions_publish_cgc_changes_in_order() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let validator_count = 64;
+    let mut tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
+
+    // Register each validator in its own request, so that most requests raise the CGC.
+    let requests = (0..validator_count as u64).map(|validator_index| {
+        let client = tester.client.clone();
+        tokio::spawn(async move {
+            client
+                .post_validator_beacon_committee_subscriptions(&[BeaconCommitteeSubscription {
+                    validator_index,
+                    committee_index: 0,
+                    committees_at_slot: 1,
+                    slot: Slot::new(1),
+                    is_aggregator: false,
+                }])
+                .await
+        })
+    });
+    for result in futures::future::join_all(requests).await {
+        result.unwrap().unwrap();
+    }
+
+    let published_cgcs = std::iter::from_fn(|| tester.network_rx.network_recv.try_recv().ok())
+        .filter_map(|message| match message {
+            NetworkMessage::CustodyCountChanged {
+                new_custody_group_count,
+                ..
+            } => Some(new_custody_group_count),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert!(
+        published_cgcs.is_sorted(),
+        "CGC changes published out of order: {published_cgcs:?}"
+    );
+    assert_eq!(published_cgcs.last(), Some(&(validator_count as u64)));
+    assert_eq!(
+        tester
+            .harness
+            .chain
+            .custody_context
+            .custody_group_count_at_head(),
+        validator_count as u64
+    );
+}
+
+// Test that proposer preparations without any known validators do not raise CGC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_beacon_proposer_without_known_validators_does_not_raise_cgc() {
+    let spec = test_spec::<E>();
+
+    // Skip pre-Fulu.
+    if !spec.is_fulu_scheduled() {
+        return;
+    }
+
+    let min_cgc = spec.custody_requirement;
+    let validator_count = 64;
+    let tester = InteractiveTester::<E>::new(Some(spec), validator_count).await;
+    let custody_context = &tester.harness.chain.custody_context;
+
+    let unknown_validator = ProposerPreparationData {
+        validator_index: u64::MAX,
+        fee_recipient: Address::repeat_byte(1),
+    };
+    for preparation_data in [vec![], vec![unknown_validator]] {
+        tester
+            .client
+            .post_validator_prepare_beacon_proposer(&preparation_data)
+            .await
+            .unwrap();
+        assert_eq!(custody_context.custody_group_count_at_head(), min_cgc);
+    }
 }
 
 // Test that prepare and committee subscription custody registration is idempotent.
