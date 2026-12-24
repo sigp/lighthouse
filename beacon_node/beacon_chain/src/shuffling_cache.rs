@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use fork_choice::ProtoBlock;
 use itertools::Itertools;
 use oneshot_broadcast::{Receiver, Sender, oneshot};
 use parking_lot::RwLock;
@@ -345,6 +346,38 @@ where
         shuffling_epoch,
         head_block_epoch: head_block.slot.epoch(T::EthSpec::slots_per_epoch()),
     })?;
+
+    with_cached_shuffling_id(
+        canonical_head,
+        shuffling_cache_lock,
+        store,
+        builder_onboarding_cache,
+        spec,
+        head_block,
+        shuffling_id,
+        map_fn,
+    )
+}
+
+/// As for `with_cached_shuffling`, but with an explicit cache key.
+#[allow(clippy::too_many_arguments)]
+pub fn with_cached_shuffling_id<T, F, R, Error>(
+    canonical_head: &CanonicalHead<T>,
+    shuffling_cache_lock: &RwLock<ShufflingCache<T::EthSpec>>,
+    store: &BeaconStore<T>,
+    builder_onboarding_cache: Option<&OnboardBuildersCache>,
+    spec: &ChainSpec,
+    head_block: ProtoBlock,
+    shuffling_id: AttestationShufflingId,
+    map_fn: F,
+) -> Result<R, Error>
+where
+    T: BeaconChainTypes,
+    F: Fn(&CachedShuffling<T::EthSpec>, Hash256) -> Result<R, Error>,
+    Error: From<BeaconChainError>,
+{
+    let head_block_root = head_block.root;
+    let shuffling_epoch = shuffling_id.shuffling_epoch;
 
     // Use a read lock for cache hits.
     // Promises and misses use the write lock below.

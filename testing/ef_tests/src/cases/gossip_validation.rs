@@ -8,11 +8,11 @@ use ::fork_choice::InvalidationOperation;
 use beacon_chain::block_verification_types::LookupBlock;
 use beacon_chain::custody_context::NodeCustodyType;
 use beacon_chain::partial_data_column_assembler::AssemblyColumn;
-use beacon_chain::payload_envelope_verification::EnvelopeSource;
+use beacon_chain::payload_envelope_verification::gossip_verified_envelope::GossipVerifiedEnvelope;
 use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::slot_clock::{SlotClock, TestingSlotClock};
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
-use beacon_chain::{BlockError, ChainConfig, NotifyExecutionLayer, PayloadVerificationStatus};
+use beacon_chain::{BlockError, NotifyExecutionLayer, PayloadVerificationStatus};
 use bls::Signature;
 use execution_layer::{PayloadStatusV1, PayloadStatusV1Status};
 use lighthouse_network::types::{GossipEncoding, GossipKind};
@@ -99,6 +99,8 @@ struct SetupBlock {
     failed: bool,
     #[serde(default)]
     payload_status: Option<PayloadStatus>,
+    #[serde(default)]
+    late: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -313,11 +315,6 @@ impl<E: EthSpec> GossipTester<E> {
                 // Default to valid EL responses. Setup blocks with `payload_status` override this
                 // during import.
                 .mock_execution_layer_all_payloads_valid()
-                // Partial data column gossip is only processed when partial columns are enabled.
-                .chain_config(ChainConfig {
-                    enable_partial_columns: true,
-                    ..ChainConfig::default()
-                })
                 // Partial cells are only stored for custodied columns. Custody every column so
                 // accepted fixture cells are observable regardless of their column index.
                 .node_custody_type(if case.meta.topic == Topic::PartialDataColumnSidecar {
@@ -421,7 +418,18 @@ impl<E: EthSpec> GossipTester<E> {
                 setup_block.payload_status
             };
             if initial_block_index != Some(index) {
-                let block_time_ms = slot_time_ms(block.slot(), &self.spec)?;
+                let mut block_time_ms = slot_time_ms(block.slot(), &self.spec)?;
+                // A late block arrives at the attestation deadline of its slot.
+                if setup_block.late {
+                    let attestation_due_ms =
+                        u64::try_from(self.spec.get_attestation_due::<E>(block.slot()).as_millis())
+                            .map_err(|_| {
+                                Error::FailedToParseTest(
+                                    "attestation due does not fit in u64".into(),
+                                )
+                            })?;
+                    block_time_ms = block_time_ms.saturating_add(attestation_due_ms);
+                }
                 if block_time_ms > self.current_time_ms {
                     self.set_time_ms(block_time_ms)?;
                 }
@@ -1216,7 +1224,6 @@ impl<E: EthSpec> GossipTester<E> {
                     status: PayloadStatusV1Status::Valid,
                     latest_valid_hash: Some(block_hash),
                     validation_error: None,
-                    inclusion_list_satisfied: None,
                 },
             );
         }
@@ -1241,18 +1248,13 @@ impl<E: EthSpec> GossipTester<E> {
         }
         let payload_block_hash = envelope.message.payload.block_hash;
 
-        let verified_envelope = self
-            .block_on_dangerous(
-                self.harness
-                    .chain
-                    .clone()
-                    .verify_envelope_for_gossip(Arc::new(envelope), EnvelopeSource::Gossip),
-            )?
-            .map_err(|e| {
-                Error::InternalError(format!(
-                    "setup payload for block {block_root:?} failed gossip verification: {e:?}"
-                ))
-            })?;
+        // Setup payloads are preconditions, not under test, and have a zero block hash that fails
+        // gossip verification. Skip it and import them directly.
+        let verified_envelope = GossipVerifiedEnvelope {
+            signed_envelope: Arc::new(envelope),
+            block: Arc::new(block.clone()),
+            snapshot: None,
+        };
 
         // Configure the mock EL for this setup payload only, then restore the default before
         // validating gossip messages.
@@ -1323,7 +1325,6 @@ impl<E: EthSpec> GossipTester<E> {
                     status: PayloadStatusV1Status::Valid,
                     latest_valid_hash: Some(block_hash),
                     validation_error: None,
-                    inclusion_list_satisfied: None,
                 },
             );
         }
