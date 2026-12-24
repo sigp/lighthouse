@@ -3,6 +3,7 @@
 
 mod derived_key;
 mod keystore;
+pub mod pq;
 
 pub mod json_keystore;
 
@@ -12,4 +13,5 @@ pub use keystore::{
     DKLEN, Error, HASH_SIZE, IV_SIZE, Keystore, KeystoreBuilder, SALT_SIZE, decrypt, default_kdf,
     encrypt, keypair_from_secret,
 };
+pub use pq::{PqAccountPath, PqAccountSeed, PqError, PqKdf, PqKeystore, PqRole, keystore_version};
 pub use uuid::Uuid;
