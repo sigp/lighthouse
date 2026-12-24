@@ -51,6 +51,7 @@ database_manager = { path = "../database_manager" }
 directory = { workspace = true }
 environment = { workspace = true }
 eth2_network_config = { workspace = true }
+eth_telemetry = { workspace = true }
 ethereum_hashing = { workspace = true }
 futures = { workspace = true }
 lighthouse_version = { workspace = true }

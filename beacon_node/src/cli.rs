@@ -426,6 +426,35 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("telemetry-events")
+                .long("telemetry-events")
+                .value_name("FAMILIES")
+                .value_parser(eth_telemetry::client::event_families)
+                .help("Select comma-separated measurement event families from cl, orbit, bandwidth, cl-attestation, and cl-ptc. \
+                    Configure export with the standard OTEL_EXPORTER_OTLP_* variables and set eth.node.id \
+                    in OTEL_RESOURCE_ATTRIBUTES. This selector controls measurement events only.")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
+            Arg::new("telemetry-attestation-slots")
+                .long("telemetry-attestation-slots")
+                .value_name("POSITIONS")
+                .requires("telemetry-events")
+                .help("Sample individual attestation publication and receipt at these comma-separated zero-based slots within each epoch. The cl-attestation profile defaults to every slot.")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
+            Arg::new("telemetry-ptc-slots")
+                .long("telemetry-ptc-slots")
+                .value_name("POSITIONS")
+                .requires("telemetry-events")
+                .help("Sample PTC publication and receipt at these comma-separated zero-based slots within each epoch. The cl-ptc profile defaults to every slot.")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("genesis-backfill")
                 .long("genesis-backfill")
                 .help("Attempts to download blocks all the way back to genesis when checkpoint syncing.")

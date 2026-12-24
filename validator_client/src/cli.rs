@@ -44,6 +44,15 @@ pub struct ValidatorClient {
 
     #[clap(
         long,
+        value_name = "FAMILY",
+        value_parser = ["orbit"],
+        help = "Enable Orbit proposer-duty measurement events. Set eth.node.id in OTEL_RESOURCE_ATTRIBUTES and configure export with OTEL_EXPORTER_OTLP_*.",
+        display_order = 0
+    )]
+    pub telemetry_events: Option<String>,
+
+    #[clap(
+        long,
         value_name = "API_TOPICS",
         value_delimiter = ',',
         help = "Comma-separated list of beacon API topics to broadcast to all beacon nodes. \
