@@ -168,6 +168,17 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
         published_preferences.retain(|(epoch, _), _| *epoch >= current_epoch);
     }
 
+    // The beacon node rejects preferences after the slot start plus clock disparity.
+    // An expired item can cause an otherwise valid batch to be retried every slot.
+    fn preference_is_timely(&self, slot: Slot) -> bool {
+        self.slot_clock
+            .now_duration()
+            .zip(self.slot_clock.start_of(slot))
+            .is_some_and(|(now, start)| {
+                now <= start.saturating_add(self.chain_spec.maximum_gossip_clock_disparity())
+            })
+    }
+
     /// Sign and publish `preferences_to_sign`, returning the `(validator_index, slot)` pairs
     /// that were signed and included in a successfully published batch.
     async fn publish_proposer_preferences(
@@ -182,30 +193,48 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
             "Signing proposer preferences"
         );
 
-        let mut signed = Vec::with_capacity(preferences_to_sign.len());
+        let mut bls = Vec::new();
+        let mut xmss = Vec::new();
         for (pubkey, preferences) in preferences_to_sign {
-            match self
-                .validator_store
-                .sign_proposer_preferences(pubkey, preferences)
-                .await
-            {
-                Ok(signed_prefs) => signed.push(signed_prefs),
-                Err(e) => {
-                    error!(
-                        error = ?e,
-                        validator = ?pubkey,
-                        "Failed to sign proposer preferences"
-                    );
-                }
+            if !self.preference_is_timely(preferences.proposal_slot) {
+                continue;
+            }
+            let result = if fork_name.izar_enabled() {
+                self.validator_store
+                    .sign_izar_proposer_preferences(pubkey, preferences)
+                    .await
+                    .map(|signed| xmss.push(signed))
+            } else {
+                self.validator_store
+                    .sign_proposer_preferences(pubkey, preferences)
+                    .await
+                    .map(|signed| bls.push(signed))
+            };
+            if let Err(e) = result {
+                error!(error = ?e, validator = ?pubkey, "Failed to sign proposer preferences");
             }
         }
+        if fork_name.izar_enabled() {
+            self.submit_preferences(epoch, fork_name, xmss).await
+        } else {
+            self.submit_preferences(epoch, fork_name, bls).await
+        }
+    }
 
+    async fn submit_preferences<P: eth2::SignedPreferences + Clone + 'static>(
+        &self,
+        epoch: Epoch,
+        fork_name: ForkName,
+        mut signed: Vec<P>,
+    ) -> Vec<(u64, Slot)> {
+        // Signing a batch and failing over between endpoints can cross the deadline.
+        let timely = |p: &P| self.preference_is_timely(p.preferences().proposal_slot);
+        signed.retain(timely);
         if signed.is_empty() {
             return vec![];
         }
 
-        let count = signed.len();
-        let signed = Arc::new(signed);
+        let mut signed = Arc::new(signed);
         let result = self
             .beacon_nodes
             .first_success(|beacon_node| {
@@ -222,6 +251,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
         let result = match result {
             Ok(()) => Ok(()),
             Err(ssz_err) => {
+                Arc::make_mut(&mut signed).retain(timely);
+                if signed.is_empty() {
+                    return vec![];
+                }
                 debug!(error = %ssz_err, "SSZ publish failed, falling back to JSON");
                 self.beacon_nodes
                     .first_success(|beacon_node| {
@@ -243,15 +276,15 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> ProposerPreferencesSer
             Ok(()) => {
                 info!(
                     %epoch,
-                    %count,
+                    count = signed.len(),
                     "Successfully published proposer preferences"
                 );
                 signed
                     .iter()
                     .map(|preferences| {
                         (
-                            preferences.message.validator_index,
-                            preferences.message.proposal_slot,
+                            preferences.preferences().validator_index,
+                            preferences.preferences().proposal_slot,
                         )
                     })
                     .collect()
@@ -803,6 +836,33 @@ mod tests {
             .await;
 
         mock_json.expect(1).assert();
+    }
+
+    #[tokio::test]
+    async fn late_start_skips_expired_preferences_and_publishes_future_duties_once() {
+        let mut test = TestHarness::new_with_validators(1).await;
+        let epoch = Epoch::new(0);
+        test.insert_proposer_duties(epoch);
+        test.insert_proposer_duties(epoch + 1);
+        let clock = &test.service.slot_clock;
+        clock.advance_time(test.service.chain_spec.maximum_gossip_clock_disparity());
+        assert!(test.service.preference_is_timely(Slot::new(0)));
+        clock.advance_time(Duration::from_nanos(1));
+        assert!(!test.service.preference_is_timely(Slot::new(0)));
+        let mock = test
+            .harness
+            .mock_beacon_node_1
+            .mock_post_validator_proposer_preferences_ssz();
+        let mut published = HashMap::new();
+        for slot in [1, 2] {
+            clock.set_slot(slot);
+            test.service
+                .poll_and_publish_preferences(epoch, &mut published)
+                .await;
+        }
+        assert!(published.get(&(epoch, Hash256::ZERO)).unwrap().is_empty());
+        assert_eq!(published.get(&(epoch + 1, Hash256::ZERO)).unwrap().len(), 1);
+        mock.expect(1).assert();
     }
 
     #[tokio::test]

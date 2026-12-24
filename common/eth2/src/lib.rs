@@ -48,9 +48,26 @@ use std::future::Future;
 use std::time::Duration;
 use types::execution::SignedExecutionProofEnvelope;
 use types::{
-    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
-    SignedExecutionPayloadBid, SignedProposerPreferences,
+    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences,
+    SignedExecutionPayloadBid, SignedProposerPreferences, SignedProposerPreferencesIzar,
 };
+
+/// A homogeneous batch uses the signing scheme of its proposal epoch.
+pub trait SignedPreferences: Serialize + Encode + Send + Sync {
+    fn preferences(&self) -> &ProposerPreferences;
+}
+
+impl SignedPreferences for SignedProposerPreferences {
+    fn preferences(&self) -> &ProposerPreferences {
+        &self.message
+    }
+}
+
+impl SignedPreferences for SignedProposerPreferencesIzar {
+    fn preferences(&self) -> &ProposerPreferences {
+        &self.message
+    }
+}
 
 pub const V1: EndpointVersion = EndpointVersion(1);
 pub const V2: EndpointVersion = EndpointVersion(2);
@@ -2469,7 +2486,7 @@ impl BeaconNodeHttpClient {
     /// `POST validator/proposer_preferences`
     pub async fn post_validator_proposer_preferences(
         &self,
-        signed_preferences: &[SignedProposerPreferences],
+        signed_preferences: &[impl SignedPreferences],
         fork_name: ForkName,
     ) -> Result<(), Error> {
         let mut path = self.eth_path(V1)?;
@@ -2488,7 +2505,7 @@ impl BeaconNodeHttpClient {
     /// `POST validator/proposer_preferences` (SSZ)
     pub async fn post_validator_proposer_preferences_ssz(
         &self,
-        signed_preferences: &Vec<SignedProposerPreferences>,
+        signed_preferences: &Vec<impl SignedPreferences>,
         fork_name: ForkName,
     ) -> Result<(), Error> {
         let mut path = self.eth_path(V1)?;
