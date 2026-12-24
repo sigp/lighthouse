@@ -10791,6 +10791,7 @@ dependencies = [
  "builder_types",
  "either",
  "eth2",
+ "eth_telemetry",
  "futures",
  "graffiti_file",
  "logging",

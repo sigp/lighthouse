@@ -11,6 +11,7 @@ use crate::sync::SyncDutiesMap;
 use crate::sync::poll_sync_committee_duties;
 use beacon_node_fallback::{ApiTopic, BeaconNodeFallback};
 use bls::PublicKeyBytes;
+use eth_telemetry::orbit::{Duty, DutyOutcome, DutyScheduler};
 use eth2::types::{
     AttesterData, BeaconCommitteeSelection, BeaconCommitteeSubscription, DutiesResponse,
     ProposerData, PtcDuty, StateId, ValidatorId,
@@ -37,6 +38,23 @@ use validator_store::{DoppelgangerStatus, Error as ValidatorStoreError, Validato
 
 /// Only retain `HISTORICAL_DUTIES_EPOCHS` duties prior to the current epoch.
 const HISTORICAL_DUTIES_EPOCHS: u64 = 2;
+
+type OrbitDuties = HashMap<(Slot, PublicKeyBytes), Arc<Duty>>;
+
+struct ObservedDuties {
+    duties: OrbitDuties,
+    _scheduler: DutyScheduler,
+}
+
+impl Drop for ObservedDuties {
+    fn drop(&mut self) {
+        // The block-service task can still hold a duty clone when the scheduler is cancelled.
+        // Close the reservation here, before the scheduler guard releases the exporter drain.
+        for duty in self.duties.values() {
+            duty.finish(DutyOutcome::Unresolved("interrupted"));
+        }
+    }
+}
 
 /// Minimum number of validators for which we auto-enable per-validator metrics.
 /// For validators greater than this value, we need to manually set the `enable-per-validator-metrics`
@@ -651,6 +669,10 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
      * Spawn the task which keeps track of local block proposal duties.
      */
     let duties_service = core_duties_service.clone();
+    let mut orbit = ObservedDuties {
+        duties: OrbitDuties::new(),
+        _scheduler: DutyScheduler::start(),
+    };
     core_duties_service.executor.spawn(
         async move {
             loop {
@@ -663,7 +685,9 @@ pub fn start_update_service<S: ValidatorStore + 'static, T: SlotClock + 'static>
                     continue;
                 }
 
-                if let Err(e) = poll_beacon_proposers(&duties_service, &mut block_service_tx).await
+                if let Err(e) =
+                    poll_beacon_proposers(&duties_service, &mut block_service_tx, &mut orbit.duties)
+                        .await
                 {
                     error!(
                         error = ?e,
@@ -1797,6 +1821,7 @@ async fn fill_in_selection_proofs_selections_endpoint<
 async fn poll_beacon_proposers<S: ValidatorStore + 'static, T: SlotClock + 'static>(
     duties_service: &Arc<DutiesService<S, T>>,
     block_service_tx: &mut Sender<BlockServiceNotification>,
+    orbit_duties: &mut OrbitDuties,
 ) -> Result<(), Error<S::Error>> {
     let _timer = validator_metrics::start_timer_vec(
         &validator_metrics::DUTIES_SERVICE_TIMES,
@@ -1808,16 +1833,33 @@ async fn poll_beacon_proposers<S: ValidatorStore + 'static, T: SlotClock + 'stat
         .now()
         .ok_or(Error::UnableToReadSlotClock)?;
     let current_epoch = current_slot.epoch(S::E::slots_per_epoch());
+    orbit_duties.retain(|(slot, _), duty| {
+        // Allow native request fallbacks time to resolve before expiring an in-flight observation.
+        let keep = *slot >= current_slot
+            || (duty.started() && slot.saturating_add(S::E::slots_per_epoch()) >= current_slot);
+        if !keep {
+            duty.finish(DutyOutcome::Unresolved("expired"));
+        }
+        keep
+    });
 
     // Notify the block proposal service for any proposals that we have in our cache.
     //
     // See the function-level documentation for more information.
+    observe_assignments(duties_service, current_epoch, current_slot, orbit_duties);
+    observe_assignments(
+        duties_service,
+        current_epoch + 1,
+        current_slot,
+        orbit_duties,
+    );
     let initial_block_proposers = duties_service.block_proposers(current_slot);
     notify_block_production_service::<S>(
         current_slot,
         &initial_block_proposers,
         block_service_tx,
         duties_service.validator_store.as_ref(),
+        orbit_duties,
     )
     .await;
 
@@ -1834,6 +1876,7 @@ async fn poll_beacon_proposers<S: ValidatorStore + 'static, T: SlotClock + 'stat
     if !local_pubkeys.is_empty() {
         // Download the duties and update the duties for the current epoch.
         fetch_and_store_proposer_duties(duties_service, current_epoch, &local_pubkeys).await;
+        observe_assignments(duties_service, current_epoch, current_slot, orbit_duties);
 
         // Compute the block proposers for this slot again, now that we've received an update from
         // the BN.
@@ -1856,6 +1899,7 @@ async fn poll_beacon_proposers<S: ValidatorStore + 'static, T: SlotClock + 'stat
                 &additional_block_producers,
                 block_service_tx,
                 duties_service.validator_store.as_ref(),
+                orbit_duties,
             )
             .await;
             debug!(
@@ -1889,6 +1933,56 @@ async fn poll_beacon_proposers<S: ValidatorStore + 'static, T: SlotClock + 'stat
         .retain(|&epoch, _| epoch + HISTORICAL_DUTIES_EPOCHS >= current_epoch);
 
     Ok(())
+}
+
+/// Observe the assignments visible at a scheduler poll. The next-epoch fetch is asynchronous,
+/// so its results are first observable here on the next poll. Never wait for the writer.
+fn observe_assignments<S: ValidatorStore, T: SlotClock + 'static>(
+    duties_service: &DutiesService<S, T>,
+    epoch: Epoch,
+    current_slot: Slot,
+    orbit_duties: &mut OrbitDuties,
+) {
+    if eth_telemetry::orbit_global().is_none() {
+        return;
+    }
+    let Some((_, relevant_duties)) = duties_service
+        .proposers
+        .try_read()
+        .and_then(|duties| duties.get(&epoch).cloned())
+    else {
+        return;
+    };
+    for proposer in &relevant_duties {
+        if proposer.slot < current_slot
+            || !duties_service
+                .spec
+                .fork_name_at_slot::<S::E>(proposer.slot)
+                .izar_enabled()
+        {
+            continue;
+        }
+        if let hash_map::Entry::Vacant(entry) = orbit_duties.entry((proposer.slot, proposer.pubkey))
+            && let Some(duty) = Duty::schedule(
+                proposer.slot.as_u64(),
+                proposer.validator_index,
+                duties_service.slot_clock.start_of(proposer.slot),
+            )
+        {
+            entry.insert(duty);
+        }
+    }
+    orbit_duties.retain(|(slot, pubkey), duty| {
+        let removed = *slot >= current_slot
+            && slot.epoch(S::E::slots_per_epoch()) == epoch
+            && !relevant_duties
+                .iter()
+                .any(|proposer| proposer.slot == *slot && proposer.pubkey == *pubkey);
+        if removed {
+            duty.finish(DutyOutcome::Cancelled("reorg"));
+        }
+        !removed
+    });
 }
 
 async fn fetch_and_store_proposer_duties<S: ValidatorStore, T: SlotClock + 'static>(
@@ -2158,6 +2252,7 @@ async fn notify_block_production_service<S: ValidatorStore>(
     block_proposers: &HashSet<PublicKeyBytes>,
     block_service_tx: &mut Sender<BlockServiceNotification>,
     validator_store: &S,
+    orbit_duties: &OrbitDuties,
 ) {
     let non_doppelganger_proposers = block_proposers
         .iter()
@@ -2169,10 +2264,21 @@ async fn notify_block_production_service<S: ValidatorStore>(
         && let Err(e) = block_service_tx
             .send(BlockServiceNotification {
                 slot: current_slot,
+                orbit_duties: non_doppelganger_proposers
+                    .iter()
+                    .filter_map(|pubkey| {
+                        let duty = orbit_duties.get(&(current_slot, *pubkey))?;
+                        duty.start();
+                        Some((*pubkey, Arc::clone(duty)))
+                    })
+                    .collect(),
                 block_proposers: non_doppelganger_proposers,
             })
             .await
     {
+        for duty in e.0.orbit_duties.values() {
+            duty.finish(DutyOutcome::Cancelled("shutdown"));
+        }
         error!(
             %current_slot,
             error = %e,
@@ -2191,6 +2297,60 @@ mod test {
 
     type PtcDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>>;
     type FetchDutiesResult = Result<DutiesResponse<Vec<PtcDuty>>, ()>;
+
+    #[tokio::test]
+    async fn orbit_scheduler_closes_live_reservations_before_exporter_drain() {
+        use eth_telemetry::{Config, Protocol, Recorder, install_global, orbit};
+
+        let mut config = Config::new("http://127.0.0.1:1", "test-vc", "orbit").unwrap();
+        if let Ok(endpoint) = std::env::var("LIGHTHOUSE_ORBIT_TEST_COLLECTOR") {
+            config.endpoint = endpoint.clone();
+            config.settings.endpoint = endpoint;
+            config.settings.protocol = Protocol::HttpProtobuf;
+        }
+        config.orbit_context_data = Some(orbit::context(
+            &format!("0x{:064x}", 1),
+            0,
+            Duration::from_secs(12),
+            "test-commit",
+            "orbit-shutdown",
+            orbit::Context {
+                fork_digest: "0x00000001".into(),
+                total_limit: 1024,
+                orbit_limit: 128,
+                slashing_limit: 128,
+                signature_bytes: 2264,
+                validator: true,
+                izar_scheduled: true,
+            },
+        ));
+        let recorder = Recorder::start(config).unwrap();
+        assert!(install_global(recorder.clone()).is_ok());
+        let duty = Duty::schedule(42, 4, Some(Duration::from_secs(42 * 12))).unwrap();
+        duty.requested();
+        let validator = generate_deterministic_keypair(0).pk.compress();
+        let observed = ObservedDuties {
+            duties: HashMap::from([((Slot::new(42), validator), duty.clone())]),
+            _scheduler: DutyScheduler::start(),
+        };
+        let task = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(observed);
+        });
+
+        task.abort();
+        assert!(orbit::wait_for_duty_scheduler(Duration::from_secs(2)).await);
+        duty.finish(DutyOutcome::Failed("construction"));
+        let snapshot = recorder.snapshot();
+        let closures = snapshot
+            .families
+            .iter()
+            .find(|(name, _)| *name == orbit::DUTY_COMPLETED)
+            .unwrap();
+        assert_eq!(closures.1.generated, 1);
+        assert_eq!(closures.1.dropped, 0);
+        assert!(recorder.shutdown(Duration::from_secs(3)).await);
+    }
 
     #[test]
     fn subscription_slots_exact() {
@@ -2631,8 +2791,9 @@ mod test {
         );
         let (mut block_service_tx, mut block_service_rx) = mpsc::channel(1);
 
+        let mut observations = OrbitDuties::new();
         let (poll_result, (notification, next_epoch_stored)) = tokio::join!(
-            poll_beacon_proposers(&duties_service, &mut block_service_tx),
+            poll_beacon_proposers(&duties_service, &mut block_service_tx, &mut observations),
             async {
                 let notification = timeout(Duration::from_secs(5), block_service_rx.recv())
                     .await
