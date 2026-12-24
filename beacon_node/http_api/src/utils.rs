@@ -128,7 +128,18 @@ pub fn publish_network_message<E: EthSpec>(
     network_tx: &UnboundedSender<NetworkMessage<E>>,
     message: NetworkMessage<E>,
 ) -> Result<(), warp::Rejection> {
-    network_tx.send(message).map_err(|e| {
+    publish_network_message_with_root(network_tx, message, None)
+}
+
+/// Preserve the canonical root already computed by the block submission path.
+pub(crate) fn publish_network_message_with_root<E: EthSpec>(
+    network_tx: &UnboundedSender<NetworkMessage<E>>,
+    message: NetworkMessage<E>,
+    block_root: Option<types::Hash256>,
+) -> Result<(), warp::Rejection> {
+    let message = network::observe_api_publication(message, block_root);
+    network_tx.send(message).map_err(|mut e| {
+        network::service::refuse_vote_publications(&mut e.0);
         warp_utils::reject::custom_server_error(format!(
             "unable to publish to network channel: {}",
             e

@@ -202,10 +202,14 @@ pub async fn publish_block<T: BeaconChainTypes, B: IntoGossipVerifiedBlock<T>>(
             "Signed block published to network via HTTP API"
         );
 
-        crate::utils::publish_pubsub_message(&sender, PubsubMessage::BeaconBlock(block.clone()))
-            .map_err(|_| {
-                BlockError::BeaconChainError(Box::new(BeaconChainError::UnableToPublish))
-            })?;
+        crate::utils::publish_network_message_with_root(
+            &sender,
+            NetworkMessage::Publish {
+                messages: vec![PubsubMessage::BeaconBlock(block.clone())],
+            },
+            Some(block_root),
+        )
+        .map_err(|_| BlockError::BeaconChainError(Box::new(BeaconChainError::UnableToPublish)))?;
 
         // If a direct builder won this block's payload bid, forward the signed block to it so it
         // reveals the execution payload envelope.

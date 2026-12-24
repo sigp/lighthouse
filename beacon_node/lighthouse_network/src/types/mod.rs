@@ -3,6 +3,7 @@ mod partial;
 mod pubsub;
 mod subnet;
 mod topics;
+pub(crate) use topics::{BEACON_ATTESTATION_PREFIX, PAYLOAD_ATTESTATION};
 
 use ssz_types::BitVector;
 use types::EthSpec;

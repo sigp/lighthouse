@@ -167,6 +167,62 @@ impl DataTransform for SnappyTransform {
 }
 
 impl<E: EthSpec> PubsubMessage<E> {
+    pub fn vote_metadata(
+        &self,
+        profiles: eth_telemetry::cl_votes::Profiles,
+    ) -> Option<eth_telemetry::cl_votes::Vote> {
+        use eth_telemetry::cl_votes::{Fields, Vote};
+        let attestation = |data: &types::AttestationData, committee_index, attester_index| Vote {
+            slot: data.slot.as_u64(),
+            beacon_block_root: data.beacon_block_root.0,
+            fields: Fields::Attestation {
+                committee_index,
+                attester_index,
+            },
+            signed_vote_root: None,
+        };
+        let ptc = |data: &types::PayloadAttestationData, validator_index| Vote {
+            slot: data.slot.as_u64(),
+            beacon_block_root: data.beacon_block_root.0,
+            fields: Fields::Ptc {
+                validator_index,
+                payload_present: data.payload_present,
+                blob_data_available: data.blob_data_available,
+            },
+            signed_vote_root: None,
+        };
+        let vote = match self {
+            Self::Attestation(message) => attestation(
+                &message.1.data,
+                message.1.committee_index,
+                message.1.attester_index,
+            ),
+            Self::AttestationIzar(message) => attestation(
+                &message.1.data,
+                message.1.committee_index,
+                message.1.attester_index,
+            ),
+            Self::PayloadAttestation(message) => ptc(&message.data, message.validator_index),
+            Self::PayloadAttestationIzar(message) => ptc(&message.data, message.validator_index),
+            _ => return None,
+        };
+        profiles
+            .includes(vote.fields.profile(), vote.slot)
+            .then_some(vote)
+    }
+
+    pub fn signed_vote_root(&self) -> Option<[u8; 32]> {
+        use tree_hash::TreeHash;
+        let root = match self {
+            Self::Attestation(message) => message.1.tree_hash_root(),
+            Self::AttestationIzar(message) => message.1.tree_hash_root(),
+            Self::PayloadAttestation(message) => message.tree_hash_root(),
+            Self::PayloadAttestationIzar(message) => message.tree_hash_root(),
+            _ => return None,
+        };
+        Some(root.0)
+    }
+
     /// Returns the topics that each pubsub message will be sent across, given a supported
     /// gossipsub encoding.
     ///
@@ -255,9 +311,19 @@ impl<E: EthSpec> PubsubMessage<E> {
         data: &[u8],
         fork_context: &ForkContext,
     ) -> Result<Self, String> {
+        Self::decode_observed(topic, data, fork_context, |_| {})
+    }
+
+    pub(crate) fn decode_observed(
+        topic: &TopicHash,
+        data: &[u8],
+        fork_context: &ForkContext,
+        observe: impl FnOnce(&GossipTopic),
+    ) -> Result<Self, String> {
         match GossipTopic::decode(topic.as_str()) {
             Err(_) => Err(format!("Unknown gossipsub topic: {:?}", topic)),
             Ok(gossip_topic) => {
+                observe(&gossip_topic);
                 // All topics are currently expected to be compressed and decompressed with snappy.
                 // This is done in the `SnappyTransform` struct.
                 // Therefore compression has already been handled for us by the time we are

@@ -124,14 +124,14 @@ impl PublishableAttestation for SingleAttestationIzar {
             .verify_single_attestation_izar_for_gossip(self, None)
             .map_err(Error::Validation)?;
 
-        network_tx
-            .send(NetworkMessage::Publish {
-                messages: vec![PubsubMessage::AttestationIzar(Box::new((
-                    verified_attestation.subnet_id(),
-                    self.clone(),
-                )))],
-            })
-            .map_err(|_| Error::Publication)?;
+        crate::utils::publish_pubsub_message(
+            network_tx,
+            PubsubMessage::AttestationIzar(Box::new((
+                verified_attestation.subnet_id(),
+                self.clone(),
+            ))),
+        )
+        .map_err(|_| Error::Publication)?;
 
         // Notify the validator monitor.
         chain
@@ -166,14 +166,14 @@ fn verify_and_publish_attestation<T: BeaconChainTypes>(
         .verify_unaggregated_attestation_for_gossip(attestation, None)
         .map_err(Error::Validation)?;
 
-    network_tx
-        .send(NetworkMessage::Publish {
-            messages: vec![PubsubMessage::Attestation(Box::new((
-                verified_attestation.subnet_id(),
-                attestation.clone(),
-            )))],
-        })
-        .map_err(|_| Error::Publication)?;
+    crate::utils::publish_pubsub_message(
+        network_tx,
+        PubsubMessage::Attestation(Box::new((
+            verified_attestation.subnet_id(),
+            attestation.clone(),
+        ))),
+    )
+    .map_err(|_| Error::Publication)?;
 
     // Notify the validator monitor.
     chain

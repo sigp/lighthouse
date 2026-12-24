@@ -1693,13 +1693,6 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ///
     /// Raises a log if there are errors.
     #[allow(clippy::too_many_arguments)]
-    #[instrument(
-        name = "lh_process_gossip_block",
-        parent = None,
-        level = "debug",
-        skip_all,
-        fields(block_root = tracing::field::Empty),
-    )]
     pub async fn process_gossip_block(
         self: Arc<Self>,
         message_id: MessageId,
@@ -1710,6 +1703,40 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         invalid_block_storage: InvalidBlockStorage,
         seen_duration: Duration,
     ) {
+        self.process_gossip_block_observed(
+            message_id,
+            peer_id,
+            peer_client,
+            block,
+            duplicate_cache,
+            invalid_block_storage,
+            seen_duration,
+            None,
+        )
+        .await
+    }
+
+    /// `process_gossip_block`, optionally carrying the `cl` telemetry attempt of this delivery.
+    /// The attempt is observation only and never changes how the block is processed.
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(
+        name = "lh_process_gossip_block",
+        parent = None,
+        level = "debug",
+        skip_all,
+        fields(block_root = tracing::field::Empty),
+    )]
+    pub(crate) async fn process_gossip_block_observed(
+        self: Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        peer_client: Client,
+        block: Arc<SignedBeaconBlock<T::EthSpec>>,
+        duplicate_cache: DuplicateCache,
+        invalid_block_storage: InvalidBlockStorage,
+        seen_duration: Duration,
+        cl_attempt: Option<eth_telemetry::cl::Attempt>,
+    ) {
         if let Some(gossip_verified_block) = self
             .process_gossip_unverified_block(
                 message_id,
@@ -1717,6 +1744,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 peer_client,
                 block.clone(),
                 seen_duration,
+                cl_attempt,
             )
             .await
         {
@@ -1753,16 +1781,33 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_client: Client,
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         seen_duration: Duration,
+        cl_attempt: Option<eth_telemetry::cl::Attempt>,
     ) -> Option<GossipVerifiedBlock<T>> {
         let block_delay =
             get_block_delay_ms(seen_duration, block.message(), &self.chain.slot_clock);
         // Log metrics to track delay from other nodes on the network.
 
+        if let Some(attempt) = &cl_attempt {
+            attempt.validation_started();
+        }
         let verification_result = self
             .chain
             .clone()
-            .verify_block_for_gossip(block.clone())
+            .verify_block_for_gossip_observed(
+                block.clone(),
+                cl_attempt
+                    .as_ref()
+                    .and_then(eth_telemetry::cl::Attempt::reference),
+            )
             .await;
+        // `cl` telemetry: the typed verifier result fixes the gossip disposition applied below.
+        if let Some(attempt) = cl_attempt {
+            let (error, block_root) = match &verification_result {
+                Ok(verified_block) => (None, Some(verified_block.block_root)),
+                Err(error) => (Some(error.error.as_ref()), error.block_root),
+            };
+            super::cl_telemetry::block_verified(&attempt, error, block_root);
+        }
 
         let block_root = match &verification_result {
             Ok(verified_block) => {
@@ -2025,6 +2070,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 metrics::inc_counter(&metrics::BEACON_PROCESSOR_GOSSIP_BLOCK_REQUEUED_TOTAL);
 
                 let inner_self = self.clone();
+                let mut verified_block = verified_block;
+                verified_block.defer_orbit_verification();
                 let process_fn = Box::pin(async move {
                     let invalid_block_storage = inner_self.invalid_block_storage.clone();
                     inner_self

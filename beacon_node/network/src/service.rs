@@ -22,7 +22,7 @@ use lighthouse_network::rpc::RequestType;
 use lighthouse_network::rpc::StatusMessage;
 use lighthouse_network::rpc::methods;
 use lighthouse_network::rpc::methods::RpcResponse;
-use lighthouse_network::service::Network;
+use lighthouse_network::service::{Network, ObservedPublication};
 use lighthouse_network::types::{GossipKind, PubsubPartialMessage};
 use lighthouse_network::{
     Context, PeerAction, PubsubMessage, ReportSource, Response, Subnet,
@@ -64,6 +64,73 @@ const UNSUBSCRIBE_DELAY_EPOCHS: u64 = 2;
 /// able to run tens of thousands of validators on one BN.
 const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 
+/// Capture the `cl` telemetry application handoff of an API-submitted block before the network
+/// channel send, without touching payload bytes. Returns `message` unchanged unless the `cl`
+/// telemetry-event profile is enabled and the message publishes a beacon block.
+pub fn observe_api_publication<E: EthSpec>(
+    message: NetworkMessage<E>,
+    block_root: Option<Hash256>,
+) -> NetworkMessage<E> {
+    use lighthouse_network::service::cl_telemetry::block_object;
+    let cl_enabled = eth_telemetry::cl_global().is_some();
+    let votes = eth_telemetry::cl_votes::recorder();
+    if !cl_enabled && votes.is_none() {
+        return message;
+    }
+    let profiles = eth_telemetry::cl_votes::profiles();
+    match message {
+        NetworkMessage::Publish { messages }
+            if messages.iter().any(|message| {
+                (cl_enabled && matches!(message, PubsubMessage::BeaconBlock(_)))
+                    || (votes.is_some() && message.vote_metadata(profiles).is_some())
+            }) =>
+        {
+            NetworkMessage::PublishObserved {
+                messages: messages
+                    .into_iter()
+                    .map(|message| {
+                        let publication = cl_enabled
+                            .then(|| block_object(&message))
+                            .flatten()
+                            .and_then(|mut object| {
+                                if let Some(block_root) = block_root {
+                                    object["beacon_block_root"] = format!("{block_root:#x}").into();
+                                }
+                                eth_telemetry::cl::publication(
+                                    eth_telemetry::cl::Kind::Block,
+                                    object,
+                                    eth_telemetry::cl::PublicationSource::Api,
+                                )
+                            });
+                        let vote = votes.and_then(|recorder| {
+                            let metadata = message.vote_metadata(profiles)?;
+                            eth_telemetry::cl_votes::publication(recorder, metadata, || {
+                                message.signed_vote_root()
+                            })
+                        });
+                        ObservedPublication {
+                            message,
+                            cl: publication,
+                            vote,
+                        }
+                    })
+                    .collect(),
+            }
+        }
+        other => other,
+    }
+}
+
+pub fn refuse_vote_publications<E: EthSpec>(message: &mut NetworkMessage<E>) {
+    if let NetworkMessage::PublishObserved { messages } = message {
+        for publication in messages {
+            if let Some(vote) = publication.vote.take() {
+                vote.refuse();
+            }
+        }
+    }
+}
+
 /// Types of messages that the network service can receive.
 #[derive(Debug, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -92,6 +159,11 @@ pub enum NetworkMessage<E: EthSpec> {
     },
     /// Publish a list of messages to the gossipsub protocol.
     Publish { messages: Vec<PubsubMessage<E>> },
+    /// As `Publish`, with `cl` telemetry publications captured before this channel. Dropping an
+    /// unsent message closes its publication as locally cancelled.
+    PublishObserved {
+        messages: Vec<ObservedPublication<E>>,
+    },
     /// Publish partial data column sidecars via the partial gossipsub protocol.
     PublishPartialColumns {
         messages: Vec<PubsubPartialMessage<E>>,
@@ -670,6 +742,21 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             } => {
                 self.libp2p
                     .report_partial_message_validation_failure(propagation_source, gossip_topic);
+            }
+            NetworkMessage::PublishObserved { messages } => {
+                let mut topic_kinds = Vec::new();
+                for publication in &messages {
+                    let kind = publication.message.kind();
+                    if !topic_kinds.contains(&kind) {
+                        topic_kinds.push(kind);
+                    }
+                }
+                debug!(
+                    count = messages.len(),
+                    topics = ?topic_kinds,
+                    "Sending pubsub messages"
+                );
+                self.libp2p.publish_observed(messages);
             }
             NetworkMessage::Publish { messages } => {
                 let mut topic_kinds = Vec::new();

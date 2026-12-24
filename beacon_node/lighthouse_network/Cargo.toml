@@ -20,6 +20,7 @@ discv5 = { workspace = true }
 either = { workspace = true }
 enr = { workspace = true }
 eth2 = { workspace = true, features = ["lighthouse"] }
+eth_telemetry = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 fixed_bytes = { workspace = true }
@@ -52,6 +53,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+tree_hash = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
 unsigned-varint = { version = "0.8", features = ["codec"] }
@@ -60,6 +62,7 @@ unsigned-varint = { version = "0.8", features = ["codec"] }
 async-channel = { workspace = true }
 logging = { workspace = true }
 proptest = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [[test]]

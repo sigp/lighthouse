@@ -3976,3 +3976,85 @@ async fn test_blocks_by_head_unknown_root() {
         other => panic!("expected SendErrorResponse, got {:?}", other),
     }
 }
+/// The opt-in `cl` telemetry hooks observe a real gossip block through beacon-processor
+/// admission, gossip verification and import, and leave its processing unchanged.
+///
+/// The recorder is process-wide; nextest runs each test in its own process. The exporter points
+/// at a closed port: export failure must never affect block processing.
+#[tokio::test]
+async fn cl_telemetry_observes_gossip_block_lifecycle() {
+    use eth_telemetry::cl;
+    let mut config = eth_telemetry::Config::new("http://127.0.0.1:1", "test-node", "test").unwrap();
+    config.cl_context_data = Some(cl::context(
+        &format!("{:#x}", Hash256::ZERO),
+        0,
+        Duration::from_secs(12),
+        "test",
+        "test-node",
+        true,
+        false,
+        "test-libp2p",
+    ));
+    let recorder = eth_telemetry::Recorder::start(config).unwrap();
+    assert!(eth_telemetry::install_global(recorder.clone()).is_ok());
+    let generated = |name: &str| {
+        recorder
+            .snapshot()
+            .families
+            .into_iter()
+            .find(|(family, _)| *family == name)
+            .unwrap()
+            .1
+            .generated
+    };
+
+    let mut rig = new_rig_disable_blobs_pre_fulu().await;
+    // The rig builds its chain through `BeaconChain::import_block` without any gossip receipt:
+    // the import stage covers every ingress path, so those blocks already produced results.
+    let imports_before = generated("eth.cl.object_stage");
+    assert_eq!(imports_before, SMALL_CHAIN);
+    assert_eq!(generated("eth.cl.object_received"), 0);
+    // Delivery and inline decode, as `lighthouse_network` performs them before this crate.
+    let id = lighthouse_network::service::cl_telemetry::gossip_id(&junk_message_id());
+    let attempt = cl::received(
+        cl::Kind::Block,
+        "/eth2/00000000/beacon_block/ssz_snappy",
+        &id,
+    )
+    .unwrap();
+    attempt.decode_started();
+    attempt.decode_finished();
+    cl::decoded(
+        &attempt,
+        &id,
+        cl::block_object(
+            rig.next_block.slot().as_u64(),
+            rig.next_block.message().proposer_index(),
+        ),
+    );
+    cl::handoff(attempt);
+    assert_eq!(generated("eth.cl.object_received"), 1);
+    assert_eq!(generated("eth.cl.object_processed"), 0);
+
+    rig.enqueue_gossip_block();
+    rig.assert_event_journal_completes(&[WorkType::GossipBlock])
+        .await;
+    // One attempt closed at the verifier's return: an accepted record is only generated with
+    // both validation boundaries and a decoded object, so this is the complete lifecycle.
+    assert_eq!(generated("eth.cl.object_processed"), 1);
+    // The attempt is closed: a later submission of the same ID finds nothing to adopt.
+    assert!(cl::submit(&id).is_none());
+
+    let num_data_columns = rig.next_data_columns.as_ref().map(|c| c.len()).unwrap_or(0);
+    for i in 0..num_data_columns {
+        rig.enqueue_gossip_data_columns(i);
+        rig.assert_event_journal_completes(&[WorkType::GossipDataColumnSidecar])
+            .await;
+    }
+    rig.wait_for_head_root(rig.next_block.canonical_root())
+        .await;
+    // Exactly one fresh import result for the one block imported from gossip.
+    assert_eq!(generated("eth.cl.object_stage"), imports_before + 1);
+    assert_eq!(generated("eth.cl.object_publication"), 0);
+    assert_eq!(generated("eth.cl.object_received"), 1);
+}
