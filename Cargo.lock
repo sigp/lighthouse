@@ -10781,6 +10781,8 @@ dependencies = [
  "eth2",
  "futures",
  "slashing_protection",
+ "slot_clock",
+ "tokio",
  "types",
 ]
 
