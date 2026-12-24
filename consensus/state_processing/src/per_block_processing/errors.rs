@@ -121,6 +121,11 @@ pub enum BlockProcessingError {
     },
     /// Parent was not full but non-empty execution requests were provided
     NonEmptyParentExecutionRequests,
+    /// Each Izar vote needs one signature per participant, even within the block budget.
+    IzarSignatureCountMismatch {
+        signatures: usize,
+        participants: usize,
+    },
     /// The block carries more attestation signatures, in its attestations and its attester
     /// slashings, than `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`.
     AttestationSignaturesLimitExceeded {

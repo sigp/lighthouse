@@ -82,7 +82,12 @@ use ssz::Encode;
 use ssz_derive::{Decode, Encode};
 use state_processing::per_block_processing::errors::IntoWithIndex;
 use state_processing::per_block_processing::{
-    process_operations::verify_operation_list_lengths, verify_execution_request_list_lengths,
+    izar::{
+        verify_execution_request_list_lengths_izar, verify_gossip_signature_lengths,
+        verify_signature_counts,
+    },
+    process_operations::verify_operation_list_lengths,
+    verify_execution_request_list_lengths,
 };
 use state_processing::{
     AllCaches, BlockProcessingError, BlockSignatureStrategy, ConsensusContext,
@@ -105,7 +110,7 @@ use types::{
     BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
     DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
     InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader, Slot,
-    data::DataColumnSidecarError,
+    XmssPublicKey, data::DataColumnSidecarError,
 };
 
 /// Maximum block slot number. Block with slots bigger than this constant will NOT be processed.
@@ -354,6 +359,25 @@ pub enum BlockError {
         data_column_slot: Slot,
     },
     EnvelopeError(Box<EnvelopeError>),
+}
+
+/// The XMSS public key of the validator at `validator_index`, as the head state has it.
+///
+/// Gossip verification checks the signatures of Izar messages against the head state, as the
+/// spec does. A validator that another branch created is not seen until that branch is the
+/// head.
+pub(crate) fn head_xmss_pubkey<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    validator_index: u64,
+) -> Result<XmssPublicKey, BlockError> {
+    let head = chain.canonical_head.cached_head();
+    let state = &head.snapshot.beacon_state;
+    if validator_index as usize >= state.validators().len() {
+        return Err(BlockError::UnknownValidator(validator_index));
+    }
+    state
+        .get_validator_xmss_pubkey(validator_index as usize)
+        .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))
 }
 
 /// Wraps the `BlockError` with the root of the block being computed to avoid
@@ -979,6 +1003,22 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .map_err(BlockError::PerBlockProcessingError)?;
         }
 
+        // [New in Izar] The same for the Izar lists, and the attestation signatures of the block,
+        // those of its attester slashings included, are within the limit. No SSZ type bounds
+        // their number, so it is checked before any signature is verified.
+        if let Ok(parent_execution_requests) =
+            block.message().body().parent_execution_requests_izar()
+        {
+            verify_operation_list_lengths(block.message().body())
+                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_execution_request_list_lengths_izar(parent_execution_requests)
+                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_signature_counts(block.message().body(), &chain.spec)
+                .map_err(BlockError::PerBlockProcessingError)?;
+            verify_gossip_signature_lengths(block.message().body())
+                .map_err(BlockError::PerBlockProcessingError)?;
+        }
+
         // Do not gossip a block from a finalized slot.
         check_block_against_finalized_slot(block.message(), block_root, chain)?;
 
@@ -1091,7 +1131,18 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let expected_proposer = proposer.index;
         let fork = proposer.fork;
 
-        let signature_is_valid = {
+        let signature_is_valid = if block.fork_name_unchecked().izar_enabled() {
+            // [Modified in Izar] The block carries the XMSS signature of its proposer, checked
+            // against the key of the proposer, as the head state has it.
+            let pubkey = head_xmss_pubkey(chain, block.message().proposer_index())?;
+            block.verify_signature_izar(
+                Some(block_root),
+                &pubkey,
+                &fork,
+                chain.genesis_validators_root,
+                &chain.spec,
+            )
+        } else {
             let pubkeys = chain.head_pubkeys();
             let pubkey = pubkeys
                 .get(block.message().proposer_index() as usize)
@@ -1261,16 +1312,33 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
             })
         } else {
             // Re-verify the proposer signature in isolation to attribute fault
-            let pubkey = pubkey_cache
-                .get_for_state(&state, block.message().proposer_index() as usize)
-                .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
-            if block.as_block().verify_signature(
-                Some(block_root),
-                &pubkey,
-                &state.fork(),
-                chain.genesis_validators_root,
-                &chain.spec,
-            ) {
+            let proposer_signature_is_valid =
+                if block.as_block().fork_name_unchecked().izar_enabled() {
+                    let pubkey = state
+                        .get_validator_xmss_pubkey(block.message().proposer_index() as usize)
+                        .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+                    block.as_block().verify_signature_izar(
+                        Some(block_root),
+                        &pubkey,
+                        &state.fork(),
+                        chain.genesis_validators_root,
+                        &chain.spec,
+                    )
+                } else {
+                    let pubkey = pubkey_cache
+                        .get_for_state(&state, block.message().proposer_index() as usize)
+                        .ok_or_else(|| {
+                            BlockError::UnknownValidator(block.message().proposer_index())
+                        })?;
+                    block.as_block().verify_signature(
+                        Some(block_root),
+                        &pubkey,
+                        &state.fork(),
+                        chain.genesis_validators_root,
+                        &chain.spec,
+                    )
+                };
+            if proposer_signature_is_valid {
                 // Proposer signature is valid, the invalid signature must be in the body
                 Err(BlockError::InvalidSignature(
                     InvalidSignature::BlockBodySignatures,

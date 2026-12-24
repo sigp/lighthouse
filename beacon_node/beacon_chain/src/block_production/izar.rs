@@ -621,5 +621,68 @@ mod tests {
             &spec,
         )
         .unwrap();
+
+        use crate::{
+            AvailabilityProcessingStatus, BlockError, InvalidSignature, NotifyExecutionLayer,
+            payload_envelope_verification::EnvelopeSource,
+        };
+        use types::BlockImportSource;
+
+        let mut forged = signed.clone();
+        let SignedBeaconBlock::Izar(block) = &mut forged else {
+            unreachable!()
+        };
+        block.signature = XmssSignature::empty();
+        let error = harness
+            .chain
+            .verify_block_for_gossip(Arc::new(forged))
+            .await
+            .expect_err("empty XMSS signature");
+        assert!(matches!(
+            *error.error,
+            BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
+        ));
+
+        let block = Arc::new(signed);
+        let root = block.canonical_root();
+        let verified = harness
+            .chain
+            .verify_block_for_gossip(block.clone())
+            .await
+            .unwrap();
+        harness
+            .chain
+            .process_block(
+                root,
+                verified,
+                NotifyExecutionLayer::Yes,
+                BlockImportSource::Gossip,
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        harness.process_gossip_columns(&block, None).await;
+        let verified = harness
+            .chain
+            .verify_envelope_for_gossip(Arc::new(signed_envelope), EnvelopeSource::Gossip)
+            .await
+            .unwrap();
+        let status = harness
+            .chain
+            .process_execution_payload_envelope(
+                root,
+                verified,
+                NotifyExecutionLayer::Yes,
+                BlockImportSource::Gossip,
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(status,AvailabilityProcessingStatus::Imported(_, r) if r==root));
+        harness.chain.recompute_head_at_current_slot().await;
+        assert_eq!(
+            harness.chain.canonical_head.cached_head().head_block_root(),
+            root
+        );
     }
 }

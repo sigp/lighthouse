@@ -119,6 +119,32 @@ pub fn verify_signature_counts<E: EthSpec, Payload: AbstractExecPayload<E>>(
     Ok(())
 }
 
+/// The block budgets count participants. Before looking up the gossip parent, also
+/// reject missing or surplus signatures in each list, even if the totals match.
+pub fn verify_gossip_signature_lengths<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<E, Payload>,
+) -> Result<(), BlockProcessingError> {
+    let check = |signatures: usize, participants: usize| {
+        if signatures == participants {
+            Ok(())
+        } else {
+            Err(BlockProcessingError::IzarSignatureCountMismatch {
+                signatures,
+                participants,
+            })
+        }
+    };
+    for vote in body.attestations_izar()? {
+        check(vote.signature.len(), vote.aggregation_bits.num_set_bits())?;
+    }
+    for slashing in body.attester_slashings_izar()? {
+        for vote in [&slashing.attestation_1, &slashing.attestation_2] {
+            check(vote.signature.len(), vote.attesting_indices.len())?;
+        }
+    }
+    Ok(())
+}
+
 /// The spec's `process_operations` of Izar.
 ///
 /// An Izar block has no deposits, voluntary exits, BLS to execution changes or payload
@@ -546,6 +572,70 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn gossip_checks_each_signature_list_independently() {
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let mut block = types::BeaconBlock::<E>::empty(&spec);
+        let types::BeaconBlock::Izar(msg) = &mut block else {
+            unreachable!()
+        };
+        let mut att = types::AttestationIzar::<E> {
+            aggregation_bits: ssz::ProgressiveBitList::with_capacity(2),
+            committee_bits: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        att.aggregation_bits.set(1, true).unwrap();
+        msg.body.attestations.push(att).unwrap();
+        let body = &mut msg.body;
+        let check = |body: &types::BeaconBlockBodyIzar<E>| {
+            verify_gossip_signature_lengths(BeaconBlockBodyRef::Izar(body))
+        };
+        assert!(matches!(
+            check(body),
+            Err(BlockProcessingError::IzarSignatureCountMismatch {
+                signatures: 0,
+                participants: 1
+            })
+        ));
+        body.attestations[0]
+            .signature
+            .push(XmssSignature::empty())
+            .unwrap();
+        check(body).unwrap();
+        body.attester_slashings
+            .push(types::AttesterSlashingIzar {
+                attestation_1: single_index(),
+                attestation_2: single_index(),
+            })
+            .unwrap();
+        body.attester_slashings[0]
+            .attestation_1
+            .signature
+            .push(XmssSignature::empty())
+            .unwrap();
+        assert!(check(body).is_err());
+        body.attester_slashings[0]
+            .attestation_2
+            .signature
+            .push(XmssSignature::empty())
+            .unwrap();
+        check(body).unwrap();
+        body.attester_slashings[0]
+            .attestation_1
+            .signature
+            .push(XmssSignature::empty())
+            .unwrap();
+        body.attester_slashings[0].attestation_2.signature = Default::default();
+        assert!(matches!(
+            check(body),
+            Err(BlockProcessingError::IzarSignatureCountMismatch {
+                signatures: 2,
+                participants: 1
+            })
+        ));
     }
 
     #[test]
