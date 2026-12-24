@@ -7142,6 +7142,7 @@ dependencies = [
  "rand 0.9.5",
  "rayon",
  "serde",
+ "ssz_types",
  "state_processing",
  "store",
  "superstruct",
