@@ -674,6 +674,24 @@ pub struct BlockHeaderAndSignature {
     pub signature: BlockSignatureBytes,
 }
 
+/// The body of `POST beacon/pool/attestations`: single attestations with BLS signatures before
+/// Izar, with XMSS signatures from Izar on. The two are told apart by the length of the signatures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SingleAttestations {
+    Bls(Vec<SingleAttestation>),
+    Izar(Vec<SingleAttestationIzar>),
+}
+
+/// The body of `POST beacon/pool/payload_attestations`: payload attestation messages with BLS
+/// signatures before Izar, with XMSS signatures from Izar on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PayloadAttestationMessages {
+    Bls(Vec<PayloadAttestationMessage>),
+    Izar(Vec<PayloadAttestationMessageIzar>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockHeaderData {
     pub root: Hash256,
@@ -3361,5 +3379,45 @@ mod izar_query_tests {
         assert!(format!("{encoded}00").parse::<RandaoRevealQuery>().is_err());
         let bls = RandaoRevealQuery::from(SignatureBytes::empty());
         assert_eq!(bls.to_string().parse::<RandaoRevealQuery>().unwrap(), bls);
+    }
+}
+
+#[cfg(test)]
+mod izar_pool_tests {
+    use super::*;
+
+    #[test]
+    fn single_vote_and_ptc_json_use_xmss_and_reject_mixed_signature_schemes() {
+        let single = SingleAttestations::Izar(vec![SingleAttestationIzar {
+            committee_index: 0,
+            attester_index: 1,
+            data: AttestationData::default(),
+            signature: XmssSignature::empty(),
+        }]);
+        let mut value = serde_json::to_value(&single).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SingleAttestations>(value.clone()).unwrap(),
+            single
+        );
+        let mut bls = value[0].clone();
+        bls["signature"] = serde_json::to_value(Signature::empty()).unwrap();
+        value.as_array_mut().unwrap().push(bls);
+        assert!(serde_json::from_value::<SingleAttestations>(value).is_err());
+
+        let votes = PayloadAttestationMessages::Izar(vec![PayloadAttestationMessageIzar {
+            validator_index: 2,
+            data: PayloadAttestationData {
+                slot: Slot::new(2),
+                beacon_block_root: Hash256::ZERO,
+                payload_present: true,
+                blob_data_available: true,
+            },
+            signature: XmssSignature::empty(),
+        }]);
+        let json = serde_json::to_string(&votes).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PayloadAttestationMessages>(&json).unwrap(),
+            votes
+        );
     }
 }

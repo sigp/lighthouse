@@ -1804,6 +1804,14 @@ impl<E: EthSpec> ValidatorMonitor<E> {
         )
     }
 
+    pub fn register_api_proposer_slashing_izar(&self, slashing: &types::ProposerSlashingIzar) {
+        self.register_contradictory_headers(
+            "api",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
     fn register_proposer_slashing(&self, src: &str, slashing: &ProposerSlashing) {
         self.register_contradictory_headers(
             src,

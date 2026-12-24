@@ -1805,6 +1805,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
                     get_light_client_bootstrap::<T>(chain, &block_root, accept_header)
                 })
             },
@@ -1824,6 +1825,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_optimistic_update()
@@ -1872,6 +1874,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
                     let update = chain
                         .light_client_server_cache
                         .get_latest_finality_update()
@@ -1922,6 +1925,7 @@ pub async fn serve<T: BeaconChainTypes>(
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
                     light_client_server_enabled?;
+                    utils::reject_if_removed_in_izar_now(&chain, "light client data")?;
                     get_light_client_updates::<T>(chain, query, accept_header)
                 })
             },
@@ -2010,6 +2014,7 @@ pub async fn serve<T: BeaconChainTypes>(
              block_id: BlockId,
              validators: Vec<ValidatorId>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
+                    utils::reject_if_removed_in_izar_now(&chain, "sync committee rewards")?;
                     let (rewards, execution_optimistic, finalized) =
                         sync_committee_rewards::compute_sync_committee_rewards(
                             chain, block_id, validators,

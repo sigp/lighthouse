@@ -1999,6 +1999,32 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    /// `POST v2/beacon/pool/attestations` with the attestations of the Izar fork, each with the XMSS
+    /// signature of its attester.
+    pub async fn post_beacon_pool_attestations_izar(
+        &self,
+        attestations: &[SingleAttestationIzar],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("attestations");
+
+        self.post_with_timeout_and_consensus_header(
+            path,
+            &attestations,
+            self.timeouts.attestation,
+            fork_name,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `GET v1/beacon/pool/attestations?slot,committee_index`
     pub async fn get_beacon_pool_attestations_v1<E: EthSpec>(
         &self,
@@ -2154,6 +2180,41 @@ impl BeaconNodeHttpClient {
         self.get(path).await
     }
 
+    /// `POST beacon/pool/proposer_slashings` with a proposer slashing of the Izar fork, whose
+    /// headers carry XMSS signatures.
+    pub async fn post_beacon_pool_proposer_slashings_izar(
+        &self,
+        slashing: &ProposerSlashingIzar,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("proposer_slashings");
+
+        self.post(path, slashing).await?;
+
+        Ok(())
+    }
+
+    /// `GET beacon/pool/proposer_slashings` of a node at the Izar fork, whose pool holds the
+    /// proposer slashings with XMSS signatures.
+    pub async fn get_beacon_pool_proposer_slashings_izar(
+        &self,
+    ) -> Result<GenericResponse<Vec<ProposerSlashingIzar>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("proposer_slashings");
+
+        self.get(path).await
+    }
+
     /// `POST beacon/pool/voluntary_exits`
     pub async fn post_beacon_pool_voluntary_exits(
         &self,
@@ -2229,6 +2290,50 @@ impl BeaconNodeHttpClient {
     pub async fn post_beacon_pool_payload_attestations_ssz(
         &self,
         messages: &[PayloadAttestationMessage],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        let ssz_body: Vec<u8> = messages.iter().flat_map(|m| m.as_ssz_bytes()).collect();
+
+        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` with the payload attestation messages of the Izar
+    /// fork, each with the XMSS signature of its validator.
+    pub async fn post_beacon_pool_payload_attestations_izar(
+        &self,
+        messages: &[PayloadAttestationMessageIzar],
+        fork_name: ForkName,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        self.post_generic_with_consensus_version(path, &messages, None, fork_name)
+            .await?;
+
+        Ok(())
+    }
+
+    /// `POST beacon/pool/payload_attestations` (SSZ) with the payload attestation messages of the
+    /// Izar fork.
+    pub async fn post_beacon_pool_payload_attestations_izar_ssz(
+        &self,
+        messages: &[PayloadAttestationMessageIzar],
         fork_name: ForkName,
     ) -> Result<(), Error> {
         let mut path = self.eth_path(V1)?;

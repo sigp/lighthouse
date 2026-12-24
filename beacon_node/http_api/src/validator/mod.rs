@@ -5,6 +5,7 @@ use crate::task_spawner::{Priority, TaskSpawner};
 use crate::utils::{
     AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter, NotWhileSyncingFilter,
     ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter, publish_network_message,
+    reject_if_removed_in_izar, reject_if_removed_in_izar_now,
 };
 use crate::version::{V1, V2, V3, add_ssz_content_type_header, unsupported_version_rejection};
 use crate::{StateId, attester_duties, proposer_duties, ptc_duties, sync_committees};
@@ -75,6 +76,11 @@ pub fn get_validator_sync_committee_contribution<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
+                    reject_if_removed_in_izar(
+                        &chain,
+                        sync_committee_data.slot,
+                        "sync committee contributions",
+                    )?;
                     chain
                         .get_aggregated_sync_committee_contribution(&sync_committee_data)
                         .map_err(|e| {
@@ -124,6 +130,11 @@ pub fn post_validator_duties_sync<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
+                    reject_if_removed_in_izar(
+                        &chain,
+                        epoch.start_slot(T::EthSpec::slots_per_epoch()),
+                        "sync committee duties",
+                    )?;
                     sync_committees::sync_committee_duties(epoch, &indices.0, &chain)
                 })
             },
@@ -228,6 +239,7 @@ pub fn get_validator_aggregate_attestation<T: BeaconChainTypes>(
              accept_header: Option<Accept>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
                     not_synced_filter?;
+                    reject_if_removed_in_izar(&chain, query.slot, "aggregate attestations")?;
                     crate::aggregate_attestation::get_aggregate_attestation(
                         query.slot,
                         &query.attestation_data_root,
@@ -665,6 +677,7 @@ pub fn post_validator_sync_committee_subscriptions<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
             | {
                 task_spawner.blocking_json_task(Priority::P0, move || {
+                    reject_if_removed_in_izar_now(&chain, "sync committee subnets")?;
                     for subscription in subscriptions {
                         chain
                             .validator_monitor
@@ -1222,6 +1235,7 @@ pub fn post_validator_contribution_and_proofs<T: BeaconChainTypes>(
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
+                    reject_if_removed_in_izar_now(&chain, "sync committee contributions")?;
                     sync_committees::process_signed_contribution_and_proofs(
                         contributions,
                         network_tx,
@@ -1267,6 +1281,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
+                    reject_if_removed_in_izar_now(&chain, "aggregate attestations")?;
                     let fork_name = match consensus_version {
                         Some(fork_name) => fork_name,
                         None => chain
