@@ -1078,3 +1078,98 @@ async fn keys_are_prepared_ahead() {
         Some(signer.vrf_root().unwrap())
     );
 }
+
+/// Use only isolated throwaway test material. Never use keys from a live network with this test.
+#[tokio::test]
+#[ignore = "requires an external synthetic Izar testnet and exclusively assigned throwaway keys"]
+async fn external_izar_signing_restart() {
+    use eth2_network_config::Eth2NetworkConfig;
+    use types::{MinimalEthSpec, xmss_deposit_pubkey};
+
+    let dir = std::path::PathBuf::from(std::env::var_os("IZAR_TESTNET_DIR").unwrap());
+    let package = std::path::PathBuf::from(std::env::var_os("IZAR_KEY_PACKAGE").unwrap());
+    let network = Eth2NetworkConfig::load(dir).unwrap();
+    let spec = network.chain_spec::<MinimalEthSpec>().unwrap();
+    let genesis = network
+        .genesis_state::<MinimalEthSpec>(None, Duration::ZERO)
+        .await
+        .unwrap()
+        .unwrap();
+    let slot = Slot::new(1);
+    let index = genesis.get_beacon_proposer_index(slot, &spec).unwrap();
+    let key = genesis.get_validator_xmss_pubkey(index).unwrap();
+    let validator = xmss_deposit_pubkey(&key);
+    let root = genesis.get_validator_vrf_root(index).unwrap();
+    let dir = tempdir().unwrap();
+    let database = dir.path().join("slashing.sqlite");
+    let runtime = TestRuntime::default();
+    for first_start in [true, false] {
+        let initialized = InitializedValidators::from_definitions(
+            ValidatorDefinitions::open_or_create(dir.path()).unwrap(),
+            dir.path().into(),
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .with_izar_package(&package, &genesis, &spec)
+        .unwrap();
+        assert_eq!(initialized.get_index(&validator), Some(index as u64));
+        let protection = if first_start {
+            let protection = SlashingDatabase::open_or_create(&database).unwrap();
+            protection
+                .register_validators(initialized.iter_voting_pubkeys())
+                .unwrap();
+            protection
+        } else {
+            SlashingDatabase::open(&database).unwrap()
+        };
+        let store = LighthouseValidatorStore::<_, MinimalEthSpec>::new(
+            initialized,
+            protection,
+            genesis.genesis_validators_root(),
+            Arc::new(spec.clone()),
+            None,
+            slot_clock_at(slot.as_u64()),
+            &Config::default(),
+            runtime.task_executor.clone(),
+        );
+        let counters = store
+            .start_izar_leaf_counters(first_start.then_some(FIRST_LEAF))
+            .unwrap();
+        assert_eq!(counters.not_started, 0);
+        assert!(counters.started > 0);
+        let reveal = store.randao_vrf_proof(validator, slot).await.unwrap();
+        assert!(is_valid_vrf_proof(&reveal, slot, root));
+        let mut block = BlindedBeaconBlock::<MinimalEthSpec>::empty(&spec);
+        *block.slot_mut() = slot;
+        *block.proposer_index_mut() = index as u64;
+        let BlindedBeaconBlock::Izar(izar) = &mut block else {
+            panic!("expected Izar block");
+        };
+        izar.body.randao_reveal = reveal;
+        let signed = store
+            .sign_block(validator, UnsignedBlock::Blinded(block), slot, None)
+            .await
+            .unwrap();
+        let SignedBlock::Blinded(signed) = signed else {
+            panic!("expected blinded block");
+        };
+        assert_eq!(signed.signature_izar().unwrap().leaf_index(), FIRST_LEAF);
+        if !first_start {
+            let mut envelope = ExecutionPayloadEnvelopeIzar::<MinimalEthSpec>::empty();
+            envelope.payload.slot_number = slot;
+            envelope.beacon_block_root = signed.canonical_root();
+            let signed = store
+                .sign_execution_payload_envelope(
+                    validator,
+                    ExecutionPayloadEnvelope::Izar(envelope),
+                )
+                .await
+                .unwrap();
+            let SignedExecutionPayloadEnvelope::Izar(signed) = signed else {
+                panic!("expected Izar envelope");
+            };
+            assert_eq!(signed.signature.leaf_index(), FIRST_LEAF + 1);
+        }
+    }
+}

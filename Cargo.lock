@@ -6148,6 +6148,7 @@ dependencies = [
  "either",
  "environment",
  "eth2",
+ "eth2_network_config",
  "futures",
  "initialized_validators",
  "logging",
