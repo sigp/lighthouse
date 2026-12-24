@@ -763,16 +763,31 @@ impl<T: BeaconChainTypes> NetworkService<T> {
 
                 // If we are to subscribe to all subnets we do it here
                 if self.network_globals.config.subscribe_all_subnets {
-                    for subnet_id in 0..<<T as BeaconChainTypes>::EthSpec as EthSpec>::SubnetBitfieldLength::to_u64() {
+                    // [Modified in Izar] There is one attestation subnet from Izar on: `attnets`
+                    // keeps its length, and a node sets bit 0 only.
+                    let current_fork_name = self.fork_context.current_fork_name();
+                    let attestation_subnet_count = if current_fork_name.izar_enabled() {
+                        self.fork_context
+                            .spec
+                            .attestation_subnet_count_at_fork(current_fork_name)
+                    } else {
+                        <<T as BeaconChainTypes>::EthSpec as EthSpec>::SubnetBitfieldLength::to_u64(
+                        )
+                    };
+                    for subnet_id in 0..attestation_subnet_count {
                         let subnet = Subnet::Attestation(SubnetId::new(subnet_id));
                         // Update the ENR bitfield
                         self.libp2p.update_enr_subnet(subnet, true);
                     }
-                    let subnet_max = <<T as BeaconChainTypes>::EthSpec as EthSpec>::SyncCommitteeSubnetCount::to_u64();
-                    for subnet_id in 0..subnet_max {
-                        let subnet = Subnet::SyncCommittee(SyncSubnetId::new(subnet_id));
-                        // Update the ENR bitfield
-                        self.libp2p.update_enr_subnet(subnet, true);
+                    // [Modified in Izar] Sync committees are removed: a node sets no bit of
+                    // `syncnets` in its ENR and `MetaData`.
+                    if !self.fork_context.current_fork_name().izar_enabled() {
+                        let subnet_max = <<T as BeaconChainTypes>::EthSpec as EthSpec>::SyncCommitteeSubnetCount::to_u64();
+                        for subnet_id in 0..subnet_max {
+                            let subnet = Subnet::SyncCommittee(SyncSubnetId::new(subnet_id));
+                            // Update the ENR bitfield
+                            self.libp2p.update_enr_subnet(subnet, true);
+                        }
                     }
                 }
 

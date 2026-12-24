@@ -17,8 +17,8 @@ use store::{HotColdDB, MemoryStore};
 use task_executor::test_utils::TestRuntime;
 use tracing_subscriber::EnvFilter;
 use types::{
-    CommitteeIndex, Epoch, EthSpec, Hash256, Slot, Spec, SubnetId, SyncCommitteeSubscription,
-    SyncSubnetId, ValidatorSubscription,
+    ChainSpec, CommitteeIndex, Epoch, EthSpec, ForkName, Hash256, Slot, Spec, SubnetId,
+    SyncCommitteeSubscription, SyncSubnetId, ValidatorSubscription,
 };
 
 const SLOT_DURATION_MILLIS: u64 = 400;
@@ -34,7 +34,11 @@ pub struct TestBeaconChain {
 
 impl TestBeaconChain {
     pub fn new_with_system_clock() -> Self {
-        let spec = Arc::new(Spec::default_spec());
+        Self::new_with_spec(Spec::default_spec(), Slot::new(0))
+    }
+
+    pub fn new_with_spec(spec: ChainSpec, start: Slot) -> Self {
+        let spec = Arc::new(spec);
 
         get_tracing_subscriber(TEST_LOG_LEVEL);
 
@@ -66,7 +70,8 @@ impl TestBeaconChain {
                 .expect("should build state using recent genesis")
                 .slot_clock(SystemTimeSlotClock::new(
                     Slot::new(0),
-                    Duration::from_secs(recent_genesis_time()),
+                    Duration::from_secs(recent_genesis_time())
+                        - Duration::from_millis(start.as_u64() * SLOT_DURATION_MILLIS),
                     Duration::from_millis(SLOT_DURATION_MILLIS),
                 ))
                 .ordered_custody_column_indices(generate_data_column_indices_rand_order::<Spec>())
@@ -98,6 +103,15 @@ fn get_tracing_subscriber(log_level: Option<&str>) {
 }
 
 static CHAIN: LazyLock<TestBeaconChain> = LazyLock::new(TestBeaconChain::new_with_system_clock);
+
+/// Only advance the networking clock. The genesis harness does not perform a live migration.
+static IZAR_CHAIN: LazyLock<TestBeaconChain> = LazyLock::new(|| {
+    let mut spec = ForkName::Fulu.make_genesis_spec(Spec::default_spec());
+    spec.gloas_fork_epoch = Some(Epoch::new(1));
+    spec.heze_fork_epoch = Some(Epoch::new(2));
+    spec.izar_fork_epoch = Some(Epoch::new(3));
+    TestBeaconChain::new_with_spec(spec, Epoch::new(3).start_slot(Spec::slots_per_epoch()))
+});
 
 fn get_subnet_service() -> SubnetService<TestBeaconChainType> {
     let config = NetworkConfig::default();
@@ -185,6 +199,54 @@ mod test {
                 )
             })
             .collect()
+    }
+
+    /// From Izar on every node is subscribed to the one attestation subnet, with or without
+    /// attached validators, and subscribes to no sync committee subnet.
+    #[tokio::test]
+    async fn izar_node_subscribes_to_the_one_attestation_subnet() {
+        let the_subnet = Subnet::Attestation(SubnetId::new(0));
+        for subscribe_all_subnets in [false, true] {
+            let mut config = NetworkConfig::default();
+            config.subscribe_all_subnets = subscribe_all_subnets;
+            let mut subnet_service =
+                SubnetService::new(IZAR_CHAIN.chain.clone(), enr::NodeId::random(), &config);
+
+            // Before any validator subscribes, the node is on the one subnet.
+            let _events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+            assert_eq!(
+                subnet_service.permanent_subscriptions().collect::<Vec<_>>(),
+                [&the_subnet]
+            );
+
+            let current_slot = subnet_service
+                .beacon_chain
+                .slot_clock
+                .now()
+                .expect("Could not get current slot");
+            subnet_service.validator_subscriptions(
+                [
+                    // Not an aggregator: there are none.
+                    get_subscription(0, current_slot + 1, 1, false),
+                    get_subscription(1, current_slot + 2, 1, true),
+                    Subscription::SyncCommittee(SyncCommitteeSubscription {
+                        validator_index: 0,
+                        sync_committee_indices: vec![0],
+                        until_epoch: Epoch::new(10),
+                    }),
+                ]
+                .into_iter(),
+            );
+
+            // The subscriptions of the validators change nothing.
+            let events = get_events_until_num_slots(&mut subnet_service, None, 1).await;
+            assert!(events.is_empty(), "unexpected events: {events:?}");
+            assert_eq!(
+                subnet_service.permanent_subscriptions().collect::<Vec<_>>(),
+                [&the_subnet]
+            );
+            assert!(subnet_service.is_subscribed_permanent(&the_subnet));
+        }
     }
 
     #[tokio::test]

@@ -213,6 +213,7 @@ impl<E: EthSpec> Network<E> {
             &ctx.enr_fork_id,
             advertised_cgc,
             next_fork_digest,
+            ctx.fork_context.current_fork_name(),
             &ctx.chain_spec,
         )?;
 
@@ -1271,11 +1272,12 @@ impl<E: EthSpec> Network<E> {
             .attestation_bitfield::<E>()
             .expect("Local discovery must have attestation bitfield");
 
+        // [Modified in Izar] The ENR has no `syncnets` field from Izar on: no bit is set.
         let local_syncnets = self
             .discovery_mut()
             .local_enr()
             .sync_committee_bitfield::<E>()
-            .expect("Local discovery must have sync committee bitfield");
+            .unwrap_or_default();
 
         // write lock scope
         let mut meta_data_w = self.network_globals.local_metadata.write();
@@ -1317,7 +1319,10 @@ impl<E: EthSpec> Network<E> {
 
     /// Sends a METADATA request to a peer.
     fn send_meta_data_request(&mut self, peer_id: PeerId) {
-        let event = if self.fork_context.spec.is_peer_das_scheduled() {
+        let event = if self.fork_context.current_fork_name().izar_enabled() {
+            // [New in Izar] The `MetaData` has no `syncnets` field
+            RequestType::MetaData(MetadataRequest::new_v4())
+        } else if self.fork_context.spec.is_peer_das_scheduled() {
             // Nodes with higher custody will probably start advertising it
             // before peerdas is activated
             RequestType::MetaData(MetadataRequest::new_v3())

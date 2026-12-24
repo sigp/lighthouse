@@ -46,6 +46,7 @@ pub fn run<E: EthSpec>(matches: &ArgMatches, spec: &ChainSpec) -> Result<(), Str
         &enr_fork_id,
         spec.custody_requirement,
         genesis_fork_digest,
+        spec.fork_name_at_epoch(Epoch::new(0)),
         spec,
     )
     .map_err(|e| format!("Unable to create ENR: {:?}", e))?;

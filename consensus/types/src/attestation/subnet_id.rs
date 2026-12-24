@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     attestation::{AttestationRef, CommitteeIndex, SingleAttestation},
     core::{ChainSpec, EthSpec, Slot},
+    fork::ForkName,
 };
 
 const MAX_SUBNET_ID: usize = 64;
@@ -83,6 +84,9 @@ impl SubnetId {
     /// Compute the subnet for an attestation with `attestation.data.slot == slot` and
     /// `attestation.data.index == committee_index` where each slot in the attestation epoch
     /// contains `committee_count_at_slot` committees.
+    ///
+    /// [Modified in Izar] The subnets are those of the fork at `slot`: from Izar on there is one,
+    /// which every attestation goes to.
     pub fn compute_subnet<E: EthSpec>(
         slot: Slot,
         committee_index: CommitteeIndex,
@@ -94,34 +98,42 @@ impl SubnetId {
         let committees_since_epoch_start =
             committee_count_at_slot.safe_mul(slots_since_epoch_start)?;
 
+        let attestation_subnet_count =
+            spec.attestation_subnet_count_at_fork(spec.fork_name_at_slot::<E>(slot));
+
         Ok(committees_since_epoch_start
             .safe_add(committee_index)?
-            .safe_rem(spec.attestation_subnet_count)?
+            .safe_rem(attestation_subnet_count)?
             .into())
     }
 
-    /// Computes the set of subnets the node should be subscribed to. We subscribe to these subnets
-    /// for the duration of the node's runtime.
+    /// Computes the set of subnets the node should be subscribed to at `fork_name`. We subscribe
+    /// to these subnets for the duration of the node's runtime.
+    ///
+    /// [Modified in Izar] From Izar on there is one attestation subnet, which every node subscribes
+    /// to.
     #[allow(clippy::arithmetic_side_effects)]
     pub fn compute_attestation_subnets(
         raw_node_id: [u8; 32],
+        fork_name: ForkName,
         spec: &ChainSpec,
-    ) -> impl Iterator<Item = SubnetId> {
+    ) -> impl Iterator<Item = SubnetId> + use<> {
         // The bits of the node-id we are using to define the subnets.
-        let prefix_bits = spec.attestation_subnet_prefix_bits as u32;
+        let prefix_bits = spec.attestation_subnet_prefix_bits_at_fork(fork_name) as u32;
 
         let node_id = U256::from_be_slice(&raw_node_id);
         // calculate the prefixes used to compute the subnet and shuffling
-        let node_id_prefix = (node_id >> (NODE_ID_BITS - prefix_bits))
-            .as_le_slice()
-            .get_u64_le();
+        let node_id_prefix = if prefix_bits == 0 {
+            0
+        } else {
+            (node_id >> (NODE_ID_BITS - prefix_bits))
+                .as_le_slice()
+                .get_u64_le()
+        };
 
-        // Get the constants we need to avoid holding a reference to the spec
-        let &ChainSpec {
-            subnets_per_node,
-            attestation_subnet_count,
-            ..
-        } = spec;
+        let subnets_per_node = spec.subnets_per_node_at_fork(fork_name);
+        // At least one subnet, so that the remainder is defined.
+        let attestation_subnet_count = spec.attestation_subnet_count_at_fork(fork_name).max(1);
 
         (0..subnets_per_node)
             .map(move |idx| SubnetId::new((node_id_prefix + idx as u64) % attestation_subnet_count))
@@ -205,12 +217,39 @@ mod tests {
                 node_ids[x], expected_subnets[x]
             );
 
-            let computed_subnets = SubnetId::compute_attestation_subnets(node_ids[x], &spec);
+            let computed_subnets =
+                SubnetId::compute_attestation_subnets(node_ids[x], ForkName::Gloas, &spec);
 
             assert_eq!(
                 expected_subnets[x],
                 computed_subnets.map(SubnetId::into).collect::<Vec<u64>>()
             );
+
+            // [Modified in Izar] Every node subscribes to the one attestation subnet.
+            let izar_subnets =
+                SubnetId::compute_attestation_subnets(node_ids[x], ForkName::Izar, &spec);
+            assert_eq!(izar_subnets.map(SubnetId::into).collect::<Vec<u64>>(), [0]);
         }
+    }
+
+    /// [Modified in Izar] From Izar on every attestation goes to subnet 0.
+    #[test]
+    fn compute_subnet_by_fork() {
+        type E = MainnetEthSpec;
+        let slot = Slot::new(5);
+        let committee_index = 3;
+        let committee_count_at_slot = 4;
+
+        let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+        assert_eq!(
+            SubnetId::compute_subnet::<E>(slot, committee_index, committee_count_at_slot, &spec),
+            Ok(SubnetId::new(23))
+        );
+
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        assert_eq!(
+            SubnetId::compute_subnet::<E>(slot, committee_index, committee_count_at_slot, &spec),
+            Ok(SubnetId::new(0))
+        );
     }
 }
