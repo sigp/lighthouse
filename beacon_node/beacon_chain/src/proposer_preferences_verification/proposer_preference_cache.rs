@@ -85,7 +85,22 @@ impl GossipVerifiedProposerPreferenceCache {
             .insert((dependent_root, validator_index));
     }
 
-    pub(crate) fn get_izar(
+    pub fn get_filtered_izar(
+        &self,
+        slot: Option<Slot>,
+        dependent_root: Option<Hash256>,
+    ) -> Vec<types::SignedProposerPreferencesIzar> {
+        self.izar
+            .read()
+            .iter()
+            .filter(|((s, r), _)| {
+                slot.is_none_or(|slot| slot == *s) && dependent_root.is_none_or(|root| root == *r)
+            })
+            .map(|(_, item)| item.as_ref().clone())
+            .collect()
+    }
+
+    pub fn get_izar(
         &self,
         slot: Slot,
         root: Hash256,

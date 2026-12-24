@@ -1502,34 +1502,25 @@ pub async fn serve<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              accept_header: Option<api_types::Accept>| {
                 task_spawner.blocking_response_task(Priority::P1, move || {
-                    let preferences = chain
-                        .gossip_verified_proposer_preferences_cache
-                        .get_filtered_preferences(query.slot, query.dependent_root);
-
-                    // The Beacon API currently defines this response as Gloas, including
-                    // when preferences for an upcoming Gloas slot are read before the fork.
-                    let fork_name = ForkName::Gloas;
-
-                    match accept_header {
-                        Some(api_types::Accept::Ssz) => Builder::new()
-                            .status(200)
-                            .body(preferences.as_ssz_bytes())
-                            .map(add_ssz_content_type_header)
-                            .map_err(|e| {
-                                warp_utils::reject::custom_server_error(format!(
-                                    "failed to create response: {}",
-                                    e
-                                ))
-                            }),
-                        _ => {
-                            let res = beacon_response(
-                                ResponseIncludesVersion::Yes(fork_name),
-                                &preferences,
-                            );
-                            Ok(warp::reply::json(&res).into_response())
-                        }
+                    let slot = query.slot.or_else(|| chain.slot().ok()).unwrap_or_default();
+                    let cache = &chain.gossip_verified_proposer_preferences_cache;
+                    if chain
+                        .spec
+                        .fork_name_at_slot::<T::EthSpec>(slot)
+                        .izar_enabled()
+                    {
+                        preferences_response(
+                            cache.get_filtered_izar(query.slot, query.dependent_root),
+                            accept_header,
+                            ForkName::Izar,
+                        )
+                    } else {
+                        preferences_response(
+                            cache.get_filtered_preferences(query.slot, query.dependent_root),
+                            accept_header,
+                            ForkName::Gloas,
+                        )
                     }
-                    .map(|resp| add_consensus_version_header(resp, fork_name))
                 })
             },
         );
@@ -3689,4 +3680,50 @@ pub async fn serve<T: BeaconChainTypes>(
     };
 
     Ok((address, server_future))
+}
+
+fn preferences_response<P: ssz::Encode + serde::Serialize>(
+    preferences: Vec<P>,
+    accept_header: Option<api_types::Accept>,
+    fork_name: ForkName,
+) -> Result<warp::reply::Response, warp::Rejection> {
+    match accept_header {
+        Some(api_types::Accept::Ssz) => Builder::new()
+            .status(200)
+            .body(preferences.as_ssz_bytes())
+            .map(add_ssz_content_type_header)
+            .map_err(|e| {
+                warp_utils::reject::custom_server_error(format!("failed to create response: {}", e))
+            }),
+        _ => {
+            let res = beacon_response(ResponseIncludesVersion::Yes(fork_name), &preferences);
+            Ok(warp::reply::json(&res).into_response())
+        }
+    }
+    .map(|resp| add_consensus_version_header(resp, fork_name))
+}
+
+#[cfg(test)]
+mod izar_header_tests {
+    use super::*;
+
+    #[test]
+    fn preferences_use_matching_version_for_json_and_ssz() {
+        for accept in [None, Some(api_types::Accept::Ssz)] {
+            let response = preferences_response(
+                Vec::<types::SignedProposerPreferencesIzar>::new(),
+                accept,
+                ForkName::Izar,
+            )
+            .unwrap();
+            assert_eq!(response.headers()[CONSENSUS_VERSION_HEADER], "izar");
+            let response = preferences_response(
+                Vec::<types::SignedProposerPreferences>::new(),
+                accept,
+                ForkName::Gloas,
+            )
+            .unwrap();
+            assert_eq!(response.headers()[CONSENSUS_VERSION_HEADER], "gloas");
+        }
+    }
 }

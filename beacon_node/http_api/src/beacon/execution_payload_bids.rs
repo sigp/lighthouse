@@ -41,6 +41,18 @@ pub(crate) fn post_beacon_execution_payload_bids_ssz<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
+                    if consensus_version.izar_enabled(){
+                    let bid = types::SignedExecutionPayloadBidIzar::<T::EthSpec>::from_ssz_bytes_by_fork(
+                        &body_bytes,
+                        consensus_version,
+                    )
+                    .map_err(|e| {
+                        warp_utils::reject::custom_bad_request(format!("invalid SSZ: {e:?}"))
+                    })?;
+                        chain.verify_payload_bid_izar_for_gossip(&bid).map_err(|e|warp_utils::reject::custom_bad_request(format!("bid failed gossip verification: {e}")))?;
+                        publish_pubsub_message(&network_tx,PubsubMessage::ExecutionPayloadBidIzar(Box::new(bid)))?;
+                        return Ok(warp::reply().into_response());
+                    }
                     let bid = SignedExecutionPayloadBid::<T::EthSpec>::from_ssz_bytes_by_fork(
                         &body_bytes,
                         consensus_version,
@@ -79,6 +91,18 @@ pub(crate) fn post_beacon_execution_payload_bids<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
+                    if consensus_version.izar_enabled(){
+                    let bid = types::SignedExecutionPayloadBidIzar::<T::EthSpec>::context_deserialize(
+                        &value,
+                        consensus_version,
+                    )
+                    .map_err(|e| {
+                        warp_utils::reject::custom_bad_request(format!("invalid JSON: {e:?}"))
+                    })?;
+                        chain.verify_payload_bid_izar_for_gossip(&bid).map_err(|e|warp_utils::reject::custom_bad_request(format!("bid failed gossip verification: {e}")))?;
+                        publish_pubsub_message(&network_tx,PubsubMessage::ExecutionPayloadBidIzar(Box::new(bid)))?;
+                        return Ok(warp::reply().into_response());
+                    }
                     let bid = SignedExecutionPayloadBid::<T::EthSpec>::context_deserialize(
                         &value,
                         consensus_version,

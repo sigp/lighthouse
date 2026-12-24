@@ -1459,12 +1459,26 @@ pub fn post_validator_proposer_preferences<T: BeaconChainTypes>(
         .and(chain_filter)
         .and(network_tx_filter)
         .then(
-            |preferences: Vec<SignedProposerPreferences>,
-             _fork_name: ForkName,
+            |preferences: serde_json::Value,
+             fork_name: ForkName,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
+                    let preferences = if fork_name.izar_enabled() {
+                        serde_json::from_value::<Vec<types::SignedProposerPreferencesIzar>>(
+                            preferences,
+                        )
+                        .map(Preference::izar)
+                    } else {
+                        serde_json::from_value::<Vec<SignedProposerPreferences>>(preferences)
+                            .map(Preference::bls)
+                    }
+                    .map_err(|e| {
+                        warp_utils::reject::custom_bad_request(format!(
+                            "invalid preferences JSON: {e}"
+                        ))
+                    })?;
                     publish_proposer_preferences(&chain, &network_tx, preferences)?;
                     Ok(warp::reply())
                 })
@@ -1491,15 +1505,23 @@ pub fn post_validator_proposer_preferences_ssz<T: BeaconChainTypes>(
         .and(network_tx_filter)
         .then(
             |body_bytes: Bytes,
-             _fork_name: ForkName,
+             fork_name: ForkName,
              task_spawner: TaskSpawner<T::EthSpec>,
              chain: Arc<BeaconChain<T>>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>| {
                 task_spawner.blocking_response_task(Priority::P0, move || {
-                    let preferences = Vec::<SignedProposerPreferences>::from_ssz_bytes(&body_bytes)
-                        .map_err(|e| {
-                            warp_utils::reject::custom_bad_request(format!("invalid SSZ: {e:?}"))
-                        })?;
+                    let preferences = if fork_name.izar_enabled() {
+                        Vec::<types::SignedProposerPreferencesIzar>::from_ssz_bytes(&body_bytes)
+                            .map(Preference::izar)
+                    } else {
+                        Vec::<SignedProposerPreferences>::from_ssz_bytes(&body_bytes)
+                            .map(Preference::bls)
+                    }
+                    .map_err(|e| {
+                        warp_utils::reject::custom_bad_request(format!(
+                            "invalid preferences SSZ: {e:?}"
+                        ))
+                    })?;
                     publish_proposer_preferences(&chain, &network_tx, preferences)?;
                     Ok(warp::reply())
                 })
@@ -1508,40 +1530,80 @@ pub fn post_validator_proposer_preferences_ssz<T: BeaconChainTypes>(
         .boxed()
 }
 
+enum Preference {
+    Bls(Arc<SignedProposerPreferences>),
+    Izar(Arc<types::SignedProposerPreferencesIzar>),
+}
+
+impl Preference {
+    fn bls(values: Vec<SignedProposerPreferences>) -> Vec<Self> {
+        values.into_iter().map(Arc::new).map(Self::Bls).collect()
+    }
+
+    fn izar(values: Vec<types::SignedProposerPreferencesIzar>) -> Vec<Self> {
+        values.into_iter().map(Arc::new).map(Self::Izar).collect()
+    }
+}
+
 fn publish_proposer_preferences<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     network_tx: &UnboundedSender<NetworkMessage<T::EthSpec>>,
-    preferences_list: Vec<SignedProposerPreferences>,
+    preferences_list: Vec<Preference>,
 ) -> Result<(), warp::Rejection> {
     let mut failures = vec![];
     let mut num_already_known = 0;
     let mut local_proposers = vec![];
 
     for (index, preferences) in preferences_list.into_iter().enumerate() {
-        let validator_index = preferences.message.validator_index;
-        let proposal_slot = preferences.message.proposal_slot;
-        let dependent_root = preferences.message.dependent_root;
-        match chain.verify_proposer_preferences_for_gossip(Arc::new(preferences)) {
-            Ok(verified) => {
+        let (message, verified) = match preferences {
+            Preference::Bls(signed) => {
+                let message = signed.message.clone();
+                let result = chain
+                    .verify_proposer_preferences_for_gossip(signed)
+                    .map(|verified| {
+                        PubsubMessage::ProposerPreferences(verified.signed_preferences)
+                    });
+                (message, result)
+            }
+            Preference::Izar(signed) => {
+                let message = signed.message.clone();
+                let result = chain
+                    .verify_proposer_preferences_izar_for_gossip(signed.clone())
+                    .map(|()| PubsubMessage::ProposerPreferencesIzar(signed));
+                (message, result)
+            }
+        };
+        let validator_index = message.validator_index;
+        let proposal_slot = message.proposal_slot;
+        let dependent_root = message.dependent_root;
+        match verified {
+            Ok(gossip) => {
                 local_proposers.push(ProposerPreparationData {
                     validator_index,
-                    fee_recipient: verified.signed_preferences.message.fee_recipient,
+                    fee_recipient: message.fee_recipient,
                 });
-                crate::utils::publish_pubsub_message(
-                    network_tx,
-                    PubsubMessage::ProposerPreferences(verified.signed_preferences),
-                )?;
+                crate::utils::publish_pubsub_message(network_tx, gossip)?;
             }
             Err(ProposerPreferencesError::AlreadySeen { .. }) => {
                 num_already_known += 1;
-                if let Some(seen) = chain
-                    .gossip_verified_proposer_preferences_cache
-                    .get_preferences(&proposal_slot, dependent_root)
-                    .filter(|seen| seen.message.validator_index == validator_index)
+                let cache = &chain.gossip_verified_proposer_preferences_cache;
+                let seen = if chain
+                    .spec
+                    .fork_name_at_slot::<T::EthSpec>(proposal_slot)
+                    .izar_enabled()
                 {
+                    cache
+                        .get_izar(proposal_slot, dependent_root)
+                        .map(|p| p.message.clone())
+                } else {
+                    cache
+                        .get_preferences(&proposal_slot, dependent_root)
+                        .map(|p| p.message.clone())
+                };
+                if let Some(seen) = seen.filter(|p| p.validator_index == validator_index) {
                     local_proposers.push(ProposerPreparationData {
                         validator_index,
-                        fee_recipient: seen.message.fee_recipient,
+                        fee_recipient: seen.fee_recipient,
                     });
                 }
             }
