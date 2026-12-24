@@ -481,4 +481,44 @@ mod tests {
             check(&state);
         }
     }
+
+    #[test]
+    fn orbit_cannot_replace_a_missing_core_vote() {
+        use crate::common::update_progressive_balances_cache::initialize_progressive_balances_cache;
+        use crate::per_epoch_processing::altair::process_justification_and_finalization;
+        use types::consts::altair::TIMELY_TARGET_FLAG_INDEX;
+        let (mut state, mut spec) = fixture(std::iter::repeat_n(32, 9));
+        spec.core_size = 3;
+        spec.orbit_size = 6;
+        let epoch = Epoch::new(2);
+        *state.slot_mut() = epoch.end_slot(E::slots_per_epoch());
+        initialize_attesting_sets(&mut state, &spec).unwrap();
+        state.rotate_participation_flags().unwrap();
+        state.rotate_participation_flags().unwrap();
+        let set = state.get_attesting_set(epoch).unwrap().clone();
+        let vote = |state: &mut BeaconState<E>, i: u64| {
+            state
+                .current_epoch_participation_mut()
+                .unwrap()
+                .get_mut(i as usize)
+                .unwrap()
+                .add_flag(TIMELY_TARGET_FLAG_INDEX)
+                .unwrap();
+        };
+        for i in set.orbit().iter() {
+            vote(&mut state, *i);
+        }
+        vote(&mut state, *set.core().first().unwrap());
+        initialize_progressive_balances_cache(&mut state, &spec).unwrap();
+        let result = process_justification_and_finalization(&state, &spec).unwrap();
+        assert_eq!(
+            result.current_justified_checkpoint().epoch,
+            E::genesis_epoch()
+        );
+        vote(&mut state, *set.core().get(1).unwrap());
+        *state.progressive_balances_cache_mut() = Default::default();
+        initialize_progressive_balances_cache(&mut state, &spec).unwrap();
+        let result = process_justification_and_finalization(&state, &spec).unwrap();
+        assert_eq!(result.current_justified_checkpoint().epoch, epoch);
+    }
 }

@@ -3008,6 +3008,22 @@ impl<E: EthSpec> BeaconState<E> {
         ))
     }
 
+    /// The combined effective balance of the core of the current epoch (the spec's
+    /// `get_total_core_balance`).
+    ///
+    /// Returns minimum `EFFECTIVE_BALANCE_INCREMENT`, to avoid div by 0.
+    pub fn get_total_core_balance(&self, spec: &ChainSpec) -> Result<u64, BeaconStateError> {
+        let mut total_core_balance = 0u64;
+        for validator_index in self.get_attesting_set(self.current_epoch())?.core().iter() {
+            total_core_balance
+                .safe_add_assign(self.get_effective_balance(*validator_index as usize)?)?;
+        }
+        Ok(std::cmp::max(
+            total_core_balance,
+            spec.effective_balance_increment,
+        ))
+    }
+
     /// Compute the total active balance cache from scratch.
     ///
     /// This method should rarely be invoked because single-pass epoch processing keeps the total

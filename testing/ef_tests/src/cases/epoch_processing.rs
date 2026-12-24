@@ -120,7 +120,7 @@ impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
         if state.fork_name_unchecked().altair_enabled() {
             initialize_progressive_balances_cache(state, spec)?;
             let justification_and_finalization_state =
-                altair::process_justification_and_finalization(state)?;
+                altair::process_justification_and_finalization(state, spec)?;
             justification_and_finalization_state.apply_changes_to_state(state);
             Ok(())
         } else {
