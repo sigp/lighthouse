@@ -1,0 +1,359 @@
+//! Rank and rotate the Izar attesting set (EIP-8558).
+
+use crate::per_epoch_processing::Error;
+use ethereum_hashing::hash_fixed;
+use int_to_bytes::int_to_bytes8;
+use safe_arith::SafeArith;
+use types::{
+    AttestingSet, BeaconState, BeaconStateError, ChainSpec, Domain, Epoch, EthSpec, Hash256,
+};
+
+/// The rank of a validator for the core of an epoch, lowest first (the spec's `get_core_rank`):
+/// the largest effective balance first, ties by a hash of the epoch's seed and the validator
+/// index, then by the index.
+pub type CoreRank = (u64, u64, u64);
+
+/// The spec's `get_core_rank` for the validator at `validator_index`, with `seed` the
+/// `DOMAIN_ORBIT` seed of the epoch that the core is for.
+pub fn get_core_rank<E: EthSpec>(
+    state: &BeaconState<E>,
+    seed: Hash256,
+    validator_index: u64,
+    spec: &ChainSpec,
+) -> Result<CoreRank, BeaconStateError> {
+    let effective_balance = state.get_effective_balance(validator_index as usize)?;
+    let mut preimage = [0u8; 40];
+    preimage[..32].copy_from_slice(seed.as_slice());
+    preimage[32..].copy_from_slice(&int_to_bytes8(validator_index));
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = hash_fixed(&preimage);
+    Ok((
+        spec.max_effective_balance_izar
+            .safe_sub(effective_balance)?,
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        validator_index,
+    ))
+}
+
+/// The validators at `validator_indices` with their ranks for the core of the epoch of `seed`,
+/// best rank first.
+fn sort_by_core_rank<E: EthSpec>(
+    state: &BeaconState<E>,
+    seed: Hash256,
+    validator_indices: impl Iterator<Item = u64>,
+    spec: &ChainSpec,
+) -> Result<Vec<(CoreRank, u64)>, BeaconStateError> {
+    let mut ranked = validator_indices
+        .map(|validator_index| {
+            Ok((
+                get_core_rank(state, seed, validator_index, spec)?,
+                validator_index,
+            ))
+        })
+        .collect::<Result<Vec<_>, BeaconStateError>>()?;
+    ranked.sort_unstable();
+    Ok(ranked)
+}
+
+/// The validators at `validator_indices` that are not exiting.
+fn retain_non_exiting<E: EthSpec>(
+    state: &BeaconState<E>,
+    validator_indices: impl Iterator<Item = u64>,
+    spec: &ChainSpec,
+) -> Result<Vec<u64>, BeaconStateError> {
+    let mut non_exiting = Vec::new();
+    for validator_index in validator_indices {
+        if state.get_validator(validator_index as usize)?.exit_epoch == spec.far_future_epoch {
+            non_exiting.push(validator_index);
+        }
+    }
+    Ok(non_exiting)
+}
+
+/// The spec's `get_core_entry_churn_limit`: the exit churn limit of the current epoch, in units
+/// of quorum drift, where the effective balance of an entrant counts once and that of a
+/// displaced core validator twice.
+///
+/// The total active balance is that of the attesting set of the current epoch with the
+/// effective balances that the state has now, which the total active balance cache does not
+/// hold once the effective balances have been updated.
+fn get_core_entry_churn_limit<E: EthSpec>(
+    state: &BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<u64, BeaconStateError> {
+    let attesting_set = state.get_attesting_set(state.current_epoch())?;
+    let mut total_active_balance = 0u64;
+    for validator_index in attesting_set
+        .core()
+        .iter()
+        .chain(attesting_set.orbit().iter())
+    {
+        total_active_balance
+            .safe_add_assign(state.get_effective_balance(*validator_index as usize)?)?;
+    }
+    let total_active_balance =
+        std::cmp::max(total_active_balance, spec.effective_balance_increment);
+    let exit_churn_limit = std::cmp::max(
+        spec.min_per_epoch_churn_limit_electra,
+        total_active_balance.safe_div(spec.churn_limit_quotient_gloas)?,
+    );
+    Ok(exit_churn_limit.safe_sub(exit_churn_limit.safe_rem(spec.effective_balance_increment)?)?)
+}
+
+/// The spec's `compute_core_indices_and_update_churn`: sets `state.core_entry_balance` and
+/// returns the core of `epoch`, in core rank order, best first.
+///
+/// The validators of the core of the epoch before `epoch` stay while they are active, slashed
+/// ones until their exit epoch, so a departure frees a seat and adds no entry budget. The
+/// target core is the best `CORE_SIZE`, by rank, of the core and of the candidates that are not
+/// exiting. Its validators outside the core enter in rank order while the entry budget covers
+/// their cost, each into a free seat or in place of the worst ranked validator of the core. An
+/// entrant costs its effective balance, and twice that of the validator it displaces on top,
+/// since a validator that leaves moves the quorum twice as much as one that enters.
+///
+/// The budget is the balance carried from the epoch before and the entry churn limit. What is
+/// left of it is carried only if an entrant is waiting for it, so it stays below
+/// `3 * MAX_EFFECTIVE_BALANCE_IZAR`. During an inactivity leak no validator enters a core
+/// that still has validators: the core keeps its order, and the carried balance is not changed.
+pub fn compute_core_indices_and_update_churn<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    epoch: Epoch,
+    spec: &ChainSpec,
+) -> Result<Vec<u64>, BeaconStateError> {
+    let previous_core = state.get_attesting_set(epoch.safe_sub(1)?)?.core().to_vec();
+
+    // Core validators stay while active, slashed ones until their exit epoch.
+    let mut core = Vec::with_capacity(previous_core.len());
+    for validator_index in previous_core {
+        if state
+            .get_validator(validator_index as usize)?
+            .is_active_at(epoch)
+        {
+            core.push(validator_index);
+        }
+    }
+
+    // During an inactivity leak no validator enters a non-empty core.
+    if state.is_in_inactivity_leak(state.previous_epoch(), spec)? && !core.is_empty() {
+        return Ok(core);
+    }
+    let mut budget = state
+        .core_entry_balance()?
+        .safe_add(get_core_entry_churn_limit(state, spec)?)?;
+
+    // The target core is the top of the core and the non-exiting candidates.
+    let mut sorted_core = core.clone();
+    sorted_core.sort_unstable();
+    let in_core = |validator_index: &u64| sorted_core.binary_search(validator_index).is_ok();
+    let outsiders = retain_non_exiting(
+        state,
+        state
+            .get_attesting_candidates(epoch)
+            .into_iter()
+            .map(|validator_index| validator_index as u64)
+            .filter(|validator_index| !in_core(validator_index)),
+        spec,
+    )?;
+    let seed = state.get_seed(epoch, Domain::Orbit, spec)?;
+    let mut staying = sort_by_core_rank(state, seed, core.iter().copied(), spec)?;
+    let ranked_outsiders = sort_by_core_rank(state, seed, outsiders.into_iter(), spec)?;
+    let core_size = spec.core_size as usize;
+    let mut target = staying
+        .iter()
+        .chain(ranked_outsiders.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    target.sort_unstable();
+    target.truncate(core_size);
+
+    // Target validators outside the core enter in rank order while the budget lasts.
+    let entrants = target
+        .into_iter()
+        .filter(|(_, validator_index)| !in_core(validator_index))
+        .collect::<Vec<_>>();
+    let mut admitted = Vec::new();
+    for (rank, validator_index) in entrants.iter().copied() {
+        // Each entrant takes a free seat or displaces the lowest-ranked core validator, which
+        // counts twice.
+        let mut cost = state.get_effective_balance(validator_index as usize)?;
+        let displaced = if staying.len().safe_add(admitted.len())? >= core_size {
+            staying.last().map(|(_, displaced_index)| *displaced_index)
+        } else {
+            None
+        };
+        if let Some(displaced_index) = displaced {
+            cost.safe_add_assign(
+                state
+                    .get_effective_balance(displaced_index as usize)?
+                    .safe_mul(2)?,
+            )?;
+        }
+        if cost > budget {
+            break;
+        }
+        if displaced.is_some() {
+            staying.pop();
+        }
+        admitted.push((rank, validator_index));
+        budget.safe_sub_assign(cost)?;
+    }
+
+    // The leftover budget is kept only while an entrant waits.
+    *state.core_entry_balance_mut()? = if admitted.len() < entrants.len() {
+        budget
+    } else {
+        0
+    };
+
+    staying.extend(admitted);
+    staying.sort_unstable();
+    Ok(staying
+        .into_iter()
+        .map(|(_, validator_index)| validator_index)
+        .collect())
+}
+
+/// The spec's `process_attesting_set_update`: fixes the attesting set of the epoch after the
+/// next one, in place of that of the previous epoch.
+///
+/// It reads the effective balances and the finality of the epoch that is ending, so it runs
+/// after the effective balance updates, and before `process_ptc_window`, which reads the
+/// committees of the set that it stores.
+pub fn process_attesting_set_update<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<(), Error> {
+    let epoch = state
+        .current_epoch()
+        .safe_add(spec.min_seed_lookahead)?
+        .safe_add(1)?;
+    let core = compute_core_indices_and_update_churn(state, epoch, spec)?;
+    let attesting_set = state.compute_attesting_set(epoch, core, spec)?;
+    state.set_attesting_set(attesting_set)?;
+    Ok(())
+}
+
+/// The spec's `initialize_attesting_sets` (`fork.md`): stores the first attesting sets of a
+/// Izar state, those of its current epoch and of the next one, and an empty set for the previous
+/// epoch if there is one.
+///
+/// The core of the current epoch is the best `CORE_SIZE`, by rank, of its candidates that are
+/// not exiting. The next epoch keeps that core. Each epoch has its own orbit.
+pub fn initialize_attesting_sets<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<(), BeaconStateError> {
+    let current_epoch = state.current_epoch();
+    if current_epoch > E::genesis_epoch() {
+        let mut previous_attesting_set = AttestingSet::default();
+        previous_attesting_set.epoch = current_epoch.safe_sub(1)?;
+        state.set_attesting_set(previous_attesting_set)?;
+    }
+
+    let eligible = retain_non_exiting(
+        state,
+        state
+            .get_attesting_candidates(current_epoch)
+            .into_iter()
+            .map(|validator_index| validator_index as u64),
+        spec,
+    )?;
+    let seed = state.get_seed(current_epoch, Domain::Orbit, spec)?;
+    let mut ranked = sort_by_core_rank(state, seed, eligible.into_iter(), spec)?;
+    ranked.truncate(spec.core_size as usize);
+    let core = ranked
+        .into_iter()
+        .map(|(_, validator_index)| validator_index)
+        .collect::<Vec<_>>();
+
+    for epoch in [current_epoch, current_epoch.safe_add(1)?] {
+        let attesting_set = state.compute_attesting_set(epoch, core.clone(), spec)?;
+        state.set_attesting_set(attesting_set)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::{ForkName, MinimalEthSpec, Validator, test_utils::izar::empty_izar_state_bytes};
+
+    type E = MinimalEthSpec;
+    const ETH: u64 = 1_000_000_000;
+
+    fn fixture(balances: impl Iterator<Item = u64>) -> (BeaconState<E>, ChainSpec) {
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let mut state = BeaconState::<E>::from_ssz_bytes(&empty_izar_state_bytes(), &spec).unwrap();
+        *state.core_entry_balance_mut().unwrap() = 0;
+        for balance in balances {
+            state
+                .validators_mut()
+                .push(Validator {
+                    effective_balance: balance * ETH,
+                    activation_epoch: E::genesis_epoch(),
+                    max_effective_balance: spec.max_effective_balance_izar,
+                    ..Validator::default()
+                })
+                .unwrap();
+        }
+        (state, spec)
+    }
+
+    #[test]
+    fn first_two_sets_match_independent_shuffle() {
+        let (mut state, spec) = fixture(std::iter::repeat_n(32, 16_000));
+        initialize_attesting_sets(&mut state, &spec).unwrap();
+        // SHA256 of the little-endian indices, core followed by orbit, computed from
+        // the v1.7.2 Python algorithm with a zero RANDAO mix and minimal shuffle rounds.
+        let expected = [
+            [
+                233, 71, 137, 13, 153, 8, 165, 248, 134, 116, 155, 49, 249, 221, 161, 170, 78, 184,
+                94, 41, 203, 107, 9, 200, 171, 78, 139, 241, 216, 190, 85, 49,
+            ],
+            [
+                202, 32, 203, 220, 25, 82, 181, 101, 117, 53, 174, 79, 57, 151, 49, 239, 77, 68,
+                247, 169, 216, 142, 94, 8, 141, 230, 180, 178, 117, 151, 177, 49,
+            ],
+        ];
+        for (epoch, digest) in expected.into_iter().enumerate() {
+            let set = state.get_attesting_set(Epoch::new(epoch as u64)).unwrap();
+            assert_eq!(set.core().len(), 7168);
+            assert_eq!(set.orbit().len(), 1024);
+            assert_eq!(set.orbit_candidate_count, 8832);
+            assert!(set.orbit().iter().all(|i| !set.is_core(*i)));
+            let bytes = set
+                .core()
+                .iter()
+                .chain(set.orbit().iter())
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(hash_fixed(&bytes), digest);
+        }
+    }
+
+    #[test]
+    fn no_entrant_during_leak_and_displacement_costs_twice_the_incumbent() {
+        let (mut state, mut spec) = fixture([32, 8192, 4096].into_iter());
+        spec.core_size = 1;
+        spec.min_per_epoch_churn_limit_electra = 64 * ETH;
+        spec.churn_limit_quotient_gloas = 1 << 40;
+        state.get_validator_mut(1).unwrap().activation_epoch = Epoch::new(2);
+        state.get_validator_mut(2).unwrap().slashed = true;
+        initialize_attesting_sets(&mut state, &spec).unwrap();
+        let epoch = Epoch::new(2);
+        let compute = |s: &mut BeaconState<E>| {
+            compute_core_indices_and_update_churn(s, epoch, &spec).unwrap()
+        };
+        let carry = 8192 * ETH - 1;
+        *state.core_entry_balance_mut().unwrap() = carry;
+        *state.slot_mut() =
+            Epoch::new(spec.min_epochs_to_inactivity_penalty + 2).start_slot(E::slots_per_epoch());
+        assert_eq!(compute(&mut state), vec![0]);
+        assert_eq!(state.core_entry_balance().unwrap(), carry);
+        *state.slot_mut() = spec.genesis_slot;
+        assert_eq!(compute(&mut state), vec![0]);
+        assert_eq!(state.core_entry_balance().unwrap(), carry + 64 * ETH);
+        *state.core_entry_balance_mut().unwrap() = carry + 1;
+        assert_eq!(compute(&mut state), vec![1]);
+        assert_eq!(state.core_entry_balance().unwrap(), 0);
+    }
+}

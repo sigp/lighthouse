@@ -46,7 +46,7 @@ use crate::{
         FINALIZED_ROOT_INDEX, FINALIZED_ROOT_INDEX_ELECTRA, NEXT_SYNC_COMMITTEE_FIELD_INDEX,
         NEXT_SYNC_COMMITTEE_INDEX, NEXT_SYNC_COMMITTEE_INDEX_ELECTRA,
     },
-    pq::{AttestingSet, VrfRoot, XmssPublicKey},
+    pq::{AttestingSet, AttestingSetIndices, VrfRoot, XmssPublicKey},
     state::{
         BlockRootsIter, BuildersGloas, BuildersIzar, BuildersMut, BuildersRef, CommitteeCache,
         EpochCache, EpochCacheError, ExitCache, HistoricalBatch, HistoricalSummary,
@@ -1286,6 +1286,75 @@ impl<E: EthSpec> BeaconState<E> {
     ) -> Result<u64, BeaconStateError> {
         let cache = self.committee_cache(relative_epoch)?;
         Ok(cache.epoch_committee_count()? as u64)
+    }
+
+    /// The validators that can be in the attesting set at `epoch`, and that the proposers of
+    /// `epoch` are drawn from in Izar (the spec's `get_attesting_candidates`): those that are
+    /// active at `epoch` and not slashed, in the order of their indices.
+    pub fn get_attesting_candidates(&self, epoch: Epoch) -> Vec<usize> {
+        self.validators()
+            .iter()
+            .enumerate()
+            .filter(|(_, validator)| validator.is_active_at(epoch) && !validator.slashed)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The orbit of `epoch` (the spec's `compute_orbit_indices`): up to `ORBIT_SIZE` of
+    /// `orbit_candidates`, drawn uniformly with the `DOMAIN_ORBIT` seed of `epoch`, in the
+    /// order of their indices.
+    pub fn compute_orbit_indices(
+        &self,
+        epoch: Epoch,
+        orbit_candidates: &[usize],
+        spec: &ChainSpec,
+    ) -> Result<Vec<u64>, BeaconStateError> {
+        let seed = self.get_seed(epoch, Domain::Orbit, spec)?;
+        let total = orbit_candidates.len();
+        let orbit_len = std::cmp::min(spec.orbit_size, total as u64) as usize;
+        let mut orbit = Vec::with_capacity(orbit_len);
+        for position in 0..orbit_len {
+            let shuffled_index =
+                compute_shuffled_index(position, total, seed.as_slice(), spec.shuffle_round_count)
+                    .ok_or(BeaconStateError::UnableToShuffle)?;
+            let validator_index = orbit_candidates
+                .get(shuffled_index)
+                .ok_or(BeaconStateError::ShuffleIndexOutOfBounds(shuffled_index))?;
+            orbit.push(*validator_index as u64);
+        }
+        orbit.sort_unstable();
+        Ok(orbit)
+    }
+
+    /// The attesting set of `epoch` with the core `core`: its orbit is drawn from the
+    /// attesting candidates of `epoch` outside of `core` (the part that the spec's
+    /// `process_attesting_set_update` and `initialize_attesting_sets` share).
+    ///
+    /// `core` is in core rank order.
+    pub fn compute_attesting_set(
+        &self,
+        epoch: Epoch,
+        core: Vec<u64>,
+        spec: &ChainSpec,
+    ) -> Result<AttestingSet<E>, BeaconStateError> {
+        let mut sorted_core = core.clone();
+        sorted_core.sort_unstable();
+        let orbit_candidates = self
+            .get_attesting_candidates(epoch)
+            .into_iter()
+            .filter(|validator_index| {
+                sorted_core
+                    .binary_search(&(*validator_index as u64))
+                    .is_err()
+            })
+            .collect::<Vec<_>>();
+        let orbit = self.compute_orbit_indices(epoch, &orbit_candidates, spec)?;
+        Ok(AttestingSet::new(
+            epoch,
+            AttestingSetIndices::<E>::new(core)?,
+            AttestingSetIndices::<E>::new(orbit)?,
+            orbit_candidates.len() as u64,
+        ))
     }
 
     /// Return the cached active validator indices at some epoch.
