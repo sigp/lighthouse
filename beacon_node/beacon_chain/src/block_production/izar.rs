@@ -486,3 +486,140 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{BeaconChainHarness, EphemeralHarnessType, HARNESS_GENESIS_TIME};
+    use state_processing::per_epoch_processing::izar::initialize_attesting_sets;
+    use types::{
+        Domain, ForkName, MinimalEthSpec, SignedRoot, compute_vrf_proof_root,
+        test_utils::izar::empty_izar_state_bytes, xmss_sign,
+    };
+    type E = MinimalEthSpec;
+    type H = BeaconChainHarness<EphemeralHarnessType<E>>;
+
+    #[tokio::test]
+    async fn reimport_local_block_and_envelope() {
+        let mut spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        spec.core_size = 16;
+        spec.orbit_size = 16;
+        let mut state = BeaconState::<E>::from_ssz_bytes(&empty_izar_state_bytes(), &spec).unwrap();
+        let slot = Slot::new(1);
+        let proof = VrfProof::default();
+        let root = compute_vrf_proof_root(&proof, slot).unwrap();
+        let keys = (1..=32)
+            .map(|seed| xmss::XmssSecretKey::from_seed_pruned(&[seed; 32], 0..=1).unwrap())
+            .collect::<Vec<_>>();
+        for key in &keys {
+            let index = state
+                .add_izar_validator_to_registry(
+                    &key.public_key(),
+                    root,
+                    Hash256::ZERO,
+                    32_000_000_000,
+                    &spec,
+                )
+                .unwrap();
+            let validator = state.get_validator_mut(index).unwrap();
+            validator.activation_epoch = E::genesis_epoch();
+            validator.activation_eligibility_epoch = E::genesis_epoch();
+        }
+        *state.fork_mut() = spec.fork_at_epoch(E::genesis_epoch());
+        *state.genesis_time_mut() = HARNESS_GENESIS_TIME;
+        *state.genesis_validators_root_mut() = state.update_validators_tree_hash_cache().unwrap();
+        initialize_attesting_sets(&mut state, &spec).unwrap();
+        let hash = execution_layer::test_utils::generate_genesis_block(Default::default(), 0)
+            .unwrap()
+            .block_hash;
+        *state.latest_block_hash_mut().unwrap() = hash;
+        let bid = state.latest_execution_payload_bid_mut().unwrap();
+        bid.parent_block_hash = hash;
+        // Use the v1.7.3 ssz_nil vector as an independent commitment for the first proposal.
+        bid.execution_requests_root =
+            "0x0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"
+                .parse()
+                .unwrap();
+        state.latest_block_header_mut().body_root =
+            state_processing::genesis::genesis_block(&state, &spec)
+                .unwrap()
+                .body_root();
+        let harness = H::builder(E::default())
+            .spec(spec.clone().into())
+            .deterministic_keypairs(keys.len())
+            .genesis_state_ephemeral_store(state)
+            .mock_execution_layer()
+            .build();
+        harness.advance_slot();
+        let mut pre = harness.get_current_state();
+        complete_state_advance(&mut pre, None, slot, None, &spec).unwrap();
+        pre.build_caches(&spec).unwrap();
+        let parent_root = *pre.get_block_root(Slot::new(0)).unwrap();
+        let status = harness
+            .chain
+            .canonical_head
+            .cached_head()
+            .head_payload_status();
+        let (block, _, _, _, Some((envelope, _, _)), _) = harness
+            .chain
+            .produce_block_on_state_gloas(
+                pre.clone(),
+                None,
+                parent_root,
+                status,
+                None,
+                slot,
+                proof,
+                GraffitiSettings::new(None, None),
+                ProduceBlockVerification::VerifyRandao,
+                eth2::types::BuilderConfig::empty(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("missing local envelope")
+        };
+        let key = &keys[block.to_ref().proposer_index() as usize];
+        let domain = spec.get_domain(
+            pre.current_epoch(),
+            Domain::BeaconProposer,
+            &pre.fork(),
+            pre.genesis_validators_root(),
+        );
+        let signature = xmss_sign(key, block.signing_root(domain), 0).unwrap();
+        let signed = SignedBeaconBlock::from_block_izar(block, signature).unwrap();
+        state_processing::per_block_processing(
+            &mut pre,
+            &signed,
+            BlockSignatureStrategy::VerifyBulk,
+            VerifyBlockRoot::True,
+            &mut ConsensusContext::new(slot),
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(pre.update_tree_hash_cache().unwrap(), signed.state_root());
+        let ExecutionPayloadEnvelope::Izar(message) = Arc::unwrap_or_clone(envelope) else {
+            panic!("wrong fork")
+        };
+        let domain = spec.get_domain(
+            pre.current_epoch(),
+            Domain::BeaconBuilder,
+            &pre.fork(),
+            pre.genesis_validators_root(),
+        );
+        let signature = xmss_sign(key, message.signing_root(domain), 1).unwrap();
+        let signed_envelope =
+            SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
+                message,
+                signature,
+            });
+        verify_execution_payload_envelope(
+            &pre,
+            &signed_envelope,
+            VerifySignatures::True,
+            signed.state_root(),
+            &spec,
+        )
+        .unwrap();
+    }
+}
