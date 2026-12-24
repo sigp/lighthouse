@@ -2,6 +2,7 @@
 //!
 //! - Via a local `Keypair`.
 //! - Via a remote signer (Web3Signer)
+//! - Via local post-quantum keys, from the Izar fork on: see [`PqSigner`].
 
 use bls::{Keypair, PublicKey, Signature};
 use builder_types::RequestAuth;
@@ -17,8 +18,10 @@ use types::*;
 use url::Url;
 use web3signer::{ForkInfo, MessageType, SigningRequest, SigningResponse};
 
+pub use pq::{PqIdentityError, PqSeeds, PqSigner, PqValidatorIdentity};
 pub use web3signer::Web3SignerObject;
 
+mod pq;
 mod web3signer;
 
 #[derive(Debug, PartialEq)]
@@ -33,6 +36,27 @@ pub enum Error {
     TokioJoin(String),
     MergeForkNotSupported,
     GenesisForkVersionRequired,
+    /// The post-quantum keys of a validator are not those that its keystore names, or are for
+    /// another network or role.
+    PqIdentity(PqIdentityError),
+    UnregisteredPqKey,
+    InvalidPqKeyRange,
+    InvalidPqXmssCache,
+    InvalidPqVrfCache,
+    InvalidPqVrfProof,
+    PqVrfRootMismatch {
+        expected: types::VrfRoot,
+        derived: types::VrfRoot,
+    },
+    VrfSlotOutsideRegisteredRange(Slot),
+    /// leanXMSS could not generate a key or sign: the key has no leaves, or not the leaf to
+    /// sign at.
+    Xmss(xmss::Error),
+    /// The validator's VRF tree has a proof for the first `populated_slots` slots only.
+    VrfSlotNotPopulated {
+        slot: Slot,
+        populated_slots: u64,
+    },
 }
 
 /// Enumerates all messages that can be signed by a validator.
@@ -50,6 +74,7 @@ pub enum SignableMessage<'a, E: EthSpec, Payload: AbstractExecPayload<E> = FullP
     SignedContributionAndProof(&'a ContributionAndProof<E>),
     ValidatorRegistration(&'a ValidatorRegistrationData),
     VoluntaryExit(&'a VoluntaryExit),
+    /// An Izar envelope carries an XMSS signature, so only a Gloas envelope is signable.
     ExecutionPayloadEnvelope(&'a ExecutionPayloadEnvelope<E>),
     PayloadAttestationData(&'a PayloadAttestationData),
     ProposerPreferences(&'a ProposerPreferences),

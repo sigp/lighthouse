@@ -1495,8 +1495,8 @@ dependencies = [
  "tree_hash_derive",
  "typenum",
  "types",
- "zstd",
  "xmss",
+ "zstd",
 ]
 
 [[package]]
@@ -9132,6 +9132,7 @@ dependencies = [
  "builder_types",
  "eth2_keystore",
  "ethereum_serde_utils",
+ "lean_vrf",
  "lockfile",
  "parking_lot",
  "reqwest 0.12.28",
@@ -9142,6 +9143,8 @@ dependencies = [
  "types",
  "url",
  "validator_metrics",
+ "xmss",
+ "zeroize",
 ]
 
 [[package]]
