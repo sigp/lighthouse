@@ -896,7 +896,10 @@ mod tests {
         test_harness.insert_proposer_duties(Epoch::new(1));
         test_harness
             .service
-            .poll_and_publish_preferences(Epoch::new(1).start_slot(Spec::slots_per_epoch()), &mut published_preferences)
+            .poll_and_publish_preferences(
+                Epoch::new(1).start_slot(Spec::slots_per_epoch()),
+                &mut published_preferences,
+            )
             .await;
         assert!(published_preferences.contains_key(&(Epoch::new(1), Hash256::ZERO)));
         assert!(!published_preferences.contains_key(&(Epoch::new(0), Hash256::ZERO)));
