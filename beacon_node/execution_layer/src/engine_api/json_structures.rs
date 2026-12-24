@@ -1595,6 +1595,40 @@ mod tests {
     }
 
     #[test]
+    fn izar_get_payload_preserves_the_request_commitment() {
+        use tree_hash::TreeHash;
+        let payload = types::ExecutionPayloadIzar::<Spec> {
+            slot_number: types::Slot::new(12),
+            ..Default::default()
+        };
+        let payload_root = payload.tree_hash_root();
+        let wire = JsonExecutionRequests(vec![
+            format!("0x05{}", "01".repeat(150)),
+            format!("0x06{}", "02".repeat(108)),
+        ]);
+        let requests = ExecutionRequestsIzar::<Spec>::try_from(wire.clone()).unwrap();
+        let requests_root = requests.tree_hash_root();
+        let response = GetPayloadResponseIzar {
+            execution_payload: payload,
+            block_value: Uint256::ZERO,
+            blobs_bundle: eth2::types::BlobsBundle {
+                commitments: Default::default(),
+                proofs: Default::default(),
+                blobs: Default::default(),
+            },
+            should_override_builder: false,
+            requests,
+        };
+        let proposal = crate::BlockProposalContentsGloas::try_from(response).unwrap();
+        assert_eq!(proposal.payload.tree_hash_root(), payload_root);
+        assert_eq!(proposal.execution_requests.tree_hash_root(), requests_root);
+        assert_eq!(
+            JsonExecutionRequests::from(proposal.execution_requests),
+            wire
+        );
+    }
+
+    #[test]
     fn izar_rejects_retired_request_prefixes() {
         for (prefix, size) in [(7, 40), (8, 68)] {
             let wire = JsonExecutionRequests(vec![format!("0x{prefix:02x}{}", "00".repeat(size))]);

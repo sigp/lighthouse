@@ -1114,7 +1114,19 @@ impl HttpJsonRpc {
         match fork_name {
             // TODO(heze): deliberately reusing the Gloas response containers while the Heze
             // payload is identical to the Gloas one. Switch to the Heze types if it diverges
-            ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+            ForkName::Izar => {
+                let response: JsonGetPayloadResponseIzar<E> = self
+                    .rpc_request(
+                        ENGINE_GET_PAYLOAD_V6,
+                        params,
+                        ENGINE_GET_PAYLOAD_TIMEOUT * self.execution_timeout_multiplier,
+                    )
+                    .await?;
+                JsonGetPayloadResponse::Izar(response)
+                    .try_into()
+                    .map_err(Error::BadResponse)
+            }
+            ForkName::Gloas | ForkName::Heze => {
                 let response: JsonGetPayloadResponseGloas<E> = self
                     .rpc_request(
                         ENGINE_GET_PAYLOAD_V6,

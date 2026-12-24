@@ -857,9 +857,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let payload_contents = if let Some(payload_data) = payload_data {
             let beacon_block_root = block.tree_hash_root();
             let parent_beacon_block_root = block.parent_root();
+            let types::ExecutionRequests::Gloas(execution_requests) =
+                payload_data.execution_requests
+            else {
+                return Err(BlockProductionError::BeaconStateError(
+                    BeaconStateError::IncorrectStateVariant,
+                ));
+            };
             let execution_payload_envelope = types::ExecutionPayloadEnvelopeGloas {
                 payload: payload_data.payload,
-                execution_requests: payload_data.execution_requests,
+                execution_requests,
                 builder_index: payload_data.builder_index,
                 beacon_block_root,
                 parent_beacon_block_root,
