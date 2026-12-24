@@ -2,10 +2,10 @@ use crate::request_auth_cache::RequestAuthCache;
 use beacon_node_fallback::{ApiTopic, BeaconNodeFallback, Error as FallbackError, Errors};
 use bls::PublicKeyBytes;
 use builder_store::BuilderStore;
-use builder_types::SignedRequestAuth;
+use builder_types::{BuilderConfig, SignedRequestAuth};
 use eth2::BeaconNodeHttpClient;
 use eth2::types::{
-    BlockAndEnvelope, GraffitiPolicy, ProduceBlockV4Response,
+    BlockAndEnvelope, GraffitiPolicy, ProduceBlockV4Response, RandaoRevealQuery,
     SignedExecutionPayloadEnvelopeContents,
 };
 use graffiti_file::{GraffitiFile, determine_graffiti};
@@ -25,7 +25,10 @@ use types::{
     BeaconBlock, BlobsList, BlockType, ChainSpec, EthSpec, ExecutionPayloadEnvelope, ForkName,
     Graffiti, Hash256, KzgProofs, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
-use validator_store::{Error as ValidatorStoreError, SignedBlock, UnsignedBlock, ValidatorStore};
+use validator_store::{
+    Error as ValidatorStoreError, IzarDuty, IzarDutyError, SignedBlock, UnsignedBlock,
+    ValidatorStore,
+};
 
 /// Hard deadline on signing a single builder's request auth during block production.
 ///
@@ -339,8 +342,8 @@ impl<E: EthSpec> EnvelopeAction<E> {
                 )
             }
             (true, ProduceBlockV4Response::BlockOnly(block)) => {
-                let action = match block.body().signed_execution_payload_bid() {
-                    Ok(bid) if bid.message.builder_index == BUILDER_INDEX_SELF_BUILD => {
+                let action = match block.body().execution_payload_bid() {
+                    Ok(bid) if bid.builder_index == BUILDER_INDEX_SELF_BUILD => {
                         warn!(
                             slot = slot.as_u64(),
                             "Beacon node omitted the payload contents for a self-built block, \
@@ -351,7 +354,7 @@ impl<E: EthSpec> EnvelopeAction<E> {
                     Ok(bid) => {
                         info!(
                             slot = slot.as_u64(),
-                            builder_index = bid.message.builder_index,
+                            builder_index = bid.builder_index,
                             "Builder bid won; the builder reveals the payload envelope"
                         );
                         Self::Skip
@@ -368,14 +371,14 @@ impl<E: EthSpec> EnvelopeAction<E> {
             }
             (false, response) => {
                 let block = response.into_block();
-                let action = match block.body().signed_execution_payload_bid() {
-                    Ok(bid) if bid.message.builder_index == BUILDER_INDEX_SELF_BUILD => {
+                let action = match block.body().execution_payload_bid() {
+                    Ok(bid) if bid.builder_index == BUILDER_INDEX_SELF_BUILD => {
                         Self::Fetch(block.canonical_root())
                     }
                     Ok(bid) => {
                         info!(
                             slot = slot.as_u64(),
-                            builder_index = bid.message.builder_index,
+                            builder_index = bid.builder_index,
                             "Builder bid won; the builder reveals the payload envelope"
                         );
                         Self::Skip
@@ -506,7 +509,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             self.inner.executor.spawn(
                 async move {
                     let result = service
-                        .get_validator_block_and_publish_block(slot, validator_pubkey, builder_boost_factor)
+                        .get_validator_block_and_publish_block(
+                            slot, validator_pubkey, builder_boost_factor,
+                        )
                         .await;
 
                     match result {
@@ -527,6 +532,10 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         Ok(())
     }
 
+    fn izar_duty_error(error: IzarDutyError) -> BlockError {
+        BlockError::Irrecoverable(format!("Orbit proposal duty: {error:?}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all, fields(%slot, ?validator_pubkey))]
     async fn sign_and_publish_block(
@@ -538,14 +547,18 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         unsigned_block: UnsignedBlock<S::E>,
         local_payload_root: Option<Hash256>,
         builder_url: Option<String>,
+        freshness: &IzarDuty,
     ) -> Result<Option<Hash256>, BlockError> {
         let signing_timer = validator_metrics::start_timer(&validator_metrics::BLOCK_SIGNING_TIMES);
 
-        let res = self
+        let signing = self
             .validator_store
             .sign_block(*validator_pubkey, unsigned_block, slot, local_payload_root)
-            .instrument(info_span!("sign_block"))
-            .await;
+            .instrument(info_span!("sign_block"));
+        let res = freshness
+            .wait(self.slot_clock.as_ref(), signing)
+            .await
+            .map_err(Self::izar_duty_error)?;
 
         let signed_block = match res {
             Ok(block) => block,
@@ -559,6 +572,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     "Missing pubkey for block"
                 );
                 return Ok(None);
+            }
+            Err(ValidatorStoreError::IzarDuty(error)) => {
+                return Err(Self::izar_duty_error(error));
             }
             Err(e) => {
                 return Err(BlockError::Recoverable(format!(
@@ -583,12 +599,16 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         // protect them from DoS attacks and they're most likely to successfully
         // publish a block.
         let builder_url_ref = builder_url.as_deref();
-        proposer_fallback
+        let published = proposer_fallback
             .request_proposers_first(|beacon_node| async {
+                freshness
+                    .check(self.slot_clock.as_ref())
+                    .map_err(Self::izar_duty_error)?;
                 self.publish_signed_block_contents(&signed_block, beacon_node, builder_url_ref)
                     .await
             })
-            .await?;
+            .await;
+        published?;
 
         let metadata = BlockMetadata::from(&signed_block);
         info!(
@@ -622,12 +642,31 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             &[validator_metrics::BEACON_BLOCK],
         );
 
-        let randao_reveal = match self
-            .validator_store
-            .randao_reveal(validator_pubkey, slot.epoch(S::E::slots_per_epoch()))
-            .await
-        {
-            Ok(signature) => signature.into(),
+        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        let duty = IzarDuty::new(fork_name.izar_enabled(), slot, self.slot_clock.as_ref())
+            .map_err(Self::izar_duty_error)?;
+        let freshness = &duty;
+
+        // From Izar on the RANDAO reveal of a block is the VRF proof of its proposer for the slot.
+        // Before, it is the proposer's BLS signature of the epoch.
+        let randao_reveal_result = if fork_name.izar_enabled() {
+            freshness
+                .wait(
+                    self.slot_clock.as_ref(),
+                    self.validator_store
+                        .randao_vrf_proof(validator_pubkey, slot),
+                )
+                .await
+                .map_err(Self::izar_duty_error)?
+                .map(RandaoRevealQuery::VrfProof)
+        } else {
+            self.validator_store
+                .randao_reveal(validator_pubkey, slot.epoch(S::E::slots_per_epoch()))
+                .await
+                .map(|signature| RandaoRevealQuery::Signature(signature.into()))
+        };
+        let randao_reveal = match randao_reveal_result {
+            Ok(randao_reveal) => randao_reveal,
             Err(ValidatorStoreError::UnknownPubkey(pubkey)) => {
                 // A pubkey can be missing when a validator was recently removed
                 // via the API.
@@ -638,6 +677,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     "Missing pubkey for block randao"
                 );
                 return Ok(());
+            }
+            Err(ValidatorStoreError::IzarDuty(error)) => {
+                return Err(Self::izar_duty_error(error));
             }
             Err(e) => {
                 return Err(BlockError::Recoverable(format!(
@@ -665,8 +707,6 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         info!(slot = slot.as_u64(), "Requesting unsigned block");
 
         // Check if Gloas fork is active at this slot
-        let fork_name = self_ref.chain_spec.fork_name_at_slot::<S::E>(slot);
-
         let (block_proposer, unsigned_block, builder_url, envelope_action) = if fork_name
             .gloas_enabled()
         {
@@ -677,22 +717,29 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             // back to a local or p2p payload. Per-builder sign failures are logged and omitted
             // inside `builder_config`, and each sign runs under `REQUEST_AUTH_SIGN_TIMEOUT`, so
             // neither a failed nor a stalled signer ever fails (or stalls) the proposal.
-            let builder_config = self_ref
-                .configured_builders
-                .builder_config(&validator_pubkey, |auth_data| async move {
-                    sign_request_auth_with_deadline(self_ref.request_auth_cache.get_or_sign(
-                        slot,
-                        validator_pubkey,
-                        auth_data,
-                        |request_auth_v1| {
-                            self_ref
-                                .validator_store
-                                .sign_request_auth_v1(validator_pubkey, request_auth_v1)
-                        },
-                    ))
+            //
+            // An Izar proposer builds its own payload: no builder is asked for a bid, and no
+            // request auth is signed.
+            let builder_config = if fork_name.izar_enabled() {
+                BuilderConfig::empty()
+            } else {
+                self_ref
+                    .configured_builders
+                    .builder_config(&validator_pubkey, |auth_data| async move {
+                        sign_request_auth_with_deadline(self_ref.request_auth_cache.get_or_sign(
+                            slot,
+                            validator_pubkey,
+                            auth_data,
+                            |request_auth_v1| {
+                                self_ref
+                                    .validator_store
+                                    .sign_request_auth_v1(validator_pubkey, request_auth_v1)
+                            },
+                        ))
+                        .await
+                    })
                     .await
-                })
-                .await;
+            };
             debug!(
                 slot = slot.as_u64(),
                 builders = builder_config.builders.len(),
@@ -704,25 +751,33 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             // Use V4 block production for Gloas
             // Request an SSZ block from all beacon nodes in order, returning on the first successful response.
             // If all nodes fail, run a second pass falling back to JSON.
-            let ssz_block_response = proposer_fallback
-                .request_proposers_last(|beacon_node| async move {
-                    let _get_timer = validator_metrics::start_timer_vec(
-                        &validator_metrics::BLOCK_SERVICE_TIMES,
-                        &[validator_metrics::BEACON_BLOCK_HTTP_GET],
-                    );
-                    beacon_node
-                        .post_validator_blocks_v4_ssz::<S::E>(
-                            slot,
-                            randao_reveal_ref,
-                            graffiti.as_ref(),
-                            include_payload,
-                            builder_config_ref,
-                            self_ref.graffiti_policy,
-                            fork_name,
-                        )
-                        .await
-                })
-                .await;
+            let request = proposer_fallback.request_proposers_last(|beacon_node| async move {
+                freshness
+                    .check(self_ref.slot_clock.as_ref())
+                    .map_err(Self::izar_duty_error)?;
+                let _get_timer = validator_metrics::start_timer_vec(
+                    &validator_metrics::BLOCK_SERVICE_TIMES,
+                    &[validator_metrics::BEACON_BLOCK_HTTP_GET],
+                );
+                beacon_node
+                    .post_validator_blocks_v4_ssz::<S::E>(
+                        slot,
+                        randao_reveal_ref.clone(),
+                        graffiti.as_ref(),
+                        include_payload,
+                        builder_config_ref,
+                        self_ref.graffiti_policy,
+                        fork_name,
+                    )
+                    .await
+                    .map_err(|error| {
+                        BlockError::Recoverable(format!("Error producing SSZ block: {error:?}"))
+                    })
+            });
+            let ssz_block_response = freshness
+                .wait(self.slot_clock.as_ref(), request)
+                .await
+                .map_err(Self::izar_duty_error)?;
 
             // `builder_url` is the `Eth-Builder-Url` from the winning beacon node — echoed on publish
             // so it forwards the block to the builder that won selection.
@@ -735,8 +790,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                         "SSZ V4 block production failed, falling back to JSON"
                     );
 
-                    proposer_fallback
-                        .request_proposers_last(|beacon_node| async move {
+                    let request =
+                        proposer_fallback.request_proposers_last(|beacon_node| async move {
+                            freshness
+                                .check(self_ref.slot_clock.as_ref())
+                                .map_err(Self::izar_duty_error)?;
                             let _get_timer = validator_metrics::start_timer_vec(
                                 &validator_metrics::BLOCK_SERVICE_TIMES,
                                 &[validator_metrics::BEACON_BLOCK_HTTP_GET],
@@ -744,7 +802,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                             let (json_block_response, metadata) = beacon_node
                                 .post_validator_blocks_v4::<S::E>(
                                     slot,
-                                    randao_reveal_ref,
+                                    randao_reveal_ref.clone(),
                                     graffiti.as_ref(),
                                     include_payload,
                                     builder_config_ref,
@@ -760,8 +818,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                                 })?;
 
                             Ok((json_block_response, metadata.builder_url))
-                        })
+                        });
+                    freshness
+                        .wait(self.slot_clock.as_ref(), request)
                         .await
+                        .map_err(Self::izar_duty_error)?
                         .map_err(BlockError::from)?
                 }
             };
@@ -784,6 +845,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             //
             // Proposer nodes will always be tried last during each pass since it's likely that they don't have a
             // great view of attestations on the network.
+            let RandaoRevealQuery::Signature(randao_reveal_ref) = randao_reveal_ref else {
+                return Err(BlockError::Irrecoverable(
+                    "The RANDAO reveal of a block before the Gloas fork is a BLS signature"
+                        .to_string(),
+                ));
+            };
             let ssz_block_response = proposer_fallback
                 .request_proposers_last(|beacon_node| async move {
                     let _get_timer = validator_metrics::start_timer_vec(
@@ -876,6 +943,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                 unsigned_block,
                 local_payload_root,
                 builder_url,
+                freshness,
             )
             .await?
         else {
@@ -900,6 +968,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                         slot,
                         beacon_block_root,
                         &validator_pubkey,
+                        freshness,
                     )
                     .await?;
             }
@@ -921,6 +990,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                         fork_name,
                         *contents,
                         &validator_pubkey,
+                        freshness,
                     )
                     .await?;
             }
@@ -945,6 +1015,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         slot: Slot,
         beacon_block_root: Hash256,
         validator_pubkey: &PublicKeyBytes,
+        freshness: &IzarDuty,
     ) -> Result<(), BlockError> {
         info!(
             slot = slot.as_u64(),
@@ -953,20 +1024,24 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         // Fetch the envelope from the beacon node.
-        let envelope = self
-            .beacon_nodes
-            .first_success(|beacon_node| async move {
-                beacon_node
-                    .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
-                    .await
-                    .map_err(|e| {
-                        BlockError::Recoverable(format!(
-                            "Error fetching execution payload envelope: {:?}",
-                            e
-                        ))
-                    })
-            })
-            .await?;
+        let request = self.beacon_nodes.first_success(|beacon_node| async move {
+            freshness
+                .check(self.slot_clock.as_ref())
+                .map_err(Self::izar_duty_error)?;
+            beacon_node
+                .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
+                .await
+                .map_err(|e| {
+                    BlockError::Recoverable(format!(
+                        "Error fetching execution payload envelope: {:?}",
+                        e
+                    ))
+                })
+        });
+        let envelope = freshness
+            .wait(self.slot_clock.as_ref(), request)
+            .await
+            .map_err(Self::izar_duty_error)??;
 
         info!(
             slot = slot.as_u64(),
@@ -975,10 +1050,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         // Sign the envelope
-        let signed_envelope = self
+        let signing = self
             .validator_store
-            .sign_execution_payload_envelope(*validator_pubkey, envelope)
+            .sign_execution_payload_envelope(*validator_pubkey, envelope);
+        let signed_envelope = freshness
+            .wait(self.slot_clock.as_ref(), signing)
             .await
+            .map_err(Self::izar_duty_error)?
             .map_err(|e| {
                 BlockError::Recoverable(format!(
                     "Error signing execution payload envelope: {:?}",
@@ -1000,6 +1078,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             .first_success(|beacon_node| {
                 let signed_envelope = signed_envelope.clone();
                 async move {
+                    freshness
+                        .check(self.slot_clock.as_ref())
+                        .map_err(Self::izar_duty_error)?;
                     beacon_node
                         .post_beacon_execution_payload_envelopes_ssz(
                             &signed_envelope,
@@ -1036,6 +1117,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         fork_name: ForkName,
         contents: LocalPayloadContents<S::E>,
         validator_pubkey: &PublicKeyBytes,
+        freshness: &IzarDuty,
     ) -> Result<(), BlockError> {
         let LocalPayloadContents {
             envelope,
@@ -1049,10 +1131,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Signing locally built execution payload envelope"
         );
 
-        let signed_execution_payload_envelope = self
+        let signing = self
             .validator_store
-            .sign_execution_payload_envelope(*validator_pubkey, envelope)
+            .sign_execution_payload_envelope(*validator_pubkey, envelope);
+        let signed_execution_payload_envelope = freshness
+            .wait(self.slot_clock.as_ref(), signing)
             .await
+            .map_err(Self::izar_duty_error)?
             .map_err(|e| {
                 BlockError::Recoverable(format!(
                     "Error signing execution payload envelope: {:?}",
@@ -1068,6 +1153,9 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
 
         proposer_fallback
             .request_proposers_first(|beacon_node| async move {
+                freshness
+                    .check(self.slot_clock.as_ref())
+                    .map_err(Self::izar_duty_error)?;
                 beacon_node
                     .post_beacon_execution_payload_envelope_contents_ssz(
                         signed_contents,
@@ -1189,7 +1277,7 @@ mod tests {
     use beacon_node_fallback::{CandidateBeaconNode, Config as BeaconNodeConfig};
     use slot_clock::ManualSlotClock;
     use std::time::Duration;
-    use types::{Blob, KzgProof, Spec};
+    use types::{Blob, ExecutionPayloadEnvelopeGloas, KzgProof, Spec};
     use validator_test_rig::mock_beacon_node::MockBeaconNode;
     use validator_test_rig::recording_validator_store::RecordingValidatorStore;
     use validator_test_rig::validator_client_harness::{S, ValidatorClientHarness};
@@ -1324,6 +1412,21 @@ mod tests {
         ProduceBlockV4Response::BlockOnly(block.clone())
     }
 
+    #[test]
+    fn izar_self_build_fetches_the_locally_signed_envelope() {
+        let spec = ForkName::Izar.make_genesis_spec(Spec::default_spec());
+        let mut block = BeaconBlock::<Spec>::empty(&spec);
+        let BeaconBlock::Izar(izar) = &mut block else {
+            panic!("expected Izar block");
+        };
+        izar.body.signed_execution_payload_bid.message.builder_index = BUILDER_INDEX_SELF_BUILD;
+        let (_, action) = EnvelopeAction::from_response(false, block_only(&block), block.slot());
+        let EnvelopeAction::Fetch(root) = action else {
+            panic!("self build requires an envelope");
+        };
+        assert_eq!(root, block.canonical_root());
+    }
+
     /// A Gloas block with a self-built bid.
     fn self_build_block(spec: &ChainSpec) -> BeaconBlock<Spec> {
         let mut block = BeaconBlock::empty(spec);
@@ -1340,7 +1443,7 @@ mod tests {
 
     /// The `include_payload=true` response for a self-built `block`, with one blob and one proof.
     fn local_contents(block: &BeaconBlock<Spec>) -> BlockAndEnvelope<Spec> {
-        let mut envelope = types::ExecutionPayloadEnvelopeGloas::empty();
+        let mut envelope = ExecutionPayloadEnvelopeGloas::empty();
         envelope.payload.slot_number = block.slot();
         envelope.payload.block_number = 7;
         envelope.builder_index = BUILDER_INDEX_SELF_BUILD;
@@ -1348,7 +1451,7 @@ mod tests {
         envelope.parent_beacon_block_root = block.parent_root();
         BlockAndEnvelope {
             block: block.clone(),
-            execution_payload_envelope: ExecutionPayloadEnvelope::Gloas(envelope),
+            execution_payload_envelope: envelope.into(),
             kzg_proofs: KzgProofs::<Spec>::try_from(vec![KzgProof::empty()]).unwrap(),
             blobs: BlobsList::<Spec>::try_from(vec![Blob::<Spec>::default()]).unwrap(),
         }
@@ -1387,7 +1490,7 @@ mod tests {
         let mock_get_envelope = test_harness
             .bn1()
             .mock_get_validator_execution_payload_envelope_ssz(
-                &ExecutionPayloadEnvelope::Gloas(types::ExecutionPayloadEnvelopeGloas::empty()),
+                &ExecutionPayloadEnvelopeGloas::empty().into(),
                 slot,
                 block.canonical_root(),
             );
@@ -1487,8 +1590,7 @@ mod tests {
 
         let slot = Slot::new(1);
         let block = self_build_block(&test_harness.harness.spec);
-        let envelope =
-            ExecutionPayloadEnvelope::Gloas(types::ExecutionPayloadEnvelopeGloas::empty());
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
 
         test_harness
             .harness
@@ -1987,8 +2089,7 @@ mod tests {
         // bid was won by a builder. The builder reveals the envelope, so the proposal must succeed
         // without the VC fetching or publishing one.
         let block = BeaconBlock::empty(&test_harness.harness.spec);
-        let envelope =
-            ExecutionPayloadEnvelope::Gloas(types::ExecutionPayloadEnvelopeGloas::empty());
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
 
         test_harness
             .harness
@@ -2141,6 +2242,7 @@ mod tests {
                 slot,
                 Hash256::default(),
                 &validator_pubkey,
+                &IzarDuty::default(),
             )
             .await;
 
@@ -2160,8 +2262,7 @@ mod tests {
 
         let slot = Slot::new(1);
         let validator_pubkey = test_harness.harness.pubkeys[0];
-        let envelope =
-            ExecutionPayloadEnvelope::Gloas(types::ExecutionPayloadEnvelopeGloas::empty());
+        let envelope = ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas::empty());
 
         test_harness
             .harness
@@ -2190,6 +2291,7 @@ mod tests {
                 slot,
                 Hash256::default(),
                 &validator_pubkey,
+                &IzarDuty::default(),
             )
             .await;
 
