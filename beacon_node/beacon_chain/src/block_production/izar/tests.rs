@@ -728,3 +728,72 @@ async fn external_izar_genesis() {
         .build();
     assert_eq!(harness.chain.head_snapshot().beacon_state_root(), root);
 }
+
+/// Run real Orbit construction and receive-side verification with the same exporter used by the
+/// BN. The collector can be overridden to validate the emitted protobufs outside this process.
+#[tokio::test]
+#[ignore = "installs process-global recorder, run separately"]
+async fn orbit_telemetry_observes_native_packing_and_verification() {
+    use eth_telemetry::{Config, Protocol, Recorder, install_global, orbit};
+    use std::time::Duration;
+
+    use types::Epoch;
+    let (harness, keys) = genesis_harness();
+    let chain = &harness.chain;
+    let spec = &harness.spec;
+    let mut config = Config::new("http://127.0.0.1:1", "orbit-native", "test").unwrap();
+    if let Ok(endpoint) = std::env::var("LIGHTHOUSE_ORBIT_TEST_COLLECTOR") {
+        config.endpoint = endpoint.clone();
+        config.settings.endpoint = endpoint;
+        config.settings.protocol = Protocol::HttpProtobuf;
+    }
+    config.orbit_context_data = Some(serde_json::json!({
+        "chain": {
+            "genesis_validators_root": format!("{:#x}", chain.genesis_validators_root),
+            "genesis_time_unix_seconds": chain.genesis_time,
+            "slot_duration_ns": spec.get_slot_duration().as_nanos().to_string(),
+        },
+        "fork_digest": format!("0x{:08x}", u32::from_be_bytes(
+            spec.compute_fork_digest(chain.genesis_validators_root, Epoch::new(0))
+        )),
+        "client_revision": "orbit-native-test", "instrumentation_revision": "orbit-native-test",
+        "deployment_ref": "orbit-native-test",
+        "clock": {
+            "source_process_id": "initialized-at-start",
+            "wall_resolution_ns": "1000", "monotonic_resolution_ns": "1",
+            "monotonic_origin": "Recorder process start Instant",
+        },
+        "hooks": {
+            "duty": {"status":"not_applicable", "description":"Beacon node only"},
+            "packing": {"status":"available", "description":"Native proposal construction"},
+            "verification": {"status":"available", "description":"Native local block verification"},
+        },
+        "signature_limits": {
+            "total": spec.max_attestation_signatures_per_block,
+            "orbit": spec.max_orbit_attestation_signatures_per_block,
+            "attester_slashing": spec.max_attester_slashing_signatures_per_block,
+            "xmss_signature_bytes": types::consts::pq::XMSS_SIGNATURE_SIZE,
+        },
+    }));
+    let recorder = Recorder::start(config).unwrap();
+    assert!(install_global(recorder.clone()).is_ok());
+    for slot in (1..=3).map(Slot::new) {
+        make_and_import(&harness, &keys, slot).await;
+    }
+    assert!(recorder.shutdown(Duration::from_secs(5)).await);
+    for event in [orbit::PROPOSAL_ATTEMPT, orbit::BLOCK_VERIFICATION] {
+        let (_, counts) = recorder
+            .snapshot()
+            .families
+            .into_iter()
+            .find(|(name, _)| *name == event)
+            .unwrap();
+        // Each slot also includes a rejected proposal with an invalid signature.
+        let expected = if event == orbit::BLOCK_VERIFICATION {
+            6
+        } else {
+            3
+        };
+        assert_eq!(counts.generated, expected, "{event}");
+    }
+}

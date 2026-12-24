@@ -8,6 +8,7 @@
 //! Only the locally built payload is offered: bids of builders, which are signed with XMSS keys
 //! at Izar, are not requested or read from the bid caches.
 
+use eth_telemetry::orbit::{PackingCounts, Proposal, ProposalGuard};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -78,7 +79,41 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         verification: ProduceBlockVerification,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         debug!(slot = %produce_at_slot, "Producing Izar block");
+        let observation = ProposalGuard(Proposal::start(produce_at_slot.as_u64(), || {
+            format!("{parent_root:#x}")
+        }));
+        let result = self
+            .produce_block_on_state_izar_inner(
+                state,
+                state_root_opt,
+                parent_root,
+                parent_payload_status,
+                parent_envelope,
+                produce_at_slot,
+                randao_reveal,
+                graffiti_settings,
+                verification,
+                observation.0.as_ref(),
+            )
+            .await;
+        observation.finish(result.is_ok());
+        result
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn produce_block_on_state_izar_inner(
+        self: &Arc<Self>,
+        state: BeaconState<T::EthSpec>,
+        state_root_opt: Option<Hash256>,
+        parent_root: Hash256,
+        parent_payload_status: PayloadStatus,
+        parent_envelope: Option<Arc<SignedExecutionPayloadEnvelopeSummary<T::EthSpec>>>,
+        produce_at_slot: Slot,
+        randao_reveal: VrfProof,
+        graffiti_settings: GraffitiSettings,
+        verification: ProduceBlockVerification,
+        observation: Option<&Arc<Proposal>>,
+    ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         let should_build_on_full = self
             .canonical_head
             .fork_choice_read_lock()
@@ -123,6 +158,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .graffiti_calculator
             .get_graffiti(graffiti_settings)
             .await;
+        let packing_observation = observation.cloned();
         let (partial_beacon_block, state) = self
             .task_executor
             .spawn_blocking_handle(
@@ -134,6 +170,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         produce_at_slot,
                         randao_reveal,
                         graffiti,
+                        packing_observation.as_deref(),
                     )
                 },
                 "produce_partial_beacon_block_izar",
@@ -169,6 +206,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         //
         // Complete the block with the execution payload bid.
         let chain = self.clone();
+        let completion_observation = observation.cloned();
         self.task_executor
             .spawn_blocking_handle(
                 move || {
@@ -179,6 +217,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         parent_execution_requests,
                         state,
                         verification,
+                        completion_observation.as_deref(),
                     )
                 },
                 "complete_partial_beacon_block_izar",
@@ -191,6 +230,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Advances `state` to `produce_at_slot` and gathers what the block holds besides its
     /// payload bid.
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all, level = "debug")]
     fn produce_partial_beacon_block_izar(
         self: &Arc<Self>,
@@ -200,6 +240,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         produce_at_slot: Slot,
         randao_reveal: VrfProof,
         graffiti: Graffiti,
+        observation: Option<&Proposal>,
     ) -> Result<(PartialBeaconBlockIzar<T::EthSpec>, BeaconState<T::EthSpec>), BlockProductionError>
     {
         // It is invalid to try to produce a block using a state from a future slot.
@@ -228,7 +269,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         state.apply_pending_mutations()?;
 
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
-        let operations = self.get_izar_block_operations(&state)?;
+        if let Some(observation) = observation {
+            let _ = observation.proposer.set(proposer_index);
+        }
+        let operations = self.get_izar_block_operations(&state, observation)?;
 
         Ok((
             PartialBeaconBlockIzar {
@@ -254,6 +298,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     fn get_izar_block_operations(
         &self,
         state: &BeaconState<T::EthSpec>,
+        observation: Option<&Proposal>,
     ) -> Result<IzarBlockOperations<T::EthSpec>, BlockProductionError> {
         let max_signatures = self.spec.max_attestation_signatures_per_block as usize;
 
@@ -300,12 +345,37 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let attestation_packing_timer =
             metrics::start_timer(&metrics::BLOCK_PRODUCTION_ATTESTATION_TIMES);
-        let attestations = compute_block_attestations(
-            state,
-            &self.single_attestation_pool.read(),
-            max_signatures.saturating_sub(attester_slashing_signatures),
-            &self.spec,
-        )?;
+        let ordinary_limit = max_signatures.saturating_sub(attester_slashing_signatures);
+        if let Some(observation) = observation {
+            let _ = observation
+                .packing
+                .budget
+                .set((attester_slashing_signatures, ordinary_limit));
+            let _ = observation
+                .packing
+                .started
+                .set(observation.recorder.point());
+        }
+        let mut counts = observation.map(|_| PackingCounts::default());
+        let pool = self.single_attestation_pool.read();
+        if let Some(observation) = observation {
+            let _ = observation.packing.cut.set(observation.recorder.point());
+        }
+        let attestations =
+            compute_block_attestations(state, &pool, ordinary_limit, &self.spec, counts.as_mut());
+        let finished =
+            observation.map(|_| (std::time::SystemTime::now(), std::time::Instant::now()));
+        drop(pool);
+        if let (Some(observation), Some(counts), Some((wall, mono))) =
+            (observation, counts, finished)
+        {
+            let _ = observation.packing.finished.set((
+                observation.recorder.point_at(wall, mono),
+                attestations.is_ok(),
+                counts,
+            ));
+        }
+        let attestations = attestations?;
         drop(attestation_packing_timer);
 
         Ok(IzarBlockOperations {
@@ -317,6 +387,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
     /// Completes an Izar block with the self-build `bid` and computes its state root, then builds
     /// and caches the payload envelope of the block.
+    #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all, level = "debug")]
     fn complete_partial_beacon_block_izar(
         &self,
@@ -326,6 +397,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         parent_execution_requests: ExecutionRequestsIzar<T::EthSpec>,
         mut state: BeaconState<T::EthSpec>,
         verification: ProduceBlockVerification,
+        observation: Option<&Proposal>,
     ) -> Result<BlockProductionResult<T::EthSpec>, BlockProductionError> {
         let LocalBuildResult {
             payload_data,
@@ -427,6 +499,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // Construct and cache the envelope of the locally built payload.
         let beacon_block_root = block.tree_hash_root();
+        if let Some(observation) = observation {
+            let _ = observation.candidate.set(format!("{beacon_block_root:#x}"));
+        }
         let signed_envelope =
             SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
                 message: ExecutionPayloadEnvelopeIzar {
