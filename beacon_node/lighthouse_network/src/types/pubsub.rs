@@ -718,7 +718,7 @@ mod tests {
             );
             let topic_hash = TopicHash::from_raw(String::from(topic));
             let block =
-                SignedBeaconBlock::<E>::from_block(BeaconBlock::empty(&spec), Signature::empty());
+                SignedBeaconBlock::<E>::with_empty_signature(BeaconBlock::empty(&spec)).unwrap();
 
             assert_eq!(
                 PubsubMessage::decode(&topic_hash, &block.as_ssz_bytes(), &fork_context),
@@ -787,10 +787,10 @@ mod tests {
             previous_digest
         );
 
-        let block = PubsubMessage::BeaconBlock(Arc::new(SignedBeaconBlock::<E>::from_block(
-            BeaconBlock::empty(&spec),
-            Signature::empty(),
-        )));
+        let block = PubsubMessage::BeaconBlock(Arc::new(
+            SignedBeaconBlock::<E>::from_block(BeaconBlock::empty(&spec), Signature::empty())
+                .unwrap(),
+        ));
         assert_eq!(
             block.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,
             current_digest

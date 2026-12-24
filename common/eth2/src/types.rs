@@ -641,10 +641,37 @@ pub struct HeadersQuery {
     pub parent_root: Option<Hash256>,
 }
 
+/// The signature of a block as the API serves it with the block's header: a BLS signature
+/// before Izar, an XMSS signature from Izar on. Both are 0x-prefixed hex, of different lengths.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BlockSignatureBytes {
+    Bls(SignatureBytes),
+    Xmss(Box<XmssSignature>),
+}
+
+impl From<SignatureBytes> for BlockSignatureBytes {
+    fn from(signature: SignatureBytes) -> Self {
+        Self::Bls(signature)
+    }
+}
+
+impl From<Signature> for BlockSignatureBytes {
+    fn from(signature: Signature) -> Self {
+        Self::Bls(signature.into())
+    }
+}
+
+impl From<XmssSignature> for BlockSignatureBytes {
+    fn from(signature: XmssSignature) -> Self {
+        Self::Xmss(Box::new(signature))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockHeaderAndSignature {
     pub message: BeaconBlockHeader,
-    pub signature: SignatureBytes,
+    pub signature: BlockSignatureBytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1987,10 +2014,13 @@ mod tests {
         type E = Spec;
         let spec = ForkName::Capella.make_genesis_spec(E::default_spec());
 
-        let block: PublishBlockRequest<E> = Arc::new(SignedBeaconBlock::from_block(
-            BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
-            Signature::empty(),
-        ))
+        let block: PublishBlockRequest<E> = Arc::new(
+            SignedBeaconBlock::from_block(
+                BeaconBlock::<E>::Capella(BeaconBlockCapella::empty(&spec)),
+                Signature::empty(),
+            )
+            .unwrap(),
+        )
         .try_into()
         .expect("should convert into signed block contents");
 
@@ -2008,7 +2038,8 @@ mod tests {
         let block = SignedBeaconBlock::from_block(
             BeaconBlock::<E>::Deneb(BeaconBlockDeneb::empty(&spec)),
             Signature::empty(),
-        );
+        )
+        .unwrap();
         let blobs = BlobsList::<E>::try_from(vec![Blob::<E>::default()]).unwrap();
         let kzg_proofs = KzgProofs::<E>::try_from(vec![KzgProof::empty()]).unwrap();
         let signed_block_contents =
@@ -2262,17 +2293,22 @@ impl<E: EthSpec> FullBlockContents<E> {
         }
     }
 
-    /// Signs `self`, producing a `SignedBlockContents`.
+    /// Signs `self` with a BLS key, producing a `SignedBlockContents`.
+    ///
+    /// Returns an error for an Izar block, which carries an XMSS signature.
     pub fn sign(
         self,
         secret_key: &SecretKey,
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> PublishBlockRequest<E> {
+    ) -> Result<PublishBlockRequest<E>, BeaconStateError> {
         let (block, maybe_blobs) = self.deconstruct();
-        let signed_block = block.sign(secret_key, fork, genesis_validators_root, spec);
-        PublishBlockRequest::new(Arc::new(signed_block), maybe_blobs)
+        let signed_block = block.sign(secret_key, fork, genesis_validators_root, spec)?;
+        Ok(PublishBlockRequest::new(
+            Arc::new(signed_block),
+            maybe_blobs,
+        ))
     }
 }
 

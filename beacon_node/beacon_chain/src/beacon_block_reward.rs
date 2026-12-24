@@ -42,11 +42,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // payload is available) so that the head vote check on attestations matches block processing.
         if state.fork_name_unchecked().gloas_enabled() {
             let parent_bid = state.latest_execution_payload_bid()?;
-            let bid_parent_block_hash = block
-                .body()
-                .signed_execution_payload_bid()?
-                .message
-                .parent_block_hash;
+            let bid_parent_block_hash = block.body().execution_payload_bid()?.parent_block_hash;
             if bid_parent_block_hash == parent_bid.block_hash {
                 let availability_index = parent_bid
                     .slot
@@ -149,12 +145,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<BeaconBlockSubRewardValue, BeaconChainError> {
         let mut proposer_slashing_reward = 0;
 
-        let proposer_slashings = block.body().proposer_slashings();
+        // [Modified in Izar] The proposer slashings of an Izar block are of XMSS-signed headers.
+        let slashed_proposer_indices: Vec<u64> =
+            if let Ok(proposer_slashings) = block.body().proposer_slashings_izar() {
+                proposer_slashings
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            } else {
+                block
+                    .body()
+                    .proposer_slashings()?
+                    .iter()
+                    .map(|proposer_slashing| proposer_slashing.proposer_index())
+                    .collect()
+            };
 
-        for proposer_slashing in proposer_slashings {
+        for slashed_proposer_index in slashed_proposer_indices {
             proposer_slashing_reward.safe_add_assign(
                 state
-                    .get_validator(proposer_slashing.proposer_index() as usize)?
+                    .get_validator(slashed_proposer_index as usize)?
                     .effective_balance
                     .safe_div(state.get_whistleblower_reward_quotient(&self.spec))?,
             )?;

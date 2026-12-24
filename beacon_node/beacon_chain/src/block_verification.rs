@@ -597,6 +597,9 @@ pub enum BlockSlashInfo<TErr> {
     SignatureInvalid(TErr),
     /// The signature is valid but the attestation is invalid in some other way.
     SignatureValid(SignedBeaconBlockHeader, TErr),
+    /// The block has no BLS-signed header, which is what the slasher takes: it is an Izar block,
+    /// whose header carries an XMSS signature.
+    NoBlsSignedHeader(TErr),
 }
 
 impl BlockSlashInfo<BlockError> {
@@ -608,6 +611,25 @@ impl BlockSlashInfo<BlockError> {
             // `InvalidSignature` could indicate any signature in the block, so we want
             // to recheck the proposer signature alone.
             _ => BlockSlashInfo::SignatureNotChecked(header, e),
+        }
+    }
+
+    /// Builds the slash info of `error` with the BLS-signed header of `block`.
+    ///
+    /// The header is only computed here, on an error path: computing it involves some hashing
+    /// and takes ~13ms, which we DO NOT want to do on the hot path of block processing (prior to
+    /// sending newPayload pre-Gloas).
+    ///
+    /// An Izar block has no BLS-signed header: its error is kept and nothing is given to the
+    /// slasher.
+    fn with_header_of<E: EthSpec>(
+        block: &SignedBeaconBlock<E>,
+        error: BlockError,
+        slash_info: impl FnOnce(SignedBeaconBlockHeader, BlockError) -> Self,
+    ) -> Self {
+        match block.signed_block_header() {
+            Ok(header) => slash_info(header, error),
+            Err(_) => BlockSlashInfo::NoBlsSignedHeader(error),
         }
     }
 }
@@ -642,7 +664,7 @@ pub(crate) fn process_block_slash_info<T: BeaconChainTypes, TErr: BlockBlobError
                     return e;
                 }
             }
-            BlockSlashInfo::SignatureInvalid(e) => return e,
+            BlockSlashInfo::SignatureInvalid(e) | BlockSlashInfo::NoBlsSignedHeader(e) => return e,
             BlockSlashInfo::SignatureValid(header, e) => (header, e),
         };
 
@@ -652,7 +674,8 @@ pub(crate) fn process_block_slash_info<T: BeaconChainTypes, TErr: BlockBlobError
         match slash_info {
             BlockSlashInfo::SignatureNotChecked(_, e)
             | BlockSlashInfo::SignatureInvalid(e)
-            | BlockSlashInfo::SignatureValid(_, e) => e,
+            | BlockSlashInfo::SignatureValid(_, e)
+            | BlockSlashInfo::NoBlsSignedHeader(e) => e,
         }
     }
 }
@@ -850,9 +873,12 @@ pub trait IntoExecutionPendingBlock<T: BeaconChainTypes>: Sized {
     ) -> Result<ExecutionPendingBlock<T>, BlockError> {
         self.into_execution_pending_block_slashable(block_root, chain, notify_execution_layer)
             .inspect(|execution_pending| {
-                // Supply valid block to slasher.
-                if let Some(slasher) = chain.slasher.as_ref() {
-                    slasher.accept_block_header(execution_pending.block.signed_block_header());
+                // Supply valid block to slasher, which takes BLS-signed headers: an Izar block has
+                // none.
+                if let Some(slasher) = chain.slasher.as_ref()
+                    && let Ok(header) = execution_pending.block.signed_block_header()
+                {
+                    slasher.accept_block_header(header);
                 }
             })
             .map_err(|slash_info| process_block_slash_info::<_, BlockError>(chain, slash_info))
@@ -884,18 +910,23 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         // we assume it will be transformed into a fully verified block. We *do* need to supply
         // it to the slasher if an error occurs, because that's the end of this block's journey,
         // and it could be a repeat proposal (a likely cause for slashing!).
-        let header = block.signed_block_header();
+        //
+        // The slasher takes BLS-signed headers. An Izar block has none, so nothing of it is supplied.
+        let header = block.signed_block_header().ok();
         // The `SignedBeaconBlock` and `SignedBeaconBlockHeader` have the same canonical root,
         // but it's way quicker to calculate root of the header since the hash of the tree rooted
         // at `BeaconBlockBody` is already computed in the header.
-        let block_root = get_block_header_root(&header);
+        let block_root = header
+            .as_ref()
+            .map_or_else(|| block.canonical_root(), get_block_header_root);
         Span::current().record("block_root", block_root.to_string());
         Self::new_without_slasher_checks(block, block_root, chain)
-            .map_err(|e| {
-                process_block_slash_info::<_, BlockError>(
+            .map_err(|e| match header {
+                Some(header) => process_block_slash_info::<_, BlockError>(
                     chain,
                     BlockSlashInfo::from_early_error_block(header, e),
-                )
+                ),
+                None => e,
             })
             .map_err(|error| BlockErrorWithRoot {
                 block_root: Some(block_root),
@@ -979,11 +1010,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let (parent_block, block) =
             verify_parent_block_and_envelope_are_known::<T>(&fork_choice_read_lock, block)?;
 
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             // [New in Gloas]: Verify bid.parent_block_root matches block.parent_root.
-            if bid.message.parent_block_root != block.message().parent_root() {
+            if bid.parent_block_root != block.message().parent_root() {
                 return Err(BlockError::BidParentRootMismatch {
-                    bid_parent_root: bid.message.parent_block_root,
+                    bid_parent_root: bid.parent_block_root,
                     block_parent_root: block.message().parent_root(),
                 });
             }
@@ -997,10 +1028,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 && !block.is_parent_block_full(parent_full_payload_hash)
                 && let PayloadBlockHash::Hash(parent_latest_block_hash) =
                     parent_block.head_payload_block_hash(proto_array::PayloadStatus::Empty)
-                && bid.message.parent_block_hash != parent_latest_block_hash
+                && bid.parent_block_hash != parent_latest_block_hash
             {
                 return Err(BlockError::EmptyParentPayloadHashMismatch {
-                    bid_parent_block_hash: bid.message.parent_block_hash,
+                    bid_parent_block_hash: bid.parent_block_hash,
                     parent_latest_block_hash,
                 });
             }
@@ -1259,8 +1290,9 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         chain: &BeaconChain<T>,
     ) -> Result<Self, BlockSlashInfo<BlockError>> {
         let arc_block = block.block_cloned();
-        Self::new(block, block_root, chain)
-            .map_err(|e| BlockSlashInfo::from_early_error_block(arc_block.signed_block_header(), e))
+        Self::new(block, block_root, chain).map_err(|e| {
+            BlockSlashInfo::with_header_of(&arc_block, e, BlockSlashInfo::from_early_error_block)
+        })
     }
 
     /// Finishes signature verification on the provided `GossipVerifedBlock`. Does not re-verify
@@ -1341,7 +1373,7 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
             // Lazily create the header from the block in case of error. Computing the header
             // involves some hashing and takes ~13ms which we DO NOT want to do on the hot path of
             // block processing (prior to sending newPayload pre-Gloas).
-            BlockSlashInfo::from_early_error_block(block.signed_block_header(), e)
+            BlockSlashInfo::with_header_of(&block, e, BlockSlashInfo::from_early_error_block)
         })
     }
 
@@ -1371,8 +1403,9 @@ impl<T: BeaconChainTypes> IntoExecutionPendingBlock<T> for SignatureVerifiedBloc
         let (parent, block) = if let Some(parent) = self.parent {
             (parent, self.block)
         } else {
-            load_parent(self.block, chain)
-                .map_err(|e| BlockSlashInfo::SignatureValid(arc_block.signed_block_header(), e))?
+            load_parent(self.block, chain).map_err(|e| {
+                BlockSlashInfo::with_header_of(&arc_block, e, BlockSlashInfo::SignatureValid)
+            })?
         };
 
         ExecutionPendingBlock::from_signature_verified_components(
@@ -1383,7 +1416,7 @@ impl<T: BeaconChainTypes> IntoExecutionPendingBlock<T> for SignatureVerifiedBloc
             chain,
             notify_execution_layer,
         )
-        .map_err(|e| BlockSlashInfo::SignatureValid(arc_block.signed_block_header(), e))
+        .map_err(|e| BlockSlashInfo::with_header_of(&arc_block, e, BlockSlashInfo::SignatureValid))
     }
 
     fn block(&self) -> &SignedBeaconBlock<T::EthSpec> {
@@ -1410,22 +1443,19 @@ impl<T: BeaconChainTypes> IntoExecutionPendingBlock<T> for RangeSyncBlock<T::Eth
         notify_execution_layer: NotifyExecutionLayer,
     ) -> Result<ExecutionPendingBlock<T>, BlockSlashInfo<BlockError>> {
         // Perform an early check to prevent wasting time on irrelevant blocks.
-        let header = self.signed_block_header();
+        let arc_block = self.block_cloned();
+        let signature_not_checked =
+            |e| BlockSlashInfo::with_header_of(&arc_block, e, BlockSlashInfo::SignatureNotChecked);
         let block_root = check_block_relevancy(self.as_block(), block_root, chain)
-            .map_err(|e| BlockSlashInfo::SignatureNotChecked(header.clone(), e))?;
+            .map_err(signature_not_checked)?;
 
-        let (available_block, _envelope) = self.into_available_block().map_err(|e| {
-            BlockSlashInfo::SignatureNotChecked(header.clone(), BlockError::AvailabilityCheck(e))
-        })?;
+        let (available_block, _envelope) = self
+            .into_available_block()
+            .map_err(|e| signature_not_checked(BlockError::AvailabilityCheck(e)))?;
         chain
             .data_availability_checker
             .verify_kzg_for_available_block(&available_block)
-            .map_err(|e| {
-                BlockSlashInfo::SignatureNotChecked(
-                    available_block.as_block().signed_block_header(),
-                    BlockError::AvailabilityCheck(e),
-                )
-            })?;
+            .map_err(|e| signature_not_checked(BlockError::AvailabilityCheck(e)))?;
         let maybe_available_block = MaybeAvailableBlock::Available(available_block);
         SignatureVerifiedBlock::check_slashable(maybe_available_block, block_root, chain)?
             .into_execution_pending_block_slashable(block_root, chain, notify_execution_layer)
@@ -1455,8 +1485,14 @@ impl<T: BeaconChainTypes> IntoExecutionPendingBlock<T> for LookupBlock<T::EthSpe
         notify_execution_layer: NotifyExecutionLayer,
     ) -> Result<ExecutionPendingBlock<T>, BlockSlashInfo<BlockError>> {
         // Perform an early check to prevent wasting time on irrelevant blocks.
-        let block_root = check_block_relevancy(self.as_block(), block_root, chain)
-            .map_err(|e| BlockSlashInfo::SignatureNotChecked(self.signed_block_header(), e))?;
+        let block_root =
+            check_block_relevancy(self.as_block(), block_root, chain).map_err(|e| {
+                BlockSlashInfo::with_header_of(
+                    self.as_block(),
+                    e,
+                    BlockSlashInfo::SignatureNotChecked,
+                )
+            })?;
 
         let maybe_available_block = MaybeAvailableBlock::AvailabilityPending {
             block_root,

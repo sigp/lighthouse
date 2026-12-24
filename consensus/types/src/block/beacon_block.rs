@@ -14,7 +14,7 @@ use tree_hash_derive::TreeHash;
 use typenum::Unsigned;
 
 use crate::{
-    KzgCommitment, SignedExecutionPayloadBid,
+    KzgCommitment, SignedExecutionPayloadBid, SignedExecutionPayloadBidIzar,
     attestation::{AttestationBase, AttestationData, IndexedAttestationBase},
     block::{
         BeaconBlockBodyAltair, BeaconBlockBodyBase, BeaconBlockBodyBellatrix,
@@ -26,10 +26,11 @@ use crate::{
     deposit::{Deposit, DepositData},
     execution::{
         AbstractExecPayload, BlindedPayload, Eth1Data, ExecutionPayload, ExecutionRequestsElectra,
-        ExecutionRequestsGloas, FullPayload,
+        ExecutionRequestsGloas, ExecutionRequestsIzar, FullPayload,
     },
     exit::{SignedVoluntaryExit, VoluntaryExit},
     fork::{Fork, ForkName, InconsistentFork, map_fork_name},
+    pq::VrfProof,
     slashing::{AttesterSlashingBase, ProposerSlashing},
     state::BeaconStateError,
     sync_committee::SyncAggregate,
@@ -162,8 +163,9 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
     pub fn any_from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
         // TODO(heze): decode Heze here once it diverges from Gloas. While the two variants are
         // SSZ-identical, trying Heze first would mis-tag every Gloas block as Heze.
-        BeaconBlockGloas::from_ssz_bytes(bytes)
-            .map(BeaconBlock::Gloas)
+        BeaconBlockIzar::from_ssz_bytes(bytes)
+            .map(BeaconBlock::Izar)
+            .or_else(|_| BeaconBlockGloas::from_ssz_bytes(bytes).map(BeaconBlock::Gloas))
             .or_else(|_| BeaconBlockFulu::from_ssz_bytes(bytes).map(BeaconBlock::Fulu))
             .or_else(|_| BeaconBlockElectra::from_ssz_bytes(bytes).map(BeaconBlock::Electra))
             .or_else(|_| BeaconBlockDeneb::from_ssz_bytes(bytes).map(BeaconBlock::Deneb))
@@ -213,14 +215,17 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
         self.to_ref().body_root()
     }
 
-    /// Signs `self`, producing a `SignedBeaconBlock`.
+    /// Signs `self` with a BLS key, producing a `SignedBeaconBlock`.
+    ///
+    /// Returns an error for an Izar block, which carries an XMSS signature: see
+    /// `SignedBeaconBlock::from_block_izar`.
     pub fn sign(
         self,
         secret_key: &SecretKey,
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
-    ) -> SignedBeaconBlock<E, Payload> {
+    ) -> Result<SignedBeaconBlock<E, Payload>, BeaconStateError> {
         let domain = spec.get_domain(
             self.epoch(),
             Domain::BeaconProposer,
@@ -791,23 +796,13 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockIzar
             parent_root: Hash256::zero(),
             state_root: Hash256::zero(),
             body: BeaconBlockBodyIzar {
-                randao_reveal: Signature::empty(),
-                eth1_data: Eth1Data {
-                    deposit_root: Hash256::zero(),
-                    block_hash: Hash256::zero(),
-                    deposit_count: 0,
-                },
+                randao_reveal: VrfProof::default(),
                 graffiti: Graffiti::default(),
                 proposer_slashings: ProgressiveVariableList::empty(),
                 attester_slashings: ProgressiveVariableList::empty(),
                 attestations: ProgressiveVariableList::empty(),
-                deposits: ProgressiveVariableList::empty(),
-                voluntary_exits: ProgressiveVariableList::empty(),
-                sync_aggregate: SyncAggregate::empty(),
-                bls_to_execution_changes: ProgressiveVariableList::empty(),
-                parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBid::empty(),
-                payload_attestations: ProgressiveVariableList::empty(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidIzar::empty(),
+                parent_execution_requests: ExecutionRequestsIzar::default(),
                 _phantom: PhantomData,
             },
         }
@@ -969,7 +964,6 @@ impl_from!(BeaconBlockElectra, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |bod
 impl_from!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyFulu<_, _>| body.into());
 impl_from!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyGloas<_, _>| body.into());
 impl_from!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyHeze<_, _>| body.into());
-
 impl_from!(BeaconBlockIzar, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyIzar<_, _>| body.into());
 
 // We can clone blocks with payloads to blocks without payloads, without cloning the payload.
@@ -1007,7 +1001,6 @@ impl_clone_as_blinded!(BeaconBlockElectra, <E, FullPayload<E>>, <E, BlindedPaylo
 impl_clone_as_blinded!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
-
 impl_clone_as_blinded!(BeaconBlockIzar, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 
 // A reference to a full beacon block can be cloned into a blinded beacon block, without cloning the
@@ -1175,6 +1168,19 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_izar_block() {
+        let mut u = crate::test_utils::test_unstructured();
+        let spec = &ForkName::Izar.make_genesis_spec(Spec::default_spec());
+
+        let inner_block = BeaconBlockIzar::arbitrary(&mut u).unwrap();
+        let block = BeaconBlock::Izar(inner_block.clone());
+
+        test_ssz_tree_hash_pair_with(&block, &inner_block, |bytes| {
+            BeaconBlock::from_ssz_bytes(bytes, spec)
+        });
+    }
+
+    #[test]
     fn roundtrip_gloas_block() {
         let mut u = crate::test_utils::test_unstructured();
         let spec = &ForkName::Gloas.make_genesis_spec(Spec::default_spec());
@@ -1212,6 +1218,8 @@ mod tests {
         let gloas_slot = gloas_epoch.start_slot(E::slots_per_epoch());
         let heze_epoch = gloas_epoch + 1;
         let heze_slot = heze_epoch.start_slot(E::slots_per_epoch());
+        let izar_epoch = heze_epoch + 1;
+        let izar_slot = izar_epoch.start_slot(E::slots_per_epoch());
 
         spec.altair_fork_epoch = Some(altair_epoch);
         spec.capella_fork_epoch = Some(capella_epoch);
@@ -1220,6 +1228,7 @@ mod tests {
         spec.fulu_fork_epoch = Some(fulu_epoch);
         spec.gloas_fork_epoch = Some(gloas_epoch);
         spec.heze_fork_epoch = Some(heze_epoch);
+        spec.izar_fork_epoch = Some(izar_epoch);
 
         // BeaconBlockBase
         {
@@ -1383,5 +1392,89 @@ mod tests {
                 good_block
             );
         }
+
+        // BeaconBlockIzar
+        {
+            let good_block = BeaconBlock::Izar(BeaconBlockIzar {
+                slot: izar_slot,
+                ..<_>::arbitrary(&mut u).unwrap()
+            });
+            // It's invalid to have an Izar block with a epoch lower than the fork epoch.
+            let bad_block = {
+                let mut bad = good_block.clone();
+                *bad.slot_mut() = heze_slot;
+                bad
+            };
+
+            assert_eq!(
+                BeaconBlock::from_ssz_bytes(&good_block.as_ssz_bytes(), &spec)
+                    .expect("good Izar block can be decoded"),
+                good_block
+            );
+            BeaconBlock::from_ssz_bytes(&bad_block.as_ssz_bytes(), &spec)
+                .expect_err("bad Izar block cannot be decoded");
+
+            // Likewise a Heze block at an Izar slot: the Izar body is not that of Heze.
+            let bad_heze_block = BeaconBlock::Heze(BeaconBlockHeze {
+                slot: izar_slot,
+                ..<_>::arbitrary(&mut u).unwrap()
+            });
+            BeaconBlock::from_ssz_bytes(&bad_heze_block.as_ssz_bytes(), &spec)
+                .expect_err("heze block at an Izar slot cannot be decoded");
+        }
+    }
+
+    #[test]
+    fn any_from_ssz_bytes_gives_the_izar_variant() {
+        let mut u = crate::test_utils::test_unstructured();
+
+        let izar_block = BeaconBlock::Izar(BeaconBlockIzar::arbitrary(&mut u).unwrap());
+        assert_eq!(
+            BeaconBlock::any_from_ssz_bytes(&izar_block.as_ssz_bytes()).unwrap(),
+            izar_block
+        );
+
+        // A Gloas block does not decode as an Izar block.
+        let gloas_block = BeaconBlock::Gloas(BeaconBlockGloas::arbitrary(&mut u).unwrap());
+        assert_eq!(
+            BeaconBlock::any_from_ssz_bytes(&gloas_block.as_ssz_bytes()).unwrap(),
+            gloas_block
+        );
+    }
+
+    #[test]
+    fn izar_block_json_by_fork() {
+        let mut u = crate::test_utils::test_unstructured();
+        let block = BeaconBlock::Izar(BeaconBlockIzar::arbitrary(&mut u).unwrap());
+        let json = serde_json::to_value(&block).unwrap();
+
+        // The RANDAO reveal is a VRF proof, the secret of the slot followed by the nodes of
+        // its Merkle path, and the fields that Izar removed are absent.
+        assert_eq!(
+            json["body"]["randao_reveal"].as_array().map(Vec::len),
+            Some(crate::core::consts::pq::VRF_TREE_DEPTH + 1)
+        );
+        assert!(json["body"].get("eth1_data").is_none());
+        assert!(json["body"].get("sync_aggregate").is_none());
+
+        assert_eq!(
+            BeaconBlock::context_deserialize(&json, ForkName::Izar).unwrap(),
+            block
+        );
+        // No earlier variant accepts the Izar body.
+        assert_eq!(serde_json::from_value::<BeaconBlock>(json).unwrap(), block);
+    }
+
+    #[test]
+    fn bls_key_does_not_sign_an_izar_block() {
+        let spec = ForkName::Izar.make_genesis_spec(Spec::default_spec());
+        let block = BeaconBlock::empty(&spec);
+        assert!(matches!(block, BeaconBlock::Izar(_)));
+
+        let secret_key = SecretKey::random();
+        assert_eq!(
+            block.sign(&secret_key, &Fork::default(), Hash256::zero(), &spec),
+            Err(BeaconStateError::IncorrectStateVariant)
+        );
     }
 }

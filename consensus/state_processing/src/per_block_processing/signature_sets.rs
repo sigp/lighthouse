@@ -174,7 +174,7 @@ where
     };
 
     Ok(SignatureSet::single_pubkey(
-        signed_block.signature(),
+        signed_block.signature()?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -237,7 +237,7 @@ where
         .signing_root(domain);
 
     Ok(SignatureSet::single_pubkey(
-        block.body().randao_reveal(),
+        block.body().randao_reveal()?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))

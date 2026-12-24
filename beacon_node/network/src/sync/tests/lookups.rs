@@ -1248,7 +1248,7 @@ impl TestRig {
         let mut block = (*range_sync_block.block_cloned()).clone();
         let blobs = range_sync_block.block_data().blobs();
         let columns = range_sync_block.data_columns();
-        *block.signature_mut() = self.valid_signature();
+        *block.signature_mut().unwrap() = self.valid_signature();
         self.re_insert_block(Arc::new(block), blobs, columns);
     }
 

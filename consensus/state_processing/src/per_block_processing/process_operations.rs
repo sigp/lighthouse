@@ -27,7 +27,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
     process_proposer_slashings(
         state,
-        &block_body.proposer_slashings().to_cow_slice(),
+        &block_body.proposer_slashings()?.to_cow_slice(),
         verify_signatures,
         ctxt,
         spec,
@@ -50,7 +50,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     process_deposits(state, block_body.deposits(), spec)?;
     process_exits(
         state,
-        &block_body.voluntary_exits().to_cow_slice(),
+        &block_body.voluntary_exits()?.to_cow_slice(),
         verify_signatures,
         spec,
     )?;
@@ -97,7 +97,7 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
     let checks: [(&str, usize, usize); 7] = [
         (
             "proposer_slashings",
-            block_body.proposer_slashings().len(),
+            block_body.proposer_slashings_len(),
             E::MaxProposerSlashings::to_usize(),
         ),
         (
@@ -114,7 +114,10 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits().len(),
+            block_body
+                .voluntary_exits()
+                .map(|exits| exits.len())
+                .unwrap_or(0),
             E::MaxVoluntaryExits::to_usize(),
         ),
         (

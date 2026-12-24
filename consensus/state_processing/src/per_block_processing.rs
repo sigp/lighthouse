@@ -216,7 +216,7 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
-    process_eth1_data(state, block.body().eth1_data())?;
+    process_eth1_data(state, block.body().eth1_data()?)?;
     process_operations(
         state,
         block.body(),
@@ -355,7 +355,7 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     // Update the current epoch RANDAO mix.
-    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal())?;
+    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal()?)?;
 
     Ok(())
 }

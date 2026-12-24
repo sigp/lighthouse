@@ -13,7 +13,6 @@ use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_pr
 use beacon_chain::slot_clock::{SlotClock, TestingSlotClock};
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use beacon_chain::{BlockError, NotifyExecutionLayer, PayloadVerificationStatus};
-use bls::Signature;
 use execution_layer::{PayloadStatusV1, PayloadStatusV1Status};
 use lighthouse_network::types::{GossipEncoding, GossipKind};
 use lighthouse_network::{Client, GossipTopic, MessageAcceptance, MessageId, PeerId};
@@ -1648,6 +1647,7 @@ fn synthetic_anchor<E: EthSpec>(
 
     Ok((
         state,
-        SignedBeaconBlock::from_block(block, Signature::empty()),
+        SignedBeaconBlock::with_empty_signature(block)
+            .map_err(|e| Error::InternalError(format!("cannot build anchor block: {e:?}")))?,
     ))
 }

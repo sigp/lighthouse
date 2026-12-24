@@ -22,7 +22,6 @@ use crate::validator_pubkey_cache::ValidatorPubkeyCache;
 use crate::{
     BeaconChain, BeaconChainTypes, BeaconForkChoiceStore, BeaconSnapshot, ServerSentEventHandler,
 };
-use bls::Signature;
 use builder_client::Builders;
 use execution_layer::ExecutionLayer;
 use fixed_bytes::FixedBytesExtended;
@@ -1450,12 +1449,8 @@ fn make_genesis_block<E: EthSpec>(
         .update_tree_hash_cache()
         .map_err(|e| format!("Error hashing genesis state: {:?}", e))?;
 
-    Ok(SignedBeaconBlock::from_block(
-        block,
-        // Empty signature, which should NEVER be read. This isn't to-spec, but makes the genesis
-        // block consistent with every other block.
-        Signature::empty(),
-    ))
+    SignedBeaconBlock::with_empty_signature(block)
+        .map_err(|e| format!("Error building signed genesis block: {:?}", e))
 }
 
 // Helper function to return more useful errors when reading from the database.
@@ -1515,10 +1510,14 @@ fn build_data_columns_from_blobs<E: EthSpec>(
                 .kzg_commitments_merkle_proof()
                 .map_err(|e| format!("Failed to compute kzg commitments merkle proof: {e:?}"))?;
 
+            let signed_block_header = block
+                .signed_block_header()
+                .map_err(|e| format!("Failed to build signed block header: {e:?}"))?;
+
             build_data_column_sidecars_fulu(
                 kzg_commitments,
                 kzg_commitments_inclusion_proof,
-                block.signed_block_header(),
+                signed_block_header,
                 blob_cells_and_proofs_vec,
                 spec,
             )

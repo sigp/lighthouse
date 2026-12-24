@@ -610,6 +610,7 @@ mod tests {
                 BeaconBlock::Fulu(test_arbitrary_instance::<BeaconBlockFulu<Spec>>()),
                 Signature::empty(),
             )
+            .unwrap()
             .clone_as_blinded();
             let pre = LightClientHeaderFulu::block_to_light_client_header(&block).unwrap();
             let header = LightClientHeaderGloas::block_to_light_client_header(&block).unwrap();

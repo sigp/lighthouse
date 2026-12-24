@@ -5105,16 +5105,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
-        for exit in block.body().voluntary_exits() {
-            validator_monitor.register_block_voluntary_exit(&exit.message)
+        // An Izar block has no voluntary exits: they are execution requests.
+        if let Ok(voluntary_exits) = block.body().voluntary_exits() {
+            for exit in voluntary_exits {
+                validator_monitor.register_block_voluntary_exit(&exit.message)
+            }
         }
 
         for slashing in block.body().attester_slashings() {
             validator_monitor.register_block_attester_slashing(slashing)
         }
 
-        for slashing in block.body().proposer_slashings() {
-            validator_monitor.register_block_proposer_slashing(slashing)
+        // The slashings of an Izar block are of XMSS-signed headers.
+        if let Ok(proposer_slashings) = block.body().proposer_slashings_izar() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing_izar(slashing)
+            }
+        } else if let Ok(proposer_slashings) = block.body().proposer_slashings() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing(slashing)
+            }
         }
     }
 
@@ -5272,15 +5282,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             };
 
             // The bid is present on Gloas and later blocks, but not on earlier forks.
-            let bid = block.body().signed_execution_payload_bid().ok();
+            let bid = block.body().execution_payload_bid().ok();
             event_handler.register(EventKind::Block(SseBlock {
                 slot: block.slot(),
                 block: block_root,
                 execution_optimistic,
                 builder_index: bid.as_ref().map(|bid| Quoted {
-                    value: bid.message.builder_index,
+                    value: bid.builder_index,
                 }),
-                block_hash: bid.map(|bid| bid.message.block_hash),
+                block_hash: bid.map(|bid| bid.block_hash),
             }));
         }
 
@@ -6579,7 +6589,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             inner_block,
             // The block is not signed here, that is the task of a validator client.
             Signature::empty(),
-        );
+        )?;
 
         let block_size = block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
@@ -6618,7 +6628,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let state_root = state.update_tree_hash_cache()?;
         drop(state_root_timer);
 
-        let (mut block, _) = block.deconstruct();
+        let mut block = block.into_message();
         *block.state_root_mut() = state_root;
 
         let blob_items = match maybe_blobs_and_proofs {

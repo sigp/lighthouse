@@ -1788,12 +1788,33 @@ impl<E: EthSpec> ValidatorMonitor<E> {
         self.register_proposer_slashing("block", slashing)
     }
 
+    pub fn register_block_proposer_slashing_izar(&self, slashing: &types::ProposerSlashingIzar) {
+        self.register_contradictory_headers(
+            "block",
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
     fn register_proposer_slashing(&self, src: &str, slashing: &ProposerSlashing) {
-        let proposer = slashing.signed_header_1.message.proposer_index;
-        let slot = slashing.signed_header_1.message.slot;
+        self.register_contradictory_headers(
+            src,
+            &slashing.signed_header_1.message,
+            &slashing.signed_header_2.message,
+        )
+    }
+
+    fn register_contradictory_headers(
+        &self,
+        src: &str,
+        first: &types::BeaconBlockHeader,
+        second: &types::BeaconBlockHeader,
+    ) {
+        let proposer = first.proposer_index;
+        let slot = first.slot;
         let epoch = slot.epoch(E::slots_per_epoch());
-        let root_1 = slashing.signed_header_1.message.canonical_root();
-        let root_2 = slashing.signed_header_2.message.canonical_root();
+        let root_1 = first.canonical_root();
+        let root_2 = second.canonical_root();
 
         if let Some(validator) = self.get_validator(proposer) {
             let id = &validator.id;
