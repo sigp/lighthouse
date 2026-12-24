@@ -76,6 +76,13 @@ pub enum BeaconChainError {
     },
     CannotAttestToFutureState,
     AttestationValidationError(AttestationValidationError),
+    /// The signature count of the received Izar slashing exceeds the block limit.
+    AttesterSlashingSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
+    /// The slashing signatures do not use the scheme required at the current slot.
+    SlashingInconsistentWithFork(types::ForkName),
     SyncCommitteeMessageValidationError(SyncCommitteeMessageValidationError),
     ExitValidationError(ExitValidationError),
     ProposerSlashingValidationError(ProposerSlashingValidationError),

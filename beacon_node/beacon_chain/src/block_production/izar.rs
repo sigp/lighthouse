@@ -554,6 +554,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proposer_slashing_gossip() {
+        use crate::observed_operations::ObservationOutcome;
+        use types::{BeaconBlockHeader, SignedBeaconBlockHeaderIzar};
+        let (harness, keys) = genesis_harness();
+        let chain = &harness.chain;
+        let state = harness.get_current_state();
+        let domain = chain.spec.get_domain(
+            state.current_epoch(),
+            Domain::BeaconProposer,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let make_header = |leaf: u64| {
+            let message = BeaconBlockHeader {
+                slot: Slot::new(1),
+                proposer_index: 0,
+                parent_root: Hash256::ZERO,
+                state_root: Hash256::ZERO,
+                body_root: Hash256::repeat_byte(leaf as u8),
+            };
+            let signature = xmss_sign(&keys[0], message.signing_root(domain), leaf as _).unwrap();
+            SignedBeaconBlockHeaderIzar { message, signature }
+        };
+        let slashing = ProposerSlashingIzar {
+            signed_header_1: make_header(0),
+            signed_header_2: make_header(1),
+        };
+        let mut forged = slashing.clone();
+        forged.signed_header_2.signature = XmssSignature::empty();
+        assert!(
+            chain
+                .verify_proposer_slashing_izar_for_gossip(forged)
+                .is_err()
+        );
+        let ObservationOutcome::New(verified) = chain
+            .verify_proposer_slashing_izar_for_gossip(slashing.clone())
+            .unwrap()
+        else {
+            panic!("expected new slashing")
+        };
+        chain.import_proposer_slashing_izar(verified);
+        assert_eq!(
+            chain.op_pool.get_all_proposer_slashings_izar(),
+            vec![slashing.clone()]
+        );
+        assert!(matches!(
+            chain.verify_proposer_slashing_izar_for_gossip(slashing),
+            Ok(ObservationOutcome::AlreadyKnown)
+        ));
+    }
+
+    #[tokio::test]
     async fn single_attestation_gossip() {
         use crate::attestation_verification::Error;
         use types::{AttestationData, Checkpoint, SingleAttestationIzar, SubnetId};
