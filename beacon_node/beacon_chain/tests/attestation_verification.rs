@@ -163,7 +163,7 @@ fn get_valid_unaggregated_attestation<T: BeaconChainTypes>(
         committee_index: valid_attestation.committee_index().unwrap(),
         attester_index: validator_index as u64,
         data: valid_attestation.data().clone(),
-        signature: valid_attestation.signature().clone(),
+        signature: valid_attestation.signature().unwrap().clone(),
     };
 
     let subnet_id = SubnetId::compute_subnet_for_single_attestation::<T::EthSpec>(
@@ -226,7 +226,8 @@ fn get_valid_aggregated_attestation<T: BeaconChainTypes>(
         &state.fork(),
         chain.genesis_validators_root,
         &chain.spec,
-    );
+    )
+    .unwrap();
 
     (signed_aggregate, aggregator_index, aggregator_sk)
 }
@@ -943,7 +944,7 @@ async fn aggregated_gossip_verification() {
                     &chain.canonical_head.cached_head().head_fork(),
                     chain.genesis_validators_root,
                     &chain.spec,
-                )
+                ).unwrap()
             },
             |tester, err| {
                 let (val_index, _) = tester.non_aggregator();

@@ -17,6 +17,7 @@ use types::{
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Error<T> {
+    UnsupportedIzarAggregation,
     DoppelgangerProtected(PublicKeyBytes),
     UnknownToDoppelgangerService(PublicKeyBytes),
     UnknownPubkey(PublicKeyBytes),

@@ -733,7 +733,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let signing_context = self.signing_context(Domain::AggregateAndProof, signing_epoch);
 
         let message =
-            AggregateAndProof::from_attestation(aggregator_index, aggregate, selection_proof);
+            AggregateAndProof::from_attestation(aggregator_index, aggregate, selection_proof)
+                .map_err(|_| Error::UnsupportedIzarAggregation)?;
 
         let signing_method = self.doppelganger_checked_signing_method(validator_pubkey)?;
         let signature = signing_method

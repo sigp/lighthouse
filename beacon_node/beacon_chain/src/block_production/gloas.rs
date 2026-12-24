@@ -471,12 +471,14 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let _unagg_import_timer =
                 metrics::start_timer(&metrics::BLOCK_PRODUCTION_UNAGGREGATED_TIMES);
             for attestation in self.naive_aggregation_pool.read().iter() {
-                let import = |attestation: &Attestation<T::EthSpec>| {
-                    let attesting_indices =
-                        get_attesting_indices_from_state(&ops_state, attestation.to_ref())?;
-                    self.op_pool
-                        .insert_attestation(attestation.clone(), attesting_indices)
-                };
+                let import =
+                    |attestation: &Attestation<T::EthSpec>| -> Result<(), BeaconChainError> {
+                        let attesting_indices =
+                            get_attesting_indices_from_state(&ops_state, attestation.to_ref())?;
+                        self.op_pool
+                            .insert_attestation(attestation.clone(), attesting_indices)?;
+                        Ok(())
+                    };
                 if let Err(e) = import(attestation) {
                     // Don't stop block production if there's an error, just create a log.
                     error!(
@@ -541,10 +543,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attestation_2: IndexedAttestation::Electra(a.attestation_2).to_gloas()?,
                     },
                     AttesterSlashing::Gloas(a) => a,
+                    // The block body holds Gloas slashings, which cannot carry the XMSS
+                    // signatures of an Izar slashing.
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a block from before the Izar fork"
+                                .to_owned(),
+                        ));
+                    }
                 })
             })
-            .collect::<Result<Vec<_>, ssz_types::Error>>()
-            .map_err(BlockProductionError::SszTypesError)?;
+            .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
         let attestations = attestations
             .into_iter()
@@ -553,7 +562,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 // Convert Electra attestations left over from before the fork into the Gloas
                 // type. The SSZ bytes are the same, only the hash tree root differs.
                 // TODO(post-gloas): remove this conversion once mainnet has forked to Gloas.
-                Attestation::Electra(a) => Some(AttestationGloas {
+                Attestation::Electra(a) => Some(Ok(AttestationGloas {
                     aggregation_bits: ProgressiveBitList::from_bytes(
                         a.aggregation_bits.into_bytes(),
                     )
@@ -564,10 +573,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     data: a.data,
                     signature: a.signature,
                     committee_bits: a.committee_bits,
-                }),
-                Attestation::Gloas(a) => Some(a),
+                })),
+                Attestation::Gloas(a) => Some(Ok(a)),
+                // The block body holds Gloas attestations, which cannot carry the XMSS
+                // signatures of an Izar attestation.
+                Attestation::Izar(_) => Some(Err(BlockProductionError::InvalidBlockVariant(
+                    "Izar attestation in a block from before the Izar fork".to_owned(),
+                ))),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
         let slot = state.slot();
 

@@ -1940,6 +1940,12 @@ where
                     .unwrap();
                 Attestation::Base(attn)
             }
+            Attestation::Izar(mut attn) => {
+                attn.aggregation_bits
+                    .set(aggregation_bit_index, true)
+                    .unwrap();
+                Attestation::Izar(attn)
+            }
         };
 
         let aggregation_bits = attestation.get_aggregation_bits();
@@ -2268,7 +2274,7 @@ where
 
                         attestation.set_aggregation_bit(i, true).unwrap();
 
-                        *attestation.signature_mut() = {
+                        *attestation.signature_mut().unwrap() = {
                             let domain = self.spec.get_domain(
                                 attestation.data().target.epoch,
                                 Domain::BeaconAttester,
@@ -2556,7 +2562,8 @@ where
                             &fork,
                             state.genesis_validators_root(),
                             &self.spec,
-                        );
+                        )
+                        .unwrap();
 
                         Some(signed_aggregate)
                     } else {
@@ -2902,7 +2909,10 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                attestation
+                    .signature_mut()
+                    .unwrap()
+                    .add_assign(&sk.sign(message));
             }
         }
 
@@ -3012,7 +3022,10 @@ where
 
             for i in attestation.attesting_indices_to_vec() {
                 let sk = &self.validator_keypairs[i as usize].sk;
-                attestation.signature_mut().add_assign(&sk.sign(message));
+                attestation
+                    .signature_mut()
+                    .unwrap()
+                    .add_assign(&sk.sign(message));
             }
         }
 

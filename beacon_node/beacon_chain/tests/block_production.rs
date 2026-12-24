@@ -120,7 +120,7 @@ async fn produce_block_with_bad_signature_ops(
     {
         let mut signature = AggregateSignature::infinity();
         signature.add_assign(&bad_signature);
-        *attestation.signature_mut() = signature;
+        *attestation.signature_mut().unwrap() = signature;
         let attesting_indices =
             get_attesting_indices_from_state(&head.beacon_state, attestation.to_ref()).unwrap();
         harness

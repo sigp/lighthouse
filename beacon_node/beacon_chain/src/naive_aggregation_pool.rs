@@ -100,6 +100,7 @@ impl AttestationKey {
                     slot,
                 })
             }
+            AttestationRef::Izar(_) => Err(Error::UnsupportedIzarAttestation),
         }
     }
 
@@ -162,6 +163,7 @@ pub enum InsertOutcome {
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
+    UnsupportedIzarAttestation,
     /// The given `data.slot` was too low to be stored. No changes were made.
     SlotTooLow {
         slot: Slot,
@@ -184,7 +186,10 @@ pub enum Error {
     /// function.
     InconsistentBitfieldLengths,
     /// The given item was for the incorrect slot. This is an internal error.
-    IncorrectSlot { expected: Slot, actual: Slot },
+    IncorrectSlot {
+        expected: Slot,
+        actual: Slot,
+    },
 }
 
 /// Implemented for items in the `NaiveAggregationPool`. Requires that items implement `SlotData`,
@@ -671,6 +676,10 @@ mod tests {
                 .set(i, false)
                 .expect("should unset aggregation bit"),
             Attestation::Gloas(att) => att
+                .aggregation_bits
+                .set(i, false)
+                .expect("should unset aggregation bit"),
+            Attestation::Izar(att) => att
                 .aggregation_bits
                 .set(i, false)
                 .expect("should unset aggregation bit"),

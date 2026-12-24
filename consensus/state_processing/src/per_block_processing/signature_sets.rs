@@ -303,6 +303,12 @@ where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
+    if let IndexedAttestationRef::Izar(_) = indexed_attestation {
+        return Err(Error::BeaconStateError(
+            BeaconStateError::IncorrectStateVariant,
+        ));
+    }
+
     let mut pubkeys = Vec::with_capacity(indexed_attestation.attesting_indices_len());
     for &validator_idx in indexed_attestation.attesting_indices_iter() {
         pubkeys.push(
@@ -336,6 +342,12 @@ where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
+    if let IndexedAttestation::Izar(_) = indexed_attestation {
+        return Err(Error::BeaconStateError(
+            BeaconStateError::IncorrectStateVariant,
+        ));
+    }
+
     let mut pubkeys = Vec::with_capacity(indexed_attestation.attesting_indices_len());
     for &validator_idx in indexed_attestation.attesting_indices_iter() {
         pubkeys.push(
@@ -492,14 +504,20 @@ where
         indexed_attestation_signature_set(
             state,
             get_pubkey.clone(),
-            attester_slashing.attestation_1().signature(),
+            attester_slashing
+                .attestation_1()
+                .signature()
+                .map_err(|_| Error::BeaconStateError(BeaconStateError::IncorrectStateVariant))?,
             attester_slashing.attestation_1(),
             spec,
         )?,
         indexed_attestation_signature_set(
             state,
             get_pubkey,
-            attester_slashing.attestation_2().signature(),
+            attester_slashing
+                .attestation_2()
+                .signature()
+                .map_err(|_| Error::BeaconStateError(BeaconStateError::IncorrectStateVariant))?,
             attester_slashing.attestation_2(),
             spec,
         )?,

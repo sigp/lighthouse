@@ -65,6 +65,11 @@ impl<E: EthSpec> AttesterSlashingStatus<E> {
             AlreadyDoubleVoted => None,
             DoubleVote(existing) | SurroundedByExisting(existing) => {
                 match (&*existing, new_attestation) {
+                    // The slasher does not ingest Izar attestations, so it has no slashing to
+                    // build from one.
+                    (IndexedAttestation::Izar(_), _) | (_, IndexedAttestation::Izar(_)) => {
+                        return Err(Error::UnsupportedIzarAttestation);
+                    }
                     (IndexedAttestation::Base(existing_att), IndexedAttestation::Base(new)) => {
                         Some(AttesterSlashing::Base(AttesterSlashingBase {
                             attestation_1: existing_att.clone(),
@@ -84,6 +89,9 @@ impl<E: EthSpec> AttesterSlashingStatus<E> {
                 }
             }
             SurroundsExisting(existing) => match (&*existing, new_attestation) {
+                (IndexedAttestation::Izar(_), _) | (_, IndexedAttestation::Izar(_)) => {
+                    return Err(Error::UnsupportedIzarAttestation);
+                }
                 (IndexedAttestation::Base(existing_att), IndexedAttestation::Base(new)) => {
                     Some(AttesterSlashing::Base(AttesterSlashingBase {
                         attestation_1: new.clone(),
