@@ -1,0 +1,1186 @@
+{
+  "vc_context": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.context",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 1,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999987000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0101010101010101010101010101010101010101010101010101010101010101",
+        "genesis_time_unix_seconds": 1799999004,
+        "slot_duration_ns": "12000000000"
+      },
+      "fork_digest": "0x00000001",
+      "client_revision": "orbit-example",
+      "instrumentation_revision": "spec-0.19",
+      "deployment_ref": "orbit-fixture",
+      "clock": {
+        "source_process_id": "7c777777-7777-4777-8777-777777777777",
+        "wall_resolution_ns": "1000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process_start"
+      },
+      "hooks": {
+        "duty": {
+          "status": "available",
+          "description": "Scheduler discovery and terminal closure from the owning validator"
+        },
+        "packing": {
+          "status": "not_applicable",
+          "description": "No applicable hook on this fixture process"
+        },
+        "verification": {
+          "status": "not_applicable",
+          "description": "No applicable hook on this fixture process"
+        }
+      },
+      "signature_limits": {
+        "total": 1024,
+        "orbit": 128,
+        "attester_slashing": 128,
+        "xmss_signature_bytes": 2264
+      }
+    }
+  },
+  "bn_context": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.context",
+    "node_id": "orbit-proposer",
+    "process_id": "8b888888-8888-4888-8888-888888888888",
+    "service_name": "sample-bn",
+    "event_seq": 1,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999987000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0101010101010101010101010101010101010101010101010101010101010101",
+        "genesis_time_unix_seconds": 1799999004,
+        "slot_duration_ns": "12000000000"
+      },
+      "fork_digest": "0x00000001",
+      "client_revision": "orbit-example",
+      "instrumentation_revision": "spec-0.19",
+      "deployment_ref": "orbit-fixture",
+      "clock": {
+        "source_process_id": "8b888888-8888-4888-8888-888888888888",
+        "wall_resolution_ns": "1000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process_start"
+      },
+      "hooks": {
+        "duty": {
+          "status": "not_applicable",
+          "description": "No applicable hook on this fixture process"
+        },
+        "packing": {
+          "status": "available",
+          "description": "Native batch packer call after taking the proposal input view"
+        },
+        "verification": {
+          "status": "not_applicable",
+          "description": "No applicable hook on this fixture process"
+        }
+      },
+      "signature_limits": {
+        "total": 1024,
+        "orbit": 128,
+        "attester_slashing": 128,
+        "xmss_signature_bytes": 2264
+      }
+    }
+  },
+  "receiver_context": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.context",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 1,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999987000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0101010101010101010101010101010101010101010101010101010101010101",
+        "genesis_time_unix_seconds": 1799999004,
+        "slot_duration_ns": "12000000000"
+      },
+      "fork_digest": "0x00000001",
+      "client_revision": "orbit-example",
+      "instrumentation_revision": "spec-0.19",
+      "deployment_ref": "orbit-fixture",
+      "clock": {
+        "source_process_id": "9c999999-9999-4999-8999-999999999999",
+        "wall_resolution_ns": "1000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process_start"
+      },
+      "hooks": {
+        "duty": {
+          "status": "not_applicable",
+          "description": "No applicable hook on this fixture process"
+        },
+        "packing": {
+          "status": "not_applicable",
+          "description": "No applicable hook on this fixture process"
+        },
+        "verification": {
+          "status": "available",
+          "description": "Ordinary XMSS verification call including exact known cache hits"
+        }
+      },
+      "signature_limits": {
+        "total": 1024,
+        "orbit": 128,
+        "attester_slashing": 128,
+        "xmss_signature_bytes": 2264
+      }
+    }
+  },
+  "failed_schedule": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_scheduled",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 2,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999987400000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "failed-duty"
+      },
+      "revision": 0,
+      "slot": 82,
+      "proposer_index": 4,
+      "known": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "unix_ns": "1799999987400000000",
+        "mono_ns": "87400000000"
+      },
+      "scheduled_publish_unix_ns": "1799999988000000000"
+    }
+  },
+  "failed_pack": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.proposal_attempt",
+    "node_id": "orbit-proposer",
+    "process_id": "8b888888-8888-4888-8888-888888888888",
+    "service_name": "sample-bn",
+    "event_seq": 2,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999988050000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "failed_pack"
+      },
+      "duty": {
+        "duty": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "id": "failed-duty"
+        },
+        "revision": 0
+      },
+      "slot": 82,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1799999988050000000",
+          "mono_ns": "188050000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "built",
+      "reason": "none",
+      "candidate_root": "0x0303030303030303030303030303030303030303030303030303030303030303",
+      "packing": {
+        "started": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1799999988034000000",
+          "mono_ns": "188034000000"
+        },
+        "selection_cut": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1799999988036000000",
+          "mono_ns": "188036000000"
+        },
+        "finished": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1799999988048000000",
+          "mono_ns": "188048000000"
+        },
+        "outcome": "completed",
+        "eligible": {
+          "scope": "snapshot",
+          "core": 225,
+          "orbit": 32
+        },
+        "selected": {
+          "core": 224,
+          "orbit": 32
+        },
+        "attester_slashing": {
+          "reserved": 4,
+          "selected": 2
+        },
+        "ordinary_limit": 1020
+      },
+      "parent_root": {
+        "missing": "not_exposed"
+      }
+    }
+  },
+  "failed_signing": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_completed",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 3,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999988070000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "failed-duty"
+      },
+      "revision": 0,
+      "slot": 82,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "unix_ns": "1799999988070000000",
+          "mono_ns": "88070000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "failed",
+      "reason": "signing",
+      "proposal_attempt": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "failed_pack"
+      },
+      "block_root": {
+        "missing": "not_reached"
+      },
+      "cl_publication": {
+        "missing": "not_reached"
+      },
+      "published_at": {
+        "missing": "not_reached"
+      }
+    }
+  },
+  "success_schedule": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_scheduled",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 4,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1799999999990000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "success-duty"
+      },
+      "revision": 0,
+      "slot": 83,
+      "proposer_index": 4,
+      "known": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "unix_ns": "1799999999990000000",
+        "mono_ns": "99990000000"
+      },
+      "scheduled_publish_unix_ns": "1800000000000000000"
+    }
+  },
+  "first_attempt": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.proposal_attempt",
+    "node_id": "orbit-proposer",
+    "process_id": "8b888888-8888-4888-8888-888888888888",
+    "service_name": "sample-bn",
+    "event_seq": 3,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000020000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "first_attempt"
+      },
+      "duty": {
+        "duty": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "id": "success-duty"
+        },
+        "revision": 0
+      },
+      "slot": 83,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000020000000",
+          "mono_ns": "200020000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "built",
+      "reason": "none",
+      "candidate_root": {
+        "missing": "not_exposed"
+      },
+      "packing": {
+        "started": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000004000000",
+          "mono_ns": "200004000000"
+        },
+        "selection_cut": {
+          "missing": "not_applicable"
+        },
+        "finished": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000018000000",
+          "mono_ns": "200018000000"
+        },
+        "outcome": "completed",
+        "eligible": {
+          "scope": "examined",
+          "core": 0,
+          "orbit": 0
+        },
+        "selected": {
+          "core": 0,
+          "orbit": 0
+        },
+        "attester_slashing": {
+          "reserved": {
+            "missing": "not_applicable"
+          },
+          "selected": 0
+        },
+        "ordinary_limit": {
+          "missing": "not_applicable"
+        }
+      },
+      "parent_root": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+    }
+  },
+  "packed": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.proposal_attempt",
+    "node_id": "orbit-proposer",
+    "process_id": "8b888888-8888-4888-8888-888888888888",
+    "service_name": "sample-bn",
+    "event_seq": 4,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000045000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "packed"
+      },
+      "duty": {
+        "duty": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "id": "success-duty"
+        },
+        "revision": 0
+      },
+      "slot": 83,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000045000000",
+          "mono_ns": "200045000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "built",
+      "reason": "none",
+      "candidate_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+      "packing": {
+        "started": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000029000000",
+          "mono_ns": "200029000000"
+        },
+        "selection_cut": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000031000000",
+          "mono_ns": "200031000000"
+        },
+        "finished": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000043000000",
+          "mono_ns": "200043000000"
+        },
+        "outcome": "completed",
+        "eligible": {
+          "scope": "examined",
+          "core": 225,
+          "orbit": 32
+        },
+        "selected": {
+          "core": 224,
+          "orbit": 32
+        },
+        "attester_slashing": {
+          "reserved": 4,
+          "selected": 2
+        },
+        "ordinary_limit": 1020
+      },
+      "parent_root": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+    }
+  },
+  "published": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_completed",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 5,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000072000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "success-duty"
+      },
+      "revision": 0,
+      "slot": 83,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "unix_ns": "1800000000072000000",
+          "mono_ns": "100072000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "published",
+      "reason": "none",
+      "proposal_attempt": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "packed"
+      },
+      "block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+      "cl_publication": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "origin-83"
+      },
+      "published_at": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "unix_ns": "1800000000061000000",
+        "mono_ns": "200061000000"
+      }
+    }
+  },
+  "old_schedule": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_scheduled",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 6,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000009000000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "revised-duty"
+      },
+      "revision": 0,
+      "slot": 84,
+      "proposer_index": 4,
+      "known": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "unix_ns": "1800000009000000000",
+        "mono_ns": "109000000000"
+      },
+      "scheduled_publish_unix_ns": "1800000012000000000"
+    }
+  },
+  "superseded": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_completed",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 7,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000009100000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "revised-duty"
+      },
+      "revision": 0,
+      "slot": 84,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "unix_ns": "1800000009100000000",
+          "mono_ns": "109100000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "superseded",
+      "reason": "schedule_changed",
+      "proposal_attempt": {
+        "missing": "not_reached"
+      },
+      "block_root": {
+        "missing": "not_reached"
+      },
+      "cl_publication": {
+        "missing": "not_reached"
+      },
+      "published_at": {
+        "missing": "not_reached"
+      }
+    }
+  },
+  "new_schedule": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_scheduled",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 8,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000009100000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "revised-duty"
+      },
+      "revision": 1,
+      "slot": 84,
+      "proposer_index": 4,
+      "known": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "unix_ns": "1800000009100000000",
+        "mono_ns": "109100000000"
+      },
+      "scheduled_publish_unix_ns": "1800000012000000000"
+    }
+  },
+  "missed": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_completed",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 9,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000012255000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "revised-duty"
+      },
+      "revision": 1,
+      "slot": 84,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "unix_ns": "1800000012255000000",
+          "mono_ns": "112255000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "missed_deadline",
+      "reason": "deadline",
+      "proposal_attempt": {
+        "missing": "not_reached"
+      },
+      "block_root": {
+        "missing": "not_reached"
+      },
+      "cl_publication": {
+        "missing": "not_reached"
+      },
+      "published_at": {
+        "missing": "not_reached"
+      },
+      "deadline_unix_ns": "1800000012250000000"
+    }
+  },
+  "cancelled_schedule": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_scheduled",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 10,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000022000000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "cancelled-duty"
+      },
+      "revision": 0,
+      "slot": 85,
+      "proposer_index": 4,
+      "known": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "unix_ns": "1800000022000000000",
+        "mono_ns": "122000000000"
+      },
+      "scheduled_publish_unix_ns": "1800000024000000000"
+    }
+  },
+  "cancelled": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_completed",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 11,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000022500000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "cancelled-duty"
+      },
+      "revision": 0,
+      "slot": 85,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "unix_ns": "1800000022500000000",
+          "mono_ns": "122500000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "cancelled",
+      "reason": "shutdown",
+      "proposal_attempt": {
+        "missing": "not_reached"
+      },
+      "block_root": {
+        "missing": "not_reached"
+      },
+      "cl_publication": {
+        "missing": "not_reached"
+      },
+      "published_at": {
+        "missing": "not_reached"
+      }
+    }
+  },
+  "missing_schedule": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_completed",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 12,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000036500000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "unseen-duty"
+      },
+      "revision": 0,
+      "slot": 86,
+      "proposer_index": 4,
+      "closed": {
+        "at": {
+          "process_id": "7c777777-7777-4777-8777-777777777777",
+          "unix_ns": "1800000036500000000",
+          "mono_ns": "136500000000"
+        },
+        "cause": "expired"
+      },
+      "outcome": "unknown",
+      "reason": "none",
+      "proposal_attempt": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "unobserved-attempt"
+      },
+      "block_root": {
+        "missing": "not_exposed"
+      },
+      "cl_publication": {
+        "missing": "not_exposed"
+      },
+      "published_at": {
+        "missing": "not_exposed"
+      }
+    }
+  },
+  "missing_terminal": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.duty_scheduled",
+    "node_id": "orbit-proposer",
+    "process_id": "7c777777-7777-4777-8777-777777777777",
+    "service_name": "sample-vc",
+    "event_seq": 13,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000047600000000",
+    "mode": "production",
+    "data": {
+      "duty": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "id": "pending-duty"
+      },
+      "revision": 0,
+      "slot": 87,
+      "proposer_index": 4,
+      "known": {
+        "process_id": "7c777777-7777-4777-8777-777777777777",
+        "unix_ns": "1800000047600000000",
+        "mono_ns": "147600000000"
+      },
+      "scheduled_publish_unix_ns": "1800000048000000000"
+    }
+  },
+  "not_reached": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.block_verification",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 2,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000150000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "not_reached"
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000000150000000",
+          "mono_ns": "300150000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "not_reached",
+      "reason": "deferred",
+      "counts_coverage": "not_reached",
+      "fresh_verifications": {
+        "missing": "not_reached"
+      },
+      "cache_hits": {
+        "missing": "not_reached"
+      },
+      "slot": 83,
+      "block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+      "cl_processing": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "unobserved-processing"
+      },
+      "started": {
+        "missing": "not_reached"
+      },
+      "finished": {
+        "missing": "not_reached"
+      },
+      "input_signatures": 256
+    }
+  },
+  "partial_invalid": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.block_verification",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 3,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000190000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "partial_invalid"
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000000190000000",
+          "mono_ns": "300190000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "invalid",
+      "reason": "invalid_signature",
+      "counts_coverage": "partial",
+      "fresh_verifications": 7,
+      "cache_hits": {
+        "missing": "not_exposed"
+      },
+      "slot": 83,
+      "block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+      "cl_processing": {
+        "missing": "not_exposed"
+      },
+      "started": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000180000000",
+        "mono_ns": "300180000000"
+      },
+      "finished": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000188000000",
+        "mono_ns": "300188000000"
+      },
+      "input_signatures": 256
+    }
+  },
+  "worker_cancelled": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.block_verification",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 4,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000230000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "worker_cancelled"
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000000230000000",
+          "mono_ns": "300230000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "cancelled",
+      "reason": "cancelled",
+      "counts_coverage": "partial",
+      "fresh_verifications": 9,
+      "cache_hits": 4,
+      "slot": 83,
+      "block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+      "cl_processing": {
+        "missing": "not_exposed"
+      },
+      "started": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000220000000",
+        "mono_ns": "300220000000"
+      },
+      "finished": {
+        "missing": "not_reached"
+      },
+      "input_signatures": 256
+    }
+  },
+  "valid_retry": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.block_verification",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 5,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000000330000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "valid_retry"
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000000330000000",
+          "mono_ns": "300330000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "valid",
+      "reason": "none",
+      "counts_coverage": "complete",
+      "fresh_verifications": 32,
+      "cache_hits": 224,
+      "slot": 83,
+      "block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+      "cl_processing": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "receiver-83"
+      },
+      "started": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000320000000",
+        "mono_ns": "300320000000"
+      },
+      "finished": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000328000000",
+        "mono_ns": "300328000000"
+      },
+      "input_signatures": 256
+    }
+  },
+  "empty": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.block_verification",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 6,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000012200000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "empty"
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000012200000000",
+          "mono_ns": "312200000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "valid",
+      "reason": "none",
+      "counts_coverage": "complete",
+      "fresh_verifications": 0,
+      "cache_hits": 0,
+      "slot": 84,
+      "block_root": "0x0505050505050505050505050505050505050505050505050505050505050505",
+      "cl_processing": {
+        "missing": "not_exposed"
+      },
+      "started": {
+        "missing": "not_applicable"
+      },
+      "finished": {
+        "missing": "not_applicable"
+      },
+      "input_signatures": 0
+    }
+  },
+  "shared_batch": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.orbit.block_verification",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 7,
+    "context_id": "orbit-fixture",
+    "timestamp_unix_ns": "1800000012500000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "shared_batch"
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000012500000000",
+          "mono_ns": "312500000000"
+        },
+        "cause": "resolved"
+      },
+      "outcome": "valid",
+      "reason": "none",
+      "counts_coverage": "partial",
+      "fresh_verifications": 112,
+      "cache_hits": {
+        "missing": "not_exposed"
+      },
+      "slot": 84,
+      "block_root": "0x0909090909090909090909090909090909090909090909090909090909090909",
+      "cl_processing": {
+        "missing": "not_exposed"
+      },
+      "started": {
+        "missing": "not_applicable"
+      },
+      "finished": {
+        "missing": "not_applicable"
+      },
+      "input_signatures": 240
+    }
+  },
+  "cl_publication": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.object_publication",
+    "node_id": "orbit-proposer",
+    "process_id": "8b888888-8888-4888-8888-888888888888",
+    "service_name": "sample-bn",
+    "event_seq": 5,
+    "context_id": "cl-fixture",
+    "timestamp_unix_ns": "1800000000062000000",
+    "mode": "production",
+    "data": {
+      "publication": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "id": "origin-83"
+      },
+      "object_kind": "beacon_block",
+      "object": {
+        "kind": "beacon_block",
+        "slot": 83,
+        "beacon_block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+        "proposer_index": 4
+      },
+      "message": {
+        "topic": "/eth2/00000001/beacon_block/ssz_snappy",
+        "gossip_id": "0xabababababababababababababababababababab"
+      },
+      "role": "originator",
+      "origin": {
+        "basis": "local_duty",
+        "reference": "duty-0"
+      },
+      "handoff": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "unix_ns": "1800000000057000000",
+        "mono_ns": "200057000000"
+      },
+      "invoked": {
+        "process_id": "8b888888-8888-4888-8888-888888888888",
+        "unix_ns": "1800000000061000000",
+        "mono_ns": "200061000000"
+      },
+      "result": {
+        "stage": "network",
+        "outcome": "accepted",
+        "at": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000062000000",
+          "mono_ns": "200062000000"
+        },
+        "reason": "none"
+      },
+      "closed": {
+        "at": {
+          "process_id": "8b888888-8888-4888-8888-888888888888",
+          "unix_ns": "1800000000062000000",
+          "mono_ns": "200062000000"
+        },
+        "cause": "resolved"
+      }
+    }
+  },
+  "cl_processed": {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.object_processed",
+    "node_id": "orbit-receiver",
+    "process_id": "9c999999-9999-4999-8999-999999999999",
+    "service_name": "sample-bn",
+    "event_seq": 8,
+    "context_id": "cl-fixture",
+    "timestamp_unix_ns": "1800000000332000000",
+    "mode": "production",
+    "data": {
+      "attempt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "receiver-83"
+      },
+      "receipt": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "id": "receipt-83"
+      },
+      "object_kind": "beacon_block",
+      "object": {
+        "kind": "beacon_block",
+        "slot": 83,
+        "beacon_block_root": "0x0404040404040404040404040404040404040404040404040404040404040404",
+        "proposer_index": 4
+      },
+      "message": {
+        "topic": "/eth2/00000001/beacon_block/ssz_snappy",
+        "gossip_id": "0xabababababababababababababababababababab"
+      },
+      "decode_started": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000302000000",
+        "mono_ns": "300302000000"
+      },
+      "decode_finished": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000304000000",
+        "mono_ns": "300304000000"
+      },
+      "validation_started": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000305000000",
+        "mono_ns": "300305000000"
+      },
+      "validation_finished": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000332000000",
+        "mono_ns": "300332000000"
+      },
+      "reason": "none",
+      "readiness_gaps": {
+        "import": "not_exposed",
+        "data_availability": "not_applicable",
+        "execution": "not_applicable"
+      },
+      "outcome": "accepted",
+      "submitted": {
+        "process_id": "9c999999-9999-4999-8999-999999999999",
+        "unix_ns": "1800000000300000000",
+        "mono_ns": "300300000000"
+      },
+      "admission": {
+        "outcome": "accepted",
+        "at": {
+          "missing": "not_exposed"
+        }
+      },
+      "closed": {
+        "at": {
+          "process_id": "9c999999-9999-4999-8999-999999999999",
+          "unix_ns": "1800000000332000000",
+          "mono_ns": "300332000000"
+        },
+        "cause": "resolved"
+      }
+    }
+  }
+}
