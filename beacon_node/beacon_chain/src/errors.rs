@@ -91,6 +91,8 @@ pub enum BeaconChainError {
     SnapshotCacheLockTimeout,
     IncorrectStateForAttestation(RelativeEpochError),
     InvalidValidatorPubkeyBytes(bls::Error),
+    /// A BLS key was used where an XMSS identifier was required or vice versa.
+    UnexpectedValidatorKeyFormat,
     ValidatorPubkeyCacheIncomplete(usize),
     SignatureSetError(SignatureSetError),
     BlockSignatureVerifierError(state_processing::block_signature_verifier::Error),

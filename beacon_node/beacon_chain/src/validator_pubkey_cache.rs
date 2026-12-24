@@ -16,7 +16,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use store::{DBColumn, Error as StoreError, StoreItem, StoreOp};
 use tracing::instrument;
-use types::{BeaconState, Hash256};
+use types::{BeaconState, Hash256, is_legacy_pubkey};
 
 /// Provides a mapping of `validator_index -> validator_publickey`.
 ///
@@ -30,8 +30,15 @@ use types::{BeaconState, Hash256};
 /// The cache only holds finalized validators (see `Self::import_new_pubkeys`). Validators that are
 /// not finalized yet can differ between forks and must be read from a `BeaconState` (see
 /// `Self::get_for_state` and `HeadPubkeys`).
+///
+/// From Izar on a validator is named by `XMSS_DEPOSIT_PREFIX` followed by its XMSS public key,
+/// which is no BLS public key. The cache knows such a validator by that name and by its index
+/// (`Self::get_index`, `Self::get_pubkey_bytes`), and has no decompressed key for it
+/// (`Self::get`). Its XMSS public key is read from a `BeaconState`.
 pub struct ValidatorPubkeyCache<T: BeaconChainTypes> {
-    pubkeys: Vec<PublicKey>,
+    /// The decompressed BLS public key of each validator, `None` for a validator that an XMSS
+    /// public key names.
+    pubkeys: Vec<Option<PublicKey>>,
     indices: HashMap<PublicKeyBytes, usize>,
     pubkey_bytes: Vec<PublicKeyBytes>,
     _phantom: PhantomData<T>,
@@ -127,6 +134,12 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
             }
             new_pubkeys.truncate(num_finalized);
 
+            // A prefixed identifier is legal only in the Izar registry. Before
+            // Izar every key still has to pass BLS decompression.
+            let izar = state.fork_name_unchecked().izar_enabled();
+            if new_pubkeys.iter().any(|key| is_legacy_pubkey(key) == izar) {
+                return Err(BeaconChainError::UnexpectedValidatorKeyFormat);
+            }
             self.import(new_pubkeys)
         } else {
             // Fast path for the case where there are no new deposits: all keys from state are
@@ -149,39 +162,47 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         let is_initial_import = self.pubkeys.is_empty();
 
         // Helper to insert a decompressed key
-        let mut insert_key =
-            |pubkey_bytes: PublicKeyBytes, pubkey: PublicKey| -> Result<(), BeaconChainError> {
-                let i = self.pubkeys.len();
+        let mut insert_key = |pubkey_bytes: PublicKeyBytes,
+                              pubkey: Option<PublicKey>|
+         -> Result<(), BeaconChainError> {
+            let i = self.pubkeys.len();
 
-                if self.indices.contains_key(&pubkey_bytes) {
-                    return Err(BeaconChainError::DuplicateValidatorPublicKey);
-                }
+            if self.indices.contains_key(&pubkey_bytes) {
+                return Err(BeaconChainError::DuplicateValidatorPublicKey);
+            }
 
-                // Stage the new validator key for writing to disk.
-                // It will be committed atomically when the block being imported is written to disk.
-                // Notably it is NOT written while the write lock on the cache is held.
-                // See: https://github.com/sigp/lighthouse/issues/2327
-                store_ops.push(StoreOp::KeyValueOp(
-                    DatabasePubkey::from_pubkey(&pubkey)
-                        .as_kv_store_op(DatabasePubkey::key_for_index(i)),
-                ));
+            // Stage the new validator key for writing to disk.
+            // It will be committed atomically when the block being imported is written to disk.
+            // Notably it is NOT written while the write lock on the cache is held.
+            // See: https://github.com/sigp/lighthouse/issues/2327
+            store_ops.push(StoreOp::KeyValueOp(
+                DatabasePubkey::new(&pubkey_bytes, pubkey.as_ref())
+                    .as_kv_store_op(DatabasePubkey::key_for_index(i)),
+            ));
 
-                self.pubkeys.push(pubkey);
-                self.pubkey_bytes.push(pubkey_bytes);
-                self.indices.insert(pubkey_bytes, i);
-                Ok(())
-            };
+            self.pubkeys.push(pubkey);
+            self.pubkey_bytes.push(pubkey_bytes);
+            self.indices.insert(pubkey_bytes, i);
+            Ok(())
+        };
+
+        // The name of an XMSS public key is no BLS public key: there is nothing to decompress.
+        let decompress = |pubkey_bytes: &PublicKeyBytes| -> Result<_, BeaconChainError> {
+            if is_legacy_pubkey(pubkey_bytes) {
+                pubkey_bytes
+                    .try_into()
+                    .map(Some)
+                    .map_err(BeaconChainError::InvalidValidatorPubkeyBytes)
+            } else {
+                Ok(None)
+            }
+        };
 
         if is_initial_import {
             // On first startup, decompress keys in parallel for better performance
-            let decompressed: Vec<(PublicKeyBytes, PublicKey)> = validator_keys
+            let decompressed: Vec<(PublicKeyBytes, Option<PublicKey>)> = validator_keys
                 .into_par_iter()
-                .map(|pubkey_bytes| {
-                    let pubkey = (&pubkey_bytes)
-                        .try_into()
-                        .map_err(BeaconChainError::InvalidValidatorPubkeyBytes)?;
-                    Ok((pubkey_bytes, pubkey))
-                })
+                .map(|pubkey_bytes| Ok((pubkey_bytes, decompress(&pubkey_bytes)?)))
                 .collect::<Result<Vec<_>, BeaconChainError>>()?;
 
             for (pubkey_bytes, pubkey) in decompressed {
@@ -190,9 +211,7 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         } else {
             // Sequential path for incremental updates
             for pubkey_bytes in validator_keys {
-                let pubkey = (&pubkey_bytes)
-                    .try_into()
-                    .map_err(BeaconChainError::InvalidValidatorPubkeyBytes)?;
+                let pubkey = decompress(&pubkey_bytes)?;
                 insert_key(pubkey_bytes, pubkey)?;
             }
         }
@@ -200,9 +219,19 @@ impl<T: BeaconChainTypes> ValidatorPubkeyCache<T> {
         Ok(store_ops)
     }
 
-    /// Get the public key for a validator with index `i`.
+    /// Get the BLS public key for a validator with index `i`.
+    ///
+    /// Returns `None` for a validator that an XMSS public key names.
     pub fn get(&self, i: usize) -> Option<&PublicKey> {
-        self.pubkeys.get(i)
+        self.pubkeys.get(i)?.as_ref()
+    }
+
+    /// What the database holds for the validator with index `i`.
+    pub fn get_database_pubkey(&self, i: usize) -> Option<DatabasePubkey> {
+        Some(DatabasePubkey::new(
+            self.pubkey_bytes.get(i)?,
+            self.pubkeys.get(i)?.as_ref(),
+        ))
     }
 
     /// Get the public key for the validator with index `i` in `state`.
@@ -363,6 +392,9 @@ impl<'a, T: BeaconChainTypes> HeadPubkeys<'a, T> {
 /// Wrapper for a public key stored in the database.
 ///
 /// Keyed by the validator index as `Hash256::from_low_u64_be(index)`.
+///
+/// The bytes are the uncompressed BLS public key of the validator, or, for a validator that an
+/// XMSS public key names, the 48 bytes of that name. The length tells the two apart.
 #[derive(Encode, Decode)]
 pub struct DatabasePubkey {
     pubkey: SmallVec<[u8; PUBLIC_KEY_UNCOMPRESSED_BYTES_LEN]>,
@@ -393,11 +425,31 @@ impl DatabasePubkey {
         }
     }
 
-    pub fn as_pubkey(&self) -> Result<(PublicKey, PublicKeyBytes), BeaconChainError> {
+    /// The item for the validator named `pubkey_bytes`, with the BLS public key `pubkey` that
+    /// they decompress to, if any.
+    fn new(pubkey_bytes: &PublicKeyBytes, pubkey: Option<&PublicKey>) -> Self {
+        match pubkey {
+            Some(pubkey) => Self::from_pubkey(pubkey),
+            None => Self {
+                pubkey: SmallVec::from_slice(&pubkey_bytes.serialize()),
+            },
+        }
+    }
+
+    /// The BLS public key of the validator, if it has one, and the 48 bytes that name it.
+    pub fn as_pubkey(&self) -> Result<(Option<PublicKey>, PublicKeyBytes), BeaconChainError> {
+        if self.pubkey.len() == bls::PUBLIC_KEY_BYTES_LEN {
+            let pubkey_bytes = PublicKeyBytes::deserialize(&self.pubkey)
+                .map_err(BeaconChainError::InvalidValidatorPubkeyBytes)?;
+            if is_legacy_pubkey(&pubkey_bytes) {
+                return Err(BeaconChainError::UnexpectedValidatorKeyFormat);
+            }
+            return Ok((None, pubkey_bytes));
+        }
         let pubkey = PublicKey::deserialize_uncompressed(&self.pubkey)
             .map_err(BeaconChainError::InvalidValidatorPubkeyBytes)?;
         let pubkey_bytes = pubkey.compress();
-        Ok((pubkey, pubkey_bytes))
+        Ok((Some(pubkey), pubkey_bytes))
     }
 }
 
@@ -1116,5 +1168,48 @@ mod test {
         let cache_from_disk =
             ValidatorPubkeyCache::<T>::load_from_store(victim.chain.store.clone()).unwrap();
         assert_eq!(cache_from_disk.get(new_index), Some(&keypair_b.pk));
+    }
+
+    /// A validator that an XMSS public key names is known by that name and by its index, in
+    /// memory and on disk, next to validators with BLS public keys, and has no BLS public key.
+    #[test]
+    fn validators_named_by_xmss_public_keys() {
+        let keypair = types::test_utils::generate_deterministic_keypair(0);
+        let bls_name = PublicKeyBytes::from(&keypair.pk);
+        let xmss_names = [1u8, 2]
+            .map(|byte| types::xmss_deposit_pubkey(&types::XmssPublicKey::from([byte; 40])));
+        assert!(xmss_names.iter().all(|name| name.decompress().is_err()));
+
+        let store = get_store();
+        let mut cache = ValidatorPubkeyCache::<T> {
+            pubkeys: vec![],
+            indices: HashMap::new(),
+            pubkey_bytes: vec![],
+            _phantom: PhantomData,
+        };
+        // The first import decompresses in parallel, the later ones one by one.
+        let mut store_ops = cache.import(vec![xmss_names[0], bls_name]).unwrap();
+        store_ops.extend(cache.import(vec![xmss_names[1]]).unwrap());
+        store
+            .do_atomically_with_block_and_blobs_cache(store_ops)
+            .unwrap();
+        assert!(matches!(
+            cache.import(vec![xmss_names[0]]),
+            Err(BeaconChainError::DuplicateValidatorPublicKey)
+        ));
+
+        let cache_from_disk = ValidatorPubkeyCache::<T>::load_from_store(store).unwrap();
+        for cache in [&cache, &cache_from_disk] {
+            assert_eq!(cache.len(), 3);
+            for (index, name) in [(0, xmss_names[0]), (1, bls_name), (2, xmss_names[1])] {
+                assert_eq!(cache.get_index(&name), Some(index));
+                assert_eq!(cache.get_pubkey_bytes(index), Some(&name));
+            }
+            assert_eq!(cache.get(0), None);
+            assert_eq!(cache.get(1), Some(&keypair.pk));
+            assert_eq!(cache.get(2), None);
+            assert_eq!(cache.get_pubkey_from_pubkey_bytes(&xmss_names[0]), None);
+            assert!(cache.get_or_decompress(&xmss_names[0]).is_none());
+        }
     }
 }

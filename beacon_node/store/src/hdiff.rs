@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use superstruct::superstruct;
 use types::state::HistoricalSummary;
-use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator};
+use types::{BeaconState, ChainSpec, Epoch, EthSpec, Hash256, Slot, Validator, ValidatorIzar};
 
 static EMPTY_PUBKEY: LazyLock<PublicKeyBytes> = LazyLock::new(PublicKeyBytes::empty);
 
@@ -26,6 +26,7 @@ pub enum Error {
     Compression(std::io::Error),
     InvalidSszState(ssz::DecodeError),
     InvalidBalancesLength,
+    InvalidValidatorDiff,
     LessThanStart(Slot, Slot),
 }
 
@@ -100,6 +101,7 @@ pub struct HDiffBuffer {
     balances: Vec<u64>,
     inactivity_scores: Vec<u64>,
     validators: Vec<Validator>,
+    izar: bool,
     historical_roots: Vec<Hash256>,
     historical_summaries: Vec<HistoricalSummary>,
 }
@@ -118,8 +120,12 @@ pub struct HDiffBuffer {
 ///   this strategy the HDiff code is easily mantainable across forks, as new fields are covered
 ///   automatically. xdelta3 algorithm showed diff compute and apply times of ~200 ms on a mainnet
 ///   state from Apr 2023 (570k indexes), and a 92kB diff size.
+///
+/// V0 uses the original sparse validator deltas. For Izar, V1 writes the full
+/// Izar record at each changed index. This also represents changes to zero
+/// addresses and thresholds without reserving sentinel values.
 #[superstruct(
-    variants(V0),
+    variants(V0, V1),
     variant_attributes(derive(Debug, PartialEq, Encode, Decode))
 )]
 #[derive(Debug, PartialEq, Encode, Decode)]
@@ -198,6 +204,7 @@ impl HDiffBuffer {
         let balances = balances_list.to_vec();
 
         HDiffBuffer {
+            izar: beacon_state.fork_name_unchecked().izar_enabled(),
             state,
             balances,
             inactivity_scores,
@@ -262,13 +269,26 @@ impl HDiff {
             &target.inactivity_scores,
             config,
         )?;
-        let validators_diff =
-            ValidatorsDiff::compute(&source.validators, &target.validators, config)?;
+        let validators_diff = if target.izar {
+            ValidatorsDiff::compute_izar(&source.validators, &target.validators, config)?
+        } else {
+            ValidatorsDiff::compute(&source.validators, &target.validators, config)?
+        };
         let historical_roots =
             AppendOnlyDiff::compute(&source.historical_roots, &target.historical_roots)?;
         let historical_summaries =
             AppendOnlyDiff::compute(&source.historical_summaries, &target.historical_summaries)?;
 
+        if target.izar {
+            return Ok(HDiff::V1(HDiffV1 {
+                state_diff,
+                balances_diff,
+                inactivity_scores_diff,
+                validators_diff,
+                historical_roots,
+                historical_summaries,
+            }));
+        }
         Ok(HDiff::V0(HDiffV0 {
             state_diff,
             balances_diff,
@@ -285,8 +305,14 @@ impl HDiff {
         self.balances_diff().apply(&mut source.balances, config)?;
         self.inactivity_scores_diff()
             .apply(&mut source.inactivity_scores, config)?;
-        self.validators_diff()
-            .apply(&mut source.validators, config)?;
+        source.izar = matches!(self, HDiff::V1(_));
+        if source.izar {
+            self.validators_diff()
+                .apply_izar(&mut source.validators, config)?;
+        } else {
+            self.validators_diff()
+                .apply(&mut source.validators, config)?;
+        }
         self.historical_roots().apply(&mut source.historical_roots);
         self.historical_summaries()
             .apply(&mut source.historical_summaries);
@@ -435,7 +461,58 @@ impl CompressedU64Diff {
     }
 }
 
+#[derive(Encode, Decode)]
+struct IzarValidatorDiffEntry {
+    index: u64,
+    validator: ValidatorIzar,
+}
+
 impl ValidatorsDiff {
+    fn compute_izar(
+        xs: &[Validator],
+        ys: &[Validator],
+        config: &StoreConfig,
+    ) -> Result<Self, Error> {
+        if xs.len() > ys.len() {
+            return Err(Error::DiffDeletionsNotSupported);
+        }
+        let mut bytes = Vec::new();
+        for (index, validator) in ys.iter().enumerate() {
+            if xs.get(index) != Some(validator) {
+                IzarValidatorDiffEntry {
+                    index: index as u64,
+                    validator: validator.clone().into(),
+                }
+                .ssz_append(&mut bytes);
+            }
+        }
+        Ok(Self {
+            bytes: config.compress_bytes(&bytes).map_err(Error::Compression)?,
+        })
+    }
+
+    fn apply_izar(&self, xs: &mut Vec<Validator>, config: &StoreConfig) -> Result<(), Error> {
+        let bytes = config
+            .decompress_bytes(&self.bytes)
+            .map_err(Error::Compression)?;
+        let mut previous = None;
+        for chunk in bytes.chunks(<IzarValidatorDiffEntry as Decode>::ssz_fixed_len()) {
+            let entry = IzarValidatorDiffEntry::from_ssz_bytes(chunk)
+                .map_err(|_| Error::InvalidValidatorDiff)?;
+            let index = usize::try_from(entry.index).map_err(|_| Error::InvalidValidatorDiff)?;
+            if previous.is_some_and(|last| index <= last) {
+                return Err(Error::InvalidValidatorDiff);
+            }
+            previous = Some(index);
+            if index == xs.len() {
+                xs.push(entry.validator.into());
+            } else {
+                *xs.get_mut(index).ok_or(Error::InvalidValidatorDiff)? = entry.validator.into();
+            }
+        }
+        Ok(())
+    }
+
     pub fn compute(
         xs: &[Validator],
         ys: &[Validator],
@@ -814,6 +891,60 @@ mod tests {
     use rand::{Rng, SeedableRng, rng, rngs::SmallRng};
 
     #[test]
+    fn izar_validator_changes_survive_persistence() {
+        use types::{
+            Address, ForkName, MinimalEthSpec as E, VrfRoot, XmssPublicKey, xmss_deposit_pubkey,
+        };
+        let config = StoreConfig::default();
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let mut state = BeaconState::<E>::from_ssz_bytes(
+            &types::test_utils::izar::empty_izar_state_bytes(),
+            &spec,
+        )
+        .unwrap();
+        let key = xmss_deposit_pubkey(&XmssPublicKey::from([1; 40]));
+        let mut validator = Validator {
+            version: 2,
+            pubkey: key,
+            execution_address: Address::repeat_byte(3),
+            vrf_root: VrfRoot::repeat_byte(4),
+            max_effective_balance: 64_000_000_000,
+            ..Validator::default()
+        };
+        state.set_validators_from_iter([validator.clone()]).unwrap();
+        let pre_root = state.canonical_root().unwrap();
+        let pre = HDiffBuffer::from_state(state.clone());
+        validator.max_effective_balance = 96_000_000_000;
+        validator.execution_address = Address::ZERO;
+        let second = Validator {
+            pubkey: xmss_deposit_pubkey(&XmssPublicKey::from([5; 40])),
+            ..validator.clone()
+        };
+        state
+            .set_validators_from_iter([validator, second.clone()])
+            .unwrap();
+        let post_root = state.canonical_root().unwrap();
+        let post = HDiffBuffer::from_state(state);
+        let encoded = HDiff::compute(&pre, &post, &config).unwrap().as_ssz_bytes();
+        assert_eq!(encoded[0], 1);
+        let diff = HDiff::from_ssz_bytes(&encoded).unwrap();
+        let mut restored = pre.clone();
+        diff.apply(&mut restored, &config).unwrap();
+        assert_eq!(restored, post);
+        let mut rebuilt = restored.as_state::<E>(&spec).unwrap();
+        assert_eq!(rebuilt.canonical_root().unwrap(), post_root);
+        assert_eq!(rebuilt.get_validator_index(&key).unwrap(), Some(0));
+        assert_eq!(
+            rebuilt.get_validator_index(&second.pubkey).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            pre.as_state::<E>(&spec).unwrap().canonical_root().unwrap(),
+            pre_root
+        );
+    }
+
+    #[test]
     fn default_storage_strategy() {
         let config = HierarchyConfig::default();
         config.validate().unwrap();
@@ -975,6 +1106,7 @@ mod tests {
             state: vec![0, 1, 2, 3, 3, 2, 1, 0],
             balances: pre_balances,
             inactivity_scores: pre_inactivity_scores,
+            izar: false,
             validators: pre_validators,
             historical_roots: pre_historical_roots,
             historical_summaries: pre_historical_summaries,
@@ -983,6 +1115,7 @@ mod tests {
             state: vec![0, 1, 3, 2, 2, 3, 1, 1],
             balances: post_balances,
             inactivity_scores: post_inactivity_scores,
+            izar: false,
             validators: post_validators,
             historical_roots: post_historical_roots,
             historical_summaries: post_historical_summaries,
