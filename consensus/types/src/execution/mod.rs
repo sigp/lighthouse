@@ -6,6 +6,7 @@ mod bls_to_execution_change;
 mod dumb_macros;
 mod execution_payload_bid;
 mod execution_payload_envelope;
+mod izar_payload_envelope;
 #[macro_use]
 mod execution_payload_header;
 mod execution_proof;
@@ -41,6 +42,7 @@ pub use execution_requests::{
     ExecutionRequests, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsIzar,
     ExecutionRequestsRef, RequestType, WithdrawalRequests,
 };
+pub use izar_payload_envelope::{ExecutionPayloadEnvelopeIzar, SignedExecutionPayloadEnvelopeIzar};
 pub use payload::{
     AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
     BlindedPayloadDeneb, BlindedPayloadElectra, BlindedPayloadFulu, BlindedPayloadRef,
@@ -49,7 +51,7 @@ pub use payload::{
     NewPayloadRequest, OwnedExecPayload, VersionedHashes,
 };
 pub use signed_bls_to_execution_change::SignedBlsToExecutionChange;
-pub use signed_execution_payload_bid::SignedExecutionPayloadBid;
+pub use signed_execution_payload_bid::{SignedExecutionPayloadBid, SignedExecutionPayloadBidIzar};
 pub use signed_execution_payload_envelope::{
     ExecutionPayloadBody, ExecutionPayloadHeaderGloas, SignedExecutionPayloadEnvelope,
     SignedExecutionPayloadEnvelopeSummary,
