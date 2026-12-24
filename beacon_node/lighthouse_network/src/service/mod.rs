@@ -53,6 +53,7 @@ pub mod cl_telemetry;
 mod gossip_cache;
 pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
+mod traffic_telemetry;
 pub mod utils;
 mod vote_observation;
 
@@ -282,6 +283,8 @@ impl<E: EthSpec> Network<E> {
 
         let local_peer_id = network_globals.local_peer_id();
 
+        let traffic =
+            traffic_telemetry::Traffic::new::<E>(&ctx.chain_spec, &ctx.fork_context, &config)?;
         let (gossipsub, update_gossipsub_scores) = {
             let thresholds = lighthouse_gossip_thresholds();
 
@@ -358,6 +361,13 @@ impl<E: EthSpec> Network<E> {
             )
             .map_err(|e| format!("Could not construct gossipsub: {:?}", e))?;
 
+            #[cfg(feature = "gossipsub-payload-observer")]
+            if let Some(traffic) = &traffic {
+                gossipsub = gossipsub
+                    .with_payload_observer(traffic.observer())
+                    .with_partial_payload_observer(traffic.partial_observer());
+            }
+
             // If metrics are enabled for libp2p build the configuration
             if let Some(ref mut registry) = ctx.libp2p_registry {
                 gossipsub = gossipsub.with_metrics(
@@ -395,13 +405,17 @@ impl<E: EthSpec> Network<E> {
             (gossipsub, update_gossipsub_scores)
         };
 
-        let eth2_rpc = RPC::new(
+        let mut eth2_rpc = RPC::new(
             ctx.fork_context.clone(),
             config.enable_light_client_server,
             config.inbound_rate_limiter_config.clone(),
             config.outbound_rate_limiter_config.clone(),
             seq_number,
         );
+
+        if let Some(traffic) = &traffic {
+            eth2_rpc.set_bandwidth(traffic.rpc.clone());
+        }
 
         let discovery = {
             // Build and start the discovery sub-behaviour
@@ -489,6 +503,12 @@ impl<E: EthSpec> Network<E> {
             config.enable_mplex,
         )
         .map_err(|e| format!("Failed to build transport: {:?}", e))?;
+
+        let transport = if let Some(traffic) = &traffic {
+            utils::instrument_stream_transport(transport, traffic.stream.clone())
+        } else {
+            transport
+        };
 
         // use the executor for libp2p
         struct Executor(task_executor::TaskExecutor);

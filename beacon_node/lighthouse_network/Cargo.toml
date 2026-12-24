@@ -6,6 +6,9 @@ edition = { workspace = true }
 autotests = false
 
 [features]
+default = ["gossipsub-payload-observer"]
+# Compiled in by default. Dormant until the operator selects the bandwidth profile.
+gossipsub-payload-observer = ["eth_telemetry/gossipsub-payload-observer"]
 spec-minimal = ["types/spec-minimal"]
 
 [dependencies]

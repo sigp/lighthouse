@@ -371,11 +371,15 @@ mod tests {
             .saturating_sub(12 * 30);
         let genesis_hex = format!("{genesis_root:#x}");
         let mut config = Config::new("http://127.0.0.1:1", "orbit-votes-test", "test").unwrap();
-        if let Ok(endpoint) = std::env::var("LIGHTHOUSE_ORBIT_VOTE_TEST_COLLECTOR") {
-            config.endpoint = endpoint.clone();
-            config.settings.endpoint = endpoint;
-            config.settings.protocol = Protocol::HttpProtobuf;
-        }
+        let collector_enabled =
+            if let Ok(endpoint) = std::env::var("LIGHTHOUSE_ORBIT_VOTE_TEST_COLLECTOR") {
+                config.endpoint = endpoint.clone();
+                config.settings.endpoint = endpoint;
+                config.settings.protocol = Protocol::HttpProtobuf;
+                true
+            } else {
+                false
+            };
         config.cl_context_data = Some(eth_telemetry::cl::context(
             &genesis_hex,
             genesis,
@@ -386,6 +390,16 @@ mod tests {
             true,
             eth_telemetry::client::NETWORK_LIBRARY_REVISION,
         ));
+        // The wire replay checks that the bandwidth context is independent of vote sampling.
+        if collector_enabled {
+            config.bandwidth_context_data = Some(serde_json::json!({
+                "network":"orbit-test", "genesis_validators_root":genesis_hex,
+                "genesis_time_unix_ns": Duration::from_secs(genesis).as_nanos().to_string(),
+                "slot_duration_ns":Duration::from_secs(12).as_nanos().to_string(),
+                "client_version":"orbit-votes-test", "network_library_revision":eth_telemetry::client::NETWORK_LIBRARY_REVISION,
+                "instrumentation_revision":"orbit-votes-test", "deployment_ref":"test", "subscription_config_ref":"test"
+            }));
+        }
         config.vote_config = Some(cl_votes::Config {
             profiles,
             genesis_root: genesis_hex,
@@ -499,6 +513,9 @@ mod tests {
         assert_eq!(generated("eth.cl.object_received"), 3);
         assert_eq!(generated("eth.cl.object_publication"), 2);
         assert!(generated("eth.cl.attestation_subscription") >= 2);
-        assert_eq!(generated("eth.cl.traffic_context"), 0);
+        assert_eq!(
+            generated("eth.cl.traffic_context"),
+            u64::from(collector_enabled)
+        );
     }
 }

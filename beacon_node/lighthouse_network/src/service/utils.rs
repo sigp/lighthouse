@@ -33,6 +33,20 @@ pub struct Context<'a> {
 
 type BoxedTransport = Boxed<(PeerId, StreamMuxerBox)>;
 
+pub(crate) fn instrument_stream_transport(
+    transport: BoxedTransport,
+    bytes: Arc<eth_telemetry::bandwidth::IoBytes>,
+) -> BoxedTransport {
+    transport
+        .map(move |(peer, muxer), _| {
+            (
+                peer,
+                super::traffic_telemetry::CountingMuxer::wrap(muxer, bytes.clone()),
+            )
+        })
+        .boxed()
+}
+
 /// The implementation supports TCP/IP, QUIC (experimental) over UDP, noise as the encryption layer, and
 /// yamux as the multiplexing layer (when using TCP). Mplex can be optionally enabled.
 pub fn build_transport(

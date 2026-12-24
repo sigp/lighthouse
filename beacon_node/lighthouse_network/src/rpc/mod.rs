@@ -34,6 +34,7 @@ pub use methods::{
 };
 pub use protocol::{Protocol, RPCError};
 
+pub(crate) mod bandwidth;
 pub(crate) mod codec;
 pub mod config;
 mod handler;
@@ -147,11 +148,16 @@ pub struct RPC<Id: ReqId, E: EthSpec> {
     events: Vec<BehaviourAction<Id, E>>,
     fork_context: Arc<ForkContext>,
     enable_light_client_server: bool,
+    bandwidth: Option<eth_telemetry::bandwidth::RpcIo>,
     /// A sequential counter indicating when data gets modified.
     seq_number: u64,
 }
 
 impl<Id: ReqId, E: EthSpec> RPC<Id, E> {
+    pub(crate) fn set_bandwidth(&mut self, bandwidth: eth_telemetry::bandwidth::RpcIo) {
+        self.bandwidth = Some(bandwidth);
+    }
+
     pub fn new(
         fork_context: Arc<ForkContext>,
         enable_light_client_server: bool,
@@ -176,6 +182,7 @@ impl<Id: ReqId, E: EthSpec> RPC<Id, E> {
             events: Vec::new(),
             fork_context,
             enable_light_client_server,
+            bandwidth: None,
             seq_number,
         }
     }
@@ -307,6 +314,7 @@ where
                 fork_context: self.fork_context.clone(),
                 max_rpc_size: self.fork_context.spec.max_payload_size as usize,
                 enable_light_client_server: self.enable_light_client_server,
+                bandwidth: self.bandwidth.clone(),
                 phantom: PhantomData,
             },
             (),
@@ -330,6 +338,7 @@ where
                 fork_context: self.fork_context.clone(),
                 max_rpc_size: self.fork_context.spec.max_payload_size as usize,
                 enable_light_client_server: self.enable_light_client_server,
+                bandwidth: self.bandwidth.clone(),
                 phantom: PhantomData,
             },
             (),
