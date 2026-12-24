@@ -226,10 +226,10 @@ impl GossipVerifiedProposerPreferences {
         let gossip_verified = GossipVerifiedProposerPreferences { signed_preferences };
 
         ctx.gossip_verified_proposer_preferences_cache
-            .insert_seen_validator(&gossip_verified);
+            .insert_preferences(gossip_verified.clone());
 
         ctx.gossip_verified_proposer_preferences_cache
-            .insert_preferences(gossip_verified.clone());
+            .insert_seen_validator(&gossip_verified);
 
         Ok(gossip_verified)
     }

@@ -36,12 +36,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use types::{
     Address, BlobsList, Epoch, EthSpec, ExecPayload, ExecutionBlockHash, ForkName, Hash256,
-    PayloadAttestationData, ProposerPreparationData, Slot, Spec,
+    KzgProofs, PayloadAttestationData, ProposerPreparationData, Slot, Spec,
 };
 
 type E = Spec;
 
-/// Slot duration for Gnosis and Chiado, where the re-org cutoff is 833ms.
+/// Slot duration for Gnosis and Chiado, where the re-org cutoff is 834ms.
 const SHORT_SLOT_DURATION_MS: u64 = 5000;
 
 // Test that the deposit_contract endpoint returns the correct chain_id and address.
@@ -359,7 +359,7 @@ pub async fn proposer_boost_re_org_short_slots_before_cutoff() {
 pub async fn proposer_boost_re_org_short_slots_on_cutoff() {
     proposer_boost_re_org_test(ReOrgTest {
         slot_duration_ms: Some(SHORT_SLOT_DURATION_MS),
-        proposal_delay: Some(Duration::from_millis(833)),
+        proposal_delay: Some(Duration::from_millis(834)),
         should_re_org: false,
         ..Default::default()
     })
@@ -1551,7 +1551,10 @@ async fn http_published_gloas_block_fetches_columns(
             .write()
             .insert(PendingEnvelopeData {
                 envelope: Arc::new(envelope.message),
-                blobs: Some(Arc::new(BlobsList::<E>::default())),
+                blobs_and_proofs: Some((
+                    Arc::new(BlobsList::<E>::default()),
+                    KzgProofs::<E>::default(),
+                )),
             });
     }
 
@@ -1649,8 +1652,8 @@ async fn envelope_publishes_retrieved_columns_awaiting_publication() {
         .body()
         .signed_execution_payload_bid()
         .expect("Gloas block should have a bid")
-        .message()
-        .blob_kzg_commitments()
+        .message
+        .blob_kzg_commitments
         .clone();
     let blobs_bundle = harness
         .execution_block_generator()
