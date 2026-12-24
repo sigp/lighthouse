@@ -1,9 +1,10 @@
 [package]
 name = "libp2p-gossipsub"
-edition.workspace = true
-rust-version = { workspace = true }
+edition = "2024"
+rust-version = "1.89"
 description = "Gossipsub protocol for libp2p"
 version = "0.51.0"
+publish = false
 authors = ["Age Manning <Age@AgeManning.com>"]
 license = "MIT"
 repository = "https://github.com/libp2p/rust-libp2p"
@@ -15,46 +16,43 @@ metrics = ["prometheus-client"]
 partial-messages = []
 
 [dependencies]
-asynchronous-codec = { workspace = true }
+asynchronous-codec = { version = "0.7" }
 base64 = "0.23"
 byteorder = "1.5"
-bytes.workspace = true
+bytes = "1.12"
 either = "1.16"
 fnv = "1.0"
-futures = { workspace = true }
-futures-timer = { workspace = true }
-hashlink = { workspace = true }
+futures = "0.3"
+futures-timer = "3.0"
+hashlink = "0.12"
 hex_fmt = "0.3"
-web-time = { workspace = true }
-libp2p-core = { workspace = true }
-libp2p-identity = { workspace = true, features = ["rand"] }
-libp2p-swarm = { workspace = true }
-prost = { workspace = true }
-prost-codec = { workspace = true }
-rand = { workspace = true }
+web-time = "1.1"
+libp2p-core = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+libp2p-identity = { version = "0.3.1", features = ["rand"] }
+libp2p-swarm = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+prost = "0.14"
+prost-codec = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+rand = "0.10"
 regex = "1.13"
 serde = { version = "1", optional = true, features = ["derive"] }
-sha2 = { workspace = true }
-tracing = { workspace = true }
+sha2 = "0.11"
+tracing = "0.1"
 
 # Metrics dependencies
-prometheus-client = { workspace = true, optional = true }
+prometheus-client = { version = "0.25", optional = true }
 
 [dev-dependencies]
-libp2p-core = { workspace = true }
-libp2p-swarm-test = { path = "../../swarm-test" }
-quickcheck = { workspace = true }
-tracing-test = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros"] }
+libp2p-core = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+libp2p-swarm-test = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+quickcheck = { package = "quickcheck-ext", git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
+tokio = { version = "1.53", default-features = false, features = ["rt", "rt-multi-thread", "time", "macros"] }
 
 [target.'cfg(target_family="wasm")'.dependencies]
-futures-timer = { workspace = true, features = ["wasm-bindgen"] }
-getrandom = { workspace = true }
+futures-timer = { version = "3.0", features = ["wasm-bindgen"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 # Passing arguments to the docsrs builder in order to properly document cfg's.
 # More information: https://docs.rs/about/builds#cross-compiling
 [package.metadata.docs.rs]
 all-features = true
-
-[lints]
-workspace = true
