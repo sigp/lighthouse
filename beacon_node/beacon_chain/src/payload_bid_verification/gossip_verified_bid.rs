@@ -375,29 +375,42 @@ pub struct GossipVerifiedPayloadBid<E: EthSpec> {
 }
 
 impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
-    pub fn new<T>(
-        signed_bid: Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+    fn verify_message<T: BeaconChainTypes<EthSpec = E>>(
+        bid: &ExecutionPayloadBid<E>,
         ctx: &GossipVerificationContext<'_, T>,
-    ) -> Result<Self, PayloadBidError>
-    where
-        T: BeaconChainTypes<EthSpec = E>,
-    {
-        let bid_slot = signed_bid.message.slot;
-        let bid_parent = BidParent::from_bid(&signed_bid.message);
-        let bid_parent_block_root = signed_bid.message.parent_block_root;
-        let bid_value = signed_bid.message.value;
+        izar: bool,
+        verify: impl FnOnce(&BeaconState<E>) -> Result<(), PayloadBidError>,
+    ) -> Result<u64, PayloadBidError> {
+        let bid_slot = bid.slot;
+        let bid_parent = BidParent::from_bid(bid);
+        let bid_parent_block_root = bid.parent_block_root;
+        let bid_value = bid.value;
         verify_bid_slot_range(ctx.slot_clock, bid_slot, ctx.spec)?;
         verify_bid_after_payload_attestation_due(ctx.slot_clock, bid_slot, ctx.spec)?;
 
         // TODO(gloas): Extract into `bid_value_over_threshold` on the bid cache and potentially
         // make this more sophisticated than just a <= check.
-        if let Some(cached_bid) = ctx
-            .gossip_verified_payload_bid_cache
-            .get_highest_bid(bid_slot, bid_parent)
-            && bid_value <= cached_bid.message.value
+        if ctx
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(bid_slot)
+            .izar_enabled()
+            != izar
+        {
+            return Err(PayloadBidError::BadSignature);
+        }
+        let cached_value = if izar {
+            ctx.gossip_verified_payload_bid_cache
+                .izar_value(bid_slot, bid_parent)
+        } else {
+            ctx.gossip_verified_payload_bid_cache
+                .get_highest_bid(bid_slot, bid_parent)
+                .map(|cached| cached.message.value)
+        };
+        if let Some(cached_value) = cached_value
+            && bid_value <= cached_value
         {
             return Err(PayloadBidError::BidValueBelowCached {
-                cached_value: cached_bid.message.value,
+                cached_value,
                 incoming_value: bid_value,
             });
         }
@@ -417,7 +430,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             });
         }
 
-        verify_bid_payment_and_blobs(&signed_bid.message, ctx.spec)?;
+        verify_bid_payment_and_blobs(bid, ctx.spec)?;
 
         let parent_block = parent_block.ok_or(PayloadBidError::ParentBlockRootUnknown {
             parent_block_root: bid_parent_block_root,
@@ -471,27 +484,32 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             ctx.spec,
         )?;
 
-        let Some(proposer_preferences) = ctx
-            .gossip_verified_proposer_preferences_cache
-            .get_preferences(&bid_slot, dependent_root)
-        else {
-            return Err(PayloadBidError::NoProposerPreferences { slot: bid_slot });
-        };
+        let cache = ctx.gossip_verified_proposer_preferences_cache;
+        let proposer_preferences = if izar {
+            cache
+                .get_izar(bid_slot, dependent_root)
+                .map(|p| p.message.clone())
+        } else {
+            cache
+                .get_preferences(&bid_slot, dependent_root)
+                .map(|p| p.message.clone())
+        }
+        .ok_or(PayloadBidError::NoProposerPreferences { slot: bid_slot })?;
 
-        if signed_bid.message.fee_recipient != proposer_preferences.message.fee_recipient {
+        if bid.fee_recipient != proposer_preferences.fee_recipient {
             return Err(PayloadBidError::InvalidFeeRecipient);
         }
 
         let parent_gas_limit = ctx
             .observed_execution_payloads
-            .get_gas_limit(signed_bid.message.parent_block_hash)
+            .get_gas_limit(bid.parent_block_hash)
             .ok_or(PayloadBidError::ParentExecutionPayloadUnknown {
-                parent_block_hash: signed_bid.message.parent_block_hash,
+                parent_block_hash: bid.parent_block_hash,
             })?;
         if !is_gas_limit_target_compatible(
             parent_gas_limit,
-            signed_bid.message.gas_limit,
-            proposer_preferences.message.target_gas_limit,
+            bid.gas_limit,
+            proposer_preferences.target_gas_limit,
         )? {
             return Err(PayloadBidError::InvalidGasLimit);
         }
@@ -499,8 +517,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
         let fork_choice = ctx.canonical_head.fork_choice_read_lock();
 
         // TODO(gloas) should we reprocess a dropped bid when the head changes to its parent?
-        if !is_bid_compatible_with_head(&cached_head, &fork_choice, &signed_bid.message, ctx.spec)?
-        {
+        if !is_bid_compatible_with_head(&cached_head, &fork_choice, bid, ctx.spec)? {
             return Err(PayloadBidError::BidNotCompatibleWithHead {
                 parent_block_root: bid_parent_block_root,
             });
@@ -516,11 +533,11 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             // Head compatibility also permits a bid on the head's parent.
             cached_head.parent_random()?
         };
-        if signed_bid.message.prev_randao != expected_randao {
+        if bid.prev_randao != expected_randao {
             return Err(PayloadBidError::InvalidPrevRandao { slot: bid_slot });
         }
 
-        let builder_index = signed_bid.message.builder_index;
+        let builder_index = bid.builder_index;
         verify_builder_eligibility(builder_index, head_state, ctx.spec)?;
 
         let bid_limit = head_state.get_builder_bid_limit(builder_index)?;
@@ -537,31 +554,38 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             });
         }
 
-        verify_builder_can_cover_bid(&signed_bid.message, head_state, ctx.spec)?;
+        verify_builder_can_cover_bid(bid, head_state, ctx.spec)?;
 
-        if parent_payload_exits_builder::<T>(
-            &signed_bid.message,
-            &parent_block,
-            head_state,
-            ctx.store,
-        )? {
+        if parent_payload_exits_builder::<T>(bid, &parent_block, head_state, ctx.store)? {
             return Err(PayloadBidError::BuilderExitPending {
-                builder_index: signed_bid.message.builder_index,
+                builder_index: bid.builder_index,
             });
         }
 
-        execution_payload_bid_signature_set(
-            head_state,
-            |i| get_builder_pubkey_from_state(head_state, i),
-            &signed_bid,
-            ctx.spec,
-        )
-        .map_err(|_| PayloadBidError::BadSignature)?
-        .ok_or(PayloadBidError::BadSignature)?
-        .verify()
-        .then_some(())
-        .ok_or(PayloadBidError::BadSignature)?;
+        verify(head_state)?;
+        Ok(bid_limit)
+    }
 
+    pub fn new<T>(
+        signed_bid: Arc<SignedExecutionPayloadBid<T::EthSpec>>,
+        ctx: &GossipVerificationContext<'_, T>,
+    ) -> Result<Self, PayloadBidError>
+    where
+        T: BeaconChainTypes<EthSpec = E>,
+    {
+        Self::verify_message(&signed_bid.message, ctx, false, |head_state| {
+            execution_payload_bid_signature_set(
+                head_state,
+                |i| get_builder_pubkey_from_state(head_state, i),
+                &signed_bid,
+                ctx.spec,
+            )
+            .map_err(|_| PayloadBidError::BadSignature)?
+            .ok_or(PayloadBidError::BadSignature)?
+            .verify()
+            .then_some(())
+            .ok_or(PayloadBidError::BadSignature)
+        })?;
         let gossip_verified_bid = GossipVerifiedPayloadBid { signed_bid };
 
         ctx.gossip_verified_payload_bid_cache
@@ -584,6 +608,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             spec: &self.spec,
             store: &self.store,
         }
+    }
+
+    /// Validate an external bid for propagation. Retain only the value and per-builder count.
+    pub fn verify_payload_bid_izar_for_gossip(
+        &self,
+        signed: &types::SignedExecutionPayloadBidIzar<T::EthSpec>,
+    ) -> Result<(), PayloadBidError> {
+        use state_processing::per_block_processing::xmss_signature_sets::execution_payload_bid_xmss_signature_set;
+        let ctx = self.payload_bid_gossip_verification_context();
+        let limit =
+            GossipVerifiedPayloadBid::verify_message(&signed.message, &ctx, true, |state| {
+                execution_payload_bid_xmss_signature_set(state, signed, &self.spec)
+                    .map_err(|_| PayloadBidError::BadSignature)?
+                    .ok_or(PayloadBidError::BadSignature)?
+                    .verify()
+                    .then_some(())
+                    .ok_or(PayloadBidError::BadSignature)
+            })?;
+        ctx.gossip_verified_payload_bid_cache
+            .observe_izar(&signed.message, limit)
     }
 
     /// Returns `Ok(GossipVerifiedPayloadBid)` if the supplied `bid` should be forwarded onto the

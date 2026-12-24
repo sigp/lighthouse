@@ -1537,15 +1537,16 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         .send_gossip_proposer_slashing_izar(message_id, peer_id, proposer_slashing),
                 )
             }
-            // The beacon chain does not verify the builder bids and the proposer preferences of
-            // the Izar fork, which carry XMSS signatures. They are neither forwarded nor held
-            // against the peer.
-            PubsubMessage::ExecutionPayloadBidIzar(_) => {
-                self.ignore_unverified_izar_gossip(message_id, peer_id, "execution_payload_bid")
-            }
-            PubsubMessage::ProposerPreferencesIzar(_) => {
-                self.ignore_unverified_izar_gossip(message_id, peer_id, "proposer_preferences")
-            }
+            PubsubMessage::ExecutionPayloadBidIzar(bid) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_execution_payload_bid_izar(message_id, peer_id, bid),
+                ),
+            PubsubMessage::ProposerPreferencesIzar(preferences) => self
+                .handle_beacon_processor_send_result(
+                    self.network_beacon_processor
+                        .send_gossip_proposer_preferences_izar(message_id, peer_id, preferences),
+                ),
             PubsubMessage::AttesterSlashing(attester_slashing) => {
                 debug!(
                     %peer_id,
@@ -1694,22 +1695,6 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 )
             }
         }
-    }
-
-    /// Tells gossipsub to neither forward nor penalise a message of the Izar fork that the beacon
-    /// chain has no verification for.
-    fn ignore_unverified_izar_gossip(
-        &mut self,
-        message_id: MessageId,
-        peer_id: PeerId,
-        kind: &'static str,
-    ) {
-        trace!(%peer_id, kind, "Ignoring a gossip message of the Izar fork");
-        self.libp2p.report_message_validation_result(
-            &peer_id,
-            message_id,
-            MessageAcceptance::Ignore,
-        );
     }
 
     fn handle_beacon_processor_send_result(

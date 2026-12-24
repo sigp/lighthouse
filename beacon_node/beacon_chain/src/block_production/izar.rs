@@ -554,6 +554,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proposer_preferences_gossip() {
+        use crate::proposer_preferences_verification::ProposerPreferencesError;
+        use types::{ProposerPreferences, SignedProposerPreferencesIzar};
+        let (harness, keys) = genesis_harness();
+        let chain = &harness.chain;
+        let state = harness.get_current_state();
+        let domain = chain.spec.get_domain(
+            state.current_epoch(),
+            Domain::ProposerPreferences,
+            &state.fork(),
+            state.genesis_validators_root(),
+        );
+        let proposal_slot = Slot::new(2);
+        let index = state
+            .get_beacon_proposer_index(proposal_slot, &chain.spec)
+            .unwrap();
+        let dependent_root = chain.canonical_head.cached_head().head_block_root();
+        let message = ProposerPreferences {
+            proposal_slot,
+            validator_index: index as u64,
+            dependent_root,
+            fee_recipient: Default::default(),
+            target_gas_limit: 30_000_000,
+        };
+        let mut signed = SignedProposerPreferencesIzar {
+            message,
+            signature: XmssSignature::empty(),
+        };
+        assert!(matches!(
+            chain.verify_proposer_preferences_izar_for_gossip(Arc::new(signed.clone())),
+            Err(ProposerPreferencesError::BadSignature)
+        ));
+        signed.signature = xmss_sign(&keys[index], signed.message.signing_root(domain), 0).unwrap();
+        chain
+            .verify_proposer_preferences_izar_for_gossip(Arc::new(signed.clone()))
+            .unwrap();
+        assert!(matches!(
+            chain.verify_proposer_preferences_izar_for_gossip(Arc::new(signed)),
+            Err(ProposerPreferencesError::AlreadySeen { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn proposer_slashing_gossip() {
         use crate::observed_operations::ObservationOutcome;
         use types::{BeaconBlockHeader, SignedBeaconBlockHeaderIzar};

@@ -39,6 +39,8 @@ type HighestBidMap<E> = BTreeMap<Slot, HashMap<BidParent, GossipVerifiedPayloadB
 pub struct GossipBidCacheInner<E: EthSpec> {
     /// The current best bid for each `(slot, BidParent)`.
     highest_bid: HighestBidMap<E>,
+    /// Izar bids only participate in gossip. Keep values, never propose an external bid.
+    izar_values: BTreeMap<Slot, HashMap<BidParent, u64>>,
     /// The number of gossip-verified bids accepted for each `(BidParent, BuilderIndex)`, per slot.
     ///
     /// Used to enforce the builder bid limit for each parent and slot.
@@ -63,6 +65,58 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
         Self {
             inner: RwLock::new(GossipBidCacheInner::default()),
         }
+    }
+
+    pub(super) fn izar_value(&self, slot: Slot, parent: BidParent) -> Option<u64> {
+        self.inner
+            .read()
+            .izar_values
+            .get(&slot)?
+            .get(&parent)
+            .copied()
+    }
+
+    /// Recheck the per-builder and highest-bid limits atomically after signature verification.
+    pub(super) fn observe_izar(
+        &self,
+        bid: &ExecutionPayloadBid<E>,
+        limit: u64,
+    ) -> Result<(), super::PayloadBidError> {
+        let slot = bid.slot;
+        let parent = BidParent::from_bid(bid);
+        let builder_index = bid.builder_index;
+        let mut inner = self.inner.write();
+        if let Some(&cached_value) = inner
+            .izar_values
+            .get(&slot)
+            .and_then(|values| values.get(&parent))
+            && cached_value >= bid.value
+        {
+            return Err(super::PayloadBidError::BidValueBelowCached {
+                cached_value,
+                incoming_value: bid.value,
+            });
+        }
+        let count = inner
+            .builder_bid_counts
+            .entry(slot)
+            .or_default()
+            .entry((parent, builder_index))
+            .or_default();
+        if *count >= limit {
+            return Err(super::PayloadBidError::BuilderBidLimitReached {
+                builder_index,
+                slot,
+                limit,
+            });
+        }
+        *count = count.saturating_add(1);
+        inner
+            .izar_values
+            .entry(slot)
+            .or_default()
+            .insert(parent, bid.value);
+        Ok(())
     }
 
     /// Get the highest-value cached bid for `(slot, bid_parent)`, if one exists.
@@ -136,6 +190,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBidCache<E> {
     pub fn prune(&self, current_slot: Slot) {
         let mut inner = self.inner.write();
         inner.highest_bid = inner.highest_bid.split_off(&current_slot);
+        inner.izar_values = inner.izar_values.split_off(&current_slot);
         inner.builder_bid_counts = inner.builder_bid_counts.split_off(&current_slot);
     }
 }
@@ -153,6 +208,28 @@ mod tests {
     use crate::payload_bid_verification::gossip_verified_bid::GossipVerifiedPayloadBid;
 
     type E = Spec;
+
+    #[test]
+    fn izar_rechecks_limits_and_keeps_gossip_out_of_local_production() {
+        let cache = GossipVerifiedPayloadBidCache::<E>::new();
+        let mut bid = ExecutionPayloadBid::<E> {
+            value: 1,
+            slot: Slot::new(2),
+            ..Default::default()
+        };
+        let key = BidParent::from_bid(&bid);
+        cache.observe_izar(&bid, 1).unwrap();
+        assert!(cache.observe_izar(&bid, 1).is_err());
+        bid.value = 2;
+        assert!(cache.observe_izar(&bid, 1).is_err());
+        bid.builder_index = 1;
+        cache.observe_izar(&bid, 1).unwrap();
+        assert_eq!(cache.izar_value(bid.slot, key), Some(2));
+        assert!(cache.get_highest_bid(bid.slot, key).is_none());
+        cache.prune(bid.slot + 1);
+        assert!(cache.izar_value(bid.slot, key).is_none());
+        assert_eq!(cache.builder_bid_count(&bid.slot, key, 1), 0);
+    }
 
     fn make_gossip_verified(
         slot: Slot,

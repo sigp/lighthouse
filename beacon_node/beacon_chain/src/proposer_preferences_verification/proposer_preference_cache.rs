@@ -8,6 +8,8 @@ use parking_lot::RwLock;
 use types::{Hash256, SignedProposerPreferences, Slot};
 
 pub struct GossipVerifiedProposerPreferenceCache {
+    /// Izar gossip is retained for bid validation only. Local production has no builder dependency.
+    izar: RwLock<BTreeMap<(Slot, Hash256), Arc<types::SignedProposerPreferencesIzar>>>,
     /// Mapping of `(proposal_slot, dependent_root)` to `GossipVerifiedProposerPreferences`
     preferences: RwLock<BTreeMap<(Slot, Hash256), GossipVerifiedProposerPreferences>>,
     /// Mapping of `proposal_slot` to `(dependent_root, validator_index)`
@@ -17,6 +19,7 @@ pub struct GossipVerifiedProposerPreferenceCache {
 impl Default for GossipVerifiedProposerPreferenceCache {
     fn default() -> Self {
         Self {
+            izar: Default::default(),
             preferences: RwLock::new(BTreeMap::new()),
             seen: RwLock::new(BTreeMap::new()),
         }
@@ -82,7 +85,28 @@ impl GossipVerifiedProposerPreferenceCache {
             .insert((dependent_root, validator_index));
     }
 
+    pub(crate) fn get_izar(
+        &self,
+        slot: Slot,
+        root: Hash256,
+    ) -> Option<Arc<types::SignedProposerPreferencesIzar>> {
+        self.izar.read().get(&(slot, root)).cloned()
+    }
+
+    pub(super) fn insert_izar(&self, signed: Arc<types::SignedProposerPreferencesIzar>) -> bool {
+        let key = (signed.message.proposal_slot, signed.message.dependent_root);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.izar.write().entry(key) {
+            entry.insert(signed);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn prune(&self, current_slot: Slot) {
+        self.izar
+            .write()
+            .retain(|&(slot, _), _| slot >= current_slot);
         self.preferences
             .write()
             .retain(|&(slot, _), _| slot >= current_slot);

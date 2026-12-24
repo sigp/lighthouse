@@ -4591,6 +4591,19 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ) {
         let verification_result = self.chain.verify_payload_bid_for_gossip(bid.clone());
 
+        self.handle_execution_payload_bid_result(
+            message_id,
+            peer_id,
+            verification_result.map(|_| ()),
+        );
+    }
+
+    pub(super) fn handle_execution_payload_bid_result(
+        &self,
+        message_id: MessageId,
+        peer_id: PeerId,
+        verification_result: Result<(), PayloadBidError>,
+    ) {
         match verification_result {
             Ok(_) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);
@@ -4662,6 +4675,19 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .chain
             .verify_proposer_preferences_for_gossip(proposer_preferences);
 
+        self.handle_proposer_preferences_result(
+            message_id,
+            peer_id,
+            verification_result.map(|_| ()),
+        );
+    }
+
+    pub(super) fn handle_proposer_preferences_result(
+        &self,
+        message_id: MessageId,
+        peer_id: PeerId,
+        verification_result: Result<(), ProposerPreferencesError>,
+    ) {
         match verification_result {
             Ok(_) => {
                 self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Accept);

@@ -537,6 +537,40 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     }
 
     /// Create a new `Work` event for some execution payload bid
+    pub fn send_gossip_execution_payload_bid_izar(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        bid: Box<types::SignedExecutionPayloadBidIzar<T::EthSpec>>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipExecutionPayloadBid(Box::new(move || {
+                let result = processor.chain.verify_payload_bid_izar_for_gossip(&bid);
+                processor.handle_execution_payload_bid_result(message_id, peer_id, result)
+            })),
+        })
+    }
+
+    pub fn send_gossip_proposer_preferences_izar(
+        self: &Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        preferences: Arc<types::SignedProposerPreferencesIzar>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::GossipProposerPreferences(Box::new(move || {
+                let result = processor
+                    .chain
+                    .verify_proposer_preferences_izar_for_gossip(preferences);
+                processor.handle_proposer_preferences_result(message_id, peer_id, result)
+            })),
+        })
+    }
+
     pub fn send_gossip_execution_payload_bid(
         self: &Arc<Self>,
         message_id: MessageId,

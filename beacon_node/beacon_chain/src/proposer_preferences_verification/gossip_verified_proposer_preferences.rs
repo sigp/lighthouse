@@ -89,13 +89,13 @@ pub struct GossipVerifiedProposerPreferences {
 }
 
 impl GossipVerifiedProposerPreferences {
-    pub fn new<T: BeaconChainTypes>(
-        signed_preferences: Arc<SignedProposerPreferences>,
+    fn verify_message<T: BeaconChainTypes>(
+        message: &ProposerPreferences,
         ctx: &GossipVerificationContext<'_, T>,
-    ) -> Result<Self, ProposerPreferencesError> {
-        let proposal_slot = signed_preferences.message.proposal_slot;
-        let dependent_root = signed_preferences.message.dependent_root;
-        let validator_index = signed_preferences.message.validator_index;
+    ) -> Result<types::Fork, ProposerPreferencesError> {
+        let proposal_slot = message.proposal_slot;
+        let dependent_root = message.dependent_root;
+        let validator_index = message.validator_index;
         let current_slot = ctx
             .slot_clock
             .now()
@@ -107,7 +107,11 @@ impl GossipVerifiedProposerPreferences {
 
         if ctx
             .gossip_verified_proposer_preferences_cache
-            .get_seen_validator(&proposal_slot, dependent_root, validator_index)
+            .get_izar(proposal_slot, dependent_root)
+            .is_some()
+            || ctx
+                .gossip_verified_proposer_preferences_cache
+                .get_seen_validator(&proposal_slot, dependent_root, validator_index)
         {
             return Err(ProposerPreferencesError::AlreadySeen {
                 validator_index,
@@ -116,7 +120,7 @@ impl GossipVerifiedProposerPreferences {
         }
 
         verify_preferences_consistency::<T::EthSpec>(
-            &signed_preferences.message,
+            message,
             current_slot,
             latest_permissible_slot,
             ctx.spec,
@@ -125,6 +129,12 @@ impl GossipVerifiedProposerPreferences {
         verify_proposal_slot_range(ctx.slot_clock, proposal_slot, current_slot, ctx.spec)?;
 
         let proposal_epoch = proposal_slot.epoch(T::EthSpec::slots_per_epoch());
+
+        if ctx.spec.izar_fork_epoch == Some(proposal_epoch)
+            && proposal_epoch != T::EthSpec::genesis_epoch()
+        {
+            return Err(ProposerPreferencesError::InvalidProposalEpoch { proposal_epoch });
+        }
 
         let lookahead_epoch = proposal_epoch.saturating_sub(ctx.spec.min_seed_lookahead);
         let head_block_root = ctx.canonical_head.cached_head().head_block_root();
@@ -207,6 +217,22 @@ impl GossipVerifiedProposerPreferences {
         }
 
         // Verify the signature using the proposer's pubkey
+        Ok(proposer.fork)
+    }
+
+    pub fn new<T: BeaconChainTypes>(
+        signed_preferences: Arc<SignedProposerPreferences>,
+        ctx: &GossipVerificationContext<'_, T>,
+    ) -> Result<Self, ProposerPreferencesError> {
+        let validator_index = signed_preferences.message.validator_index;
+        let fork = Self::verify_message(&signed_preferences.message, ctx)?;
+        if ctx
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(signed_preferences.message.proposal_slot)
+            .izar_enabled()
+        {
+            return Err(ProposerPreferencesError::BadSignature);
+        }
         let signature_is_valid = {
             let pubkeys = HeadPubkeys::new(ctx.canonical_head, ctx.validator_pubkey_cache);
             let pubkey = pubkeys
@@ -214,7 +240,7 @@ impl GossipVerifiedProposerPreferences {
                 .ok_or(ProposerPreferencesError::BadSignature)?;
             signed_preferences.verify_signature::<T::EthSpec>(
                 &pubkey,
-                &proposer.fork,
+                &fork,
                 ctx.genesis_validators_root,
                 ctx.spec,
             )
@@ -251,6 +277,47 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             builder_onboarding_cache: self.builder_onboarding_cache.as_deref(),
             genesis_validators_root: self.genesis_validators_root,
         }
+    }
+
+    pub fn verify_proposer_preferences_izar_for_gossip(
+        &self,
+        signed: Arc<types::SignedProposerPreferencesIzar>,
+    ) -> Result<(), ProposerPreferencesError> {
+        let ctx = self.proposer_preferences_gossip_verification_context();
+        let fork = GossipVerifiedProposerPreferences::verify_message(&signed.message, &ctx)?;
+        let proposal_slot = signed.message.proposal_slot;
+        let validator_index = signed.message.validator_index;
+        if !ctx
+            .spec
+            .fork_name_at_slot::<T::EthSpec>(proposal_slot)
+            .izar_enabled()
+        {
+            return Err(ProposerPreferencesError::BadSignature);
+        }
+        let head = ctx.canonical_head.cached_head();
+        let key = head
+            .snapshot
+            .beacon_state
+            .get_validator_xmss_pubkey(validator_index as usize)
+            .map_err(|_| ProposerPreferencesError::BadSignature)?;
+        if !signed.verify_signature::<T::EthSpec>(
+            &key,
+            &fork,
+            ctx.genesis_validators_root,
+            ctx.spec,
+        ) {
+            return Err(ProposerPreferencesError::BadSignature);
+        }
+        if !ctx
+            .gossip_verified_proposer_preferences_cache
+            .insert_izar(signed)
+        {
+            return Err(ProposerPreferencesError::AlreadySeen {
+                validator_index,
+                proposal_slot,
+            });
+        }
+        Ok(())
     }
 
     pub fn verify_proposer_preferences_for_gossip(
