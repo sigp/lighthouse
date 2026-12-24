@@ -6,6 +6,7 @@
 //! The `InitializedValidators` struct in this file serves as the source-of-truth of which
 //! validators are managed by this validator client.
 
+mod izar_package;
 pub mod key_cache;
 
 use account_utils::{
@@ -542,6 +543,8 @@ pub struct InitializedValidators {
     pq_registry_names: HashMap<PublicKeyBytes, PublicKeyBytes>,
     /// The canonical set of validators.
     validators: HashMap<PublicKeyBytes, InitializedValidator>,
+    /// Hold every devnet keystore lock until the registry is dropped.
+    izar_locks: Vec<Lockfile>,
     /// The clients used for communications with a remote signer.
     web3_signer_client_map: Option<HashMap<Web3SignerDefinition, Client>>,
     config: Config,
@@ -559,6 +562,7 @@ impl InitializedValidators {
             validators_dir,
             definitions,
             validators: HashMap::default(),
+            izar_locks: vec![],
             web3_signer_client_map: None,
             config,
         };
