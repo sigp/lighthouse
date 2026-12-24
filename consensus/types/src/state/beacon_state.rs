@@ -2781,6 +2781,27 @@ impl<E: EthSpec> BeaconState<E> {
         Ok(index)
     }
 
+    /// Add a validator with the XMSS public key `xmss_pubkey` and the VRF root `vrf_root` to
+    /// the registry of an Izar state, and return the validator index that was allocated for it
+    /// (the spec's `add_validator_to_registry` of Izar).
+    pub fn add_izar_validator_to_registry(
+        &mut self,
+        xmss_pubkey: &XmssPublicKey,
+        vrf_root: VrfRoot,
+        withdrawal_credentials: Hash256,
+        amount: u64,
+        spec: &ChainSpec,
+    ) -> Result<usize, BeaconStateError> {
+        let index = self.add_validator_to_registry(
+            crate::xmss_deposit_pubkey(xmss_pubkey),
+            withdrawal_credentials,
+            amount,
+            spec,
+        )?;
+        self.get_validator_mut(index)?.vrf_root = vrf_root;
+        Ok(index)
+    }
+
     /// Add a builder to the registry and return the builder index that was allocated for it.
     pub fn add_builder_to_registry(
         &mut self,

@@ -88,6 +88,19 @@ impl Validator {
             slashed: false,
         };
 
+        if fork_name.izar_enabled() {
+            let [_, low, high, ..] = withdrawal_credentials.0;
+            let increments = u16::from_le_bytes([low, high]);
+            validator.max_effective_balance = u64::from(increments)
+                .checked_mul(spec.effective_balance_increment)
+                .filter(|threshold| {
+                    (spec.min_activation_balance..=spec.max_effective_balance_izar)
+                        .contains(threshold)
+                })
+                .unwrap_or(spec.max_effective_balance_izar);
+            validator.execution_address = Address::from_word(withdrawal_credentials);
+            validator.withdrawal_credentials = Hash256::ZERO;
+        }
         let max_effective_balance = validator.get_max_effective_balance(spec, fork_name);
         // safe math is unnecessary here since the spec.effective_balance_increment is never <= 0
         validator.effective_balance = std::cmp::min(
@@ -241,7 +254,11 @@ impl Validator {
         spec: &ChainSpec,
         current_fork: ForkName,
     ) -> bool {
-        if current_fork.electra_enabled() {
+        if current_fork.izar_enabled() {
+            self.execution_address != Address::ZERO
+                && self.withdrawable_epoch <= epoch
+                && balance > 0
+        } else if current_fork.electra_enabled() {
             self.is_fully_withdrawable_validator_electra(balance, epoch, spec)
         } else {
             self.is_fully_withdrawable_validator_capella(balance, epoch, spec)
@@ -281,7 +298,11 @@ impl Validator {
         spec: &ChainSpec,
         current_fork: ForkName,
     ) -> bool {
-        if current_fork.electra_enabled() {
+        if current_fork.izar_enabled() {
+            self.execution_address != Address::ZERO
+                && self.effective_balance == self.max_effective_balance
+                && balance > self.max_effective_balance
+        } else if current_fork.electra_enabled() {
             self.is_partially_withdrawable_validator_electra(balance, spec, current_fork)
         } else {
             self.is_partially_withdrawable_validator_capella(balance, spec)
@@ -318,9 +339,20 @@ impl Validator {
             || self.has_eth1_withdrawal_credential(spec)
     }
 
+    /// Izar stores the address directly instead of encoding it in withdrawal credentials.
+    pub fn withdrawal_address_for_fork(&self, spec: &ChainSpec, fork: ForkName) -> Option<Address> {
+        if fork.izar_enabled() {
+            Some(self.execution_address)
+        } else {
+            self.get_execution_withdrawal_address(spec)
+        }
+    }
+
     /// Returns the max effective balance for a validator in gwei.
     pub fn get_max_effective_balance(&self, spec: &ChainSpec, current_fork: ForkName) -> u64 {
-        if current_fork >= ForkName::Electra {
+        if current_fork.izar_enabled() {
+            self.max_effective_balance
+        } else if current_fork >= ForkName::Electra {
             if self.has_compounding_withdrawal_credential(spec) {
                 spec.max_effective_balance_electra
             } else {

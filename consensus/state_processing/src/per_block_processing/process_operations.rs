@@ -620,7 +620,7 @@ pub fn process_exits<E: EthSpec>(
 }
 
 /// Initiate the exit of a builder. [New in Gloas:EIP7732]
-fn initiate_builder_exit<E: EthSpec>(
+pub(super) fn initiate_builder_exit<E: EthSpec>(
     state: &mut BeaconState<E>,
     builder_index: u64,
     spec: &ChainSpec,

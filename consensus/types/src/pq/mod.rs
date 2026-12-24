@@ -6,7 +6,10 @@ mod requests;
 pub use attesting_set::{AttestingSet, AttestingSetIndices, AttestingValidators};
 pub use requests::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest};
 mod signatures;
-pub use keys::{deposit_xmss_pubkey, is_legacy_pubkey, pubkey_xmss_bytes, xmss_deposit_pubkey};
+pub use keys::{
+    compute_deposit_pubkey, compute_deposit_vrf_root, deposit_xmss_pubkey, is_legacy_pubkey,
+    pubkey_xmss_bytes, xmss_deposit_pubkey,
+};
 mod vrf;
 
 pub use signatures::{RandaoReveal, XmssSignatures, xmss_sign, xmss_verify};

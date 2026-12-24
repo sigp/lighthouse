@@ -43,6 +43,7 @@ pub mod deneb;
 pub mod errors;
 mod is_valid_indexed_attestation;
 mod is_valid_indexed_payload_attestation;
+pub mod izar;
 pub mod process_operations;
 pub mod signature_sets;
 pub mod tests;
