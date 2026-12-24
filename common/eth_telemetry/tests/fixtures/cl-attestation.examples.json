@@ -1,0 +1,606 @@
+[
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.context",
+    "node_id": "attestation-publisher",
+    "service_name": "example-bn",
+    "process_id": "33333333-3333-4333-8333-333333333333",
+    "event_seq": 0,
+    "context_id": "attestation-publisher-ctx",
+    "timestamp_unix_ns": "1800002060000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "genesis_time_unix_seconds": 1799999000,
+        "slot_duration_ns": "12000000000"
+      },
+      "client_revision": "example-client@fixture",
+      "instrumentation_revision": "attestation-fixture-v2",
+      "protocol": "gossipsub",
+      "protocol_variant": "control",
+      "gossip_id_rule": "consensus-spec-pq-ssz-snappy-message-id-v1",
+      "deployment_ref": "run-1/nodes.json",
+      "clock": {
+        "source_process_id": "33333333-3333-4333-8333-333333333333",
+        "wall_resolution_ns": "1000000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process-start"
+      },
+      "coverage": [
+        {
+          "object_kind": "single_attestation",
+          "hooks": {
+            "handoff": {
+              "status": "available",
+              "description": "Fixture BN hands a signed attestation to local outbound dissemination."
+            },
+            "network_result": {
+              "status": "available",
+              "description": "Fixture beacon node observes the actual protocol publish return."
+            },
+            "receipt": {
+              "status": "not_exposed",
+              "description": "Fixture publisher captures no receiver hook."
+            },
+            "decode": {
+              "status": "not_exposed",
+              "description": "Per-attestation decode duration is outside this fixture profile."
+            },
+            "validation": {
+              "status": "not_exposed",
+              "description": "Native validation follows receipt and is outside this fixture profile."
+            },
+            "import": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            },
+            "payload_available": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            },
+            "execution_validation": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            }
+          },
+          "receipt_after_decompression": "unknown",
+          "receipt_after_deduplication": "unknown",
+          "receipt_after_validation_queue": "unknown",
+          "receive_sources": [],
+          "publication_roles": [
+            "originator",
+            "api_submission",
+            "republication",
+            "unknown"
+          ],
+          "receipt_identity": "not_exposed"
+        }
+      ],
+      "limits": {
+        "dedup_slots": 4,
+        "max_tracked_receipts": 16384,
+        "summary_timeout_slots": 2
+      },
+      "attestation_sampling": {
+        "slots_per_epoch": 32,
+        "slot_positions": [
+          4,
+          8,
+          16,
+          24
+        ]
+      },
+      "attestation_subscriptions": {
+        "status": "not_exposed",
+        "description": "Fixture publisher does not capture effective subscriptions."
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.context",
+    "node_id": "attestation-gossip-receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 0,
+    "context_id": "attestation-gossip-receiver-ctx",
+    "timestamp_unix_ns": "1800002060000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "genesis_time_unix_seconds": 1799999000,
+        "slot_duration_ns": "12000000000"
+      },
+      "client_revision": "example-client@fixture",
+      "instrumentation_revision": "attestation-fixture-v2",
+      "protocol": "gossipsub",
+      "protocol_variant": "control",
+      "gossip_id_rule": "consensus-spec-pq-ssz-snappy-message-id-v1",
+      "deployment_ref": "run-1/nodes.json",
+      "clock": {
+        "source_process_id": "44444444-4444-4444-8444-444444444444",
+        "wall_resolution_ns": "1000000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process-start"
+      },
+      "coverage": [
+        {
+          "object_kind": "single_attestation",
+          "hooks": {
+            "handoff": {
+              "status": "not_exposed",
+              "description": "Fixture receiver is configured for receipt records only."
+            },
+            "network_result": {
+              "status": "not_exposed",
+              "description": "Fixture receiver is configured for receipt records only."
+            },
+            "receipt": {
+              "status": "available",
+              "description": "Fixture GossipSub delivery immediately after attestation decode and before the attestation worker queue."
+            },
+            "decode": {
+              "status": "not_exposed",
+              "description": "Per-attestation decode duration is outside this fixture profile."
+            },
+            "validation": {
+              "status": "not_exposed",
+              "description": "Native validation follows receipt and is outside this fixture profile."
+            },
+            "import": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            },
+            "payload_available": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            },
+            "execution_validation": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            }
+          },
+          "receipt_after_decompression": "yes",
+          "receipt_after_deduplication": "yes",
+          "receipt_after_validation_queue": "no",
+          "receive_sources": [
+            "gossip"
+          ],
+          "publication_roles": [],
+          "receipt_identity": "gossip_id"
+        }
+      ],
+      "limits": {
+        "dedup_slots": 4,
+        "max_tracked_receipts": 16384,
+        "summary_timeout_slots": 2
+      },
+      "attestation_sampling": {
+        "slots_per_epoch": 32,
+        "slot_positions": [
+          4,
+          8,
+          16,
+          24
+        ]
+      },
+      "attestation_subscriptions": {
+        "status": "available",
+        "description": "Fixture observes effective local topics at the transport owner."
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.context",
+    "node_id": "attestation-root-receiver",
+    "service_name": "example-bn",
+    "process_id": "66666666-6666-4666-8666-666666666666",
+    "event_seq": 0,
+    "context_id": "attestation-root-receiver-ctx",
+    "timestamp_unix_ns": "1800002060000000000",
+    "mode": "production",
+    "data": {
+      "chain": {
+        "genesis_validators_root": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "genesis_time_unix_seconds": 1799999000,
+        "slot_duration_ns": "12000000000"
+      },
+      "client_revision": "example-client@fixture",
+      "instrumentation_revision": "attestation-fixture-v2",
+      "protocol": "gossipsub",
+      "protocol_variant": "ptc-pilot",
+      "gossip_id_rule": "consensus-spec-pq-ssz-snappy-message-id-v1",
+      "deployment_ref": "run-1/nodes.json",
+      "clock": {
+        "source_process_id": "66666666-6666-4666-8666-666666666666",
+        "wall_resolution_ns": "1000000",
+        "monotonic_resolution_ns": "1",
+        "monotonic_origin": "process-start"
+      },
+      "coverage": [
+        {
+          "object_kind": "single_attestation",
+          "hooks": {
+            "handoff": {
+              "status": "not_exposed",
+              "description": "Fixture receiver is configured for receipt records only."
+            },
+            "network_result": {
+              "status": "not_exposed",
+              "description": "Fixture receiver is configured for receipt records only."
+            },
+            "receipt": {
+              "status": "available",
+              "description": "Fixture Waggle topic delivers the complete decoded attestation before the attestation worker queue."
+            },
+            "decode": {
+              "status": "not_exposed",
+              "description": "Per-attestation decode duration is outside this fixture profile."
+            },
+            "validation": {
+              "status": "not_exposed",
+              "description": "Native validation follows receipt and is outside this fixture profile."
+            },
+            "import": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            },
+            "payload_available": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            },
+            "execution_validation": {
+              "status": "not_applicable",
+              "description": "This individual attestation has no corresponding operation."
+            }
+          },
+          "receipt_after_decompression": "yes",
+          "receipt_after_deduplication": "no",
+          "receipt_after_validation_queue": "no",
+          "receive_sources": [
+            "gossip"
+          ],
+          "publication_roles": [],
+          "receipt_identity": "signed_vote_root"
+        }
+      ],
+      "limits": {
+        "dedup_slots": 4,
+        "max_tracked_receipts": 16384,
+        "summary_timeout_slots": 2
+      },
+      "attestation_sampling": {
+        "slots_per_epoch": 32,
+        "slot_positions": [
+          4,
+          8,
+          16,
+          24
+        ]
+      },
+      "attestation_subscriptions": {
+        "status": "available",
+        "description": "Fixture observes effective local topics at the transport owner."
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.object_publication",
+    "node_id": "attestation-publisher",
+    "service_name": "example-bn",
+    "process_id": "33333333-3333-4333-8333-333333333333",
+    "event_seq": 1,
+    "context_id": "attestation-publisher-ctx",
+    "timestamp_unix_ns": "1800002124002000000",
+    "mode": "production",
+    "data": {
+      "publication": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "id": "pub-0"
+      },
+      "object_kind": "single_attestation",
+      "object": {
+        "kind": "single_attestation",
+        "fork_digest": "0x01020304",
+        "slot": 260,
+        "beacon_block_root": "0x8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a",
+        "signed_vote_root": "0xafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafaf",
+        "attester_index": "12345",
+        "committee_index": "2"
+      },
+      "message": {
+        "topic": "/eth2/01020304/beacon_attestation_2/ssz_snappy",
+        "gossip_id": "0x3535353535353535353535353535353535353535"
+      },
+      "role": "originator",
+      "origin": {
+        "basis": "configured_producer",
+        "reference": "fixture-vc-1"
+      },
+      "handoff": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "unix_ns": "1800002124000000000",
+        "mono_ns": "5000000000"
+      },
+      "invoked": {
+        "process_id": "33333333-3333-4333-8333-333333333333",
+        "unix_ns": "1800002124001000000",
+        "mono_ns": "5001000000"
+      },
+      "result": {
+        "stage": "network",
+        "outcome": "accepted",
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800002124002000000",
+          "mono_ns": "5002000000"
+        },
+        "reason": "none"
+      },
+      "closed": {
+        "at": {
+          "process_id": "33333333-3333-4333-8333-333333333333",
+          "unix_ns": "1800002124002000000",
+          "mono_ns": "5002000000"
+        },
+        "cause": "resolved"
+      },
+      "attestation_subnet": 2
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.object_received",
+    "node_id": "attestation-gossip-receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 3,
+    "context_id": "attestation-gossip-receiver-ctx",
+    "timestamp_unix_ns": "1800002124300000000",
+    "mode": "production",
+    "data": {
+      "receipt": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "id": "recv-0"
+      },
+      "object_kind": "single_attestation",
+      "message": {
+        "topic": "/eth2/01020304/beacon_attestation_2/ssz_snappy",
+        "gossip_id": "0x3535353535353535353535353535353535353535"
+      },
+      "source": "gossip",
+      "received": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800002124300000000",
+        "mono_ns": "154300000000"
+      },
+      "object": {
+        "kind": "single_attestation",
+        "fork_digest": "0x01020304",
+        "slot": 260,
+        "beacon_block_root": "0x8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a",
+        "signed_vote_root": "0xafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafaf",
+        "attester_index": "12345",
+        "committee_index": "2"
+      },
+      "attestation_subnet": 2
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.object_received",
+    "node_id": "attestation-root-receiver",
+    "service_name": "example-bn",
+    "process_id": "66666666-6666-4666-8666-666666666666",
+    "event_seq": 2,
+    "context_id": "attestation-root-receiver-ctx",
+    "timestamp_unix_ns": "1800002124450000000",
+    "mode": "production",
+    "data": {
+      "receipt": {
+        "process_id": "66666666-6666-4666-8666-666666666666",
+        "id": "recv-0"
+      },
+      "object_kind": "single_attestation",
+      "message": {
+        "missing": "not_exposed"
+      },
+      "source": "gossip",
+      "received": {
+        "process_id": "66666666-6666-4666-8666-666666666666",
+        "unix_ns": "1800002124450000000",
+        "mono_ns": "154450000000"
+      },
+      "object": {
+        "kind": "single_attestation",
+        "fork_digest": "0x01020304",
+        "slot": 260,
+        "beacon_block_root": "0x8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a",
+        "signed_vote_root": "0xafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafaf",
+        "attester_index": "12345",
+        "committee_index": "2"
+      },
+      "attestation_subnet": 2
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.attestation_subscription",
+    "node_id": "attestation-gossip-receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 1,
+    "context_id": "attestation-gossip-receiver-ctx",
+    "timestamp_unix_ns": "1800002070000000000",
+    "mode": "production",
+    "data": {
+      "fork_digest": "0x01020304",
+      "subscription_seq": 0,
+      "operation": "snapshot",
+      "subnets": [
+        0,
+        1
+      ],
+      "observed": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800002070000000000",
+        "mono_ns": "100000000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.attestation_subscription",
+    "node_id": "attestation-gossip-receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 2,
+    "context_id": "attestation-gossip-receiver-ctx",
+    "timestamp_unix_ns": "1800002121000000000",
+    "mode": "production",
+    "data": {
+      "fork_digest": "0x01020304",
+      "subscription_seq": 1,
+      "operation": "subscribe",
+      "subnets": [
+        2
+      ],
+      "observed": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800002121000000000",
+        "mono_ns": "151000000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.attestation_subscription",
+    "node_id": "attestation-gossip-receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 4,
+    "context_id": "attestation-gossip-receiver-ctx",
+    "timestamp_unix_ns": "1800002133000000000",
+    "mode": "production",
+    "data": {
+      "fork_digest": "0x01020304",
+      "subscription_seq": 2,
+      "operation": "unsubscribe",
+      "subnets": [
+        2
+      ],
+      "observed": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800002133000000000",
+        "mono_ns": "163000000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.attestation_subscription",
+    "node_id": "attestation-gossip-receiver",
+    "service_name": "example-bn",
+    "process_id": "44444444-4444-4444-8444-444444444444",
+    "event_seq": 5,
+    "context_id": "attestation-gossip-receiver-ctx",
+    "timestamp_unix_ns": "1800002456000000000",
+    "mode": "production",
+    "data": {
+      "fork_digest": "0x01020304",
+      "subscription_seq": 3,
+      "operation": "snapshot",
+      "subnets": [
+        0,
+        1
+      ],
+      "observed": {
+        "process_id": "44444444-4444-4444-8444-444444444444",
+        "unix_ns": "1800002456000000000",
+        "mono_ns": "486000000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.attestation_subscription",
+    "node_id": "attestation-root-receiver",
+    "service_name": "example-bn",
+    "process_id": "66666666-6666-4666-8666-666666666666",
+    "event_seq": 1,
+    "context_id": "attestation-root-receiver-ctx",
+    "timestamp_unix_ns": "1800002070000000000",
+    "mode": "production",
+    "data": {
+      "fork_digest": "0x01020304",
+      "subscription_seq": 0,
+      "operation": "snapshot",
+      "subnets": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "observed": {
+        "process_id": "66666666-6666-4666-8666-666666666666",
+        "unix_ns": "1800002070000000000",
+        "mono_ns": "100000000000"
+      }
+    }
+  },
+  {
+    "schema_version": "eth.telemetry/0.6",
+    "event_name": "eth.cl.attestation_subscription",
+    "node_id": "attestation-root-receiver",
+    "service_name": "example-bn",
+    "process_id": "66666666-6666-4666-8666-666666666666",
+    "event_seq": 3,
+    "context_id": "attestation-root-receiver-ctx",
+    "timestamp_unix_ns": "1800002456000000000",
+    "mode": "production",
+    "data": {
+      "fork_digest": "0x01020304",
+      "subscription_seq": 1,
+      "operation": "snapshot",
+      "subnets": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "observed": {
+        "process_id": "66666666-6666-4666-8666-666666666666",
+        "unix_ns": "1800002456000000000",
+        "mono_ns": "486000000000"
+      }
+    }
+  }
+]
