@@ -1,0 +1,60 @@
+[package]
+name = "libp2p-gossipsub"
+edition.workspace = true
+rust-version = { workspace = true }
+description = "Gossipsub protocol for libp2p"
+version = "0.51.0"
+authors = ["Age Manning <Age@AgeManning.com>"]
+license = "MIT"
+repository = "https://github.com/libp2p/rust-libp2p"
+keywords = ["peer-to-peer", "libp2p", "networking"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+metrics = ["prometheus-client"]
+partial-messages = []
+
+[dependencies]
+asynchronous-codec = { workspace = true }
+base64 = "0.23"
+byteorder = "1.5"
+bytes.workspace = true
+either = "1.16"
+fnv = "1.0"
+futures = { workspace = true }
+futures-timer = { workspace = true }
+hashlink = { workspace = true }
+hex_fmt = "0.3"
+web-time = { workspace = true }
+libp2p-core = { workspace = true }
+libp2p-identity = { workspace = true, features = ["rand"] }
+libp2p-swarm = { workspace = true }
+prost = { workspace = true }
+prost-codec = { workspace = true }
+rand = { workspace = true }
+regex = "1.13"
+serde = { version = "1", optional = true, features = ["derive"] }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+
+# Metrics dependencies
+prometheus-client = { workspace = true, optional = true }
+
+[dev-dependencies]
+libp2p-core = { workspace = true }
+libp2p-swarm-test = { path = "../../swarm-test" }
+quickcheck = { workspace = true }
+tracing-test = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros"] }
+
+[target.'cfg(target_family="wasm")'.dependencies]
+futures-timer = { workspace = true, features = ["wasm-bindgen"] }
+getrandom = { workspace = true }
+
+# Passing arguments to the docsrs builder in order to properly document cfg's.
+# More information: https://docs.rs/about/builds#cross-compiling
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

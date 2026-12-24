@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["third_party/libp2p/gossipsub"]
 members = [
     "account_manager",
     "beacon_node",
