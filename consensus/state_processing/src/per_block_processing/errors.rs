@@ -15,6 +15,7 @@ use types::*;
 pub enum BlockProcessingError {
     /// Logic error indicating that the wrong state type was provided.
     IncorrectStateType,
+    UnsupportedIzarBlock,
     RandaoSignatureInvalid,
     BulkSignatureVerificationFailed,
     StateRootMismatch,

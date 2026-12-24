@@ -1790,7 +1790,7 @@ async fn proposer_shuffling_changing_with_lookahead() {
     // XXX: This is a really nasty way to do this, but we need better test facilities in
     // MockExecutionLayer to address this.
     let deposit_request: DepositRequest = DepositRequest {
-        index: pre_deposit_state.eth1_deposit_index(),
+        index: pre_deposit_state.eth1_deposit_index().unwrap(),
         pubkey: validator_to_topup.pubkey,
         withdrawal_credentials: validator_to_topup.withdrawal_credentials,
         amount: 63_000_000_000,
@@ -2214,9 +2214,9 @@ async fn heze_block_production_across_boundary() {
     );
 }
 
-/// Ensure the harness can produce and import a chain across the Izar fork boundary
+/// A devnet configured with a live Izar transition must reject it without mutating the Heze state.
 #[tokio::test]
-async fn izar_block_production_across_boundary() {
+async fn unsupported_izar_upgrade_preserves_heze_state() {
     let gloas_fork_epoch = Epoch::new(1);
     let heze_fork_epoch = Epoch::new(2);
     let izar_fork_epoch = Epoch::new(3);
@@ -2237,36 +2237,20 @@ async fn izar_block_production_across_boundary() {
         .build();
     let all_validators = harness.get_all_validators();
 
-    // Build through the first Izar epoch, ending at the first slot of the next epoch
-    let last_slot = (izar_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let last_slot = izar_fork_epoch.start_slot(E::slots_per_epoch()) - 1;
     let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
     let state = harness.get_current_state();
-    let (_, _, head_block_root, head_state) = harness
+    let (_, _, _, mut head_state) = harness
         .add_attested_blocks_at_slots(state, &slots, &all_validators)
         .await;
 
-    assert_eq!(head_state.current_epoch(), izar_fork_epoch + 1);
-    assert!(matches!(head_state, BeaconState::Izar(_)));
-
-    let head_block_root: Hash256 = head_block_root.into();
-    let head_block = harness
-        .chain
-        .store
-        .get_blinded_block(&head_block_root)
-        .unwrap()
-        .expect("head block should be stored");
-    assert!(
-        matches!(head_block, SignedBeaconBlock::Izar(_)),
-        "the head block should be an Izar block"
+    assert!(matches!(head_state, BeaconState::Heze(_)));
+    let before = head_state.canonical_root().unwrap();
+    assert_eq!(
+        state_processing::upgrade::upgrade_to_izar(&mut head_state, &harness.chain.spec),
+        Err(types::BeaconStateError::UnsupportedIzarMigration)
     );
-    assert!(
-        harness
-            .chain
-            .get_payload_envelope(&head_block_root)
-            .unwrap()
-            .is_some(),
-        "the Izar block's execution payload envelope should be stored"
-    );
+    assert_eq!(head_state.canonical_root().unwrap(), before);
 }
 
 // Ensure blocks from abandoned forks are pruned from the Hot DB
@@ -4526,9 +4510,12 @@ async fn checkpoint_sync_unaligned_anchor_full_child_imports() {
         anchor_state.latest_block_hash().unwrap(),
         split_state.latest_block_hash().unwrap()
     );
-    assert_eq!(
-        anchor_state.builders().unwrap(),
-        split_state.builders().unwrap()
+    assert!(
+        anchor_state
+            .builders()
+            .unwrap()
+            .iter()
+            .eq(split_state.builders().unwrap().iter())
     );
     assert_eq!(anchor_state.genesis_time(), split_state.genesis_time());
     assert_eq!(

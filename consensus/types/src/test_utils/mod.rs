@@ -5,6 +5,7 @@ mod macros;
 mod generate_deterministic_keypairs;
 #[cfg(test)]
 mod generate_random_block_and_blobs;
+pub mod izar;
 
 pub use generate_deterministic_keypairs::generate_deterministic_keypair;
 pub use generate_deterministic_keypairs::generate_deterministic_keypairs;

@@ -227,7 +227,7 @@ fn initialize_ptc_window<E: EthSpec>(
         }
     }
 
-    *state.ptc_window_mut()? = Vector::new(ptcs)?;
+    *state.ptc_window_gloas_mut()? = Vector::new(ptcs)?;
 
     Ok(())
 }
@@ -321,7 +321,7 @@ fn onboard_builders_from_pending_deposits<E: EthSpec>(
         "Onboarded builders at the gloas fork transition"
     );
 
-    *state.builders_mut()? = ProgressiveList::try_from_iter(builders)?;
+    state.set_builders_from_iter(builders)?;
     state.set_pending_deposits_from_iter(pending_deposits)?;
 
     Ok(())

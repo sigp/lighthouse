@@ -133,6 +133,12 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
         .fork_name(spec)
         .map_err(BlockProcessingError::InconsistentStateFork)?;
 
+    // Izar has its own block and signature formats. Do not run a Heze transition
+    // on the new state while those checks are unavailable.
+    if fork_name.izar_enabled() {
+        return Err(BlockProcessingError::UnsupportedIzarBlock);
+    }
+
     // Process deferred execution requests from the parent's envelope.
     if fork_name.gloas_enabled() {
         process_parent_execution_payload(state, block, spec)?;
@@ -360,10 +366,10 @@ pub fn process_eth1_data<E: EthSpec>(
     eth1_data: &Eth1Data,
 ) -> Result<(), BeaconStateError> {
     if let Some(new_eth1_data) = get_new_eth1_data(state, eth1_data)? {
-        *state.eth1_data_mut() = new_eth1_data;
+        *state.eth1_data_mut()? = new_eth1_data;
     }
 
-    state.eth1_data_votes_mut().push(eth1_data.clone())?;
+    state.eth1_data_votes_mut()?.push(eth1_data.clone())?;
 
     Ok(())
 }
@@ -373,9 +379,9 @@ pub fn process_eth1_data<E: EthSpec>(
 pub fn get_new_eth1_data<E: EthSpec>(
     state: &BeaconState<E>,
     eth1_data: &Eth1Data,
-) -> Result<Option<Eth1Data>, ArithError> {
+) -> Result<Option<Eth1Data>, BeaconStateError> {
     let num_votes = state
-        .eth1_data_votes()
+        .eth1_data_votes()?
         .iter()
         .filter(|vote| *vote == eth1_data)
         .count();

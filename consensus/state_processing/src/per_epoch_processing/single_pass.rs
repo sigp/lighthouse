@@ -543,7 +543,7 @@ pub fn process_ptc_window<E: EthSpec>(
     let slots_per_epoch = E::slots_per_epoch() as usize;
 
     // Convert Vector -> List to use tree-efficient pop_front.
-    let ptc_window = state.ptc_window()?.clone();
+    let ptc_window = state.ptc_window_gloas()?.clone();
     let mut window: List<_, E::PtcWindowLength> = List::from(ptc_window);
 
     // Drop the oldest epoch from the front (reuses shared tree nodes).
@@ -581,7 +581,7 @@ pub fn process_ptc_window<E: EthSpec>(
     }
 
     // Convert List back to Vector.
-    *state.ptc_window_mut()? = Vector::try_from(window)
+    *state.ptc_window_gloas_mut()? = Vector::try_from(window)
         .map_err(|e| Error::BeaconStateError(BeaconStateError::MilhouseError(e)))?;
 
     Ok(committee_cache)
@@ -806,7 +806,7 @@ impl RewardsAndPenaltiesContext {
 
 #[allow(clippy::too_many_arguments)]
 fn process_single_registry_update(
-    validator: &mut Cow<Validator>,
+    validator: &mut types::ValidatorCow<'_>,
     validator_info: &ValidatorInfo,
     exit_cache: &mut ExitCache,
     activation_queues: Option<(&BTreeSet<usize>, &mut ActivationQueue)>,
@@ -840,7 +840,7 @@ fn process_single_registry_update(
 }
 
 fn process_single_registry_update_pre_electra(
-    validator: &mut Cow<Validator>,
+    validator: &mut types::ValidatorCow<'_>,
     validator_info: &ValidatorInfo,
     exit_cache: &mut ExitCache,
     activation_queue: &BTreeSet<usize>,
@@ -876,7 +876,7 @@ fn process_single_registry_update_pre_electra(
 }
 
 fn process_single_registry_update_post_electra(
-    validator: &mut Cow<Validator>,
+    validator: &mut types::ValidatorCow<'_>,
     exit_cache: &mut ExitCache,
     state_ctxt: &StateContext,
     earliest_exit_epoch: &mut Epoch,
@@ -913,7 +913,7 @@ fn process_single_registry_update_post_electra(
 }
 
 fn initiate_validator_exit(
-    validator: &mut Cow<Validator>,
+    validator: &mut types::ValidatorCow<'_>,
     exit_cache: &mut ExitCache,
     state_ctxt: &StateContext,
     earliest_exit_epoch: Option<&mut Epoch>,
@@ -957,7 +957,7 @@ fn initiate_validator_exit(
 }
 
 fn compute_exit_epoch_and_update_churn(
-    validator: &mut Cow<Validator>,
+    validator: &mut types::ValidatorCow<'_>,
     state_ctxt: &StateContext,
     earliest_exit_epoch_state: &mut Epoch,
     exit_balance_to_consume_state: &mut u64,
@@ -1116,7 +1116,7 @@ impl PendingDepositsContext {
             // Support for the former Eth1 bridge deposit mechanism was removed in Fulu.
             if !state.fork_name_unchecked().fulu_enabled()
                 && deposit.slot > spec.genesis_slot
-                && state.eth1_deposit_index() < state.deposit_requests_start_index()?
+                && state.eth1_deposit_index()? < state.deposit_requests_start_index()?
             {
                 break;
             }
@@ -1359,7 +1359,7 @@ impl EffectiveBalancesContext {
 /// `PreEpochCache` we must register _some_ effective balance for them immediately.
 fn process_single_dummy_effective_balance_update(
     validator_index: usize,
-    validator: &Cow<Validator>,
+    validator: &types::ValidatorCow<'_>,
     next_epoch_cache: &mut PreEpochCache,
     state_ctxt: &StateContext,
 ) -> Result<(), Error> {
@@ -1380,7 +1380,7 @@ fn process_single_dummy_effective_balance_update(
 fn process_single_effective_balance_update(
     validator_index: usize,
     balance: u64,
-    validator: &mut Cow<Validator>,
+    validator: &mut types::ValidatorCow<'_>,
     validator_current_epoch_participation: ParticipationFlags,
     next_epoch_cache: &mut PreEpochCache,
     progressive_balances: &mut ProgressiveBalancesCache,

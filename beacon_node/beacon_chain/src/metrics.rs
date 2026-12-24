@@ -2362,11 +2362,10 @@ fn scrape_head_state<E: EthSpec>(state: &BeaconState<E>, state_root: Hash256) {
         &HEAD_STATE_VALIDATOR_BALANCES,
         state.balances().iter().sum(),
     );
-    set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSIT_INDEX, state.eth1_deposit_index());
-    set_gauge_by_u64(
-        &HEAD_STATE_ETH1_DEPOSITS_INTEROP,
-        state.eth1_data().deposit_count,
-    );
+    if let (Ok(index), Ok(data)) = (state.eth1_deposit_index(), state.eth1_data()) {
+        set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSIT_INDEX, index);
+        set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSITS_INTEROP, data.deposit_count);
+    }
 
     let mut num_active: usize = 0;
     let mut num_slashed: usize = 0;

@@ -451,7 +451,7 @@ pub fn apply_withdrawals<E: EthSpec>(
                 convert_validator_index_to_builder_index(withdrawal.validator_index);
             let builder = state
                 .builders_mut()?
-                .get_mut(builder_index as usize)
+                .into_get_mut(builder_index as usize)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
             builder.balance = builder.balance.saturating_sub(withdrawal.amount);
         } else {

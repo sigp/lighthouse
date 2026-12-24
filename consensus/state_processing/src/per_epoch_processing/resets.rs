@@ -8,13 +8,14 @@ use types::state::BeaconState;
 pub fn process_eth1_data_reset<E: EthSpec>(
     state: &mut BeaconState<E>,
 ) -> Result<(), EpochProcessingError> {
-    if state
-        .slot()
-        .safe_add(1)?
-        .safe_rem(E::SlotsPerEth1VotingPeriod::to_u64())?
-        == 0
+    if !state.fork_name_unchecked().izar_enabled()
+        && state
+            .slot()
+            .safe_add(1)?
+            .safe_rem(E::SlotsPerEth1VotingPeriod::to_u64())?
+            == 0
     {
-        *state.eth1_data_votes_mut() = List::empty();
+        *state.eth1_data_votes_mut()? = List::empty();
     }
     Ok(())
 }

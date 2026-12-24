@@ -1,6 +1,8 @@
 //! Signature and VRF types for Izar.
 
+mod attesting_set;
 mod keys;
+pub use attesting_set::{AttestingSet, AttestingSetIndices, AttestingValidators};
 mod signatures;
 pub use keys::{deposit_xmss_pubkey, is_legacy_pubkey, pubkey_xmss_bytes, xmss_deposit_pubkey};
 mod vrf;
