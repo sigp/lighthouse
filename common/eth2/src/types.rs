@@ -942,9 +942,82 @@ pub struct PtcDuty {
     pub slot: Slot,
 }
 
+/// The `randao_reveal` query parameter of a block production request, as 0x-prefixed hex: the
+/// BLS signature of the proposer before Izar, the SSZ encoding of the proposer's `VrfProof` for
+/// the slot from Izar on.
+///
+/// The two have different lengths, 96 and 1,320 bytes, which is how the parameter is told
+/// apart when it is parsed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RandaoRevealQuery {
+    Signature(SignatureBytes),
+    VrfProof(VrfProof),
+}
+
+impl fmt::Display for RandaoRevealQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signature(signature) => write!(f, "{signature}"),
+            Self::VrfProof(proof) => {
+                write!(f, "{}", serde_utils::hex::encode(proof.as_ssz_bytes()))
+            }
+        }
+    }
+}
+
+impl FromStr for RandaoRevealQuery {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bytes = serde_utils::hex::decode(s)
+            .map_err(|e| format!("randao_reveal is not 0x-prefixed hex: {e:?}"))?;
+        if bytes.len() == <VrfProof as Decode>::ssz_fixed_len() {
+            VrfProof::from_ssz_bytes(&bytes)
+                .map(Self::VrfProof)
+                .map_err(|e| format!("randao_reveal is not a VRF proof: {e:?}"))
+        } else {
+            SignatureBytes::deserialize(&bytes)
+                .map(Self::Signature)
+                .map_err(|e| format!("randao_reveal is not a BLS signature: {e:?}"))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RandaoRevealQuery {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<SignatureBytes> for RandaoRevealQuery {
+    fn from(signature: SignatureBytes) -> Self {
+        Self::Signature(signature)
+    }
+}
+
+impl From<&SignatureBytes> for RandaoRevealQuery {
+    fn from(signature: &SignatureBytes) -> Self {
+        Self::Signature(signature.clone())
+    }
+}
+
+impl From<VrfProof> for RandaoRevealQuery {
+    fn from(proof: VrfProof) -> Self {
+        Self::VrfProof(proof)
+    }
+}
+
+impl From<&VrfProof> for RandaoRevealQuery {
+    fn from(proof: &VrfProof) -> Self {
+        Self::VrfProof(proof.clone())
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct ValidatorBlocksQuery {
-    pub randao_reveal: SignatureBytes,
+    pub randao_reveal: RandaoRevealQuery,
     pub graffiti: Option<Graffiti>,
     pub skip_randao_verification: SkipRandaoVerification,
     pub include_payload: Option<bool>,
@@ -3267,5 +3340,26 @@ mod test {
     ) {
         let roundtrip = O::context_deserialize::<D>(deserializer, fork_name).unwrap();
         assert_eq!(original, roundtrip);
+    }
+}
+
+#[cfg(test)]
+mod izar_query_tests {
+    use super::*;
+
+    #[test]
+    fn randao_query_requires_exact_bls_or_izar_length() {
+        let proof = RandaoRevealQuery::from(VrfProof::default());
+        let encoded = proof.to_string();
+        assert_eq!(encoded.len(), 2 + 2 * 33 * 40);
+        assert_eq!(encoded.parse::<RandaoRevealQuery>().unwrap(), proof);
+        assert!(
+            encoded[..encoded.len() - 2]
+                .parse::<RandaoRevealQuery>()
+                .is_err()
+        );
+        assert!(format!("{encoded}00").parse::<RandaoRevealQuery>().is_err());
+        let bls = RandaoRevealQuery::from(SignatureBytes::empty());
+        assert_eq!(bls.to_string().parse::<RandaoRevealQuery>().unwrap(), bls);
     }
 }

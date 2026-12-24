@@ -434,6 +434,18 @@ pub fn get_validator_blinded_blocks<T: BeaconChainTypes>(
              chain: Arc<BeaconChain<T>>| {
                 task_spawner.spawn_async_with_rejection(Priority::P0, async move {
                     not_synced_filter?;
+
+                    // There are no blinded blocks from Gloas on: a block carries a bid, not a
+                    // payload, and is produced via `POST v4/validator/blocks`.
+                    if chain
+                        .spec
+                        .fork_name_at_slot::<T::EthSpec>(slot)
+                        .gloas_enabled()
+                    {
+                        return Err(warp_utils::reject::custom_bad_request(
+                            "Gloas block production requires POST v4/validator/blocks".to_string(),
+                        ));
+                    }
                     produce_blinded_block_v2(accept_header, chain, slot, query).await
                 })
             },

@@ -3150,7 +3150,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_path(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: &RandaoRevealQuery,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3196,7 +3196,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         include_payload: bool,
         builder_config: &BuilderConfig,
@@ -3228,7 +3228,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_modular<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3239,7 +3239,7 @@ impl BeaconNodeHttpClient {
         let path = self
             .post_validator_blocks_v4_path(
                 slot,
-                randao_reveal,
+                &randao_reveal.into(),
                 graffiti,
                 skip_randao_verification,
                 include_payload,
@@ -3291,7 +3291,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_ssz<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         include_payload: bool,
         builder_config: &BuilderConfig,
@@ -3318,7 +3318,7 @@ impl BeaconNodeHttpClient {
     pub async fn post_validator_blocks_v4_modular_ssz<E: EthSpec>(
         &self,
         slot: Slot,
-        randao_reveal: &SignatureBytes,
+        randao_reveal: impl Into<RandaoRevealQuery>,
         graffiti: Option<&Graffiti>,
         skip_randao_verification: SkipRandaoVerification,
         include_payload: bool,
@@ -3329,7 +3329,7 @@ impl BeaconNodeHttpClient {
         let path = self
             .post_validator_blocks_v4_path(
                 slot,
-                randao_reveal,
+                &randao_reveal.into(),
                 graffiti,
                 skip_randao_verification,
                 include_payload,

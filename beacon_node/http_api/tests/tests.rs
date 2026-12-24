@@ -6106,7 +6106,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &randao_reveal.into(),
                 None,
                 SkipRandaoVerification::No,
                 false,
@@ -6153,7 +6153,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &randao_reveal.into(),
                 None,
                 SkipRandaoVerification::No,
                 false,
@@ -6196,7 +6196,7 @@ impl ApiTester {
             .client
             .post_validator_blocks_v4_path(
                 slot,
-                &randao_reveal,
+                &randao_reveal.into(),
                 None,
                 SkipRandaoVerification::No,
                 false,
@@ -10839,6 +10839,7 @@ impl ApiTester {
         let slot = self.chain.slot().unwrap();
         let epoch = self.chain.epoch().unwrap();
         let (_, randao_reveal) = self.get_test_randao(slot, epoch).await;
+        let randao_reveal = RandaoRevealQuery::from(randao_reveal);
         let graffiti = Some(Graffiti::from([0; GRAFFITI_BYTES_LEN]));
         // When GraffitiPolicy is None
         let no_graffiti_policy_path = self
