@@ -10,8 +10,8 @@ Usage: lighthouse beacon_node [OPTIONS]
 Options:
       --attester-slashings-disabled-epoch <EPOCH>
           Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config.
-          Attester slashings are disabled from this epoch (EIP-8560). The epoch
-          cannot be later than the network config value.
+          Attester slashings are disabled from this epoch (EIP-8560). Set it to
+          18446744073709551615 to allow attester slashings.
       --auto-compact-db <auto-compact-db>
           Enable or disable automatic compaction of the database on
           finalization. [default: true]
