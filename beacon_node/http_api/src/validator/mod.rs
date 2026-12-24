@@ -1488,11 +1488,18 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
 ) -> Result<(), warp::Rejection> {
     let mut failures = vec![];
     let mut num_already_known = 0;
+    let mut local_proposers = vec![];
 
     for (index, preferences) in preferences_list.into_iter().enumerate() {
         let validator_index = preferences.message.validator_index;
+        let proposal_slot = preferences.message.proposal_slot;
+        let dependent_root = preferences.message.dependent_root;
         match chain.verify_proposer_preferences_for_gossip(Arc::new(preferences)) {
             Ok(verified) => {
+                local_proposers.push(ProposerPreparationData {
+                    validator_index,
+                    fee_recipient: verified.signed_preferences.message.fee_recipient,
+                });
                 crate::utils::publish_pubsub_message(
                     network_tx,
                     PubsubMessage::ProposerPreferences(verified.signed_preferences),
@@ -1500,6 +1507,16 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
             }
             Err(ProposerPreferencesError::AlreadySeen { .. }) => {
                 num_already_known += 1;
+                if let Some(seen) = chain
+                    .gossip_verified_proposer_preferences_cache
+                    .get_preferences(&proposal_slot, dependent_root)
+                    .filter(|seen| seen.message.validator_index == validator_index)
+                {
+                    local_proposers.push(ProposerPreparationData {
+                        validator_index,
+                        fee_recipient: seen.message.fee_recipient,
+                    });
+                }
             }
             Err(e) => {
                 error!(
@@ -1516,6 +1533,21 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
         debug!(
             count = num_already_known,
             "Some proposer preferences already known"
+        );
+    }
+
+    if !local_proposers.is_empty()
+        && let Some(execution_layer) = chain.execution_layer.clone()
+        && let Some(current_slot) = chain.slot_clock.now_or_genesis()
+    {
+        let current_epoch = current_slot.epoch(T::EthSpec::slots_per_epoch());
+        chain.task_executor.spawn(
+            async move {
+                execution_layer
+                    .insert_or_refresh_proposer_preparation(current_epoch, &local_proposers)
+                    .await;
+            },
+            "proposer_preferences_preparation",
         );
     }
 

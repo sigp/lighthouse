@@ -162,8 +162,8 @@ pub enum SyncMessage<E: EthSpec> {
     /// manager to attempt to find the block matching the unknown hash.
     UnknownBlockHashFromAttestation(PeerId, Hash256),
 
-    /// A peer has sent a payload-present attestation (`index == 1`) for a block whose execution
-    /// payload envelope we have not seen. This triggers the manager to fetch the payload envelope
+    /// A peer has sent a payload-present attestation (`index == 1`) or PTC vote for a block whose
+    /// execution payload envelope we have not seen. This triggers the manager to fetch the payload envelope
     /// for `block_root` via `ExecutionPayloadEnvelopesByRoot`.
     UnknownPayloadEnvelopeFromAttestation(PeerId, Hash256),
 
