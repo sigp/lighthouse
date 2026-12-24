@@ -122,6 +122,24 @@ pub enum BlockProcessingError {
     },
     /// Parent was not full but non-empty execution requests were provided
     NonEmptyParentExecutionRequests,
+    /// The block carries more attestation signatures, in its attestations and its attester
+    /// slashings, than `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`.
+    AttestationSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
+    /// The attester slashings of the block carry more signatures than
+    /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`.
+    AttesterSlashingSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
+    /// The attestations of the block carry more signatures of orbit validators than
+    /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK`.
+    OrbitAttestationSignaturesLimitExceeded {
+        count: usize,
+        max: u64,
+    },
 }
 
 impl From<BeaconStateError> for BlockProcessingError {
@@ -438,6 +456,8 @@ pub enum IndexedAttestationInvalid {
     UnknownValidator(u64),
     /// The indexed attestation aggregate signature was not valid.
     BadSignature,
+    /// An Izar indexed attestation does not carry exactly one XMSS signature for each index.
+    SignatureCountMismatch { signatures: usize, indices: usize },
     /// There was an error whilst attempting to get a set of signatures. The signatures may have
     /// been invalid or an internal error occurred.
     SignatureSetError(SignatureSetError),

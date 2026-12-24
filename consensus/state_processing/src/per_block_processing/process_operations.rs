@@ -20,6 +20,17 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    if block_body.fork_name().izar_enabled() {
+        return izar::process_operations_izar(
+            state,
+            block_body,
+            verify_signatures,
+            parent_slot,
+            ctxt,
+            spec,
+        );
+    }
+
     // [New in Gloas:EIP7688] The spec asserts the operation list lengths explicitly.
     if state.fork_name_unchecked().gloas_enabled() {
         verify_operation_list_lengths(block_body)?;
@@ -91,6 +102,8 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 ///
 /// The progressive list types enforce the same limits on decoding, construction and mutation, so
 /// these checks are redundant with the types and are not expected to fail.
+///
+/// The lists that an Izar body does not have count as empty.
 pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>>(
     block_body: BeaconBlockBodyRef<E, Payload>,
 ) -> Result<(), BlockProcessingError> {
@@ -103,12 +116,22 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         (
             "attester_slashings",
             block_body.attester_slashings_len(),
-            E::MaxAttesterSlashingsElectra::to_usize(),
+            // [Modified in Izar] `MAX_ATTESTER_SLASHINGS_IZAR`
+            if block_body.fork_name().izar_enabled() {
+                E::MaxAttesterSlashingsIzar::to_usize()
+            } else {
+                E::MaxAttesterSlashingsElectra::to_usize()
+            },
         ),
         (
             "attestations",
             block_body.attestations_len(),
-            E::MaxAttestationsElectra::to_usize(),
+            // [Modified in Izar] `MAX_ATTESTATIONS_IZAR`
+            if block_body.fork_name().izar_enabled() {
+                E::MaxAttestationsIzar::to_usize()
+            } else {
+                E::MaxAttestationsElectra::to_usize()
+            },
         ),
         // Legacy deposits are no longer processed: `assert len(body.deposits) == 0`.
         ("deposits", block_body.deposits().len(), 0),

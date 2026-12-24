@@ -1,5 +1,8 @@
 use super::errors::{BlockOperationError, IndexedAttestationInvalid as Invalid};
 use super::signature_sets::{get_pubkey_from_state, indexed_attestation_signature_set};
+use super::xmss_signature_sets::{
+    indexed_attestation_xmss_signature_sets, verify_xmss_signature_sets,
+};
 use crate::VerifySignatures;
 use itertools::Itertools;
 use typenum::Unsigned;
@@ -18,9 +21,6 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     verify_signatures: VerifySignatures,
     spec: &ChainSpec,
 ) -> Result<()> {
-    if matches!(indexed_attestation, IndexedAttestationRef::Izar(_)) {
-        return Err(BeaconStateError::IncorrectStateVariant.into());
-    }
     let indices = indexed_attestation.attesting_indices_to_vec();
 
     // Verify that indices aren't empty
@@ -52,6 +52,27 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
         Ok(())
     };
     check_sorted(&indices)?;
+
+    // [Modified in Izar] An Izar attestation has one XMSS signature for each index, in the same
+    // order. Their number is checked whether or not `verify_signatures` is set.
+    if let IndexedAttestationRef::Izar(indexed_attestation) = indexed_attestation {
+        verify!(
+            indexed_attestation.signature.len() == indices.len(),
+            Invalid::SignatureCountMismatch {
+                signatures: indexed_attestation.signature.len(),
+                indices: indices.len(),
+            }
+        );
+        if verify_signatures.is_true() {
+            let signature_sets =
+                indexed_attestation_xmss_signature_sets(state, indexed_attestation, spec)?;
+            verify!(
+                verify_xmss_signature_sets(&signature_sets),
+                Invalid::BadSignature
+            );
+        }
+        return Ok(());
+    }
 
     if verify_signatures.is_true() {
         verify!(

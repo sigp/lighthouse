@@ -49,6 +49,13 @@ pub enum Error {
     BadBlsBytes { validator_index: u64 },
     /// The block structure is not appropriate for the fork at `block.slot()`.
     InconsistentBlockFork(InconsistentFork),
+    /// The envelope is signed in a different epoch from its verifier state.
+    SignedEnvelopeIncorrectEpoch {
+        state_epoch: types::Epoch,
+        envelope_epoch: types::Epoch,
+    },
+    /// An indexed attestation requires exactly one signature per validator.
+    XmssSignatureCountMismatch { signatures: usize, indices: usize },
 }
 
 impl From<BeaconStateError> for Error {

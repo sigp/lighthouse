@@ -7,15 +7,271 @@ use super::{
     settle_parent_builder_payment,
 };
 use super::{errors::BlockProcessingError, process_operations::initiate_builder_exit};
+use super::{
+    errors::{BlockOperationError, IntoWithIndex, ProposerSlashingInvalid},
+    process_operations::{
+        process_attestations, process_attester_slashings, verify_operation_list_lengths,
+    },
+    verify_proposer_slashing::verify_slashable_headers,
+    xmss_signature_sets::proposer_slashing_xmss_signature_sets,
+};
+use crate::{ConsensusContext, VerifySignatures, common::slash_validator};
+use ethereum_hashing::hash;
+use int_to_bytes::int_to_bytes4;
 use safe_arith::SafeArith;
+use safe_arith::{ArithError, SafeArithIter};
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{AbstractExecPayload, BeaconBlockRef, ExecutionRequestsIzar};
+use types::{
+    BeaconBlockBodyRef, Domain, Hash256, ProposerSlashingIzar, Slot, VrfProof, is_valid_vrf_proof,
+};
 use types::{
     BeaconState, BeaconStateError, BuilderDepositRequest, ChainSpec, DepositRequest, EthSpec,
     PendingDeposit, compute_deposit_pubkey, consts::gloas::PAYLOAD_BUILDER_VERSION,
     is_builder_withdrawal_credential, is_legacy_pubkey, xmss_deposit_pubkey,
 };
+
+/// The number of attestation signatures that `body` carries, in its attestations and its
+/// attester slashings (the spec's `get_attestation_signature_count`).
+pub fn get_attestation_signature_count<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<E, Payload>,
+) -> Result<usize, ArithError> {
+    let attestation_signatures = body
+        .attestations()
+        .map(|attestation| attestation.num_set_aggregation_bits())
+        .safe_sum()?;
+    attestation_signatures.safe_add(get_attester_slashing_signature_count(body)?)
+}
+
+/// The number of signatures that the attester slashings of `body` carry, in both indexed
+/// attestations of each (the spec's `get_attester_slashing_signature_count`).
+pub fn get_attester_slashing_signature_count<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<E, Payload>,
+) -> Result<usize, ArithError> {
+    body.attester_slashings()
+        .map(|attester_slashing| {
+            attester_slashing
+                .attestation_1()
+                .attesting_indices_len()
+                .safe_add(attester_slashing.attestation_2().attesting_indices_len())
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .safe_sum()
+}
+
+/// The number of signatures of orbit validators that the attestations of `body` carry (the
+/// spec's `get_orbit_attestation_signature_count`). An attester is in the orbit or not by the
+/// attesting set of the target epoch of its attestation.
+pub fn get_orbit_attestation_signature_count<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    state: &BeaconState<E>,
+    body: BeaconBlockBodyRef<E, Payload>,
+    ctxt: &mut ConsensusContext<E>,
+) -> Result<usize, BlockProcessingError> {
+    let mut count = 0usize;
+    for (i, attestation) in body.attestations().enumerate() {
+        let attesting_set = state.get_attesting_set(attestation.data().target.epoch)?;
+        let indexed_attestation = ctxt
+            .get_indexed_attestation(state, attestation)
+            .map_err(|e| e.into_with_index(i))?;
+        let orbit_attesters = indexed_attestation
+            .attesting_indices_iter()
+            .filter(|validator_index| attesting_set.is_orbit(**validator_index))
+            .count();
+        count.safe_add_assign(orbit_attesters)?;
+    }
+    Ok(count)
+}
+
+/// Checks that `body` carries no more attestation signatures, and no more attester slashing
+/// signatures, than a block can (the spec's `has_valid_signature_counts`).
+///
+/// No SSZ type bounds the signatures of a block, so block processing and the gossip
+/// verification of a block both check them with this function.
+pub fn verify_signature_counts<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    body: BeaconBlockBodyRef<E, Payload>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let count = get_attestation_signature_count(body)?;
+    block_verify!(
+        count as u64 <= spec.max_attestation_signatures_per_block,
+        BlockProcessingError::AttestationSignaturesLimitExceeded {
+            count,
+            max: spec.max_attestation_signatures_per_block,
+        }
+    );
+    let count = get_attester_slashing_signature_count(body)?;
+    block_verify!(
+        count as u64 <= spec.max_attester_slashing_signatures_per_block,
+        BlockProcessingError::AttesterSlashingSignaturesLimitExceeded {
+            count,
+            max: spec.max_attester_slashing_signatures_per_block,
+        }
+    );
+    Ok(())
+}
+
+/// The spec's `process_operations` of Izar.
+///
+/// An Izar block has no deposits, voluntary exits, BLS to execution changes or payload
+/// attestations, and carries at most `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` attestation
+/// signatures, counting those of its attester slashings, of which there are at most
+/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`. At most
+/// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` of the signatures of its attestations are those
+/// of orbit validators.
+pub fn process_operations_izar<E: EthSpec, Payload: AbstractExecPayload<E>>(
+    state: &mut BeaconState<E>,
+    block_body: BeaconBlockBodyRef<E, Payload>,
+    verify_signatures: VerifySignatures,
+    parent_slot: Option<Slot>,
+    ctxt: &mut ConsensusContext<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    verify_operation_list_lengths(block_body)?;
+
+    verify_signature_counts(block_body, spec)?;
+
+    process_proposer_slashings_izar(
+        state,
+        block_body.proposer_slashings_izar()?,
+        verify_signatures,
+        ctxt,
+        spec,
+    )?;
+    process_attester_slashings(
+        state,
+        block_body.attester_slashings(),
+        verify_signatures,
+        ctxt,
+        spec,
+    )?;
+    process_attestations(
+        state,
+        block_body,
+        verify_signatures,
+        parent_slot,
+        ctxt,
+        spec,
+    )?;
+    let count = get_orbit_attestation_signature_count(state, block_body, ctxt)?;
+    block_verify!(
+        count as u64 <= spec.max_orbit_attestation_signatures_per_block,
+        BlockProcessingError::OrbitAttestationSignaturesLimitExceeded {
+            count,
+            max: spec.max_orbit_attestation_signatures_per_block,
+        }
+    );
+
+    Ok(())
+}
+
+/// Whether the Izar `proposer_slashing` can be included in a block in the current epoch of
+/// `state` (the checks of the spec's `process_proposer_slashing`).
+pub fn verify_proposer_slashing_izar<E: EthSpec>(
+    proposer_slashing: &ProposerSlashingIzar,
+    state: &BeaconState<E>,
+    verify_signatures: VerifySignatures,
+    spec: &ChainSpec,
+) -> Result<(), BlockOperationError<ProposerSlashingInvalid>> {
+    verify_slashable_headers(
+        &proposer_slashing.signed_header_1.message,
+        &proposer_slashing.signed_header_2.message,
+        state,
+    )?;
+
+    if verify_signatures.is_true() {
+        let (signature_set_1, signature_set_2) =
+            proposer_slashing_xmss_signature_sets(state, proposer_slashing, spec)?;
+        verify!(
+            signature_set_1.verify(),
+            ProposerSlashingInvalid::BadProposal1Signature
+        );
+        verify!(
+            signature_set_2.verify(),
+            ProposerSlashingInvalid::BadProposal2Signature
+        );
+    }
+
+    Ok(())
+}
+
+/// Validates each Izar `ProposerSlashing` and updates the state, short-circuiting on an invalid
+/// object.
+pub fn process_proposer_slashings_izar<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    proposer_slashings: &[ProposerSlashingIzar],
+    verify_signatures: VerifySignatures,
+    ctxt: &mut ConsensusContext<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    state.build_slashings_cache()?;
+
+    // Verify and apply in series: a block may slash the same validator twice, which the second
+    // verification must see.
+    proposer_slashings
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, proposer_slashing)| {
+            verify_proposer_slashing_izar(proposer_slashing, state, verify_signatures, spec)
+                .map_err(|e| e.into_with_index(i))?;
+
+            slash_validator(
+                state,
+                proposer_slashing.proposer_index() as usize,
+                None,
+                ctxt,
+                spec,
+            )?;
+
+            Ok(())
+        })
+}
+
+/// The spec's `process_randao` of Izar: the reveal is the proposer's VRF proof for the slot, and
+/// the secret it reveals is mixed in.
+///
+/// The proof is checked against the VRF root of the proposer if `verify_randao` is set.
+pub fn process_randao_izar<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    randao_reveal: &VrfProof,
+    verify_randao: VerifySignatures,
+    ctxt: &mut ConsensusContext<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    if verify_randao.is_true() {
+        let proposer_index = ctxt.get_proposer_index(state, spec)?;
+        block_verify!(
+            is_valid_randao_reveal_izar(state, proposer_index, state.slot(), randao_reveal)?,
+            BlockProcessingError::RandaoSignatureInvalid
+        );
+    }
+
+    let secret = randao_reveal
+        .first()
+        .ok_or(BlockProcessingError::RandaoSignatureInvalid)?;
+    let epoch = state.current_epoch();
+    let mut preimage = state.get_randao_mix(epoch)?.as_slice().to_vec();
+    preimage.extend_from_slice(secret.as_slice());
+    preimage.extend_from_slice(&int_to_bytes4(spec.get_domain_constant(Domain::Randao)));
+    state.set_randao_mix(epoch, Hash256::from_slice(&hash(&preimage)))?;
+
+    Ok(())
+}
+
+/// Whether `randao_reveal` is the VRF proof of the validator at `proposer_index` for `slot`,
+/// against the VRF root that `state` holds for it (the spec's `is_valid_vrf_proof`).
+///
+/// `slot` is that of the block, which `state` need not have been advanced to.
+pub fn is_valid_randao_reveal_izar<E: EthSpec>(
+    state: &BeaconState<E>,
+    proposer_index: u64,
+    slot: Slot,
+    randao_reveal: &VrfProof,
+) -> Result<bool, BeaconStateError> {
+    let vrf_root = state.get_validator_vrf_root(proposer_index as usize)?;
+    Ok(is_valid_vrf_proof(randao_reveal, slot, vrf_root))
+}
 
 /// Legacy keys are ignored on the request path. Already-pending deposits can still use them.
 pub fn process_deposit_request_izar<E: EthSpec>(
@@ -215,6 +471,68 @@ mod tests {
     };
     const ETH: u64 = 1_000_000_000;
     type E = MinimalEthSpec;
+
+    fn single_index() -> types::IndexedAttestationIzar<E> {
+        let mut att = types::IndexedAttestationIzar {
+            data: Default::default(),
+            attesting_indices: Default::default(),
+            signature: Default::default(),
+        };
+        att.attesting_indices.push(0).unwrap();
+        att
+    }
+
+    #[test]
+    fn count_mismatch_is_invalid_even_after_batch_verification() {
+        let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let state = BeaconState::<E>::from_ssz_bytes(&empty_izar_state_bytes(), &spec).unwrap();
+        let att = single_index();
+        let error = super::super::is_valid_indexed_attestation::is_valid_indexed_attestation(
+            &state,
+            types::IndexedAttestationRef::Izar(&att),
+            VerifySignatures::False,
+            &spec,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            BlockOperationError::invalid(
+                super::super::errors::IndexedAttestationInvalid::SignatureCountMismatch {
+                    signatures: 0,
+                    indices: 1
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn slashing_votes_consume_both_signature_budgets() {
+        let mut spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+        let mut block = types::BeaconBlock::<E>::empty(&spec);
+        let types::BeaconBlock::Izar(msg) = &mut block else {
+            unreachable!()
+        };
+        msg.body
+            .attester_slashings
+            .push(types::AttesterSlashingIzar {
+                attestation_1: single_index(),
+                attestation_2: single_index(),
+            })
+            .unwrap();
+        spec.max_attestation_signatures_per_block = 2;
+        spec.max_attester_slashing_signatures_per_block = 2;
+        verify_signature_counts(block.body(), &spec).unwrap();
+        spec.max_attester_slashing_signatures_per_block = 1;
+        assert!(matches!(
+            verify_signature_counts(block.body(), &spec),
+            Err(BlockProcessingError::AttesterSlashingSignaturesLimitExceeded { count: 2, .. })
+        ));
+        spec.max_attestation_signatures_per_block = 1;
+        assert!(matches!(
+            verify_signature_counts(block.body(), &spec),
+            Err(BlockProcessingError::AttestationSignaturesLimitExceeded { count: 2, .. })
+        ));
+    }
 
     #[test]
     fn initial_threshold_caps_effective_balance_and_sweeps_excess() {

@@ -18,6 +18,7 @@ use types::{
 
 pub use self::verify_attester_slashing::{
     get_slashable_indices, get_slashable_indices_modular, verify_attester_slashing,
+    verify_attester_slashing_izar_serially,
 };
 pub use self::verify_proposer_slashing::verify_proposer_slashing;
 pub use altair::sync_committee::process_sync_aggregate;
@@ -55,6 +56,7 @@ mod verify_exit;
 mod verify_payload_attestation;
 mod verify_proposer_slashing;
 pub mod withdrawals;
+pub mod xmss_signature_sets;
 
 use crate::common::update_progressive_balances_cache::{
     initialize_progressive_balances_cache, update_progressive_balances_metrics,
