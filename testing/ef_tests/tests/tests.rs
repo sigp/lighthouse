@@ -725,6 +725,11 @@ fn epoch_processing_proposer_lookahead() {
 }
 
 #[test]
+fn epoch_processing_attesting_set_update() {
+    EpochProcessingHandler::<Spec, AttestingSetUpdate>::default().run();
+}
+
+#[test]
 fn epoch_processing_ptc_window() {
     EpochProcessingHandler::<Spec, PtcWindow>::default().run();
 }

@@ -89,6 +89,8 @@ pub struct ProposerLookahead;
 #[derive(Debug)]
 pub struct PtcWindow;
 #[derive(Debug)]
+pub struct AttestingSetUpdate;
+#[derive(Debug)]
 pub struct BuilderPendingPayments;
 
 type_name!(
@@ -113,6 +115,7 @@ type_name!(InactivityUpdates, "inactivity_updates");
 type_name!(ParticipationFlagUpdates, "participation_flag_updates");
 type_name!(ProposerLookahead, "proposer_lookahead");
 type_name!(PtcWindow, "ptc_window");
+type_name!(AttestingSetUpdate, "attesting_set_update");
 type_name!(BuilderPendingPayments, "builder_pending_payments");
 
 impl<E: EthSpec> EpochTransition<E> for JustificationAndFinalization {
@@ -321,6 +324,12 @@ impl<E: EthSpec> EpochTransition<E> for ProposerLookahead {
     }
 }
 
+impl<E: EthSpec> EpochTransition<E> for AttestingSetUpdate {
+    fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
+        state_processing::per_epoch_processing::izar::process_attesting_set_update(state, spec)
+    }
+}
+
 impl<E: EthSpec> EpochTransition<E> for PtcWindow {
     fn run(state: &mut BeaconState<E>, spec: &ChainSpec) -> Result<(), EpochProcessingError> {
         if state.fork_name_unchecked().gloas_enabled() {
@@ -395,6 +404,15 @@ impl<E: EthSpec, T: EpochTransition<E>> Case for EpochProcessing<E, T> {
     }
 
     fn is_enabled_for_fork(fork_name: ForkName) -> bool {
+        if T::name() == "attesting_set_update" {
+            return fork_name.izar_enabled();
+        }
+        if fork_name.izar_enabled()
+            && matches!(T::name(), "sync_committee_updates" | "eth1_data_reset")
+        {
+            return false;
+        }
+
         if !fork_name.altair_enabled()
             && (T::name() == "sync_committee_updates"
                 || T::name() == "inactivity_updates"
