@@ -12,7 +12,7 @@ use beacon_chain::payload_envelope_verification::gossip_verified_envelope::Gossi
 use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::slot_clock::{SlotClock, TestingSlotClock};
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
-use beacon_chain::{BlockError, ChainConfig, NotifyExecutionLayer, PayloadVerificationStatus};
+use beacon_chain::{BlockError, NotifyExecutionLayer, PayloadVerificationStatus};
 use bls::Signature;
 use execution_layer::{PayloadStatusV1, PayloadStatusV1Status};
 use lighthouse_network::types::{GossipEncoding, GossipKind};
@@ -85,6 +85,8 @@ struct SeenPartialDataColumnHeader {
 struct CaseConfig {
     #[serde(default)]
     blob_schedule: Option<BlobSchedule>,
+    #[serde(default)]
+    attester_slashings_disabled_epoch: Option<types::Epoch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,13 +311,6 @@ impl<E: EthSpec> GossipTester<E> {
         let harness_builder = || {
             BeaconChainHarness::<EphemeralHarnessType<E>>::builder(E::default())
                 .spec(spec.clone())
-                // The vectors disable attester slashings from the Gloas fork epoch.
-                // TODO: read ATTESTER_SLASHINGS_DISABLED_EPOCH from the case config. The v1.7.2 vectors do
-                // not have the key. It comes with consensus-specs#6072.
-                .chain_config(ChainConfig {
-                    attester_slashings_disabled_epoch: spec.gloas_fork_epoch,
-                    ..ChainConfig::default()
-                })
                 .keypairs(vec![])
                 .mock_execution_layer()
                 .recalculate_fork_times_with_genesis(genesis_time)
@@ -1397,11 +1392,12 @@ impl<E: EthSpec> GossipValidation<E> {
         }
 
         let case_config: CaseConfig = yaml_decode_file(&config_path)?;
-        let Some(blob_schedule) = case_config.blob_schedule else {
-            return Ok(spec);
-        };
-
-        spec.blob_schedule = blob_schedule;
+        if let Some(blob_schedule) = case_config.blob_schedule {
+            spec.blob_schedule = blob_schedule;
+        }
+        if let Some(epoch) = case_config.attester_slashings_disabled_epoch {
+            spec.attester_slashings_disabled_epoch = epoch;
+        }
         Ok(spec)
     }
 

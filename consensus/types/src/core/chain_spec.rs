@@ -4831,9 +4831,6 @@ mod yaml_tests {
         if upstream_config.seconds_per_slot.is_none() {
             upstream_config.seconds_per_slot = our_config.seconds_per_slot;
         }
-        // TODO: remove this when consensus-specs#6072 adds ATTESTER_SLASHINGS_DISABLED_EPOCH upstream.
-        upstream_config.attester_slashings_disabled_epoch =
-            our_config.attester_slashings_disabled_epoch;
         assert_eq!(
             upstream_config, our_config,
             "Config mismatch for {config_name}"
