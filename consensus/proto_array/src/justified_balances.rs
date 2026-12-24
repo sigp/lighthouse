@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 
 use safe_arith::{ArithError, SafeArith};
-use types::{BeaconState, EthSpec};
+use types::{BeaconState, BeaconStateError, EthSpec};
 
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct JustifiedBalances {
     /// The effective balances for every validator in a given justified state.
     ///
     /// Any validator who is not active in the epoch of the justified state is assigned a balance of
-    /// zero.
+    /// zero. From Izar on, so is any validator outside of the core of that epoch (the spec's
+    /// `get_fork_choice_indices`): a validator of the orbit attests, and its vote weighs
+    /// nothing in fork choice.
     pub effective_balances: Vec<u64>,
     /// The sum of `self.effective_balances`.
     pub total_effective_balance: u64,
@@ -20,8 +22,11 @@ pub struct JustifiedBalances {
 }
 
 impl JustifiedBalances {
-    pub fn from_justified_state<E: EthSpec>(state: &BeaconState<E>) -> Result<Self, ArithError> {
+    pub fn from_justified_state<E: EthSpec>(
+        state: &BeaconState<E>,
+    ) -> Result<Self, BeaconStateError> {
         let current_epoch = state.current_epoch();
+        let attesting_validators = state.attesting_validators(current_epoch)?;
         let mut total_effective_balance = 0u64;
         let mut num_active_validators = 0u64;
         let mut slashed_balances = BTreeMap::new();
@@ -31,19 +36,20 @@ impl JustifiedBalances {
             .iter()
             .enumerate()
             .map(|(i, validator)| {
-                if !validator.slashed && validator.is_active_at(current_epoch) {
+                let is_active = attesting_validators.is_core(i, validator);
+                if !validator.slashed && is_active {
                     total_effective_balance.safe_add_assign(validator.effective_balance)?;
                     num_active_validators.safe_add_assign(1)?;
 
                     Ok(validator.effective_balance)
                 } else {
-                    if validator.slashed && validator.is_active_at(current_epoch) {
+                    if validator.slashed && is_active {
                         slashed_balances.insert(i as u64, validator.effective_balance);
                     }
                     Ok(0)
                 }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, ArithError>>()?;
 
         Ok(Self {
             effective_balances,
@@ -98,6 +104,41 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    #[test]
+    fn izar_counts_only_core_balances_including_for_equivocations() {
+        use types::{
+            AttestingSet, ForkName, MinimalEthSpec, test_utils::izar::empty_izar_state_bytes,
+        };
+        let spec = ForkName::Izar.make_genesis_spec(MinimalEthSpec::default_spec());
+        let mut state =
+            BeaconState::<MinimalEthSpec>::from_ssz_bytes(&empty_izar_state_bytes(), &spec)
+                .unwrap();
+        for (i, balance) in [32, 64, 128, 256, 512].into_iter().enumerate() {
+            state
+                .validators_mut()
+                .push(Validator {
+                    effective_balance: balance,
+                    activation_epoch: Epoch::new(0),
+                    slashed: matches!(i, 1 | 3),
+                    ..Validator::default()
+                })
+                .unwrap();
+        }
+        state
+            .set_attesting_set(AttestingSet::new(
+                Epoch::new(0),
+                vec![1, 0].try_into().unwrap(),
+                vec![2, 3].try_into().unwrap(),
+                3,
+            ))
+            .unwrap();
+        let weights = JustifiedBalances::from_justified_state(&state).unwrap();
+        assert_eq!(weights.effective_balances, vec![32, 0, 0, 0, 0]);
+        assert_eq!(weights.num_active_validators, 1);
+        assert_eq!(weights.total_effective_balance, 32);
+        assert_eq!(weights.slashed_balances, BTreeMap::from([(1, 64)]));
     }
 
     #[test]
