@@ -356,4 +356,58 @@ mod tests {
         assert_eq!(compute(&mut state), vec![1]);
         assert_eq!(state.core_entry_balance().unwrap(), 0);
     }
+    #[test]
+    fn first_two_duty_schedules_match_independent_selection() {
+        let (mut state, mut spec) = fixture(
+            [8192, 4096, 3072, 2048, 512, 256, 128, 32]
+                .into_iter()
+                .cycle()
+                .take(64),
+        );
+        spec.core_size = 16;
+        spec.orbit_size = 8;
+        for i in [3, 27] {
+            state.get_validator_mut(i).unwrap().slashed = true;
+        }
+        initialize_attesting_sets(&mut state, &spec).unwrap();
+        let balances = state
+            .validators()
+            .iter()
+            .map(|v| v.effective_balance)
+            .collect::<Vec<_>>();
+        // SHA256 of all proposer indices, shuffled committee indices and PTC members,
+        // in slot order as little-endian uint64s, from the Python selection algorithm.
+        let expected = [
+            [
+                127, 94, 35, 11, 237, 165, 209, 123, 11, 95, 222, 194, 47, 214, 229, 70, 225, 117,
+                23, 86, 172, 224, 126, 197, 150, 199, 167, 9, 136, 178, 119, 217,
+            ],
+            [
+                179, 199, 250, 217, 192, 240, 192, 135, 20, 120, 96, 202, 213, 27, 15, 119, 116,
+                51, 163, 184, 103, 1, 44, 47, 140, 223, 191, 202, 184, 85, 227, 61,
+            ],
+        ];
+        for (i, digest) in expected.into_iter().enumerate() {
+            let epoch = Epoch::new(i as u64);
+            let cache = types::CommitteeCache::initialized(&state, epoch, &spec).unwrap();
+            let mut indices = state.compute_beacon_proposer_indices(epoch, &spec).unwrap();
+            if i == 0 {
+                // Proposers may be active validators outside both the core and orbit.
+                assert!(indices.iter().any(|p| !cache.shuffling().contains(p)));
+            }
+            indices.extend_from_slice(cache.shuffling());
+            for slot in epoch.slot_iter(E::slots_per_epoch()) {
+                let ptc = state
+                    .compute_ptc_with_cache(slot, &cache, &balances, &spec)
+                    .unwrap();
+                assert_eq!(ptc.0.len(), E::ptc_size_izar());
+                indices.extend(ptc);
+            }
+            let bytes = indices
+                .iter()
+                .flat_map(|i| (*i as u64).to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(hash_fixed(&bytes), digest);
+        }
+    }
 }

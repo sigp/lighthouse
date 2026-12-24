@@ -1373,6 +1373,9 @@ impl<E: EthSpec> BeaconState<E> {
 
     /// Returns the active validator indices for the given epoch.
     ///
+    /// From Izar on these are the validators of the attesting set of `epoch`, see
+    /// [`Self::get_active_validator_indices_unchecked`].
+    ///
     /// Does not utilize the cache, performs a full iteration over the validator registry.
     pub fn get_active_validator_indices(
         &self,
@@ -1381,6 +1384,24 @@ impl<E: EthSpec> BeaconState<E> {
     ) -> Result<Vec<usize>, BeaconStateError> {
         if epoch >= self.compute_activation_exit_epoch(self.current_epoch(), spec)? {
             Err(BeaconStateError::EpochOutOfBounds)
+        } else {
+            self.get_active_validator_indices_unchecked(epoch)
+        }
+    }
+
+    /// The spec's `get_active_validator_indices`, without a bound on `epoch`: the validators
+    /// that attest at `epoch`, which committees and every total of attesting stake count, in
+    /// the order of their indices.
+    ///
+    /// Before Izar these are the validators that are active at `epoch`. From Izar on they are the
+    /// core and the orbit of the attesting set of `epoch`, which the state holds for its
+    /// previous, current and next epochs only; a validator can be active without attesting.
+    pub fn get_active_validator_indices_unchecked(
+        &self,
+        epoch: Epoch,
+    ) -> Result<Vec<usize>, BeaconStateError> {
+        if self.fork_name_unchecked().izar_enabled() {
+            Ok(self.get_attesting_set(epoch)?.validator_indices())
         } else {
             Ok(get_active_validator_indices(self.validators(), epoch))
         }
@@ -1880,19 +1901,49 @@ impl<E: EthSpec> BeaconState<E> {
                 .collect());
         }
 
-        // Not using the cached validator indices since they are shuffled.
-        let mut indices = self.get_active_validator_indices(epoch, spec)?;
+        self.compute_beacon_proposer_indices(epoch, spec)
+    }
 
-        // Post-Gloas, slashed validators are excluded from proposer selection
-        if self.fork_name_unchecked().gloas_enabled() {
-            let latest_block_slot = self.latest_block_header().slot;
-            let slashings_cache = self.slashings_cache();
-            slashings_cache.check_initialized(latest_block_slot)?;
-            indices.retain(|&index| !slashings_cache.is_slashed(index));
-        }
+    /// Computes the beacon proposer index for each `slot` in `epoch` from the registry, without
+    /// reading `proposer_lookahead` (the spec's `get_beacon_proposer_indices`).
+    ///
+    /// Use [`Self::get_beacon_proposer_indices`] unless the lookahead itself is being computed.
+    pub fn compute_beacon_proposer_indices(
+        &self,
+        epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<Vec<usize>, BeaconStateError> {
+        let indices = if self.fork_name_unchecked().izar_enabled() {
+            self.get_proposer_candidate_indices_izar(epoch, spec)?
+        } else {
+            // Not using the cached validator indices since they are shuffled.
+            let mut indices = self.get_active_validator_indices(epoch, spec)?;
+
+            // Post-Gloas, slashed validators are excluded from proposer selection
+            if self.fork_name_unchecked().gloas_enabled() {
+                let latest_block_slot = self.latest_block_header().slot;
+                let slashings_cache = self.slashings_cache();
+                slashings_cache.check_initialized(latest_block_slot)?;
+                indices.retain(|&index| !slashings_cache.is_slashed(index));
+            }
+            indices
+        };
 
         let preimage = self.get_seed(epoch, Domain::BeaconProposer, spec)?;
         self.compute_proposer_indices(epoch, preimage.as_slice(), &indices, spec)
+    }
+
+    /// The validators that proposers of `epoch` are drawn from in Izar: the attesting candidates
+    /// of `epoch`, in or out of its attesting set.
+    fn get_proposer_candidate_indices_izar(
+        &self,
+        epoch: Epoch,
+        spec: &ChainSpec,
+    ) -> Result<Vec<usize>, BeaconStateError> {
+        if epoch >= self.compute_activation_exit_epoch(self.current_epoch(), spec)? {
+            return Err(BeaconStateError::EpochOutOfBounds);
+        }
+        Ok(self.get_attesting_candidates(epoch))
     }
 
     /// Compute the seed to use for the beacon proposer selection at the given `slot`.
