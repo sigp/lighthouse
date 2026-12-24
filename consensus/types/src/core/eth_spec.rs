@@ -172,6 +172,29 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     type MaxBuilderDepositRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxBuilderExitRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
 
+    /*
+     * New in Izar, with the EIP-8483 registrations of Heze
+     */
+    type MaxValidatorPqRegistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    type MaxBuilderPqRegistrationRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    type PtcSizeIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    /// The number of epochs whose attesting sets the state holds.
+    type AttestingSetEpochs: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    /// The limit of the core and of the orbit of an attesting set.
+    type AttestingSetLimit: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttestationsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttesterSlashingsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+
     fn default_spec() -> ChainSpec;
 
     fn spec_name() -> EthSpecId;
@@ -439,6 +462,43 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         Self::MaxBuilderExitRequestsPerPayload::to_usize()
     }
 
+    /// Returns the `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_validator_pq_registration_requests_per_payload() -> usize {
+        Self::MaxValidatorPqRegistrationRequestsPerPayload::to_usize()
+    }
+
+    /// Returns the `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` constant for this
+    /// specification.
+    fn max_builder_pq_registration_requests_per_payload() -> usize {
+        Self::MaxBuilderPqRegistrationRequestsPerPayload::to_usize()
+    }
+
+    /// Returns the `PTC_SIZE_IZAR` constant for this specification.
+    fn ptc_size_izar() -> usize {
+        Self::PtcSizeIzar::to_usize()
+    }
+
+    /// Returns the `ATTESTING_SET_EPOCHS` constant for this specification.
+    fn attesting_set_epochs() -> usize {
+        Self::AttestingSetEpochs::to_usize()
+    }
+
+    /// Returns the `ATTESTING_SET_LIMIT` constant for this specification.
+    fn attesting_set_limit() -> usize {
+        Self::AttestingSetLimit::to_usize()
+    }
+
+    /// Returns the `MAX_ATTESTATIONS_IZAR` constant for this specification.
+    fn max_attestations_izar() -> usize {
+        Self::MaxAttestationsIzar::to_usize()
+    }
+
+    /// Returns the `MAX_ATTESTER_SLASHINGS_IZAR` constant for this specification.
+    fn max_attester_slashings_izar() -> usize {
+        Self::MaxAttesterSlashingsIzar::to_usize()
+    }
+
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE` constant for this specification.
     fn max_signed_aggregate_and_proof_size() -> usize;
 
@@ -524,6 +584,15 @@ macro_rules! preset_types {
         type MaxBuilderDepositRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
         type MaxBuilderExitRequestsPerPayload = U<{ $spec::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD }>;
+        type MaxValidatorPqRegistrationRequestsPerPayload =
+            U<{ $spec::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        type MaxBuilderPqRegistrationRequestsPerPayload =
+            U<{ $spec::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        type PtcSizeIzar = U<{ $spec::PTC_SIZE_IZAR }>;
+        type AttestingSetEpochs = U<{ $spec::ATTESTING_SET_EPOCHS }>;
+        type AttestingSetLimit = U<{ $spec::ATTESTING_SET_LIMIT }>;
+        type MaxAttestationsIzar = U<{ $spec::MAX_ATTESTATIONS_IZAR }>;
+        type MaxAttesterSlashingsIzar = U<{ $spec::MAX_ATTESTER_SLASHINGS_IZAR }>;
     };
 }
 

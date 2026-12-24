@@ -370,21 +370,62 @@ impl GloasPreset {
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct HezePreset {}
+pub struct HezePreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_validator_pq_registration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_builder_pq_registration_requests_per_payload: u64,
+}
 
 impl HezePreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+        Self {
+            max_validator_pq_registration_requests_per_payload:
+                E::max_validator_pq_registration_requests_per_payload() as u64,
+            max_builder_pq_registration_requests_per_payload:
+                E::max_builder_pq_registration_requests_per_payload() as u64,
+        }
     }
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct IzarPreset {}
+pub struct IzarPreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub ptc_size_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attesting_set_epochs: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attesting_set_limit: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestations_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestation_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attester_slashing_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_orbit_attestation_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attester_slashings_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_effective_balance_izar: u64,
+}
 
 impl IzarPreset {
-    pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+    pub fn from_chain_spec<E: EthSpec>(spec: &ChainSpec) -> Self {
+        Self {
+            ptc_size_izar: E::ptc_size_izar() as u64,
+            attesting_set_epochs: E::attesting_set_epochs() as u64,
+            attesting_set_limit: E::attesting_set_limit() as u64,
+            max_attestations_izar: E::max_attestations_izar() as u64,
+            max_attestation_signatures_per_block: spec.max_attestation_signatures_per_block,
+            max_attester_slashing_signatures_per_block: spec
+                .max_attester_slashing_signatures_per_block,
+            max_orbit_attestation_signatures_per_block: spec
+                .max_orbit_attestation_signatures_per_block,
+            max_attester_slashings_izar: E::max_attester_slashings_izar() as u64,
+            max_effective_balance_izar: spec.max_effective_balance_izar,
+        }
     }
 }
 

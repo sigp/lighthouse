@@ -73,6 +73,13 @@ macro_rules! all_spec_consts {
             MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16384,
             MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD = 64,
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD = 16,
+            MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
+            MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD = 1024,
+            PTC_SIZE_IZAR = 32,
+            ATTESTING_SET_EPOCHS = 3,
+            ATTESTING_SET_LIMIT = 16384,
+            MAX_ATTESTATIONS_IZAR = 16,
+            MAX_ATTESTER_SLASHINGS_IZAR = 64,
         );
     };
 }
@@ -131,6 +138,8 @@ define_spec!(MinimalEthSpec, {
     PTC_SIZE = 16,
     PTC_WINDOW_LENGTH = 24,
     MAX_BUILDERS_PER_WITHDRAWALS_SWEEP = 16,
+    PTC_SIZE_IZAR = 8,
+    MAX_ATTESTER_SLASHINGS_IZAR = 32,
 });
 
 define_spec!(GnosisEthSpec, {

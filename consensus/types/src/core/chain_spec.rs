@@ -40,6 +40,8 @@ pub enum Domain {
     ProposerPreferences,
     BuilderDeposit,
     ExecutionProof,
+    /// The domain of the seed that the orbit of an epoch is drawn with.
+    Orbit,
     ApplicationMask(ApplicationDomain),
 }
 
@@ -159,6 +161,7 @@ pub struct ChainSpec {
     pub(crate) domain_proposer_preferences: u32,
     pub(crate) domain_builder_deposit: u32,
     pub(crate) domain_execution_proof: u32,
+    pub(crate) domain_orbit: u32,
 
     /*
      * Fork choice
@@ -289,6 +292,26 @@ pub struct ChainSpec {
     pub izar_fork_version: [u8; 4],
     /// The Izar fork epoch is optional, with `None` representing "Izar never happens".
     pub izar_fork_epoch: Option<Epoch>,
+    /// The attestation signatures that a block can carry, those of its attester slashings
+    /// included.
+    pub max_attestation_signatures_per_block: u64,
+    /// Maximum sampling weight and sweep threshold in Gwei.
+    pub max_effective_balance_izar: u64,
+    /// The signatures that the attester slashings of a block can carry.
+    pub max_attester_slashing_signatures_per_block: u64,
+    /// The signatures of orbit validators that the attestations of a block can carry.
+    pub max_orbit_attestation_signatures_per_block: u64,
+    pub unregistered_validator_withdrawability_delay: Epoch,
+    /// The size of the core of an attesting set: the validators with the largest effective
+    /// balances, whose target votes justify and whose votes fork choice counts.
+    pub core_size: u64,
+    /// The size of the orbit of an attesting set: validators outside the core, drawn anew for
+    /// each epoch. `core_size + orbit_size` must not exceed `ATTESTING_SET_LIMIT`.
+    pub orbit_size: u64,
+    /// The number of attestation subnets from Izar on.
+    pub attestation_subnet_count_izar: u64,
+    /// The number of attestation subnets that a node subscribes to from Izar on.
+    pub subnets_per_node_izar: u8,
 
     /*
      * Networking
@@ -407,6 +430,40 @@ impl ChainSpec {
         let next_fork_name = current_fork_name.next_fork()?;
         let fork_epoch = self.fork_epoch(next_fork_name)?;
         Some((next_fork_name, fork_epoch))
+    }
+
+    /// The number of attestation subnets at `fork_name`: `ATTESTATION_SUBNET_COUNT`, and from
+    /// Izar on `ATTESTATION_SUBNET_COUNT_IZAR`.
+    pub fn attestation_subnet_count_at_fork(&self, fork_name: ForkName) -> u64 {
+        if fork_name.izar_enabled() {
+            self.attestation_subnet_count_izar
+        } else {
+            self.attestation_subnet_count
+        }
+    }
+
+    /// The number of attestation subnets that a node subscribes to at `fork_name`:
+    /// `SUBNETS_PER_NODE`, and from Izar on `SUBNETS_PER_NODE_IZAR`.
+    pub fn subnets_per_node_at_fork(&self, fork_name: ForkName) -> u8 {
+        if fork_name.izar_enabled() {
+            self.subnets_per_node_izar
+        } else {
+            self.subnets_per_node
+        }
+    }
+
+    /// The number of bits of a node ID that map it to the attestation subnets it subscribes to
+    /// at `fork_name` (the spec's `compute_attestation_subnet_prefix_bits`, which counts
+    /// `ATTESTATION_SUBNET_COUNT_IZAR` subnets from Izar on).
+    pub fn attestation_subnet_prefix_bits_at_fork(&self, fork_name: ForkName) -> u8 {
+        if fork_name.izar_enabled() {
+            compute_attestation_subnet_prefix_bits(
+                self.attestation_subnet_count_izar,
+                self.attestation_subnet_extra_bits,
+            )
+        } else {
+            self.attestation_subnet_prefix_bits
+        }
     }
 
     /// Returns the name of the fork which is active at `slot`.
@@ -583,6 +640,7 @@ impl ChainSpec {
             Domain::ProposerPreferences => self.domain_proposer_preferences,
             Domain::BuilderDeposit => self.domain_builder_deposit,
             Domain::ExecutionProof => self.domain_execution_proof,
+            Domain::Orbit => self.domain_orbit,
             Domain::SyncCommittee => self.domain_sync_committee,
             Domain::ContributionAndProof => self.domain_contribution_and_proof,
             Domain::SyncCommitteeSelectionProof => self.domain_sync_committee_selection_proof,
@@ -1348,6 +1406,7 @@ impl ChainSpec {
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
             domain_execution_proof: 0x0F,
+            domain_orbit: 0x12,
 
             /*
              * Fork choice
@@ -1501,6 +1560,15 @@ impl ChainSpec {
              */
             izar_fork_version: [0x09, 0x00, 0x00, 0x00],
             izar_fork_epoch: None,
+            max_attestation_signatures_per_block: 1024,
+            max_effective_balance_izar: 8_192_000_000_000,
+            max_attester_slashing_signatures_per_block: 128,
+            max_orbit_attestation_signatures_per_block: 128,
+            unregistered_validator_withdrawability_delay: Epoch::new(16_384),
+            core_size: 7168,
+            orbit_size: 1024,
+            attestation_subnet_count_izar: 1,
+            subnets_per_node_izar: 1,
 
             /*
              * Network specific
@@ -1661,6 +1729,9 @@ impl ChainSpec {
             // Izar
             izar_fork_version: [0x09, 0x00, 0x00, 0x01],
             izar_fork_epoch: None,
+            max_attestation_signatures_per_block: 128,
+            max_attester_slashing_signatures_per_block: 64,
+            max_orbit_attestation_signatures_per_block: 16,
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -1810,6 +1881,7 @@ impl ChainSpec {
             domain_proposer_preferences: 0x0D,
             domain_builder_deposit: 0x0E,
             domain_execution_proof: 0x0F,
+            domain_orbit: 0x12,
 
             /*
              * Fork choice
@@ -1966,6 +2038,15 @@ impl ChainSpec {
              */
             izar_fork_version: [0x09, 0x00, 0x00, 0x64],
             izar_fork_epoch: None,
+            max_attestation_signatures_per_block: 1024,
+            max_effective_balance_izar: 8_192_000_000_000,
+            max_attester_slashing_signatures_per_block: 128,
+            max_orbit_attestation_signatures_per_block: 128,
+            unregistered_validator_withdrawability_delay: Epoch::new(16_384),
+            core_size: 7168,
+            orbit_size: 1024,
+            attestation_subnet_count_izar: 1,
+            subnets_per_node_izar: 1,
 
             /*
              * Network specific
@@ -2305,6 +2386,21 @@ pub struct Config {
     #[serde(serialize_with = "serialize_fork_epoch")]
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub izar_fork_epoch: Option<MaybeQuoted<Epoch>>,
+    #[serde(default = "default_unregistered_validator_withdrawability_delay")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    unregistered_validator_withdrawability_delay: u64,
+    #[serde(default = "default_core_size")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    core_size: u64,
+    #[serde(default = "default_orbit_size")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    orbit_size: u64,
+    #[serde(default = "default_attestation_subnet_count_izar")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    attestation_subnet_count_izar: u64,
+    #[serde(default = "default_subnets_per_node_izar")]
+    #[serde(with = "serde_utils::quoted_u8")]
+    subnets_per_node_izar: u8,
 
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2557,6 +2653,26 @@ fn default_heze_fork_version() -> [u8; 4] {
 fn default_izar_fork_version() -> [u8; 4] {
     // This value shouldn't be used.
     [0xff, 0xff, 0xff, 0xff]
+}
+
+const fn default_unregistered_validator_withdrawability_delay() -> u64 {
+    16_384
+}
+
+const fn default_core_size() -> u64 {
+    7168
+}
+
+const fn default_orbit_size() -> u64 {
+    1024
+}
+
+const fn default_attestation_subnet_count_izar() -> u64 {
+    1
+}
+
+const fn default_subnets_per_node_izar() -> u8 {
+    1
 }
 
 /// Placeholder value: 2^256-2^10 (115792089237316195423570985008687907853269984665640564039457584007913129638912).
@@ -2992,6 +3108,13 @@ impl Config {
             izar_fork_epoch: spec
                 .izar_fork_epoch
                 .map(|epoch| MaybeQuoted { value: epoch }),
+            unregistered_validator_withdrawability_delay: spec
+                .unregistered_validator_withdrawability_delay
+                .as_u64(),
+            core_size: spec.core_size,
+            orbit_size: spec.orbit_size,
+            attestation_subnet_count_izar: spec.attestation_subnet_count_izar,
+            subnets_per_node_izar: spec.subnets_per_node_izar,
 
             seconds_per_slot: Some(MaybeQuoted {
                 value: spec.seconds_per_slot,
@@ -3124,6 +3247,11 @@ impl Config {
             heze_fork_epoch,
             izar_fork_version,
             izar_fork_epoch,
+            unregistered_validator_withdrawability_delay,
+            core_size,
+            orbit_size,
+            attestation_subnet_count_izar,
+            subnets_per_node_izar,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3262,6 +3390,13 @@ impl Config {
             heze_fork_epoch: heze_fork_epoch.map(|q| q.value),
             izar_fork_version,
             izar_fork_epoch: izar_fork_epoch.map(|q| q.value),
+            unregistered_validator_withdrawability_delay: Epoch::new(
+                unregistered_validator_withdrawability_delay,
+            ),
+            core_size,
+            orbit_size,
+            attestation_subnet_count_izar,
+            subnets_per_node_izar,
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,
@@ -3367,6 +3502,40 @@ where
 mod tests {
     use super::*;
     use itertools::Itertools;
+
+    #[test]
+    fn izar_config_and_digests() {
+        use crate::MainnetEthSpec as E;
+        let mut spec = ForkName::Izar.make_genesis_spec(ChainSpec::mainnet());
+        spec.core_size = 128;
+        spec.orbit_size = 16;
+        spec.izar_fork_version = [0x09, 0x11, 0x22, 0x33];
+        let config = Config::from_chain_spec::<E>(&spec);
+        let yaml = yaml_serde::to_string(&config).unwrap();
+        let decoded: Config = yaml_serde::from_str(&yaml).unwrap();
+        let restored = decoded
+            .apply_to_chain_spec::<E>(&ChainSpec::mainnet())
+            .unwrap();
+        assert_eq!(restored.fork_name_at_epoch(Epoch::new(0)), ForkName::Izar);
+        assert_eq!(restored.izar_fork_version, spec.izar_fork_version);
+        assert_eq!(restored.core_size, 128);
+        assert_eq!(restored.orbit_size, 16);
+        assert_eq!(
+            restored.attestation_subnet_count_at_fork(ForkName::Heze),
+            64
+        );
+        assert_eq!(restored.attestation_subnet_count_at_fork(ForkName::Izar), 1);
+        assert_eq!(
+            restored.attestation_subnet_prefix_bits_at_fork(ForkName::Izar),
+            0
+        );
+        assert_eq!(restored.subnets_per_node_at_fork(ForkName::Izar), 1);
+        assert_eq!(restored.get_domain_constant(Domain::Orbit), 0x12);
+        let digest = |s: &ChainSpec| s.compute_fork_digest(Hash256::zero(), Epoch::new(0));
+        assert_eq!(digest(&restored), digest(&spec));
+        spec.izar_fork_epoch = None;
+        assert_ne!(digest(&restored), digest(&spec));
+    }
 
     #[test]
     fn test_mainnet_spec_can_be_constructed() {
