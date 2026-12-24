@@ -1059,7 +1059,8 @@ async fn non_block_payload_attestation_for_previous_slot_is_rejected() {
         .fork_choice_write_lock()
         .on_payload_attestation(
             s_plus_1,
-            &payload_attestation,
+            &payload_attestation.data,
+            &payload_attestation.attesting_indices,
             AttestationFromBlock::False,
             ptc,
         );

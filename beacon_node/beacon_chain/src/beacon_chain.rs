@@ -2438,11 +2438,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         &block_root,
                         fork_choice::PayloadStatus::Full,
                         proposal_slot,
+                        &self.spec,
                     )
                     .unwrap_or(false);
             fork_choice.on_payload_attestation(
                 current_slot,
-                indexed_payload_attestation,
+                &indexed_payload_attestation.data,
+                &indexed_payload_attestation.attesting_indices,
                 AttestationFromBlock::False,
                 &ptc.0,
             )?;
@@ -2452,6 +2454,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         &block_root,
                         fork_choice::PayloadStatus::Full,
                         proposal_slot,
+                        &self.spec,
                     )
                     .unwrap_or(true)
         };
@@ -6916,6 +6919,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                                 &fcu_params.head_root,
                                 head_payload_status,
                                 prepare_slot,
+                                &chain.spec,
                             ) {
                                 Ok(should_build_on_full) => {
                                     build_payload_status = if should_build_on_full {
@@ -8143,8 +8147,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let (ptc_votes_timely, ptc_votes_data_available, block_weight, total_effective_balance) = {
             let fork_choice = self.canonical_head.fork_choice_read_lock();
             (
-                fork_choice.ptc_votes_payload_timely(&block_root),
-                fork_choice.ptc_votes_data_available(&block_root),
+                fork_choice.ptc_votes_payload_timely(&block_root, &self.spec),
+                fork_choice.ptc_votes_data_available(&block_root, &self.spec),
                 fork_choice.get_block_weight(&block_root),
                 fork_choice
                     .fc_store()

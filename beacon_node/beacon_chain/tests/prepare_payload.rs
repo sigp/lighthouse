@@ -569,7 +569,12 @@ async fn assert_ptc_votes_do_not_prepare_proposer(
             .chain
             .canonical_head
             .fork_choice_read_lock()
-            .should_build_on_full(&block_root, PayloadStatus::Full, slot + 1)
+            .should_build_on_full(
+                &block_root,
+                PayloadStatus::Full,
+                slot + 1,
+                &harness.chain.spec
+            )
             .unwrap(),
         "the votes should count against the payload"
     );
