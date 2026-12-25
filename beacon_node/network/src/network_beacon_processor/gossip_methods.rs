@@ -4030,12 +4030,10 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             "Envelope references unknown block, deferring to reprocess queue"
                         );
 
-                        self.propagate_validation_result(
-                            message_id.clone(),
-                            peer_id,
-                            MessageAcceptance::Ignore,
-                        );
-
+                        // The gossipsub validation result is withheld while the envelope is
+                        // queued: gossipsub drops a message it is told to ignore, and can not
+                        // forward it once the block arrives and the envelope turns out valid.
+                        let deferred_message_id = message_id.clone();
                         let inner_self = self.clone();
                         let chain = self.chain.clone();
                         let process_fn = Box::pin(async move {
@@ -4047,7 +4045,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                     let envelope_slot = verified_envelope.signed_envelope.slot();
                                     inner_self.propagate_envelope_if_timely(
                                         envelope_slot,
-                                        message_id,
+                                        deferred_message_id,
                                         peer_id,
                                     );
                                     inner_self
@@ -4061,6 +4059,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                     debug!(
                                         error = ?e,
                                         "Deferred envelope failed verification"
+                                    );
+                                    inner_self.propagate_validation_result(
+                                        deferred_message_id,
+                                        peer_id,
+                                        MessageAcceptance::Ignore,
                                     );
                                 }
                             }
@@ -4087,6 +4090,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                 %envelope_slot,
                                 ?block_root,
                                 "Failed to defer envelope import"
+                            );
+                            self.propagate_validation_result(
+                                message_id,
+                                peer_id,
+                                MessageAcceptance::Ignore,
                             );
                         }
                     }
