@@ -39,7 +39,6 @@ use crate::persisted_fast_confirmation::{
 };
 use crate::persisted_fork_choice::PersistedForkChoice;
 use crate::shuffling_cache::BlockShufflingIds;
-use crate::state_advance_timer::MAX_ADVANCE_DISTANCE;
 use crate::{
     BeaconChain, BeaconChainError as Error, BeaconChainTypes, BeaconSnapshot,
     beacon_chain::{BeaconForkChoice, BeaconStore, FORK_CHOICE_DB_KEY, OverrideForkchoiceUpdate},
@@ -52,7 +51,8 @@ use eth2::types::{
     EventKind, SseChainReorg, SseFastConfirmation, SseFinalizedCheckpoint, SseHeadV2,
 };
 use fast_confirmation::{
-    Error as FastConfirmationError, FastConfirmationRule, metrics as fcr_metrics,
+    Error as FastConfirmationError, FastConfirmationRule, block_should_be_finalized,
+    metrics as fcr_metrics,
 };
 use fork_choice::{
     ExecutionVerdict, ForkChoiceStore, ForkChoiceView, ForkchoiceUpdateParameters, PayloadStatus,
@@ -112,6 +112,11 @@ impl<T> CanonicalHeadRwLock<T> {
 /// One long write hold can stall every other fork choice caller, which can freeze attestation
 /// verification for the duration.
 const FORK_CHOICE_LOCK_HOLD_LOG_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// If the head is more than this many slots behind `current_slot`, skip FCR.
+///
+/// Pulling up a lagging head state under the fork choice read lock can stall block import.
+const MAX_FCR_HEAD_DISTANCE: u64 = 8;
 
 /// Records a fork choice lock hold duration into `metric` when dropped.
 struct ForkChoiceHoldTimer {
@@ -939,9 +944,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // the confirmed_root without changing the head/justified/finalized view.
         // FCR is a read-only observer and errors must never affect consensus.
         //
-        // Skip FCR while the head is more than `MAX_ADVANCE_DISTANCE` behind wall-clock (deep
-        // sync): the state-advance timer won't have cached the head state FCR needs, so running
-        // it would force an expensive load+advance under the fork-choice lock.
+        // Skip FCR while the head is more than `MAX_FCR_HEAD_DISTANCE` behind `current_slot`:
+        // pulling up its state under the fork choice read lock can stall block import.
         if let Some(ref fcr_mutex) = self.canonical_head.fast_confirmation {
             let mut fcr_guard = fcr_mutex.lock();
             let BeaconFastConfirmationRule { fcr, roots } = &mut *fcr_guard;
@@ -951,8 +955,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 new_view.finalized_checkpoint.root,
                 new_forkchoice_update_parameters.finalized_hash,
             );
+            let missed_update = Self::fcr_missed_update(fcr.last_update_slot(), current_slot);
             let (confirmed_root, confirmed_block_hash) = if new_head_proto_block.slot.as_u64()
-                + MAX_ADVANCE_DISTANCE
+                + MAX_FCR_HEAD_DISTANCE
                 >= current_slot.as_u64()
             {
                 match Self::run_fcr(
@@ -963,6 +968,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     current_slot,
                     new_view.head_block_root,
                     new_head_proto_block.state_root,
+                    roots.announced_root,
                 ) {
                     Ok(FcrOutcome {
                         confirmed_root,
@@ -1003,12 +1009,30 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         let label: &'static str = (&e).into();
                         metrics::inc_counter_vec(&fcr_metrics::FAST_CONFIRMATION_ERRORS, &[label]);
                         error!("Error running FCR: {e:?}");
-                        finalized
+                        // A failed FCR run after missed slots must not drop a still-usable
+                        // announcement.
+                        if missed_update {
+                            Self::fcr_skip_confirmation(
+                                &fork_choice_read_lock,
+                                roots.announced_root,
+                                new_view.head_block_root,
+                                current_slot,
+                                finalized,
+                            )
+                        } else {
+                            finalized
+                        }
                     }
                 }
             } else {
                 metrics::inc_counter(&fcr_metrics::FAST_CONFIRMATION_SKIPS);
-                finalized
+                Self::fcr_skip_confirmation(
+                    &fork_choice_read_lock,
+                    roots.announced_root,
+                    new_view.head_block_root,
+                    current_slot,
+                    finalized,
+                )
             };
 
             new_forkchoice_update_parameters.justified_hash = confirmed_block_hash;
@@ -1325,6 +1349,42 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         Ok(Some(el_update_handle))
     }
 
+    /// Keep a still-usable last announcement when FCR cannot produce a new confirmed root,
+    /// so the EL safe block hash does not regress.
+    fn fcr_skip_confirmation(
+        fork_choice: &BeaconForkChoice<T>,
+        announced_root: Hash256,
+        head_root: Hash256,
+        current_slot: Slot,
+        finalized: (Hash256, Option<ExecutionBlockHash>),
+    ) -> (Hash256, Option<ExecutionBlockHash>) {
+        let Some(node) = fork_choice.get_block(&announced_root) else {
+            return finalized;
+        };
+        if !fork_choice.is_descendant(announced_root, head_root) {
+            return finalized;
+        }
+        match block_should_be_finalized::<T::EthSpec>(node.slot, current_slot) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return finalized,
+        }
+        match fork_choice.is_optimistic_or_invalid_block_assuming_full_no_fallback(&announced_root)
+        {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return finalized,
+        }
+        match node.checkpoint_payload_block_hash() {
+            PayloadBlockHash::Hash(hash) => (announced_root, Some(hash)),
+            PayloadBlockHash::PreMerge => finalized,
+        }
+    }
+
+    /// True when FCR has skipped at least one per-slot update before `current_slot`.
+    fn fcr_missed_update(last_update_slot: Option<Slot>, current_slot: Slot) -> bool {
+        last_update_slot.is_some_and(|slot| current_slot > slot + 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_fcr(
         fcr: &mut FastConfirmationRule,
         fork_choice: &BeaconForkChoice<T>,
@@ -1333,6 +1393,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         current_slot: Slot,
         head_root: Hash256,
         head_state_root: Hash256,
+        announced_root: Hash256,
     ) -> Result<FcrOutcome, FastConfirmationError> {
         let _fcr_timer = metrics::start_timer(&fcr_metrics::FAST_CONFIRMATION_TIMES);
 
@@ -1382,6 +1443,19 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 "Error building head caches: {e:?}"
             ))
         })?;
+
+        // Missed per-slot updates leave FCR's tracking variables stale. Re-seed as a restart.
+        if Self::fcr_missed_update(fcr.last_update_slot(), current_slot) {
+            *fcr = Self::new_fast_confirmation_rule_from_head(
+                fork_choice.finalized_checkpoint(),
+                head_root,
+                &head_state,
+                Some(announced_root),
+                store,
+                &store.spec,
+                builder_onboarding_cache,
+            )?;
+        }
 
         // Load the checkpoint state if it will be required.
         let checkpoint_state = fcr
@@ -1433,10 +1507,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Build a `FastConfirmationRule` seeded from `finalized_checkpoint`, sourcing its balance
     /// snapshots from the finalized checkpoint's state (spec: `store.checkpoint_states[checkpoint]`)
     /// and its head-derived caches from the `snapshot` state.
-    ///
-    /// When the head snapshot *is* the checkpoint state — same block root, state at the first slot
-    /// of the checkpoint's epoch, as at genesis or checkpoint-sync startup — it is reused directly;
-    /// otherwise the checkpoint state is loaded from the `store`.
     fn new_fast_confirmation_rule(
         finalized_checkpoint: Checkpoint,
         snapshot: &BeaconSnapshot<T::EthSpec>,
@@ -1444,27 +1514,52 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         store: &BeaconStore<T>,
         spec: &ChainSpec,
     ) -> Result<FastConfirmationRule, FastConfirmationError> {
+        Self::new_fast_confirmation_rule_from_head(
+            finalized_checkpoint,
+            snapshot.beacon_block_root,
+            &snapshot.beacon_state,
+            root_confirmed_before_restart,
+            store,
+            spec,
+            None,
+        )
+    }
+
+    /// Build a `FastConfirmationRule` seeded from `finalized_checkpoint`, sourcing its balance
+    /// snapshots from the finalized checkpoint's state (spec: `store.checkpoint_states[checkpoint]`)
+    /// and its head-derived caches from `head_state`.
+    ///
+    /// When the head state *is* the checkpoint state — same block root, state at the first slot
+    /// of the checkpoint's epoch, as at genesis or checkpoint-sync startup — it is reused directly;
+    /// otherwise the checkpoint state is loaded from the `store`.
+    fn new_fast_confirmation_rule_from_head(
+        finalized_checkpoint: Checkpoint,
+        head_root: Hash256,
+        head_state: &BeaconState<T::EthSpec>,
+        root_confirmed_before_restart: Option<Hash256>,
+        store: &BeaconStore<T>,
+        spec: &ChainSpec,
+        builder_onboarding_cache: Option<&OnboardBuildersCache>,
+    ) -> Result<FastConfirmationRule, FastConfirmationError> {
         let target_slot = finalized_checkpoint
             .epoch
             .start_slot(T::EthSpec::slots_per_epoch());
-        let snapshot_is_checkpoint_state = snapshot.beacon_block_root == finalized_checkpoint.root
-            && snapshot.beacon_state.slot() == target_slot;
-        let loaded_checkpoint_state = if snapshot_is_checkpoint_state {
+        let head_is_checkpoint_state =
+            head_root == finalized_checkpoint.root && head_state.slot() == target_slot;
+        let loaded_checkpoint_state = if head_is_checkpoint_state {
             None
         } else {
             Some(Self::load_fcr_checkpoint_state(
                 store,
-                None,
+                builder_onboarding_cache,
                 finalized_checkpoint,
             )?)
         };
         FastConfirmationRule::new(
-            snapshot.beacon_block_root,
-            &snapshot.beacon_state,
+            head_root,
+            head_state,
             finalized_checkpoint,
-            loaded_checkpoint_state
-                .as_ref()
-                .unwrap_or(&snapshot.beacon_state),
+            loaded_checkpoint_state.as_ref().unwrap_or(head_state),
             root_confirmed_before_restart,
             spec.confirmation_byzantine_threshold,
             spec.proposer_score_boost,
