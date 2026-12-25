@@ -2622,24 +2622,16 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
     }
 
     /// Fetch all keys in the data_column column with prefix `block_root`
+    ///
+    /// Scan the keys only, the data column values are not copied out of the database.
     pub fn get_data_column_keys(&self, block_root: Hash256) -> Result<Vec<ColumnIndex>, Error> {
         self.blobs_db
-            .iter_column_from::<Vec<u8>>(DBColumn::BeaconDataColumn, block_root.as_slice())
+            .iter_column_keys_from::<Vec<u8>>(DBColumn::BeaconDataColumn, block_root.as_slice())
             .take_while(|res| {
                 res.as_ref()
-                    .is_ok_and(|(key, _)| key.starts_with(block_root.as_slice()))
+                    .map_or(true, |key| key.starts_with(block_root.as_slice()))
             })
-            .map(|key| key.and_then(|(key, _)| parse_data_column_key(key).map(|key| key.1)))
-            .collect()
-    }
-
-    /// Fetch all possible data column keys for a given `block_root`.
-    ///
-    /// Unlike `get_data_column_keys`, these keys are not necessarily all present in the database,
-    /// due to the node's custody requirements many just store a subset.
-    pub fn get_all_data_column_keys(&self, block_root: Hash256) -> Vec<Vec<u8>> {
-        (0..E::number_of_columns() as u64)
-            .map(|column_index| get_data_column_key(&block_root, &column_index))
+            .map(|res| res.and_then(|key| parse_data_column_key(key).map(|(_root, index)| index)))
             .collect()
     }
 
@@ -3361,26 +3353,26 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
 
             // Check if we have blobs or columns stored. If not, we assume pruning has already
             // reached this point.
-            let (db_column, db_keys) = if fork_name.fulu_enabled() {
-                (
-                    DBColumn::BeaconDataColumn,
-                    self.get_all_data_column_keys(block_root),
-                )
+            let data_stored_for_block = if fork_name.fulu_enabled() {
+                // Read the data column indices for this block with a single scan instead of checking 128 possible columns.
+                // For data columns, consider a block pruned if ALL column indices are absent.
+                let column_indices = self.get_data_column_keys(block_root)?;
+                let data_stored = !column_indices.is_empty();
+                blobs_db_ops.extend(column_indices.into_iter().map(|column_index| {
+                    KeyValueStoreOp::DeleteKey(
+                        DBColumn::BeaconDataColumn,
+                        get_data_column_key(&block_root, &column_index),
+                    )
+                }));
+                data_stored
             } else {
-                (DBColumn::BeaconBlob, vec![block_root.as_slice().to_vec()])
-            };
-
-            // For data columns, consider a block pruned if ALL column indices are absent.
-            // In future we might want to refactor this to read the data column indices that *exist*
-            // from the DB, which could be slightly more efficient than checking existence for every
-            // possible column.
-            let mut data_stored_for_block = false;
-            for db_key in db_keys {
-                if self.blobs_db.key_exists(db_column, &db_key)? {
-                    data_stored_for_block = true;
-                    blobs_db_ops.push(KeyValueStoreOp::DeleteKey(db_column, db_key));
+                let db_key = block_root.as_slice().to_vec();
+                let data_stored = self.blobs_db.key_exists(DBColumn::BeaconBlob, &db_key)?;
+                if data_stored {
+                    blobs_db_ops.push(KeyValueStoreOp::DeleteKey(DBColumn::BeaconBlob, db_key));
                 }
-            }
+                data_stored
+            };
 
             if data_stored_for_block {
                 debug!(
