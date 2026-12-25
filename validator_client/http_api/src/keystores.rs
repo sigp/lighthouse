@@ -306,9 +306,18 @@ pub fn export<T: SlotClock + 'static, E: EthSpec>(
             .map_err(|e| custom_server_error(format!("unable to update key cache: {:?}", e)))?;
     }
 
-    // Export the slashing protection data.
+    // Export the slashing protection data, only for keys that were deleted or are not active.
+    //
+    // A key with an `error` status is still in use, so its slashing protection must stay enabled.
+    let pubkeys_to_export = request
+        .pubkeys
+        .iter()
+        .zip(responses.iter())
+        .filter(|(_, response)| response.status.status != DeleteKeystoreStatus::Error)
+        .map(|(pubkey, _)| *pubkey)
+        .collect::<Vec<_>>();
     let slashing_protection = validator_store
-        .export_slashing_protection_for_keys(&request.pubkeys)
+        .export_slashing_protection_for_keys(&pubkeys_to_export)
         .map_err(|e| {
             custom_server_error(format!("error exporting slashing protection: {:?}", e))
         })?;

@@ -464,6 +464,9 @@ async fn import_and_delete_conflicting_web3_signer_keystores() {
         let delete_res = tester.client.delete_keystores(&delete_req).await.unwrap();
         check_keystore_delete_response(&delete_res, all_delete_error(keystores.len()));
 
+        // No slashing protection data is returned for keys with an `error` status.
+        assert!(delete_res.slashing_protection.data.is_empty());
+
         // Get should still list all the validators as `readonly`.
         let get_res = tester.client.get_keystores().await.unwrap();
         for (ks, pubkey) in get_res.data.iter().zip_eq(&pubkeys) {
