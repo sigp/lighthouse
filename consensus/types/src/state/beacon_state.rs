@@ -3844,8 +3844,10 @@ pub const BEACON_STATE_ACTIVE_FIELDS_GLOAS: [bool; 46] = [true; 46];
 /// Must match the `active_fields` attribute on the Heze variant.
 pub const BEACON_STATE_ACTIVE_FIELDS_HEZE: [bool; 48] = [true; 48];
 
-/// The `active_fields` of the progressive-container Izar `BeaconState`. Izar removes the Heze PQ
-/// registration lists (EIP-8530).
+/// The `active_fields` of the progressive-container Izar `BeaconState`.
+///
+/// This is a placeholder until the Izar state changes are implemented. For now only the Heze PQ
+/// registration lists are removed (EIP-8530), and they are the last fields so they leave no gap.
 ///
 /// Must match the `active_fields` attribute on the Izar variant.
 pub const BEACON_STATE_ACTIVE_FIELDS_IZAR: [bool; 46] = [true; 46];
@@ -4203,6 +4205,10 @@ mod progressive_container_tests {
         assert_eq!(
             BEACON_STATE_ACTIVE_FIELDS_HEZE.len(),
             BeaconStateHeze::<MainnetEthSpec>::NUM_FIELDS
+        );
+        assert_eq!(
+            BEACON_STATE_ACTIVE_FIELDS_IZAR.len(),
+            BeaconStateIzar::<MainnetEthSpec>::NUM_FIELDS
         );
     }
 }
