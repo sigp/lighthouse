@@ -2,10 +2,16 @@
 use beacon_chain::custody_context::NodeCustodyType;
 use beacon_chain::{
     StateSkipConfig,
-    test_utils::{DEFAULT_ETH1_BLOCK_HASH, HARNESS_GENESIS_TIME, RelativeSyncCommittee},
+    test_utils::{
+        BeaconChainHarness, DEFAULT_ETH1_BLOCK_HASH, EphemeralHarnessType, HARNESS_GENESIS_TIME,
+        RelativeSyncCommittee,
+    },
 };
 use bls::PublicKey;
-use eth2::types::{IndexedErrorMessage, PtcDuty, StateId, SyncSubcommittee};
+use eth2::{
+    mixin::{RequestAccept, ResponseForkName},
+    types::{Accept, IndexedErrorMessage, PtcDuty, StateId, SyncSubcommittee},
+};
 use execution_layer::test_utils::generate_genesis_header;
 use fixed_bytes::FixedBytesExtended;
 use genesis::{InteropGenesisBuilder, bls_withdrawal_credentials};
@@ -13,7 +19,8 @@ use http_api::test_utils::*;
 use state_processing::state_advance::complete_state_advance;
 use std::collections::HashSet;
 use types::{
-    Address, BeaconState, ChainSpec, Epoch, EthSpec, ForkName, Hash256, Slot, Spec,
+    Address, BeaconState, ChainSpec, Epoch, EthSpec, ForkName, Hash256, LightClientFinalityUpdate,
+    Slot, Spec,
     test_utils::{generate_deterministic_keypair, generate_deterministic_keypairs},
 };
 
@@ -631,6 +638,169 @@ async fn sync_committee_indices_across_fork() {
             flatten(&committee.validator_aggregates)
         );
     }
+}
+
+/// Extend the chain by one block at `slot` and run the light client server on it, as block import
+/// does in production: the new block signs its parent, which becomes the attested header.
+async fn add_block_with_light_client_updates(
+    harness: &BeaconChainHarness<EphemeralHarnessType<E>>,
+    slot: Slot,
+) {
+    harness
+        .add_attested_block_at_slot(
+            slot,
+            harness.get_current_state(),
+            &harness.get_all_validators(),
+        )
+        .await
+        .unwrap();
+
+    let head = harness.chain.head_snapshot();
+    let head_block = head.beacon_block.message();
+    assert_eq!(head_block.slot(), slot);
+    harness
+        .chain
+        .recompute_and_cache_light_client_updates((
+            head_block.parent_root(),
+            slot,
+            head_block.body().sync_aggregate().unwrap().clone(),
+        ))
+        .unwrap();
+}
+
+/// Build a Fulu chain up to and including the first Gloas block. The light client updates produced
+/// by that block attest to the last Fulu block, so they hold Fulu data with a Gloas signature slot.
+///
+/// Returns the tester and the fork slot.
+async fn light_client_tester_at_gloas_fork() -> (InteractiveTester<E>, Slot) {
+    // Late enough for a finalized block to exist, and not aligned to a sync committee period so
+    // that the attested and signature slots are in the same period.
+    let fork_epoch = Epoch::new(5);
+    let spec = gloas_spec(fork_epoch);
+    assert_ne!(fork_epoch % spec.epochs_per_sync_committee_period, 0);
+
+    let tester = InteractiveTester::<E>::new(Some(spec), E::sync_committee_size()).await;
+    let harness = &tester.harness;
+    let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
+
+    let pre_fork_slots = (1..fork_slot.as_u64()).map(Slot::new).collect::<Vec<_>>();
+    harness
+        .add_attested_blocks_at_slots(
+            harness.get_current_state(),
+            &pre_fork_slots,
+            &harness.get_all_validators(),
+        )
+        .await;
+    add_block_with_light_client_updates(harness, fork_slot).await;
+
+    (tester, fork_slot)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn light_client_finality_update_version_across_fork() {
+    let (tester, fork_slot) = light_client_tester_at_gloas_fork().await;
+    let harness = &tester.harness;
+    let client = &tester.client;
+    let url = client
+        .server()
+        .expose_full()
+        .join("eth/v1/beacon/light_client/finality_update")
+        .unwrap();
+
+    // The version follows the attested slot, so it only changes with the second Gloas block.
+    for (signature_slot, expected_fork) in [
+        (fork_slot, ForkName::Fulu),
+        (fork_slot + 1, ForkName::Gloas),
+    ] {
+        if signature_slot > fork_slot {
+            add_block_with_light_client_updates(harness, signature_slot).await;
+        }
+
+        let expected_update = harness
+            .chain
+            .light_client_server_cache
+            .get_latest_finality_update()
+            .unwrap();
+        assert_eq!(expected_update.signature_slot(), signature_slot);
+        assert_eq!(
+            expected_update.get_attested_header_slot(),
+            signature_slot - 1
+        );
+        assert_eq!(
+            expected_update.map_with_fork_name(|fork_name| fork_name),
+            expected_fork
+        );
+
+        // Both encodings must name the fork in the header, and the body must decode as that fork.
+        let ssz_response = client
+            .get_response(url.clone(), |b| b.accept(Accept::Ssz))
+            .await
+            .unwrap();
+        let ssz_fork = ssz_response.fork_name_from_header().unwrap().unwrap();
+        assert_eq!(ssz_fork, expected_fork, "SSZ version header");
+        assert_eq!(
+            LightClientFinalityUpdate::<E>::from_ssz_bytes(
+                &ssz_response.bytes().await.unwrap(),
+                ssz_fork
+            )
+            .unwrap(),
+            expected_update
+        );
+
+        let json_response = client
+            .get_response(url.clone(), |b| b.accept(Accept::Json))
+            .await
+            .unwrap();
+        assert_eq!(
+            json_response.fork_name_from_header().unwrap(),
+            Some(expected_fork),
+            "JSON version header"
+        );
+
+        // The client picks the type to deserialize from the JSON `version` field.
+        let finality_update = client
+            .get_beacon_light_client_finality_update::<E>()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finality_update.version(), Some(expected_fork));
+        assert_eq!(finality_update.data(), &expected_update);
+
+        // The optimistic update is built from the same attested block.
+        let optimistic_update = client
+            .get_beacon_light_client_optimistic_update::<E>()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(optimistic_update.version(), Some(expected_fork));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn light_client_updates_version_across_fork() {
+    let (tester, fork_slot) = light_client_tester_at_gloas_fork().await;
+    let chain = &tester.harness.chain;
+
+    let sync_period = fork_slot
+        .epoch(E::slots_per_epoch())
+        .sync_committee_period(&chain.spec)
+        .unwrap();
+    let expected_updates = chain.get_light_client_updates(sync_period, 1).unwrap();
+    assert_eq!(expected_updates.len(), 1);
+    let expected_update = &expected_updates[0];
+    assert_eq!(*expected_update.signature_slot(), fork_slot);
+    assert_eq!(expected_update.attested_header_slot(), fork_slot - 1);
+
+    // The client picks the type to deserialize from the `version` field of each entry.
+    let updates = tester
+        .client
+        .get_beacon_light_client_updates::<E>(sync_period, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].version(), Some(ForkName::Fulu));
+    assert_eq!(updates[0].data(), expected_update);
 }
 
 /// Assert that an HTTP API error has the given status code and indexed errors for the given indices.
