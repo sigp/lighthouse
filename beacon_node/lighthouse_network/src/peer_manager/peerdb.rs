@@ -706,18 +706,24 @@ impl<E: EthSpec> PeerDB<E> {
         &mut self,
         peer_id: &PeerId,
         subnet: Subnet,
+        fork_digest: [u8; 4],
         supports_partials: bool,
     ) {
         if let Some(info) = self.peers.get_mut(peer_id) {
-            info.insert_subnet(subnet, supports_partials);
+            info.insert_subnet(subnet, fork_digest, supports_partials);
         }
     }
 
     /// Removes a gossipsub subscription to a peer in the peerdb.
     // VISIBILITY: The behaviour is able to adjust subscriptions.
-    pub(crate) fn remove_subscription(&mut self, peer_id: &PeerId, subnet: &Subnet) {
+    pub(crate) fn remove_subscription(
+        &mut self,
+        peer_id: &PeerId,
+        subnet: &Subnet,
+        fork_digest: [u8; 4],
+    ) {
         if let Some(info) = self.peers.get_mut(peer_id) {
-            info.remove_subnet(subnet);
+            info.remove_subnet(subnet, fork_digest);
         }
     }
 

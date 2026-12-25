@@ -993,27 +993,31 @@ impl<E: EthSpec> PeerManager<E> {
     }
 
     /// Run discovery query for additional custody peers if we fall below `MIN_SAMPLING_COLUMN_SUBNET_PEERS`.
+    ///
+    /// Only peers that are subscribed to the subnet they are assigned to custody are counted, as
+    /// nothing forces a peer to subscribe to the subnets resulting from its custody group count.
     fn maintain_custody_peers(&mut self) {
         let subnets_to_discover: Vec<SubnetDiscovery> = self
             .network_globals
             .sampling_subnets()
             .iter()
             .filter_map(|custody_subnet| {
+                let subnet = Subnet::DataColumn(*custody_subnet);
                 if self
                     .network_globals
                     .peers
                     .read()
-                    .has_good_peers_in_custody_subnet(
-                        custody_subnet,
-                        MIN_SAMPLING_COLUMN_SUBNET_PEERS as usize,
-                    )
+                    .good_peers_on_subnet(subnet)
+                    .take(MIN_SAMPLING_COLUMN_SUBNET_PEERS as usize)
+                    .count()
+                    < MIN_SAMPLING_COLUMN_SUBNET_PEERS as usize
                 {
-                    None
-                } else {
                     Some(SubnetDiscovery {
-                        subnet: Subnet::DataColumn(*custody_subnet),
+                        subnet,
                         min_ttl: None,
                     })
+                } else {
+                    None
                 }
             })
             .collect();
@@ -1075,6 +1079,9 @@ impl<E: EthSpec> PeerManager<E> {
     ///
     /// This creates a unified structure containing all subnet information for each peer,
     /// excluding trusted peers and peers already marked for pruning.
+    ///
+    /// A peer is only considered to be on the long-lived subnets it is actually subscribed to,
+    /// so that claiming a subnet without subscribing to it does not protect a peer from pruning.
     fn build_peer_subnet_info(
         &self,
         peers_to_prune: &HashSet<PeerId>,
@@ -1094,8 +1101,8 @@ impl<E: EthSpec> PeerManager<E> {
                 custody_subnets: HashSet::new(),
             };
 
-            // Populate subnet information from long-lived subnets
-            for subnet in info.long_lived_subnets() {
+            // Populate subnet information from the long-lived subnets the peer is subscribed to
+            for subnet in info.subscribed_long_lived_subnets() {
                 match subnet {
                     Subnet::Attestation(subnet_id) => {
                         peer_info.attestation_subnets.insert(subnet_id);
@@ -1233,7 +1240,7 @@ impl<E: EthSpec> PeerManager<E> {
         sorted_peers.sort_by_key(|peer_id| {
             if let Some(peer_info) = peer_subnet_info.get(peer_id) {
                 (
-                    peer_info.info.custody_subnet_count(),
+                    peer_info.custody_subnets.len(),
                     peer_info.info.is_synced_or_advanced(),
                 )
             } else {
@@ -1294,11 +1301,15 @@ impl<E: EthSpec> PeerManager<E> {
     ///   excess peer limit, all of the following logic is subverted as we will not prune any peers.
     ///   Also, the more trusted peers a user has, the less room Lighthouse has to efficiently manage
     ///   its peers across the subnets.
+    /// - A peer is only considered to be on a long-lived subnet if it is subscribed to it. The
+    ///   subnets a peer claims in its metadata or ENR are not sufficient, as nothing forces the
+    ///   peer to subscribe to them.
     ///
     /// Prune peers in the following order:
     /// 1. Remove worst scoring peers
     /// 2. Remove peers that are not subscribed to a subnet (they have less value)
-    /// 3. Remove peers that we have many on any particular subnet, with some exceptions
+    /// 3. Remove peers that are not subscribed to a data column subnet, followed by peers that we
+    ///    have many on any particular subnet, with some exceptions
     ///    - Don't remove peers needed for data column sampling (≥ MIN_SAMPLING_COLUMN_SUBNET_PEERS)
     ///    - Don't remove peers needed for sync committees (>=MIN_SYNC_COMMITTEE_PEERS)
     ///    - Don't remove peers from the lowest density attestation subnets
@@ -1371,6 +1382,45 @@ impl<E: EthSpec> PeerManager<E> {
             let sampling_subnets = self.network_globals.sampling_subnets();
             let mut peer_subnet_info = self.build_peer_subnet_info(&peers_to_prune);
             let mut custody_subnet_to_peers = Self::build_custody_subnet_lookup(&peer_subnet_info);
+
+            // Peers that are not subscribed to any data column subnet do not contribute to our
+            // data column subnet coverage, so they are removed before the peers that do.
+            // Otherwise, a peer would evade the pruning below by not subscribing to the subnets
+            // it is assigned to custody.
+            let mut peers_without_custody_subnet: Vec<PeerId> = peer_subnet_info
+                .iter()
+                .filter(|(_, peer_info)| peer_info.custody_subnets.is_empty())
+                .map(|(peer_id, _)| *peer_id)
+                .collect();
+            peers_without_custody_subnet.shuffle(&mut rand::rng());
+            peers_without_custody_subnet.sort_by_key(|peer_id| {
+                peer_subnet_info
+                    .get(peer_id)
+                    .is_some_and(|peer_info| peer_info.info.is_synced_or_advanced())
+            });
+            for candidate_peer in peers_without_custody_subnet {
+                if peers_to_prune.len() >= connected_peer_count.saturating_sub(self.target_peers) {
+                    break;
+                }
+                let Some(candidate_info) = peer_subnet_info.get(&candidate_peer) else {
+                    continue;
+                };
+                if self.should_protect_peer(
+                    candidate_info,
+                    &sampling_subnets,
+                    &custody_subnet_to_peers,
+                    &peer_subnet_info,
+                    connected_outbound_peer_count,
+                    outbound_peers_pruned,
+                ) {
+                    continue;
+                }
+                if candidate_info.info.is_outbound_only() {
+                    outbound_peers_pruned += 1;
+                }
+                peer_subnet_info.remove(&candidate_peer);
+                peers_to_prune.insert(candidate_peer);
+            }
 
             // Attempt to prune peers to `target_peers`, or until we run out of peers to prune.
             while peers_to_prune.len() < connected_peer_count.saturating_sub(self.target_peers) {
@@ -1729,7 +1779,10 @@ mod tests {
     use super::*;
     use crate::NetworkConfig;
     use crate::rpc::MetaDataV3;
+    use crate::types::{GossipEncoding, GossipTopic};
     use types::{ChainSpec, ForkName, Spec as E};
+
+    const TEST_FORK_DIGEST: [u8; 4] = [0; 4];
 
     async fn build_peer_manager(target_peer_count: usize) -> PeerManager<E> {
         build_peer_manager_with_trusted_peers(vec![], target_peer_count).await
@@ -2123,6 +2176,7 @@ mod tests {
         peer_manager.network_globals.peers.write().add_subscription(
             &peer0,
             Subnet::Attestation(1.into()),
+            TEST_FORK_DIGEST,
             false,
         );
 
@@ -2144,6 +2198,7 @@ mod tests {
         peer_manager.network_globals.peers.write().add_subscription(
             &peer2,
             Subnet::Attestation(10.into()),
+            TEST_FORK_DIGEST,
             false,
         );
 
@@ -2165,6 +2220,7 @@ mod tests {
         peer_manager.network_globals.peers.write().add_subscription(
             &peer4,
             Subnet::SyncCommittee(3.into()),
+            TEST_FORK_DIGEST,
             false,
         );
 
@@ -2235,6 +2291,191 @@ mod tests {
         assert_eq!(custody_subnet_count, Some(peer_cgc as usize));
     }
 
+    /// Connects a synced peer that is assigned to custody the given data column subnets, and
+    /// claims the given sync committee subnets in its metadata.
+    fn connect_synced_peer_claiming_subnets(
+        peer_manager: &mut PeerManager<E>,
+        custody_subnets: &[u64],
+        sync_subnets: &[usize],
+    ) -> PeerId {
+        let peer_id = PeerId::random();
+        peer_manager.inject_connect_incoming(&peer_id, "/ip4/0.0.0.0".parse().unwrap(), None);
+
+        let mut syncnets = crate::types::EnrSyncCommitteeBitfield::<E>::new();
+        for sync_subnet in sync_subnets {
+            syncnets.set(*sync_subnet, true).unwrap();
+        }
+
+        let mut peers_db = peer_manager.network_globals.peers.write();
+        let peer_info = peers_db.peer_info_mut(&peer_id).unwrap();
+        peer_info.set_meta_data(MetaData::V3(MetaDataV3 {
+            seq_number: 0,
+            attnets: Default::default(),
+            syncnets,
+            custody_group_count: 0, // unused, as the custody subnets are set directly
+        }));
+        peer_info.set_custody_subnets(
+            custody_subnets
+                .iter()
+                .map(|subnet| DataColumnSubnetId::new(*subnet))
+                .collect(),
+        );
+        peer_info.update_sync_status(empty_synced_status());
+
+        peer_id
+    }
+
+    /// Subscribes the peer to all the subnets it claims which are selected by `filter`.
+    fn subscribe_peer_to_claimed_subnets(
+        peer_manager: &PeerManager<E>,
+        peer_id: &PeerId,
+        filter: impl Fn(&Subnet) -> bool,
+    ) {
+        let mut peers_db = peer_manager.network_globals.peers.write();
+        let claimed_subnets = peers_db.peer_info(peer_id).unwrap().long_lived_subnets();
+        for subnet in claimed_subnets.into_iter().filter(filter) {
+            peers_db.add_subscription(peer_id, subnet, TEST_FORK_DIGEST, false);
+        }
+    }
+
+    fn connected_peers(peer_manager: &PeerManager<E>) -> HashSet<PeerId> {
+        peer_manager
+            .network_globals
+            .peers
+            .read()
+            .connected_or_dialing_peers()
+            .cloned()
+            .collect()
+    }
+
+    /// Test that claiming a sampling subnet without being subscribed to it neither protects a
+    /// peer from pruning, nor lifts the protection of the peers that are subscribed to it.
+    ///
+    /// Create 5 peers, all assigned to custody subnets 1 and 2.
+    /// Peer0: Subscribed to subnet 1 and 2
+    /// Peer1: Subscribed to subnet 1 and 2
+    /// Peer2: Subscribed to subnet 2
+    /// Peer3: Subscribed to subnet 2
+    /// Peer4: Subscribed to subnet 2
+    ///
+    /// Sampling subnets: 1
+    ///
+    /// Prune down to a target of 1 peer: Should only prune Peer 2, 3 and 4. Peer 0 and 1 are the
+    /// only peers on the sampling subnet, so they are protected, even though all peers claim to
+    /// be on it.
+    #[tokio::test]
+    async fn test_peer_manager_prune_ignores_unsubscribed_sampling_subnet_claims() {
+        let mut peer_manager = build_peer_manager(1).await;
+        *peer_manager.network_globals.sampling_subnets.write() =
+            HashSet::from([DataColumnSubnetId::new(1)]);
+
+        let mut peers = Vec::new();
+        for peer_idx in 0..5 {
+            let peer = connect_synced_peer_claiming_subnets(&mut peer_manager, &[1, 2], &[]);
+            subscribe_peer_to_claimed_subnets(&peer_manager, &peer, |subnet| {
+                peer_idx < 2 || *subnet != Subnet::DataColumn(DataColumnSubnetId::new(1))
+            });
+            peers.push(peer);
+        }
+
+        peer_manager.heartbeat();
+
+        assert_eq!(
+            connected_peers(&peer_manager),
+            peers[..2].iter().cloned().collect()
+        );
+    }
+
+    /// Test that peers which are not subscribed to any of the data column subnets they are
+    /// assigned to custody are pruned before the peers that are.
+    ///
+    /// Create 6 peers, each assigned to custody its own subnet, and all subscribed to sync
+    /// committee subnet 0, so that every peer is subscribed to some long-lived subnet.
+    /// Peer0-2: Subscribed to their custody subnet
+    /// Peer3-5: Not subscribed to their custody subnet
+    ///
+    /// Prune 3 peers: Should be Peer 3, 4 and 5.
+    #[tokio::test]
+    async fn test_peer_manager_prune_peers_not_subscribed_to_custody_subnets_first() {
+        let target = 3;
+        let mut peer_manager = build_peer_manager(target).await;
+        // Override sampling subnets to prevent sampling peer protection from interfering with this test.
+        *peer_manager.network_globals.sampling_subnets.write() = HashSet::new();
+
+        let mut peers = Vec::new();
+        for peer_idx in 0..6 {
+            let peer = connect_synced_peer_claiming_subnets(&mut peer_manager, &[peer_idx], &[0]);
+            subscribe_peer_to_claimed_subnets(&peer_manager, &peer, |subnet| {
+                peer_idx < 3 || !matches!(subnet, Subnet::DataColumn(_))
+            });
+            peers.push(peer);
+        }
+
+        peer_manager.heartbeat();
+
+        assert_eq!(
+            connected_peers(&peer_manager),
+            peers[..3].iter().cloned().collect()
+        );
+    }
+
+    /// Test that only the peers subscribed to a sampling subnet count towards the peers we have
+    /// on it, such that we keep looking for peers if we only know of peers claiming the subnet.
+    #[tokio::test]
+    async fn test_custody_peers_must_be_subscribed_to_sampling_subnets() {
+        let mut peer_manager = build_peer_manager(10).await;
+        let sampling_subnet = DataColumnSubnetId::new(1);
+        *peer_manager.network_globals.sampling_subnets.write() = HashSet::from([sampling_subnet]);
+        // Subscribe to the sampling subnet ourselves, which enables the custody peer logic.
+        peer_manager
+            .network_globals
+            .gossipsub_subscriptions
+            .write()
+            .insert(GossipTopic::new(
+                GossipKind::DataColumnSidecar(sampling_subnet),
+                GossipEncoding::default(),
+                TEST_FORK_DIGEST,
+            ));
+
+        let discovers_sampling_subnet = |peer_manager: &mut PeerManager<E>| {
+            peer_manager.events.clear();
+            peer_manager.heartbeat();
+            peer_manager.events.iter().any(|event| {
+                matches!(
+                    event,
+                    PeerManagerEvent::DiscoverSubnetPeers(subnets) if subnets
+                        .iter()
+                        .any(|s| s.subnet == Subnet::DataColumn(sampling_subnet))
+                )
+            })
+        };
+
+        // Peers that are assigned to custody the subnet without being subscribed to it do not
+        // count.
+        let peers = (0..MIN_SAMPLING_COLUMN_SUBNET_PEERS)
+            .map(|_| connect_synced_peer_claiming_subnets(&mut peer_manager, &[1], &[]))
+            .collect::<Vec<_>>();
+        assert!(discovers_sampling_subnet(&mut peer_manager));
+
+        // Once the peers have subscribed to the subnet, we have enough peers on it.
+        for peer in &peers {
+            subscribe_peer_to_claimed_subnets(&peer_manager, peer, |_| true);
+        }
+        assert!(!discovers_sampling_subnet(&mut peer_manager));
+
+        // A peer unsubscribing from the subnet no longer counts.
+        peer_manager
+            .network_globals
+            .peers
+            .write()
+            .remove_subscription(
+                &peers[0],
+                &Subnet::DataColumn(sampling_subnet),
+                TEST_FORK_DIGEST,
+            );
+        assert!(discovers_sampling_subnet(&mut peer_manager));
+    }
+
     #[tokio::test]
     /// Test the pruning logic to remove grouped data column subnet peers
     async fn test_peer_manager_prune_grouped_data_column_subnet_peers() {
@@ -2266,6 +2507,7 @@ mod tests {
             peer_manager.network_globals.peers.write().add_subscription(
                 &peer,
                 Subnet::DataColumn(subnet.into()),
+                TEST_FORK_DIGEST,
                 false,
             );
             println!("{},{},{}", x, subnet, peer);
@@ -2380,11 +2622,12 @@ mod tests {
                 .long_lived_subnets();
             for subnet in long_lived_subnets {
                 println!("Subnet: {:?}", subnet);
-                peer_manager
-                    .network_globals
-                    .peers
-                    .write()
-                    .add_subscription(&peer, subnet, false);
+                peer_manager.network_globals.peers.write().add_subscription(
+                    &peer,
+                    subnet,
+                    TEST_FORK_DIGEST,
+                    false,
+                );
             }
             println!("{},{}", x, peer);
             peers.push(peer);
@@ -2484,11 +2727,12 @@ mod tests {
             println!("{},{}", x, peer);
             for subnet in long_lived_subnets {
                 println!("Subnet: {:?}", subnet);
-                peer_manager
-                    .network_globals
-                    .peers
-                    .write()
-                    .add_subscription(&peer, subnet, false);
+                peer_manager.network_globals.peers.write().add_subscription(
+                    &peer,
+                    subnet,
+                    TEST_FORK_DIGEST,
+                    false,
+                );
             }
             peers.push(peer);
         }
@@ -2583,11 +2827,12 @@ mod tests {
                 .long_lived_subnets();
             for subnet in long_lived_subnets {
                 println!("Subnet: {:?}", subnet);
-                peer_manager
-                    .network_globals
-                    .peers
-                    .write()
-                    .add_subscription(&peer, subnet, false);
+                peer_manager.network_globals.peers.write().add_subscription(
+                    &peer,
+                    subnet,
+                    TEST_FORK_DIGEST,
+                    false,
+                );
             }
             println!("{},{}", peer_idx, peer);
             peers.push(peer);
@@ -2755,11 +3000,12 @@ mod tests {
             println!("{},{}", peer_idx, peer);
             for subnet in long_lived_subnets {
                 println!("Subnet: {:?}", subnet);
-                peer_manager
-                    .network_globals
-                    .peers
-                    .write()
-                    .add_subscription(&peer, subnet, false);
+                peer_manager.network_globals.peers.write().add_subscription(
+                    &peer,
+                    subnet,
+                    TEST_FORK_DIGEST,
+                    false,
+                );
             }
             peers.push(peer);
         }
@@ -2829,6 +3075,7 @@ mod tests {
             peer_manager.network_globals.peers.write().add_subscription(
                 &peer,
                 Subnet::Attestation((subnet as u64).into()),
+                TEST_FORK_DIGEST,
                 false,
             );
 
@@ -2927,11 +3174,12 @@ mod tests {
                 .long_lived_subnets();
             for subnet in long_lived_subnets {
                 println!("Subnet: {:?}", subnet);
-                peer_manager
-                    .network_globals
-                    .peers
-                    .write()
-                    .add_subscription(&peer, subnet, false);
+                peer_manager.network_globals.peers.write().add_subscription(
+                    &peer,
+                    subnet,
+                    TEST_FORK_DIGEST,
+                    false,
+                );
             }
 
             peers.push(peer);
@@ -3017,7 +3265,7 @@ mod tests {
                 }
 
                 for subnet in peer_info.long_lived_subnets() {
-                    peers_db.add_subscription(&peer, subnet, false);
+                    peers_db.add_subscription(&peer, subnet, TEST_FORK_DIGEST, false);
                 }
 
                 peers.push(peer);
@@ -3059,7 +3307,7 @@ mod tests {
     #[cfg(test)]
     mod property_based_tests {
         use crate::peer_manager::config::DEFAULT_TARGET_PEERS;
-        use crate::peer_manager::tests::build_peer_manager_with_trusted_peers;
+        use crate::peer_manager::tests::{TEST_FORK_DIGEST, build_peer_manager_with_trusted_peers};
         use crate::rpc::{MetaData, MetaDataV3};
         use libp2p::PeerId;
         use proptest::prelude::*;
@@ -3238,7 +3486,7 @@ mod tests {
                         peer_info.set_custody_subnets(condition.custody_subnets.clone());
 
                         for subnet in peer_info.long_lived_subnets() {
-                            peer_db.add_subscription(&condition.peer_id, subnet, false);
+                            peer_db.add_subscription(&condition.peer_id, subnet, TEST_FORK_DIGEST, false);
                         }
                     }
 
