@@ -1119,16 +1119,22 @@ impl ProtoArray {
             .ok_or(Error::InvalidNodeIndex(head_index))?
             .root();
 
-        // Map the latest valid ancestor *hash* to a beacon block *root*, keeping it only if it
-        // is an ancestor of the head, at or above finalization.
-        let latest_valid_ancestor_root = op
-            .latest_valid_ancestor()
-            .and_then(|hash| self.execution_block_hash_to_beacon_block_root(&hash))
-            .filter(|&root| {
-                self.is_descendant(root, head_block_root)
-                    && self
-                        .is_finalized_checkpoint_or_descendant::<E>(root, best_finalized_checkpoint)
-            });
+        // Map the latest valid ancestor *hash* to a beacon block *root*. Several blocks can commit
+        // to the same hash (equivocations), so keep the one on the head's own branch, at or above
+        // finalization.
+        let latest_valid_ancestor_root = op.latest_valid_ancestor().and_then(|hash| {
+            self.execution_block_hash_to_node_indices(&hash)
+                .into_iter()
+                .filter_map(|index| self.nodes.get(index))
+                .map(|node| node.root())
+                .find(|&root| {
+                    self.is_descendant(root, head_block_root)
+                        && self.is_finalized_checkpoint_or_descendant::<E>(
+                            root,
+                            best_finalized_checkpoint,
+                        )
+                })
+        });
 
         match latest_valid_ancestor_root {
             // The chain down to the latest valid block is condemned.
@@ -2352,19 +2358,6 @@ impl ProtoArray {
                 | ExecutionStatus::Irrelevant(_)
                 | ExecutionStatus::NotYetRevealed(_) => false,
             })
-    }
-
-    /// Returns the newest *beacon block root* known to carry the execution payload `block_hash`,
-    /// if any.
-    pub fn execution_block_hash_to_beacon_block_root(
-        &self,
-        block_hash: &ExecutionBlockHash,
-    ) -> Option<Hash256> {
-        self.nodes
-            .iter()
-            .rev()
-            .find(|node| node.revealed_block_hash() == Some(*block_hash))
-            .map(|node| node.root())
     }
 
     /// Returns all nodes that have zero children and are descended from the finalized checkpoint.
