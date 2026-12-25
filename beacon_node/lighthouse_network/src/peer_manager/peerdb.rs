@@ -1439,12 +1439,14 @@ fn normalize_ip_for_banning(ip: IpAddr) -> IpAddr {
 }
 
 impl BannedPeersCount {
-    /// Removes the peer from the counts if it is banned. Returns true if the peer was banned and
-    /// false otherwise.
+    /// Removes the peer from the counts.
     pub fn remove_banned_peer(&mut self, ip_addresses: impl Iterator<Item = IpAddr>) {
         self.banned_peers = self.banned_peers.saturating_sub(1);
-        for address in ip_addresses {
-            let normalized_ip = normalize_ip_for_banning(address);
+        // We increment only once per normalized IP, so we also only decrement once.
+        let normalized_ips = ip_addresses
+            .map(normalize_ip_for_banning)
+            .collect::<HashSet<_>>();
+        for normalized_ip in normalized_ips {
             if let Some(count) = self.banned_peers_per_ip.get_mut(&normalized_ip) {
                 *count = count.saturating_sub(1);
             }
@@ -1453,8 +1455,11 @@ impl BannedPeersCount {
 
     pub fn add_banned_peer(&mut self, ip_addresses: impl Iterator<Item = IpAddr>) {
         self.banned_peers = self.banned_peers.saturating_add(1);
-        for address in ip_addresses {
-            let normalized_ip = normalize_ip_for_banning(address);
+        // Only punish each normalized IP once.
+        let normalized_ips = ip_addresses
+            .map(normalize_ip_for_banning)
+            .collect::<HashSet<_>>();
+        for normalized_ip in normalized_ips {
             *self.banned_peers_per_ip.entry(normalized_ip).or_insert(0) += 1;
         }
     }
