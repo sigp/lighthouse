@@ -728,6 +728,11 @@ pub fn version_with_commit() -> JsonClientVersion {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeHealthQuery {
+    pub syncing_status: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncingData {
     pub is_syncing: bool,

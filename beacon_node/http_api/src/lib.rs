@@ -2411,11 +2411,13 @@ pub async fn serve<T: BeaconChainTypes>(
         .and(warp::path("node"))
         .and(warp::path("health"))
         .and(warp::path::end())
+        .and(warp::query::<api_types::NodeHealthQuery>())
         .and(task_spawner_filter.clone())
         .and(network_globals.clone())
         .and(chain_filter.clone())
         .then(
-            |task_spawner: TaskSpawner<T::EthSpec>,
+            |query: api_types::NodeHealthQuery,
+             task_spawner: TaskSpawner<T::EthSpec>,
              network_globals: Arc<NetworkGlobals<T::EthSpec>>,
              chain: Arc<BeaconChain<T>>| {
                 async move {
@@ -2423,6 +2425,21 @@ pub async fn serve<T: BeaconChainTypes>(
 
                     task_spawner
                         .blocking_response_task(Priority::P0, move || {
+                            let syncing_status = query
+                                .syncing_status
+                                .map(|code| {
+                                    warp::http::StatusCode::from_u16(code)
+                                        .ok()
+                                        .filter(|_| (100..=599).contains(&code))
+                                        .ok_or_else(|| {
+                                            warp_utils::reject::custom_bad_request(format!(
+                                                "invalid syncing_status: {code}"
+                                            ))
+                                        })
+                                })
+                                .transpose()?
+                                .unwrap_or(warp::http::StatusCode::PARTIAL_CONTENT);
+
                             let is_optimistic = chain
                                 .is_optimistic_or_invalid_head()
                                 .map_err(warp_utils::reject::unhandled_error)?;
@@ -2434,10 +2451,7 @@ pub async fn serve<T: BeaconChainTypes>(
                                     "execution layer is offline".to_string(),
                                 ))
                             } else if is_syncing || is_optimistic {
-                                Ok(warp::reply::with_status(
-                                    warp::reply(),
-                                    warp::http::StatusCode::PARTIAL_CONTENT,
-                                ))
+                                Ok(warp::reply::with_status(warp::reply(), syncing_status))
                             } else {
                                 Ok(warp::reply::with_status(
                                     warp::reply(),
