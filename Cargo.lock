@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account_manager"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "bls",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "beacon_node"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "axum_utils",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "boot_node"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "beacon_node",
  "bytes",
@@ -5542,7 +5542,7 @@ dependencies = [
 
 [[package]]
 name = "lcli"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "beacon_chain",
@@ -6008,7 +6008,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_manager",
  "account_utils",
@@ -6143,7 +6143,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse_version"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "regex",
 ]
@@ -10548,7 +10548,7 @@ dependencies = [
 
 [[package]]
 name = "validator_client"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "beacon_node_fallback",

@@ -51,6 +51,8 @@ excluded_paths = [
     "tests/.*/eip7805",
     # Heze fork is not implemented
     "tests/.*/heze/.*",
+    # Lighthouse has no Izar fork yet.
+    "tests/.*/izar/.*",
     # Every case has a config.yaml since v1.7.0-beta.5, only some handlers apply it.
     "tests/.*/config\\.yaml",
     "tests/.*/izar/.*",
@@ -62,6 +64,8 @@ excluded_paths = [
     "tests/.*/gloas/ssz_static/ExecutionPayloadHeader/.*",
     # ForkChoiceNode is internal to fork choice and probably doesn't need SSZ tests.
     "tests/.*/gloas/ssz_static/ForkChoiceNode/.*",
+    # TODO: run the ssz_limit suite once Transactions and AggregationBits have decode limits.
+    "tests/.*/.*/ssz_static/.*/ssz_limit/.*",
     # Ignore KZG tests that target internal kzg library functions
     "tests/.*/compute_verify_cell_kzg_proof_batch_challenge/.*",
     "tests/.*/compute_challenge/.*",

@@ -1351,6 +1351,15 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("attester-slashings-disabled-epoch")
+                .long("attester-slashings-disabled-epoch")
+                .help("Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config. \
+                    Attester slashings are disabled from this epoch (EIP-8560).")
+                .value_name("EPOCH")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("disable-proposer-reorgs")
                 .long("disable-proposer-reorgs")
                 .help("Do not attempt to reorg late blocks from other validators when proposing.")

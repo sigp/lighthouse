@@ -155,11 +155,19 @@ fn get_harness(
     validator_count: usize,
     node_custody_type: NodeCustodyType,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+    get_harness_with_config(validator_count, node_custody_type, ChainConfig::default())
+}
+
+fn get_harness_with_config(
+    validator_count: usize,
+    node_custody_type: NodeCustodyType,
+    config: ChainConfig,
+) -> BeaconChainHarness<EphemeralHarnessType<E>> {
     let harness = BeaconChainHarness::builder(Spec::default())
         .default_spec()
         .chain_config(ChainConfig {
             archive: true,
-            ..ChainConfig::default()
+            ..config
         })
         .keypairs(KEYPAIRS[0..validator_count].to_vec())
         .node_custody_type(node_custody_type)
@@ -759,7 +767,15 @@ async fn assert_invalid_signature(
 async fn get_invalid_sigs_harness(
     chain_segment: &[SegmentSnapshot],
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    let harness = get_harness(VALIDATOR_COUNT, NodeCustodyType::Fullnode);
+    // Exercise signature verification even for slashings suspended by EIP-8560.
+    let harness = get_harness_with_config(
+        VALIDATOR_COUNT,
+        NodeCustodyType::Fullnode,
+        ChainConfig {
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
+            ..ChainConfig::default()
+        },
+    );
     store_envelopes_for_chain_segment(chain_segment, &harness);
     harness
         .chain
