@@ -5,7 +5,10 @@ use crate::per_block_processing::errors::{
     DepositInvalid, HeaderInvalid, IndexedAttestationInvalid, IntoWithIndex,
     ProposerSlashingInvalid,
 };
-use crate::{BlockReplayError, BlockReplayer, per_block_processing};
+use crate::{
+    BlockReplayError, BlockReplayer, per_block_processing,
+    per_block_processing::apply_parent_execution_payload,
+};
 use crate::{
     BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot, VerifySignatures,
     per_block_processing::process_operations,
@@ -13,7 +16,7 @@ use crate::{
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, Signature, SignatureBytes};
 use ssz_types::BitList;
-use ssz_types::VariableList;
+use ssz_types::{ProgressiveVariableList, VariableList};
 use std::sync::{Arc, LazyLock};
 use test_utils::generate_deterministic_keypairs;
 use types::*;
@@ -1088,4 +1091,56 @@ async fn block_replayer_peeking_state_roots() {
             .unwrap(),
         (dummy_state_root, dummy_slot)
     );
+}
+
+/// The parent's withdrawal requests must apply the same way whether or not the caller built the
+/// pubkey and total active balance caches, as for blocks before Gloas.
+#[tokio::test]
+async fn parent_withdrawal_request_applies_without_caches() {
+    let mut spec = ForkName::Gloas.make_genesis_spec(Spec::default_spec());
+    // Let a validator exit right after genesis.
+    spec.shard_committee_period = 0;
+    let spec = Arc::new(spec);
+    let harness = BeaconChainHarness::<EphemeralHarnessType<Spec>>::builder(Spec::default())
+        .spec(spec.clone())
+        .keypairs(KEYPAIRS[0..VALIDATOR_COUNT].to_vec())
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+
+    let state = harness.get_current_state();
+    let (validator_index, source_address) = state
+        .validators()
+        .iter()
+        .enumerate()
+        .find_map(|(i, v)| Some((i, v.get_execution_withdrawal_address(&spec)?)))
+        .expect("a validator with execution withdrawal credentials");
+    let request = WithdrawalRequest {
+        source_address,
+        validator_pubkey: state.validators().get(validator_index).unwrap().pubkey,
+        amount: spec.full_exit_request_amount,
+    };
+    let requests = ExecutionRequestsGloas::<Spec> {
+        withdrawals: ProgressiveVariableList::new(vec![request]).unwrap(),
+        ..ExecutionRequestsGloas::default()
+    };
+
+    let mut exit_epochs = vec![];
+    for drop_caches in [false, true] {
+        let mut state = state.clone();
+        if drop_caches {
+            state.drop_all_caches().unwrap();
+        } else {
+            state.update_pubkey_cache().unwrap();
+            state.build_total_active_balance_cache(&spec).unwrap();
+        }
+        apply_parent_execution_payload(&mut state, &requests, &spec).unwrap();
+        exit_epochs.push(state.validators().get(validator_index).unwrap().exit_epoch);
+    }
+
+    assert_ne!(
+        exit_epochs[0], spec.far_future_epoch,
+        "the request was not applied"
+    );
+    assert_eq!(exit_epochs[0], exit_epochs[1]);
 }

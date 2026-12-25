@@ -639,7 +639,12 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
             .map_err(|e| BlockProcessingError::BeaconStateError(e.into()))?;
     }
 
-    // Process execution requests from the parent's payload
+    // Process execution requests from the parent's payload. Withdrawal and consolidation requests
+    // look validators up in the pubkey cache and compute churn from the total active balance, so
+    // build both here, as `process_operations` does before the Electra requests. Without them a
+    // request would be skipped or fail depending on which caches the caller happened to build.
+    state.update_pubkey_cache()?;
+    state.build_total_active_balance_cache(spec)?;
     process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
     process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
     process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
