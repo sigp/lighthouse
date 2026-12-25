@@ -265,6 +265,7 @@ mod test {
     #[test]
     fn gas_limit_schedule_in_config_spec() {
         let mut spec = ChainSpec::mainnet();
+        spec.gloas_fork_epoch = None;
         let config = ConfigAndPreset::from_chain_spec::<MainnetEthSpec>(&spec);
         let json = serde_json::to_value(&config).expect("should serialize");
         assert!(

@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 
-use crate::core::{ChainSpec, Epoch};
+use crate::core::{ChainSpec, Epoch, GasLimitSchedule};
 
 #[derive(
     Debug, Clone, Copy, Decode, Encode, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -75,6 +75,7 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec
@@ -87,6 +88,7 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec
@@ -99,6 +101,7 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec
@@ -111,6 +114,7 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec
@@ -123,6 +127,7 @@ impl ForkName {
                 spec.electra_fork_epoch = None;
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec
@@ -135,6 +140,7 @@ impl ForkName {
                 spec.electra_fork_epoch = Some(Epoch::new(0));
                 spec.fulu_fork_epoch = None;
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec
@@ -147,6 +153,7 @@ impl ForkName {
                 spec.electra_fork_epoch = Some(Epoch::new(0));
                 spec.fulu_fork_epoch = Some(Epoch::new(0));
                 spec.gloas_fork_epoch = None;
+                spec.gas_limit_schedule = GasLimitSchedule::default();
                 spec.heze_fork_epoch = None;
                 spec.izar_fork_epoch = None;
                 spec

@@ -1159,6 +1159,67 @@ async fn builder_configuration_lifecycle() {
 }
 
 #[tokio::test]
+async fn builder_configuration_uses_validator_definitions_boost_factor() {
+    let (tester, validator) = builder_configuration_tester().await;
+    tester
+        .configured_builders
+        .insert(BuilderDefinition {
+            enabled: true,
+            url: "https://global-builder.example".parse().unwrap(),
+            auth_data: None,
+            builder_pubkeys: vec![],
+            max_execution_payment: 0,
+            min_bid: None,
+            builder_boost_factor: Some(95),
+        })
+        .unwrap();
+    let boosts = |config: BuilderConfig| {
+        (
+            config.builder_boost_factor.unwrap().value,
+            config.builders.unwrap()[0]
+                .builder_boost_factor
+                .unwrap()
+                .value,
+        )
+    };
+    let get = |tester: &ApiTester| {
+        let client = tester.client.clone();
+        async move { boosts(client.get_builder_config(&validator).await.unwrap()) }
+    };
+
+    assert_eq!(get(&tester).await, (100, 95));
+
+    let tester = tester.set_builder_boost_factor(0, 50).await;
+    assert_eq!(get(&tester).await, (50, 50));
+
+    let tester = tester.set_prefer_builder_proposals(0, true).await;
+    assert_eq!(get(&tester).await, (u64::MAX, u64::MAX));
+
+    let tester = tester.set_prefer_builder_proposals(0, false).await;
+    assert_eq!(get(&tester).await, (50, 50));
+
+    tester
+        .client
+        .post_builder_config(
+            &validator,
+            &BuilderConfig {
+                builder_boost_factor: Some(Quoted { value: 30 }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(get(&tester).await, (30, 30));
+
+    tester
+        .client
+        .delete_builder_config(&validator)
+        .await
+        .unwrap();
+    assert_eq!(get(&tester).await, (50, 50));
+}
+
+#[tokio::test]
 async fn builder_configuration_unknown_validator() {
     let tester = ApiTester::new().await;
     let unknown = Keypair::random().pk.compress();
