@@ -1,7 +1,8 @@
 mod gather;
 mod types;
-use std::{path::PathBuf, time::Duration};
+use std::{num::NonZeroUsize, path::PathBuf, time::Duration};
 
+use ::types::new_non_zero_usize;
 use eth2::lighthouse::SystemHealth;
 use gather::{gather_beacon_metrics, gather_validator_metrics};
 use health_metrics::observe::Observe;
@@ -18,7 +19,7 @@ use types::*;
 pub use types::ProcessType;
 
 /// Duration after which we collect and send metrics to remote endpoint.
-pub const DEFAULT_UPDATE_DURATION: u64 = 60;
+pub const DEFAULT_UPDATE_DURATION: NonZeroUsize = new_non_zero_usize(60);
 /// Timeout for HTTP requests.
 pub const TIMEOUT_DURATION: u64 = 5;
 
@@ -63,8 +64,8 @@ pub struct Config {
     /// Path for the cold database required for fetching beacon db size metrics.
     /// Note: not relevant for validator and system metrics.
     pub freezer_db_path: Option<PathBuf>,
-    /// User-defined update period in seconds.
-    pub update_period_secs: Option<u64>,
+    /// User-defined update period in seconds. Must be greater than zero if set.
+    pub update_period_secs: Option<NonZeroUsize>,
 }
 
 #[derive(Clone)]
@@ -80,13 +81,12 @@ pub struct MonitoringHttpClient {
 
 impl MonitoringHttpClient {
     pub fn new(config: &Config) -> Result<Self, String> {
+        let update_period_secs = config.update_period_secs.unwrap_or(DEFAULT_UPDATE_DURATION);
         Ok(Self {
             client: reqwest::Client::new(),
             db_path: config.db_path.clone(),
             freezer_db_path: config.freezer_db_path.clone(),
-            update_period: Duration::from_secs(
-                config.update_period_secs.unwrap_or(DEFAULT_UPDATE_DURATION),
-            ),
+            update_period: Duration::from_secs(update_period_secs.get() as u64),
             monitoring_endpoint: SensitiveUrl::parse(&config.monitoring_endpoint)
                 .map_err(|e| format!("Invalid monitoring endpoint: {:?}", e))?,
         })
