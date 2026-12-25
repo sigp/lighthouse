@@ -353,7 +353,7 @@ mod try_from_block {
         assert_eq!(header_or_bid.slot(), bid.slot());
         assert_eq!(
             header_or_bid.kzg_commitments().to_vec(),
-            bid.message().blob_kzg_commitments().to_vec()
+            bid.message.blob_kzg_commitments.to_vec()
         );
     }
 
@@ -835,15 +835,15 @@ fn create_test_gloas_bid_and_blobs(
             .body()
             .signed_execution_payload_bid()
             .expect("gloas block has a bid")
-            .clone_as_signed_execution_payload_bid(),
+            .clone(),
     );
 
     // The bid commits to the mock EL's test blobs, but they are not returned for Gloas, so
     // generate them again.
     let (blobs_bundle, _tx) = generate_blobs::<E>(blob_count, ForkName::Gloas).unwrap();
     assert!(
-        bid.message()
-            .blob_kzg_commitments()
+        bid.message
+            .blob_kzg_commitments
             .iter()
             .eq(blobs_bundle.commitments.iter()),
         "the generated blobs should match the bid's commitments"

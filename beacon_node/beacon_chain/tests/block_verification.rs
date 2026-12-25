@@ -4,6 +4,7 @@ use beacon_chain::block_verification_types::{AsBlock, ExecutedBlock, LookupBlock
 use beacon_chain::custody_context::CustodyContext;
 use beacon_chain::data_availability_checker::{AvailabilityCheckError, AvailableBlockData};
 use beacon_chain::data_column_verification::CustodyDataColumn;
+use beacon_chain::observed_block_producers::SeenBlock;
 use beacon_chain::payload_envelope_verification::AvailableEnvelope;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainTypes, ExecutionPendingBlock,
@@ -154,11 +155,19 @@ fn get_harness(
     validator_count: usize,
     node_custody_type: NodeCustodyType,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+    get_harness_with_config(validator_count, node_custody_type, ChainConfig::default())
+}
+
+fn get_harness_with_config(
+    validator_count: usize,
+    node_custody_type: NodeCustodyType,
+    config: ChainConfig,
+) -> BeaconChainHarness<EphemeralHarnessType<E>> {
     let harness = BeaconChainHarness::builder(Spec::default())
         .default_spec()
         .chain_config(ChainConfig {
             archive: true,
-            ..ChainConfig::default()
+            ..config
         })
         .keypairs(KEYPAIRS[0..validator_count].to_vec())
         .node_custody_type(node_custody_type)
@@ -758,7 +767,15 @@ async fn assert_invalid_signature(
 async fn get_invalid_sigs_harness(
     chain_segment: &[SegmentSnapshot],
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    let harness = get_harness(VALIDATOR_COUNT, NodeCustodyType::Fullnode);
+    // Exercise signature verification even for slashings suspended by EIP-8560.
+    let harness = get_harness_with_config(
+        VALIDATOR_COUNT,
+        NodeCustodyType::Fullnode,
+        ChainConfig {
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
+            ..ChainConfig::default()
+        },
+    );
     store_envelopes_for_chain_segment(chain_segment, &harness);
     harness
         .chain
@@ -1500,31 +1517,33 @@ async fn block_gossip_verification() {
         harness.chain.genesis_validators_root,
         &harness.chain.spec,
     );
-    assert!(
-        matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
-            BlockError::IncorrectBlockProposer {
-                block,
-                local_shuffling,
-            }
-            if block == other_proposer && local_shuffling == expected_proposer
-        ),
-        "should not import a block with the wrong proposer index"
-    );
-    // Check to ensure that we registered this is a valid block from this proposer.
-    assert!(
-        matches!(
-            unwrap_err(
+    // The proposal is stored even though the block fails, so the same block is received twice to
+    // check that it fails with the same error instead of being reported as known.
+    for attempt in ["first", "second"] {
+        assert!(
+            matches!(
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
+                BlockError::IncorrectBlockProposer {
+                    block,
+                    local_shuffling,
+                }
+                if block == other_proposer && local_shuffling == expected_proposer
+            ),
+            "should not import a block with the wrong proposer index on the {attempt} attempt"
+        );
+        // Check to ensure that we registered this is a valid block from this proposer.
+        assert!(
+            matches!(
                 harness
                     .chain
-                    .verify_block_for_gossip(Arc::new(block.clone()))
-                    .await
-            )
-            .into_block_error(),
-            BlockError::DuplicateImportStatusUnknown(_),
-        ),
-        "should register any valid signature against the proposer, even if the block failed later verification"
-    );
+                    .observed_block_producers
+                    .read()
+                    .proposer_has_been_observed(block.message(), block.canonical_root()),
+                Ok(SeenBlock::Duplicate),
+            ),
+            "should register any valid signature against the proposer, even if the block failed later verification"
+        );
+    }
 
     let block = chain_segment[block_index].beacon_block.clone();
     assert!(
@@ -2099,7 +2118,7 @@ async fn gloas_gossip_rejects_bid_not_building_on_parent(gloas_fork_epoch: Epoch
     let bad_hash = ExecutionBlockHash::repeat_byte(0xde);
     invalid_block
         .body_mut()
-        .signed_execution_payload_bid_gloas_mut()
+        .signed_execution_payload_bid_mut()
         .unwrap()
         .message
         .parent_block_hash = bad_hash;

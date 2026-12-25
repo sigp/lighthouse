@@ -12,7 +12,7 @@ use std::{
 };
 use tracing::{debug, warn};
 use types::{
-    ChainSpec, ColumnIndex, Epoch, EthSpec, SignedBeaconBlock, SignedExecutionPayloadBidRef, Slot,
+    ChainSpec, ColumnIndex, Epoch, EthSpec, SignedBeaconBlock, SignedExecutionPayloadBid, Slot,
 };
 
 /// A delay before making the CGC change effective to the data availability checker.
@@ -598,7 +598,7 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
 
     pub fn data_columns_required_for_bid(
         &self,
-        bid: SignedExecutionPayloadBidRef<T::EthSpec>,
+        bid: &SignedExecutionPayloadBid<T::EthSpec>,
     ) -> bool {
         bid.num_blobs_expected() > 0 && self.data_columns_required_for_epoch(bid.epoch())
     }

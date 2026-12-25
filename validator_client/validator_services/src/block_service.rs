@@ -340,7 +340,7 @@ impl<E: EthSpec> EnvelopeAction<E> {
             }
             (true, ProduceBlockV4Response::BlockOnly(block)) => {
                 let action = match block.body().signed_execution_payload_bid() {
-                    Ok(bid) if bid.message().builder_index() == BUILDER_INDEX_SELF_BUILD => {
+                    Ok(bid) if bid.message.builder_index == BUILDER_INDEX_SELF_BUILD => {
                         warn!(
                             slot = slot.as_u64(),
                             "Beacon node omitted the payload contents for a self-built block, \
@@ -351,7 +351,7 @@ impl<E: EthSpec> EnvelopeAction<E> {
                     Ok(bid) => {
                         info!(
                             slot = slot.as_u64(),
-                            builder_index = bid.message().builder_index(),
+                            builder_index = bid.message.builder_index,
                             "Builder bid won; the builder reveals the payload envelope"
                         );
                         Self::Skip
@@ -369,13 +369,13 @@ impl<E: EthSpec> EnvelopeAction<E> {
             (false, response) => {
                 let block = response.into_block();
                 let action = match block.body().signed_execution_payload_bid() {
-                    Ok(bid) if bid.message().builder_index() == BUILDER_INDEX_SELF_BUILD => {
+                    Ok(bid) if bid.message.builder_index == BUILDER_INDEX_SELF_BUILD => {
                         Self::Fetch(block.canonical_root())
                     }
                     Ok(bid) => {
                         info!(
                             slot = slot.as_u64(),
-                            builder_index = bid.message().builder_index(),
+                            builder_index = bid.message.builder_index,
                             "Builder bid won; the builder reveals the payload envelope"
                         );
                         Self::Skip
@@ -679,19 +679,25 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             // neither a failed nor a stalled signer ever fails (or stalls) the proposal.
             let builder_config = self_ref
                 .configured_builders
-                .builder_config(&validator_pubkey, |auth_data| async move {
-                    sign_request_auth_with_deadline(self_ref.request_auth_cache.get_or_sign(
-                        slot,
-                        validator_pubkey,
-                        auth_data,
-                        |request_auth_v1| {
-                            self_ref
-                                .validator_store
-                                .sign_request_auth_v1(validator_pubkey, request_auth_v1)
-                        },
-                    ))
-                    .await
-                })
+                .builder_config(
+                    &validator_pubkey,
+                    self_ref
+                        .validator_store
+                        .validator_definitions_builder_boost_factor(&validator_pubkey),
+                    |auth_data| async move {
+                        sign_request_auth_with_deadline(self_ref.request_auth_cache.get_or_sign(
+                            slot,
+                            validator_pubkey,
+                            auth_data,
+                            |request_auth_v1| {
+                                self_ref
+                                    .validator_store
+                                    .sign_request_auth_v1(validator_pubkey, request_auth_v1)
+                            },
+                        ))
+                        .await
+                    },
+                )
                 .await;
             debug!(
                 slot = slot.as_u64(),

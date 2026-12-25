@@ -26,7 +26,7 @@ use execution_layer::test_utils::{
     MockBuilder, Operation, mock_builder_extra_data, mock_el_extra_data,
 };
 use fixed_bytes::FixedBytesExtended;
-use fork_choice::PayloadStatus;
+use fork_choice::{ForkChoiceStore, PayloadStatus};
 use futures::FutureExt;
 use futures::stream::{Stream, StreamExt};
 use http_api::{
@@ -37,7 +37,7 @@ use lighthouse_network::{Enr, PeerId, types::SyncState};
 use network::NetworkReceivers;
 use network_utils::enr_ext::EnrExt;
 use operation_pool::attestation_storage::CheckpointKey;
-use proto_array::{ExecutionStatus, PayloadBlockHash, core::ProtoNode};
+use proto_array::{ExecutionStatus, ParentPayloadStatus, PayloadBlockHash, core::ProtoNode};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use sensitive_url::SensitiveUrl;
 use serde_utils::quoted_u64::Quoted;
@@ -54,9 +54,8 @@ use tokio::time::Duration;
 use tree_hash::TreeHash;
 use types::ApplicationDomain;
 use types::{
-    Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBidGloas,
-    ExecutionPayloadBidHeze, Hash256, ProposerPreferences, RelativeEpoch, SelectionProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
+    Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, Hash256,
+    ProposerPreferences, RelativeEpoch, SelectionProof, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, SingleAttestation, Slot,
     Spec,
     attestation::AttestationBase,
@@ -360,10 +359,10 @@ impl ApiTester {
         }
     }
 
-    pub async fn new_from_genesis() -> Self {
+    pub async fn new_from_genesis(spec: ChainSpec) -> Self {
         let harness = Arc::new(
             BeaconChainHarness::builder(E::default())
-                .default_spec()
+                .spec(Arc::new(spec))
                 .deterministic_keypairs(VALIDATOR_COUNT)
                 .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
                 .fresh_ephemeral_store()
@@ -4000,6 +3999,17 @@ impl ApiTester {
         &self,
         slot_offset: usize,
     ) -> SignedProposerPreferences {
+        self.make_valid_signed_proposer_preferences_with_fee_recipient(
+            slot_offset,
+            Address::repeat_byte(0xaa),
+        )
+    }
+
+    fn make_valid_signed_proposer_preferences_with_fee_recipient(
+        &self,
+        slot_offset: usize,
+        fee_recipient: Address,
+    ) -> SignedProposerPreferences {
         let head = self.chain.head_snapshot();
         let head_slot = head.beacon_block.slot();
         let head_state = &head.beacon_state;
@@ -4033,7 +4043,7 @@ impl ApiTester {
             dependent_root,
             proposal_slot,
             validator_index: validator_index as u64,
-            fee_recipient: Address::repeat_byte(0xaa),
+            fee_recipient,
             target_gas_limit: 30_000_000,
         };
 
@@ -4160,6 +4170,96 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_post_validator_proposer_preferences_registers_proposer(mut self) -> Self {
+        let el = self.chain.execution_layer.clone().unwrap();
+
+        let mut proposers = vec![];
+        for slot_offset in 0..E::slots_per_epoch() as usize {
+            let fee_recipient = Address::repeat_byte(0xb0 + proposers.len() as u8);
+            let signed = self.make_valid_signed_proposer_preferences_with_fee_recipient(
+                slot_offset,
+                fee_recipient,
+            );
+            if proposers.iter().all(|p: &SignedProposerPreferences| {
+                p.message.validator_index != signed.message.validator_index
+            }) {
+                proposers.push(signed);
+            }
+            if proposers.len() == 3 {
+                break;
+            }
+        }
+        let [posted, gossiped, kept] = <[_; 3]>::try_from(proposers).unwrap();
+
+        // Seen on gossip first: gossip alone does not register the proposer.
+        self.chain
+            .verify_proposer_preferences_for_gossip(Arc::new(gossiped.clone()))
+            .unwrap();
+        assert!(
+            !el.has_proposer_preparation_data(gossiped.message.validator_index)
+                .await
+        );
+
+        // Already registered by the VC: the existing fee recipient is kept.
+        let registered_fee_recipient = Address::repeat_byte(0xc0);
+        el.update_proposer_preparation(
+            kept.message.proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: kept.message.validator_index,
+                    fee_recipient: registered_fee_recipient,
+                },
+                &None,
+            )],
+        )
+        .await;
+
+        let fork_name = self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(posted.message.proposal_slot);
+        self.client
+            .post_validator_proposer_preferences(
+                &[kept.clone(), gossiped.clone(), posted.clone()],
+                fork_name,
+            )
+            .await
+            .unwrap();
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if el
+                .has_proposer_preparation_data(posted.message.validator_index)
+                .await
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registered,
+            "posted preferences should register the proposer"
+        );
+
+        for signed in [&posted, &gossiped] {
+            assert_eq!(
+                el.get_suggested_fee_recipient(signed.message.validator_index)
+                    .await,
+                signed.message.fee_recipient
+            );
+        }
+        assert_eq!(
+            el.get_suggested_fee_recipient(kept.message.validator_index)
+                .await,
+            registered_fee_recipient
+        );
+
+        while self.network_rx.network_recv.try_recv().is_ok() {}
+
+        self
+    }
+
     pub async fn test_get_beacon_proposer_preferences(mut self) -> Self {
         let signed = self.make_valid_signed_proposer_preferences(6);
         let fork_name = self
@@ -4233,44 +4333,24 @@ impl ApiTester {
         let slot = self.chain.slot().unwrap();
         let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
 
-        let signature = bls::Signature::empty();
-        let signed = if fork_name.heze_enabled() {
-            SignedExecutionPayloadBid::Heze(SignedExecutionPayloadBidHeze {
-                message: ExecutionPayloadBidHeze {
-                    parent_block_hash: ExecutionBlockHash::zero(),
-                    parent_block_root: head.head_block_root(),
-                    block_hash: ExecutionBlockHash::zero(),
-                    prev_randao: Hash256::zero(),
-                    fee_recipient: Address::zero(),
-                    gas_limit: 30_000_000,
-                    builder_index: 0,
-                    slot,
-                    value: 100,
-                    execution_payment: 0,
-                    blob_kzg_commitments: Default::default(),
-                    execution_requests_root: Hash256::zero(),
-                    inclusion_list_bits: Default::default(),
-                },
-                signature,
-            })
-        } else {
-            SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas {
-                message: ExecutionPayloadBidGloas {
-                    parent_block_hash: ExecutionBlockHash::zero(),
-                    parent_block_root: head.head_block_root(),
-                    block_hash: ExecutionBlockHash::zero(),
-                    prev_randao: Hash256::zero(),
-                    fee_recipient: Address::zero(),
-                    gas_limit: 30_000_000,
-                    builder_index: 0,
-                    slot,
-                    value: 100,
-                    execution_payment: 0,
-                    blob_kzg_commitments: Default::default(),
-                    execution_requests_root: Hash256::zero(),
-                },
-                signature,
-            })
+        let bid = ExecutionPayloadBid {
+            parent_block_hash: ExecutionBlockHash::zero(),
+            parent_block_root: head.head_block_root(),
+            block_hash: ExecutionBlockHash::zero(),
+            prev_randao: Hash256::zero(),
+            fee_recipient: Address::zero(),
+            gas_limit: 30_000_000,
+            builder_index: 0,
+            slot,
+            value: 100,
+            execution_payment: 0,
+            blob_kzg_commitments: Default::default(),
+            execution_requests_root: Hash256::zero(),
+        };
+
+        let signed = SignedExecutionPayloadBid {
+            message: bid,
+            signature: bls::Signature::empty(),
         };
 
         (signed, fork_name)
@@ -4669,8 +4749,8 @@ impl ApiTester {
         self
     }
 
-    pub async fn test_get_debug_fork_choice(self) -> Self {
-        let result = self.client.get_debug_fork_choice().await.unwrap();
+    pub async fn test_get_debug_fork_choice_v1(self) -> Self {
+        let result = self.client.get_debug_fork_choice_v1().await.unwrap();
 
         let beacon_fork_choice = self.chain.canonical_head.fork_choice_read_lock();
 
@@ -4743,6 +4823,167 @@ impl ApiTester {
             .collect();
 
         assert_eq!(result.fork_choice_nodes, expected_fork_choice_nodes);
+
+        // need to drop beacon_fork_choice here, else borrow checker will complain
+        // that self cannot be moved out since beacon_fork_choice borrowed self.chain
+        // and might still live after self is moved out
+        drop(beacon_fork_choice);
+        self
+    }
+
+    pub async fn test_get_debug_fork_choice_v2(self) -> Self {
+        let result = self.client.get_debug_fork_choice().await.unwrap().data;
+
+        // Read before taking the fork choice lock, so the two locks are never held together.
+        let cached_head = self.chain.canonical_head.cached_head();
+        let beacon_fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+        let proto_array_fork_choice = beacon_fork_choice.proto_array();
+        let proto_array = proto_array_fork_choice.core_proto_array();
+
+        assert_eq!(
+            result.justified_checkpoint,
+            beacon_fork_choice.justified_checkpoint()
+        );
+        assert_eq!(
+            result.finalized_checkpoint,
+            beacon_fork_choice.finalized_checkpoint()
+        );
+
+        let head_root = cached_head.head_block_root();
+        let expected_extra_data = ForkChoiceExtraDataV2 {
+            head_root,
+            // Fork choice tracks a pre-Gloas head as `Empty`, but the response shows it as its
+            // single `Full` node.
+            head_payload_status: match proto_array.get_block(head_root) {
+                Some(ProtoNode::V17(_)) => PayloadStatus::Full,
+                _ => cached_head.head_payload_status(),
+            },
+            proposer_boost_root: beacon_fork_choice.proposer_boost_root(),
+            unrealized_justified_checkpoint: beacon_fork_choice.unrealized_justified_checkpoint(),
+            unrealized_finalized_checkpoint: beacon_fork_choice.unrealized_finalized_checkpoint(),
+        };
+        assert_eq!(result.extra_data, expected_extra_data);
+
+        // Each proto-array node expands into its block's `(block_root, payload_status)` nodes, in
+        // the order the handler pushes them.
+        let mut expected_fork_choice_nodes = vec![];
+        for proto_node in &proto_array.nodes {
+            let block_root = proto_node.root();
+            let parent = proto_node
+                .parent()
+                .and_then(|index| proto_array.nodes.get(index));
+            // A pruned parent gives a zero root.
+            let parent_root = parent.map_or_else(Hash256::zero, |parent| parent.root());
+            let extra_data = ForkChoiceNodeExtraDataV2 {
+                target_root: proto_node.target_root(),
+                state_root: proto_node.state_root(),
+                unrealized_justified_checkpoint: proto_node.unrealized_justified_checkpoint(),
+                unrealized_finalized_checkpoint: proto_node.unrealized_finalized_checkpoint(),
+                execution_status: proto_node.execution_status().to_string(),
+            };
+
+            match proto_node {
+                // A pre-Gloas block is a single `Full` node.
+                ProtoNode::V17(_) => expected_fork_choice_nodes.push(ForkChoiceNodeV2 {
+                    slot: proto_node.slot(),
+                    block_root,
+                    payload_status: PayloadStatus::Full,
+                    parent_root,
+                    parent_payload_status: parent.map(|_| PayloadStatus::Full),
+                    justified_checkpoint: *proto_node.justified_checkpoint(),
+                    finalized_checkpoint: *proto_node.finalized_checkpoint(),
+                    weight: proto_node.weight(),
+                    validity: proto_array_fork_choice
+                        .get_block_execution_status_assuming_full(&block_root)
+                        .unwrap(),
+                    execution_block_hash: match proto_node.block_hash() {
+                        PayloadBlockHash::Hash(block_hash) => block_hash,
+                        PayloadBlockHash::PreMerge => ExecutionBlockHash::zero(),
+                    },
+                    payload_attester_count: 0,
+                    payload_availability_yes_count: 0,
+                    payload_data_availability_yes_count: 0,
+                    extra_data,
+                }),
+                // A Gloas block is a `Pending` node, with `Empty` below it and `Full` once the
+                // payload arrives.
+                ProtoNode::V29(gloas_node) => {
+                    let pending = ForkChoiceNodeV2 {
+                        slot: proto_node.slot(),
+                        block_root,
+                        payload_status: PayloadStatus::Pending,
+                        parent_root,
+                        parent_payload_status: parent.map(|_| {
+                            match gloas_node.parent_payload_status {
+                                ParentPayloadStatus::Empty => PayloadStatus::Empty,
+                                ParentPayloadStatus::Full | ParentPayloadStatus::PreGloas => {
+                                    PayloadStatus::Full
+                                }
+                            }
+                        }),
+                        justified_checkpoint: *proto_node.justified_checkpoint(),
+                        finalized_checkpoint: *proto_node.finalized_checkpoint(),
+                        weight: gloas_node.weight,
+                        validity: proto_array.inherited_execution_status(block_root).unwrap(),
+                        execution_block_hash: gloas_node.execution_payload_parent_hash,
+                        payload_attester_count: gloas_node.ptc_participation.num_set_bits() as u64,
+                        payload_availability_yes_count: gloas_node
+                            .payload_timeliness_votes
+                            .num_set_bits()
+                            as u64,
+                        payload_data_availability_yes_count: gloas_node
+                            .payload_data_availability_votes
+                            .num_set_bits()
+                            as u64,
+                        extra_data,
+                    };
+                    let empty = ForkChoiceNodeV2 {
+                        payload_status: PayloadStatus::Empty,
+                        parent_root: block_root,
+                        parent_payload_status: Some(PayloadStatus::Pending),
+                        weight: gloas_node.empty_payload_weight,
+                        ..pending.clone()
+                    };
+                    expected_fork_choice_nodes.push(pending);
+                    expected_fork_choice_nodes.push(empty.clone());
+                    if gloas_node.payload_received {
+                        expected_fork_choice_nodes.push(ForkChoiceNodeV2 {
+                            payload_status: PayloadStatus::Full,
+                            weight: gloas_node.full_payload_weight,
+                            validity: proto_array_fork_choice
+                                .get_block_execution_status_assuming_full(&block_root)
+                                .unwrap(),
+                            execution_block_hash: gloas_node.execution_payload_block_hash,
+                            ..empty
+                        });
+                    }
+                }
+            }
+        }
+        assert_eq!(result.fork_choice_nodes, expected_fork_choice_nodes);
+
+        let has_node = |block_root: Hash256, payload_status: PayloadStatus| {
+            result
+                .fork_choice_nodes
+                .iter()
+                .any(|node| node.block_root == block_root && node.payload_status == payload_status)
+        };
+
+        // The head and every parent link name a node in the response.
+        assert!(has_node(
+            result.extra_data.head_root,
+            result.extra_data.head_payload_status
+        ));
+        for node in &result.fork_choice_nodes {
+            if let Some(parent_payload_status) = node.parent_payload_status {
+                assert!(
+                    has_node(node.parent_root, parent_payload_status),
+                    "dangling parent link on {:?} {:?}",
+                    node.block_root,
+                    node.payload_status
+                );
+            }
+        }
 
         // need to drop beacon_fork_choice here, else borrow checker will complain
         // that self cannot be moved out since beacon_fork_choice borrowed self.chain
@@ -6179,9 +6420,9 @@ impl ApiTester {
             .chain
             .pending_payload_envelopes
             .write()
-            .take_blobs(envelope.beacon_block_root);
+            .take_blobs_and_proofs(envelope.beacon_block_root);
         assert!(
-            drained_blobs.is_some_and(|blobs| !blobs.is_empty()),
+            drained_blobs.is_some_and(|(blobs, _)| !blobs.is_empty()),
             "precondition: the block should commit to blobs"
         );
 
@@ -9615,6 +9856,60 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_get_lighthouse_attestation_weight(self) -> Self {
+        let attestations = &self.single_attestations;
+        let slot = attestations[0].data.slot;
+        let (expected_weight, expected_committee_weight) = {
+            let fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+            let justified = fork_choice.fc_store().justified_balances();
+            let weight: u64 = attestations
+                .iter()
+                .map(|attestation| {
+                    justified.effective_balances[attestation.attester_index as usize]
+                })
+                .sum();
+            (
+                weight,
+                justified.total_effective_balance / E::slots_per_epoch(),
+            )
+        };
+
+        let weights = self
+            .client
+            .get_lighthouse_attestation_weight()
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(weights.committee_weight_gwei, expected_committee_weight);
+        assert!(weights.slots.iter().all(|s| s.slot != slot));
+
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
+        self.client
+            .post_beacon_pool_attestations_v2::<E>(attestations.clone(), fork_name)
+            .await
+            .unwrap();
+
+        let slot_weights = self
+            .client
+            .get_lighthouse_attestation_weight()
+            .await
+            .unwrap()
+            .data
+            .slots
+            .into_iter()
+            .find(|s| s.slot == slot)
+            .expect("slot of the posted attestations");
+        assert_eq!(slot_weights.voters, attestations.len() as u64);
+        assert_eq!(slot_weights.equivocating_weight_gwei, 0);
+        assert_eq!(slot_weights.weights.len(), 1);
+        assert_eq!(
+            slot_weights.weights[0].block_root,
+            attestations[0].data.beacon_block_root
+        );
+        assert_eq!(slot_weights.weights[0].weight_gwei, expected_weight);
+        self
+    }
+
     pub async fn test_get_events(self) -> Self {
         // Subscribe to all events
         let topics = vec![
@@ -10045,9 +10340,9 @@ impl ApiTester {
             slot: next_slot,
             execution_optimistic: false,
             builder_index: bid.as_ref().map(|bid| Quoted {
-                value: bid.message().builder_index(),
+                value: bid.message.builder_index,
             }),
-            block_hash: bid.map(|bid| bid.message().block_hash()),
+            block_hash: bid.map(|bid| bid.message.block_hash),
         });
 
         let expected_head = EventKind::Head(SseHead {
@@ -10131,8 +10426,8 @@ impl ApiTester {
             .data;
 
         let signed_bid = block.body().signed_execution_payload_bid().unwrap();
-        let expected_builder_index = signed_bid.message().builder_index();
-        let expected_block_hash = signed_bid.message().block_hash();
+        let expected_builder_index = signed_bid.message.builder_index;
+        let expected_block_hash = signed_bid.message.block_hash;
         assert_eq!(expected_builder_index, BUILDER_INDEX_SELF_BUILD);
         let signed_block = block.sign(&sk, &fork, genesis_validators_root, &self.chain.spec);
         let block_root = signed_block.canonical_root();
@@ -10329,453 +10624,6 @@ impl ApiTester {
             .unwrap();
 
         assert_eq!(result.execution_optimistic, Some(true));
-    }
-
-    fn make_signed_inclusion_list(&self, slot: Slot) -> SignedInclusionList {
-        self.make_signed_inclusion_list_with_transaction(slot, 0xaa)
-    }
-
-    /// An inclusion list for `slot` from the first committee member, holding a single
-    /// one-byte transaction.
-    fn make_signed_inclusion_list_with_transaction(
-        &self,
-        slot: Slot,
-        transaction_byte: u8,
-    ) -> SignedInclusionList {
-        let genesis_validators_root = self.chain.genesis_validators_root;
-        let head_state = self.chain.head_beacon_state_cloned();
-        let (committee, dependent_root) = self
-            .chain
-            .inclusion_list_committee(self.chain.head_beacon_block_root(), slot)
-            .unwrap();
-        let validator_index = committee[0];
-        let sk: &SecretKey = &self.validator_keypairs()[validator_index as usize].sk;
-        let inclusion_list = InclusionList {
-            slot,
-            validator_index,
-            dependent_root,
-            transactions: vec![vec![transaction_byte].try_into().unwrap()]
-                .try_into()
-                .unwrap(),
-        };
-
-        self.sign_inclusion_list(
-            inclusion_list,
-            sk,
-            &head_state.fork(),
-            genesis_validators_root,
-        )
-    }
-
-    fn sign_inclusion_list(
-        &self,
-        inclusion_list: InclusionList,
-        sk: &SecretKey,
-        fork: &Fork,
-        genesis_validators_root: Hash256,
-    ) -> SignedInclusionList {
-        let epoch = inclusion_list.slot.epoch(E::slots_per_epoch());
-        let domain = self.chain.spec.get_domain(
-            epoch,
-            Domain::InclusionListCommittee,
-            fork,
-            genesis_validators_root,
-        );
-        let signing_root = inclusion_list.signing_root(domain);
-        let signature = sk.sign(signing_root);
-
-        SignedInclusionList {
-            message: inclusion_list,
-            signature,
-        }
-    }
-
-    pub async fn test_inclusion_list_post_pre_heze_returns_400(mut self) -> Self {
-        let slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(slot);
-
-        let response = self
-            .client
-            .post_validator_inclusion_list(&signed_il, self.chain.spec.fork_name_at_slot::<E>(slot))
-            .await
-            .expect_err("publishing inclusion list pre-Heze should fail");
-
-        assert_eq!(response.status(), Some(StatusCode::BAD_REQUEST));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_ssz_pre_heze_returns_400(mut self) -> Self {
-        let slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(slot);
-
-        let response = self
-            .client
-            .post_validator_inclusion_list_ssz(
-                &signed_il,
-                self.chain.spec.fork_name_at_slot::<E>(slot),
-            )
-            .await
-            .expect_err("publishing inclusion list pre-Heze should fail");
-
-        assert_eq!(response.status(), Some(StatusCode::BAD_REQUEST));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_fork_name_invalid_returns_400(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(slot);
-        let err = self
-            .client
-            .post_validator_inclusion_list(&signed_il, ForkName::Gloas)
-            .await
-            .expect_err("publishing inclusion list should fail");
-
-        assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_ssz_fork_name_invalid_returns_400(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(slot);
-        let err = self
-            .client
-            .post_validator_inclusion_list_ssz(&signed_il, ForkName::Gloas)
-            .await
-            .expect_err("publishing inclusion list should fail");
-
-        assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_while_syncing_returns_503(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let original_slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(original_slot);
-
-        let network_globals = self.ctx.network_globals.as_ref().unwrap();
-        *network_globals.sync_state.write() = SyncState::SyncingFinalized {
-            start_slot: Slot::new(0),
-            target_slot: Slot::new(u64::MAX),
-        };
-
-        let head_slot = self.chain.canonical_head.cached_head().head_slot();
-        let tolerance = self.chain.config.sync_tolerance_epochs * E::slots_per_epoch();
-        self.chain
-            .slot_clock
-            .set_slot(head_slot.as_u64() + tolerance + 1);
-
-        while self.network_rx.network_recv.recv().now_or_never().is_some() {}
-
-        let err = self
-            .client
-            .post_validator_inclusion_list(
-                &signed_il,
-                self.chain.spec.fork_name_at_slot::<E>(original_slot),
-            )
-            .await
-            .expect_err("publishing inclusion list should fail while syncing");
-
-        assert_eq!(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        *network_globals.sync_state.write() = SyncState::Synced;
-        self.chain.slot_clock.set_slot(original_slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_ssz_while_syncing_returns_503(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let original_slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(original_slot);
-
-        let network_globals = self.ctx.network_globals.as_ref().unwrap();
-        *network_globals.sync_state.write() = SyncState::SyncingFinalized {
-            start_slot: Slot::new(0),
-            target_slot: Slot::new(u64::MAX),
-        };
-
-        let head_slot = self.chain.canonical_head.cached_head().head_slot();
-        let tolerance = self.chain.config.sync_tolerance_epochs * E::slots_per_epoch();
-        self.chain
-            .slot_clock
-            .set_slot(head_slot.as_u64() + tolerance + 1);
-
-        while self.network_rx.network_recv.recv().now_or_never().is_some() {}
-
-        let err = self
-            .client
-            .post_validator_inclusion_list_ssz(
-                &signed_il,
-                self.chain.spec.fork_name_at_slot::<E>(original_slot),
-            )
-            .await
-            .expect_err("publishing inclusion list should fail while syncing");
-
-        assert_eq!(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        *network_globals.sync_state.write() = SyncState::Synced;
-        self.chain.slot_clock.set_slot(original_slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_valid(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(slot);
-
-        self.client
-            .post_validator_inclusion_list(&signed_il, self.chain.spec.fork_name_at_slot::<E>(slot))
-            .await
-            .expect("publishing valid inclusion list (json) should be successful");
-
-        assert!(
-            self.network_rx.network_recv.recv().await.is_some(),
-            "valid inclusion list should be sent to network"
-        );
-        let stored = self
-            .chain
-            .inclusion_list_store
-            .read()
-            .get_signed_inclusion_lists(
-                slot,
-                signed_il.message.dependent_root,
-                &[signed_il.message.validator_index],
-            );
-        assert_eq!(
-            stored,
-            vec![signed_il],
-            "published inclusion list should be added to the store"
-        );
-
-        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_known_is_not_republished(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
-        let first = self.make_signed_inclusion_list_with_transaction(slot, 0xaa);
-        let equivocating = self.make_signed_inclusion_list_with_transaction(slot, 0xbb);
-        let third = self.make_signed_inclusion_list_with_transaction(slot, 0xcc);
-
-        for (signed_il, published, expected_stored) in [
-            // The first list from the validator is stored and published
-            (&first, true, vec![first.clone()]),
-            // The same list again is already known, so it is not published again
-            (&first, false, vec![first.clone()]),
-            // A second, different list flags the validator as an equivocator. It is published so
-            // peers learn about it, and the validator's lists are no longer served.
-            (&equivocating, true, vec![]),
-            // A third list is neither stored nor published.
-            (&third, false, vec![]),
-        ] {
-            self.client
-                .post_validator_inclusion_list(signed_il, fork_name)
-                .await
-                .expect("publishing inclusion list should be successful");
-
-            assert_eq!(
-                self.network_rx.network_recv.recv().now_or_never().is_some(),
-                published,
-                "unexpected publish result"
-            );
-            let stored = self
-                .chain
-                .inclusion_list_store
-                .read()
-                .get_signed_inclusion_lists(
-                    slot,
-                    first.message.dependent_root,
-                    &[first.message.validator_index],
-                );
-            assert_eq!(stored, expected_stored);
-        }
-
-        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_ssz_valid(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let signed_il = self.make_signed_inclusion_list(slot);
-
-        self.client
-            .post_validator_inclusion_list_ssz(
-                &signed_il,
-                self.chain.spec.fork_name_at_slot::<E>(slot),
-            )
-            .await
-            .expect("publishing valid inclusion list (ssz) should be successful");
-
-        assert!(
-            self.network_rx.network_recv.recv().await.is_some(),
-            "valid inclusion list (SSZ) should be sent to network"
-        );
-
-        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_invalid_signature_returns_400(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let valid = self.make_signed_inclusion_list(slot);
-        let validator_index = valid.message.validator_index;
-        // Sign the committee member's list with another validator's key
-        let wrong_signer = (validator_index as usize + 1) % self.validator_count();
-        let signed_il = self.sign_inclusion_list(
-            valid.message,
-            &self.validator_keypairs()[wrong_signer].sk,
-            &self.chain.head_beacon_state_cloned().fork(),
-            self.chain.genesis_validators_root,
-        );
-
-        let err = self
-            .client
-            .post_validator_inclusion_list(&signed_il, self.chain.spec.fork_name_at_slot::<E>(slot))
-            .await
-            .expect_err("publishing an inclusion list with an invalid signature should fail");
-
-        assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-        assert!(
-            self.chain
-                .inclusion_list_store
-                .read()
-                .get_signed_inclusion_lists(
-                    slot,
-                    signed_il.message.dependent_root,
-                    &[validator_index]
-                )
-                .is_empty()
-        );
-
-        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_non_committee_member_returns_400(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let (committee, dependent_root) = self
-            .chain
-            .inclusion_list_committee(self.chain.head_beacon_block_root(), slot)
-            .unwrap();
-        let validator_index = (0..self.validator_count() as u64)
-            .find(|index| !committee.contains(index))
-            .expect("some validator should be outside the inclusion list committee");
-        let signed_il = self.sign_inclusion_list(
-            InclusionList {
-                slot,
-                validator_index,
-                dependent_root,
-                transactions: vec![vec![0xaa].try_into().unwrap()].try_into().unwrap(),
-            },
-            &self.validator_keypairs()[validator_index as usize].sk,
-            &self.chain.head_beacon_state_cloned().fork(),
-            self.chain.genesis_validators_root,
-        );
-
-        let err = self
-            .client
-            .post_validator_inclusion_list(&signed_il, self.chain.spec.fork_name_at_slot::<E>(slot))
-            .await
-            .expect_err("publishing an inclusion list from a non-committee member should fail");
-
-        assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-
-        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
-
-        self
-    }
-
-    pub async fn test_inclusion_list_post_empty_transactions_is_not_published(mut self) -> Self {
-        if !self.chain.spec.is_heze_scheduled() {
-            return self;
-        }
-
-        let slot = self.chain.slot().unwrap();
-        let valid = self.make_signed_inclusion_list(slot);
-        let validator_index = valid.message.validator_index;
-        let signed_il = self.sign_inclusion_list(
-            InclusionList {
-                transactions: Default::default(),
-                ..valid.message
-            },
-            &self.validator_keypairs()[validator_index as usize].sk,
-            &self.chain.head_beacon_state_cloned().fork(),
-            self.chain.genesis_validators_root,
-        );
-
-        // Gossip ignores an empty list, so the endpoint accepts it without publishing it
-        self.client
-            .post_validator_inclusion_list(&signed_il, self.chain.spec.fork_name_at_slot::<E>(slot))
-            .await
-            .expect("publishing an empty inclusion list should not fail");
-
-        assert!(self.network_rx.network_recv.recv().now_or_never().is_none());
-        assert!(
-            self.chain
-                .inclusion_list_store
-                .read()
-                .get_signed_inclusion_lists(
-                    slot,
-                    signed_il.message.dependent_root,
-                    &[validator_index]
-                )
-                .is_empty()
-        );
-
-        self.chain.slot_clock.set_slot(slot.as_u64() + 1);
-
-        self
     }
 
     async fn test_get_beacon_rewards_blocks_at_head(
@@ -11058,6 +10906,18 @@ async fn get_events_altair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_lighthouse_attestation_weight() {
+    let config = ApiTesterConfig {
+        spec: ForkName::Electra.make_genesis_spec(E::default_spec()),
+        ..<_>::default()
+    };
+    ApiTester::new_from_config(config)
+        .await
+        .test_get_lighthouse_attestation_weight()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_electra() {
     let mut config = ApiTesterConfig::default();
     config.spec.altair_fork_epoch = Some(Epoch::new(0));
@@ -11073,7 +10933,7 @@ async fn get_events_electra() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_from_genesis() {
-    ApiTester::new_from_genesis()
+    ApiTester::new_from_genesis(test_spec::<E>())
         .await
         .test_get_events_from_genesis()
         .await;
@@ -11104,6 +10964,7 @@ async fn get_head_v2_events_pre_gloas() {
     config.spec.deneb_fork_epoch = Some(Epoch::new(0));
     config.spec.electra_fork_epoch = Some(Epoch::new(0));
     config.spec.fulu_fork_epoch = Some(Epoch::new(0));
+    config.spec.gloas_fork_epoch = None;
     ApiTester::new_from_config(config)
         .await
         .test_get_head_v2_events_pre_gloas()
@@ -11401,6 +11262,29 @@ async fn beacon_pools_post_attester_slashings_invalid_v1() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gloas_api_refuses_attester_slashing_without_broadcast() {
+    let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    spec.attester_slashings_disabled_epoch = Epoch::new(0);
+    let mut tester = ApiTester::new_from_genesis(spec).await;
+    let slashing = tester.harness.make_attester_slashing(vec![0]);
+    let error = tester
+        .client
+        .post_beacon_pool_attester_slashings_v2(&slashing, ForkName::Gloas)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("AttesterSlashingsDisabled"));
+    assert_eq!(tester.chain.op_pool.num_attester_slashings(), 0);
+    assert!(
+        tester
+            .network_rx
+            .network_recv
+            .recv()
+            .now_or_never()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn beacon_pools_post_attester_slashings_valid_v2() {
     let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
     spec.gloas_fork_epoch = Some(Epoch::new(6));
@@ -11471,13 +11355,15 @@ async fn config_get() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn debug_get() {
-    ApiTester::new()
+    ApiTester::new_with_hard_forks()
         .await
         .test_get_debug_beacon_states()
         .await
         .test_get_debug_beacon_heads()
         .await
-        .test_get_debug_fork_choice()
+        .test_get_debug_fork_choice_v1()
+        .await
+        .test_get_debug_fork_choice_v2()
         .await;
 }
 
@@ -12720,6 +12606,17 @@ async fn post_validator_proposer_preferences() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_validator_proposer_preferences_registers_proposer() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_post_validator_proposer_preferences_registers_proposer()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_beacon_proposer_preferences() {
     if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
         return;
@@ -12777,48 +12674,5 @@ async fn post_beacon_execution_payload_bids() {
         .test_post_beacon_execution_payload_bids_json()
         .await
         .test_post_beacon_execution_payload_bids_ssz()
-        .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inclusion_list_publish_pre_heze() {
-    if fork_name_from_env().is_some_and(|f| f.heze_enabled()) {
-        return;
-    }
-    ApiTester::new_with_hard_forks()
-        .await
-        .test_inclusion_list_post_pre_heze_returns_400()
-        .await
-        .test_inclusion_list_post_ssz_pre_heze_returns_400()
-        .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inclusion_list_api() {
-    if !fork_name_from_env().is_some_and(|f| f.heze_enabled()) {
-        return;
-    }
-
-    ApiTester::new_with_hard_forks()
-        .await
-        .test_inclusion_list_post_fork_name_invalid_returns_400()
-        .await
-        .test_inclusion_list_post_ssz_fork_name_invalid_returns_400()
-        .await
-        .test_inclusion_list_post_while_syncing_returns_503()
-        .await
-        .test_inclusion_list_post_ssz_while_syncing_returns_503()
-        .await
-        .test_inclusion_list_post_valid()
-        .await
-        .test_inclusion_list_post_ssz_valid()
-        .await
-        .test_inclusion_list_post_invalid_signature_returns_400()
-        .await
-        .test_inclusion_list_post_non_committee_member_returns_400()
-        .await
-        .test_inclusion_list_post_empty_transactions_is_not_published()
-        .await
-        .test_inclusion_list_post_known_is_not_republished()
         .await;
 }
