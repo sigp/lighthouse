@@ -8,6 +8,9 @@ beacon chain and publishing messages to the network.
 Usage: lighthouse beacon_node [OPTIONS]
 
 Options:
+      --attester-slashings-disabled-epoch <EPOCH>
+          Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config.
+          Attester slashings are disabled from this epoch (EIP-8560).
       --auto-compact-db <auto-compact-db>
           Enable or disable automatic compaction of the database on
           finalization. [default: true]
@@ -34,7 +37,7 @@ Options:
           X-Timeout-Ms header. Every bid request ends by the bid deadline, 1667
           basis points of the slot (2000 ms of a 12 s slot), so a request that
           starts late waits less. The value cannot exceed the bid deadline.
-          [default: 1000]
+          [default: 500]
       --builder-disable-ssz
           Disables sending requests using SSZ over the builder API. pre-Gloas,
           this applies to the --builder URL. post-Gloas, this applies to the

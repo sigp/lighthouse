@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use types::{
     Address, BlobsList, Epoch, EthSpec, ExecPayload, ExecutionBlockHash, ForkName, Hash256,
-    ProposerPreparationData, Slot, Spec,
+    KzgProofs, ProposerPreparationData, Slot, Spec,
 };
 
 type E = Spec;
@@ -1434,7 +1434,10 @@ async fn http_published_gloas_block_fetches_columns(
             .write()
             .insert(PendingEnvelopeData {
                 envelope: Arc::new(envelope.message),
-                blobs: Some(Arc::new(BlobsList::<E>::default())),
+                blobs_and_proofs: Some((
+                    Arc::new(BlobsList::<E>::default()),
+                    KzgProofs::<E>::default(),
+                )),
             });
     }
 

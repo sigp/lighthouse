@@ -2299,6 +2299,40 @@ async fn requeue_unknown_block_gossip_payload_attestation_without_import() {
     );
 }
 
+/// A payload-present PTC vote for a block whose envelope we have not seen triggers an envelope
+/// lookup.
+#[tokio::test]
+async fn payload_present_ptc_vote_triggers_envelope_lookup() {
+    if test_spec::<E>().gloas_fork_epoch.is_none() {
+        return;
+    }
+
+    let mut rig = TestRig::new(SMALL_CHAIN).await;
+    let block_root = rig.next_block.canonical_root();
+
+    rig.enqueue_gossip_block();
+    rig.assert_event_journal_contains_ordered(&[WorkType::GossipBlock])
+        .await;
+    rig.wait_for_head_root(block_root).await;
+    assert!(!rig.chain.envelope_is_known_to_fork_choice(&block_root));
+    while rig.sync_rx.try_recv().is_ok() {}
+
+    let message = rig.make_next_block_payload_attestation();
+    assert!(message.data.payload_present);
+    rig.enqueue_payload_attestation(message);
+    rig.assert_event_journal_contains_ordered(&[WorkType::GossipPayloadAttestation])
+        .await;
+
+    let mut requested = false;
+    while let Ok(message) = rig.sync_rx.try_recv() {
+        if let crate::sync::SyncMessage::UnknownPayloadEnvelopeFromAttestation(_, root) = message {
+            assert_eq!(root, block_root);
+            requested = true;
+        }
+    }
+    assert!(requested, "PTC vote should trigger an envelope lookup");
+}
+
 /// Ensure that a payload envelope arriving before its slot (e.g. due to clock drift) is re-queued
 /// and re-processed once the slot arrives.
 #[tokio::test]
@@ -2858,8 +2892,13 @@ async fn import_misc_gossip_ops() {
 
     assert_eq!(
         rig.chain.op_pool.num_attester_slashings(),
-        initial_attester_slashings + 1,
-        "op pool should have one more attester slashing"
+        initial_attester_slashings
+            + usize::from(
+                !rig.chain
+                    .config
+                    .attester_slashings_disabled(rig.chain.epoch().unwrap(), &rig.chain.spec)
+            ),
+        "only eligible attester slashings should enter the pool"
     );
 
     /*

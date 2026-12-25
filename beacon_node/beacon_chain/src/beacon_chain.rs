@@ -3,6 +3,7 @@ use crate::attestation_verification::{
     VerifiedUnaggregatedAttestation, batch_verify_aggregated_attestations,
     batch_verify_unaggregated_attestations,
 };
+use crate::attestation_weight;
 use crate::beacon_block_streamer::{BeaconBlockStreamer, CheckCaches};
 use crate::beacon_proposer_cache::{BeaconProposerCache, EpochBlockProposers};
 use crate::block_times_cache::BlockTimesCache;
@@ -97,6 +98,7 @@ use crate::{
 use bls::{PublicKey, PublicKeyBytes, Signature};
 use builder_client::{BidRequestContext, BidStreams, Builders};
 use eth2::beacon_response::ForkVersionedResponse;
+use eth2::lighthouse::AttestationWeights;
 use eth2::types::{
     EventKind, PtcDuty, SseBlobSidecar, SseBlock, SseDataColumnSidecar,
     SseExtendedPayloadAttributes, SseHead, SseHeadV2,
@@ -2391,6 +2393,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         })
     }
 
+    /// The attestation weight per block for the current and next slot, served by
+    /// `GET lighthouse/attestation_weight`.
+    pub fn attestation_weights(&self) -> Option<AttestationWeights> {
+        let current_slot = self.slot().ok()?;
+        // Computed under the read lock, and only when the route is called. One pass over a
+        // mainnet-sized queue (522k attesting indices, 2.2M validators) took 1.7-3.2 ms, which is
+        // how long a call can hold up fork choice writes.
+        let fork_choice = self.canonical_head.fork_choice_read_lock();
+        let store = fork_choice.fc_store();
+        Some(attestation_weight::attestation_weights::<T::EthSpec>(
+            fork_choice.queued_attestations(),
+            current_slot,
+            store.justified_balances(),
+            store.equivocating_indices(),
+            &self.spec,
+        ))
+    }
+
     /// Applies a verified payload attestation to fork choice.
     ///
     /// If the attestation makes `should_build_on_full` false for the head of the current slot,
@@ -3000,6 +3020,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         attester_slashing: AttesterSlashing<T::EthSpec>,
     ) -> Result<ObservationOutcome<AttesterSlashing<T::EthSpec>, T::EthSpec>, Error> {
+        // EIP-8560: the gossip check uses the wall clock with the gossip clock disparity.
+        let wall_clock_epoch = self
+            .slot_clock
+            .now_with_future_tolerance(self.spec.maximum_gossip_clock_disparity())
+            .ok_or(Error::UnableToReadSlot)?
+            .epoch(T::EthSpec::slots_per_epoch());
+        if self
+            .config
+            .attester_slashings_disabled(wall_clock_epoch, &self.spec)
+        {
+            return Err(Error::AttesterSlashingsDisabled);
+        }
         let wall_clock_state = self.wall_clock_state()?;
 
         Ok(self.observed_attester_slashings.lock().verify_and_observe(
@@ -3017,10 +3049,21 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         attester_slashing: SigVerifiedOp<AttesterSlashing<T::EthSpec>, T::EthSpec>,
     ) {
-        // Add to fork choice.
-        self.canonical_head
-            .fork_choice_write_lock()
-            .on_attester_slashing(attester_slashing.as_inner().to_ref());
+        {
+            // The slasher also calls this directly, and the store can tick after gossip validation.
+            let mut fork_choice = self.canonical_head.fork_choice_write_lock();
+            let store_epoch = fork_choice
+                .fc_store()
+                .get_current_slot()
+                .epoch(T::EthSpec::slots_per_epoch());
+            if self
+                .config
+                .attester_slashings_disabled(store_epoch, &self.spec)
+            {
+                return;
+            }
+            fork_choice.on_attester_slashing(attester_slashing.as_inner().to_ref());
+        }
 
         if let Some(event_handler) = self.event_handler.as_ref()
             && event_handler.has_attester_slashing_subscribers()
@@ -3243,20 +3286,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         filtered_chain_segment.push((block_root, block));
                     }
                 }
-                // The block has a known parent that does not descend from the finalized block.
-                // There is no need to process this block or any children.
-                Err(BlockError::NotFinalizedDescendant { block_parent_root }) => {
+                // Fail the batch for invalid blocks and local errors. Treating these as irrelevant
+                // would report a successful sync after silently truncating the segment.
+                Err(
+                    error @ (BlockError::NotFinalizedDescendant { .. }
+                    | BlockError::AttesterSlashingsDisabled
+                    | BlockError::BeaconChainError(_)),
+                ) => {
                     return Err(Box::new(ChainSegmentResult::Failed {
                         imported_blocks,
-                        error: BlockError::NotFinalizedDescendant { block_parent_root },
-                    }));
-                }
-                // If there was an error whilst determining if the block was invalid, return that
-                // error.
-                Err(BlockError::BeaconChainError(e)) => {
-                    return Err(Box::new(ChainSegmentResult::Failed {
-                        imported_blocks,
-                        error: BlockError::BeaconChainError(e),
+                        error,
                     }));
                 }
                 // If the block was decided to be irrelevant for any other reason, don't include
@@ -6010,7 +6049,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let slashings_and_exits_span = debug_span!("get_slashings_and_exits").entered();
         let (mut proposer_slashings, mut attester_slashings, mut voluntary_exits) =
-            self.op_pool.get_slashings_and_exits(&state, &self.spec);
+            self.op_pool.select_slashings_and_exits(
+                &state,
+                &self.spec,
+                !self
+                    .config
+                    .attester_slashings_disabled(state.current_epoch(), &self.spec),
+            );
         drop(slashings_and_exits_span);
 
         let eth1_data = state.eth1_data().clone();
@@ -7017,23 +7062,39 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None
             };
 
-            let target_gas_limit = if prepare_slot_fork.gloas_enabled() {
-                let preferred_gas_limit = self
+            let proposer_preferences = if prepare_slot_fork.gloas_enabled() {
+                let preferences = self
                     .gossip_verified_proposer_preferences_cache
-                    .get_preferences(&prepare_slot, proposer_shuffling_decision_root)
-                    .map(|preferences| preferences.message.target_gas_limit);
-                if preferred_gas_limit.is_none() {
+                    .get_preferences(&prepare_slot, proposer_shuffling_decision_root);
+                if preferences.is_none() {
                     debug!(
                         %proposer,
-                        "No proposer preferences, using the default gas limit"
+                        "No proposer preferences, using preparation data and the default gas limit"
                     );
                 }
-                Some(preferred_gas_limit.unwrap_or_else(|| {
-                    self.spec
-                        .default_gas_limit(prepare_slot.epoch(T::EthSpec::slots_per_epoch()))
-                }))
+                preferences
             } else {
                 None
+            };
+
+            let target_gas_limit = if prepare_slot_fork.gloas_enabled() {
+                Some(
+                    proposer_preferences
+                        .as_ref()
+                        .map(|preferences| preferences.message.target_gas_limit)
+                        .unwrap_or_else(|| {
+                            self.spec.default_gas_limit(
+                                prepare_slot.epoch(T::EthSpec::slots_per_epoch()),
+                            )
+                        }),
+                )
+            } else {
+                None
+            };
+
+            let fee_recipient = match proposer_preferences {
+                Some(preferences) => preferences.message.fee_recipient,
+                None => execution_layer.get_suggested_fee_recipient(proposer).await,
             };
 
             let payload_attributes = PayloadAttributes::new(
@@ -7042,7 +7103,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .ok_or(Error::InvalidSlot(prepare_slot))?
                     .as_secs(),
                 pre_payload_attributes.prev_randao,
-                execution_layer.get_suggested_fee_recipient(proposer).await,
+                fee_recipient,
                 withdrawals.map(Into::into),
                 parent_beacon_block_root,
                 slot_number,
