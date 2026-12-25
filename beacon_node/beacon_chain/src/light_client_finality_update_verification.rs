@@ -88,16 +88,14 @@ impl<T: BeaconChainTypes> VerifiedLightClientFinalityUpdate<T> {
             .light_client_server_cache
             .get_latest_broadcasted_finality_update()
         {
-            // Ignore the incoming finality update if we've already broadcasted it
-            if latest_broadcasted_finality_update == rcv_finality_update {
-                return Err(Error::Ignore);
-            }
-
-            // Ignore the incoming finality update if the latest broadcasted attested header slot
-            // is greater than the incoming attested header slot.
-            if latest_broadcasted_finality_update.get_attested_header_slot()
-                > rcv_finality_update.get_attested_header_slot()
-            {
+            // [IGNORE] The `finalized_header.beacon.slot` is greater than that of all
+            // previously forwarded `finality_update`s, or it matches the highest previously
+            // forwarded slot and has supermajority (> 2/3) sync committee participation while
+            // the previously forwarded `finality_update` for that slot did not.
+            if !crate::light_client_server_cache::LightClientServerCache::<T>::should_forward_finality_update(
+                &latest_broadcasted_finality_update,
+                &rcv_finality_update,
+            ) {
                 return Err(Error::Ignore);
             }
         }
@@ -156,9 +154,12 @@ impl<T: BeaconChainTypes> VerifiedLightClientFinalityUpdate<T> {
             });
         }
 
-        chain
+        if !chain
             .light_client_server_cache
-            .set_latest_broadcasted_finality_update(rcv_finality_update.clone());
+            .try_record_broadcasted_finality_update(&rcv_finality_update)
+        {
+            return Err(Error::Ignore);
+        }
 
         Ok(Self {
             light_client_finality_update: rcv_finality_update,

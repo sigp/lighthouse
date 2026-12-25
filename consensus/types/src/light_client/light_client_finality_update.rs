@@ -220,6 +220,13 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
         })
     }
 
+    pub fn get_finalized_header_slot<'a>(&'a self) -> Slot {
+        map_light_client_finality_update_ref!(&'a _, self.to_ref(), |inner, cons| {
+            cons(inner);
+            inner.finalized_header.beacon.slot
+        })
+    }
+
     pub fn get_finalized_header_root<'a>(&'a self) -> Hash256 {
         map_light_client_finality_update_ref!(&'a _, self.to_ref(), |inner, cons| {
             cons(inner);
@@ -366,5 +373,34 @@ mod tests {
     mod gloas {
         use crate::{LightClientFinalityUpdateGloas, Spec};
         ssz_tests!(LightClientFinalityUpdateGloas<Spec>);
+    }
+
+    #[test]
+    fn get_finalized_header_slot_matches_inner() {
+        use crate::{
+            BeaconBlockHeader, Hash256, LightClientFinalityUpdate, LightClientFinalityUpdateAltair,
+            LightClientHeaderAltair, MinimalEthSpec, Slot, SyncAggregate,
+        };
+        use ssz_types::FixedVector;
+        use std::marker::PhantomData;
+
+        let make_header = |slot: u64| LightClientHeaderAltair {
+            beacon: BeaconBlockHeader {
+                slot: Slot::new(slot),
+                proposer_index: 0,
+                parent_root: Hash256::ZERO,
+                state_root: Hash256::ZERO,
+                body_root: Hash256::ZERO,
+            },
+            _phantom_data: PhantomData,
+        };
+        let update = LightClientFinalityUpdate::Altair(LightClientFinalityUpdateAltair {
+            attested_header: make_header(45),
+            finalized_header: make_header(42),
+            finality_branch: FixedVector::default(),
+            sync_aggregate: SyncAggregate::<MinimalEthSpec>::empty(),
+            signature_slot: Slot::new(46),
+        });
+        assert_eq!(update.get_finalized_header_slot(), Slot::new(42));
     }
 }
