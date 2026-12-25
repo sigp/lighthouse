@@ -293,7 +293,7 @@ pub struct ChainSpec {
     /*
      * EIP-8560
      */
-    /// The first epoch at which attester slashings are disabled. `u64::MAX` means never.
+    /// The first epoch at which attester slashings are disabled, until Izar. `u64::MAX` means never.
     pub attester_slashings_disabled_epoch: Epoch,
 
     /*
