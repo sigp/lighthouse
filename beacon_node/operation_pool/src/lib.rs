@@ -1271,7 +1271,6 @@ mod release_tests {
                 .into_iter()
                 .skip(step_size)
                 .collect::<Vec<_>>()
-                .as_slice()
                 .chunks_exact(step_size * 2)
                 .map(|chunk| {
                     let agg = chunk
