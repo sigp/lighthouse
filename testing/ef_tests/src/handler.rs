@@ -51,8 +51,7 @@ pub trait Handler {
 
     fn run(&self) {
         for fork_name in ForkName::list_all() {
-            // TODO(heze): remove this skip once Heze spec test vectors are published in
-            // consensus-spec-tests. Izar has no spec test vectors yet either.
+            // TODO(heze): remove this skip once the Heze and Izar features are implemented.
             if fork_name == ForkName::Heze || fork_name == ForkName::Izar {
                 continue;
             }
