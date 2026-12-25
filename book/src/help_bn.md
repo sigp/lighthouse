@@ -27,7 +27,10 @@ Options:
           One or more comma-delimited base64-encoded ENR's to bootstrap the p2p
           network. Multiaddr is also supported.
       --builder <builder>
-          The URL of a service compatible with the MEV-boost API.
+          The URL of a service compatible with the MEV-boost API. Has no effect
+          post Gloas. See
+          https://lighthouse-book.sigmaprime.io/gloas_builder_config.html for
+          more info.
       --builder-bid-timeout <MILLISECONDS>
           After the Gloas fork, the longest wait (in milliseconds) for a bid
           request to a builder. It is also sent to the builder in the
@@ -51,7 +54,8 @@ Options:
           construction. Setting this value to anything less than 2 will cause
           the node to NEVER query connected builders. Setting it to 2 will cause
           this condition to be hit if there are skips slots at the start of an
-          epoch, right before this node is set to propose. [default: 3]
+          epoch, right before this node is set to propose. Has no effect post
+          Gloas. [default: 3]
       --builder-fallback-skips <builder-fallback-skips>
           If this node is proposing a block and has seen this number of skip
           slots on the canonical chain in a row, it will NOT query any connected
@@ -73,7 +77,7 @@ Options:
           [default: 8]
       --builder-header-timeout <MILLISECONDS>
           Defines a timeout value (in milliseconds) to use when fetching a block
-          header from the builder API. [default: 1000]
+          header from the builder API. Has no effect post Gloas. [default: 1000]
       --builder-user-agent <STRING>
           The HTTP user agent to send alongside requests to the builders.
           pre-Gloas, requests go to the --builder URL. post-Gloas, requests go
