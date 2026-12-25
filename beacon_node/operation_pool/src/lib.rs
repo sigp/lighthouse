@@ -48,6 +48,12 @@ use types::{
 
 type SyncContributions<E> = RwLock<HashMap<SyncAggregateId, Vec<SyncCommitteeContribution<E>>>>;
 
+pub type SlashingsAndExits<E> = (
+    Vec<ProposerSlashing>,
+    Vec<AttesterSlashing<E>>,
+    Vec<SignedVoluntaryExit>,
+);
+
 #[derive(Default, Debug)]
 pub struct OperationPool<E: EthSpec + Default> {
     /// Map from attestation ID (see below) to vectors of attestations.
@@ -490,11 +496,17 @@ impl<E: EthSpec> OperationPool<E> {
         &self,
         state: &BeaconState<E>,
         spec: &ChainSpec,
-    ) -> (
-        Vec<ProposerSlashing>,
-        Vec<AttesterSlashing<E>>,
-        Vec<SignedVoluntaryExit>,
-    ) {
+    ) -> SlashingsAndExits<E> {
+        self.select_slashings_and_exits(state, spec, true)
+    }
+
+    /// Select exits against the validators that the block's included slashings will affect.
+    pub fn select_slashings_and_exits(
+        &self,
+        state: &BeaconState<E>,
+        spec: &ChainSpec,
+        include_attester_slashings: bool,
+    ) -> SlashingsAndExits<E> {
         let proposer_slashings = filter_limit_operations(
             self.proposer_slashings.read().values(),
             |slashing| {
@@ -515,7 +527,11 @@ impl<E: EthSpec> OperationPool<E> {
             .map(|s| s.proposer_index())
             .collect();
 
-        let attester_slashings = self.get_attester_slashings(state, &mut to_be_slashed);
+        let attester_slashings = if include_attester_slashings {
+            self.get_attester_slashings(state, &mut to_be_slashed)
+        } else {
+            vec![]
+        };
 
         let voluntary_exits = self.get_voluntary_exits(
             state,
