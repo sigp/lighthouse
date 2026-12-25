@@ -109,6 +109,7 @@ fn cache_reloads_the_key() {
     let mut tampered = bytes.clone();
     tampered[8] ^= 1;
     for (seed, public_key, bytes) in [
+        (SEED, public_key, &bytes[..7]),
         (SEED, public_key, &bytes[..bytes.len() - 1]),
         (SEED, public_key, &tampered),
         (SEED, XmssPublicKey::empty(), &bytes),
@@ -119,21 +120,13 @@ fn cache_reloads_the_key() {
 }
 
 #[test]
-fn secret_key_from_seed_bytes() {
-    assert_eq!(
-        XmssSecretKey::from_seed_bytes_pruned(&SEED[1..], 0).unwrap_err(),
-        Error::InvalidByteLength {
-            len: 31,
-            expected: 32
-        }
-    );
-    let secret_key = XmssSecretKey::from_seed_bytes_pruned(&SEED, 0).unwrap();
-    assert!(!format!("{secret_key:?}").contains(&hex::encode(SEED)));
-}
-
-#[test]
 fn ssz_and_tree_hash() {
     let raw: Vec<u8> = (0..2264).map(|i| i as u8).collect();
+    assert!(<XmssPublicKey as Encode>::is_ssz_fixed_len());
+    assert!(<XmssSignature as Encode>::is_ssz_fixed_len());
+    assert_eq!(<XmssPublicKey as Encode>::ssz_fixed_len(), 40);
+    assert_eq!(<XmssSignature as Encode>::ssz_fixed_len(), 2264);
+    assert!(XmssPublicKey::from_bytes(&raw[..39]).is_err());
 
     let public_key = XmssPublicKey::from_ssz_bytes(&raw[..40]).unwrap();
     assert_eq!(public_key.as_ssz_bytes(), raw[..40]);
@@ -163,11 +156,11 @@ fn serde_uses_prefixed_hex() {
     );
 
     // No prefix, bad hex, wrong length.
-    for hex in [
+    for invalid in [
         "ab".repeat(40),
         format!("0x{}", "zz".repeat(40)),
         "0xab".to_string(),
     ] {
-        assert!(hex.parse::<XmssPublicKey>().is_err());
+        assert!(invalid.parse::<XmssPublicKey>().is_err());
     }
 }

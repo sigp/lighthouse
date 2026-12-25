@@ -16,7 +16,6 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 use tree_hash::{Hash256, PackedEncoding, TreeHash, TreeHashType};
-use zeroize::Zeroizing;
 
 /// Length of a serialized public key (public parameter followed by Merkle root).
 pub const XMSS_PUBLIC_KEY_BYTES_LEN: usize = lean_xmss::PUB_KEY_SIZE;
@@ -194,12 +193,6 @@ impl XmssSecretKey {
         LeanXmssExpandedSecretKey::pruned(seed, log2_leaves)
             .map(Self)
             .ok_or(Error::TooManyLeaves(log2_leaves))
-    }
-
-    /// As [`Self::from_seed_pruned`], from a slice.
-    pub fn from_seed_bytes_pruned(seed: &[u8], log2_leaves: u32) -> Result<Self, Error> {
-        let seed = Zeroizing::new(fixed_bytes::<XMSS_SECRET_KEY_BYTES_LEN>(seed)?);
-        Self::from_seed_pruned(&seed, log2_leaves)
     }
 
     /// Reloads a key from its seed and public tree cache. Returns `None` on mismatch.
