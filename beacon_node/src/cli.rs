@@ -1439,10 +1439,9 @@ pub fn cli_app() -> Command {
         .arg(
             Arg::new("paranoid-block-proposal")
                 .long("paranoid-block-proposal")
-                .help("Paranoid enough to be reading the source? Nice. This flag reverts some \
-                       block proposal optimisations and forces the node to check every attestation \
-                       it includes super thoroughly. This may be useful in an emergency, but not \
-                       otherwise.")
+                .help("Paranoid enough to be reading the source? Nice. This flag forces the node \
+                       to re-check the signature of every operation it includes in a block \
+                       proposal. This may be useful in an emergency, but not otherwise.")
                 .hide(true)
                 .action(ArgAction::SetTrue)
                 .help_heading(FLAG_HEADER)
@@ -1541,7 +1540,7 @@ pub fn cli_app() -> Command {
                        to a builder. It is also sent to the builder in the X-Timeout-Ms header. \
                        Every bid request ends by the bid deadline, 1667 basis points of the slot \
                        (2000 ms of a 12 s slot), so a request that starts late waits less. The \
-                       value cannot exceed the bid deadline. [default: 1000]")
+                       value cannot exceed the bid deadline. [default: 500]")
                 .value_parser(|timeout: &str| match timeout.parse::<u64>() {
                     Ok(0) => Err("builder-bid-timeout must be greater than 0"),
                     Ok(_) => Ok(timeout.to_string()),

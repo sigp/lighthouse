@@ -4,7 +4,7 @@ use beacon_chain::payload_envelope_verification::{EnvelopeError, EnvelopeSource}
 use beacon_chain::test_utils::{
     BeaconChainHarness, fork_name_from_env, generate_data_column_sidecars_from_block, test_spec,
 };
-use bls::PublicKeyBytes;
+use bls::{PublicKeyBytes, Signature};
 use eth2::types::EventKind;
 use proto_array::ExecutionStatus;
 use std::sync::Arc;
@@ -250,6 +250,101 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
             .get_gas_limit(block_hash),
         None
     );
+}
+
+/// A gossip envelope for an unknown block is only queued if it is for the current slot and its
+/// signature verifies against the head state.
+#[tokio::test]
+async fn gossip_checks_envelope_for_unknown_block() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    let harness = gloas_harness();
+    harness.extend_to_slot(Slot::new(1)).await;
+
+    let state = harness.get_current_state();
+    let target_slot = Slot::new(2);
+    harness.advance_slot();
+    let (_block_contents, opt_envelope, _) =
+        harness.make_block_with_envelope(state, target_slot).await;
+    let signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
+
+    let verify = |envelope| {
+        harness
+            .chain
+            .verify_envelope_for_gossip(Arc::new(envelope), EnvelopeSource::Gossip)
+    };
+
+    assert!(matches!(
+        verify(signed_envelope.clone()).await,
+        Err(EnvelopeError::BlockRootUnknown { .. })
+    ));
+
+    let mut bad_signature = signed_envelope.clone();
+    bad_signature.signature = Signature::empty();
+    assert!(matches!(
+        verify(bad_signature).await,
+        Err(EnvelopeError::UnknownBlockEnvelopeRejected {
+            reason: "invalid signature against head state",
+            ..
+        })
+    ));
+
+    harness.advance_slot();
+    harness.advance_slot();
+    assert!(matches!(
+        verify(signed_envelope).await,
+        Err(EnvelopeError::UnknownBlockEnvelopeRejected {
+            reason: "not current slot",
+            ..
+        })
+    ));
+}
+
+/// Envelopes with a bad block hash are rejected from every source.
+#[tokio::test]
+async fn rpc_and_http_reject_payload_block_hash_mismatch() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    for source in [EnvelopeSource::Rpc, EnvelopeSource::Http] {
+        let harness = gloas_harness();
+        harness.extend_to_slot(Slot::new(1)).await;
+
+        let state = harness.get_current_state();
+        let target_slot = Slot::new(2);
+        harness.advance_slot();
+        let (block_contents, opt_envelope, _new_state) =
+            harness.make_block_with_envelope(state, target_slot).await;
+
+        let block_root = block_contents.0.canonical_root();
+        harness
+            .process_block(target_slot, block_root, block_contents)
+            .await
+            .expect("block should be processed");
+
+        let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
+        let block_hash = signed_envelope.message.payload.block_hash;
+        signed_envelope.message.payload.extra_data = vec![0xff].try_into().unwrap();
+
+        let result = harness
+            .chain
+            .verify_envelope_for_gossip(Arc::new(signed_envelope), source)
+            .await;
+        assert!(
+            matches!(result, Err(EnvelopeError::InvalidPayloadHash(_))),
+            "{source:?}: {result:?}"
+        );
+        assert_eq!(
+            harness
+                .chain
+                .observed_execution_payloads
+                .get_gas_limit(block_hash),
+            None
+        );
+    }
 }
 
 #[tokio::test]
@@ -581,6 +676,76 @@ async fn gossip_seen_envelope_can_be_reverified_via_non_gossip() {
         gossip_receiver.try_recv().is_err(),
         "an envelope re-verified over HTTP must not re-emit execution_payload_gossip"
     );
+}
+
+#[tokio::test]
+async fn gossip_ignores_envelope_for_received_payload_missing_from_seen_cache() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    let harness = gloas_harness();
+    harness.extend_to_slot(Slot::new(1)).await;
+
+    let state = harness.get_current_state();
+    let target_slot = Slot::new(2);
+    harness.advance_slot();
+    let (block_contents, opt_envelope, _) =
+        harness.make_block_with_envelope(state, target_slot).await;
+    let block_root = block_contents.0.canonical_root();
+    let block = block_contents.0.clone();
+    harness
+        .process_block(target_slot, block_root, block_contents)
+        .await
+        .expect("block should be processed");
+    harness.process_gossip_columns(&block, None).await;
+
+    let envelope = Arc::new(opt_envelope.expect("Gloas block should produce an envelope"));
+    let gossip_verified = harness
+        .chain
+        .verify_envelope_for_gossip(envelope.clone(), EnvelopeSource::Gossip)
+        .await
+        .expect("envelope gossip verification should succeed");
+    harness
+        .chain
+        .process_execution_payload_envelope(
+            block_root,
+            gossip_verified,
+            NotifyExecutionLayer::Yes,
+            BlockImportSource::Gossip,
+            #[allow(clippy::result_large_err)]
+            || Ok(()),
+        )
+        .await
+        .expect("envelope import should succeed");
+
+    assert!(
+        harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .is_payload_received(&block_root)
+    );
+
+    harness
+        .chain
+        .observed_payload_envelopes
+        .prune(Slot::new(u64::MAX));
+
+    let result = harness
+        .chain
+        .verify_envelope_for_gossip(envelope.clone(), EnvelopeSource::Gossip)
+        .await;
+    assert!(matches!(
+        result,
+        Err(EnvelopeError::EnvelopeAlreadySeen { .. })
+    ));
+
+    harness
+        .chain
+        .verify_envelope_for_gossip(envelope, EnvelopeSource::Rpc)
+        .await
+        .expect("RPC must still verify an envelope for a received payload");
 }
 
 /// Helper: build a Gloas harness with a mock execution layer.
