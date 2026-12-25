@@ -110,6 +110,18 @@ fn finalized<T: BeaconChainTypes>(chain: &BeaconChain<T>) -> Hash256 {
         .root
 }
 
+fn last_fcr_update_slot<T: BeaconChainTypes>(chain: &BeaconChain<T>) -> Option<Option<Slot>> {
+    Some(
+        chain
+            .canonical_head
+            .fast_confirmation
+            .as_ref()?
+            .lock()
+            .fcr
+            .last_update_slot(),
+    )
+}
+
 struct Produced {
     slot: Slot,
     root: Hash256,
@@ -129,6 +141,8 @@ struct Rig {
     /// Highest confirmed slot the node has reached.
     high_water: Slot,
     log: Vec<String>,
+    /// Off during a live stall: FCR can still unconfirm while the head is within the skip window.
+    check_invariants: bool,
 }
 
 impl Rig {
@@ -146,6 +160,7 @@ impl Rig {
             stopped: None,
             high_water: Slot::new(0),
             log: vec![],
+            check_invariants: true,
         }
     }
 
@@ -160,6 +175,17 @@ impl Rig {
     /// One slot: tick both nodes, then (unless stalled) the harness proposes, the node imports,
     /// `attesters` attest, both recompute the head.
     async fn step(&mut self, attesters: &[usize], propose: bool) {
+        self.step_inner(attesters, propose, true).await;
+    }
+
+    /// Like `step`, but the node does not import the block or process attestations.
+    async fn stall_slots(&mut self, slots: u64, attesters: &[usize]) {
+        for _ in 0..slots {
+            self.step_inner(attesters, true, false).await;
+        }
+    }
+
+    async fn step_inner(&mut self, attesters: &[usize], propose: bool, import_on_node: bool) {
         self.harness.advance_slot();
         let slot = self.slot();
         self.recompute("tick").await;
@@ -189,7 +215,7 @@ impl Rig {
             envelope,
             post_state: post_state.clone(),
         };
-        if let Some(node) = &self.node {
+        if import_on_node && let Some(node) = &self.node {
             Self::import(node, &produced).await;
         }
         self.blocks.push(produced);
@@ -203,7 +229,7 @@ impl Rig {
                 block_hash,
                 slot,
             );
-            if let Some(node) = &self.node {
+            if import_on_node && let Some(node) = &self.node {
                 node.process_attestations(attestations.clone(), &post_state);
             }
             self.harness.process_attestations(attestations, &post_state);
@@ -268,6 +294,11 @@ impl Rig {
             assert_eq!(now, root, "same slot, same block");
         }
         self.observe("boot");
+        self.catch_up().await;
+    }
+
+    /// Import every stored block after the node's head, as sync would.
+    async fn catch_up(&mut self) {
         let head = self.node().chain.canonical_head.cached_head().head_slot();
         for i in 0..self.blocks.len() {
             if self.blocks[i].slot > head {
@@ -284,6 +315,15 @@ impl Rig {
         let Some((mine_root, mine)) = confirmed(&node.chain) else {
             return;
         };
+        if !self.check_invariants {
+            let harness = confirmed(&self.harness.chain).unwrap().1;
+            let head = node.chain.canonical_head.cached_head().head_slot();
+            self.log.push(format!(
+                "slot {:>3} {phase:<8} harness={harness:>3} node head={head:>3} confirmed={mine:>3}",
+                self.slot()
+            ));
+            return;
+        }
         let (harness_root, harness) = confirmed(&self.harness.chain).unwrap();
         let (ancestor, descendant) = if mine <= harness {
             (mine_root, harness_root)
@@ -837,6 +877,70 @@ async fn drops_a_root_that_was_reorged_out() {
         confirmed(&rig.node.chain).unwrap().0,
         current_confirmed,
         "a reorged pre-restart root must fall back to the current confirmed root"
+    );
+}
+
+/// Twelve slots of downtime skips FCR on boot. The pre-restart root should still be announced.
+#[tokio::test]
+async fn skip_keeps_announced_root_after_short_downtime() {
+    if pre_bellatrix() {
+        return;
+    }
+    let rig = restart_after(12).await;
+
+    assert_ne!(rig.confirmed_before, finalized(&rig.node.chain));
+    assert_eq!(
+        confirmed(&rig.node.chain).unwrap().0,
+        rig.confirmed_before,
+        "skipping FCR after a short downtime must keep the pre-restart root"
+    );
+    assert_eq!(
+        last_fcr_update_slot(&rig.node.chain).unwrap(),
+        None,
+        "FCR must not run on boot while the head is more than 8 slots behind"
+    );
+}
+
+/// Twelve slots behind while the node stays up. After catch-up it should match the harness.
+#[tokio::test]
+async fn live_stall_converges() {
+    live_stall(VALIDATOR_COUNT).await;
+}
+
+/// Same live stall with no votes while the node is behind.
+#[tokio::test]
+async fn live_stall_without_votes_converges() {
+    live_stall(0).await;
+}
+
+async fn live_stall(attesters_during_stall: usize) {
+    if pre_bellatrix() {
+        return;
+    }
+    let all = validators(VALIDATOR_COUNT);
+    let epoch = E::slots_per_epoch();
+    let mut rig = Rig::new();
+    rig.steps(WARMUP_SLOTS, &all).await;
+    rig.check_invariants = false;
+    rig.stall_slots(12, &validators(attesters_during_stall))
+        .await;
+    let current = rig.slot();
+    assert!(
+        last_fcr_update_slot(&rig.node().chain)
+            .unwrap()
+            .is_some_and(|slot| current > slot + 1),
+        "last FCR update should be more than one slot behind the current slot"
+    );
+    rig.catch_up().await;
+    rig.check_invariants = true;
+    rig.high_water = confirmed(&rig.node().chain).unwrap().1;
+    rig.steps(epoch, &all).await;
+    rig.steps(2 * epoch, &all).await;
+    assert_eq!(
+        confirmed(&rig.harness.chain),
+        confirmed(&rig.node().chain),
+        "node did not converge on the harness after a live stall\n{}",
+        rig.log.join("\n")
     );
 }
 
