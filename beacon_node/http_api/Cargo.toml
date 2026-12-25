@@ -15,6 +15,7 @@ beacon_chain = { workspace = true }
 beacon_processor = { workspace = true }
 bls = { workspace = true }
 bs58 = "0.4.0"
+builder_client = { workspace = true }
 bytes = { workspace = true }
 context_deserialize = { workspace = true }
 directory = { workspace = true }
@@ -63,6 +64,7 @@ warp_utils = { workspace = true }
 [dev-dependencies]
 fork_choice = { workspace = true }
 genesis = { workspace = true }
+mockito = { workspace = true }
 proto_array = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }

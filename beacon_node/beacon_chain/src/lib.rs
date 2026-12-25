@@ -15,6 +15,7 @@ mod block_times_cache;
 mod block_verification;
 pub mod block_verification_types;
 pub mod builder;
+pub mod builder_warmup_service;
 pub mod canonical_head;
 pub mod chain_config;
 pub mod circuit_breaker;
