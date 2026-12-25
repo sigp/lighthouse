@@ -451,7 +451,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let slashings_and_exits_span = debug_span!("get_slashings_and_exits").entered();
         let (mut proposer_slashings, mut attester_slashings, mut voluntary_exits) =
-            self.op_pool.get_slashings_and_exits(&ops_state, &self.spec);
+            self.op_pool.select_slashings_and_exits(
+                &ops_state,
+                &self.spec,
+                !self
+                    .config
+                    .attester_slashings_disabled(ops_state.current_epoch(), &self.spec),
+            );
         drop(slashings_and_exits_span);
 
         let eth1_data = state.eth1_data().clone();
@@ -865,7 +871,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .write()
                 .insert(PendingEnvelopeData {
                     envelope: envelope.clone(),
-                    blobs: Some(blobs.clone()),
+                    blobs_and_proofs: Some((blobs.clone(), kzg_proofs.clone())),
                 });
 
             debug!(
@@ -941,6 +947,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let preferred_gas_limit =
             proposer_preferences.map(|preferences| preferences.message.target_gas_limit);
+        let preferred_fee_recipient =
+            proposer_preferences.map(|preferences| preferences.message.fee_recipient);
 
         let prepare_payload_handle = get_execution_payload_gloas(
             self.clone(),
@@ -951,6 +959,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             proposer_index,
             state.slot(),
             preferred_gas_limit,
+            preferred_fee_recipient,
         )?;
 
         let block_proposal_contents = prepare_payload_handle
@@ -1320,6 +1329,7 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
     proposer_index: u64,
     slot: Slot,
     preferred_gas_limit: Option<u64>,
+    preferred_fee_recipient: Option<Address>,
 ) -> Result<PreparePayloadHandle<T::EthSpec>, BlockProductionError> {
     // Compute all required values from the `state` now to avoid needing to pass it into a spawned
     // task.
@@ -1369,6 +1379,7 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
                     parent_block_hash,
                     slot,
                     target_gas_limit,
+                    preferred_fee_recipient,
                     withdrawals,
                     parent_beacon_block_root,
                 )
@@ -1397,6 +1408,7 @@ async fn prepare_execution_payload<T>(
     parent_block_hash: ExecutionBlockHash,
     slot: Slot,
     target_gas_limit: u64,
+    preferred_fee_recipient: Option<Address>,
     withdrawals: Vec<Withdrawal>,
     parent_beacon_block_root: Hash256,
 ) -> Result<BlockProposalContentsGloas<T::EthSpec>, BlockProductionError>
@@ -1429,9 +1441,14 @@ where
         .await
         .map_err(|e| BlockProductionError::BeaconChain(Box::new(e)))?;
 
-    let suggested_fee_recipient = execution_layer
-        .get_suggested_fee_recipient(proposer_index)
-        .await;
+    let suggested_fee_recipient = match preferred_fee_recipient {
+        Some(fee_recipient) => fee_recipient,
+        None => {
+            execution_layer
+                .get_suggested_fee_recipient(proposer_index)
+                .await
+        }
+    };
 
     let payload_attributes = PayloadAttributes::new(
         timestamp,

@@ -1351,6 +1351,15 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("attester-slashings-disabled-epoch")
+                .long("attester-slashings-disabled-epoch")
+                .help("Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config. \
+                    Attester slashings are disabled from this epoch (EIP-8560).")
+                .value_name("EPOCH")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("disable-proposer-reorgs")
                 .long("disable-proposer-reorgs")
                 .help("Do not attempt to reorg late blocks from other validators when proposing.")
@@ -1540,7 +1549,7 @@ pub fn cli_app() -> Command {
                        to a builder. It is also sent to the builder in the X-Timeout-Ms header. \
                        Every bid request ends by the bid deadline, 1667 basis points of the slot \
                        (2000 ms of a 12 s slot), so a request that starts late waits less. The \
-                       value cannot exceed the bid deadline. [default: 1000]")
+                       value cannot exceed the bid deadline. [default: 500]")
                 .value_parser(|timeout: &str| match timeout.parse::<u64>() {
                     Ok(0) => Err("builder-bid-timeout must be greater than 0"),
                     Ok(_) => Ok(timeout.to_string()),

@@ -19,9 +19,8 @@ use ssz::Encode;
 use std::time::Duration;
 use tracing::warn;
 
-/// Default timeout of a `getExecutionPayloadBid` request, the same as the pre-Gloas
-/// `--builder-header-timeout` default. The bid deadline bounds a request that starts late.
-pub const DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS: u64 = 1000;
+/// Default bid request timeout, the spec's `BUILDER_PROPOSAL_DELAY_TOLERANCE`.
+pub const DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS: u64 = 500;
 
 /// Default timeout for builder submit requests (preferences and signed block).
 pub const DEFAULT_SUBMIT_TIMEOUT_MILLIS: u64 = 1000;

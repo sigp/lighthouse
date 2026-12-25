@@ -970,6 +970,20 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .filter(|&factor| factor != 100)
     }
 
+    fn validator_definitions_builder_boost_factor(
+        &self,
+        validator_pubkey: &PublicKeyBytes,
+    ) -> Option<u64> {
+        let validators = self.validators.read();
+        if matches!(
+            validators.prefer_builder_proposals(validator_pubkey),
+            Some(true)
+        ) {
+            return Some(u64::MAX);
+        }
+        validators.builder_boost_factor(validator_pubkey)
+    }
+
     async fn randao_reveal(
         &self,
         validator_pubkey: PublicKeyBytes,

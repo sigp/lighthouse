@@ -1383,7 +1383,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         Some(GraffitiPolicy::PreserveUserGraffiti),
     );
 
-    let (block, _post_state, _value, _payload_value, _payload_contents, _builder_url) = harness
+    let (block, _post_state, _value, _payload_value, payload_contents, _builder_url) = harness
         .chain
         .produce_block_on_state_gloas(
             state,
@@ -1400,7 +1400,7 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         .await
         .unwrap();
 
-    // The envelope + blobs should now be in the pending cache, keyed by the block root.
+    // The envelope, blobs and proofs should now be in the pending cache, keyed by the block root.
     let block_root = block.canonical_root();
     assert!(
         harness
@@ -1412,33 +1412,41 @@ async fn gloas_block_production_caches_blobs_for_column_publishing() {
         "Pending cache should contain an envelope for the produced block"
     );
 
-    // Take the blobs from the cache — this is what publish_execution_payload_envelope does.
-    let blobs = harness
+    // Take the blobs and proofs from the cache — this is what publish_execution_payload_envelope
+    // does.
+    let blobs_and_proofs = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
 
     assert!(
-        blobs.is_some(),
-        "Blobs should be cached alongside the envelope"
+        blobs_and_proofs.is_some(),
+        "Blobs and proofs should be cached alongside the envelope"
     );
 
-    let blobs = blobs.unwrap();
+    let (blobs, kzg_proofs) = blobs_and_proofs.unwrap();
     assert!(
         !blobs.is_empty(),
         "Blobs should be non-empty when min_blob_count >= 1"
     );
 
-    // Verify take_blobs is consume-once.
+    let (_, expected_proofs, _) =
+        payload_contents.expect("self-build should return the payload contents");
+    assert_eq!(
+        kzg_proofs, expected_proofs,
+        "Cached proofs should match the ones returned by block production"
+    );
+
+    // Verify take_blobs_and_proofs is consume-once.
     let second_take = harness
         .chain
         .pending_payload_envelopes
         .write()
-        .take_blobs(block_root);
+        .take_blobs_and_proofs(block_root);
     assert!(
         second_take.is_none(),
-        "Blobs should only be consumable once"
+        "Blobs and proofs should only be consumable once"
     );
 
     // The envelope should still be in the cache after taking blobs.
@@ -1532,6 +1540,118 @@ async fn prepare_payload_falls_back_to_scheduled_gas_limit_over_registered() {
         scheduled_gas_limit,
     )
     .await;
+}
+
+#[tokio::test]
+async fn prepare_payload_preferred_fee_recipient_wins() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, Arc::new(spec.clone()));
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+
+    let prepare_slot = Slot::new(1);
+    let current_slot = prepare_slot - 1;
+    let proposer_index = harness
+        .get_current_state()
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap() as u64;
+
+    let registered_fee_recipient = Address::repeat_byte(44);
+    let preferred_fee_recipient = Address::repeat_byte(43);
+    let el = harness.chain.execution_layer.as_ref().unwrap();
+    el.update_proposer_preparation(
+        prepare_slot.epoch(E::slots_per_epoch()),
+        [(
+            &ProposerPreparationData {
+                validator_index: proposer_index,
+                fee_recipient: registered_fee_recipient,
+            },
+            &None,
+        )],
+    )
+    .await;
+    insert_proposer_preferences(
+        &harness,
+        prepare_slot,
+        proposer_index,
+        preferred_fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+    harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap();
+
+    let attributes = el
+        .payload_attributes(
+            prepare_slot,
+            harness.head_block_root(),
+            PayloadStatus::Empty,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attributes.suggested_fee_recipient(),
+        preferred_fee_recipient
+    );
+}
+
+#[tokio::test]
+async fn self_built_payload_uses_preferred_fee_recipient() {
+    let spec = test_spec::<E>();
+    if !spec.fork_name_at_slot::<E>(Slot::new(0)).gloas_enabled() {
+        return;
+    }
+
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, Arc::new(spec.clone()));
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+
+    let proposal_slot = Slot::new(1);
+    let state = harness.get_current_state();
+    let proposer_index = state
+        .get_beacon_proposer_index(proposal_slot, &spec)
+        .unwrap() as u64;
+
+    let preferred_fee_recipient = Address::repeat_byte(43);
+    harness
+        .chain
+        .execution_layer
+        .as_ref()
+        .unwrap()
+        .update_proposer_preparation(
+            proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: proposer_index,
+                    fee_recipient: Address::repeat_byte(44),
+                },
+                &None,
+            )],
+        )
+        .await;
+    insert_proposer_preferences(
+        &harness,
+        proposal_slot,
+        proposer_index,
+        preferred_fee_recipient,
+        DEFAULT_GAS_LIMIT,
+    );
+
+    harness.set_current_slot(proposal_slot);
+    let (_, envelope, _) = harness.make_block_with_envelope(state, proposal_slot).await;
+    let envelope = envelope.expect("Gloas block should have an envelope");
+    assert_eq!(
+        envelope.message.payload.fee_recipient,
+        preferred_fee_recipient
+    );
 }
 
 fn insert_proposer_preferences(

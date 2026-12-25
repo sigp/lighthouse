@@ -2,7 +2,7 @@ use crate::custody_context::NodeCustodyType;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
-use types::{Checkpoint, Hash256};
+use types::{ChainSpec, Checkpoint, Epoch, Hash256};
 
 pub const DEFAULT_FORK_CHOICE_BEFORE_PROPOSAL_TIMEOUT: u64 = 250;
 
@@ -120,6 +120,9 @@ pub struct ChainConfig {
     /// Whether the Fast Confirmation Rule (FCR), which feeds `confirmed_root` into the
     /// EL's `safe_block_hash` for faster block confirmation, is enabled.
     pub fast_confirmation: FastConfirmationMode,
+    /// Overrides `ChainSpec::attester_slashings_disabled_epoch` (EIP-8560).
+    #[serde(default)]
+    pub attester_slashings_disabled_epoch: Option<Epoch>,
     /// Disable proposer re-org
     pub disable_proposer_reorg: bool,
     /// Verify the recomputed execution block hash of Gloas payload envelopes during historical
@@ -145,6 +148,15 @@ impl FastConfirmationMode {
     /// Returns `true` when FCR should run.
     pub fn is_enabled(self) -> bool {
         matches!(self, FastConfirmationMode::Enabled)
+    }
+}
+
+impl ChainConfig {
+    pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
+        epoch
+            >= self
+                .attester_slashings_disabled_epoch
+                .unwrap_or(spec.attester_slashings_disabled_epoch)
     }
 }
 
@@ -190,8 +202,44 @@ impl Default for ChainConfig {
             enable_partial_columns: true,
             node_custody_type: NodeCustodyType::Fullnode,
             fast_confirmation: FastConfirmationMode::Disabled,
+            attester_slashings_disabled_epoch: None,
             disable_proposer_reorg: false,
             verify_envelope_payload_hash_on_cl: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod attester_slashings_tests {
+    use super::*;
+    use types::{EthSpec, ForkName, MainnetEthSpec};
+
+    #[test]
+    fn disabled_from_configured_epoch() {
+        let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
+        spec.gloas_fork_epoch = Some(Epoch::new(10));
+        let config = ChainConfig::default();
+
+        // The default epoch is never, also after Gloas.
+        assert!(!config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The configured epoch does not have to be a fork epoch.
+        spec.attester_slashings_disabled_epoch = Epoch::new(5);
+        assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The CLI override wins over the network config.
+        let early = ChainConfig {
+            attester_slashings_disabled_epoch: Some(Epoch::new(2)),
+            ..ChainConfig::default()
+        };
+        assert!(early.attester_slashings_disabled(Epoch::new(2), &spec));
+
+        let allow = ChainConfig {
+            attester_slashings_disabled_epoch: Some(Epoch::max_value()),
+            ..ChainConfig::default()
+        };
+        assert!(!allow.attester_slashings_disabled(Epoch::new(10), &spec));
     }
 }
