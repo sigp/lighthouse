@@ -839,6 +839,36 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
     }
 
+    /// Justified balance of the equivocating validators in the committees at the head slot.
+    /// Returns 0 if `head_block_root` is not the cached head, or before Gloas.
+    pub fn head_equivocating_committee_weight(
+        &self,
+        fork_choice: &BeaconForkChoice<T>,
+        head_block_root: Hash256,
+    ) -> u64 {
+        let cached_head = self.canonical_head.cached_head();
+        let head_slot = cached_head.head_slot();
+        if cached_head.head_block_root() != head_block_root
+            || !self
+                .spec
+                .fork_name_at_slot::<T::EthSpec>(head_slot)
+                .gloas_enabled()
+        {
+            return 0;
+        }
+
+        fork_choice
+            .equivocating_committee_weight(&cached_head.snapshot.beacon_state, head_slot)
+            .unwrap_or_else(|e| {
+                debug!(
+                    error = ?e,
+                    ?head_block_root,
+                    "Unable to compute equivocating committee weight"
+                );
+                0
+            })
+    }
+
     /// A non-async (blocking) function which recomputes the canonical head and spawns async tasks.
     ///
     /// This function performs long-running, heavy-lifting tasks which should not be performed on
