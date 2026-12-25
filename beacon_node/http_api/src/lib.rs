@@ -2734,6 +2734,8 @@ pub async fn serve<T: BeaconChainTypes>(
             eth_v1.clone(),
             chain_filter.clone(),
             validator_subscription_tx_filter.clone(),
+            network_tx_filter.clone(),
+            not_while_syncing_filter.clone(),
             task_spawner_filter.clone(),
         );
 
@@ -3272,6 +3274,10 @@ pub async fn serve<T: BeaconChainTypes>(
         .then(
             |task_spawner: TaskSpawner<T::EthSpec>, chain: Arc<BeaconChain<T>>| {
                 task_spawner.blocking_json_task(Priority::P1, move || {
+                    // Keep the custody requirements and `DataColumnCustodyInfo` consistent with
+                    // each other if there's a concurrent CGC change.
+                    let _cgc_change_guard = chain.custody_context.lock_cgc_changes();
+
                     // Calling this endpoint will trigger custody backfill once `effective_epoch``
                     // is finalized.
                     let effective_epoch = chain

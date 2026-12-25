@@ -1,7 +1,7 @@
 use crate::BeaconChainTypes;
 use crate::kzg_utils::min_columns_for_reconstruction;
 use educe::Educe;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 use slot_clock::SlotClock;
 use ssz_derive::{Decode, Encode};
@@ -252,6 +252,11 @@ impl NodeCustodyType {
 #[derive(Educe)]
 #[educe(Debug(bound(T: BeaconChainTypes)))]
 pub struct CustodyContext<T: BeaconChainTypes> {
+    /// Serialises CGC changes, including their side effects, with updates to `DataColumnCustodyInfo`.
+    ///
+    /// Lock ordering: acquire this *before* `validator_registrations` or any store lock. See
+    /// [`Self::lock_cgc_changes`].
+    cgc_change_lock: Mutex<()>,
     /// The Number of custody groups required based on the number of validators
     /// that is attached to this node.
     ///
@@ -289,6 +294,7 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
         // existing behaviour and we maintain this for now to avoid a semantic schema change until
         // a later release.
         Self {
+            cgc_change_lock: Mutex::new(()),
             validator_custody_count: AtomicU64::new(cgc_override.unwrap_or(0)),
             validator_registrations: RwLock::new(ValidatorRegistrations::new(cgc_override)),
             ordered_custody_column_indices,
@@ -377,6 +383,7 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
         }
 
         let custody_context = CustodyContext {
+            cgc_change_lock: Mutex::new(()),
             validator_custody_count: AtomicU64::new(validator_custody_at_head),
             validator_registrations: RwLock::new(ValidatorRegistrations {
                 validators: Default::default(),
@@ -391,6 +398,20 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
         };
 
         (custody_context, custody_count_changed)
+    }
+
+    /// Lock out other CGC changes until the returned guard is dropped.
+    ///
+    /// Hold this from before reading the slot passed to [`Self::register_validators`] until the
+    /// resulting [`CustodyCountChanged`] has been stored and sent to the network. Otherwise, a
+    /// concurrent registration could overwrite a newer CGC change with an older one.
+    ///
+    /// Custody backfill must also hold this while it checks and updates `DataColumnCustodyInfo`, so
+    /// that it doesn't overwrite the slot recorded by a concurrent CGC change.
+    ///
+    /// The lock is not re-entrant, and must not be held across an `await`.
+    pub fn lock_cgc_changes(&self) -> MutexGuard<'_, ()> {
+        self.cgc_change_lock.lock()
     }
 
     /// Register a new validator index and updates the list of validators if required.
@@ -416,17 +437,27 @@ impl<T: BeaconChainTypes> CustodyContext<T> {
             return None;
         };
 
-        let current_cgc = self.validator_custody_count.load(Ordering::Relaxed);
+        self.update_custody_group_count_at_head(effective_epoch, new_validator_custody)
+    }
 
-        if new_validator_custody != current_cgc {
+    /// Raise the custody group count at head to `new_validator_custody`, if it is an increase.
+    ///
+    /// Concurrent registrations can call this out of order, so it must never lower the count.
+    fn update_custody_group_count_at_head(
+        &self,
+        effective_epoch: Epoch,
+        new_validator_custody: u64,
+    ) -> Option<CustodyCountChanged> {
+        let current_cgc = self
+            .validator_custody_count
+            .fetch_max(new_validator_custody, Ordering::Relaxed);
+
+        if new_validator_custody > current_cgc {
             debug!(
                 old_count = current_cgc,
                 new_count = new_validator_custody,
                 "Validator count at head updated"
             );
-            self.validator_custody_count
-                .store(new_validator_custody, Ordering::Relaxed);
-
             let updated_cgc = self.custody_group_count_at_head();
             // Send the message to network only if there are more columns subnets to subscribe to
             if updated_cgc > current_cgc {
@@ -1037,6 +1068,50 @@ mod tests {
             custody_context.num_of_custody_groups_to_sample(current_epoch + 1),
             validator_custody_units
         );
+    }
+
+    /// Concurrent registrations can update the CGC at head in a different order to the one they were
+    /// registered in. The highest requirement must win, as re-registering the same validators
+    /// won't correct it.
+    #[test]
+    fn out_of_order_registrations_should_not_lower_cgc_at_head() {
+        let spec = Arc::new(E::default_spec());
+        let custody_context = CustodyContext::<T>::new(
+            NodeCustodyType::Fullnode,
+            generate_data_column_indices_rand_order::<E>(),
+            testing_slot_clock(&spec),
+            false,
+            spec.clone(),
+        );
+        let register = |validator_index, custody_units| {
+            custody_context
+                .validator_registrations
+                .write()
+                .register_validators::<E>(
+                    vec![(
+                        validator_index,
+                        custody_units * spec.balance_per_additional_custody_group,
+                    )],
+                    Slot::new(10),
+                    false,
+                    &spec,
+                )
+                .expect("custody requirement should increase")
+        };
+
+        let (first_epoch, first_requirement) = register(0, 10);
+        let (second_epoch, second_requirement) = register(1, 10);
+        assert_eq!((first_requirement, second_requirement), (10, 20));
+
+        // The second registration reaches the CGC at head before the first.
+        let second_change =
+            custody_context.update_custody_group_count_at_head(second_epoch, second_requirement);
+        assert_eq!(second_change.unwrap().new_custody_group_count, 20);
+        let first_change =
+            custody_context.update_custody_group_count_at_head(first_epoch, first_requirement);
+
+        assert!(first_change.is_none());
+        assert_eq!(custody_context.custody_group_count_at_head(), 20);
     }
 
     #[test]

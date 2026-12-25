@@ -766,8 +766,12 @@ impl<T: BeaconChainTypes> CustodyBackFillSync<T> {
                     }
                 }
 
-                // check if custody sync has completed syncing up to the DA window
-                if self.check_completed() {
+                // Check if custody sync has completed syncing up to the DA window. A CGC change can
+                // land after `check_completed`, in which case we aren't complete and sync will be
+                // restarted when processing the next batch.
+                if self.check_completed()
+                    && self.beacon_chain.complete_data_column_custody_backfill()
+                {
                     info!(
                         validated_epochs = ?self.validated_batches,
                         run_id = self.run_id,
@@ -782,7 +786,6 @@ impl<T: BeaconChainTypes> CustodyBackFillSync<T> {
                     self.validated_batches = 0;
                     self.skipped_batches.clear();
                     self.set_state(CustodyBackFillState::Completed);
-                    self.beacon_chain.update_data_column_custody_info(None);
                     Ok(ProcessResult::SyncCompleted)
                 } else {
                     // custody sync is not completed
