@@ -35,8 +35,8 @@ pub enum Error {
     InvalidHex(String),
     #[error("signing failed")]
     SigningFailed,
-    #[error("a key needs at least one leaf")]
-    EmptyLeafRange,
+    #[error("a key cannot have 2^{0} leaves, the maximum is 2^32")]
+    TooManyLeaves(u32),
     #[error("leaf {leaf_index} is outside the leaves {first}..={last} of the key")]
     LeafOutOfRange {
         leaf_index: LeafIndex,
@@ -182,27 +182,24 @@ impl XmssSignature {
 pub struct XmssSecretKey(LeanXmssExpandedSecretKey);
 
 impl XmssSecretKey {
-    /// Builds the key for the inclusive range of leaves. The range affects the public key.
-    /// Use `0..=LeafIndex::MAX` for a full key and smaller ranges for testing.
+    /// Builds a key with leaves `0..2^log2_leaves`. A full key has `log2_leaves = 32`, the
+    /// maximum. Never use one seed with two values of `log2_leaves`.
     ///
-    /// This hashes every one-time key in the range and can take hours for a full key.
+    /// This hashes every one-time key and can take hours for a full key.
     /// Run it off the async executor and save the public tree cache for future use.
     pub fn from_seed_pruned(
         seed: &[u8; XMSS_SECRET_KEY_BYTES_LEN],
-        leaf_indices: RangeInclusive<LeafIndex>,
+        log2_leaves: u32,
     ) -> Result<Self, Error> {
-        LeanXmssExpandedSecretKey::pruned(seed, leaf_indices)
+        LeanXmssExpandedSecretKey::pruned(seed, log2_leaves)
             .map(Self)
-            .ok_or(Error::EmptyLeafRange)
+            .ok_or(Error::TooManyLeaves(log2_leaves))
     }
 
     /// As [`Self::from_seed_pruned`], from a slice.
-    pub fn from_seed_bytes_pruned(
-        seed: &[u8],
-        leaf_indices: RangeInclusive<LeafIndex>,
-    ) -> Result<Self, Error> {
+    pub fn from_seed_bytes_pruned(seed: &[u8], log2_leaves: u32) -> Result<Self, Error> {
         let seed = Zeroizing::new(fixed_bytes::<XMSS_SECRET_KEY_BYTES_LEN>(seed)?);
-        Self::from_seed_pruned(&seed, leaf_indices)
+        Self::from_seed_pruned(&seed, log2_leaves)
     }
 
     /// Reloads a key from its seed and public tree cache. Returns `None` on mismatch.
