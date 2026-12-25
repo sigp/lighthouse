@@ -769,8 +769,16 @@ fn run<E: EthSpec>(env_builder: EnvironmentBuilder<E>, matches: &ArgMatches) -> 
         }
         Some(("mnemonic-validators", matches)) => mnemonic_validators::run(matches)
             .map_err(|e| format!("Failed to run mnemonic-validators command: {}", e)),
-        Some(("indexed-attestations", matches)) => indexed_attestations::run::<E>(matches)
-            .map_err(|e| format!("Failed to run indexed-attestations command: {}", e)),
+        Some(("indexed-attestations", matches)) => {
+            let network_config =
+                if matches.contains_id("network") || matches.contains_id("testnet-dir") {
+                    Some(get_network_config()?)
+                } else {
+                    None
+                };
+            indexed_attestations::run::<E>(network_config, matches)
+                .map_err(|e| format!("Failed to run indexed-attestations command: {}", e))
+        }
         Some(("block-root", matches)) => {
             let network_config = get_network_config()?;
             block_root::run::<E>(env, network_config, matches)
