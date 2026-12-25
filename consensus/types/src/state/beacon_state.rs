@@ -3844,6 +3844,12 @@ pub const BEACON_STATE_ACTIVE_FIELDS_GLOAS: [bool; 46] = [true; 46];
 /// Must match the `active_fields` attribute on the Heze variant.
 pub const BEACON_STATE_ACTIVE_FIELDS_HEZE: [bool; 48] = [true; 48];
 
+/// The `active_fields` of the progressive-container Izar `BeaconState`. Izar removes the Heze PQ
+/// registration lists (EIP-8530).
+///
+/// Must match the `active_fields` attribute on the Izar variant.
+pub const BEACON_STATE_ACTIVE_FIELDS_IZAR: [bool; 46] = [true; 46];
+
 impl<E: EthSpec> BeaconState<E> {
     /// The number of fields of the `BeaconState` rounded up to the nearest power of two.
     ///
@@ -3990,7 +3996,9 @@ impl<E: EthSpec> BeaconState<E> {
 
         // [Modified in Gloas:EIP7688] the state is a progressive container.
         if self.fork_name_unchecked().gloas_enabled() {
-            let active_fields: &[bool] = if self.fork_name_unchecked().heze_enabled() {
+            let active_fields: &[bool] = if self.fork_name_unchecked().izar_enabled() {
+                &BEACON_STATE_ACTIVE_FIELDS_IZAR
+            } else if self.fork_name_unchecked().heze_enabled() {
                 &BEACON_STATE_ACTIVE_FIELDS_HEZE
             } else {
                 &BEACON_STATE_ACTIVE_FIELDS_GLOAS

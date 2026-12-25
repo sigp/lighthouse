@@ -268,7 +268,7 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientOptimisti
             }
             ForkName::Izar => {
                 return Err(serde::de::Error::custom(format!(
-                    "LightClientBootstrap failed to deserialize: unsupported fork '{}'",
+                    "LightClientOptimisticUpdate failed to deserialize: unsupported fork '{}'",
                     context
                 )));
             }

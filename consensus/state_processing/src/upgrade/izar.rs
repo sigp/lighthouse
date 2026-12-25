@@ -89,6 +89,7 @@ pub fn upgrade_state_to_izar<E: EthSpec>(
         latest_block_hash: pre.latest_block_hash,
         payload_expected_withdrawals: mem::take(&mut pre.payload_expected_withdrawals),
         ptc_window: pre.ptc_window.clone(),
+        // Izar removes `validator_pq_registrations` and `builder_pq_registrations` (EIP-8530)
         // Caches
         total_active_balance: pre.total_active_balance,
         progressive_balances_cache: mem::take(&mut pre.progressive_balances_cache),
