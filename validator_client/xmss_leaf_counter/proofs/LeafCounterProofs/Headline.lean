@@ -17,6 +17,8 @@ The first three are safe for a node that never signs. The last two rule that out
 - `reserve_gives_a_leaf`: after a reserve of at least one leaf, the next sign gets a leaf.
 - `out_of_leaves_iff`: `reserve_batch` returns `none` only when the window has no leaf left.
 
+`NonVacuity.lean` shows a new key signs leaves 1, 2 and 3.
+
 The assumptions are in `Assumptions.lean`.
 -/
 
@@ -91,13 +93,5 @@ theorem out_of_leaves_iff (counter size : U64) :
     constructor
     · intro h; cases h
     · intro h; omega
-
-/-- `Start` holds for a new key. -/
-theorem new_key_starts :
-    Start { counter := 1#u64, batch := { next := 1#u64, «end» := 1#u64 }, signed := [0] } := by
-  refine ⟨rfl, rfl, ?_⟩
-  intro l hl
-  simp at hl
-  simp [hl]
 
 end LeafCounterProofs
