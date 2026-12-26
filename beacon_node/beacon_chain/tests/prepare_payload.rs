@@ -1641,7 +1641,7 @@ async fn self_built_payload_uses_preferred_fee_recipient() {
     let (_, envelope, _) = harness.make_block_with_envelope(state, proposal_slot).await;
     let envelope = envelope.expect("Gloas block should have an envelope");
     assert_eq!(
-        envelope.message.payload.fee_recipient,
+        envelope.message().payload().fee_recipient,
         preferred_fee_recipient
     );
 }
