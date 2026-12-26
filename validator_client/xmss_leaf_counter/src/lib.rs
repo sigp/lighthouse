@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::cmp::{max, min};
+
 pub type LeafIndex = u32;
 
 /// Number of leaves in a full key.
@@ -42,14 +44,6 @@ impl Reservation {
     pub fn counter(&self) -> u64 {
         self.0
     }
-}
-
-fn max(a: u64, b: u64) -> u64 {
-    if a < b { b } else { a }
-}
-
-fn min(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
 }
 
 /// An empty batch, used on startup.
