@@ -28,7 +28,7 @@ pub struct Window {
 }
 
 /// Reserved leaves `next..end` that haven't been allocated yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Batch {
     next: u64,
     end: u64,
