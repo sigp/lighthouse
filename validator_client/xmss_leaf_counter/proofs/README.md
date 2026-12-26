@@ -3,8 +3,7 @@
 Lean proofs that the validator client never signs with the same XMSS leaf twice. They cover
 any sequence of signs, reserves, crashes, restores and imports.
 
-Charon and Aeneas translate `../src/lib.rs` to `LeafCounterProofs/Generated.lean`. The
-theorems are about that file, so they're about the Rust.
+Charon and Aeneas translate `../src/lib.rs` to `LeafCounterProofs/Generated.lean`.
 
 ## The theorems
 
