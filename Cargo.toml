@@ -89,6 +89,7 @@ members = [
     "validator_client/slashing_protection",
     "validator_client/validator_metrics",
     "validator_client/validator_services",
+    "validator_client/xmss_leaf_counter",
     "validator_manager",
 ]
 resolver = "2"
