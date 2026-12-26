@@ -1,4 +1,4 @@
-import LeafCounterProofs.Headline
+import LeafCounterProofs.NonVacuity
 
 -- Each line must name only `propext`, `Classical.choice` and `Quot.sound`. A `sorry` anywhere
 -- under a theorem shows up here as `sorryAx`.
@@ -8,3 +8,4 @@ import LeafCounterProofs.Headline
 #print axioms LeafCounterProofs.reserve_gives_a_leaf
 #print axioms LeafCounterProofs.out_of_leaves_iff
 #print axioms LeafCounterProofs.new_key_starts
+#print axioms LeafCounterProofs.a_new_key_signs
