@@ -1232,12 +1232,10 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
-    // An exit removes the registration, and an exited validator cannot register again.
+    // An exit keeps the registration, but an exiting validator cannot update it.
+    let registrations = validator_pq_registrations(&state);
     initiate_validator_exit(&mut state, 0, &spec).unwrap();
-    assert_eq!(
-        validator_pq_registrations(&state),
-        vec![validator_pq_registration(1, pq_data(3, 3), 1, 0, 3)]
-    );
+    assert_eq!(validator_pq_registrations(&state), registrations);
     let requests = [validator_pq_registration_request(
         &state,
         0,
@@ -1247,7 +1245,19 @@ async fn validator_pq_registration_requests() {
     )];
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
-    assert_eq!(validator_pq_registrations(&state).len(), 1);
+    assert_eq!(validator_pq_registrations(&state), registrations);
+
+    // The PQ key of an exiting validator stays reserved.
+    let requests = [validator_pq_registration_request(
+        &state,
+        1,
+        address,
+        pq_data(2, 9),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state), registrations);
 }
 
 #[tokio::test]
@@ -1314,13 +1324,38 @@ async fn validator_pq_consolidation_requests() {
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
     assert_eq!(validator_pq_registrations(&state).len(), 3);
+
+    // A validator cannot consolidate into a target that is active but has initiated an exit, even
+    // though the target keeps its registration.
+    initiate_validator_exit(&mut state, 0, &spec).unwrap();
+    assert!(
+        state
+            .get_validator(0)
+            .unwrap()
+            .is_active_at(state.current_epoch())
+    );
+    let requests = [validator_pq_registration_request(
+        &state,
+        3,
+        address,
+        consolidation_pq_data(&state, 0),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state).len(), 3);
 }
 
 #[tokio::test]
-async fn validator_exit_moves_last_pq_registration() {
+async fn consolidation_source_keeps_pq_registration() {
     let (mut state, spec) = get_heze_state().await;
+    // Allow enough consolidation churn for a small validator set.
+    let mut spec = spec.as_ref().clone();
+    spec.consolidation_churn_limit_quotient = 1;
+    spec.shard_committee_period = 0;
+
     let address = Address::repeat_byte(0x42);
-    for index in 0..4 {
+    for index in 0..2 {
         set_withdrawal_address(
             &mut state,
             index,
@@ -1328,37 +1363,23 @@ async fn validator_exit_moves_last_pq_registration() {
             address,
         );
     }
-    // Each validator registers at a different slot.
-    for index in 0..4 {
-        *state.slot_mut() = Slot::new(index as u64);
-        let request = validator_pq_registration_request(
-            &state,
-            index,
-            address,
-            pq_data(index as u8 + 1, 0),
-            0,
-        );
-        process_operations::process_validator_pq_registration_requests(
-            &mut state,
-            &[request],
-            &spec,
-        )
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 1), 0),
+        validator_pq_registration_request(&state, 1, address, pq_data(2, 2), 0),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
-    }
+    let registrations = validator_pq_registrations(&state);
+    assert_eq!(registrations.len(), 2);
 
-    // A validator exit moves the last registration into the place of its own, keeping its slot.
-    initiate_validator_exit(&mut state, 1, &spec).unwrap();
-    let indices_and_slots = |state: &BeaconState<Spec>| {
-        validator_pq_registrations(state)
-            .iter()
-            .map(|registration| (registration.validator_index, registration.slot.as_u64()))
-            .collect::<Vec<_>>()
+    let request = ConsolidationRequest {
+        source_address: address,
+        source_pubkey: state.get_validator(0).unwrap().pubkey,
+        target_pubkey: state.get_validator(1).unwrap().pubkey,
     };
-    assert_eq!(indices_and_slots(&state), vec![(0, 0), (3, 3), (2, 2)]);
-
-    // A validator exit with the last registration only drops it.
-    initiate_validator_exit(&mut state, 2, &spec).unwrap();
-    assert_eq!(indices_and_slots(&state), vec![(0, 0), (3, 3)]);
+    process_operations::process_consolidation_requests(&mut state, &[request], &spec).unwrap();
+    assert_eq!(state.pending_consolidations().unwrap().len(), 1);
+    assert_eq!(validator_pq_registrations(&state), registrations);
 }
 
 #[tokio::test]
@@ -1421,7 +1442,7 @@ async fn builder_pq_registration_requests() {
         ]
     );
 
-    // A builder exit removes the registration. The builders must be active to exit.
+    // A builder exit keeps the registration. The builders must be active to exit.
     *state.finalized_checkpoint_mut() = Checkpoint {
         epoch: Epoch::new(1),
         root: Hash256::ZERO,
@@ -1431,14 +1452,25 @@ async fn builder_pq_registration_requests() {
         pubkey: builder_0,
     }];
     process_operations::process_builder_exit_requests(&mut state, &exit_requests, &spec).unwrap();
+    assert_ne!(
+        state.get_builder(0).unwrap().withdrawable_epoch,
+        spec.far_future_epoch
+    );
+    let registrations = vec![
+        registration(builder_0, Bytes40::repeat_byte(3), 3),
+        registration(builder_1, Bytes40::repeat_byte(1), 3),
+    ];
     assert_eq!(
         state.builder_pq_registrations().unwrap().to_vec(),
-        vec![registration(builder_1, Bytes40::repeat_byte(1), 3)]
+        registrations
     );
 
-    // An exited builder cannot register.
+    // An exiting builder cannot update its registration.
     let requests = [request(builder_0, address, Bytes40::repeat_byte(4))];
     process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
-    assert_eq!(state.builder_pq_registrations().unwrap().len(), 1);
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        registrations
+    );
 }

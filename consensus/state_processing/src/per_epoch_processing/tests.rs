@@ -129,7 +129,7 @@ async fn new_bls_withdrawal_credentials_deposits_are_skipped_from_heze() {
 }
 
 #[tokio::test]
-async fn ejected_validator_exit_moves_last_pq_registration() {
+async fn ejected_validator_keeps_pq_registration() {
     let spec = Arc::new(ForkName::Heze.make_genesis_spec(Spec::default_spec()));
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec.clone())
@@ -163,10 +163,9 @@ async fn ejected_validator_exit_moves_last_pq_registration() {
         state.get_validator(0).unwrap().exit_epoch,
         spec.far_future_epoch
     );
-    // The ejected validator exits, so the last registration moves into the place of its own.
     assert_eq!(
         state.validator_pq_registrations().unwrap().to_vec(),
-        vec![registration(2), registration(1)]
+        vec![registration(0), registration(1), registration(2)]
     );
 }
 
