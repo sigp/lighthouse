@@ -6,7 +6,9 @@ use crate::common::{
 };
 use crate::per_block_processing::errors::{BlockProcessingError, ExitInvalid, IntoWithIndex};
 use crate::per_block_processing::verify_payload_attestation::verify_payload_attestation;
+use bls::PublicKeyBytes;
 use ssz_types::FixedVector;
+use std::collections::HashMap;
 use typenum::U33;
 use types::consts::altair::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR};
 use types::consts::gloas::PAYLOAD_BUILDER_VERSION;
@@ -1189,6 +1191,345 @@ pub fn process_consolidation_request<E: EthSpec>(
             source_index: source_index as u64,
             target_index: target_index as u64,
         })?;
+
+    Ok(())
+}
+
+/// Length of the part of a validator's PQ data that must be unique among registrations.
+const PQ_KEY_LEN: usize = 40;
+
+/// The existing registrations that a payload's validator PQ registration requests refer to.
+///
+/// There can be a registration for every validator and 1,024 requests in a payload. This is built
+/// with a single pass over the registrations, so that each request does not have to scan them.
+struct ValidatorPqRegistrationIndex<'a> {
+    /// The position of the registration of each validator in the requests, if it has one.
+    positions: HashMap<u64, Option<usize>>,
+    /// The validator that has registered each PQ key in the requests, if any.
+    key_owners: HashMap<&'a [u8], Option<u64>>,
+}
+
+impl<'a> ValidatorPqRegistrationIndex<'a> {
+    fn new<E: EthSpec>(
+        state: &BeaconState<E>,
+        requests: &'a [ValidatorPqRegistrationRequest],
+    ) -> Result<Self, BlockProcessingError> {
+        let mut positions = HashMap::new();
+        let mut key_owners = HashMap::new();
+        for request in requests {
+            let target_pubkey = pq_consolidation_target(&request.pq_data);
+            for pubkey in std::iter::once(request.validator_pubkey).chain(target_pubkey) {
+                if let Some(validator_index) = state.pubkey_cache().get(&pubkey) {
+                    positions.insert(validator_index as u64, None);
+                }
+            }
+            if let Some(pq_key) = request.pq_data.get(..PQ_KEY_LEN) {
+                key_owners.insert(pq_key, None);
+            }
+        }
+
+        for (i, registration) in state.validator_pq_registrations()?.iter().enumerate() {
+            if let Some(position) = positions.get_mut(&registration.validator_index) {
+                *position = Some(i);
+            }
+            if let Some(owner) = registration
+                .pq_data
+                .get(..PQ_KEY_LEN)
+                .and_then(|pq_key| key_owners.get_mut(pq_key))
+            {
+                *owner = Some(registration.validator_index);
+            }
+        }
+
+        Ok(Self {
+            positions,
+            key_owners,
+        })
+    }
+
+    fn position(&self, validator_index: u64) -> Option<usize> {
+        self.positions.get(&validator_index).copied().flatten()
+    }
+
+    fn key_owner(&self, pq_data: &Bytes80) -> Option<u64> {
+        let pq_key = pq_data.get(..PQ_KEY_LEN)?;
+        self.key_owners.get(pq_key).copied().flatten()
+    }
+
+    /// Set the owner of the PQ key in `pq_data`. Keys that are not in the requests are not tracked.
+    fn set_key_owner(&mut self, pq_data: &Bytes80, new_owner: Option<u64>) {
+        if let Some(owner) = pq_data
+            .get(..PQ_KEY_LEN)
+            .and_then(|pq_key| self.key_owners.get_mut(pq_key))
+        {
+            *owner = new_owner;
+        }
+    }
+}
+
+/// Whether the PQ data of a request is for a consolidation, i.e. starts with 32 zero bytes.
+fn is_pq_consolidation(pq_data: &Bytes80) -> bool {
+    pq_data
+        .get(..32)
+        .is_some_and(|prefix| prefix.iter().all(|byte| *byte == 0))
+}
+
+/// The public key of the consolidation target, which is the last 48 bytes of the PQ data.
+///
+/// Returns `None` if the PQ data is not for a consolidation.
+fn pq_consolidation_target(pq_data: &Bytes80) -> Option<PublicKeyBytes> {
+    if !is_pq_consolidation(pq_data) {
+        return None;
+    }
+    pq_data
+        .get(32..)
+        .and_then(|bytes| PublicKeyBytes::deserialize(bytes).ok())
+}
+
+// Make sure to build the pubkey cache before calling this function
+pub fn process_validator_pq_registration_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[ValidatorPqRegistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+
+    let mut index = ValidatorPqRegistrationIndex::new(state, requests)?;
+    for request in requests {
+        process_validator_pq_registration_request(state, request, &mut index, spec)?;
+    }
+    Ok(())
+}
+
+/// Spec: `process_validator_pq_registration_request`.
+///
+/// Invalid requests are ignored. A request whose PQ data starts with 32 zero bytes is a
+/// consolidation into the validator whose public key is the last 48 bytes of the PQ data.
+fn process_validator_pq_registration_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &ValidatorPqRegistrationRequest,
+    index: &mut ValidatorPqRegistrationIndex,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let Some(validator_index) = state.pubkey_cache().get(&request.validator_pubkey) else {
+        return Ok(());
+    };
+    let validator = state.get_validator(validator_index)?;
+
+    // Verify the validator has not initiated an exit
+    if validator.exit_epoch != spec.far_future_epoch {
+        return Ok(());
+    }
+    // Verify the validator has execution withdrawal credentials
+    if !validator.has_execution_withdrawal_credential(spec) {
+        return Ok(());
+    }
+    // Verify the request comes from the validator's withdrawal address
+    if validator.get_execution_withdrawal_address(spec) != Some(request.source_address) {
+        return Ok(());
+    }
+
+    let validator_index = validator_index as u64;
+    let (target_index, pq_data) = if !is_pq_consolidation(&request.pq_data) {
+        // Verify the first 40 bytes of the PQ data are not already registered by another
+        // validator
+        if index
+            .key_owner(&request.pq_data)
+            .is_some_and(|owner| owner != validator_index)
+        {
+            return Ok(());
+        }
+        (validator_index, request.pq_data)
+    } else {
+        let Some(target_index) = pq_consolidation_target(&request.pq_data)
+            .and_then(|target_pubkey| state.pubkey_cache().get(&target_pubkey))
+        else {
+            return Ok(());
+        };
+        let target_validator = state.get_validator(target_index)?;
+        let target_index = target_index as u64;
+
+        // Verify the target is another validator
+        if target_index == validator_index {
+            return Ok(());
+        }
+        // Verify the sweep threshold is zero
+        if request.sweep_threshold != 0 {
+            return Ok(());
+        }
+        // Verify the target is active and has not initiated an exit
+        if !target_validator.is_active_at(state.current_epoch())
+            || target_validator.exit_epoch != spec.far_future_epoch
+        {
+            return Ok(());
+        }
+        // Verify the target has registered for itself
+        let Some(target_position) = index.position(target_index) else {
+            return Ok(());
+        };
+        let target_registration = state
+            .validator_pq_registrations()?
+            .get(target_position)
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(target_position))?;
+        if target_registration.target_index != target_index {
+            return Ok(());
+        }
+        (target_index, Bytes80::ZERO)
+    };
+
+    let new_registration = ValidatorPqRegistration {
+        validator_index,
+        pq_data,
+        target_index,
+        sweep_threshold: request.sweep_threshold,
+        slot: state.slot(),
+    };
+    let registrations = state.validator_pq_registrations_mut()?;
+
+    // Overwrite an existing registration for the validator, which gives up its PQ key
+    if let Some(i) = index.position(validator_index) {
+        let registration = registrations
+            .get_mut(i)
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?;
+        index.set_key_owner(&registration.pq_data, None);
+        *registration = new_registration;
+    } else {
+        index
+            .positions
+            .insert(validator_index, Some(registrations.len()));
+        registrations.push(new_registration)?;
+    }
+    index.set_key_owner(&pq_data, Some(validator_index));
+
+    Ok(())
+}
+
+/// The existing builders and registrations that a payload's builder PQ registration requests refer
+/// to. See `ValidatorPqRegistrationIndex`.
+struct BuilderPqRegistrationIndex {
+    /// The index of the builder with each public key in the requests, if it exists.
+    builder_indices: HashMap<PublicKeyBytes, Option<BuilderIndex>>,
+    /// The position of the registration of each builder in the requests, if it has one.
+    positions: HashMap<PublicKeyBytes, Option<usize>>,
+    /// Whether each PQ data in the requests is registered.
+    registered: HashMap<Bytes40, bool>,
+}
+
+impl BuilderPqRegistrationIndex {
+    fn new<E: EthSpec>(
+        state: &BeaconState<E>,
+        requests: &[BuilderPqRegistrationRequest],
+    ) -> Result<Self, BlockProcessingError> {
+        let mut builder_indices = HashMap::new();
+        let mut positions = HashMap::new();
+        let mut registered = HashMap::new();
+        for request in requests {
+            builder_indices.insert(request.builder_pubkey, None);
+            positions.insert(request.builder_pubkey, None);
+            registered.insert(request.pq_data, false);
+        }
+
+        for (i, builder) in state.builders()?.iter().enumerate() {
+            if let Some(builder_index) = builder_indices.get_mut(&builder.pubkey) {
+                // Use the first builder with the public key, as the spec does
+                builder_index.get_or_insert(i as u64);
+            }
+        }
+        for (i, registration) in state.builder_pq_registrations()?.iter().enumerate() {
+            if let Some(position) = positions.get_mut(&registration.builder_pubkey) {
+                *position = Some(i);
+            }
+            if let Some(is_registered) = registered.get_mut(&registration.pq_data) {
+                *is_registered = true;
+            }
+        }
+
+        Ok(Self {
+            builder_indices,
+            positions,
+            registered,
+        })
+    }
+}
+
+pub fn process_builder_pq_registration_requests<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    requests: &[BuilderPqRegistrationRequest],
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+
+    let mut index = BuilderPqRegistrationIndex::new(state, requests)?;
+    for request in requests {
+        process_builder_pq_registration_request(state, request, &mut index, spec)?;
+    }
+    Ok(())
+}
+
+/// Spec: `process_builder_pq_registration_request`.
+///
+/// Invalid requests are ignored.
+fn process_builder_pq_registration_request<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    request: &BuilderPqRegistrationRequest,
+    index: &mut BuilderPqRegistrationIndex,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let Some(builder_index) = index
+        .builder_indices
+        .get(&request.builder_pubkey)
+        .copied()
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let builder = state.get_builder(builder_index)?;
+
+    // Verify the builder has not initiated an exit
+    if builder.withdrawable_epoch != spec.far_future_epoch {
+        return Ok(());
+    }
+    // Verify the request comes from the builder's execution address
+    if builder.execution_address != request.source_address {
+        return Ok(());
+    }
+    // Verify the PQ data is not already registered
+    if index.registered.get(&request.pq_data) == Some(&true) {
+        return Ok(());
+    }
+
+    let new_registration = BuilderPqRegistration {
+        builder_pubkey: request.builder_pubkey,
+        pq_data: request.pq_data,
+        slot: state.slot(),
+    };
+    let registrations = state.builder_pq_registrations_mut()?;
+
+    // Overwrite an existing registration for this builder, which gives up its PQ data
+    let position = index
+        .positions
+        .get(&request.builder_pubkey)
+        .copied()
+        .flatten();
+    if let Some(i) = position {
+        let registration = registrations
+            .get_mut(i)
+            .ok_or(BeaconStateError::PqRegistrationOutOfBounds(i))?;
+        if let Some(is_registered) = index.registered.get_mut(&registration.pq_data) {
+            *is_registered = false;
+        }
+        *registration = new_registration;
+    } else {
+        index
+            .positions
+            .insert(request.builder_pubkey, Some(registrations.len()));
+        registrations.push(new_registration)?;
+    }
+    index.registered.insert(request.pq_data, true);
 
     Ok(())
 }
