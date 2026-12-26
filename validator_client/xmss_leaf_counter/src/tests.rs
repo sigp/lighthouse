@@ -63,6 +63,19 @@ fn out_of_leaves() {
 }
 
 #[test]
+fn out_of_leaves_past_a_full_key() {
+    let window = Window {
+        first: 1,
+        limit: 1 << 33,
+    };
+    assert_eq!(
+        reserve_batch(LEAVES - 1, 64, &window),
+        Some(Reservation(LEAVES))
+    );
+    assert_eq!(reserve_batch(LEAVES, 64, &window), None);
+}
+
+#[test]
 fn never_lowers_the_counter() {
     assert_eq!(reserve_batch(100, 0, &WINDOW), Some(Reservation(100)));
     assert_eq!(raise_counter(100, 50), 100);

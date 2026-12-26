@@ -17,6 +17,9 @@
 
 pub type LeafIndex = u32;
 
+/// Number of leaves in a full key.
+const LEAVES: u64 = 1 << 32;
+
 /// Leaves `first..limit` this key can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -45,6 +48,10 @@ fn max(a: u64, b: u64) -> u64 {
     if a < b { b } else { a }
 }
 
+fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
 /// An empty batch, used on startup.
 pub fn empty_batch(counter: u64) -> Batch {
     Batch {
@@ -54,17 +61,18 @@ pub fn empty_batch(counter: u64) -> Batch {
 }
 
 /// Reserves the next `size` leaves and returns the new counter, or `None` if the key is out
-/// of leaves. Stops at `window.limit`.
+/// of leaves. Stops at `window.limit` or 2^32.
 pub fn reserve_batch(counter: u64, size: u64, window: &Window) -> Option<Reservation> {
+    let limit = min(window.limit, LEAVES);
     let from = max(counter, window.first);
-    if from >= window.limit {
+    if from >= limit {
         return None;
     }
-    let room = window.limit - from;
+    let room = limit - from;
     if size <= room {
         Some(Reservation(from + size))
     } else {
-        Some(Reservation(window.limit))
+        Some(Reservation(limit))
     }
 }
 
