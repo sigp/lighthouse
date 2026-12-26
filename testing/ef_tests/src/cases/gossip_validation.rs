@@ -1423,11 +1423,6 @@ impl<E: EthSpec> GossipValidation<E> {
             // the known-invalid block status required by this vector.
             "gossip_execution_payload_envelope__reject_block_failed_validation",
         ];
-        const IGNORED_EXECUTION_PAYLOAD_BID_CASES: &[&str] = &[
-            // Advancing the parent state across an epoch for every gossip bid would put epoch
-            // processing on the gossip hot path. Keep this skipped pending a caching strategy.
-            "gossip_execution_payload_bid__valid_requires_state_advanced_across_epoch",
-        ];
         const IGNORED_PAYLOAD_ATTESTATION_CASES: &[&str] = &[
             // Lighthouse does not retain a status that distinguishes a consensus-invalid block
             // from an unseen block, so both cases are ignored as an unknown head block.
@@ -1480,7 +1475,6 @@ impl<E: EthSpec> GossipValidation<E> {
             Topic::ExecutionPayload => {
                 IGNORED_EXECUTION_PAYLOAD_ENVELOPE_CASES.contains(&case_name)
             }
-            Topic::ExecutionPayloadBid => IGNORED_EXECUTION_PAYLOAD_BID_CASES.contains(&case_name),
             Topic::PayloadAttestationMessage => {
                 IGNORED_PAYLOAD_ATTESTATION_CASES.contains(&case_name)
             }

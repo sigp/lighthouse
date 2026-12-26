@@ -588,13 +588,11 @@ pub fn process_ptc_window<E: EthSpec>(
 }
 
 /// Calculate the quorum threshold for builder payments based on total active balance.
-fn get_builder_payment_quorum_threshold<E: EthSpec>(
-    state_ctxt: &StateContext,
+pub(super) fn builder_payment_quorum_threshold<E: EthSpec>(
+    total_active_balance: u64,
     spec: &ChainSpec,
 ) -> Result<u64, Error> {
-    let per_slot_balance = state_ctxt
-        .total_active_balance
-        .safe_div(E::slots_per_epoch())?;
+    let per_slot_balance = total_active_balance.safe_div(E::slots_per_epoch())?;
     let quorum = per_slot_balance.safe_mul(spec.builder_payment_threshold_numerator)?;
     quorum
         .safe_div(spec.builder_payment_threshold_denominator)
@@ -607,7 +605,7 @@ fn process_builder_pending_payments<E: EthSpec>(
     state_ctxt: &StateContext,
     spec: &ChainSpec,
 ) -> Result<(), Error> {
-    let quorum = get_builder_payment_quorum_threshold::<E>(state_ctxt, spec)?;
+    let quorum = builder_payment_quorum_threshold::<E>(state_ctxt.total_active_balance, spec)?;
 
     // Collect qualifying payments and append to `builder_pending_withdrawals`.
     // We use this pattern rather than a loop to avoid multiple borrows of the state's fields.

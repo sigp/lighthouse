@@ -1336,3 +1336,5 @@ fn bid_equal_to_cached_value_rejected() {
         })
     ));
 }
+
+mod epoch_transition;
