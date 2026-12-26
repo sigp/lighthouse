@@ -640,6 +640,12 @@ impl<T: BeaconChainTypes> CanonicalHead<T> {
             .finalized_checkpoint_mut() = checkpoint;
     }
 
+    #[cfg(test)]
+    pub(crate) fn testing_set_cached_head_state(&self, state: BeaconState<T::EthSpec>) {
+        let mut cached_head = self.cached_head_write_lock();
+        Arc::make_mut(&mut cached_head.snapshot).beacon_state = state;
+    }
+
     /// Access a read-lock for the cached head.
     ///
     /// This function is **not safe** to be public. See the module-level documentation for more

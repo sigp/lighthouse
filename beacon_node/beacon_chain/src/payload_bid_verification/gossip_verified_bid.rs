@@ -14,12 +14,13 @@ use educe::Educe;
 use eth2::types::{EventKind, ForkVersionedResponse};
 use proto_array::{Block as ProtoBlock, PayloadBlockHash};
 use slot_clock::SlotClock;
+use state_processing::per_epoch_processing::builder_projection::project_builder_to_next_epoch;
 use state_processing::signature_sets::{
     execution_payload_bid_signature_set, get_builder_pubkey_from_state,
 };
 use tracing::debug;
 use types::{
-    BeaconState, Builder, ChainSpec, EthSpec, ExecutionPayloadBid, ExecutionRequestsGloas,
+    BeaconState, Builder, ChainSpec, Epoch, EthSpec, ExecutionPayloadBid, ExecutionRequestsGloas,
     SignedExecutionPayloadBid, SignedProposerPreferences, Slot,
     consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
@@ -220,6 +221,158 @@ pub(crate) fn verify_builder_can_cover_bid<E: EthSpec>(
     }
 
     Ok(())
+}
+
+fn verify_gossip_bid_limit<T: BeaconChainTypes>(
+    bid: &ExecutionPayloadBid<T::EthSpec>,
+    bid_limit: u64,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), PayloadBidError> {
+    let builder_index = bid.builder_index;
+    if ctx.gossip_verified_payload_bid_cache.builder_bid_count(
+        &bid.slot,
+        BidParent::from_bid(bid),
+        builder_index,
+    ) >= bid_limit
+    {
+        return Err(PayloadBidError::BuilderBidLimitReached {
+            builder_index,
+            slot: bid.slot,
+            limit: bid_limit,
+        });
+    }
+    Ok(())
+}
+
+fn verify_gossip_builder_balances<T: BeaconChainTypes>(
+    bid: &ExecutionPayloadBid<T::EthSpec>,
+    state: &BeaconState<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), PayloadBidError> {
+    let bid_limit = state.get_builder_bid_limit(bid.builder_index)?;
+    verify_gossip_bid_limit(bid, bid_limit, ctx)?;
+    verify_builder_can_cover_bid(bid, state, ctx.spec)
+}
+
+fn verify_gossip_builder_in_state<T: BeaconChainTypes>(
+    bid: &ExecutionPayloadBid<T::EthSpec>,
+    state: &BeaconState<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), PayloadBidError> {
+    verify_builder_eligibility(bid.builder_index, state, ctx.spec)?;
+    verify_gossip_builder_balances(bid, state, ctx)
+}
+
+/// Returns `Ok(false)` if the projection is unavailable, so the caller can try another state.
+fn verify_projected_gossip_builder<T: BeaconChainTypes>(
+    bid: &ExecutionPayloadBid<T::EthSpec>,
+    state: &BeaconState<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<bool, PayloadBidError> {
+    let builder_index = bid.builder_index;
+    let projection = match project_builder_to_next_epoch(state, builder_index, ctx.spec) {
+        Ok(projection) => projection,
+        Err(e) => {
+            debug!(
+                ?e,
+                builder_index,
+                slot = %bid.slot,
+                "Unable to project builder state for payload bid"
+            );
+            return Ok(false);
+        }
+    };
+
+    let builder = state
+        .get_builder(builder_index)
+        .map_err(|_| PayloadBidError::InvalidBuilder { builder_index })?;
+    if !(builder.deposit_epoch < projection.finalized_epoch
+        && builder.withdrawable_epoch == ctx.spec.far_future_epoch)
+    {
+        return Err(PayloadBidError::InvalidBuilder { builder_index });
+    }
+    let bid_limit = state
+        .get_builder_bid_limit_with_pending_balance(builder_index, projection.pending_balance)?;
+    verify_gossip_bid_limit(bid, bid_limit, ctx)?;
+    if !state.can_builder_cover_bid_with_pending_balance(
+        builder_index,
+        bid.value,
+        projection.pending_balance,
+        ctx.spec,
+    )? {
+        return Err(PayloadBidError::BuilderCantCoverBid {
+            builder_index,
+            builder_bid: bid.value,
+        });
+    }
+    Ok(true)
+}
+
+/// Verify the builder's eligibility, bid limit and balance.
+///
+/// The gossip spec applies these checks after advancing the state to `bid.slot`. Builder activity
+/// and pending payments can change during epoch transitions.
+fn verify_gossip_builder<T: BeaconChainTypes>(
+    bid: &ExecutionPayloadBid<T::EthSpec>,
+    head_state: &BeaconState<T::EthSpec>,
+    cached_head: &CachedHead<T::EthSpec>,
+    ctx: &GossipVerificationContext<'_, T>,
+) -> Result<(), PayloadBidError> {
+    let builder_index = bid.builder_index;
+    let bid_epoch = bid.slot.epoch(T::EthSpec::slots_per_epoch());
+    if bid_epoch <= head_state.current_epoch() {
+        return verify_gossip_builder_in_state(bid, head_state, ctx);
+    }
+
+    let builder = head_state
+        .get_builder(builder_index)
+        .map_err(|_| PayloadBidError::InvalidBuilder { builder_index })?;
+    if builder.version != PAYLOAD_BUILDER_VERSION {
+        return Err(PayloadBidError::InvalidBuilderVersion {
+            builder_index,
+            version: builder.version,
+        });
+    }
+
+    if head_state.next_epoch()? == bid_epoch
+        && verify_projected_gossip_builder(bid, head_state, ctx)?
+    {
+        return Ok(());
+    }
+
+    if let Some((_, advanced_state)) = ctx
+        .store
+        .get_advanced_hot_state_from_cache(cached_head.head_block_root(), bid.slot)
+    {
+        if advanced_state.current_epoch() == bid_epoch {
+            return verify_gossip_builder_in_state(bid, &advanced_state, ctx);
+        }
+        if advanced_state.current_epoch() > head_state.current_epoch()
+            && advanced_state.next_epoch()? == bid_epoch
+            && verify_projected_gossip_builder(bid, &advanced_state, ctx)?
+        {
+            return Ok(());
+        }
+    }
+
+    if !head_state
+        .is_active_builder(builder_index, ctx.spec)
+        .map_err(|_| PayloadBidError::InvalidBuilder { builder_index })?
+    {
+        // The finalized epoch is at most `bid_epoch - 2`. An exited builder cannot become active
+        // again.
+        let max_finalized_epoch = Epoch::new(bid_epoch.as_u64().saturating_sub(2));
+        if builder.withdrawable_epoch != ctx.spec.far_future_epoch
+            || builder.deposit_epoch >= max_finalized_epoch
+        {
+            return Err(PayloadBidError::InvalidBuilder { builder_index });
+        }
+        // The builder may have become active at an epoch transition, so ignore the bid without
+        // penalizing the peer.
+        return Err(PayloadBidError::BuilderStateUnavailable { builder_index });
+    }
+
+    verify_gossip_builder_balances(bid, head_state, ctx)
 }
 
 /// Returns `true` if the bid builds on the parent's full payload and that payload carries an exit
@@ -515,24 +668,7 @@ impl<E: EthSpec> GossipVerifiedPayloadBid<E> {
             return Err(PayloadBidError::InvalidPrevRandao { slot: bid_slot });
         }
 
-        let builder_index = signed_bid.message.builder_index;
-        verify_builder_eligibility(builder_index, head_state, ctx.spec)?;
-
-        let bid_limit = head_state.get_builder_bid_limit(builder_index)?;
-        if ctx.gossip_verified_payload_bid_cache.builder_bid_count(
-            &bid_slot,
-            bid_parent,
-            builder_index,
-        ) >= bid_limit
-        {
-            return Err(PayloadBidError::BuilderBidLimitReached {
-                builder_index,
-                slot: bid_slot,
-                limit: bid_limit,
-            });
-        }
-
-        verify_builder_can_cover_bid(&signed_bid.message, head_state, ctx.spec)?;
+        verify_gossip_builder(&signed_bid.message, head_state, &cached_head, ctx)?;
 
         if parent_payload_exits_builder::<T>(
             &signed_bid.message,

@@ -3788,15 +3788,27 @@ impl<E: EthSpec> BeaconState<E> {
         bid_amount: u64,
         spec: &ChainSpec,
     ) -> Result<bool, BeaconStateError> {
-        let builder = self.get_builder(builder_index)?;
-
-        let builder_balance = builder.balance;
+        self.get_builder(builder_index)?;
         let pending_withdrawals_amount =
             self.get_pending_balance_to_withdraw_for_builder(builder_index)?;
 
-        let min_balance = spec
-            .min_deposit_amount
-            .safe_add(pending_withdrawals_amount)?;
+        self.can_builder_cover_bid_with_pending_balance(
+            builder_index,
+            bid_amount,
+            pending_withdrawals_amount,
+            spec,
+        )
+    }
+
+    pub fn can_builder_cover_bid_with_pending_balance(
+        &self,
+        builder_index: BuilderIndex,
+        bid_amount: u64,
+        pending_balance: u64,
+        spec: &ChainSpec,
+    ) -> Result<bool, BeaconStateError> {
+        let builder_balance = self.get_builder(builder_index)?.balance;
+        let min_balance = spec.min_deposit_amount.safe_add(pending_balance)?;
         if builder_balance < min_balance {
             return Ok(false);
         }
@@ -3808,11 +3820,21 @@ impl<E: EthSpec> BeaconState<E> {
         &self,
         builder_index: BuilderIndex,
     ) -> Result<u64, BeaconStateError> {
-        let balance = self.get_builder(builder_index)?.balance;
+        self.get_builder(builder_index)?;
         let pending_withdrawals_amount =
             self.get_pending_balance_to_withdraw_for_builder(builder_index)?;
-        Ok(balance
-            .saturating_sub(pending_withdrawals_amount)
+        self.get_builder_bid_limit_with_pending_balance(builder_index, pending_withdrawals_amount)
+    }
+
+    pub fn get_builder_bid_limit_with_pending_balance(
+        &self,
+        builder_index: BuilderIndex,
+        pending_balance: u64,
+    ) -> Result<u64, BeaconStateError> {
+        Ok(self
+            .get_builder(builder_index)?
+            .balance
+            .saturating_sub(pending_balance)
             .safe_div(1_000_000_000)?)
     }
 
