@@ -6572,6 +6572,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     "Attempting to produce heze beacon block via non heze code path".to_owned(),
                 ));
             }
+            BeaconState::Izar(_) => {
+                return Err(BlockProductionError::IzarNotImplemented(
+                    "Attempting to produce izar beacon block via non izar code path".to_owned(),
+                ));
+            }
         };
 
         let block = SignedBeaconBlock::from_block(
