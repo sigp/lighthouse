@@ -14,7 +14,6 @@
 //! Written in a subset of Rust that Aeneas supports.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::collapsible_if)]
 
 pub type LeafIndex = u32;
 
@@ -69,12 +68,10 @@ pub fn load_batch(batch: &Batch, counter: u64, reserved: u64, window: &Window) -
 
 /// Allocates the next leaf, or `None` if the batch is empty.
 pub fn next_leaf(batch: &mut Batch) -> Option<LeafIndex> {
-    if batch.next < batch.end {
-        if batch.next <= LeafIndex::MAX as u64 {
-            let leaf = batch.next as LeafIndex;
-            batch.next += 1;
-            return Some(leaf);
-        }
+    if batch.next < batch.end && batch.next <= LeafIndex::MAX as u64 {
+        let leaf = batch.next as LeafIndex;
+        batch.next += 1;
+        return Some(leaf);
     }
     None
 }
