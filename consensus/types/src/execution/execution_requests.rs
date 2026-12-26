@@ -160,7 +160,9 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
                 ExecutionRequestsElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
             ForkName::Gloas => ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas),
-            ForkName::Heze => ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze),
+            ForkName::Heze | ForkName::Izar => {
+                ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze)
+            }
         }
     }
 }

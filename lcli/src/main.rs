@@ -588,6 +588,15 @@ fn main() {
                                 until Heze is triggered on mainnet.")
                         .display_order(0)
                 )
+                .arg(
+                    Arg::new("izar-time")
+                        .long("izar-time")
+                        .value_name("UNIX_TIMESTAMP")
+                        .action(ArgAction::Set)
+                        .help("The payload timestamp that enables Izar. No default is provided \
+                                until Izar is triggered on mainnet.")
+                        .display_order(0)
+                )
         )
         .subcommand(
             Command::new("http-sync")
