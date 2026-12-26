@@ -2,7 +2,7 @@ use super::*;
 use crate::VerifySignatures;
 use crate::common::{
     get_attestation_participation_flag_indices, increase_balance, initiate_validator_exit,
-    remove_builder_pq_registration, remove_validator_pq_registration, slash_validator,
+    slash_validator,
 };
 use crate::per_block_processing::errors::{BlockProcessingError, ExitInvalid, IntoWithIndex};
 use crate::per_block_processing::verify_payload_attestation::verify_payload_attestation;
@@ -622,12 +622,6 @@ fn initiate_builder_exit<E: EthSpec>(
     // Set builder exit epoch
     builder.withdrawable_epoch = current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
 
-    // [New in Heze:EIP8483]
-    if state.fork_name_unchecked().heze_enabled() {
-        let builder_pubkey = state.get_builder(builder_index)?.pubkey;
-        remove_builder_pq_registration(state, &builder_pubkey)?;
-    }
-
     Ok(())
 }
 
@@ -1197,11 +1191,6 @@ pub fn process_consolidation_request<E: EthSpec>(
             target_index: target_index as u64,
         })?;
 
-    // [New in Heze:EIP8483]
-    if state.fork_name_unchecked().heze_enabled() {
-        remove_validator_pq_registration(state, source_index)?;
-    }
-
     Ok(())
 }
 
@@ -1287,10 +1276,10 @@ fn process_validator_pq_registration_request<E: EthSpec>(
         if request.sweep_threshold != 0 {
             return Ok(());
         }
-        // Verify the target is active
-        if !state
-            .get_validator(target_index as usize)?
-            .is_active_at(state.current_epoch())
+        // Verify the target is active and has not initiated an exit
+        let target_validator = state.get_validator(target_index as usize)?;
+        if !target_validator.is_active_at(state.current_epoch())
+            || target_validator.exit_epoch != spec.far_future_epoch
         {
             return Ok(());
         }
