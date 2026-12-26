@@ -29,6 +29,7 @@ starts with counter 1, because leaf 0 signs the registration. -/
 def Start (n : Node) : Prop :=
   n.batch.next = n.counter ∧ n.batch.end = n.counter ∧ ∀ l ∈ n.signed, l < n.counter.val
 
+-- TODO: test that the slashing protection DB follows these steps, with a stateful proptest.
 inductive Step (window : Window) : Node → Node → Prop
   /-- Sign with the next leaf of the batch. -/
   | sign {n : Node} {leaf : U32} {b : Batch}
