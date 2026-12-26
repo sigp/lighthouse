@@ -10,9 +10,10 @@ const WINDOW: Window = Window {
 
 /// Reserves a batch, writes the counter to disk and loads the batch.
 fn reserve_and_load(batch: &mut Batch, counter: u64, size: u64, window: &Window) -> Option<u64> {
-    let reserved = reserve_batch(counter, size, window)?;
-    *batch = load_batch(batch, counter, reserved, window);
-    Some(reserved)
+    let reservation = reserve_batch(counter, size, window)?;
+    let new_counter = reservation.counter();
+    *batch = load_batch(batch, counter, reservation, window);
+    Some(new_counter)
 }
 
 #[test]
@@ -56,18 +57,18 @@ fn stops_at_the_end_of_the_window() {
 #[test]
 fn out_of_leaves() {
     let window = Window { first: 1, limit: 4 };
-    assert_eq!(reserve_batch(1, 64, &window), Some(4));
+    assert_eq!(reserve_batch(1, 64, &window), Some(Reservation(4)));
     assert_eq!(reserve_batch(4, 64, &window), None);
     assert_eq!(reserve_batch(u64::MAX, 64, &window), None);
 }
 
 #[test]
 fn never_lowers_the_counter() {
-    assert_eq!(reserve_batch(100, 0, &WINDOW), Some(100));
+    assert_eq!(reserve_batch(100, 0, &WINDOW), Some(Reservation(100)));
     assert_eq!(raise_counter(100, 50), 100);
     let batch = Batch { next: 90, end: 95 };
     assert_eq!(
-        load_batch(&batch, 10, 20, &WINDOW),
+        load_batch(&batch, 10, Reservation(20), &WINDOW),
         Batch { next: 90, end: 90 }
     );
 }

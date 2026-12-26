@@ -31,6 +31,16 @@ pub struct Batch {
     end: u64,
 }
 
+/// The new counter from [`reserve_batch`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reservation(u64);
+
+impl Reservation {
+    pub fn counter(&self) -> u64 {
+        self.0
+    }
+}
+
 fn max(a: u64, b: u64) -> u64 {
     if a < b { b } else { a }
 }
@@ -45,24 +55,24 @@ pub fn empty_batch(counter: u64) -> Batch {
 
 /// Reserves the next `size` leaves and returns the new counter, or `None` if the key is out
 /// of leaves. Stops at `window.limit`.
-pub fn reserve_batch(counter: u64, size: u64, window: &Window) -> Option<u64> {
+pub fn reserve_batch(counter: u64, size: u64, window: &Window) -> Option<Reservation> {
     let from = max(counter, window.first);
     if from >= window.limit {
         return None;
     }
     let room = window.limit - from;
     if size <= room {
-        Some(from + size)
+        Some(Reservation(from + size))
     } else {
-        Some(window.limit)
+        Some(Reservation(window.limit))
     }
 }
 
-/// Loads the batch from [`reserve_batch`]. Only call this after `reserved` is written to disk.
+/// Loads the batch from [`reserve_batch`]. Only call this after `reservation` is written to disk.
 // TODO: enforce the disk write before load_batch in the type system (e.g. a `Committed` type).
-pub fn load_batch(batch: &Batch, counter: u64, reserved: u64, window: &Window) -> Batch {
+pub fn load_batch(batch: &Batch, counter: u64, reservation: Reservation, window: &Window) -> Batch {
     let next = max(max(batch.next, counter), window.first);
-    let end = max(reserved, next);
+    let end = max(reservation.0, next);
     Batch { next, end }
 }
 
