@@ -1852,6 +1852,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             | Err(e @ BlockError::ExecutionPayloadError(_))
             | Err(e @ BlockError::KnownInvalidExecutionPayload(_))
             | Err(e @ BlockError::GenesisBlock)
+            | Err(e @ BlockError::AttesterSlashingsDisabled)
             | Err(e @ BlockError::InvalidBlobCount { .. })
             | Err(e @ BlockError::BidParentRootMismatch { .. })
             | Err(e @ BlockError::EmptyParentPayloadHashMismatch { .. }) => {
@@ -2277,6 +2278,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 );
                 (MessageAcceptance::Ignore, None)
             }
+            Err(BeaconChainError::AttesterSlashingsDisabled) => (MessageAcceptance::Ignore, None),
             Err(e) => {
                 debug!(
                     %peer_id,

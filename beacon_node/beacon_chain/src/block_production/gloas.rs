@@ -474,7 +474,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         let slashings_and_exits_span = debug_span!("get_slashings_and_exits").entered();
         let (mut proposer_slashings, mut attester_slashings, mut voluntary_exits) =
-            self.op_pool.get_slashings_and_exits(&ops_state, &self.spec);
+            self.op_pool.select_slashings_and_exits(
+                &ops_state,
+                &self.spec,
+                !self
+                    .config
+                    .attester_slashings_disabled(ops_state.current_epoch(), &self.spec),
+            );
         drop(slashings_and_exits_span);
 
         let eth1_data = state.eth1_data().ok().cloned();

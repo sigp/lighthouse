@@ -359,10 +359,10 @@ impl ApiTester {
         }
     }
 
-    pub async fn new_from_genesis() -> Self {
+    pub async fn new_from_genesis(spec: ChainSpec) -> Self {
         let harness = Arc::new(
             BeaconChainHarness::builder(E::default())
-                .default_spec()
+                .spec(Arc::new(spec))
                 .deterministic_keypairs(VALIDATOR_COUNT)
                 .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
                 .fresh_ephemeral_store()
@@ -10704,7 +10704,7 @@ async fn get_events_electra() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_from_genesis() {
-    ApiTester::new_from_genesis()
+    ApiTester::new_from_genesis(test_spec::<E>())
         .await
         .test_get_events_from_genesis()
         .await;
@@ -11029,6 +11029,29 @@ async fn beacon_pools_post_attester_slashings_invalid_v1() {
         .await
         .test_post_beacon_pool_attester_slashings_invalid_v1()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gloas_api_refuses_attester_slashing_without_broadcast() {
+    let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    spec.attester_slashings_disabled_epoch = Epoch::new(0);
+    let mut tester = ApiTester::new_from_genesis(spec).await;
+    let slashing = tester.harness.make_attester_slashing(vec![0]);
+    let error = tester
+        .client
+        .post_beacon_pool_attester_slashings_v2(&slashing, ForkName::Gloas)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("AttesterSlashingsDisabled"));
+    assert_eq!(tester.chain.op_pool.num_attester_slashings(), 0);
+    assert!(
+        tester
+            .network_rx
+            .network_recv
+            .recv()
+            .now_or_never()
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
