@@ -1,4 +1,4 @@
-//! ERC-8517 (commit c431c065) and ERC-8519 (commit c3874cb5) test vectors and negative cases.
+//! ERC-8517 (commit c431c065) and ERC-8519 (commit e4675586) test vectors and negative cases.
 
 #![cfg(test)]
 
@@ -9,11 +9,9 @@ use eth2_keystore::{
 const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
 const MNEMONIC_SEED: &str = "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04";
 const ACCOUNT_SEED_0: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
-// The public key of the vectors of ERC-8519 is 32 octets long. The vectors here have it
-// followed by 4 more octets, as long as a leanXMSS public key is. The checksum of a keystore
-// does not cover its public key.
+// The leanXMSS public key of the vectors, under their checksums.
 const PUBKEY_0: &str =
-    "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
+    "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666";
 
 const SCRYPT_VECTOR: &str = r#"{
     "crypto": {
@@ -31,7 +29,7 @@ const SCRYPT_VECTOR: &str = r#"{
         "checksum": {
             "function": "sha256",
             "params": {},
-            "message": "beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003"
+            "message": "94729b1baa92f72f74cebcb4e1b1ee188a69bc1bcd889975a29a94242ef80b14"
         },
         "cipher": {
             "function": "aes-256-ctr",
@@ -43,7 +41,7 @@ const SCRYPT_VECTOR: &str = r#"{
     },
     "description": "This is a test keystore that uses scrypt to secure the secret.",
     "scheme": "leanxmss",
-    "pubkey": "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
+    "pubkey": "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666",
     "path": "m/5326/3600/1/0/0",
     "uuid": "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
     "version": 5
@@ -64,7 +62,7 @@ const PBKDF2_VECTOR: &str = r#"{
         "checksum": {
             "function": "sha256",
             "params": {},
-            "message": "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168"
+            "message": "3f25c8415d8756af1a0ee87d01b0b3adfb1b5df854dbc3b0115bc31e9024db7b"
         },
         "cipher": {
             "function": "aes-256-ctr",
@@ -76,7 +74,7 @@ const PBKDF2_VECTOR: &str = r#"{
     },
     "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
     "scheme": "leanxmss",
-    "pubkey": "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
+    "pubkey": "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666",
     "path": "m/5326/3600/1/0/0",
     "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
     "version": 5
@@ -262,9 +260,9 @@ fn mutate(json: &str, from: &str, to: &str) -> String {
     json.replacen(from, to, 1)
 }
 
-/// Each change to the ciphertext, the checksum, the salt, the IV or the KDF cost is refused or
-/// yields no seed. The public key and path are unauthenticated: a changed public key still
-/// decrypts and must be caught by the caller's check against the generated key.
+/// Each change to the ciphertext, the checksum, the salt, the IV, the KDF cost or the public key is
+/// refused or yields no seed. So is the checksum of ERC-8519 before it covered the public key.
+/// The path is unauthenticated.
 #[test]
 fn erc8519_tampering() {
     let password = PASSWORD.as_bytes();
@@ -272,7 +270,17 @@ fn erc8519_tampering() {
         // Ciphertext.
         ("8e4864769eed", "8e4864769eee"),
         // Checksum.
-        ("a205b2c54f55", "a205b2c54f56"),
+        ("3f25c8415d87", "3f25c8415d88"),
+        // The checksum without the public key, as ERC-8519 had it until its commit 7708190e.
+        (
+            "3f25c8415d8756af1a0ee87d01b0b3adfb1b5df854dbc3b0115bc31e9024db7b",
+            "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168",
+        ),
+        // Public key.
+        (
+            PUBKEY_0,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
         // Salt.
         ("d4e56740f876", "d4e56740f877"),
         // KDF cost.
@@ -291,15 +299,6 @@ fn erc8519_tampering() {
     let keystore =
         PqKeystore::from_json_str(&mutate(PBKDF2_VECTOR, "264daa3f303d", "264daa3f303e")).unwrap();
     assert_ne!(
-        keystore.decrypt(password).unwrap().as_bytes()[..],
-        unhex(ACCOUNT_SEED_0)[..]
-    );
-
-    let other_pubkey = "aa".repeat(40);
-    let keystore =
-        PqKeystore::from_json_str(&mutate(PBKDF2_VECTOR, PUBKEY_0, &other_pubkey)).unwrap();
-    assert_eq!(keystore.pubkey(), &[0xaa; 40]);
-    assert_eq!(
         keystore.decrypt(password).unwrap().as_bytes()[..],
         unhex(ACCOUNT_SEED_0)[..]
     );

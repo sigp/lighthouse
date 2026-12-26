@@ -6,7 +6,8 @@
 //!
 //! This module holds no BLS types. It does not generate the leanXMSS public key: the caller must
 //! check the key generated from the decrypted seed against [`PqKeystore::pubkey`] before using
-//! the keystore, as ERC-8519 requires.
+//! the keystore, as ERC-8519 requires. The checksum covers the public key, so a keystore whose
+//! `pubkey` was changed fails as a wrong password does.
 
 use crate::json_keystore::{
     ChecksumModule, EmptyMap, EmptyString, HexBytes, Kdf, KdfModule, Pbkdf2, Prf, Scrypt,
@@ -346,7 +347,7 @@ impl PqKeystore {
     /// Encrypt `account_seed` under `password`.
     ///
     /// `pubkey` must be the leanXMSS public key generated from the account seed's leanXMSS seed.
-    /// It is stored in clear and is not checked here.
+    /// It is stored in clear, under the checksum, and is not checked here.
     #[allow(clippy::too_many_arguments)]
     pub fn encrypt(
         account_seed: &PqAccountSeed,
@@ -376,7 +377,7 @@ impl PqKeystore {
         let key = decryption_key(password, &kdf)?;
         let mut message = account_seed.as_bytes().to_vec();
         apply_aes_256_ctr(&key, &iv, &mut message);
-        let checksum = checksum(&key, &message);
+        let checksum = checksum(&key, &message, &pubkey);
         let json = JsonPqKeystore {
             crypto: JsonCrypto {
                 kdf: KdfModule {
@@ -509,12 +510,12 @@ impl PqKeystore {
     /// Decrypt the account seed.
     ///
     /// Returns [`PqError::InvalidPassword`] if the checksum does not match, which also covers a
-    /// modified ciphertext, checksum, salt or KDF parameter.
+    /// modified ciphertext, checksum, salt, KDF parameter or public key.
     pub fn decrypt(&self, password: &[u8]) -> Result<PqAccountSeed, PqError> {
         let crypto = &self.json.crypto;
         let key = decryption_key(password, &crypto.kdf.params)?;
         let cipher_message = crypto.cipher.message.as_bytes();
-        if checksum(&key, cipher_message)[..] != *crypto.checksum.message.as_bytes() {
+        if checksum(&key, cipher_message, &self.pubkey)[..] != *crypto.checksum.message.as_bytes() {
             return Err(PqError::InvalidPassword);
         }
         let mut seed = Zeroizing::new([0; PQ_SEED_LEN]);
@@ -608,11 +609,16 @@ fn decryption_key(password: &[u8], kdf: &Kdf) -> Result<Zeroizing<[u8; 64]>, PqE
     Ok(key)
 }
 
-/// `SHA256(decryption_key[32:64] | cipher_message)`.
-fn checksum(key: &[u8; 64], cipher_message: &[u8]) -> [u8; PQ_CHECKSUM_LEN] {
+/// `SHA256(decryption_key[32:64] | cipher_message | pubkey)`.
+fn checksum(
+    key: &[u8; 64],
+    cipher_message: &[u8],
+    pubkey: &[u8; PQ_PUBKEY_LEN],
+) -> [u8; PQ_CHECKSUM_LEN] {
     let mut hasher = Sha256::new();
     hasher.update(&key[32..]);
     hasher.update(cipher_message);
+    hasher.update(pubkey);
     hasher.finalize().into()
 }
 
