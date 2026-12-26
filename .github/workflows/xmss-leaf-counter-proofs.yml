@@ -1,0 +1,101 @@
+# Checks the Lean proofs of the XMSS leaf counter. Runs only when the crate, its proofs or this
+# file change.
+name: xmss-leaf-counter-proofs
+
+on:
+  push:
+    branches:
+      - unstable
+      - stable
+    paths:
+      - "validator_client/xmss_leaf_counter/**"
+      - ".github/workflows/xmss-leaf-counter-proofs.yml"
+  pull_request:
+    paths:
+      - "validator_client/xmss_leaf_counter/**"
+      - ".github/workflows/xmss-leaf-counter-proofs.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Aeneas must match the rev in lakefile.toml. Charon must match aeneas/charon-pin.
+  CHARON_REV: fea3fc68d445181cf4ce094855a43a17192a2b12
+  AENEAS_REV: 453b09f98f2b593c0544a8ad654b77e2a3bc621a
+  PROOFS: validator_client/xmss_leaf_counter/proofs
+
+jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the Aeneas rev matches lakefile.toml
+        run: |
+          rev=$(sed -n '/name = "aeneas"/,/^$/s/^rev = "\(.*\)"/\1/p' "$PROOFS/lakefile.toml")
+          if [ "$rev" != "$AENEAS_REV" ]; then
+            echo "::error::lakefile.toml pins aeneas $rev but this workflow pins $AENEAS_REV"
+            exit 1
+          fi
+
+      - name: System packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq opam libgmp-dev pkg-config
+
+      - name: Cache Charon and Aeneas
+        id: verif
+        uses: actions/cache@v4
+        with:
+          path: ~/verif
+          key: verif-${{ runner.os }}-${{ env.CHARON_REV }}-${{ env.AENEAS_REV }}
+
+      - name: Build Charon and Aeneas
+        if: steps.verif.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/verif && cd ~/verif
+          git clone -q https://github.com/AeneasVerif/charon
+          git -C charon checkout -q "$CHARON_REV"
+          git clone -q https://github.com/AeneasVerif/aeneas
+          git -C aeneas checkout -q "$AENEAS_REV"
+          tc=$(sed -n 's/^channel = "\(.*\)"/\1/p' charon/rust-toolchain)
+          rustup toolchain install "$tc" --profile minimal \
+            --component rustc-dev,llvm-tools,rust-src,miri,rustfmt
+          (cd charon && make build-charon-rust)
+          opam init -y --bare --disable-sandboxing
+          opam switch create aeneas 5.3.0 -y
+          opam install --switch=aeneas -y calendar core_unix domainslib easy_logging menhir \
+            ocamlformat.0.27.0 ocamlgraph odoc ppx_deriving ppx_deriving_yojson progress \
+            unionFind visitors yojson zarith
+          ln -sfn ~/verif/charon ~/verif/aeneas/charon
+          (cd charon && opam exec --switch=aeneas -- make build-charon-ml)
+          (cd aeneas && opam exec --switch=aeneas -- make build-bin-dir)
+          # The scripts only use bin/, so keep the build folders out of the cache.
+          rm -rf charon/charon/target charon/charon-ml/_build aeneas/src/_build aeneas/tests
+
+      # charon-driver links the rustc of Charon's nightly, so that nightly must be installed.
+      - name: Charon's nightly
+        run: |
+          tc=$(sed -n 's/^channel = "\(.*\)"/\1/p' ~/verif/charon/rust-toolchain)
+          rustup toolchain install "$tc" --profile minimal \
+            --component rustc-dev,llvm-tools,rust-src,miri,rustfmt
+
+      - name: Install elan
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lake packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PROOFS }}/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles(format('{0}/lake-manifest.json', env.PROOFS), format('{0}/lean-toolchain', env.PROOFS)) }}
+
+      - name: Mathlib cache
+        working-directory: ${{ env.PROOFS }}
+        run: lake exe cache get
+
+      - name: Check the proofs
+        run: ${{ env.PROOFS }}/check.sh

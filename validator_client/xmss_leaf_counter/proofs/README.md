@@ -60,6 +60,9 @@ lake build
 `LeafCounterProofs/Axioms.lean` prints the axioms of each theorem. Each must list only
 `propext`, `Classical.choice` and `Quot.sound`. A `sorry` shows up there as `sorryAx`.
 
+`check.sh` regenerates `Generated.lean` and fails if it changed. Then it builds and checks the
+axioms. CI runs it when anything in `validator_client/xmss_leaf_counter` changes.
+
 ## After a change to `../src/lib.rs`
 
 ```sh
@@ -67,7 +70,7 @@ lake build
 lake build
 ```
 
-`extract.sh` writes `Generated.lean` and `Source.sha256`. Commit both. It needs the Charon and
+`extract.sh` writes `Generated.lean`. Commit it. It needs the Charon and
 Aeneas commits that match the Aeneas rev in `lakefile.toml`. Charon is
 `fea3fc68d445181cf4ce094855a43a17192a2b12`.
 

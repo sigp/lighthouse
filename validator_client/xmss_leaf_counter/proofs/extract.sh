@@ -20,6 +20,3 @@ if grep -nw 'axiom\|sorry' "$proofs/LeafCounterProofs/Generated.lean"; then
     echo "error: Generated.lean has an axiom or a sorry" >&2
     exit 1
 fi
-
-# The hash of the Rust the Lean came from, so CI can catch a Rust change with no new Lean.
-sha256sum "$proofs/../src/lib.rs" | cut -d' ' -f1 > "$proofs/LeafCounterProofs/Source.sha256"
