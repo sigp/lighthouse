@@ -59,6 +59,10 @@ macro_rules! map_fork_name_with {
                 let (value, extra_data) = $body;
                 ($t::Heze(value), extra_data)
             }
+            $crate::fork::ForkName::Izar => {
+                let (value, extra_data) = $body;
+                ($t::Izar(value), extra_data)
+            }
         }
     };
 }
