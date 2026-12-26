@@ -85,6 +85,8 @@ struct SeenPartialDataColumnHeader {
 struct CaseConfig {
     #[serde(default)]
     blob_schedule: Option<BlobSchedule>,
+    #[serde(default)]
+    attester_slashings_disabled_epoch: Option<types::Epoch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1408,11 +1410,12 @@ impl<E: EthSpec> GossipValidation<E> {
         }
 
         let case_config: CaseConfig = yaml_decode_file(&config_path)?;
-        let Some(blob_schedule) = case_config.blob_schedule else {
-            return Ok(spec);
-        };
-
-        spec.blob_schedule = blob_schedule;
+        if let Some(blob_schedule) = case_config.blob_schedule {
+            spec.blob_schedule = blob_schedule;
+        }
+        if let Some(epoch) = case_config.attester_slashings_disabled_epoch {
+            spec.attester_slashings_disabled_epoch = epoch;
+        }
         Ok(spec)
     }
 

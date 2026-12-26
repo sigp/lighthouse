@@ -835,6 +835,30 @@ mod ssz_static {
         fn withdrawals() {
             SszLimitHandler::<ProgressiveWithdrawals<Spec>, Spec>::new("Withdrawals").run();
         }
+
+        #[test]
+        fn validator_pq_registration_requests() {
+            SszLimitHandler::<
+                Limited<
+                    ValidatorPqRegistrationRequest,
+                    <Spec as EthSpec>::MaxValidatorPqRegistrationRequestsPerPayload,
+                >,
+                Spec,
+            >::for_forks("ValidatorPQRegistrationRequests", vec![ForkName::Heze])
+            .run();
+        }
+
+        #[test]
+        fn builder_pq_registration_requests() {
+            SszLimitHandler::<
+                Limited<
+                    BuilderPqRegistrationRequest,
+                    <Spec as EthSpec>::MaxBuilderPqRegistrationRequestsPerPayload,
+                >,
+                Spec,
+            >::for_forks("BuilderPQRegistrationRequests", vec![ForkName::Heze])
+            .run();
+        }
     }
 }
 
@@ -1171,34 +1195,42 @@ fn gossip_attester_slashing() {
 
 #[test]
 fn gossip_voluntary_exit() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_voluntary_exit").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards("gossip_voluntary_exit").run();
 }
 
 #[test]
 fn gossip_beacon_attestation() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_attestation").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards("gossip_beacon_attestation")
+        .run();
 }
 
 #[test]
 fn gossip_beacon_aggregate_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_beacon_aggregate_and_proof")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards(
+        "gossip_beacon_aggregate_and_proof",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_bls_to_execution_change() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_bls_to_execution_change")
-        .run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards(
+        "gossip_bls_to_execution_change",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_sync_committee_message() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_sync_committee_message").run();
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards(
+        "gossip_sync_committee_message",
+    )
+    .run();
 }
 
 #[test]
 fn gossip_sync_committee_contribution_and_proof() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas(
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards(
         "gossip_sync_committee_contribution_and_proof",
     )
     .run();
@@ -1206,31 +1238,34 @@ fn gossip_sync_committee_contribution_and_proof() {
 
 #[test]
 fn gossip_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_data_column_sidecar").run();
-}
-
-#[test]
-fn gossip_partial_data_column_sidecar() {
-    GossipValidationHandler::<Spec>::latest_stable_and_gloas("gossip_partial_data_column_sidecar")
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards("gossip_data_column_sidecar")
         .run();
 }
 
 #[test]
+fn gossip_partial_data_column_sidecar() {
+    GossipValidationHandler::<Spec>::latest_stable_and_gloas_onwards(
+        "gossip_partial_data_column_sidecar",
+    )
+    .run();
+}
+
+#[test]
 fn gossip_execution_payload_bid() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_bid").run();
+    GossipValidationHandler::<Spec>::gloas_and_later("gossip_execution_payload_bid").run();
 }
 
 #[test]
 fn gossip_execution_payload_envelope() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_execution_payload_envelope").run();
+    GossipValidationHandler::<Spec>::gloas_and_later("gossip_execution_payload_envelope").run();
 }
 
 #[test]
 fn gossip_payload_attestation_message() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_payload_attestation_message").run();
+    GossipValidationHandler::<Spec>::gloas_and_later("gossip_payload_attestation_message").run();
 }
 
 #[test]
 fn gossip_proposer_preferences() {
-    GossipValidationHandler::<Spec>::gloas_only("gossip_proposer_preferences").run();
+    GossipValidationHandler::<Spec>::gloas_and_later("gossip_proposer_preferences").run();
 }

@@ -2,7 +2,8 @@ use super::common::{load_config, testing_spec_with_config};
 use super::*;
 use crate::decode::{ssz_decode_file, ssz_decode_file_with, ssz_decode_state, yaml_decode_file};
 use ::fork_choice::{
-    AttestationFromBlock, ForkChoiceStore, PayloadStatus as FcPayloadStatus, ProposerHeadError,
+    AttestationFromBlock, Error as ForkChoiceError, ForkChoiceStore,
+    PayloadStatus as FcPayloadStatus, ProposerHeadError,
 };
 use beacon_chain::beacon_proposer_cache::compute_proposer_duties_from_head;
 use beacon_chain::block_verification_types::LookupBlock;
@@ -454,12 +455,8 @@ impl<E: EthSpec> Case for ForkChoiceTest<E> {
         // introduced in Fulu makes this consistent with the specification from Fulu onward.
         // See: https://github.com/ethereum/consensus-specs/pull/5547
         const IGNORED_PRE_FULU_CASES: &[&str] = &["epoch_boundary"];
-        // The compliance generator applies block attestations after it imports queued child
-        // blocks, so the expected checks do not match the documented step order.
-        const IGNORED_COMPLIANCE_CASES: &[&str] = &["block_tree_test_5_196133628_1"];
 
         if IGNORED_FAST_CONFIRMATION_CASES.contains(&self.description.as_str())
-            || IGNORED_COMPLIANCE_CASES.contains(&self.description.as_str())
             || (!fork_name.fulu_enabled()
                 && IGNORED_PRE_FULU_CASES.contains(&self.description.as_str()))
         {
@@ -803,9 +800,9 @@ impl<E: EthSpec> Tester<E> {
     ) -> Result<(), Error> {
         let block_root = block.canonical_root();
 
-        // If the block has already been imported, we treat is as a no-op success.
+        // If the block has already been imported, only its attestations are applied again.
         if self.imported_blocks.borrow().contains(&block_root) {
-            return Ok(());
+            return self.reprocess_block_attestations(&block);
         }
 
         let mut data_column_success = true;
@@ -875,9 +872,9 @@ impl<E: EthSpec> Tester<E> {
     ) -> Result<(), Error> {
         let block_root = block.canonical_root();
 
-        // If the block has already been imported, we treat is as a no-op success.
+        // If the block has already been imported, only its attestations are applied again.
         if self.imported_blocks.borrow().contains(&block_root) {
-            return Ok(());
+            return self.reprocess_block_attestations(&block);
         }
 
         let mut blob_success = true;
@@ -973,6 +970,40 @@ impl<E: EthSpec> Tester<E> {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Apply the attestations of an already imported block to fork choice again.
+    ///
+    /// The spec tests apply a block's attestations on every delivery of the block. A vote that was
+    /// ignored on the first delivery can count on a later one, e.g. a vote for a payload that was
+    /// not yet verified.
+    fn reprocess_block_attestations(&self, block: &SignedBeaconBlock<E>) -> Result<(), Error> {
+        for attestation in block.message().body().attestations() {
+            let attestation = attestation.clone_as_attestation();
+            // The target can be missing if it has been pruned.
+            let Some(indexed_attestation) =
+                self.indexed_attestation_from_target_state(&attestation)?
+            else {
+                continue;
+            };
+            let mut fork_choice = self.harness.chain.canonical_head.fork_choice_write_lock();
+            let current_slot = fork_choice.fc_store().get_current_slot();
+            match fork_choice.on_attestation(
+                current_slot,
+                indexed_attestation.to_ref(),
+                AttestationFromBlock::True,
+                &self.spec,
+            ) {
+                // Invalid attestations are ignored, as they are when importing a block.
+                Ok(()) | Err(ForkChoiceError::InvalidAttestation(_)) => {}
+                Err(e) => {
+                    return Err(Error::InternalError(format!(
+                        "block attestation import failed with {e:?}"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

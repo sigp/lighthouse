@@ -846,7 +846,7 @@ impl<E: EthSpec + TypeName> Handler for ForkChoiceComplianceHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        // consensus-spec-tests v1.7.0-beta.6 has no Heze `fork_choice_compliance` vectors.
+        // consensus-spec-tests v1.7.3 has no Heze `fork_choice_compliance` vectors.
         vec![ForkName::Heze]
     }
 }
@@ -1151,15 +1151,15 @@ impl<E> GossipValidationHandler<E> {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
 
-    pub fn latest_stable_and_gloas(handler_name: &'static str) -> Self {
+    pub fn latest_stable_and_gloas_onwards(handler_name: &'static str) -> Self {
         Self::for_forks(
             handler_name,
-            vec![ForkName::latest_stable(), ForkName::Gloas],
+            vec![ForkName::latest_stable(), ForkName::Gloas, ForkName::Heze],
         )
     }
 
-    pub fn gloas_only(handler_name: &'static str) -> Self {
-        Self::for_forks(handler_name, vec![ForkName::Gloas])
+    pub fn gloas_and_later(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, ForkName::list_all()[7..].to_vec())
     }
 }
 
@@ -1339,11 +1339,6 @@ impl<E: EthSpec + TypeName> Handler for MerkleProofValidityHandler<E> {
 
     fn is_enabled_for_fork(&self, fork_name: ForkName) -> bool {
         fork_name.altair_enabled()
-    }
-
-    fn disabled_forks(&self) -> Vec<ForkName> {
-        // TODO(gloas): remove once we have Heze light client tests
-        vec![ForkName::Heze]
     }
 }
 
