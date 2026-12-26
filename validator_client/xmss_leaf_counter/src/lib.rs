@@ -9,7 +9,7 @@
 //!
 //! When the batch runs out, call [`reserve_batch`], write the new counter to disk, then call
 //! [`load_batch`]. On restore or import, call [`raise_counter`] to move the
-//! counter past any used leaves.
+//! counter past any used leaves, then start from an [`empty_batch`].
 //!
 //! Written in a subset of Rust that Aeneas supports.
 
