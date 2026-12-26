@@ -1,0 +1,26 @@
+[package]
+name = "xmss"
+version = "0.1.0"
+edition = { workspace = true }
+
+[features]
+arbitrary = ["dep:arbitrary"]
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+ethereum_ssz = { workspace = true }
+ethereum_ssz_derive = { workspace = true }
+hex = { workspace = true }
+lean_xmss = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tree_hash = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+ethereum_hashing = { workspace = true }
+serde_json = { workspace = true }
+
+[[bench]]
+name = "benchmark"
+harness = false
