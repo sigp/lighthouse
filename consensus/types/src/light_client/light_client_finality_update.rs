@@ -186,6 +186,7 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
                 signature_slot,
             }),
             ForkName::Heze => return Err(LightClientError::HezeNotImplemented),
+            ForkName::Izar => return Err(LightClientError::IzarNotImplemented),
             ForkName::Base => return Err(LightClientError::AltairForkNotActive),
         };
 
@@ -241,7 +242,7 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
             }
             ForkName::Fulu => Self::Fulu(LightClientFinalityUpdateFulu::from_ssz_bytes(bytes)?),
             ForkName::Gloas => Self::Gloas(LightClientFinalityUpdateGloas::from_ssz_bytes(bytes)?),
-            ForkName::Base | ForkName::Heze => {
+            ForkName::Base | ForkName::Heze | ForkName::Izar => {
                 return Err(ssz::DecodeError::BytesInvalid(format!(
                     "LightClientFinalityUpdate decoding for {fork_name} not implemented"
                 )));
@@ -264,6 +265,7 @@ impl<E: EthSpec> LightClientFinalityUpdate<E> {
             ForkName::Fulu => <LightClientFinalityUpdateFulu<E> as Encode>::ssz_fixed_len(),
             ForkName::Gloas => <LightClientFinalityUpdateGloas<E> as Encode>::ssz_fixed_len(),
             ForkName::Heze => 0,
+            ForkName::Izar => 0,
         };
         // `2 *` because there are two headers in the update
         fixed_size + 2 * LightClientHeader::<E>::ssz_max_var_len_for_fork(fork_name)
@@ -322,6 +324,12 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for LightClientFinalityU
             ForkName::Heze => {
                 return Err(serde::de::Error::custom(format!(
                     "LightClientBootstrap failed to deserialize: unsupported fork '{}'",
+                    context
+                )));
+            }
+            ForkName::Izar => {
+                return Err(serde::de::Error::custom(format!(
+                    "LightClientFinalityUpdate failed to deserialize: unsupported fork '{}'",
                     context
                 )));
             }

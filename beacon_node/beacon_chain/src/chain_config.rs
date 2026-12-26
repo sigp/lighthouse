@@ -153,10 +153,12 @@ impl FastConfirmationMode {
 
 impl ChainConfig {
     pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
+        // EIP-8560 ends at Izar.
         epoch
             >= self
                 .attester_slashings_disabled_epoch
                 .unwrap_or(spec.attester_slashings_disabled_epoch)
+            && !spec.fork_name_at_epoch(epoch).izar_enabled()
     }
 }
 
@@ -228,6 +230,11 @@ mod attester_slashings_tests {
         assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
         assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
         assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The rule ends at Izar.
+        spec.izar_fork_epoch = Some(Epoch::new(20));
+        assert!(config.attester_slashings_disabled(Epoch::new(19), &spec));
+        assert!(!config.attester_slashings_disabled(Epoch::new(20), &spec));
 
         // The CLI override wins over the network config.
         let early = ChainConfig {
