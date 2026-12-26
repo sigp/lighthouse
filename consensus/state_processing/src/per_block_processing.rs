@@ -591,6 +591,8 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         }
     );
 
+    // TODO(heze): use the Heze variant once the payload envelope is fork-aware:
+    // https://github.com/sigp/lighthouse/pull/10797
     apply_parent_execution_payload(state, ExecutionRequestsRef::Gloas(requests), spec)
 }
 
