@@ -217,20 +217,52 @@ impl SlashingDatabase {
         Ok(value)
     }
 
-    /// The XMSS leaf counter of `key`, or 0 if it has none.
+    /// The XMSS leaf counter of `key`. Errors if `key` isn't registered, so a new or deleted DB
+    /// never starts a used key at 0.
     pub fn xmss_leaf_counter_in_txn(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
     ) -> Result<u64, NotSafe> {
-        let counter = txn
-            .query_row(
-                "SELECT counter FROM xmss_leaf_counters WHERE public_key = ?1",
-                params![key.as_bytes().as_slice()],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        u64::try_from(counter.unwrap_or(0)).map_err(|_| NotSafe::ConsistencyError)
+        self.find_xmss_leaf_counter_in_txn(txn, key)?
+            .ok_or(NotSafe::UnregisteredXmssKey(*key))
+    }
+
+    fn find_xmss_leaf_counter_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+    ) -> Result<Option<u64>, NotSafe> {
+        txn.query_row(
+            "SELECT counter FROM xmss_leaf_counters WHERE public_key = ?1",
+            params![key.as_bytes().as_slice()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|counter| u64::try_from(counter).map_err(|_| NotSafe::ConsistencyError))
+        .transpose()
+    }
+
+    /// Registers `key` with its counter at `floor`, and returns the counter. A new key starts at
+    /// 1, because leaf 0 signs the registration. An imported key starts past any used leaves.
+    /// If `key` is already registered, this only raises its counter.
+    pub fn register_xmss_key_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        floor: u64,
+    ) -> Result<u64, NotSafe> {
+        let counter = match self.find_xmss_leaf_counter_in_txn(txn, key)? {
+            Some(counter) => raise_counter(counter, floor),
+            None => floor,
+        };
+        self.set_xmss_leaf_counter_in_txn(txn, key, counter)?;
+        Ok(counter)
+    }
+
+    /// As for `register_xmss_key_in_txn`, in its own transaction.
+    pub fn register_xmss_key(&self, key: &XmssPublicKey, floor: u64) -> Result<u64, NotSafe> {
+        self.with_transaction(|txn| self.register_xmss_key_in_txn(txn, key, floor))
     }
 
     fn set_xmss_leaf_counter_in_txn(

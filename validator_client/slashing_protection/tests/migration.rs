@@ -77,9 +77,9 @@ fn add_xmss_leaf_counters_table() {
     let leaves = xmss_leaf_counter::KeyLeaves(1 << 32);
 
     db.with_transaction(|txn| {
-        assert_eq!(db.xmss_leaf_counter_in_txn(txn, &key)?, 0);
+        assert_eq!(db.register_xmss_key_in_txn(txn, &key, 1)?, 1);
         db.reserve_xmss_leaves_in_txn(txn, &key, 4, leaves)?;
-        assert_eq!(db.xmss_leaf_counter_in_txn(txn, &key)?, 4);
+        assert_eq!(db.xmss_leaf_counter_in_txn(txn, &key)?, 5);
         Ok::<_, NotSafe>(())
     })
     .unwrap();
@@ -90,5 +90,5 @@ fn add_xmss_leaf_counters_table() {
     let counter = db
         .with_transaction(|txn| db.xmss_leaf_counter_in_txn(txn, &key))
         .unwrap();
-    assert_eq!(counter, 4);
+    assert_eq!(counter, 5);
 }

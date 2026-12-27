@@ -26,8 +26,13 @@ fn counter(db: &SlashingDatabase, key: &XmssPublicKey) -> u64 {
         .unwrap()
 }
 
+/// A new DB with keys 0 and 1 registered. Leaf 0 signs the registration, so they start at 1.
 fn new_db(path: &Path) -> SlashingDatabase {
-    SlashingDatabase::create(path).unwrap()
+    let db = SlashingDatabase::create(path).unwrap();
+    for i in 0..2 {
+        db.register_xmss_key(&key(i), 1).unwrap();
+    }
+    db
 }
 
 #[test]
@@ -37,10 +42,10 @@ fn allocates_leaves_in_order() {
     let leaves = XmssLeaves::new(batch_size(2));
     let k = key(0);
 
-    for expected in 0..5 {
+    for expected in 1..6 {
         assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(expected)));
     }
-    assert_eq!(counter(&db, &k), 6);
+    assert_eq!(counter(&db, &k), 7);
 }
 
 #[test]
@@ -49,9 +54,9 @@ fn keys_have_their_own_counters() {
     let db = new_db(&dir.path().join("db.sqlite"));
     let leaves = XmssLeaves::new(batch_size(4));
 
-    assert_eq!(leaves.next_leaf(&db, &key(0), FULL_KEY), Ok(Some(0)));
-    assert_eq!(leaves.next_leaf(&db, &key(1), FULL_KEY), Ok(Some(0)));
     assert_eq!(leaves.next_leaf(&db, &key(0), FULL_KEY), Ok(Some(1)));
+    assert_eq!(leaves.next_leaf(&db, &key(1), FULL_KEY), Ok(Some(1)));
+    assert_eq!(leaves.next_leaf(&db, &key(0), FULL_KEY), Ok(Some(2)));
 }
 
 #[test]
@@ -62,12 +67,12 @@ fn restart_skips_the_rest_of_the_batch() {
     {
         let db = new_db(&path);
         let leaves = XmssLeaves::new(batch_size(64));
-        assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(0)));
+        assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(1)));
     }
 
     let db = SlashingDatabase::open(&path).unwrap();
     let leaves = XmssLeaves::new(batch_size(64));
-    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(64)));
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(65)));
 }
 
 #[test]
@@ -77,7 +82,7 @@ fn out_of_leaves() {
     let leaves = XmssLeaves::new(batch_size(64));
     let k = key(0);
 
-    for expected in 0..3 {
+    for expected in 1..3 {
         assert_eq!(leaves.next_leaf(&db, &k, KeyLeaves(3)), Ok(Some(expected)));
     }
     assert_eq!(leaves.next_leaf(&db, &k, KeyLeaves(3)), Ok(None));
@@ -91,7 +96,7 @@ fn raise_counter_drops_the_batch() {
     let leaves = XmssLeaves::new(batch_size(64));
     let k = key(0);
 
-    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(0)));
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(1)));
     leaves.raise_counter(&db, &k, 100).unwrap();
     assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(100)));
 
@@ -107,8 +112,8 @@ fn failed_counter_write_gives_no_leaf() {
     let db = new_db(&dir.path().join("db.sqlite"));
     let leaves = XmssLeaves::new(batch_size(2));
     let k = key(0);
-    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(0)));
     assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(1)));
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(2)));
 
     // Make every counter write fail.
     db.with_transaction(|txn| {
@@ -120,14 +125,14 @@ fn failed_counter_write_gives_no_leaf() {
     })
     .unwrap();
     assert!(leaves.next_leaf(&db, &k, FULL_KEY).is_err());
-    assert_eq!(counter(&db, &k), 2);
+    assert_eq!(counter(&db, &k), 3);
 
     db.with_transaction(|txn| {
         txn.execute_batch("DROP TRIGGER fail_write")
             .map_err(NotSafe::from)
     })
     .unwrap();
-    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(2)));
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(3)));
 }
 
 #[test]
@@ -141,7 +146,7 @@ fn db_behind_memory_is_an_error() {
     std::fs::copy(&path, &backup).unwrap();
 
     let db = SlashingDatabase::open(&path).unwrap();
-    for expected in 0..4 {
+    for expected in 1..5 {
         assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(expected)));
     }
 
@@ -153,6 +158,55 @@ fn db_behind_memory_is_an_error() {
         leaves.next_leaf(&db, &k, FULL_KEY),
         Err(NotSafe::ConsistencyError)
     );
+}
+
+#[test]
+fn unregistered_key_is_an_error() {
+    let dir = tempdir().unwrap();
+    let db = new_db(&dir.path().join("db.sqlite"));
+    let leaves = XmssLeaves::new(batch_size(4));
+    let k = key(9);
+
+    assert_eq!(
+        leaves.next_leaf(&db, &k, FULL_KEY),
+        Err(NotSafe::UnregisteredXmssKey(k))
+    );
+    assert_eq!(
+        leaves.raise_counter(&db, &k, 10),
+        Err(NotSafe::UnregisteredXmssKey(k))
+    );
+}
+
+#[test]
+fn deleted_db_is_an_error() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let k = key(0);
+    {
+        let db = new_db(&path);
+        let leaves = XmssLeaves::new(batch_size(4));
+        assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(1)));
+    }
+
+    // A fresh DB doesn't know the key, so it must not start it at 0.
+    std::fs::remove_file(&path).unwrap();
+    let db = SlashingDatabase::create(&path).unwrap();
+    let leaves = XmssLeaves::new(batch_size(4));
+    assert_eq!(
+        leaves.next_leaf(&db, &k, FULL_KEY),
+        Err(NotSafe::UnregisteredXmssKey(k))
+    );
+}
+
+#[test]
+fn register_never_lowers_the_counter() {
+    let dir = tempdir().unwrap();
+    let db = new_db(&dir.path().join("db.sqlite"));
+    let k = key(0);
+
+    assert_eq!(db.register_xmss_key(&k, 50), Ok(50));
+    assert_eq!(db.register_xmss_key(&k, 1), Ok(50));
+    assert_eq!(counter(&db, &k), 50);
 }
 
 #[test]
@@ -205,14 +259,16 @@ proptest! {
     #[test]
     fn no_leaf_twice(
         size in 1..8u64,
+        start in 0..4u64,
         len in 0..200u64,
         steps in prop::collection::vec(step(), 0..200),
     ) {
         let dir = tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
         let k = key(0);
-        let key_leaves = KeyLeaves(len);
-        let mut db = Some(new_db(&path));
+        let key_leaves = KeyLeaves(start + len);
+        let mut db = Some(SlashingDatabase::create(&path).unwrap());
+        db.as_ref().unwrap().register_xmss_key(&k, start).unwrap();
         let mut leaves = XmssLeaves::new(batch_size(size));
         let mut backups = vec![];
         let mut used = HashSet::new();
@@ -226,11 +282,11 @@ proptest! {
                         Some(leaf) => {
                             let leaf = u64::from(leaf);
                             prop_assert!(used.insert(leaf), "leaf {leaf} allocated twice");
-                            prop_assert!(leaf < len);
+                            prop_assert!(start <= leaf && leaf < key_leaves.0);
                             prop_assert!(leaf < counter(db, &k), "leaf {leaf} is not on disk");
                             above_used = above_used.max(leaf + 1);
                         }
-                        None => prop_assert!(counter(db, &k) >= len),
+                        None => prop_assert!(counter(db, &k) >= key_leaves.0),
                     }
                 }
                 Step::Crash => leaves = XmssLeaves::new(batch_size(size)),
