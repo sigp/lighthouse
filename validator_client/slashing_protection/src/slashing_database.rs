@@ -1,5 +1,6 @@
 use crate::signed_attestation::InvalidAttestation;
 use crate::signed_block::InvalidBlock;
+use crate::xmss_leaves::XmssBatches;
 use crate::{NotSafe, Safe, SignedAttestation, SignedBlock, SigningRoot, signing_root_from_row};
 use bls::PublicKeyBytes;
 use eip_3076::{
@@ -38,6 +39,7 @@ pub const VALIDATORS_ENABLED_CID: i64 = 2;
 #[derive(Debug, Clone)]
 pub struct SlashingDatabase {
     conn_pool: Pool,
+    pub(crate) xmss_batches: XmssBatches,
 }
 
 /// Whether to check slashability of a message.
@@ -112,7 +114,10 @@ impl SlashingDatabase {
         Self::apply_schema_migrations(&txn)?;
         txn.commit()?;
 
-        Ok(Self { conn_pool })
+        Ok(Self {
+            conn_pool,
+            xmss_batches: XmssBatches::default(),
+        })
     }
 
     /// Open an existing `SlashingDatabase` from disk.
@@ -120,7 +125,10 @@ impl SlashingDatabase {
     /// This will automatically check for and apply the latest schema migrations.
     pub fn open(path: &Path) -> Result<Self, NotSafe> {
         let conn_pool = Self::open_conn_pool(path)?;
-        let db = Self { conn_pool };
+        let db = Self {
+            conn_pool,
+            xmss_batches: XmssBatches::default(),
+        };
         db.with_transaction(Self::apply_schema_migrations)?;
         Ok(db)
     }
@@ -243,10 +251,8 @@ impl SlashingDatabase {
         .transpose()
     }
 
-    /// Registers `key` with its counter at `floor`, and returns the counter. A new key starts at
-    /// 1, because leaf 0 signs the registration. An imported key starts past any used leaves.
-    /// If `key` is already registered, this only raises its counter.
-    pub fn register_xmss_key_in_txn(
+    /// Sets the counter of a new `key` to `floor`, or raises it to `floor` if `key` exists.
+    pub(crate) fn register_xmss_key_in_txn(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
@@ -258,11 +264,6 @@ impl SlashingDatabase {
         };
         self.set_xmss_leaf_counter_in_txn(txn, key, counter)?;
         Ok(counter)
-    }
-
-    /// As for `register_xmss_key_in_txn`, in its own transaction.
-    pub fn register_xmss_key(&self, key: &XmssPublicKey, floor: u64) -> Result<u64, NotSafe> {
-        self.with_transaction(|txn| self.register_xmss_key_in_txn(txn, key, floor))
     }
 
     fn set_xmss_leaf_counter_in_txn(
@@ -284,7 +285,7 @@ impl SlashingDatabase {
     /// counter and the reservation, or `None` if the key is out of leaves.
     ///
     /// Only load the batch after the transaction commits.
-    pub fn reserve_xmss_leaves_in_txn(
+    pub(crate) fn reserve_xmss_leaves_in_txn(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
@@ -299,9 +300,8 @@ impl SlashingDatabase {
         Ok((counter, reservation))
     }
 
-    /// Moves the XMSS leaf counter of `key` up to `floor` on restore or import, and returns
-    /// it. `floor` must be past any used leaves.
-    pub fn raise_xmss_leaf_counter_in_txn(
+    /// Raises the counter of a registered `key` to `floor`.
+    pub(crate) fn raise_xmss_leaf_counter_in_txn(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,

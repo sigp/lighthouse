@@ -21,7 +21,6 @@ pub use crate::slashing_database::{
     CheckSlashability, InterchangeError, InterchangeImportOutcome,
     SUPPORTED_INTERCHANGE_FORMAT_VERSION, SlashingDatabase,
 };
-pub use crate::xmss_leaves::XmssLeaves;
 use bls::PublicKeyBytes;
 use rusqlite::Error as SQLError;
 use std::fmt::Display;

@@ -76,13 +76,9 @@ fn add_xmss_leaf_counters_table() {
     let key = xmss::XmssPublicKey::from_bytes(&[1; xmss::XMSS_PUBLIC_KEY_BYTES_LEN]).unwrap();
     let leaves = xmss_leaf_counter::KeyLeaves(1 << 32);
 
-    db.with_transaction(|txn| {
-        assert_eq!(db.register_xmss_key_in_txn(txn, &key, 1)?, 1);
-        db.reserve_xmss_leaves_in_txn(txn, &key, 4, leaves)?;
-        assert_eq!(db.xmss_leaf_counter_in_txn(txn, &key)?, 5);
-        Ok::<_, NotSafe>(())
-    })
-    .unwrap();
+    let batch_size = std::num::NonZeroU64::new(4).unwrap();
+    assert_eq!(db.register_xmss_key(&key, 1), Ok(1));
+    assert_eq!(db.next_xmss_leaf(&key, leaves, batch_size), Ok(Some(1)));
 
     // Opening again keeps the counter.
     drop(db);
