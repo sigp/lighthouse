@@ -11460,6 +11460,7 @@ name = "xmss_leaf_counter"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "xmss",
 ]
 
 [[package]]

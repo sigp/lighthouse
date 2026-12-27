@@ -2,6 +2,12 @@ use super::*;
 use proptest::prelude::*;
 use std::collections::HashSet;
 
+/// Fails to compile if `LeafIndex` stops matching the `xmss` crate.
+#[allow(dead_code)]
+fn same_leaf_index(leaf: xmss::LeafIndex) -> LeafIndex {
+    leaf
+}
+
 const FULL_KEY: KeyLeaves = KeyLeaves(LEAVES);
 
 /// Reserves a batch, writes the counter to disk and loads the batch.

@@ -7,3 +7,4 @@ edition = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+xmss = { workspace = true }
