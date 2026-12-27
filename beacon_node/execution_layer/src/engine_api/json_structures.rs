@@ -646,7 +646,7 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
 /// Parse an EIP-7685 `JsonExecutionRequests` list using the request types for the fork.
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
-/// Builder requests are only valid from Gloas onwards, and PQ registration requests from Heze.
+/// Builder requests are only valid from Gloas onwards, and PQ registration requests only in Heze.
 pub(crate) fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
@@ -657,12 +657,18 @@ pub(crate) fn parse_execution_requests<E: EthSpec>(
         })
     }
 
-    let mut requests = if fork_name.heze_enabled() {
-        ExecutionRequests::Heze(ExecutionRequestsHeze::<E>::default())
-    } else if fork_name.gloas_enabled() {
-        ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
-    } else {
-        ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default())
+    let mut requests = match fork_name {
+        ForkName::Base
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu => ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default()),
+        ForkName::Gloas | ForkName::Izar => {
+            ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
+        }
+        ForkName::Heze => ExecutionRequests::Heze(ExecutionRequestsHeze::<E>::default()),
     };
     let mut prev_prefix: Option<RequestType> = None;
     for (i, request) in value.0.into_iter().enumerate() {
@@ -1608,6 +1614,10 @@ mod tests {
                     ForkName::Fulu => assert!(matches!(
                         parsed.unwrap(),
                         ExecutionRequests::Electra(requests) if requests.deposits.to_vec() == deposits
+                    )),
+                    ForkName::Izar => assert!(matches!(
+                        parsed.unwrap(),
+                        ExecutionRequests::Gloas(requests) if requests.deposits.to_vec() == deposits
                     )),
                     _ => assert!(matches!(
                         parsed.unwrap(),

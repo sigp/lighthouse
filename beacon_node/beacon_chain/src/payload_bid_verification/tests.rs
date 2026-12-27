@@ -14,10 +14,11 @@ use store::{HotColdDB, StoreConfig, StoreOp};
 use types::{
     Address, BeaconState, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint,
     Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
-    ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze, ExecutionPayloadHeader,
-    ExecutionPayloadHeaderFulu, Hash256, ProposerPreferences, SignedBeaconBlock,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar,
+    ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequestsGloas, ForkName, Hash256,
+    ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -331,22 +332,21 @@ impl TestContext {
         slot: Slot,
         builder_exit: BuilderExitRequest,
     ) {
-        let envelope = if self.spec.fork_name_at_slot::<E>(slot).heze_enabled() {
-            let mut envelope = ExecutionPayloadEnvelopeHeze::<E>::empty();
-            envelope
-                .execution_requests
-                .builder_exits
-                .push(builder_exit)
-                .unwrap();
-            ExecutionPayloadEnvelope::Heze(envelope)
-        } else {
-            let mut envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
-            envelope
-                .execution_requests
-                .builder_exits
-                .push(builder_exit)
-                .unwrap();
-            ExecutionPayloadEnvelope::Gloas(envelope)
+        let mut execution_requests = ExecutionRequestsGloas::<E>::default();
+        execution_requests.builder_exits.push(builder_exit).unwrap();
+        let envelope = match self.spec.fork_name_at_slot::<E>(slot) {
+            ForkName::Heze => ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
+                execution_requests: (&execution_requests).into(),
+                ..ExecutionPayloadEnvelopeHeze::empty()
+            }),
+            ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
+                execution_requests,
+                ..ExecutionPayloadEnvelopeIzar::empty()
+            }),
+            _ => ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+                execution_requests,
+                ..ExecutionPayloadEnvelopeGloas::empty()
+            }),
         };
         self.store
             .put_payload_envelope(

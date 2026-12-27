@@ -166,6 +166,19 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeHeze<E> {
     }
 }
 
+impl<E: EthSpec> ExecutionPayloadEnvelopeIzar<E> {
+    /// Returns an empty envelope with all fields zeroed.
+    pub fn empty() -> Self {
+        Self {
+            payload: ExecutionPayloadGloas::default(),
+            execution_requests: ExecutionRequestsGloas::default(),
+            builder_index: 0,
+            beacon_block_root: Hash256::zero(),
+            parent_beacon_block_root: Hash256::zero(),
+        }
+    }
+}
+
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeGloas<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeHeze<E> {}
