@@ -22,12 +22,9 @@ pub type LeafIndex = u32;
 /// Number of leaves in a full key.
 const LEAVES: u64 = 1 << 32;
 
-/// Leaves `first..limit` this key can use.
+/// Number of leaves in this key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    pub first: u64,
-    pub limit: u64,
-}
+pub struct KeyLeaves(pub u64);
 
 /// Reserved leaves `next..end` that haven't been allocated yet.
 #[derive(Debug, PartialEq, Eq)]
@@ -55,16 +52,15 @@ pub fn empty_batch(counter: u64) -> Batch {
 }
 
 /// Reserves the next `size` leaves and returns the new counter, or `None` if the key is out
-/// of leaves. Stops at `window.limit` or 2^32.
-pub fn reserve_batch(counter: u64, size: u64, window: &Window) -> Option<Reservation> {
-    let limit = min(window.limit, LEAVES);
-    let from = max(counter, window.first);
-    if from >= limit {
+/// of leaves. Stops at the key's last leaf or 2^32.
+pub fn reserve_batch(counter: u64, size: u64, leaves: KeyLeaves) -> Option<Reservation> {
+    let limit = min(leaves.0, LEAVES);
+    if counter >= limit {
         return None;
     }
-    let room = limit - from;
+    let room = limit - counter;
     if size <= room {
-        Some(Reservation(from + size))
+        Some(Reservation(counter + size))
     } else {
         Some(Reservation(limit))
     }
@@ -72,8 +68,8 @@ pub fn reserve_batch(counter: u64, size: u64, window: &Window) -> Option<Reserva
 
 /// Loads the batch from [`reserve_batch`]. Only call this after `reservation` is written to disk.
 // TODO: enforce the disk write before load_batch in the type system (e.g. a `Committed` type).
-pub fn load_batch(batch: &Batch, counter: u64, reservation: Reservation, window: &Window) -> Batch {
-    let next = max(max(batch.next, counter), window.first);
+pub fn load_batch(batch: &Batch, counter: u64, reservation: Reservation) -> Batch {
+    let next = max(batch.next, counter);
     let end = max(reservation.0, next);
     Batch { next, end }
 }
