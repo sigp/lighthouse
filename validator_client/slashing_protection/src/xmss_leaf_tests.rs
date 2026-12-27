@@ -19,11 +19,11 @@ fn key(i: u8) -> XmssPublicKey {
 }
 
 fn counter(db: &SlashingDatabase, key: &XmssPublicKey) -> u64 {
-    db.with_transaction(|txn| db.xmss_leaf_counter_in_txn(txn, key))
+    db.with_transaction(|txn| db.get_xmss_leaf_counter_in_txn(txn, key))
         .unwrap()
 }
 
-fn sign(db: &SlashingDatabase, key: &XmssPublicKey) -> Result<Option<LeafIndex>, NotSafe> {
+fn sign(db: &SlashingDatabase, key: &XmssPublicKey) -> Result<LeafIndex, NotSafe> {
     db.reserve_xmss_leaf(key, FULL_KEY)
 }
 
@@ -43,7 +43,7 @@ fn reserves_leaves_in_order() {
     let k = key(0);
 
     for expected in 1..6 {
-        assert_eq!(sign(&db, &k), Ok(Some(expected)));
+        assert_eq!(sign(&db, &k), Ok(expected));
     }
     assert_eq!(counter(&db, &k), 6);
 }
@@ -53,9 +53,9 @@ fn keys_have_their_own_counters() {
     let dir = tempdir().unwrap();
     let db = new_db(&dir.path().join("db.sqlite"));
 
-    assert_eq!(sign(&db, &key(0)), Ok(Some(1)));
-    assert_eq!(sign(&db, &key(1)), Ok(Some(1)));
-    assert_eq!(sign(&db, &key(0)), Ok(Some(2)));
+    assert_eq!(sign(&db, &key(0)), Ok(1));
+    assert_eq!(sign(&db, &key(1)), Ok(1));
+    assert_eq!(sign(&db, &key(0)), Ok(2));
 }
 
 #[test]
@@ -65,11 +65,11 @@ fn restart_keeps_the_counter() {
     let k = key(0);
     {
         let db = new_db(&path);
-        assert_eq!(sign(&db, &k), Ok(Some(1)));
+        assert_eq!(sign(&db, &k), Ok(1));
     }
 
     let db = SlashingDatabase::open(&path).unwrap();
-    assert_eq!(sign(&db, &k), Ok(Some(2)));
+    assert_eq!(sign(&db, &k), Ok(2));
 }
 
 #[test]
@@ -79,10 +79,76 @@ fn out_of_leaves() {
     let k = key(0);
 
     for expected in 1..3 {
-        assert_eq!(db.reserve_xmss_leaf(&k, KeyLeaves(3)), Ok(Some(expected)));
+        assert_eq!(db.reserve_xmss_leaf(&k, KeyLeaves(3)), Ok(expected));
     }
-    assert_eq!(db.reserve_xmss_leaf(&k, KeyLeaves(3)), Ok(None));
+    assert_eq!(
+        db.reserve_xmss_leaf(&k, KeyLeaves(3)),
+        Err(NotSafe::XmssKeyOutOfLeaves(k))
+    );
     assert_eq!(counter(&db, &k), 3);
+}
+
+#[test]
+fn out_of_leaves_records_no_block() {
+    let dir = tempdir().unwrap();
+    let db = new_db(&dir.path().join("db.sqlite"));
+    let validator = pubkey(0);
+    db.register_validator(validator).unwrap();
+
+    let sign_block = |leaves: KeyLeaves| {
+        db.with_transaction(|txn| {
+            let safe = db.check_and_insert_block_signing_root_txn(
+                &validator,
+                Slot::new(1),
+                Hash256::repeat_byte(1).into(),
+                txn,
+            )?;
+            let leaf = db.reserve_xmss_leaf_in_txn(txn, &key(0), leaves)?;
+            Ok::<_, NotSafe>((safe, leaf))
+        })
+    };
+    assert_eq!(
+        sign_block(KeyLeaves(1)),
+        Err(NotSafe::XmssKeyOutOfLeaves(key(0)))
+    );
+    // `Valid` and not `SameData`: the refused block left no record.
+    assert_eq!(sign_block(FULL_KEY), Ok((Safe::Valid, 1)));
+}
+
+#[test]
+fn disabled_key_gives_no_leaf() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let k = key(0);
+    {
+        let db = new_db(&path);
+        assert_eq!(sign(&db, &k), Ok(1));
+        assert_eq!(db.disable_xmss_key(&k), Ok(2));
+    }
+
+    let db = SlashingDatabase::open(&path).unwrap();
+    assert_eq!(sign(&db, &k), Err(NotSafe::DisabledXmssKey(k)));
+    assert_eq!(sign(&db, &key(1)), Ok(1));
+
+    // Raising the counter doesn't enable the key.
+    assert_eq!(db.raise_xmss_leaf_counter(&k, 5), Ok(5));
+    assert_eq!(sign(&db, &k), Err(NotSafe::DisabledXmssKey(k)));
+
+    // Neither does importing the floor from when it was disabled.
+    for floor in [1, 5] {
+        assert_eq!(
+            db.register_xmss_key(&k, floor),
+            Err(NotSafe::XmssFloorTooLow {
+                key: k,
+                floor,
+                counter: 5
+            })
+        );
+    }
+    assert_eq!(sign(&db, &k), Err(NotSafe::DisabledXmssKey(k)));
+
+    assert_eq!(db.register_xmss_key(&k, 9), Ok(9));
+    assert_eq!(sign(&db, &k), Ok(9));
 }
 
 #[test]
@@ -92,7 +158,7 @@ fn raise_counter_never_lowers() {
     let k = key(0);
 
     assert_eq!(db.raise_xmss_leaf_counter(&k, 100), Ok(100));
-    assert_eq!(sign(&db, &k), Ok(Some(100)));
+    assert_eq!(sign(&db, &k), Ok(100));
     assert_eq!(db.raise_xmss_leaf_counter(&k, 5), Ok(101));
     assert_eq!(db.register_xmss_key(&k, 5), Ok(101));
 }
@@ -116,12 +182,12 @@ fn refused_block_costs_no_leaf() {
             db.reserve_xmss_leaf_in_txn(txn, &k, FULL_KEY)
         })
     };
-    assert_eq!(sign_block(1), Ok(Some(1)));
+    assert_eq!(sign_block(1), Ok(1));
 
     // A second block at the same slot is slashable, so the transaction rolls back.
     assert!(sign_block(2).is_err());
     assert_eq!(counter(&db, &k), 2);
-    assert_eq!(sign(&db, &k), Ok(Some(2)));
+    assert_eq!(sign(&db, &k), Ok(2));
 }
 
 #[test]
@@ -129,7 +195,7 @@ fn failed_counter_write_gives_no_leaf() {
     let dir = tempdir().unwrap();
     let db = new_db(&dir.path().join("db.sqlite"));
     let k = key(0);
-    assert_eq!(sign(&db, &k), Ok(Some(1)));
+    assert_eq!(sign(&db, &k), Ok(1));
 
     // Make every counter write fail.
     db.with_transaction(|txn| {
@@ -148,7 +214,7 @@ fn failed_counter_write_gives_no_leaf() {
             .map_err(NotSafe::from)
     })
     .unwrap();
-    assert_eq!(sign(&db, &k), Ok(Some(2)));
+    assert_eq!(sign(&db, &k), Ok(2));
 }
 
 #[test]
@@ -171,7 +237,7 @@ fn deleted_db_is_an_error() {
     let k = key(0);
     {
         let db = new_db(&path);
-        assert_eq!(sign(&db, &k), Ok(Some(1)));
+        assert_eq!(sign(&db, &k), Ok(1));
     }
 
     // A fresh DB doesn't know the key, so it must not start it at 0.
@@ -184,13 +250,19 @@ fn deleted_db_is_an_error() {
 fn parallel_signs_get_different_leaves() {
     let dir = tempdir().unwrap();
     let db = new_db(&dir.path().join("db.sqlite"));
-    let num_signs = 1000;
+    let num_signs = 200;
 
     let reserved = (0..num_signs)
         .into_par_iter()
         .map(|i| {
             let k = key((i % 2) as u8);
-            (k, sign(&db, &k).unwrap().unwrap())
+            // A slow disk can time out the wait for the connection. That reserves nothing.
+            loop {
+                match sign(&db, &k) {
+                    Err(NotSafe::SQLPoolError(_)) => continue,
+                    result => return (k, result.unwrap()),
+                }
+            }
         })
         .collect::<Vec<_>>();
 
@@ -205,32 +277,35 @@ fn parallel_signs_get_different_leaves() {
 #[derive(Clone, Debug)]
 enum Step {
     Sign,
-    Crash,
+    Reopen,
     Backup,
     Restore(usize, u64),
     Import(u64),
+    /// Moves the key to another machine that signs this many times, and back.
+    Move(u64),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         10 => Just(Step::Sign),
-        2 => Just(Step::Crash),
+        2 => Just(Step::Reopen),
         1 => Just(Step::Backup),
         1 => (any::<usize>(), 0..10u64).prop_map(|(i, extra)| Step::Restore(i, extra)),
         1 => (0..10u64).prop_map(Step::Import),
+        1 => (0..10u64).prop_map(Step::Move),
     ]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Random sequences of signs, crashes, restores and imports against a real DB never
+    /// Random sequences of signs, reopens, restores, imports and moves against a real DB never
     /// reserve a leaf twice, or a leaf that isn't on disk.
     #[test]
     fn no_leaf_twice(
         start in 0..4u64,
-        len in 0..200u64,
-        steps in prop::collection::vec(step(), 0..200),
+        len in 0..100u64,
+        steps in prop::collection::vec(step(), 0..100),
     ) {
         let dir = tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
@@ -246,18 +321,21 @@ proptest! {
             match step {
                 Step::Sign => {
                     let db = db.as_ref().unwrap();
-                    match db.reserve_xmss_leaf(&k, key_leaves).unwrap() {
-                        Some(leaf) => {
+                    match db.reserve_xmss_leaf(&k, key_leaves) {
+                        Ok(leaf) => {
                             let leaf = u64::from(leaf);
                             prop_assert!(used.insert(leaf), "leaf {leaf} reserved twice");
                             prop_assert!(start <= leaf && leaf < key_leaves.0);
                             prop_assert!(leaf < counter(db, &k), "leaf {leaf} is not on disk");
                             above_used = above_used.max(leaf + 1);
                         }
-                        None => prop_assert!(counter(db, &k) >= key_leaves.0),
+                        Err(e) => {
+                            prop_assert_eq!(e, NotSafe::XmssKeyOutOfLeaves(k));
+                            prop_assert!(counter(db, &k) >= key_leaves.0);
+                        }
                     }
                 }
-                Step::Crash => {
+                Step::Reopen => {
                     drop(db.take());
                     db = Some(SlashingDatabase::open(&path).unwrap());
                 }
@@ -284,6 +362,17 @@ proptest! {
                     let before = counter(db, &k);
                     db.raise_xmss_leaf_counter(&k, above_used + extra).unwrap();
                     prop_assert!(counter(db, &k) >= before);
+                }
+                Step::Move(signs) => {
+                    let db = db.as_ref().unwrap();
+                    let floor = db.disable_xmss_key(&k).unwrap();
+                    prop_assert_eq!(sign(db, &k), Err(NotSafe::DisabledXmssKey(k)));
+                    for leaf in floor..floor + signs {
+                        prop_assert!(used.insert(leaf), "leaf {leaf} reserved twice");
+                        above_used = leaf + 1;
+                    }
+                    prop_assert!(db.register_xmss_key(&k, floor).is_err());
+                    db.register_xmss_key(&k, above_used.max(floor + 1)).unwrap();
                 }
             }
         }

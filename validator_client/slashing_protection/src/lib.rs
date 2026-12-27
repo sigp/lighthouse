@@ -37,6 +37,14 @@ pub const SLASHING_PROTECTION_FILENAME: &str = "slashing_protection.sqlite";
 pub enum NotSafe {
     UnregisteredValidator(PublicKeyBytes),
     UnregisteredXmssKey(XmssPublicKey),
+    DisabledXmssKey(XmssPublicKey),
+    XmssKeyOutOfLeaves(XmssPublicKey),
+    /// A disabled key needs a floor past its counter to be enabled.
+    XmssFloorTooLow {
+        key: XmssPublicKey,
+        floor: u64,
+        counter: u64,
+    },
     DisabledValidator(PublicKeyBytes),
     InvalidBlock(InvalidBlock),
     InvalidAttestation(InvalidAttestation),

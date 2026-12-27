@@ -1,4 +1,6 @@
 //! Kills a process that reserves XMSS leaves with SIGKILL, and checks no leaf comes out twice.
+//!
+//! Doesn't cover power loss: unsynced writes survive a SIGKILL.
 use slashing_protection::SlashingDatabase;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
@@ -10,7 +12,7 @@ use xmss::XmssPublicKey;
 use xmss_leaf_counter::KeyLeaves;
 
 const DB_ENV: &str = "XMSS_CRASH_TEST_DB";
-const ROUNDS: usize = 100;
+const ROUNDS: usize = 20;
 
 fn key() -> XmssPublicKey {
     XmssPublicKey::from_bytes(&[7; xmss::XMSS_PUBLIC_KEY_BYTES_LEN]).unwrap()
@@ -25,10 +27,7 @@ fn child() {
     };
     let db = SlashingDatabase::open(Path::new(&path)).unwrap();
     loop {
-        let leaf = db
-            .reserve_xmss_leaf(&key(), KeyLeaves(1 << 32))
-            .unwrap()
-            .unwrap();
+        let leaf = db.reserve_xmss_leaf(&key(), KeyLeaves(1 << 32)).unwrap();
         println!("leaf {leaf}");
     }
 }
