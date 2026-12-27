@@ -8,8 +8,7 @@ mod signed_attestation;
 mod signed_block;
 mod slashing_database;
 pub mod test_utils;
-mod xmss_leaves;
-mod xmss_leaves_tests;
+mod xmss_leaf_tests;
 
 pub mod interchange {
     pub use eip_3076::{Interchange, InterchangeMetadata};
