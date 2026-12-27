@@ -145,6 +145,9 @@ fn each_version_has_its_own_keys() {
         let json = serde_json::to_string(&interchange).unwrap();
         assert_eq!(Interchange::from_json_str(&json).unwrap(), interchange);
     }
+    let mut wrong_version = export(&db);
+    wrong_version.metadata.interchange_format_version = 5;
+    Interchange::from_json_str(&serde_json::to_string(&wrong_version).unwrap()).unwrap_err();
 }
 
 #[test]

@@ -107,7 +107,7 @@ impl Interchange {
         if header.metadata.interchange_format_version == XMSS_INTERCHANGE_FORMAT_VERSION {
             serde_json::from_str(json).map(Self::V6)
         } else {
-            // The import refuses any version but 5.
+            // Other versions also parse as V5, and the import refuses them.
             serde_json::from_str(json).map(Self::V5)
         }
     }
