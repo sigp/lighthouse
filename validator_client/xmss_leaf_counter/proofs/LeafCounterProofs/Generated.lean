@@ -18,38 +18,38 @@ set_option maxRecDepth 2048
 namespace xmss_leaf_counter
 
 /-- [xmss_leaf_counter::LEAVES]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 23:0-23:28 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 22:0-22:28 -/
 @[global_simps, irreducible] def LEAVES : Result Std.U64 := 1#u64 <<< 32#i32
 
 /-- [xmss_leaf_counter::KeyLeaves]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 27:0-27:30
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:0-26:30
     Visibility: public -/
 @[reducible]
 def KeyLeaves := Std.U64
 
 /-- [xmss_leaf_counter::{impl core::clone::Clone for xmss_leaf_counter::KeyLeaves}::clone]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:9-26:14
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:9-25:14
     Visibility: public -/
 def KeyLeaves.Insts.CoreCloneClone.clone
   (self : KeyLeaves) : Result KeyLeaves := do
   ok self
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::clone::Clone for xmss_leaf_counter::KeyLeaves}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:9-26:14 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:9-25:14 -/
 @[reducible]
 def KeyLeaves.Insts.CoreCloneClone : core.clone.Clone KeyLeaves := {
   clone := KeyLeaves.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::marker::Copy for xmss_leaf_counter::KeyLeaves}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:16-26:20 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:16-25:20 -/
 @[reducible]
 def KeyLeaves.Insts.CoreMarkerCopy : core.marker.Copy KeyLeaves := {
   cloneInst := KeyLeaves.Insts.CoreCloneClone
 }
 
 /-- [xmss_leaf_counter::{impl core::fmt::Debug for xmss_leaf_counter::KeyLeaves}::fmt]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:22-26:27
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:22-25:27
     Visibility: public -/
 def KeyLeaves.Insts.CoreFmtDebug.fmt
   (self : KeyLeaves) (f : core.fmt.Formatter) :
@@ -59,28 +59,28 @@ def KeyLeaves.Insts.CoreFmtDebug.fmt
   core.fmt.Formatter.debug_tuple_field1_finish f (toStr "KeyLeaves") dyn
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::fmt::Debug for xmss_leaf_counter::KeyLeaves}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:22-26:27 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:22-25:27 -/
 @[reducible]
 def KeyLeaves.Insts.CoreFmtDebug : core.fmt.Debug KeyLeaves := {
   fmt := KeyLeaves.Insts.CoreFmtDebug.fmt
 }
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::marker::StructuralPartialEq for xmss_leaf_counter::KeyLeaves}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:29-26:38 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:29-25:38 -/
 @[reducible]
 def KeyLeaves.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq KeyLeaves := {
 }
 
 /-- [xmss_leaf_counter::{impl core::cmp::PartialEq<xmss_leaf_counter::KeyLeaves> for xmss_leaf_counter::KeyLeaves}::eq]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:29-26:38
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:29-25:38
     Visibility: public -/
 def KeyLeaves.Insts.CoreCmpPartialEqKeyLeaves.eq
   (self : KeyLeaves) (other : KeyLeaves) : Result Bool := do
   ok (self = other)
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::cmp::PartialEq<xmss_leaf_counter::KeyLeaves> for xmss_leaf_counter::KeyLeaves}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:29-26:38 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:29-25:38 -/
 @[reducible]
 def KeyLeaves.Insts.CoreCmpPartialEqKeyLeaves : core.cmp.PartialEq KeyLeaves
   KeyLeaves := {
@@ -88,123 +88,64 @@ def KeyLeaves.Insts.CoreCmpPartialEqKeyLeaves : core.cmp.PartialEq KeyLeaves
 }
 
 /-- [xmss_leaf_counter::{impl core::cmp::Eq for xmss_leaf_counter::KeyLeaves}::assert_fields_are_eq]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:40-26:42
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:40-25:42
     Visibility: public -/
 def KeyLeaves.Insts.CoreCmpEq.assert_fields_are_eq
   (self : KeyLeaves) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::cmp::Eq for xmss_leaf_counter::KeyLeaves}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 26:40-26:42 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 25:40-25:42 -/
 @[reducible]
 def KeyLeaves.Insts.CoreCmpEq : core.cmp.Eq KeyLeaves := {
   partialEqInst := KeyLeaves.Insts.CoreCmpPartialEqKeyLeaves
   assert_fields_are_eq := KeyLeaves.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [xmss_leaf_counter::Batch]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 31:0-34:1
-    Visibility: public -/
-structure Batch where
-  next : Std.U64
-  «end» : Std.U64
-
-/-- [xmss_leaf_counter::{impl core::fmt::Debug for xmss_leaf_counter::Batch}::fmt]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:9-30:14
-    Visibility: public -/
-def Batch.Insts.CoreFmtDebug.fmt
-  (self : Batch) (f : core.fmt.Formatter) :
-  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
-  := do
-  let dyn := Dyn.mk _ core.fmt.DebugU64 self.next
-  let dyn1 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) self.end
-  core.fmt.Formatter.debug_struct_field2_finish f (toStr "Batch") (toStr
-    "next") dyn (toStr "end") dyn1
-
-/-- Trait implementation: [xmss_leaf_counter::{impl core::fmt::Debug for xmss_leaf_counter::Batch}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:9-30:14 -/
-@[reducible]
-def Batch.Insts.CoreFmtDebug : core.fmt.Debug Batch := {
-  fmt := Batch.Insts.CoreFmtDebug.fmt
-}
-
-/-- Trait implementation: [xmss_leaf_counter::{impl core::marker::StructuralPartialEq for xmss_leaf_counter::Batch}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:16-30:25 -/
-@[reducible]
-def Batch.Insts.CoreMarkerStructuralPartialEq : core.marker.StructuralPartialEq
-  Batch := {
-}
-
-/-- [xmss_leaf_counter::{impl core::cmp::PartialEq<xmss_leaf_counter::Batch> for xmss_leaf_counter::Batch}::eq]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:16-30:25
-    Visibility: public -/
-def Batch.Insts.CoreCmpPartialEqBatch.eq
-  (self : Batch) (other : Batch) : Result Bool := do
-  if self.next = other.next
-  then ok (self.end = other.end)
-  else ok false
-
-/-- Trait implementation: [xmss_leaf_counter::{impl core::cmp::PartialEq<xmss_leaf_counter::Batch> for xmss_leaf_counter::Batch}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:16-30:25 -/
-@[reducible]
-def Batch.Insts.CoreCmpPartialEqBatch : core.cmp.PartialEq Batch Batch := {
-  eq := Batch.Insts.CoreCmpPartialEqBatch.eq
-}
-
-/-- [xmss_leaf_counter::{impl core::cmp::Eq for xmss_leaf_counter::Batch}::assert_fields_are_eq]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:27-30:29
-    Visibility: public -/
-def Batch.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : Batch) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [xmss_leaf_counter::{impl core::cmp::Eq for xmss_leaf_counter::Batch}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:27-30:29 -/
-@[reducible]
-def Batch.Insts.CoreCmpEq : core.cmp.Eq Batch := {
-  partialEqInst := Batch.Insts.CoreCmpPartialEqBatch
-  assert_fields_are_eq := Batch.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
 /-- [xmss_leaf_counter::Reservation]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 38:0-38:28
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 30:0-33:1
     Visibility: public -/
-@[reducible]
-def Reservation := Std.U64
+structure Reservation where
+  leaf : Std.U32
+  counter : Std.U64
 
 /-- [xmss_leaf_counter::{impl core::fmt::Debug for xmss_leaf_counter::Reservation}::fmt]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:9-37:14
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:9-29:14
     Visibility: public -/
 def Reservation.Insts.CoreFmtDebug.fmt
   (self : Reservation) (f : core.fmt.Formatter) :
   Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
   := do
-  let dyn := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) self
-  core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Reservation") dyn
+  let dyn := Dyn.mk _ core.fmt.DebugU32 self.leaf
+  let dyn1 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) self.counter
+  core.fmt.Formatter.debug_struct_field2_finish f (toStr "Reservation") (toStr
+    "leaf") dyn (toStr "counter") dyn1
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::fmt::Debug for xmss_leaf_counter::Reservation}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:9-37:14 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:9-29:14 -/
 @[reducible]
 def Reservation.Insts.CoreFmtDebug : core.fmt.Debug Reservation := {
   fmt := Reservation.Insts.CoreFmtDebug.fmt
 }
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::marker::StructuralPartialEq for xmss_leaf_counter::Reservation}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:16-37:25 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:16-29:25 -/
 @[reducible]
 def Reservation.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq Reservation := {
 }
 
 /-- [xmss_leaf_counter::{impl core::cmp::PartialEq<xmss_leaf_counter::Reservation> for xmss_leaf_counter::Reservation}::eq]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:16-37:25
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:16-29:25
     Visibility: public -/
 def Reservation.Insts.CoreCmpPartialEqReservation.eq
   (self : Reservation) (other : Reservation) : Result Bool := do
-  ok (self = other)
+  if self.counter = other.counter
+  then ok (self.leaf = other.leaf)
+  else ok false
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::cmp::PartialEq<xmss_leaf_counter::Reservation> for xmss_leaf_counter::Reservation}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:16-37:25 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:16-29:25 -/
 @[reducible]
 def Reservation.Insts.CoreCmpPartialEqReservation : core.cmp.PartialEq
   Reservation Reservation := {
@@ -212,78 +153,48 @@ def Reservation.Insts.CoreCmpPartialEqReservation : core.cmp.PartialEq
 }
 
 /-- [xmss_leaf_counter::{impl core::cmp::Eq for xmss_leaf_counter::Reservation}::assert_fields_are_eq]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:27-37:29
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:27-29:29
     Visibility: public -/
 def Reservation.Insts.CoreCmpEq.assert_fields_are_eq
   (self : Reservation) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [xmss_leaf_counter::{impl core::cmp::Eq for xmss_leaf_counter::Reservation}]
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 37:27-37:29 -/
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 29:27-29:29 -/
 @[reducible]
 def Reservation.Insts.CoreCmpEq : core.cmp.Eq Reservation := {
   partialEqInst := Reservation.Insts.CoreCmpPartialEqReservation
   assert_fields_are_eq := Reservation.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
+/-- [xmss_leaf_counter::{xmss_leaf_counter::Reservation}::leaf]:
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 36:4-38:5
+    Visibility: public -/
+def Reservation.impl.leaf (self : Reservation) : Result Std.U32 := do
+  ok self.leaf
+
 /-- [xmss_leaf_counter::{xmss_leaf_counter::Reservation}::counter]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 41:4-43:5
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 40:4-42:5
     Visibility: public -/
-def Reservation.counter (self : Reservation) : Result Std.U64 := do
-  ok self
+def Reservation.impl.counter (self : Reservation) : Result Std.U64 := do
+  ok self.counter
 
-/-- [xmss_leaf_counter::empty_batch]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 47:0-52:1
+/-- [xmss_leaf_counter::reserve_leaf]:
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 47:0-56:1
     Visibility: public -/
-def empty_batch (counter : Std.U64) : Result Batch := do
-  ok { next := counter, «end» := counter }
-
-/-- [xmss_leaf_counter::reserve_batch]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 56:0-67:1
-    Visibility: public -/
-def reserve_batch
-  (counter : Std.U64) (size : Std.U64) (leaves : KeyLeaves) :
-  Result (Option Reservation)
-  := do
+def reserve_leaf
+  (counter : Std.U64) (leaves : KeyLeaves) : Result (Option Reservation) := do
   let i ← LEAVES
   let limit ← core.cmp.min core.cmp.OrdU64 leaves i
   if counter >= limit
   then ok none
   else
-    let room ← limit - counter
-    if size <= room
-    then let i1 ← counter + size
-         ok (some i1)
-    else ok (some limit)
-
-/-- [xmss_leaf_counter::load_batch]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 71:0-75:1
-    Visibility: public -/
-def load_batch
-  (batch : Batch) (counter : Std.U64) (reservation : Reservation) :
-  Result Batch
-  := do
-  let next ← core.cmp.max core.cmp.OrdU64 batch.next counter
-  let «end» ← core.cmp.max core.cmp.OrdU64 reservation next
-  ok { next, «end» }
-
-/-- [xmss_leaf_counter::next_leaf]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 78:0-85:1
-    Visibility: public -/
-def next_leaf (batch : Batch) : Result ((Option Std.U32) × Batch) := do
-  if batch.next < batch.end
-  then
-    let i ← lift (UScalar.cast .U64 core.num.U32.MAX)
-    if batch.next <= i
-    then
-      let leaf ← lift (UScalar.cast .U32 batch.next)
-      let i1 ← batch.next + 1#u64
-      ok (some leaf, { batch with next := i1 })
-    else ok (none, batch)
-  else ok (none, batch)
+    let i1 ← lift (UScalar.cast .U32 counter)
+    let i2 ← counter + 1#u64
+    ok (some { leaf := i1, counter := i2 })
 
 /-- [xmss_leaf_counter::raise_counter]:
-    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 88:0-90:1
+    Source: 'validator_client/xmss_leaf_counter/src/lib.rs', lines 59:0-61:1
     Visibility: public -/
 def raise_counter (counter : Std.U64) (floor : Std.U64) : Result Std.U64 := do
   core.cmp.max core.cmp.OrdU64 counter floor

@@ -3,8 +3,8 @@ import LeafCounterProofs.Invariant
 /-!
 # The headline theorems
 
-Take a node that starts with `Start` and runs any sequence of signs, reserves, crashes, restores
-and imports (`Run`, in `Model.lean`). Then:
+Take a node that starts with `Start` and runs any sequence of signs, restores and imports
+(`Run`, in `Model.lean`). Then:
 
 - `no_leaf_signed_twice`: the next leaf it signs with has never been signed before, on this
   machine or any other.
@@ -12,12 +12,9 @@ and imports (`Run`, in `Model.lean`). Then:
 - `signed_leaves_are_on_disk`: the counter on disk is past every signed leaf, so a crash can't
   hand one out again.
 
-The first three are safe for a node that never signs. The last two rule that out:
-
-- `reserve_gives_a_leaf`: after a reserve of at least one leaf, the next sign gets a leaf.
-- `out_of_leaves_iff`: `reserve_batch` returns `none` only when the key has no leaf left.
-
-`NonVacuity.lean` shows a new key signs leaves 1, 2 and 3.
+The first three are safe for a node that never signs. `out_of_leaves_iff` rules that out:
+`reserve_leaf` returns `none` only when the key has no leaf left. `NonVacuity.lean` shows a new
+key signs leaves 1, 2 and 3.
 
 The assumptions are in `Assumptions.lean`.
 -/
@@ -28,63 +25,29 @@ namespace LeafCounterProofs
 
 variable {leaves : KeyLeaves} {n₀ n : Node}
 
-theorem no_leaf_signed_twice {leaf : U32} {b : Batch}
+theorem no_leaf_signed_twice {r : Reservation}
     (hstart : Start n₀) (hrun : Run leaves n₀ n)
-    (hsign : next_leaf n.batch = ok (some leaf, b)) :
-    leaf.val ∉ n.signed := by
-  obtain ⟨hs, -, -, -⟩ := inv_run hstart hrun
-  have hp := post_of_ok (next_leaf_spec _) hsign
-  simp only [WP.uncurry'] at hp
-  split_ifs at hp
-  · obtain ⟨⟨l, hl, hlv⟩, -, -⟩ := hp
-    cases hl
-    intro hmem
-    have := hs _ hmem
-    omega
-  · simp at hp
-
-theorem every_leaf_is_in_the_key {leaf : U32} {b : Batch}
-    (hstart : Start n₀) (hrun : Run leaves n₀ n)
-    (hsign : next_leaf n.batch = ok (some leaf, b)) :
-    leaf.val < leaves.val := by
-  obtain ⟨-, -, -, hw⟩ := inv_run hstart hrun
-  have hp := post_of_ok (next_leaf_spec _) hsign
-  simp only [WP.uncurry'] at hp
-  split_ifs at hp with hlt
-  · obtain ⟨⟨l, hl, hlv⟩, -, -⟩ := hp
-    cases hl
-    have := hw hlt.1
-    omega
-  · simp at hp
-
-theorem signed_leaves_are_on_disk (hstart : Start n₀) (hrun : Run leaves n₀ n) :
-    ∀ l ∈ n.signed, l < n.counter.val := by
-  obtain ⟨hs, hne, hec, -⟩ := inv_run hstart hrun
-  intro l hl
-  have := hs l hl
+    (hsign : reserve_leaf n.counter leaves = ok (some r)) :
+    r.leaf.val ∉ n.signed := by
+  have hs := inv_run hstart hrun
+  obtain ⟨-, hl, -⟩ := post_of_ok (reserve_leaf_spec _ _) hsign
+  intro hmem
+  have := hs _ hmem
   omega
 
-theorem reserve_gives_a_leaf {size : U64} {r : Reservation} {b : Batch}
-    (hstart : Start n₀) (hrun : Run leaves n₀ n) (hsize : 0 < size.val)
-    (hr : reserve_batch n.counter size leaves = ok (some r))
-    (hl : load_batch n.batch n.counter r = ok b) :
-    ∃ leaf b', next_leaf b = ok (some leaf, b') := by
-  obtain ⟨-, hne, hec, -⟩ := inv_run hstart hrun
-  have hpr := post_of_ok (reserve_batch_spec _ _ _) hr
-  simp only at hpr
-  obtain ⟨hfrom, hrv⟩ := hpr
-  obtain ⟨hbn, hbe⟩ := post_of_ok (load_batch_spec _ _ _) hl
-  obtain ⟨⟨leaf, b'⟩, hy, hp⟩ := WP.spec_imp_exists (next_leaf_spec b)
-  simp only [WP.uncurry'] at hp
-  have hlt : b.next.val < b.end.val ∧ b.next.val < 2 ^ 32 := by
-    omega
-  rw [if_pos hlt] at hp
-  obtain ⟨⟨l, rfl, -⟩, -, -⟩ := hp
-  exact ⟨l, b', hy⟩
+theorem every_leaf_is_in_the_key {r : Reservation}
+    (hsign : reserve_leaf n.counter leaves = ok (some r)) :
+    r.leaf.val < leaves.val := by
+  obtain ⟨hlt, hl, -⟩ := post_of_ok (reserve_leaf_spec _ _) hsign
+  omega
 
-theorem out_of_leaves_iff (counter size : U64) :
-    reserve_batch counter size leaves = ok none ↔ min leaves.val (2 ^ 32) ≤ counter.val := by
-  obtain ⟨y, hy, hp⟩ := WP.spec_imp_exists (reserve_batch_spec counter size leaves)
+theorem signed_leaves_are_on_disk (hstart : Start n₀) (hrun : Run leaves n₀ n) :
+    ∀ l ∈ n.signed, l < n.counter.val :=
+  inv_run hstart hrun
+
+theorem out_of_leaves_iff (counter : U64) :
+    reserve_leaf counter leaves = ok none ↔ min leaves.val (2 ^ 32) ≤ counter.val := by
+  obtain ⟨y, hy, hp⟩ := WP.spec_imp_exists (reserve_leaf_spec counter leaves)
   rw [hy]
   cases y with
   | none => simpa using hp

@@ -11,9 +11,6 @@ open Aeneas Aeneas.Std Result xmss_leaf_counter
 
 namespace LeafCounterProofs
 
-/-- The counter inside a `Reservation`. -/
-def Reservation.val (r : Reservation) : Nat := UScalar.val (show U64 from r)
-
 /-- The number of leaves in a `KeyLeaves`. -/
 def KeyLeaves.val (k : KeyLeaves) : Nat := UScalar.val (show U64 from k)
 
@@ -32,48 +29,17 @@ theorem min_spec (x y : U64) :
     core.cmp.min core.cmp.OrdU64 x y ⦃ r => r.val = min x.val y.val ⦄ := by
   simp [core.cmp.min, liftFun2]
 
-theorem empty_batch_spec (counter : U64) :
-    empty_batch counter ⦃ b => b.next = counter ∧ b.end = counter ⦄ := by
-  unfold empty_batch
-  simp
-
-/-- Returns `none` if the key has no leaf at or past the counter. Otherwise returns the new
-counter: `size` leaves past the old one, capped at the key's last leaf and 2^32. -/
-theorem reserve_batch_spec (counter size : U64) (leaves : KeyLeaves) :
-    reserve_batch counter size leaves ⦃ r =>
+/-- Returns `none` if the counter is at or past the key's last leaf. Otherwise returns the leaf
+at the counter, and the counter one past it. -/
+theorem reserve_leaf_spec (counter : U64) (leaves : KeyLeaves) :
+    reserve_leaf counter leaves ⦃ r =>
       match r with
       | none => min leaves.val (2 ^ 32) ≤ counter.val
-      | some n =>
+      | some r =>
         counter.val < min leaves.val (2 ^ 32) ∧
-          n.val = min (counter.val + size.val) (min leaves.val (2 ^ 32)) ⦄ := by
-  unfold reserve_batch
+          r.leaf.val = counter.val ∧ r.counter.val = counter.val + 1 ⦄ := by
+  unfold reserve_leaf
   step*
-
-theorem load_batch_spec (batch : Batch) (counter : U64) (r : Reservation) :
-    load_batch batch counter r ⦃ b =>
-      b.next.val = max batch.next.val counter.val ∧
-        b.end.val = max r.val b.next.val ⦄ := by
-  unfold load_batch
-  step*
-
-/-- Returns the next leaf if the batch has one, and moves past it. Otherwise changes nothing. -/
-theorem next_leaf_spec (batch : Batch) :
-    next_leaf batch ⦃ leaf b =>
-      if batch.next.val < batch.end.val ∧ batch.next.val < 2 ^ 32 then
-        (∃ l, leaf = some l ∧ l.val = batch.next.val) ∧
-          b.next.val = batch.next.val + 1 ∧ b.end = batch.end
-      else leaf = none ∧ b = batch ⦄ := by
-  unfold next_leaf
-  step*
-  · have hi : i.val = 2 ^ 32 - 1 := by simp [i_post]; decide
-    have hl : leaf.val = batch.next.val := by
-      rw [leaf_post]; simp [UScalar.cast_val_eq]; scalar_tac
-    have : batch.next.val < batch.end.val := by scalar_tac
-    have : batch.next.val < 2 ^ 32 := by scalar_tac
-    simp_all
-  · have hi : i.val = 2 ^ 32 - 1 := by simp [i_post]; decide
-    have : ¬ batch.next.val < 2 ^ 32 := by scalar_tac
-    simp_all
 
 theorem raise_counter_spec (counter floor : U64) :
     raise_counter counter floor ⦃ c => c.val = max counter.val floor.val ⦄ := by

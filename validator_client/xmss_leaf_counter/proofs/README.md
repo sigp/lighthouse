@@ -1,7 +1,7 @@
 # XMSS leaf counter proofs
 
 Lean proofs that the validator client never signs with the same XMSS leaf twice. They cover
-any sequence of signs, reserves, crashes, restores and imports.
+any sequence of signs, crashes, restores and imports.
 
 Charon and Aeneas translate `../src/lib.rs` to `LeafCounterProofs/Generated.lean`.
 
@@ -15,40 +15,37 @@ The statements are in `LeafCounterProofs/Headline.lean`. Each one takes a node t
 | `no_leaf_signed_twice` | The next leaf `n` signs with has never been signed, on this machine or another. |
 | `every_leaf_is_in_the_key` | That leaf is in the key. |
 | `signed_leaves_are_on_disk` | The counter on disk is past every signed leaf. A crash can't reuse one. |
-| `reserve_gives_a_leaf` | After a reserve of at least one leaf, the next sign gets a leaf. |
-| `out_of_leaves_iff` | `reserve_batch` returns `None` only when the key has no leaf left. |
+| `out_of_leaves_iff` | `reserve_leaf` returns `None` only when the key has no leaf left. |
 | `new_key_starts` | `Start` holds for a new key. |
-| `a_new_key_signs` | A new key reserves a batch and signs leaves 1, 2 and 3. |
+| `a_new_key_signs` | A new key signs leaves 1, 2 and 3. |
 
 A node that never signs satisfies the first three. The rest rule that out. The last two are in
 `LeafCounterProofs/NonVacuity.lean`.
 
 ## The model
 
-`LeafCounterProofs/Model.lean` describes a node: a counter on disk, a batch in memory, and every
-leaf the key has signed. Each step calls the Rust functions the way the validator client will:
+`LeafCounterProofs/Model.lean` describes a node: a counter on disk and every leaf the key has
+signed. Nothing is in memory, so a crash changes nothing. Each step calls the Rust functions the
+way the validator client does:
 
-- `sign`: `next_leaf`.
-- `reserve`: `reserve_batch`, write the counter to disk, then `load_batch`.
-- `crash`: drop the batch and keep the counter. A crash during a reserve is `crash` before the
-  write, or `reserve` then `crash` after it.
+- `sign`: `reserve_leaf`, commit the new counter with the slashing protection record, then sign.
+  A crash after the commit counts the leaf as signed.
 - `restore`: load a backup, then `raise_counter` to a floor.
-- `importKey`: add the leaves other machines signed, `raise_counter` to a floor, and drop the
-  batch.
+- `importKey`: add the leaves other machines signed, then `raise_counter` to a floor.
 
 ## Assumptions
 
 Listed in `LeafCounterProofs/Assumptions.lean`:
 
-- The disk is durable. A crash never lowers the counter once it's written.
-- The caller writes the new counter to disk before it calls `load_batch`.
+- The disk is durable. A crash never lowers the counter once it's committed.
+- The caller signs only after the new counter is committed.
 - On restore or import, the floor is past every leaf the key has signed.
 - Charon, Aeneas and the Lean kernel are correct.
 
 ## Not covered
 
-- Storing the counter in SQLite. That comes in a later PR.
-- Making the caller follow the order of the steps. `load_batch` has a TODO for this.
+- The SQLite code in `slashing_protection`. Its proptest runs the same steps against a real DB.
+- Making the caller sign only after the commit.
 
 ## Building
 

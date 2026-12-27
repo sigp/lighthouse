@@ -3,11 +3,9 @@
 
 The theorems in `Headline.lean` take these on trust.
 
-- The disk is durable. Once the counter is written, a crash can't lower it. SQLite with
-  `synchronous=FULL` gives us this. `Model.lean` writes it into the `crash` step: a crash keeps
-  the counter.
-- The caller calls the functions in the order of the steps in `Model.lean`. In particular, it
-  writes the new counter to disk before it calls `load_batch`.
+- The disk is durable. Once the counter is committed, a crash can't lower it. SQLite with
+  `synchronous=FULL` gives us this.
+- The caller signs only after the new counter from `reserve_leaf` is committed.
 - On restore or import, the floor is past every leaf the key has signed (`FloorAboveSigned`).
 - Charon and Aeneas translate the Rust faithfully, and the Lean kernel is sound.
 -/
