@@ -123,7 +123,8 @@ fn disabled_key_gives_no_leaf() {
     {
         let db = new_db(&path);
         assert_eq!(sign(&db, &k), Ok(1));
-        assert_eq!(db.disable_xmss_key(&k), Ok(2));
+        assert_eq!(db.disable_xmss_key(&k), Ok(3));
+        assert_eq!(db.disable_xmss_key(&k), Ok(3));
     }
 
     let db = SlashingDatabase::open(&path).unwrap();
@@ -149,6 +150,25 @@ fn disabled_key_gives_no_leaf() {
 
     assert_eq!(db.register_xmss_key(&k, 9), Ok(9));
     assert_eq!(sign(&db, &k), Ok(9));
+}
+
+#[test]
+fn key_moves_and_returns_without_signing() {
+    let dir = tempdir().unwrap();
+    let old = new_db(&dir.path().join("old.sqlite"));
+    let new = SlashingDatabase::create(&dir.path().join("new.sqlite")).unwrap();
+    let k = key(0);
+
+    for _ in 0..2 {
+        let old_floor = old.disable_xmss_key(&k).unwrap();
+        new.register_xmss_key(&k, old_floor).unwrap();
+        let new_floor = new.disable_xmss_key(&k).unwrap();
+
+        // The old export is still refused.
+        assert!(old.register_xmss_key(&k, old_floor).is_err());
+        assert_eq!(old.register_xmss_key(&k, new_floor), Ok(new_floor));
+        assert_eq!(sign(&old, &k).map(u64::from), Ok(new_floor));
+    }
 }
 
 #[test]

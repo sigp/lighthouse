@@ -323,12 +323,21 @@ impl SlashingDatabase {
 
     /// Stops `key` from reserving leaves, and returns its counter. Call this before moving the
     /// key, and register it elsewhere with that counter as the floor.
+    ///
+    /// Skips a leaf, so a key that comes back without signing elsewhere has a new floor.
     pub fn disable_xmss_key_in_txn(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
     ) -> Result<u64, NotSafe> {
-        let counter = self.get_xmss_leaf_counter_in_txn(txn, key)?;
+        let (counter, enabled) = self
+            .get_xmss_leaf_counter_with_status(txn, key)?
+            .ok_or(NotSafe::UnregisteredXmssKey(*key))?;
+        if !enabled {
+            return Ok(counter);
+        }
+        let counter = counter.saturating_add(1);
+        self.update_xmss_leaf_counter(txn, key, counter)?;
         self.update_xmss_key_status(txn, key, false)?;
         Ok(counter)
     }
@@ -1513,7 +1522,7 @@ mod tests {
             db.with_transaction(|txn| db.update_xmss_leaf_counter(txn, &key, 4)),
             Err(NotSafe::ConsistencyError)
         );
-        assert_eq!(db.disable_xmss_key(&key), Ok(5));
+        assert_eq!(db.disable_xmss_key(&key), Ok(6));
     }
 
     #[test]
