@@ -48,8 +48,8 @@ use std::future::Future;
 use std::time::Duration;
 use types::execution::SignedExecutionProofEnvelope;
 use types::{
-    PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadBid,
-    SignedProposerPreferences,
+    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
+    SignedExecutionPayloadBid, SignedProposerPreferences,
 };
 
 pub const V1: EndpointVersion = EndpointVersion(1);
@@ -83,7 +83,6 @@ const HTTP_SYNC_DUTIES_TIMEOUT_QUOTIENT: u32 = 4;
 const HTTP_SYNC_AGGREGATOR_TIMEOUT_QUOTIENT: u32 = 24; // For DVT involving middleware only
 // TODO(EIP-7732): Determine what this quotient should be
 const HTTP_PTC_DUTIES_TIMEOUT_QUOTIENT: u32 = 4;
-const HTTP_INCLUSION_LIST_DUTIES_TIMEOUT_QUOTIENT: u32 = 4;
 const HTTP_GET_BEACON_BLOCK_SSZ_TIMEOUT_QUOTIENT: u32 = 4;
 const HTTP_GET_DEBUG_BEACON_STATE_QUOTIENT: u32 = 4;
 const HTTP_GET_DEPOSIT_SNAPSHOT_QUOTIENT: u32 = 4;
@@ -106,7 +105,6 @@ pub struct Timeouts {
     pub sync_duties: Duration,
     pub sync_aggregators: Duration,
     pub ptc_duties: Duration,
-    pub inclusion_list_duties: Duration,
     pub get_beacon_blocks_ssz: Duration,
     pub get_debug_beacon_states: Duration,
     pub get_deposit_snapshot: Duration,
@@ -129,7 +127,6 @@ impl Timeouts {
             sync_duties: timeout,
             sync_aggregators: timeout,
             ptc_duties: timeout,
-            inclusion_list_duties: timeout,
             get_beacon_blocks_ssz: timeout,
             get_debug_beacon_states: timeout,
             get_deposit_snapshot: timeout,
@@ -154,7 +151,6 @@ impl Timeouts {
             sync_duties: base_timeout / HTTP_SYNC_DUTIES_TIMEOUT_QUOTIENT,
             sync_aggregators: base_timeout / HTTP_SYNC_AGGREGATOR_TIMEOUT_QUOTIENT,
             ptc_duties: base_timeout / HTTP_PTC_DUTIES_TIMEOUT_QUOTIENT,
-            inclusion_list_duties: base_timeout / HTTP_INCLUSION_LIST_DUTIES_TIMEOUT_QUOTIENT,
             get_beacon_blocks_ssz: base_timeout / HTTP_GET_BEACON_BLOCK_SSZ_TIMEOUT_QUOTIENT,
             get_debug_beacon_states: base_timeout / HTTP_GET_DEBUG_BEACON_STATE_QUOTIENT,
             get_deposit_snapshot: base_timeout / HTTP_GET_DEPOSIT_SNAPSHOT_QUOTIENT,
@@ -715,6 +711,36 @@ impl BeaconNodeHttpClient {
         self.get_opt(path).await
     }
 
+    /// `GET beacon/states/{state_id}/validator_balances?id`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_validator_balances_ssz(
+        &self,
+        state_id: StateId,
+        ids: Option<&[ValidatorId]>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("validator_balances");
+
+        if let Some(ids) = ids {
+            let id_string = ids
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            path.query_pairs_mut().append_pair("id", &id_string);
+        }
+
+        self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
+            .await
+    }
+
     /// TESTING ONLY: This request should fail with a 415 response code.
     pub async fn post_beacon_states_validator_balances_with_ssz_header(
         &self,
@@ -756,6 +782,29 @@ impl BeaconNodeHttpClient {
         let request = ValidatorBalancesRequestBody { ids };
 
         self.post_with_opt_response(path, &request).await
+    }
+
+    /// `POST beacon/states/{state_id}/validator_balances`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn post_beacon_states_validator_balances_ssz(
+        &self,
+        state_id: StateId,
+        ids: Vec<ValidatorId>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("validator_balances");
+
+        let request = ValidatorBalancesRequestBody { ids };
+
+        self.post_bytes_opt_accept_header(path, &request, Accept::Ssz, self.timeouts.default)
+            .await
     }
 
     /// `POST beacon/states/{state_id}/validator_identities`
@@ -949,6 +998,57 @@ impl BeaconNodeHttpClient {
         self.get(path).await
     }
 
+    /// `GET /eth/v1/beacon/states/{state_id}/ptc`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_ptc<E: EthSpec>(
+        &self,
+        state_id: StateId,
+        slot: Option<Slot>,
+    ) -> Result<Option<ExecutionOptimisticFinalizedResponse<PtcData<E>>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("ptc");
+
+        if let Some(slot) = slot {
+            path.query_pairs_mut()
+                .append_pair("slot", &slot.to_string());
+        }
+
+        self.get_opt(path).await
+    }
+
+    /// `GET /eth/v1/beacon/states/{state_id}/ptc`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_ptc_ssz(
+        &self,
+        state_id: StateId,
+        slot: Option<Slot>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("ptc");
+
+        if let Some(slot) = slot {
+            path.query_pairs_mut()
+                .append_pair("slot", &slot.to_string());
+        }
+
+        self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
+            .await
+    }
+
     /// `GET beacon/states/{state_id}/randao?epoch`
     pub async fn get_beacon_states_randao(
         &self,
@@ -1074,6 +1174,92 @@ impl BeaconNodeHttpClient {
             .push("states")
             .push(&state_id.to_string())
             .push("pending_partial_withdrawals");
+
+        self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
+            .await
+    }
+
+    /// `GET beacon/states/{state_id}/builder_pending_withdrawals`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_builder_pending_withdrawals(
+        &self,
+        state_id: StateId,
+    ) -> Result<
+        Option<ExecutionOptimisticFinalizedBeaconResponse<Vec<BuilderPendingWithdrawal>>>,
+        Error,
+    > {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("builder_pending_withdrawals");
+
+        self.get_fork_contextual(path, |fork| fork)
+            .await
+            .map(|opt| opt.map(BeaconResponse::ForkVersioned))
+    }
+
+    /// `GET beacon/states/{state_id}/builder_pending_withdrawals`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_builder_pending_withdrawals_ssz(
+        &self,
+        state_id: StateId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("builder_pending_withdrawals");
+
+        self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
+            .await
+    }
+
+    /// `GET beacon/states/{state_id}/builder_pending_payments`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_builder_pending_payments(
+        &self,
+        state_id: StateId,
+    ) -> Result<Option<ExecutionOptimisticFinalizedBeaconResponse<Vec<BuilderPendingPayment>>>, Error>
+    {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("builder_pending_payments");
+
+        self.get_fork_contextual(path, |fork| fork)
+            .await
+            .map(|opt| opt.map(BeaconResponse::ForkVersioned))
+    }
+
+    /// `GET beacon/states/{state_id}/builder_pending_payments`
+    ///
+    /// Returns `Ok(None)` on a 404 error.
+    pub async fn get_beacon_states_builder_pending_payments_ssz(
+        &self,
+        state_id: StateId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("states")
+            .push(&state_id.to_string())
+            .push("builder_pending_payments");
 
         self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
             .await
@@ -2050,6 +2236,49 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    /// `GET beacon/pool/payload_attestations?slot`
+    pub async fn get_beacon_pool_payload_attestations<E: EthSpec>(
+        &self,
+        slot: Option<Slot>,
+    ) -> Result<BeaconResponse<Vec<PayloadAttestation<E>>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        if let Some(slot) = slot {
+            path.query_pairs_mut()
+                .append_pair("slot", &slot.to_string());
+        }
+
+        self.get(path).await.map(BeaconResponse::ForkVersioned)
+    }
+
+    /// `GET beacon/pool/payload_attestations?slot` (SSZ)
+    pub async fn get_beacon_pool_payload_attestations_ssz(
+        &self,
+        slot: Option<Slot>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("pool")
+            .push("payload_attestations");
+
+        if let Some(slot) = slot {
+            path.query_pairs_mut()
+                .append_pair("slot", &slot.to_string());
+        }
+
+        self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
+            .await
+    }
+
     /// `POST beacon/pool/bls_to_execution_changes`
     pub async fn post_beacon_pool_bls_to_execution_changes(
         &self,
@@ -2066,6 +2295,59 @@ impl BeaconNodeHttpClient {
         self.post(path, &address_changes).await?;
 
         Ok(())
+    }
+
+    /// `GET beacon/proposer_preferences?slot,dependent_root`
+    pub async fn get_beacon_proposer_preferences(
+        &self,
+        slot: Option<Slot>,
+        dependent_root: Option<Hash256>,
+    ) -> Result<BeaconResponse<Vec<SignedProposerPreferences>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("proposer_preferences");
+
+        if let Some(slot) = slot {
+            path.query_pairs_mut()
+                .append_pair("slot", &slot.to_string());
+        }
+
+        if let Some(root) = dependent_root {
+            path.query_pairs_mut()
+                .append_pair("dependent_root", &format!("{:?}", root));
+        }
+
+        self.get(path).await.map(BeaconResponse::ForkVersioned)
+    }
+
+    /// `GET beacon/proposer_preferences?slot,dependent_root` (SSZ)
+    pub async fn get_beacon_proposer_preferences_ssz(
+        &self,
+        slot: Option<Slot>,
+        dependent_root: Option<Hash256>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("beacon")
+            .push("proposer_preferences");
+
+        if let Some(slot) = slot {
+            path.query_pairs_mut()
+                .append_pair("slot", &slot.to_string());
+        }
+
+        if let Some(root) = dependent_root {
+            path.query_pairs_mut()
+                .append_pair("dependent_root", &format!("{:?}", root));
+        }
+
+        self.get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.default)
+            .await
     }
 
     /// `POST validator/proposer_preferences`
@@ -2239,11 +2521,13 @@ impl BeaconNodeHttpClient {
     /// Ask the beacon node to submit builder preferences ahead of the bid request (beacon-APIs #630).
     /// The body is a flat list of entries, each naming its own `proposer_pubkey`, so one request may
     /// cover several proposers. `fork_name` is sent as the required `Eth-Consensus-Version` header.
+    /// Returns the HTTP response, including error responses, so callers can distinguish its status
+    /// from an application-specific error code in the body.
     pub async fn post_validator_builder_preferences(
         &self,
         entries: &SubmittedBuilderPreferences,
         fork_name: ForkName,
-    ) -> Result<(), Error> {
+    ) -> Result<Response, Error> {
         let mut path = self.eth_path(V1)?;
 
         path.path_segments_mut()
@@ -2251,23 +2535,25 @@ impl BeaconNodeHttpClient {
             .push("validator")
             .push("builder_preferences");
 
-        self.post_with_timeout_and_consensus_header(
-            path,
-            &entries,
-            self.timeouts.default,
-            fork_name,
-        )
-        .await?;
-
-        Ok(())
+        self.client
+            .post(path)
+            .timeout(self.timeouts.default)
+            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+            .json(entries)
+            .send()
+            .await
+            .map_err(Into::into)
     }
 
     /// `POST validator/builder_preferences` (SSZ)
+    ///
+    /// Returns the HTTP response, including error responses, as in
+    /// [`Self::post_validator_builder_preferences`].
     pub async fn post_validator_builder_preferences_ssz(
         &self,
         entries: &SubmittedBuilderPreferences,
         fork_name: ForkName,
-    ) -> Result<(), Error> {
+    ) -> Result<Response, Error> {
         let mut path = self.eth_path(V1)?;
 
         path.path_segments_mut()
@@ -2275,11 +2561,15 @@ impl BeaconNodeHttpClient {
             .push("validator")
             .push("builder_preferences");
 
-        let ssz_body = entries.as_ssz_bytes();
-        self.post_generic_with_consensus_version_and_ssz_body(path, ssz_body, None, fork_name)
-            .await?;
-
-        Ok(())
+        self.client
+            .post(path)
+            .timeout(self.timeouts.default)
+            .header(CONSENSUS_VERSION_HEADER, fork_name.to_string())
+            .header(CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER)
+            .body(entries.as_ssz_bytes())
+            .send()
+            .await
+            .map_err(Into::into)
     }
 
     /// `GET config/fork_schedule`
@@ -2325,6 +2615,18 @@ impl BeaconNodeHttpClient {
     /// `GET node/version`
     pub async fn get_node_version(&self) -> Result<GenericResponse<VersionData>, Error> {
         let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("node")
+            .push("version");
+
+        self.get(path).await
+    }
+
+    /// `GET v2/node/version`
+    pub async fn get_node_version_v2(&self) -> Result<GenericResponse<VersionDataV2>, Error> {
+        let mut path = self.eth_path(V2)?;
 
         path.path_segments_mut()
             .map_err(|()| Error::InvalidUrl(self.server.clone()))?
@@ -2514,9 +2816,21 @@ impl BeaconNodeHttpClient {
         self.get(path).await
     }
 
-    /// `GET v1/debug/fork_choice`
-    pub async fn get_debug_fork_choice(&self) -> Result<ForkChoice, Error> {
+    /// `GET v1/debug/fork_choice`(DEPRECATED POST-GLOAS)
+    pub async fn get_debug_fork_choice_v1(&self) -> Result<ForkChoice, Error> {
         let mut path = self.eth_path(V1)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("debug")
+            .push("fork_choice");
+
+        self.get(path).await
+    }
+
+    /// `GET v2/debug/fork_choice`
+    pub async fn get_debug_fork_choice(&self) -> Result<GenericResponse<ForkChoiceV2>, Error> {
+        let mut path = self.eth_path(V2)?;
 
         path.path_segments_mut()
             .map_err(|()| Error::InvalidUrl(self.server.clone()))?
@@ -3993,29 +4307,6 @@ impl BeaconNodeHttpClient {
             path,
             &ValidatorIndexDataRef(indices),
             self.timeouts.ptc_duties,
-        )
-        .await
-    }
-
-    /// `POST validator/duties/inclusion_list/{epoch}`
-    pub async fn post_validator_duties_inclusion_list(
-        &self,
-        epoch: Epoch,
-        indices: &[u64],
-    ) -> Result<DutiesResponse<Vec<InclusionListDuty>>, Error> {
-        let mut path = self.eth_path(V1)?;
-
-        path.path_segments_mut()
-            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
-            .push("validator")
-            .push("duties")
-            .push("inclusion_list")
-            .push(&epoch.to_string());
-
-        self.post_with_timeout_and_response(
-            path,
-            &ValidatorIndexDataRef(indices),
-            self.timeouts.inclusion_list_duties,
         )
         .await
     }

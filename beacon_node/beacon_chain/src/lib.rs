@@ -1,6 +1,7 @@
 pub mod attestation_rewards;
 pub mod attestation_simulator;
 pub mod attestation_verification;
+pub mod attestation_weight;
 pub mod beacon_block_reward;
 mod beacon_block_streamer;
 mod beacon_chain;
@@ -16,6 +17,7 @@ pub mod block_verification_types;
 pub mod builder;
 pub mod canonical_head;
 pub mod chain_config;
+pub mod circuit_breaker;
 pub mod custody_context;
 pub mod data_availability_checker;
 pub mod data_column_verification;
@@ -30,8 +32,6 @@ pub mod fork_choice_signal;
 pub mod graffiti_calculator;
 pub mod historical_blocks;
 pub mod historical_data_columns;
-pub mod inclusion_list_store;
-pub mod inclusion_list_verification;
 pub mod invariants;
 pub mod kzg_utils;
 pub mod light_client_finality_update_verification;
@@ -90,10 +90,11 @@ pub use beacon_fork_choice_store::{
     PersistedForkChoiceStoreV28,
 };
 pub use block_verification::{
-    BlockError, ExecutionPayloadError, ExecutionPendingBlock, GossipVerifiedBlock,
-    IntoExecutionPendingBlock, IntoGossipVerifiedBlock, InvalidSignature, ParentImportStatus,
-    PayloadVerificationError, PayloadVerificationOutcome, PayloadVerificationStatus,
-    build_blob_data_column_sidecars, get_block_root, signature_verify_chain_segment,
+    BlockError, BlockErrorWithRoot, ExecutionPayloadError, ExecutionPendingBlock,
+    GossipVerifiedBlock, IntoExecutionPendingBlock, IntoGossipVerifiedBlock, InvalidSignature,
+    ParentImportStatus, PayloadVerificationError, PayloadVerificationOutcome,
+    PayloadVerificationStatus, build_blob_data_column_sidecars, get_block_root,
+    signature_verify_chain_segment,
 };
 pub use block_verification_types::AvailabilityPendingExecutedBlock;
 pub use block_verification_types::ExecutedBlock;
@@ -102,7 +103,7 @@ pub use custody_context::CustodyContext;
 pub use events::ServerSentEventHandler;
 pub use execution_layer::EngineState;
 pub use execution_payload::NotifyExecutionLayer;
-pub use fork_choice::{ExecutionVerdict, ForkchoiceUpdateParameters};
+pub use fork_choice::{ExecutionVerdict, ForkchoiceUpdateParameters, InvalidPayloadAttestation};
 pub use kzg::{Kzg, TrustedSetup};
 pub use metrics::scrape_for_metrics;
 pub use migrate::MigratorConfig;

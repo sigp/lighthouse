@@ -11,6 +11,10 @@
 //! Aggregated and unaggregated attestations, as well as payload attestation messages, that failed
 //! verification due to referencing an unknown block will be re-queued until their block is
 //! imported, or until they expire.
+//!
+//! Gossip execution payload envelopes that arrive before their beacon block are deferred until
+//! `BlockImported`, or until a one-slot timeout. Recently imported roots are retained so a
+//! deferred envelope can still be released if it registers after that notification.
 use crate::metrics;
 use crate::{AsyncFn, BlockingFn, Work, WorkEvent};
 use fnv::FnvHashMap;
@@ -21,7 +25,7 @@ use logging::TimeLatch;
 use logging::crit;
 use slot_clock::SlotClock;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,7 +36,7 @@ use task_executor::TaskExecutor;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::time::delay_queue::{DelayQueue, Key as DelayKey};
 use tracing::{debug, error, trace, warn};
-use types::{EthSpec, Hash256, Slot};
+use types::{BuilderIndex, EthSpec, Hash256, Slot};
 
 const TASK_NAME: &str = "beacon_processor_reprocess_queue";
 const GOSSIP_BLOCKS: &str = "gossip_blocks";
@@ -79,6 +83,18 @@ const MAXIMUM_QUEUED_BLOCKS: usize = 16;
 
 /// Set an arbitrary upper-bound on the number of queued envelopes to avoid DoS attacks.
 const MAXIMUM_QUEUED_ENVELOPES: usize = 16;
+
+/// Envelopes from distinct builders queued per block root, so an envelope that arrives first
+/// cannot crowd out the real one.
+const MAXIMUM_QUEUED_ENVELOPES_PER_ROOT: usize = 2;
+
+/// The max number of block roots a builder can have envelopes queued for. This helps prevent a
+/// builder from filling the queue with junk. Queued envelopes time out after one slot, so 2 covers
+/// a builder that wins back-to-back slots.
+const MAXIMUM_QUEUED_ROOTS_PER_BUILDER: usize = 2;
+
+/// How many recently imported block roots to retain for deferred envelope release.
+const MAXIMUM_RECENTLY_IMPORTED_BLOCK_ROOTS_FOR_ENVELOPES: usize = 2 * MAXIMUM_QUEUED_ENVELOPES;
 
 /// How many attestations we keep before new ones get dropped.
 const MAXIMUM_QUEUED_ATTESTATIONS: usize = 16_384;
@@ -204,12 +220,14 @@ pub struct QueuedGossipBlock {
 pub struct QueuedGossipEnvelope {
     pub beacon_block_slot: Slot,
     pub beacon_block_root: Hash256,
+    pub builder_index: BuilderIndex,
     pub process_fn: AsyncFn,
 }
 
 /// A block that arrived for processing when the same block was being imported over gossip.
 /// It is queued for later import.
 pub struct QueuedRpcBlock {
+    pub peer_id: lighthouse_network::PeerId,
     pub beacon_block_root: Hash256,
     /// Processes/imports the block.
     pub process_fn: AsyncFn,
@@ -315,7 +333,9 @@ struct ReprocessQueue<S> {
     /// Queued blocks.
     queued_gossip_block_roots: HashSet<Hash256>,
     /// Queued envelopes awaiting their block, keyed by block root.
-    awaiting_envelopes_per_root: HashMap<Hash256, (QueuedGossipEnvelope, DelayKey)>,
+    awaiting_envelopes_per_root: HashMap<Hash256, (Vec<QueuedGossipEnvelope>, DelayKey)>,
+    /// Recently imported block roots for releasing deferred envelopes after `BlockImported`.
+    recently_imported_block_roots_for_envelopes: VecDeque<Hash256>,
     /// Block roots of queued early envelopes.
     queued_early_envelope_block_roots: HashSet<Hash256>,
     /// Queued aggregated attestations.
@@ -557,6 +577,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
             data_columns_delay_queue: DelayQueue::new(),
             queued_gossip_block_roots: HashSet::new(),
             awaiting_envelopes_per_root: HashMap::new(),
+            recently_imported_block_roots_for_envelopes: VecDeque::new(),
             queued_early_envelope_block_roots: HashSet::new(),
             queued_lc_updates: FnvHashMap::default(),
             queued_aggregates: FnvHashMap::default(),
@@ -581,6 +602,27 @@ impl<S: SlotClock> ReprocessQueue<S> {
             next_backfill_batch_event: None,
             slot_clock,
         }
+    }
+
+    fn remember_imported_block_root_for_envelope(&mut self, block_root: Hash256) {
+        if self
+            .recently_imported_block_roots_for_envelopes
+            .contains(&block_root)
+        {
+            return;
+        }
+        if self.recently_imported_block_roots_for_envelopes.len()
+            >= MAXIMUM_RECENTLY_IMPORTED_BLOCK_ROOTS_FOR_ENVELOPES
+        {
+            self.recently_imported_block_roots_for_envelopes.pop_front();
+        }
+        self.recently_imported_block_roots_for_envelopes
+            .push_back(block_root);
+    }
+
+    fn is_recently_imported_for_envelope(&self, block_root: Hash256) -> bool {
+        self.recently_imported_block_roots_for_envelopes
+            .contains(&block_root)
     }
 
     /// Queue an attestation for re-processing once the component it is waiting on (`awaiting`) is
@@ -759,19 +801,65 @@ impl<S: SlotClock> ReprocessQueue<S> {
             }
             // An envelope that references an unknown block. Queue it until the block is
             // imported, or until the timeout expires.
-            InboundEvent::Msg(UnknownBlockForEnvelope(queued_envelope)) => {
+            InboundEvent::Msg(UnknownBlockForEnvelope(mut queued_envelope)) => {
                 let block_root = queued_envelope.beacon_block_root;
 
-                // TODO(gloas): Perform lightweight pre-validation before queuing
-                // (e.g. verify builder signature) to prevent unsigned garbage from
-                // consuming queue slots.
-
-                // Don't add the same envelope to the queue twice. This prevents DoS attacks.
-                if self.awaiting_envelopes_per_root.contains_key(&block_root) {
+                let builder_roots = self
+                    .awaiting_envelopes_per_root
+                    .values()
+                    .filter(|(queued, _)| {
+                        queued
+                            .iter()
+                            .any(|queued| queued.builder_index == queued_envelope.builder_index)
+                    })
+                    .count();
+                if builder_roots >= MAXIMUM_QUEUED_ROOTS_PER_BUILDER {
                     trace!(
                         ?block_root,
-                        "Duplicate envelope for same block root, dropping"
+                        builder_index = queued_envelope.builder_index,
+                        "Builder has too many queued envelopes, dropping"
                     );
+                    return;
+                }
+
+                // Release immediately if `BlockImported` was already observed for this root.
+                if self.is_recently_imported_for_envelope(block_root) {
+                    match self
+                        .ready_work_tx
+                        .try_send(ReadyWork::Envelope(queued_envelope))
+                    {
+                        Ok(()) => {
+                            debug!(
+                                ?block_root,
+                                "Releasing deferred envelope for recently imported block"
+                            );
+                            return;
+                        }
+                        // Ready channel full/closed: recover the envelope and fall through.
+                        Err(mpsc::error::TrySendError::Full(ReadyWork::Envelope(envelope)))
+                        | Err(mpsc::error::TrySendError::Closed(ReadyWork::Envelope(envelope))) => {
+                            queued_envelope = envelope;
+                        }
+                        _ => {
+                            crit!("Unexpected return from try_send error");
+                            return;
+                        }
+                    }
+                }
+
+                if let Some((queued, _)) = self.awaiting_envelopes_per_root.get_mut(&block_root) {
+                    if queued.len() >= MAXIMUM_QUEUED_ENVELOPES_PER_ROOT
+                        || queued
+                            .iter()
+                            .any(|queued| queued.builder_index == queued_envelope.builder_index)
+                    {
+                        trace!(
+                            ?block_root,
+                            "Envelope already queued for block root, dropping"
+                        );
+                    } else {
+                        queued.push(queued_envelope);
+                    }
                     return;
                 }
 
@@ -795,7 +883,7 @@ impl<S: SlotClock> ReprocessQueue<S> {
 
                 // Store the envelope keyed by block root.
                 self.awaiting_envelopes_per_root
-                    .insert(block_root, (queued_envelope, delay_key));
+                    .insert(block_root, (vec![queued_envelope], delay_key));
             }
             // A rpc block arrived for processing at the same time when a gossip block
             // for the same block hash is being imported. We wait for `QUEUED_RPC_BLOCK_DELAY`
@@ -811,17 +899,8 @@ impl<S: SlotClock> ReprocessQueue<S> {
                             "RPC blocks queue is full"
                         );
                     }
-                    // Return the block to the beacon processor signalling to
-                    // ignore processing for this block
-                    if self
-                        .ready_work_tx
-                        .try_send(ReadyWork::IgnoredRpcBlock(IgnoredRpcBlock {
-                            process_fn: rpc_block.ignore_fn,
-                        }))
-                        .is_err()
-                    {
-                        error!("Failed to send rpc block to beacon processor");
-                    }
+                    // This only notifies sync; never queue the notification behind limited work.
+                    (rpc_block.ignore_fn)();
                     return;
                 }
 
@@ -834,12 +913,14 @@ impl<S: SlotClock> ReprocessQueue<S> {
                     %queued_rpc_block.beacon_block_root,
                     "Sending rpc block for reprocessing"
                 );
-                if self
+                if let Err(error) = self
                     .ready_work_tx
                     .try_send(ReadyWork::RpcBlock(queued_rpc_block))
-                    .is_err()
                 {
                     error!("Failed to send rpc block to beacon processor");
+                    if let ReadyWork::RpcBlock(block) = error.into_inner() {
+                        (block.ignore_fn)();
+                    }
                 }
             }
             InboundEvent::Msg(UnknownBlockAggregate(queued_aggregate)) => self
@@ -935,22 +1016,27 @@ impl<S: SlotClock> ReprocessQueue<S> {
                 self.next_lc_update += 1;
             }
             InboundEvent::Msg(BlockImported { block_root }) => {
-                // Unqueue the envelope we have for this root, if any.
-                if let Some((envelope, delay_key)) =
+                // Unqueue the envelopes we have for this root, if any.
+                if let Some((envelopes, delay_key)) =
                     self.awaiting_envelopes_per_root.remove(&block_root)
                 {
                     self.envelope_delay_queue.remove(&delay_key);
-                    if self
-                        .ready_work_tx
-                        .try_send(ReadyWork::Envelope(envelope))
-                        .is_err()
-                    {
-                        error!(
-                            ?block_root,
-                            "Failed to send envelope for reprocessing after block import"
-                        );
+                    for envelope in envelopes {
+                        if self
+                            .ready_work_tx
+                            .try_send(ReadyWork::Envelope(envelope))
+                            .is_err()
+                        {
+                            error!(
+                                ?block_root,
+                                "Failed to send envelope for reprocessing after block import"
+                            );
+                        }
                     }
                 }
+
+                // Remember the root for a deferred envelope that registers after this notification.
+                self.remember_imported_block_root_for_envelope(block_root);
 
                 // Unqueue the attestations we have for this root, if any.
                 if let Some(queued_ids) = self.awaiting_attestations_per_root.remove(&block_root) {
@@ -1192,19 +1278,21 @@ impl<S: SlotClock> ReprocessQueue<S> {
             // An envelope's timeout has expired. Send it for processing regardless of
             // whether the block has been imported.
             InboundEvent::ReadyEnvelope(block_root) => {
-                if let Some((envelope, _delay_key)) =
+                if let Some((envelopes, _delay_key)) =
                     self.awaiting_envelopes_per_root.remove(&block_root)
                 {
                     debug!(
                         ?block_root,
                         "Envelope timed out waiting for block, sending for processing"
                     );
-                    if self
-                        .ready_work_tx
-                        .try_send(ReadyWork::Envelope(envelope))
-                        .is_err()
-                    {
-                        error!(?block_root, "Failed to send envelope after timeout");
+                    for envelope in envelopes {
+                        if self
+                            .ready_work_tx
+                            .try_send(ReadyWork::Envelope(envelope))
+                            .is_err()
+                        {
+                            error!(?block_root, "Failed to send envelope after timeout");
+                        }
                     }
                 }
             }
@@ -1619,6 +1707,7 @@ mod tests {
             .try_send(ReprocessQueueMessage::EarlyEnvelope(QueuedGossipEnvelope {
                 beacon_block_slot: envelope_slot,
                 beacon_block_root: block_root,
+                builder_index: 0,
                 process_fn: Box::pin(async {}),
             }))
             .unwrap();
@@ -1676,6 +1765,7 @@ mod tests {
                 .try_send(ReprocessQueueMessage::EarlyEnvelope(QueuedGossipEnvelope {
                     beacon_block_slot: envelope_slot,
                     beacon_block_root: block_root,
+                    builder_index: 0,
                     process_fn: Box::pin(async {}),
                 }))
                 .unwrap();
@@ -1727,6 +1817,7 @@ mod tests {
                 .try_send(ReprocessQueueMessage::EarlyEnvelope(QueuedGossipEnvelope {
                     beacon_block_slot: envelope_slot,
                     beacon_block_root: Hash256::repeat_byte(i as u8),
+                    builder_index: 0,
                     process_fn: Box::pin(async {}),
                 }))
                 .unwrap();
@@ -1788,6 +1879,66 @@ mod tests {
         let slot_clock = Arc::new(testing_slot_clock(12));
 
         ReprocessQueue::new(ready_work_tx, reprocess_work_rx, slot_clock)
+    }
+
+    fn rpc_block_with_ignore_counter(
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> QueuedRpcBlock {
+        QueuedRpcBlock {
+            peer_id: lighthouse_network::PeerId::random(),
+            beacon_block_root: Hash256::ZERO,
+            process_fn: Box::pin(async {}),
+            ignore_fn: Box::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_reprocessing_queue_full_notifies_rejected_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut queue = test_queue();
+        let counter = Arc::new(AtomicUsize::new(0));
+        for _ in 0..MAXIMUM_QUEUED_BLOCKS {
+            queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::RpcBlock(
+                rpc_block_with_ignore_counter(counter.clone()),
+            )));
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::RpcBlock(
+            rpc_block_with_ignore_counter(counter.clone()),
+        )));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(queue.rpc_block_delay_queue.len(), MAXIMUM_QUEUED_BLOCKS);
+    }
+
+    #[tokio::test]
+    async fn rpc_reprocessing_ready_send_failure_notifies_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut queue = test_queue();
+        let (ready_tx, ready_rx) = mpsc::channel(1);
+        ready_tx
+            .try_send(ReadyWork::IgnoredRpcBlock(IgnoredRpcBlock {
+                process_fn: Box::new(|| {}),
+            }))
+            .unwrap();
+        queue.ready_work_tx = ready_tx;
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        // Full channel.
+        queue.handle_message(InboundEvent::ReadyRpcBlock(rpc_block_with_ignore_counter(
+            counter.clone(),
+        )));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        // Closed channel.
+        drop(ready_rx);
+        queue.handle_message(InboundEvent::ReadyRpcBlock(rpc_block_with_ignore_counter(
+            counter.clone(),
+        )));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 
     // This is a regression test for a memory leak in `awaiting_attestations_per_root`.
@@ -2210,6 +2361,7 @@ mod tests {
         let msg = ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
+            builder_index: 0,
             process_fn: Box::pin(async {}),
         });
 
@@ -2253,6 +2405,7 @@ mod tests {
         let msg = ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
+            builder_index: 0,
             process_fn: Box::pin(async {}),
         });
 
@@ -2274,6 +2427,89 @@ mod tests {
         assert_eq!(queue.envelope_delay_queue.len(), 0);
     }
 
+    // Regression test for issue #10519.
+    // See: https://github.com/sigp/lighthouse/issues/10519
+    #[tokio::test]
+    async fn envelope_released_when_block_imported_before_registration() {
+        create_test_tracing_subscriber();
+
+        let config = BeaconProcessorConfig::default();
+        let (ready_work_tx, mut ready_work_rx) =
+            mpsc::channel::<ReadyWork>(config.max_scheduled_work_queue_len);
+        let (_, reprocess_work_rx) =
+            mpsc::channel::<ReprocessQueueMessage>(config.max_scheduled_work_queue_len);
+        let slot_clock = Arc::new(testing_slot_clock(12));
+        let mut queue = ReprocessQueue::new(ready_work_tx, reprocess_work_rx, slot_clock);
+
+        tokio::time::pause();
+
+        let beacon_block_root = Hash256::repeat_byte(0xaf);
+
+        // Import notification before the deferred envelope is registered.
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: beacon_block_root,
+        }));
+
+        queue.handle_message(InboundEvent::Msg(
+            ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                beacon_block_slot: Slot::new(1),
+                beacon_block_root,
+                builder_index: 0,
+                process_fn: Box::pin(async {}),
+            }),
+        ));
+
+        let ready = ready_work_rx
+            .try_recv()
+            .expect("envelope should be ready without waiting for the timeout");
+        assert!(matches!(ready, ReadyWork::Envelope(_)));
+        assert!(queue.awaiting_envelopes_per_root.is_empty());
+        assert_eq!(queue.envelope_delay_queue.len(), 0);
+    }
+
+    // Ready channel full: fall back to the delay queue rather than dropping the envelope.
+    #[tokio::test]
+    async fn envelope_recently_imported_falls_back_when_ready_work_full() {
+        create_test_tracing_subscriber();
+
+        let (ready_work_tx, _ready_work_rx) = mpsc::channel::<ReadyWork>(1);
+        let (_, reprocess_work_rx) = mpsc::channel::<ReprocessQueueMessage>(16);
+        let slot_clock = Arc::new(testing_slot_clock(12));
+        let mut queue = ReprocessQueue::new(ready_work_tx.clone(), reprocess_work_rx, slot_clock);
+
+        tokio::time::pause();
+
+        // Fill the ready-work channel so the immediate release cannot send.
+        ready_work_tx
+            .try_send(ReadyWork::IgnoredRpcBlock(IgnoredRpcBlock {
+                process_fn: Box::new(|| {}),
+            }))
+            .expect("fill ready work channel");
+
+        let beacon_block_root = Hash256::repeat_byte(0xaf);
+
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: beacon_block_root,
+        }));
+
+        queue.handle_message(InboundEvent::Msg(
+            ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                beacon_block_slot: Slot::new(1),
+                beacon_block_root,
+                builder_index: 0,
+                process_fn: Box::pin(async {}),
+            }),
+        ));
+
+        assert_eq!(queue.awaiting_envelopes_per_root.len(), 1);
+        assert!(
+            queue
+                .awaiting_envelopes_per_root
+                .contains_key(&beacon_block_root)
+        );
+        assert_eq!(queue.envelope_delay_queue.len(), 1);
+    }
+
     #[tokio::test]
     async fn envelope_dedup_drops_second() {
         create_test_tracing_subscriber();
@@ -2289,11 +2525,13 @@ mod tests {
         let msg1 = ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
+            builder_index: 0,
             process_fn: Box::pin(async {}),
         });
         let msg2 = ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
             beacon_block_slot: Slot::new(1),
             beacon_block_root,
+            builder_index: 0,
             process_fn: Box::pin(async {}),
         });
 
@@ -2303,7 +2541,130 @@ mod tests {
 
         // Only one should be queued.
         assert_eq!(queue.awaiting_envelopes_per_root.len(), 1);
+        assert_eq!(
+            queue.awaiting_envelopes_per_root[&beacon_block_root]
+                .0
+                .len(),
+            1
+        );
         assert_eq!(queue.envelope_delay_queue.len(), 1);
+    }
+
+    /// Envelopes from distinct builders share a block root up to the per-root limit, and are
+    /// all released when the block is imported.
+    #[tokio::test]
+    async fn envelopes_from_distinct_builders_queued_per_root() {
+        create_test_tracing_subscriber();
+
+        let config = BeaconProcessorConfig::default();
+        let (ready_work_tx, mut ready_work_rx) =
+            mpsc::channel::<ReadyWork>(config.max_scheduled_work_queue_len);
+        let (_, reprocess_work_rx) =
+            mpsc::channel::<ReprocessQueueMessage>(config.max_scheduled_work_queue_len);
+        let slot_clock = Arc::new(testing_slot_clock(12));
+        let mut queue = ReprocessQueue::new(ready_work_tx, reprocess_work_rx, slot_clock);
+
+        tokio::time::pause();
+
+        let beacon_block_root = Hash256::repeat_byte(0xaf);
+        for builder_index in 0..=MAXIMUM_QUEUED_ENVELOPES_PER_ROOT as u64 {
+            queue.handle_message(InboundEvent::Msg(
+                ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                    beacon_block_slot: Slot::new(1),
+                    beacon_block_root,
+                    builder_index,
+                    process_fn: Box::pin(async {}),
+                }),
+            ));
+        }
+
+        assert_eq!(queue.awaiting_envelopes_per_root.len(), 1);
+        assert_eq!(
+            queue.awaiting_envelopes_per_root[&beacon_block_root]
+                .0
+                .len(),
+            MAXIMUM_QUEUED_ENVELOPES_PER_ROOT
+        );
+        assert_eq!(queue.envelope_delay_queue.len(), 1);
+
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: beacon_block_root,
+        }));
+
+        assert!(queue.awaiting_envelopes_per_root.is_empty());
+        assert_eq!(queue.envelope_delay_queue.len(), 0);
+        for _ in 0..MAXIMUM_QUEUED_ENVELOPES_PER_ROOT {
+            assert!(matches!(
+                ready_work_rx.try_recv(),
+                Ok(ReadyWork::Envelope(_))
+            ));
+        }
+        assert!(ready_work_rx.try_recv().is_err());
+    }
+
+    /// One builder can queue envelopes for at most `MAXIMUM_QUEUED_ROOTS_PER_BUILDER` block
+    /// roots, on new roots and on roots other builders already queued. Released roots free up
+    /// space for the builder.
+    #[tokio::test]
+    async fn envelopes_per_builder_limited_across_roots() {
+        create_test_tracing_subscriber();
+
+        let config = BeaconProcessorConfig::default();
+        let (ready_work_tx, _ready_work_rx) =
+            mpsc::channel::<ReadyWork>(config.max_scheduled_work_queue_len);
+        let (_, reprocess_work_rx) =
+            mpsc::channel::<ReprocessQueueMessage>(config.max_scheduled_work_queue_len);
+        let slot_clock = Arc::new(testing_slot_clock(12));
+        let mut queue = ReprocessQueue::new(ready_work_tx, reprocess_work_rx, slot_clock);
+
+        tokio::time::pause();
+
+        let attacker = 7;
+        let mut queue_envelope = |block_root: Hash256, builder_index: u64| {
+            queue.handle_message(InboundEvent::Msg(
+                ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                    beacon_block_slot: Slot::new(1),
+                    beacon_block_root: block_root,
+                    builder_index,
+                    process_fn: Box::pin(async {}),
+                }),
+            ));
+        };
+
+        let other_root = Hash256::repeat_byte(0xee);
+        queue_envelope(other_root, 0);
+        for i in 0..MAXIMUM_QUEUED_ENVELOPES as u8 {
+            queue_envelope(Hash256::repeat_byte(i), attacker);
+        }
+        queue_envelope(other_root, attacker);
+
+        let attacker_roots = |queue: &ReprocessQueue<_>| {
+            queue
+                .awaiting_envelopes_per_root
+                .values()
+                .filter(|(queued, _)| queued.iter().any(|q| q.builder_index == attacker))
+                .count()
+        };
+        assert_eq!(attacker_roots(&queue), MAXIMUM_QUEUED_ROOTS_PER_BUILDER);
+        assert_eq!(
+            queue.awaiting_envelopes_per_root.len(),
+            1 + MAXIMUM_QUEUED_ROOTS_PER_BUILDER
+        );
+        assert_eq!(queue.awaiting_envelopes_per_root[&other_root].0.len(), 1);
+
+        queue.handle_message(InboundEvent::Msg(ReprocessQueueMessage::BlockImported {
+            block_root: Hash256::repeat_byte(0),
+        }));
+        queue.handle_message(InboundEvent::Msg(
+            ReprocessQueueMessage::UnknownBlockForEnvelope(QueuedGossipEnvelope {
+                beacon_block_slot: Slot::new(1),
+                beacon_block_root: other_root,
+                builder_index: attacker,
+                process_fn: Box::pin(async {}),
+            }),
+        ));
+        assert_eq!(attacker_roots(&queue), MAXIMUM_QUEUED_ROOTS_PER_BUILDER);
+        assert_eq!(queue.awaiting_envelopes_per_root[&other_root].0.len(), 2);
     }
 
     /// Tests that a queued gossip data column is released when its block is imported.

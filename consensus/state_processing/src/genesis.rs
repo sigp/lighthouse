@@ -6,7 +6,7 @@ use crate::common::DepositDataTree;
 use crate::upgrade::electra::upgrade_state_to_electra;
 use crate::upgrade::{
     upgrade_to_altair, upgrade_to_bellatrix, upgrade_to_capella, upgrade_to_deneb, upgrade_to_fulu,
-    upgrade_to_gloas, upgrade_to_heze,
+    upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar,
 };
 use fixed_bytes::FixedBytesExtended;
 use safe_arith::{ArithError, SafeArith};
@@ -172,7 +172,7 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
         // Retain the EL genesis hash in latest_block_hash and parent_block_hash so the
         // first post-genesis proposer can build on the correct EL head. This runs on the
         // Gloas genesis state; a later Heze upgrade carries these fields forward.
-        let bid = state.latest_execution_payload_bid_gloas_mut()?;
+        let bid = state.latest_execution_payload_bid_mut()?;
         let el_genesis_hash = bid.block_hash;
         bid.parent_block_hash = el_genesis_hash;
         bid.block_hash = ExecutionBlockHash::default();
@@ -190,6 +190,17 @@ pub fn initialize_beacon_state_from_eth1<E: EthSpec>(
 
         // Remove intermediate Gloas fork from `state.fork`.
         state.fork_mut().previous_version = spec.heze_fork_version;
+    }
+
+    // Upgrade to izar if configured from genesis.
+    if spec
+        .izar_fork_epoch
+        .is_some_and(|fork_epoch| fork_epoch == E::genesis_epoch())
+    {
+        upgrade_to_izar(&mut state, spec)?;
+
+        // Remove intermediate Heze fork from `state.fork`.
+        state.fork_mut().previous_version = spec.izar_fork_version;
     }
 
     // From Gloas onwards the genesis block body embeds `state.latest_execution_payload_bid`
@@ -223,22 +234,8 @@ pub fn genesis_block<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<BeaconBlock<E>, BeaconStateError> {
     let mut block = BeaconBlock::empty(spec);
-    match &mut block {
-        BeaconBlock::Base(_)
-        | BeaconBlock::Altair(_)
-        | BeaconBlock::Bellatrix(_)
-        | BeaconBlock::Capella(_)
-        | BeaconBlock::Deneb(_)
-        | BeaconBlock::Electra(_)
-        | BeaconBlock::Fulu(_) => {}
-        BeaconBlock::Gloas(gloas_block) => {
-            gloas_block.body.signed_execution_payload_bid.message =
-                state.latest_execution_payload_bid_gloas()?.clone();
-        }
-        BeaconBlock::Heze(heze_block) => {
-            heze_block.body.signed_execution_payload_bid.message =
-                state.latest_execution_payload_bid_heze()?.clone();
-        }
+    if let Ok(signed_bid) = block.body_mut().signed_execution_payload_bid_mut() {
+        signed_bid.message = state.latest_execution_payload_bid()?.clone();
     }
     Ok(block)
 }

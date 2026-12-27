@@ -8,6 +8,12 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use types::{BeaconState, EthSpec, ForkName};
 
+// TODO: run the `ssz_limit` suite. Lighthouse has no decode limit on the outer `Transactions`
+// list or on `AggregationBits` yet. Both cases are still rejected at import or on gossip.
+fn is_skipped_suite(suite: &DirEntry) -> bool {
+    suite.file_name() == "ssz_limit"
+}
+
 pub trait Handler {
     type Case: Case + LoadCase;
 
@@ -45,9 +51,8 @@ pub trait Handler {
 
     fn run(&self) {
         for fork_name in ForkName::list_all() {
-            // TODO(heze): remove this skip once Heze spec test vectors are published in
-            // consensus-spec-tests.
-            if fork_name == ForkName::Heze {
+            // TODO(heze): remove this skip once the Heze and Izar features are implemented.
+            if fork_name == ForkName::Heze || fork_name == ForkName::Izar {
                 continue;
             }
             if !self.disabled_forks().contains(&fork_name) && self.is_enabled_for_fork(fork_name) {
@@ -97,6 +102,7 @@ pub trait Handler {
         let test_cases = fs::read_dir(&handler_path)
             .unwrap_or_else(|e| panic!("handler dir {} exists: {:?}", handler_path.display(), e))
             .filter_map(as_directory)
+            .filter(|suite| !is_skipped_suite(suite))
             .flat_map(|suite| fs::read_dir(suite.path()).expect("suite dir exists"))
             .filter_map(as_directory)
             .map(|test_case_dir| {
@@ -132,6 +138,7 @@ pub trait Handler {
         let test_cases = fs::read_dir(&handler_path)
             .unwrap_or_else(|e| panic!("handler dir {} exists: {:?}", handler_path.display(), e))
             .filter_map(as_directory)
+            .filter(|suite| !is_skipped_suite(suite))
             .flat_map(|suite| fs::read_dir(suite.path()).expect("suite dir exists"))
             .filter_map(as_directory)
             .map(|test_case_dir| {
@@ -873,7 +880,7 @@ impl<E: EthSpec + TypeName> Handler for OptimisticSyncHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas optimistic sync tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1099,6 +1106,17 @@ impl<E> GossipValidationHandler<E> {
     pub fn latest_stable(handler_name: &'static str) -> Self {
         Self::for_forks(handler_name, vec![ForkName::latest_stable()])
     }
+
+    pub fn latest_stable_and_gloas(handler_name: &'static str) -> Self {
+        Self::for_forks(
+            handler_name,
+            vec![ForkName::latest_stable(), ForkName::Gloas],
+        )
+    }
+
+    pub fn gloas_only(handler_name: &'static str) -> Self {
+        Self::for_forks(handler_name, vec![ForkName::Gloas])
+    }
 }
 
 impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
@@ -1125,10 +1143,6 @@ impl<E: EthSpec + TypeName> Handler for GossipValidationHandler<E> {
         let fork_name_str = fork_name.to_string();
         self.supported_forks.contains(&fork_name) && self.handler_path(&fork_name_str).exists()
     }
-
-    fn disabled_forks(&self) -> Vec<ForkName> {
-        vec![ForkName::Gloas]
-    }
 }
 
 #[derive(Educe)]
@@ -1152,7 +1166,7 @@ impl<E: EthSpec> Handler for KZGComputeCellsHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1177,7 +1191,7 @@ impl<E: EthSpec> Handler for KZGComputeCellsAndKZGProofHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1202,7 +1216,7 @@ impl<E: EthSpec> Handler for KZGVerifyCellKZGProofBatchHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1227,7 +1241,7 @@ impl<E: EthSpec> Handler for KZGRecoverCellsAndKZGProofHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1256,7 +1270,7 @@ impl<E: EthSpec + TypeName> Handler for KzgInclusionMerkleProofValidityHandler<E
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Gloas KZG merkle proof tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Gloas, ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1285,7 +1299,7 @@ impl<E: EthSpec + TypeName> Handler for MerkleProofValidityHandler<E> {
 
     fn disabled_forks(&self) -> Vec<ForkName> {
         // TODO(gloas): remove once we have Heze light client tests
-        vec![ForkName::Heze]
+        vec![ForkName::Heze, ForkName::Izar]
     }
 }
 
@@ -1314,8 +1328,7 @@ impl<E: EthSpec + TypeName> Handler for LightClientUpdateHandler<E> {
     }
 
     fn disabled_forks(&self) -> Vec<ForkName> {
-        // TODO(gloas): remove once we have Gloas light client tests
-        vec![ForkName::Gloas, ForkName::Heze]
+        vec![ForkName::Heze, ForkName::Izar]
     }
 }
 

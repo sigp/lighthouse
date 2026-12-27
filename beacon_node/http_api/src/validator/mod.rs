@@ -41,24 +41,16 @@ use warp_utils::reject::convert_rejection;
 
 pub mod execution_payload_envelopes;
 
-/// Uses the `chain.validator_pubkey_cache` to resolve a pubkey to a validator
-/// index and then ensures that the validator exists in the given `state`.
+/// Resolves a pubkey to the index of a validator in the given `state`.
+///
+/// Uses the `chain.validator_pubkey_cache` for finalized validators and falls back to searching
+/// `state` for validators that are not in the cache yet.
 pub fn pubkey_to_validator_index<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     state: &BeaconState<T::EthSpec>,
     pubkey: &PublicKeyBytes,
 ) -> Result<Option<usize>, Box<BeaconChainError>> {
-    chain
-        .validator_index(pubkey)
-        .map_err(Box::new)?
-        .filter(|&index| {
-            state
-                .validators()
-                .get(index)
-                .is_some_and(|v| v.pubkey == *pubkey)
-        })
-        .map(Result::Ok)
-        .transpose()
+    Ok(chain.validator_index_for_state(state, pubkey))
 }
 
 // GET validator/sync_committee_contribution
@@ -73,7 +65,7 @@ pub fn get_validator_sync_committee_contribution<T: BeaconChainTypes>(
         .and(warp::path("sync_committee_contribution"))
         .and(warp::path::end())
         .and(warp::query::<SyncContributionData>())
-        .and(not_while_syncing_filter.clone())
+        .and(not_while_syncing_filter)
         .and(task_spawner_filter.clone())
         .and(chain_filter.clone())
         .then(
@@ -120,7 +112,7 @@ pub fn post_validator_duties_sync<T: BeaconChainTypes>(
             ))
         }))
         .and(warp::path::end())
-        .and(not_while_syncing_filter.clone())
+        .and(not_while_syncing_filter)
         .and(warp_utils::json::json())
         .and(task_spawner_filter.clone())
         .and(chain_filter.clone())
@@ -736,9 +728,10 @@ pub fn post_validator_register_validator<T: BeaconChainTypes>(
                             .into_iter()
                             .filter_map(|register_data| {
                                 chain
-                                    .validator_index(&register_data.message.pubkey)
-                                    .ok()
-                                    .flatten()
+                                    .validator_index_for_state(
+                                        &head_snapshot.beacon_state,
+                                        &register_data.message.pubkey,
+                                    )
                                     .and_then(|validator_index| {
                                         let validator = head_snapshot
                                             .beacon_state
@@ -948,6 +941,25 @@ pub fn post_validator_builder_preferences<T: BeaconChainTypes>(
                             "Received submit builder preferences request"
                         );
 
+                        // Keep the entries for the bid streams of this node's upcoming proposals. A
+                        // validator client submits the current and next epoch. This is best-effort
+                        // and doesn't hold up the submission to the builders.
+                        if let Some(bid_streams) = builders.bid_streams() {
+                            match chain.slot() {
+                                Ok(current_slot) => {
+                                    let max_slot = current_slot.saturating_add(
+                                        T::EthSpec::slots_per_epoch().saturating_mul(2),
+                                    );
+                                    bid_streams.store_preferences(&entries, current_slot, max_slot);
+                                }
+                                Err(error) => debug!(
+                                    ?error,
+                                    "Unable to read the slot; not storing builder preferences \
+                                     for bid streams"
+                                ),
+                            }
+                        }
+
                         // Submitting to a builder can be slow (they frequently time out), so the
                         // fan-out runs in a detached task rather than holding a `BeaconProcessor`
                         // worker. The service submits each entry independently and best-effort,
@@ -1073,8 +1085,11 @@ pub fn post_validator_prepare_beacon_proposer<T: BeaconChainTypes>(
                             })
                             .collect::<Vec<_>>();
 
-                        let current_slot =
-                            chain.slot().map_err(warp_utils::reject::unhandled_error)?;
+                        let current_slot = chain
+                            .slot_clock
+                            .now_or_genesis()
+                            .ok_or(BeaconChainError::UnableToReadSlot)
+                            .map_err(warp_utils::reject::unhandled_error)?;
                         if let Some(cgc_change) = chain
                             .custody_context
                             .register_validators(validators_and_balances, current_slot)
@@ -1473,11 +1488,18 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
 ) -> Result<(), warp::Rejection> {
     let mut failures = vec![];
     let mut num_already_known = 0;
+    let mut local_proposers = vec![];
 
     for (index, preferences) in preferences_list.into_iter().enumerate() {
         let validator_index = preferences.message.validator_index;
+        let proposal_slot = preferences.message.proposal_slot;
+        let dependent_root = preferences.message.dependent_root;
         match chain.verify_proposer_preferences_for_gossip(Arc::new(preferences)) {
             Ok(verified) => {
+                local_proposers.push(ProposerPreparationData {
+                    validator_index,
+                    fee_recipient: verified.signed_preferences.message.fee_recipient,
+                });
                 crate::utils::publish_pubsub_message(
                     network_tx,
                     PubsubMessage::ProposerPreferences(verified.signed_preferences),
@@ -1485,6 +1507,16 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
             }
             Err(ProposerPreferencesError::AlreadySeen { .. }) => {
                 num_already_known += 1;
+                if let Some(seen) = chain
+                    .gossip_verified_proposer_preferences_cache
+                    .get_preferences(&proposal_slot, dependent_root)
+                    .filter(|seen| seen.message.validator_index == validator_index)
+                {
+                    local_proposers.push(ProposerPreparationData {
+                        validator_index,
+                        fee_recipient: seen.message.fee_recipient,
+                    });
+                }
             }
             Err(e) => {
                 error!(
@@ -1501,6 +1533,21 @@ fn publish_proposer_preferences<T: BeaconChainTypes>(
         debug!(
             count = num_already_known,
             "Some proposer preferences already known"
+        );
+    }
+
+    if !local_proposers.is_empty()
+        && let Some(execution_layer) = chain.execution_layer.clone()
+        && let Some(current_slot) = chain.slot_clock.now_or_genesis()
+    {
+        let current_epoch = current_slot.epoch(T::EthSpec::slots_per_epoch());
+        chain.task_executor.spawn(
+            async move {
+                execution_layer
+                    .insert_or_refresh_proposer_preparation(current_epoch, &local_proposers)
+                    .await;
+            },
+            "proposer_preferences_preparation",
         );
     }
 

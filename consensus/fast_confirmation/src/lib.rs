@@ -63,9 +63,15 @@ pub enum Error {
     UnableToObtainHeadState(String),
     UnableToObtainCheckpointState(String),
     MissingCheckpointState(Checkpoint),
-    AncestorNotFound { block: Hash256, slot: Slot },
+    AncestorNotFound {
+        block: Hash256,
+        slot: Slot,
+    },
     UnrealizedJustificationNotFound(Hash256),
-    CheckpointBlockNotFound { block: Hash256, epoch: types::Epoch },
+    CheckpointBlockNotFound {
+        block: Hash256,
+        epoch: types::Epoch,
+    },
     HeadCheckpointNotFound(Hash256),
     MissingPrecomputedScore(Hash256),
     BlockEpochNone(Hash256),
@@ -75,6 +81,10 @@ pub enum Error {
     IndexOutOfBounds(usize),
     AttestationShufflingIdError(BeaconStateError),
     CommitteeCacheError(BeaconStateError),
+    SupportDiscountExceedsMaximumSupport {
+        support_discount: u64,
+        maximum_support: u64,
+    },
     ArithError(ArithError),
     ProtoArrayError(proto_array::Error),
 }
@@ -113,8 +123,6 @@ impl Confirmation {
         }
     }
 }
-
-const COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR: u64 = 5;
 
 /// The Fast Confirmation Rule state
 #[derive(Debug)]
@@ -200,7 +208,7 @@ impl FastConfirmationRule {
             return Err(Error::MissingCheckpointState(finalized_checkpoint));
         }
         let checkpoint_balance =
-            BalanceSourceData::new(checkpoint_state, finalized_checkpoint.root)?;
+            BalanceSourceData::new(checkpoint_state, finalized_checkpoint.root, spec)?;
         if let Some(root) = root_confirmed_before_restart {
             debug!(%root, "FCR restored a root confirmed before the restart");
         }
@@ -221,7 +229,7 @@ impl FastConfirmationRule {
             byzantine_threshold,
             proposer_score_boost,
             slot_assignments: SlotAssignments::new(head_state, spec, None)?,
-            head_balance_source: BalanceSourceData::new(head_state, head_root)?,
+            head_balance_source: BalanceSourceData::new(head_state, head_root, spec)?,
             last_update_slot: None,
             spec_test_mode: false,
         })
@@ -351,7 +359,7 @@ impl FastConfirmationRule {
         let head_balance_key = BalanceSourceKey::compute(head_state, head_root)?;
         if self.head_balance_source.key != head_balance_key {
             let _span = debug_span!("fcr_rebuild_head_balance").entered();
-            self.head_balance_source = BalanceSourceData::new(head_state, head_root)?;
+            self.head_balance_source = BalanceSourceData::new(head_state, head_root, spec)?;
         }
 
         // Spec: update_fast_confirmation_variables must be called at most once per slot.
@@ -387,7 +395,7 @@ impl FastConfirmationRule {
                         }
                         CheckpointAndBalance::new(new_current_cp, {
                             let _span = debug_span!("fcr_rebuild_current_balance").entered();
-                            BalanceSourceData::new(checkpoint_state, new_current_cp.root)?
+                            BalanceSourceData::new(checkpoint_state, new_current_cp.root, spec)?
                         })
                     };
                 self.previous_epoch_observed_justified =
@@ -843,13 +851,13 @@ impl FastConfirmationRule {
 
     /// Spec: `get_node_support_between_slots`.
     ///
-    /// The node is `block` with `payload_status`, which is `None` for a pre-Gloas block.
+    /// The nodes are `block` with any of `payload_statuses`, which is `None` for a pre-Gloas block.
     #[allow(clippy::too_many_arguments)]
     fn get_node_support_between_slots(
         &self,
         balance_source: &BalanceSourceData,
         block: &ProtoNode,
-        payload_status: Option<PayloadStatus>,
+        payload_statuses: Option<&[PayloadStatus]>,
         start_slot: Slot,
         end_slot: Slot,
         votes: &[VoteTracker],
@@ -860,7 +868,7 @@ impl FastConfirmationRule {
         // - Are active in `balance_source` tracked here as `balance > 0`
         // - Are not slashed in `balance_source` tracked here as `slashed == false`
         // - Do not belong to the `store.equivocating_indices` set
-        // - Their vote supports exactly the node
+        // - Their vote supports exactly one of the nodes
         let mut score = 0u64;
         for (val_idx, balance) in balance_source.unslashed_and_active_indices() {
             let Some(vote) = votes.get(val_idx) else {
@@ -871,8 +879,9 @@ impl FastConfirmationRule {
                     .slot_assignments
                     .is_in_range(val_idx, start_slot, end_slot)?
                 && vote.current_root() == block.root()
-                && payload_status
-                    .is_none_or(|status| vote.current_payload_status(block.slot()) == status)
+                && payload_statuses.is_none_or(|statuses| {
+                    statuses.contains(&vote.current_payload_status(block.slot()))
+                })
                 && !equivocating_indices.contains(&(val_idx as u64))
             {
                 score = score.safe_add(balance)?;
@@ -881,7 +890,9 @@ impl FastConfirmationRule {
         Ok(score)
     }
 
-    /// Spec: `compute_proposer_score(balance_source)`.
+    /// Spec: `compute_proposer_score(balance_source)`, i.e.
+    /// `calculate_committee_fraction(balance_source, PROPOSER_SCORE_BOOST)`, which counts only
+    /// unslashed active validators (consensus-specs#5679).
     /// Uses `(committee_weight * proposer_score_boost) // 100` (multiply-first) to match
     /// the spec and avoid precision loss from divide-first ordering.
     fn compute_proposer_score<E: EthSpec>(
@@ -889,7 +900,7 @@ impl FastConfirmationRule {
         balance_source: &BalanceSourceData,
     ) -> Result<u64, Error> {
         let committee_weight = balance_source
-            .total_active_balance
+            .total_unslashed_active_balance
             .safe_div(E::slots_per_epoch())?;
         Ok(committee_weight
             .safe_mul(self.proposer_score_boost)?
@@ -912,15 +923,19 @@ impl FastConfirmationRule {
             return Ok(0);
         }
 
-        let parent_payload_status = match block.get_parent_payload_status() {
-            ParentPayloadStatus::Full => Some(PayloadStatus::Full),
-            ParentPayloadStatus::Empty => Some(PayloadStatus::Empty),
+        // Gloas counts support for the parent's pending node together with the parent node
+        // this block builds on.
+        let parent_payload_statuses = match block.get_parent_payload_status() {
+            ParentPayloadStatus::Full => Some([PayloadStatus::Pending, PayloadStatus::Full]),
+            ParentPayloadStatus::Empty => Some([PayloadStatus::Pending, PayloadStatus::Empty]),
             ParentPayloadStatus::PreGloas => None,
         };
         let parent_support_in_empty_slots = self.get_node_support_between_slots(
             balance_source,
             parent_block,
-            parent_payload_status,
+            parent_payload_statuses
+                .as_ref()
+                .map(|statuses| statuses.as_slice()),
             parent_block.slot().safe_add(1)?,
             block.slot().safe_sub(1)?,
             votes,
@@ -972,10 +987,9 @@ impl FastConfirmationRule {
         let parent_root = parent_root(block_root, proto_array)?;
         let parent_slot = get_block_slot(parent_root, proto_array)?;
 
-        let total_active_balance = balance_source.total_active_balance;
         let proposer_score = self.compute_proposer_score::<E>(balance_source)?;
-        let maximum_support = estimate_committee_weight_between_slots::<E>(
-            total_active_balance,
+        let maximum_support = self.compute_committee_weight_between_slots::<E>(
+            balance_source,
             parent_slot.safe_add(1)?,
             current_slot.safe_sub(1)?,
         )?;
@@ -994,16 +1008,18 @@ impl FastConfirmationRule {
             equivocating_indices,
         )?;
 
-        let threshold_numerator = maximum_support
-            .safe_add(proposer_score)?
-            .safe_add(adversarial_weight.safe_mul(2)?)?;
-        if support_discount < threshold_numerator {
-            Ok(threshold_numerator
-                .safe_sub(support_discount)?
-                .safe_div(2)?)
-        } else {
-            Ok(0)
+        if support_discount > maximum_support {
+            return Err(Error::SupportDiscountExceedsMaximumSupport {
+                support_discount,
+                maximum_support,
+            });
         }
+
+        Ok(maximum_support
+            .safe_add(proposer_score)?
+            .safe_add(adversarial_weight.safe_mul(2)?)?
+            .safe_sub(support_discount)?
+            .safe_div(2)?)
     }
 
     /// Spec: `get_adversarial_weight`.
@@ -1044,12 +1060,8 @@ impl FastConfirmationRule {
         end_slot: Slot,
         equivocating_indices: &BTreeSet<u64>,
     ) -> Result<u64, Error> {
-        let total_active_balance = balance_source.total_active_balance;
-        let maximum_weight = estimate_committee_weight_between_slots::<E>(
-            total_active_balance,
-            start_slot,
-            end_slot,
-        )?;
+        let maximum_weight =
+            self.compute_committee_weight_between_slots::<E>(balance_source, start_slot, end_slot)?;
         let max_adversarial_weight = maximum_weight
             .safe_div(100)?
             .safe_mul(self.byzantine_threshold)?;
@@ -1066,6 +1078,33 @@ impl FastConfirmationRule {
         } else {
             Ok(0)
         }
+    }
+
+    /// Spec: `compute_committee_weight_between_slots`.
+    fn compute_committee_weight_between_slots<E: EthSpec>(
+        &self,
+        balance_source: &BalanceSourceData,
+        start_slot: Slot,
+        end_slot: Slot,
+    ) -> Result<u64, Error> {
+        if start_slot > end_slot {
+            return Ok(0);
+        }
+
+        if is_full_validator_set_covered::<E>(start_slot, end_slot)? {
+            return Ok(balance_source.total_active_balance);
+        }
+
+        let mut weight = 0u64;
+        for (val_idx, balance) in balance_source.active_indices() {
+            if self
+                .slot_assignments
+                .is_in_range(val_idx, start_slot, end_slot)?
+            {
+                weight = weight.safe_add(balance)?;
+            }
+        }
+        Ok(weight.max(balance_source.effective_balance_increment))
     }
 
     /// Spec: `get_equivocation_score`.
@@ -1230,8 +1269,8 @@ impl FastConfirmationRule {
             equivocating_indices,
         )?;
 
-        let ffg_weight_till_now = estimate_committee_weight_between_slots::<E>(
-            total_active_balance,
+        let ffg_weight_till_now = self.compute_committee_weight_between_slots::<E>(
+            balance_source,
             compute_start_slot_at_epoch::<E>(current_epoch),
             current_slot.safe_sub(1)?,
         )?;
@@ -1504,79 +1543,12 @@ fn is_full_validator_set_covered<E: EthSpec>(
     Ok(start_full_epoch < end_full_epoch)
 }
 
-/// Spec: `adjust_committee_weight_estimate_to_ensure_safety`.
-///
-/// Spec uses ceiling division: `(estimate + 999) // 1000`. The function exists to
-/// conservatively over-estimate committee weight; flooring would under-estimate and
-/// weaken the safety threshold.
-fn adjust_committee_weight_estimate_to_ensure_safety(estimate: u64) -> Result<u64, Error> {
-    let ceil = estimate.safe_add(999)?.safe_div(1000)?;
-    Ok(ceil.safe_mul(1000u64.safe_add(COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR)?)?)
-}
-
-/// Spec: `estimate_committee_weight_between_slots`.
-fn estimate_committee_weight_between_slots<E: EthSpec>(
-    total_active_balance: u64,
-    start_slot: Slot,
-    end_slot: Slot,
-) -> Result<u64, Error> {
-    let spe = E::slots_per_epoch();
-
-    if start_slot > end_slot {
-        return Ok(0);
-    }
-
-    if is_full_validator_set_covered::<E>(start_slot, end_slot)? {
-        return Ok(total_active_balance);
-    }
-
-    let start_epoch = start_slot.as_u64().safe_div(spe)?;
-    let end_epoch = end_slot.as_u64().safe_div(spe)?;
-    let committee_weight = total_active_balance.safe_div(spe)?;
-
-    if start_epoch == end_epoch {
-        let num_slots = end_slot
-            .as_u64()
-            .safe_sub(start_slot.as_u64())?
-            .safe_add(1)?;
-        Ok(committee_weight.safe_mul(num_slots)?)
-    } else {
-        // A range that spans an epoch boundary, but does not span any full epoch
-        // needs pro-rata calculation
-
-        // See https://gist.github.com/saltiniroberto/9ee53d29c33878d79417abb2b4468c20
-        // for an explanation of the formula used below.
-
-        // First, calculate the number of committees in the end epoch
-        let slots_since_end_epoch = end_slot.as_u64().safe_rem(spe)?;
-        let num_slots_in_end_epoch = slots_since_end_epoch.safe_add(1)?;
-        // Next, calculate the number of slots remaining in the end epoch
-        let remaining_slots_in_end_epoch = spe.safe_sub(num_slots_in_end_epoch)?;
-
-        // Then, calculate the number of slots in the start epoch
-        let slots_since_start_epoch = start_slot.as_u64().safe_rem(spe)?;
-        let num_slots_in_start_epoch = spe.safe_sub(slots_since_start_epoch)?;
-
-        let start_epoch_weight = committee_weight.safe_mul(num_slots_in_start_epoch)?;
-        let end_epoch_weight = committee_weight.safe_mul(num_slots_in_end_epoch)?;
-
-        let start_epoch_weight_pro_rated = start_epoch_weight
-            .safe_div(spe)?
-            .safe_mul(remaining_slots_in_end_epoch)?;
-
-        // Each committee from the end epoch only contributes a pro-rated weight
-        adjust_committee_weight_estimate_to_ensure_safety(
-            start_epoch_weight_pro_rated.safe_add(end_epoch_weight)?,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::MainnetEthSpec;
+    use types::{MainnetEthSpec, Spec};
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     #[test]
     fn test_block_should_be_finalized() {
@@ -1605,10 +1577,11 @@ mod tests {
 
     #[test]
     fn test_is_start_slot_at_epoch() {
+        let slots_per_epoch = E::slots_per_epoch();
         assert!(is_start_slot_at_epoch::<E>(Slot::new(0)));
-        assert!(is_start_slot_at_epoch::<E>(Slot::new(32)));
+        assert!(is_start_slot_at_epoch::<E>(Slot::new(slots_per_epoch)));
         assert!(!is_start_slot_at_epoch::<E>(Slot::new(1)));
-        assert!(!is_start_slot_at_epoch::<E>(Slot::new(31)));
+        assert!(!is_start_slot_at_epoch::<E>(Slot::new(slots_per_epoch - 1)));
     }
 
     #[test]
@@ -1632,58 +1605,201 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_estimate_committee_weight_same_epoch() {
-        let slots_per_epoch = E::slots_per_epoch();
-        // The total should divide evenly across the epoch. 32B gwei on Mainnet, 1B per slot.
-        let total = slots_per_epoch * 1_000_000_000;
+    /// An active validator with the maximum effective balance.
+    fn active_validator(spec: &ChainSpec, slashed: bool) -> types::Validator {
+        types::Validator {
+            effective_balance: spec.max_effective_balance,
+            slashed,
+            activation_epoch: Epoch::new(0),
+            exit_epoch: spec.far_future_epoch,
+            withdrawable_epoch: spec.far_future_epoch,
+            ..Default::default()
+        }
+    }
 
-        let w = estimate_committee_weight_between_slots::<E>(total, Slot::new(0), Slot::new(0))
-            .unwrap();
-        assert_eq!(w, total / slots_per_epoch);
+    /// A genesis state holding `validators`, without committee caches.
+    fn state_with_validators(
+        validators: Vec<types::Validator>,
+        spec: &ChainSpec,
+    ) -> BeaconState<E> {
+        let mut state: BeaconState<E> = BeaconState::new(0, Default::default(), spec);
+        for validator in validators {
+            let balance = validator.effective_balance;
+            state.validators_mut().push(validator).unwrap();
+            state.balances_mut().push(balance).unwrap();
+        }
+        state
+    }
 
-        // Full epoch => total
-        let w = estimate_committee_weight_between_slots::<E>(
-            total,
+    /// A proto-array holding a genesis block and its child at slot 1. Returns the child's root.
+    fn genesis_and_child_proto_array(
+        genesis_root: Hash256,
+        spec: &ChainSpec,
+    ) -> (ProtoArray, Hash256) {
+        use proto_array::{Block, ExecutionStatus, ProtoArrayForkChoice};
+        use std::time::Duration;
+        use types::AttestationShufflingId;
+
+        let child_root = Hash256::repeat_byte(2);
+        let checkpoint = Checkpoint {
+            epoch: Epoch::new(0),
+            root: genesis_root,
+        };
+        let shuffling_id = AttestationShufflingId::from_components(Epoch::new(0), genesis_root);
+        let mut fork_choice = ProtoArrayForkChoice::new::<E>(
             Slot::new(0),
-            Slot::new(slots_per_epoch - 1),
+            Slot::new(0),
+            Hash256::ZERO,
+            checkpoint,
+            checkpoint,
+            shuffling_id.clone(),
+            shuffling_id.clone(),
+            ExecutionStatus::irrelevant(),
+            None,
+            None,
+            0,
+            spec,
         )
         .unwrap();
-        assert_eq!(w, total);
+        fork_choice
+            .process_block::<E>(
+                Block {
+                    slot: Slot::new(1),
+                    root: child_root,
+                    parent_root: Some(genesis_root),
+                    state_root: Hash256::ZERO,
+                    target_root: genesis_root,
+                    current_epoch_shuffling_id: shuffling_id.clone(),
+                    next_epoch_shuffling_id: shuffling_id,
+                    justified_checkpoint: checkpoint,
+                    finalized_checkpoint: checkpoint,
+                    execution_status: ExecutionStatus::irrelevant(),
+                    unrealized_justified_checkpoint: Some(checkpoint),
+                    unrealized_finalized_checkpoint: Some(checkpoint),
+                    execution_payload_parent_hash: None,
+                    execution_payload_block_hash: None,
+                    proposer_index: Some(0),
+                    payload_received: false,
+                },
+                Slot::new(1),
+                spec,
+                Duration::from_secs(0),
+            )
+            .unwrap();
+        (fork_choice.core_proto_array().clone(), child_root)
     }
 
+    /// The proposer score counts only unslashed active validators (consensus-specs#5679), while
+    /// the rest of the safety threshold still uses the total active balance.
     #[test]
-    fn test_estimate_committee_weight_empty_range() {
-        let w = estimate_committee_weight_between_slots::<E>(
-            32_000_000_000,
-            Slot::new(10),
-            Slot::new(5),
+    fn proposer_score_excludes_slashed_validators() {
+        let spec = E::default_spec();
+        let num_validators = 32;
+        let num_slashed = 8;
+        let validators = (0..num_validators)
+            .map(|i| active_validator(&spec, i < num_slashed))
+            .collect();
+        let mut state = state_with_validators(validators, &spec);
+        state.build_all_committee_caches(&spec).unwrap();
+
+        let genesis_root = Hash256::repeat_byte(1);
+        let balance_source = BalanceSourceData::new(&state, genesis_root, &spec).unwrap();
+        let total_active_balance = num_validators * spec.max_effective_balance;
+        let total_unslashed_active_balance =
+            (num_validators - num_slashed) * spec.max_effective_balance;
+        assert_eq!(balance_source.total_active_balance, total_active_balance);
+        assert_eq!(
+            balance_source.total_unslashed_active_balance,
+            total_unslashed_active_balance
+        );
+
+        let checkpoint = Checkpoint {
+            epoch: Epoch::new(0),
+            root: genesis_root,
+        };
+        let fcr = FastConfirmationRule::new::<E>(
+            genesis_root,
+            &state,
+            checkpoint,
+            &state,
+            None,
+            25,
+            spec.proposer_score_boost,
+            &spec,
         )
         .unwrap();
-        assert_eq!(w, 0);
+
+        let proposer_score = fcr.compute_proposer_score::<E>(&balance_source).unwrap();
+        let pre_5679_proposer_score =
+            total_active_balance / E::slots_per_epoch() * spec.proposer_score_boost / 100;
+        assert_eq!(
+            proposer_score,
+            total_unslashed_active_balance / E::slots_per_epoch() * spec.proposer_score_boost / 100
+        );
+        assert!(proposer_score < pre_5679_proposer_score);
+
+        // A balance source whose unslashed total includes the slashed validators reproduces the
+        // pre-#5679 proposer score.
+        let pre_5679_balance_source = BalanceSourceData {
+            total_unslashed_active_balance: total_active_balance,
+            ..balance_source.clone()
+        };
+        assert_eq!(
+            fcr.compute_proposer_score::<E>(&pre_5679_balance_source)
+                .unwrap(),
+            pre_5679_proposer_score
+        );
+
+        // Only the proposer score differs between the two sources, so the threshold drops by
+        // half the proposer score difference.
+        let (proto_array, block_root) = genesis_and_child_proto_array(genesis_root, &spec);
+        let safety_threshold = |balance_source: &BalanceSourceData| {
+            fcr.compute_safety_threshold::<E>(
+                balance_source,
+                block_root,
+                Slot::new(2),
+                &proto_array,
+                &[],
+                &BTreeSet::new(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            safety_threshold(&pre_5679_balance_source) - safety_threshold(&balance_source),
+            (pre_5679_proposer_score - proposer_score) / 2
+        );
     }
 
+    /// Spec: `get_total_balance` floors every total at `EFFECTIVE_BALANCE_INCREMENT`.
     #[test]
-    fn test_adjustment_factor() {
-        // Ceiling division: ceil(1000/1000) * 1005 = 1 * 1005 = 1005
+    fn balance_source_totals_floored_at_effective_balance_increment() {
+        let spec = E::default_spec();
+
+        let inactive_validator = types::Validator {
+            activation_epoch: spec.far_future_epoch,
+            ..active_validator(&spec, false)
+        };
+        let state = state_with_validators(vec![inactive_validator; 4], &spec);
+        let balance_source = BalanceSourceData::new(&state, Hash256::ZERO, &spec).unwrap();
         assert_eq!(
-            adjust_committee_weight_estimate_to_ensure_safety(1000).unwrap(),
-            1005
+            balance_source.total_active_balance,
+            spec.effective_balance_increment
         );
-        // Ceiling division: ceil(999/1000) * 1005 = 1 * 1005 = 1005 (NOT 0)
         assert_eq!(
-            adjust_committee_weight_estimate_to_ensure_safety(999).unwrap(),
-            1005
+            balance_source.total_unslashed_active_balance,
+            spec.effective_balance_increment
         );
-        // Ceiling division: ceil(1500/1000) * 1005 = 2 * 1005 = 2010
+
+        // Every active validator is slashed: only the unslashed total is floored.
+        let state = state_with_validators(vec![active_validator(&spec, true); 4], &spec);
+        let balance_source = BalanceSourceData::new(&state, Hash256::ZERO, &spec).unwrap();
         assert_eq!(
-            adjust_committee_weight_estimate_to_ensure_safety(1500).unwrap(),
-            2010
+            balance_source.total_active_balance,
+            4 * spec.max_effective_balance
         );
-        // Edge case: 0 -> ceil(0/1000) = 0
         assert_eq!(
-            adjust_committee_weight_estimate_to_ensure_safety(0).unwrap(),
-            0
+            balance_source.total_unslashed_active_balance,
+            spec.effective_balance_increment
         );
     }
 
@@ -1693,8 +1809,6 @@ mod tests {
     #[test]
     fn head_balance_source_rebuilt_after_intra_epoch_slashing() {
         use state_processing::{GloasVerificationContext, per_slot_processing};
-        use types::MinimalEthSpec;
-        type E = MinimalEthSpec;
 
         let spec = E::default_spec();
         let mut state: BeaconState<E> = BeaconState::new(0, Default::default(), &spec);

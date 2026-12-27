@@ -14,8 +14,8 @@ pub enum LightClientError {
     InvalidFinalizedBlock,
     BeaconBlockBodyError,
     InconsistentFork,
-    GloasNotImplemented,
     HezeNotImplemented,
+    IzarNotImplemented,
 }
 
 impl From<ssz_types::Error> for LightClientError {

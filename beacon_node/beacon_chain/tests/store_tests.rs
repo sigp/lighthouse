@@ -24,7 +24,7 @@ use beacon_chain::{
     },
     custody_context::NodeCustodyType,
     historical_blocks::HistoricalBlockError,
-    kzg_utils::reconstruct_blob_sidecars,
+    kzg_utils::{min_columns_for_reconstruction, reconstruct_blob_sidecars},
     migrate::MigratorConfig,
 };
 use bls::{Keypair, Signature, SignatureBytes};
@@ -42,7 +42,13 @@ use safe_arith::SafeArith;
 use slot_clock::{SlotClock, TestingSlotClock};
 use ssz::Encode;
 use ssz_types::{ProgressiveVariableList, VariableList};
-use state_processing::{BlockReplayer, state_advance::complete_state_advance};
+use state_processing::{
+    BlockReplayer, VerifySignatures,
+    envelope_processing::{
+        verify_execution_payload_envelope, verify_execution_payload_envelope_at_slot,
+    },
+    state_advance::complete_state_advance,
+};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::TryInto;
@@ -99,7 +105,7 @@ fn get_or_reconstruct_blobs<T: BeaconChainTypes>(
     if chain.spec.is_peer_das_enabled_for_epoch(block.epoch()) {
         let fork_name = chain.spec.fork_name_at_epoch(block.epoch());
         if let Some(columns) = chain.store.get_data_columns(block_root, fork_name)? {
-            let num_required_columns = T::EthSpec::number_of_columns() / 2;
+            let num_required_columns = min_columns_for_reconstruction::<T::EthSpec>();
             if columns.len() >= num_required_columns {
                 reconstruct_blob_sidecars(&chain.kzg, columns, None, &block, &chain.spec)
                     .map(Some)
@@ -256,15 +262,19 @@ fn make_light_client_update<E: EthSpec>(
             update.signature_slot = marker_slot;
             LightClientUpdate::Electra(update)
         }
-        ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Fulu => {
             let mut update = test_arbitrary_instance::<LightClientUpdateFulu<E>>();
             update.signature_slot = marker_slot;
             LightClientUpdate::Fulu(update)
         }
+        ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+            let mut update = test_arbitrary_instance::<LightClientUpdateGloas<E>>();
+            update.signature_slot = marker_slot;
+            LightClientUpdate::Gloas(update)
+        }
     }
 }
 
-// TODO(EIP-7732) Extend to support gloas
 #[tokio::test]
 async fn light_client_bootstrap_test() {
     let spec = test_spec::<E>();
@@ -272,10 +282,6 @@ async fn light_client_bootstrap_test() {
         // No-op prior to Altair.
         return;
     };
-    // TODO(EIP-7732): Light client not yet implemented for Gloas.
-    if spec.is_gloas_scheduled() {
-        return;
-    }
 
     let db_path = tempdir().unwrap();
     let store = get_store_generic(&db_path, StoreConfig::default(), spec.clone());
@@ -315,6 +321,7 @@ async fn light_client_bootstrap_test() {
         LightClientBootstrap::Deneb(lc_bootstrap) => lc_bootstrap.header.beacon.slot,
         LightClientBootstrap::Electra(lc_bootstrap) => lc_bootstrap.header.beacon.slot,
         LightClientBootstrap::Fulu(lc_bootstrap) => lc_bootstrap.header.beacon.slot,
+        LightClientBootstrap::Gloas(lc_bootstrap) => lc_bootstrap.header.beacon.slot,
     };
 
     assert_eq!(
@@ -330,10 +337,6 @@ async fn light_client_updates_test() {
         // No-op prior to Altair.
         return;
     };
-    // TODO(EIP-7732): Light client not yet implemented for Gloas.
-    if spec.is_gloas_scheduled() {
-        return;
-    }
 
     let num_final_blocks = E::slots_per_epoch() * 2;
     let db_path = tempdir().unwrap();
@@ -396,6 +399,97 @@ async fn light_client_updates_test() {
     assert_eq!(lc_updates.len(), 2);
 }
 
+/// After a fork the finalized block is still from the previous fork. The finality update must
+/// carry that block as a header upgraded to the next fork.
+#[tokio::test]
+async fn light_client_finality_update_across_next_fork() {
+    let mut spec = test_spec::<E>();
+    let Some(next_fork_name) = spec.fork_name_at_epoch(Epoch::new(0)).next_fork() else {
+        return;
+    };
+    // The harness cannot produce the merge transition block, and light client does not support
+    // Heze yet.
+    if matches!(
+        next_fork_name,
+        ForkName::Bellatrix | ForkName::Heze | ForkName::Izar
+    ) {
+        return;
+    }
+    // The first update of a sync committee period is the best update for that period, so start
+    // the period at the fork.
+    let next_fork_epoch = spec.epochs_per_sync_committee_period;
+    set_fork_epoch(&mut spec, next_fork_name, next_fork_epoch);
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, StoreConfig::default(), spec);
+    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
+    let all_validators = harness.get_all_validators();
+    let next_fork_slot = next_fork_epoch.start_slot(E::slots_per_epoch());
+
+    let slots: Vec<Slot> = (1..next_fork_slot.as_u64()).map(Slot::new).collect();
+    harness
+        .add_attested_blocks_at_slots(harness.get_current_state(), &slots, &all_validators)
+        .await;
+
+    harness.advance_slot();
+    harness
+        .extend_chain_with_light_client_data(
+            E::slots_per_epoch() as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    let finality_update = harness
+        .chain
+        .light_client_server_cache
+        .get_latest_finality_update()
+        .expect("finality update exists");
+
+    let finalized_checkpoint = harness.get_current_state().finalized_checkpoint();
+    assert_eq!(
+        finality_update.map_with_fork_name(|fork_name| fork_name),
+        next_fork_name
+    );
+    assert!(finality_update.get_attested_header_slot() >= next_fork_slot);
+    assert!(finalized_checkpoint.epoch < next_fork_epoch);
+    assert_eq!(
+        finality_update.get_finalized_header_root(),
+        finalized_checkpoint.root
+    );
+
+    let sync_period = next_fork_epoch
+        .sync_committee_period(&harness.chain.spec)
+        .unwrap();
+    let light_client_update = harness
+        .chain
+        .get_light_client_updates(sync_period, 1)
+        .unwrap()
+        .pop()
+        .expect("light client update exists");
+    assert_eq!(
+        light_client_update.map_with_fork_name(|fork_name| fork_name),
+        next_fork_name
+    );
+    assert!(light_client_update.finalized_header_slot() > Slot::new(0));
+    assert!(light_client_update.finalized_header_slot() < next_fork_slot);
+}
+
+fn set_fork_epoch(spec: &mut ChainSpec, fork_name: ForkName, epoch: Epoch) {
+    match fork_name {
+        ForkName::Base => {}
+        ForkName::Altair => spec.altair_fork_epoch = Some(epoch),
+        ForkName::Bellatrix => spec.bellatrix_fork_epoch = Some(epoch),
+        ForkName::Capella => spec.capella_fork_epoch = Some(epoch),
+        ForkName::Deneb => spec.deneb_fork_epoch = Some(epoch),
+        ForkName::Electra => spec.electra_fork_epoch = Some(epoch),
+        ForkName::Fulu => spec.fulu_fork_epoch = Some(epoch),
+        ForkName::Gloas => spec.gloas_fork_epoch = Some(epoch),
+        ForkName::Heze => spec.heze_fork_epoch = Some(epoch),
+        ForkName::Izar => spec.izar_fork_epoch = Some(epoch),
+    }
+}
+
 /// Verifies that `get_light_client_updates` returns the full requested range
 /// even when it crosses a sync committee period boundary after
 /// switching to big-endian keys.
@@ -404,10 +498,6 @@ async fn get_light_client_updates_crosses_256_period_boundary() {
     let spec = test_spec::<E>();
     if spec.altair_fork_epoch.is_none() {
         // No-op prior to Altair.
-        return;
-    }
-
-    if spec.is_gloas_scheduled() {
         return;
     }
 
@@ -2144,9 +2234,9 @@ async fn heze_block_production_across_boundary() {
             "Heze state contains {field}"
         );
     }
-    assert_eq!(head_state.get_beacon_state_leaves().len(), 42);
+    assert_eq!(head_state.get_beacon_state_leaves().len(), 44);
     let mut active_fields = [0u8; 32];
-    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0x3f]);
+    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0xff]);
     assert_eq!(
         head_state
             .compute_current_sync_committee_proof()
@@ -2173,6 +2263,64 @@ async fn heze_block_production_across_boundary() {
             .unwrap()
             .is_some(),
         "the Heze block's execution payload envelope should be stored"
+    );
+}
+
+/// Ensure the harness can produce and import a chain across the Izar fork boundary
+#[tokio::test]
+async fn izar_block_production_across_boundary() {
+    let gloas_fork_epoch = Epoch::new(1);
+    let heze_fork_epoch = Epoch::new(2);
+    let izar_fork_epoch = Epoch::new(3);
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+    spec.heze_fork_epoch = Some(heze_fork_epoch);
+    spec.izar_fork_epoch = Some(izar_fork_epoch);
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, Default::default(), spec.clone());
+    let validators_keypairs =
+        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
+    let harness = TestHarness::builder(E::default())
+        .spec(spec.into())
+        .keypairs(validators_keypairs)
+        .with_genesis_state_builder(|builder| {
+            builder.set_deposit_requests_start_index(LOW_VALIDATOR_COUNT as u64)
+        })
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .build();
+    let all_validators = harness.get_all_validators();
+
+    // Build through the first Izar epoch, ending at the first slot of the next epoch
+    let last_slot = (izar_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    let state = harness.get_current_state();
+    let (_, _, head_block_root, head_state) = harness
+        .add_attested_blocks_at_slots(state, &slots, &all_validators)
+        .await;
+
+    assert_eq!(head_state.current_epoch(), izar_fork_epoch + 1);
+    assert!(matches!(head_state, BeaconState::Izar(_)));
+
+    let head_block_root: Hash256 = head_block_root.into();
+    let head_block = harness
+        .chain
+        .store
+        .get_blinded_block(&head_block_root)
+        .unwrap()
+        .expect("head block should be stored");
+    assert!(
+        matches!(head_block, SignedBeaconBlock::Izar(_)),
+        "the head block should be an Izar block"
+    );
+    assert!(
+        harness
+            .chain
+            .get_payload_envelope(&head_block_root)
+            .unwrap()
+            .is_some(),
+        "the Izar block's execution payload envelope should be stored"
     );
 }
 
@@ -2805,6 +2953,7 @@ async fn gloas_payload_database_invariants() {
             &db_path,
             StoreConfig {
                 prune_payloads,
+                block_cache_size: 64,
                 ..StoreConfig::default()
             },
             ForkName::Gloas.make_genesis_spec(E::default_spec()),
@@ -2866,6 +3015,12 @@ async fn gloas_payload_database_invariants() {
             .unwrap()
             .clone();
         let column_index = *column.index();
+        assert!(
+            store
+                .get_data_column(&block_root, &column_index, ForkName::Gloas)
+                .unwrap()
+                .is_some()
+        );
         store
             .do_atomically_with_block_and_blobs_cache(vec![StoreOp::DeleteDataColumns(
                 block_root,
@@ -2873,6 +3028,12 @@ async fn gloas_payload_database_invariants() {
                 ForkName::Gloas,
             )])
             .unwrap();
+        assert!(
+            store
+                .get_data_column(&block_root, &column_index, ForkName::Gloas)
+                .unwrap()
+                .is_none()
+        );
         let result = rig.chain.check_database_invariants().unwrap();
         assert_eq!(result.violations.len(), 1, "{:#?}", result.violations);
         assert!(matches!(
@@ -4353,6 +4514,334 @@ async fn reproduction_unaligned_checkpoint_sync_pruned_payload() {
     }
 }
 
+/// Range sync imports the payload envelope of an unaligned checkpoint anchor.
+#[tokio::test]
+async fn checkpoint_sync_unaligned_anchor_full_child_imports() {
+    let spec = test_spec::<E>();
+    if !spec.is_gloas_scheduled() {
+        return;
+    }
+
+    let num_initial_slots = E::slots_per_epoch() * 11;
+    let checkpoint_slot = Slot::new(E::slots_per_epoch() * 9);
+    let slots = (1..num_initial_slots)
+        .map(Slot::new)
+        .filter(|&slot| slot <= checkpoint_slot - 3 || slot > checkpoint_slot)
+        .collect::<Vec<_>>();
+
+    let temp1 = tempdir().unwrap();
+    let full_store = get_store_generic(&temp1, StoreConfig::default(), spec.clone());
+    let harness = get_harness_import_all_data_columns(full_store.clone(), LOW_VALIDATOR_COUNT);
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let genesis_state = harness.get_current_state();
+    harness
+        .add_attested_blocks_at_slots(genesis_state.clone(), &slots, &all_validators)
+        .await;
+
+    let wss_block_root = harness
+        .chain
+        .block_root_at_slot(checkpoint_slot, WhenSlotSkipped::Prev)
+        .unwrap()
+        .unwrap();
+    let wss_block = harness
+        .chain
+        .store
+        .get_full_block(&wss_block_root)
+        .unwrap()
+        .unwrap();
+    let wss_state_root = harness
+        .chain
+        .state_root_at_slot(checkpoint_slot)
+        .unwrap()
+        .unwrap();
+    let wss_state = full_store
+        .get_state(&wss_state_root, Some(checkpoint_slot), CACHE_STATE_IN_TESTS)
+        .unwrap()
+        .unwrap();
+    assert!(wss_block.slot() < checkpoint_slot);
+
+    let anchor_state = harness
+        .chain
+        .get_state(&wss_block.state_root(), Some(wss_block.slot()), false)
+        .unwrap()
+        .unwrap();
+    let split_state = &wss_state;
+    let mut anchor_header = anchor_state.latest_block_header().clone();
+    anchor_header.state_root = wss_block.state_root();
+    assert_eq!(&anchor_header, split_state.latest_block_header());
+    assert_eq!(
+        anchor_state.latest_execution_payload_bid().unwrap(),
+        split_state.latest_execution_payload_bid().unwrap()
+    );
+    assert_eq!(
+        anchor_state.payload_expected_withdrawals().unwrap(),
+        split_state.payload_expected_withdrawals().unwrap()
+    );
+    assert_eq!(
+        anchor_state.latest_block_hash().unwrap(),
+        split_state.latest_block_hash().unwrap()
+    );
+    assert_eq!(
+        anchor_state.builders().unwrap(),
+        split_state.builders().unwrap()
+    );
+    assert_eq!(anchor_state.genesis_time(), split_state.genesis_time());
+    assert_eq!(
+        anchor_state.genesis_validators_root(),
+        split_state.genesis_validators_root()
+    );
+    let wss_envelope = harness
+        .chain
+        .store
+        .get_signed_payload_envelope(&wss_block_root)
+        .unwrap()
+        .unwrap();
+    verify_execution_payload_envelope(
+        &anchor_state,
+        &wss_envelope,
+        VerifySignatures::True,
+        wss_block.state_root(),
+        &spec,
+    )
+    .unwrap();
+    verify_execution_payload_envelope_at_slot(
+        split_state,
+        &wss_envelope,
+        VerifySignatures::True,
+        wss_block.state_root(),
+        wss_block.slot(),
+        &spec,
+    )
+    .unwrap();
+
+    let child_block_root = harness
+        .chain
+        .block_root_at_slot(checkpoint_slot + 1, WhenSlotSkipped::None)
+        .unwrap()
+        .unwrap();
+    let child_block = harness
+        .chain
+        .store
+        .get_full_block(&child_block_root)
+        .unwrap()
+        .unwrap();
+    assert!(child_block.is_parent_block_full(wss_block.payload_bid_block_hash().unwrap()));
+
+    let temp2 = tempdir().unwrap();
+    let (beacon_chain, _mock) = build_checkpoint_synced_chain(
+        &temp2,
+        &harness,
+        wss_state,
+        wss_block.clone(),
+        genesis_state,
+    );
+
+    let finalized_slot = beacon_chain
+        .canonical_head
+        .cached_head()
+        .finalized_checkpoint()
+        .epoch
+        .start_slot(E::slots_per_epoch());
+    assert!(wss_block.slot() < finalized_slot);
+    assert_eq!(
+        beacon_chain.store.get_split_info().block_root,
+        wss_block_root
+    );
+    assert!(
+        !beacon_chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .is_payload_received(&wss_block_root)
+    );
+
+    let finalized_epoch = finalized_slot.epoch(E::slots_per_epoch());
+    assert_eq!(
+        beacon_chain.range_sync_start_epoch(),
+        wss_block.slot().epoch(E::slots_per_epoch())
+    );
+
+    let segment = vec![
+        harness.build_range_sync_block_from_store_blobs(Some(wss_block_root), Arc::new(wss_block)),
+        harness
+            .build_range_sync_block_from_store_blobs(Some(child_block_root), Arc::new(child_block)),
+    ];
+    let result = beacon_chain
+        .process_chain_segment(segment, NotifyExecutionLayer::Yes)
+        .await;
+
+    if let beacon_chain::ChainSegmentResult::Failed { error, .. } = result {
+        panic!("chain segment failed: {error:?}");
+    }
+    let fork_choice = beacon_chain.canonical_head.fork_choice_read_lock();
+    assert!(fork_choice.is_payload_received(&wss_block_root));
+    assert!(fork_choice.contains_block(&child_block_root));
+    drop(fork_choice);
+    assert_eq!(beacon_chain.range_sync_start_epoch(), finalized_epoch);
+}
+
+fn build_checkpoint_synced_chain(
+    db_path: &TempDir,
+    harness: &TestHarness,
+    wss_state: BeaconState<E>,
+    wss_block: SignedBeaconBlock<E>,
+    genesis_state: BeaconState<E>,
+) -> (
+    Arc<BeaconChain<DiskHarnessType<E>>>,
+    execution_layer::test_utils::MockExecutionLayer<E>,
+) {
+    let spec = harness.spec.clone();
+    let store = get_store_generic(db_path, StoreConfig::default(), (*spec).clone());
+    let slot_clock = TestingSlotClock::new(
+        Slot::new(0),
+        Duration::from_secs(harness.chain.genesis_time),
+        spec.get_slot_duration(),
+    );
+    slot_clock.set_slot(harness.get_current_slot().as_u64());
+    let (shutdown_tx, _shutdown_rx) = futures::channel::mpsc::channel(1);
+    let mock = mock_execution_layer_from_parts(spec.clone(), harness.runtime.task_executor.clone());
+    let all_custody_columns = (0..spec.number_of_custody_groups).collect::<Vec<_>>();
+
+    let beacon_chain =
+        BeaconChainBuilder::<DiskHarnessType<E>>::new(MinimalEthSpec, get_kzg(&spec))
+            .chain_config(ChainConfig {
+                verify_envelope_payload_hash_on_cl: false,
+                ..ChainConfig::default()
+            })
+            .store(store)
+            .custom_spec(spec.clone())
+            .task_executor(harness.chain.task_executor.clone())
+            .weak_subjectivity_state(wss_state, wss_block, None, genesis_state)
+            .unwrap()
+            .store_migrator_config(MigratorConfig::default().blocking())
+            .slot_clock(slot_clock)
+            .shutdown_sender(shutdown_tx)
+            .event_handler(Some(ServerSentEventHandler::new_with_capacity(1)))
+            .execution_layer(Some(mock.el.clone()))
+            .ordered_custody_column_indices(all_custody_columns)
+            .rng(Box::new(StdRng::seed_from_u64(42)))
+            .build()
+            .expect("should build");
+    (Arc::new(beacon_chain), mock)
+}
+
+/// Range sync makes progress from an unaligned checkpoint anchor whose payload was withheld.
+#[tokio::test]
+async fn checkpoint_sync_unaligned_anchor_empty_child_imports() {
+    let spec = test_spec::<E>();
+    if !spec.is_gloas_scheduled() {
+        return;
+    }
+
+    let num_initial_slots = E::slots_per_epoch() * 14;
+    let checkpoint_slot = Slot::new(E::slots_per_epoch() * 9);
+    let anchor_slot = checkpoint_slot - 3;
+
+    let temp1 = tempdir().unwrap();
+    let full_store = get_store_generic(
+        &temp1,
+        StoreConfig {
+            prune_payloads: false,
+            ..StoreConfig::default()
+        },
+        spec.clone(),
+    );
+    let harness = get_harness_import_all_data_columns(full_store.clone(), LOW_VALIDATOR_COUNT);
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let genesis_state = harness.get_current_state();
+    let pre_anchor_slots = (1..anchor_slot.as_u64()).map(Slot::new).collect::<Vec<_>>();
+    let (_, _, _, state) = harness
+        .add_attested_blocks_at_slots(genesis_state.clone(), &pre_anchor_slots, &all_validators)
+        .await;
+
+    harness.set_current_slot(anchor_slot);
+    let (anchor_contents, _, anchor_state) =
+        harness.make_block_with_envelope(state, anchor_slot).await;
+    let wss_block = anchor_contents.0.clone();
+    let wss_block_root = wss_block.canonical_root();
+    harness
+        .process_block(anchor_slot, wss_block_root, anchor_contents)
+        .await
+        .unwrap();
+
+    let post_checkpoint_slots = (checkpoint_slot.as_u64() + 1..num_initial_slots)
+        .map(Slot::new)
+        .collect::<Vec<_>>();
+    harness
+        .add_attested_blocks_at_slots(anchor_state, &post_checkpoint_slots, &all_validators)
+        .await;
+
+    let wss_state_root = harness
+        .chain
+        .state_root_at_slot(checkpoint_slot)
+        .unwrap()
+        .unwrap();
+    let wss_state = full_store
+        .get_state(&wss_state_root, Some(checkpoint_slot), CACHE_STATE_IN_TESTS)
+        .unwrap()
+        .unwrap();
+
+    let mut blocks = post_checkpoint_slots
+        .iter()
+        .map(|&slot| {
+            let block_root = harness
+                .chain
+                .block_root_at_slot(slot, WhenSlotSkipped::None)
+                .unwrap()
+                .unwrap();
+            let block = harness
+                .chain
+                .store
+                .get_full_block(&block_root)
+                .unwrap()
+                .unwrap();
+            harness.build_range_sync_block_from_store_blobs(Some(block_root), Arc::new(block))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !blocks[0]
+            .as_block()
+            .is_parent_block_full(wss_block.payload_bid_block_hash().unwrap())
+    );
+
+    let temp2 = tempdir().unwrap();
+    let (beacon_chain, _mock) = build_checkpoint_synced_chain(
+        &temp2,
+        &harness,
+        wss_state,
+        (*wss_block).clone(),
+        genesis_state,
+    );
+
+    blocks.insert(
+        0,
+        RangeSyncBlock::new_gloas(wss_block.canonical_root(), wss_block, None).unwrap(),
+    );
+    let rest = blocks.split_off(2);
+    beacon_chain
+        .process_chain_segment(blocks, NotifyExecutionLayer::Yes)
+        .await
+        .into_block_error()
+        .unwrap();
+    assert_eq!(
+        beacon_chain.range_sync_start_epoch(),
+        anchor_slot.epoch(E::slots_per_epoch())
+    );
+
+    beacon_chain
+        .process_chain_segment(rest, NotifyExecutionLayer::Yes)
+        .await
+        .into_block_error()
+        .unwrap();
+    beacon_chain.recompute_head_at_current_slot().await;
+    let finalized_epoch = beacon_chain
+        .canonical_head
+        .cached_head()
+        .finalized_checkpoint()
+        .epoch;
+    assert!(finalized_epoch > checkpoint_slot.epoch(E::slots_per_epoch()));
+    assert_eq!(beacon_chain.range_sync_start_epoch(), finalized_epoch);
+}
+
 /// Fetch the anchor (checkpoint) block and append it to a backfill batch, so the batch
 /// exercises the anchor re-import path.
 ///
@@ -4805,11 +5294,12 @@ async fn weak_subjectivity_sync_test(
         let mut batch_with_invalid_first_block = available_blocks.clone();
         batch_with_invalid_first_block[0] = match available_blocks[0].clone() {
             RangeSyncBlock::Base(first_block) => {
-                let (_, block, data) = first_block.deconstruct();
+                let (block_root, block, data) = first_block.deconstruct();
                 let mut corrupt_block = (*block).clone();
                 *corrupt_block.signature_mut() = Signature::empty();
                 RangeSyncBlock::Base(
                     AvailableBlock::new(
+                        block_root,
                         Arc::new(corrupt_block),
                         data,
                         &beacon_chain.custody_context,
@@ -4817,10 +5307,15 @@ async fn weak_subjectivity_sync_test(
                     .expect("available block"),
                 )
             }
-            RangeSyncBlock::Gloas { block, envelope } => {
+            RangeSyncBlock::Gloas {
+                block_root,
+                block,
+                envelope,
+            } => {
                 let mut corrupt_block = (*block).clone();
                 *corrupt_block.signature_mut() = Signature::empty();
                 RangeSyncBlock::Gloas {
+                    block_root,
                     block: Arc::new(corrupt_block),
                     envelope,
                 }
@@ -5041,7 +5536,11 @@ async fn weak_subjectivity_sync_test(
 // the same code paths that custody backfill sync imports data columns
 #[tokio::test]
 async fn test_import_historical_data_columns_batch() {
-    let spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    let fork_name = fork_name_from_env().unwrap_or(ForkName::Fulu);
+    if !fork_name.fulu_enabled() {
+        return;
+    }
+    let spec = fork_name.make_genesis_spec(E::default_spec());
     let db_path = tempdir().unwrap();
     let store = get_store_generic(&db_path, StoreConfig::default(), spec);
     let start_slot = Epoch::new(0).start_slot(E::slots_per_epoch()) + 1;
@@ -5081,6 +5580,10 @@ async fn test_import_historical_data_columns_batch() {
     }
 
     assert!(!data_columns_list.is_empty());
+    let block_roots_with_columns = data_columns_list
+        .iter()
+        .map(|data_column| data_column.block_root())
+        .collect::<HashSet<_>>();
 
     harness
         .extend_chain(
@@ -5130,15 +5633,7 @@ async fn test_import_historical_data_columns_batch() {
     // Assert that data columns now exist for epoch 0
     for block_root_and_slot in block_root_and_slot_iter {
         let (block_root, slot) = block_root_and_slot.unwrap();
-        if !harness
-            .get_block(block_root.into())
-            .unwrap()
-            .message()
-            .body()
-            .blob_kzg_commitments()
-            .unwrap()
-            .is_empty()
-        {
+        if block_roots_with_columns.contains(&block_root) {
             let fork_name = harness.spec.fork_name_at_slot::<E>(slot);
             let data_columns = harness
                 .chain
@@ -5148,6 +5643,80 @@ async fn test_import_historical_data_columns_batch() {
             assert!(data_columns.is_some())
         };
     }
+}
+
+#[tokio::test]
+async fn test_import_historical_data_columns_batch_invalid_kzg() {
+    let fork_name = fork_name_from_env().unwrap_or(ForkName::Fulu);
+    if !fork_name.fulu_enabled() {
+        return;
+    }
+    let spec = fork_name.make_genesis_spec(E::default_spec());
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, StoreConfig::default(), spec);
+    let start_slot = Epoch::new(0).start_slot(E::slots_per_epoch()) + 1;
+    let end_slot = Epoch::new(0).end_slot(E::slots_per_epoch());
+    let cgc = 128;
+
+    let harness = get_harness_import_all_data_columns(store.clone(), LOW_VALIDATOR_COUNT);
+
+    harness
+        .extend_chain(
+            (E::slots_per_epoch() * 2) as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+    harness.advance_slot();
+
+    let mut data_columns_list = vec![];
+    for block_root_and_slot in harness
+        .chain
+        .forwards_iter_block_roots_until(start_slot, end_slot)
+        .unwrap()
+    {
+        let (block_root, slot) = block_root_and_slot.unwrap();
+        let fork_name = harness.spec.fork_name_at_slot::<E>(slot);
+        let data_columns = harness
+            .chain
+            .store
+            .get_data_columns(&block_root, fork_name)
+            .unwrap();
+        data_columns_list.extend(data_columns.unwrap_or_default());
+    }
+    assert!(!data_columns_list.is_empty());
+
+    let mut invalid_column = (*data_columns_list[0]).clone();
+    match &mut invalid_column {
+        DataColumnSidecar::Fulu(column) => column.column.get_mut(0).unwrap()[0] = 0x42,
+        DataColumnSidecar::Gloas(column) => column.column.get_mut(0).unwrap()[0] = 0x42,
+    }
+    data_columns_list[0] = Arc::new(invalid_column);
+
+    harness
+        .extend_chain(
+            (E::slots_per_epoch() * 4) as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+    harness.advance_slot();
+
+    harness
+        .chain
+        .store
+        .try_prune_blobs(true, Epoch::new(2))
+        .unwrap();
+
+    let error = harness
+        .chain
+        .import_historical_data_column_batch(Epoch::new(0), data_columns_list, cgc)
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        HistoricalDataColumnError::InvalidKzg { .. }
+    ));
 }
 
 // This should verify that a data column sidecar containing mismatched block roots should fail to be imported.
@@ -5431,7 +6000,10 @@ async fn process_blocks_and_attestations_for_unaligned_checkpoint() {
     assert_eq!(split.block_root, valid_fork_block.parent_root());
     assert_ne!(split.state_root, unadvanced_split_state_root);
 
-    let invalid_fork_lookup_block = LookupBlock::new(invalid_fork_block.clone());
+    let invalid_fork_lookup_block = LookupBlock::new(
+        invalid_fork_block.canonical_root(),
+        invalid_fork_block.clone(),
+    );
     // Applying the invalid block should fail.
     let err = harness
         .chain
@@ -5447,7 +6019,8 @@ async fn process_blocks_and_attestations_for_unaligned_checkpoint() {
     assert!(matches!(err, BlockError::WouldRevertFinalizedSlot { .. }));
 
     // Applying the valid block should succeed, but it should not become head.
-    let valid_fork_lookup_block = LookupBlock::new(valid_fork_block.clone());
+    let valid_fork_lookup_block =
+        LookupBlock::new(valid_fork_block.canonical_root(), valid_fork_block.clone());
     harness
         .chain
         .process_block(
@@ -5750,9 +6323,6 @@ async fn light_client_update_schema_v30_migration() {
     let spec = test_spec::<E>();
     if spec.altair_fork_epoch.is_none() {
         // No-op prior to Altair.
-        return;
-    }
-    if spec.is_gloas_scheduled() {
         return;
     }
 
@@ -6665,6 +7235,73 @@ async fn deneb_prune_blobs_margin_test(margin: u64) {
     );
     check_blob_existence(&harness, Slot::new(0), oldest_blob_slot - 1, false);
     check_blob_existence(&harness, oldest_blob_slot, harness.head_slot(), true);
+}
+
+/// Regression test for https://github.com/sigp/lighthouse/issues/10442.
+///
+/// On a checkpoint synced node that has data stored for every block back to the oldest block,
+/// pruning must stop at the oldest block rather than trying to load its (missing) parent.
+#[tokio::test]
+async fn prune_blobs_stops_at_oldest_block() {
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path);
+    let spec = store.get_chain_spec().clone();
+
+    if spec.deneb_fork_epoch.is_none() {
+        // No-op prior to Deneb.
+        return;
+    }
+
+    let harness = get_harness(store.clone(), LOW_VALIDATOR_COUNT);
+    harness
+        .extend_chain(
+            (E::slots_per_epoch() * 8) as usize,
+            BlockStrategy::OnCanonicalHead,
+            AttestationStrategy::AllValidators,
+        )
+        .await;
+
+    // Simulate checkpoint sync with backfill to `oldest_block_slot` by deleting the blocks prior
+    // to it (except genesis).
+    let oldest_block_slot = Epoch::new(1).start_slot(E::slots_per_epoch());
+    let deleted_block_roots = harness
+        .chain
+        .forwards_iter_block_roots_until(Slot::new(1), oldest_block_slot - 1)
+        .unwrap()
+        .map(|result| result.unwrap().0)
+        .collect::<Vec<_>>();
+    for block_root in &deleted_block_roots {
+        store.delete_block(block_root).unwrap();
+    }
+    let anchor = store.get_anchor_info();
+    store
+        .compare_and_set_anchor_info_with_write(
+            anchor.clone(),
+            store::AnchorInfo {
+                oldest_block_slot,
+                oldest_block_parent: *deleted_block_roots.last().unwrap(),
+                ..anchor
+            },
+        )
+        .unwrap();
+
+    let data_availability_boundary = Epoch::new(4);
+    store
+        .try_prune_blobs(true, data_availability_boundary)
+        .unwrap();
+
+    let oldest_data_slot = store.get_data_info().oldest_data_slot;
+    assert_eq!(
+        oldest_data_slot,
+        data_availability_boundary.start_slot(E::slots_per_epoch())
+    );
+    let check_data_existence: fn(&TestHarness, Slot, Slot, bool) = if spec.is_peer_das_scheduled() {
+        check_data_column_existence
+    } else {
+        check_blob_existence
+    };
+    check_data_existence(&harness, oldest_block_slot, oldest_data_slot - 1, false);
+    check_data_existence(&harness, oldest_data_slot, harness.head_slot(), true);
 }
 
 /// Check that there are blob sidecars (or not) at every slot in the range.

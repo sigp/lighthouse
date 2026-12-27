@@ -24,10 +24,27 @@ Options:
       --builder-boost-factor <UINT64>
           Defines the boost factor, a percentage multiplier to apply to the
           builder's payload value when choosing between a builder payload header
-          and payload from the local execution node.
+          and payload from the local execution node. From Gloas, used when
+          builder_definitions.yml leaves the global builder_boost_factor at 100.
+          Per-validator values in builder_definitions.yml and
+          validator_definitions.yml take precedence.
+      --builder-max-execution-payment <GWEI>
+          Maximum trusted execution payment in gwei for each URL in
+          --builder-urls. Defaults to 0. Applies from Gloas when
+          builder_definitions.yml contains no builders. Per-validator builder
+          configurations take precedence.
+      --builder-min-bid <GWEI>
+          Fallback minimum total builder payment in gwei from Gloas. Used when
+          builder_definitions.yml leaves the global min_bid at 0. Any other file
+          value takes precedence, as do per-validator and per-builder values.
+          Bids below this value rank last.
       --builder-registration-timestamp-override <UNIX-TIMESTAMP>
           This flag takes a unix timestamp value that will be used to override
           the timestamp used in the builder api registration.
+      --builder-urls <NETWORK_ADDRESSES>
+          Comma-separated HTTP(S) URLs of ePBS builders. From Gloas, used as the
+          global builder list when builder_definitions.yml contains no builders.
+          A non-empty file list takes precedence.
   -d, --datadir <DIR>
           Used to specify a custom root data directory for lighthouse keys and
           databases. Defaults to $HOME/.lighthouse/{network} where network is
@@ -37,11 +54,13 @@ Options:
           Specifies the verbosity level used when emitting logs to the terminal.
           [default: info] [possible values: info, debug, trace, warn, error]
       --gas-limit <INTEGER>
-          The gas limit to be used in all builder proposals for all validators
-          managed by this validator client. If this value is not set, the gas
-          limit schedule from the network config is used, falling back to a
-          default of 60,000,000. Note this will not necessarily be used if the
-          gas limit set here moves too far from the previous block's gas limit.
+          The gas limit for all validators managed by this validator client.
+          pre-Gloas, it is sent to builders in the validator registration.
+          post-Gloas, it is the target_gas_limit in proposer preferences. If
+          this value is not set, the gas limit schedule from the network config
+          is used, falling back to a default of 60,000,000. Note this will not
+          necessarily be used if the gas limit set here moves too far from the
+          previous block's gas limit.
       --genesis-state-url <URL>
           A URL of a beacon-API compatible server from which to download the
           genesis state. Checkpoint sync server URLs can generally be used with
@@ -267,8 +286,9 @@ Flags:
           keys. If you misplace your database and then run with this flag you
           risk being slashed.
       --log-color [<log-color>]
-          Enables/Disables colors for logs in terminal. Set it to false to
-          disable colors. [default: true] [possible values: true, false]
+          Enables/Disables colors for logs in terminal. If not specified, colors
+          are enabled only when stdout is a terminal. [possible values: true,
+          false]
       --log-extra-info
           If present, show module,file,line in logs
       --logfile-color
@@ -293,7 +313,8 @@ Flags:
           Enable the Prometheus metrics HTTP server. Disabled by default.
       --prefer-builder-proposals
           If this flag is set, Lighthouse will always prefer blocks constructed
-          by builders, regardless of payload value.
+          by builders, regardless of payload value. From Gloas, used when
+          builder_definitions.yml leaves the global builder_boost_factor at 100.
       --stateless-block-production
           Request the execution payload with each Gloas block and publish the
           self-built payload envelope from that response, so it can be published

@@ -372,21 +372,29 @@ impl GloasPreset {
 #[serde(rename_all = "UPPERCASE")]
 pub struct HezePreset {
     #[serde(with = "serde_utils::quoted_u64")]
-    pub inclusion_list_committee_size: u64,
+    pub max_validator_pq_registration_requests_per_payload: u64,
     #[serde(with = "serde_utils::quoted_u64")]
-    pub max_signed_execution_payload_bid_size_heze: u64,
-    #[serde(with = "serde_utils::quoted_u64")]
-    pub max_signed_inclusion_list_size: u64,
+    pub max_builder_pq_registration_requests_per_payload: u64,
 }
 
 impl HezePreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
         Self {
-            inclusion_list_committee_size: E::inclusion_list_committee_size() as u64,
-            max_signed_execution_payload_bid_size_heze:
-                E::max_signed_execution_payload_bid_size_heze() as u64,
-            max_signed_inclusion_list_size: E::max_signed_inclusion_list_size() as u64,
+            max_validator_pq_registration_requests_per_payload:
+                E::max_validator_pq_registration_requests_per_payload() as u64,
+            max_builder_pq_registration_requests_per_payload:
+                E::max_builder_pq_registration_requests_per_payload() as u64,
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct IzarPreset {}
+
+impl IzarPreset {
+    pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
+        Self {}
     }
 }
 
@@ -443,6 +451,9 @@ mod test {
 
         let heze: HezePreset = preset_from_file(&preset_name, "heze.yaml");
         assert_eq!(heze, HezePreset::from_chain_spec::<E>(&spec));
+
+        let izar: IzarPreset = preset_from_file(&preset_name, "izar.yaml");
+        assert_eq!(izar, IzarPreset::from_chain_spec::<E>(&spec));
     }
 
     #[test]

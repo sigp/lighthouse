@@ -236,6 +236,14 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("unknown-root-min-peers")
+                .long("unknown-root-min-peers")
+                .value_name("INTEGER")
+                .help("The number of distinct peers required to report an unknown block root before Lighthouse requests it. Defaults to 3.")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("boot-nodes")
                 .long("boot-nodes")
                 .allow_hyphen_values(true)
@@ -850,8 +858,8 @@ pub fn cli_app() -> Command {
                 .long("proof-engine-endpoint")
                 .value_name("PROOF-ENGINE-ENDPOINT")
                 .help("Server endpoint for an EIP-8025 proof engine used to verify execution \
-                       proofs. When present, the node subscribes to the execution_proof gossip \
-                       topic and propagates proofs that verify. Experimental.")
+                       proofs. Proofs decide payload validity if there's no \
+                       --execution-endpoint. Experimental.")
                 .action(ArgAction::Set)
                 .display_order(0)
         )
@@ -1157,7 +1165,7 @@ pub fn cli_app() -> Command {
             Arg::new("slasher-max-db-size")
                 .long("slasher-max-db-size")
                 .help(
-                    "Maximum size of the MDBX database used by the slasher."
+                    "Maximum size of the LMDB database used by the slasher."
                 )
                 .value_name("GIGABYTES")
                 .requires("slasher")
@@ -1343,6 +1351,15 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("attester-slashings-disabled-epoch")
+                .long("attester-slashings-disabled-epoch")
+                .help("Override ATTESTER_SLASHINGS_DISABLED_EPOCH from the network config. \
+                    Disables attester slashings from this epoch until Izar (EIP-8560).")
+                .value_name("EPOCH")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("disable-proposer-reorgs")
                 .long("disable-proposer-reorgs")
                 .help("Do not attempt to reorg late blocks from other validators when proposing.")
@@ -1431,10 +1448,9 @@ pub fn cli_app() -> Command {
         .arg(
             Arg::new("paranoid-block-proposal")
                 .long("paranoid-block-proposal")
-                .help("Paranoid enough to be reading the source? Nice. This flag reverts some \
-                       block proposal optimisations and forces the node to check every attestation \
-                       it includes super thoroughly. This may be useful in an emergency, but not \
-                       otherwise.")
+                .help("Paranoid enough to be reading the source? Nice. This flag forces the node \
+                       to re-check the signature of every operation it includes in a block \
+                       proposal. This may be useful in an emergency, but not otherwise.")
                 .hide(true)
                 .action(ArgAction::SetTrue)
                 .help_heading(FLAG_HEADER)
@@ -1455,7 +1471,12 @@ pub fn cli_app() -> Command {
                 .long("builder-fallback-skips")
                 .help("If this node is proposing a block and has seen this number of skip slots \
                         on the canonical chain in a row, it will NOT query any connected builders, \
-                        and will use the local execution engine for payload construction.")
+                        and will use the local execution engine for payload construction. After \
+                        the Gloas fork a skip is a slot whose beacon block landed and received \
+                        enough attestations to charge the builder, but whose execution payload \
+                        did not; slots with no beacon block are not counted. After the Gloas \
+                        fork builders are still queried, but any external bid is used only if \
+                        the local build fails.")
                 .default_value("3")
                 .action(ArgAction::Set)
                 .display_order(0)
@@ -1466,8 +1487,22 @@ pub fn cli_app() -> Command {
                 .help("If this node is proposing a block and has seen this number of skip slots \
                         on the canonical chain in the past `SLOTS_PER_EPOCH`, it will NOT query \
                         any connected builders, and will use the local execution engine for \
-                        payload construction.")
+                        payload construction. After the Gloas fork a skip is a slot whose beacon \
+                        block landed and received enough attestations to charge the builder, but \
+                        whose execution payload did not; slots with no beacon block are not \
+                        counted. After the Gloas fork builders are still queried, but any \
+                        external bid is used only if the local build fails.")
                 .default_value("8")
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
+            Arg::new("builder-fallback-ban-slots")
+                .long("builder-fallback-ban-slots")
+                .help("After the Gloas fork, a builder that fails to reveal its execution payload \
+                        for a block that received sufficient attestations will have its bids \
+                        ignored for this many slots. Cannot be less than `SLOTS_PER_EPOCH`.")
+                .default_value("32")
                 .action(ArgAction::Set)
                 .display_order(0)
         )
@@ -1496,12 +1531,41 @@ pub fn cli_app() -> Command {
                 .display_order(0)
         )
         .arg(
+            Arg::new("builder-bid-streaming")
+                .long("builder-bid-streaming")
+                .help("After the Gloas fork, stream bids from each builder in the builder \
+                       preferences submitted for this node's upcoming proposals, and use a \
+                       builder's streamed bid at block production instead of requesting one.")
+                .action(ArgAction::SetTrue)
+                .help_heading(FLAG_HEADER)
+                .hide(true)
+                .display_order(0)
+        )
+        .arg(
+            Arg::new("builder-bid-timeout")
+                .long("builder-bid-timeout")
+                .value_name("MILLISECONDS")
+                .help("After the Gloas fork, the longest wait (in milliseconds) for a bid request \
+                       to a builder. It is also sent to the builder in the X-Timeout-Ms header. \
+                       Every bid request ends by the bid deadline, 1667 basis points of the slot \
+                       (2000 ms of a 12 s slot), so a request that starts late waits less. The \
+                       value cannot exceed the bid deadline. [default: 500]")
+                .value_parser(|timeout: &str| match timeout.parse::<u64>() {
+                    Ok(0) => Err("builder-bid-timeout must be greater than 0"),
+                    Ok(_) => Ok(timeout.to_string()),
+                    Err(_) => Err("builder-bid-timeout must be a number"),
+                })
+                .action(ArgAction::Set)
+                .display_order(0)
+        )
+        .arg(
             Arg::new("builder-user-agent")
                 .long("builder-user-agent")
                 .value_name("STRING")
-                .help("The HTTP user agent to send alongside requests to the builder URL. The \
-                       default is Lighthouse's version string.")
-                .requires("builder")
+                .help("The HTTP user agent to send alongside requests to the builders. \
+                       pre-Gloas, requests go to the --builder URL. \
+                       post-Gloas, requests go to the builders configured in the validator client. \
+                       The default is Lighthouse's version string.")
                 .action(ArgAction::Set)
                 .display_order(0)
         )
@@ -1509,8 +1573,9 @@ pub fn cli_app() -> Command {
             Arg::new("builder-disable-ssz")
                 .long("builder-disable-ssz")
                 .value_name("BOOLEAN")
-                .help("Disables sending requests using SSZ over the builder API.")
-                .requires("builder")
+                .help("Disables sending requests using SSZ over the builder API. \
+                       pre-Gloas, this applies to the --builder URL. \
+                       post-Gloas, this applies to the builders configured in the validator client.")
                 .action(ArgAction::SetTrue)
                 .display_order(0)
         )

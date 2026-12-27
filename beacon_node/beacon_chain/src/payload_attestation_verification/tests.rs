@@ -15,6 +15,7 @@ use crate::{
             GossipVerificationContext, VerifiedPayloadAttestationMessage,
         },
     },
+    shuffling_cache::{BlockShufflingIds, CachedPTCs, ShufflingCache},
     test_utils::{
         BeaconChainHarness, EphemeralHarnessType, MakePayloadAttestationOptions,
         PayloadAttestationVote, fork_name_from_env, test_spec,
@@ -367,14 +368,25 @@ async fn harness_builds_and_imports_payload_attestation_messages() {
         absent_weight
     );
 
-    let pool_count_before = ctx.harness.chain.op_pool.num_payload_attestation_messages();
+    let pooled_bits = || -> usize {
+        ctx.harness
+            .chain
+            .op_pool
+            .get_all_payload_attestations(|data| {
+                data.slot == slot && data.beacon_block_root == beacon_block_root
+            })
+            .iter()
+            .map(|attestation| attestation.aggregation_bits.num_set_bits())
+            .sum()
+    };
+
+    let bits_before = pooled_bits();
     ctx.harness
         .import_payload_attestation_messages(messages)
         .expect("payload attestation messages should import");
-    assert_eq!(
-        ctx.harness.chain.op_pool.num_payload_attestation_messages(),
-        pool_count_before + attesters.len()
-    );
+
+    let expected_bits: usize = attesters.iter().map(|v| ptc_weights[v]).sum();
+    assert_eq!(pooled_bits(), bits_before + expected_bits);
 }
 
 #[tokio::test]
@@ -531,6 +543,43 @@ async fn ptc_cache_is_primed_at_gloas_fork_boundary() {
             signature,
         };
 
+        if slot == fork_boundary_slot + 1 {
+            // Simulate a competing branch that populated the attester cache with a
+            // different PTC. The voted block's parent is already post-fork here.
+            let ids = BlockShufflingIds::try_from_head(head.head_block_root(), state).unwrap();
+            let mut stale = harness
+                .chain
+                .shuffling_cache
+                .read()
+                .get_shuffling_if_cached(&ids.current)
+                .unwrap();
+            let CachedPTCs::PostGloas(ptcs, _) = &mut stale.ptcs else {
+                panic!("expected fork epoch PTCs");
+            };
+            ptcs.rotate_left(1);
+            assert_ne!(stale.ptc_for_slot(slot).unwrap(), ptc);
+
+            let mut cache = ShufflingCache::new(2, ids.clone());
+            cache.insert_committee_cache(ids.current, stale);
+            let cache = parking_lot::RwLock::new(cache);
+            let ctx = GossipVerificationContext {
+                shuffling_cache: &cache,
+                ..harness.chain.payload_attestation_gossip_context()
+            };
+            let verified = VerifiedPayloadAttestationMessage::new(msg, &ctx).unwrap();
+            assert_eq!(verified.ptc(), &ptc);
+            let dependent_root = *state.get_block_root(fork_boundary_slot - 1).unwrap();
+            assert!(
+                cache
+                    .read()
+                    .contains(&types::AttestationShufflingId::from_components(
+                        gloas_fork_epoch,
+                        dependent_root,
+                    ))
+            );
+            continue;
+        }
+
         let result = harness
             .chain
             .verify_payload_attestation_message_for_gossip(msg);
@@ -541,6 +590,117 @@ async fn ptc_cache_is_primed_at_gloas_fork_boundary() {
             result.unwrap_err()
         );
     }
+}
+
+/// When the whole epoch before the Gloas fork is skipped, the last pre-fork block is also the
+/// attester shuffling decision block for the fork epoch. The PTC must not be read from that
+/// shared key (another branch may have filled it), so it is keyed by the voted block instead.
+#[tokio::test]
+async fn ptc_at_gloas_fork_after_skipped_epoch_uses_voted_block_key() {
+    // Only run this test once, when FORK_NAME=gloas exactly.
+    let mut spec = test_spec::<E>();
+    if spec.fork_name_at_epoch(Epoch::new(0)) != ForkName::Gloas {
+        return;
+    }
+
+    let gloas_fork_epoch = Epoch::new(2);
+    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+
+    let slots_per_epoch = E::slots_per_epoch();
+    let fork_slot = gloas_fork_epoch.start_slot(slots_per_epoch);
+    // Last slot of epoch 0. Every slot of epoch 1 (the last pre-fork epoch) is skipped.
+    let last_pre_fork_slot = Slot::new(slots_per_epoch - 1);
+
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(Arc::new(spec))
+        .deterministic_keypairs(NUM_VALIDATORS)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+
+    let last_pre_fork_root = harness.extend_to_slot(last_pre_fork_slot).await;
+    let (fork_block_hash, _, _) = harness
+        .add_block_at_slot(fork_slot, harness.get_current_state())
+        .await
+        .expect("should import fork slot block");
+    let fork_block_root: Hash256 = fork_block_hash.into();
+
+    let head = harness.chain.canonical_head.cached_head();
+    assert_eq!(head.head_block_root(), fork_block_root);
+    let state = &head.snapshot.beacon_state;
+    assert!(state.fork_name_unchecked().gloas_enabled());
+
+    // The scenario under test: the last pre-fork block is the attester decision block.
+    let ids = BlockShufflingIds::try_from_head(fork_block_root, state).unwrap();
+    assert_eq!(ids.current.shuffling_epoch, gloas_fork_epoch);
+    assert_eq!(ids.current.shuffling_decision_block, last_pre_fork_root);
+
+    let ptc = state
+        .get_ptc(fork_slot, &harness.spec)
+        .expect("should get PTC");
+    let validator_index = *ptc.0.first().expect("PTC should have a member") as u64;
+    let data = PayloadAttestationData {
+        beacon_block_root: fork_block_root,
+        slot: fork_slot,
+        payload_present: true,
+        blob_data_available: true,
+    };
+    let domain = harness.spec.get_domain(
+        gloas_fork_epoch,
+        Domain::PTCAttester,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    let signature = harness.validator_keypairs[validator_index as usize]
+        .sk
+        .sign(data.signing_root(domain));
+    let msg = PayloadAttestationMessage {
+        validator_index,
+        data,
+        signature,
+    };
+
+    // Simulate a competing branch that filled the shared attester key with a different PTC.
+    let mut stale = harness
+        .chain
+        .shuffling_cache
+        .read()
+        .get_shuffling_if_cached(&ids.current)
+        .expect("fork epoch shuffling should be cached after block import");
+    let CachedPTCs::PostGloas(ptcs, _) = &mut stale.ptcs else {
+        panic!("expected fork epoch PTCs");
+    };
+    ptcs.rotate_left(1);
+    assert_ne!(stale.ptc_for_slot(fork_slot).unwrap(), ptc);
+
+    let mut cache = ShufflingCache::new(2, ids.clone());
+    cache.insert_committee_cache(ids.current.clone(), stale);
+    let cache = parking_lot::RwLock::new(cache);
+    let ctx = GossipVerificationContext {
+        shuffling_cache: &cache,
+        ..harness.chain.payload_attestation_gossip_context()
+    };
+
+    let verified = VerifiedPayloadAttestationMessage::new(msg, &ctx)
+        .expect("payload attestation should verify against the voted branch's PTC");
+    assert_eq!(verified.ptc(), &ptc);
+
+    let cache = cache.read();
+    assert!(
+        cache.contains(&types::AttestationShufflingId::from_components(
+            gloas_fork_epoch,
+            fork_block_root,
+        ))
+    );
+    // The stale entry under the attester key must not have been used or replaced.
+    assert_ne!(
+        cache
+            .get_shuffling_if_cached(&ids.current)
+            .unwrap()
+            .ptc_for_slot(fork_slot)
+            .unwrap(),
+        ptc
+    );
 }
 
 /// Check that a payload attestation whose assigned slot is empty is ignored.
@@ -692,4 +852,157 @@ async fn side_chain_payload_attestation_uses_side_chain_ptc() {
         .verify_payload_attestation_message_for_gossip(msg)
         .expect("side-chain payload attestation should verify");
     assert_eq!(verified.ptc(), &side_ptc);
+}
+
+/// Payload attestations for two competing branches, with PTCs that differ, are aggregated into
+/// the op pool using the PTC from the shuffling cache. A block produced on top of each branch must
+/// only pack that branch's aggregates, and those aggregates must pass full signature verification
+/// against the branch's own state.
+#[tokio::test]
+async fn side_chain_payload_attestations_pack_into_valid_blocks() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+
+    let slots_per_epoch = E::slots_per_epoch();
+    let fork_slot = Slot::new(slots_per_epoch);
+    let target_slot = Slot::new(slots_per_epoch * 4);
+    let block_slot = target_slot + 1;
+    // Enough validators for at least four distinct PTC members per slot on both presets.
+    let num_validators = 512;
+
+    let harness = BeaconChainHarness::builder(E::default())
+        .default_spec()
+        .deterministic_keypairs(num_validators)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+
+    harness.extend_to_slot(fork_slot).await;
+    let fork_state = harness.chain.head_snapshot().beacon_state.clone();
+
+    let side_slots: Vec<_> = ((fork_slot + 2).as_u64()..=target_slot.as_u64())
+        .map(Slot::new)
+        .collect();
+    let canonical_slots: Vec<_> = ((fork_slot + 1).as_u64()..=target_slot.as_u64())
+        .map(Slot::new)
+        .collect();
+    let canonical_validators = (0..num_validators / 2).collect::<Vec<_>>();
+
+    let results = harness
+        .add_blocks_on_multiple_chains(vec![
+            (fork_state.clone(), side_slots, vec![]),
+            (fork_state, canonical_slots, canonical_validators),
+        ])
+        .await;
+
+    let branches: Vec<(Hash256, types::BeaconState<E>)> = results
+        .iter()
+        .map(|result| (result.2.into(), result.3.clone()))
+        .collect();
+    let [(side_root, side_state), (canonical_root, canonical_state)] = &branches[..] else {
+        panic!("expected two branches");
+    };
+    assert_ne!(side_root, canonical_root);
+    assert_eq!(
+        harness.chain.head_snapshot().beacon_block_root,
+        *canonical_root
+    );
+    assert_ne!(
+        side_state.get_ptc(target_slot, &harness.spec).unwrap(),
+        canonical_state.get_ptc(target_slot, &harness.spec).unwrap(),
+        "precondition: branches should have different PTCs"
+    );
+
+    // Every distinct PTC member votes, cycling through all four data combinations, so each branch
+    // has four aggregates of different weight for the same slot and block root.
+    let combos = [(true, true), (true, false), (false, true), (false, false)];
+    let fork = harness
+        .spec
+        .fork_at_epoch(target_slot.epoch(slots_per_epoch));
+    // Gossip accepts one message per validator per slot, so a validator sitting in both PTCs only
+    // votes on the first branch. Track the PTC seats each branch's voters fill.
+    harness.set_current_slot(target_slot);
+    let mut voted = std::collections::HashSet::new();
+    let mut expected_bits = vec![];
+    for (root, state) in &branches {
+        let ptc = state.get_ptc(target_slot, &harness.spec).unwrap();
+        let members = ptc
+            .0
+            .iter()
+            .copied()
+            .filter(|validator_index| voted.insert(*validator_index))
+            .collect::<Vec<_>>();
+        assert!(
+            members.len() >= 4,
+            "each branch needs voters for all four combos"
+        );
+        expected_bits.push(
+            ptc.0
+                .iter()
+                .filter(|validator_index| members.contains(validator_index))
+                .count(),
+        );
+        let messages = members
+            .iter()
+            .enumerate()
+            .map(|(i, &validator_index)| {
+                let (payload_present, blob_data_available) = combos[i % combos.len()];
+                let data = PayloadAttestationData {
+                    beacon_block_root: *root,
+                    slot: target_slot,
+                    payload_present,
+                    blob_data_available,
+                };
+                harness.make_payload_attestation_message(validator_index, data, &fork)
+            })
+            .collect::<Vec<_>>();
+        harness
+            .import_payload_attestation_messages(messages)
+            .expect("branch payload attestations should import");
+    }
+    assert_eq!(harness.chain.op_pool.num_payload_attestations(), 8);
+
+    for ((root, state), expected_bits) in branches.iter().zip(expected_bits) {
+        let (block_contents, _envelope, _post_state) = harness
+            .try_make_gloas_block_with_envelope_on(
+                state.clone(),
+                block_slot,
+                proto_array::PayloadStatus::Empty,
+            )
+            .await
+            .expect("block production should succeed");
+
+        let block = &block_contents.0;
+        let payload_attestations = block
+            .message()
+            .body()
+            .payload_attestations()
+            .expect("Gloas block should have payload attestations");
+        assert_eq!(payload_attestations.len(), E::max_payload_attestations());
+        assert!(
+            payload_attestations
+                .iter()
+                .all(|att| att.data.beacon_block_root == *root && att.data.slot == target_slot)
+        );
+        let total_bits: usize = payload_attestations
+            .iter()
+            .map(|att| att.aggregation_bits.num_set_bits())
+            .sum();
+        assert_eq!(total_bits, expected_bits);
+        let bit_counts = payload_attestations
+            .iter()
+            .map(|att| att.aggregation_bits.num_set_bits())
+            .collect::<Vec<_>>();
+        assert!(
+            bit_counts.windows(2).all(|w| w[0] >= w[1]),
+            "aggregates should be packed by participation: {bit_counts:?}"
+        );
+
+        // Full import verifies every payload attestation signature against the block's state.
+        harness
+            .process_block(block_slot, block.canonical_root(), block_contents.clone())
+            .await
+            .expect("block with branch payload attestations should import");
+    }
 }

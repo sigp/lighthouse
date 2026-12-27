@@ -110,7 +110,6 @@ pub async fn notify<S: ValidatorStore, T: SlotClock + 'static>(
         let proposing_validators = duties_service.proposer_count(epoch);
         let attesting_validators = duties_service.attester_count(epoch);
         let ptc_validators = duties_service.ptc_count(epoch);
-        let il_validators = duties_service.il_duties_count(epoch);
         let doppelganger_detecting_validators = duties_service.doppelganger_detecting_count();
 
         if doppelganger_detecting_validators > 0 {
@@ -129,7 +128,6 @@ pub async fn notify<S: ValidatorStore, T: SlotClock + 'static>(
             info!(
                 current_epoch_proposers = proposing_validators,
                 current_epoch_ptc = ptc_validators,
-                current_epoch_il = il_validators,
                 active_validators = attesting_validators,
                 total_validators = total_validators,
                 %epoch,
@@ -140,7 +138,6 @@ pub async fn notify<S: ValidatorStore, T: SlotClock + 'static>(
             info!(
                 current_epoch_proposers = proposing_validators,
                 current_epoch_ptc = ptc_validators,
-                current_epoch_il = il_validators,
                 active_validators = attesting_validators,
                 total_validators = total_validators,
                 %epoch,

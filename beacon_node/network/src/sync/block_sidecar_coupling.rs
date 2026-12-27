@@ -40,7 +40,7 @@ pub struct RangeBlockComponentsRequest<E: EthSpec> {
     /// Blocks we have received awaiting for their corresponding sidecar.
     #[allow(clippy::type_complexity)]
     blocks_request:
-        ByRangeRequest<BlocksByRangeRequestId, (Vec<Arc<SignedBeaconBlock<E>>>, PeerId)>,
+        ByRangeRequest<BlocksByRangeRequestId, (Vec<(Hash256, Arc<SignedBeaconBlock<E>>)>, PeerId)>,
     /// Sidecars we have received awaiting for their corresponding block.
     block_data_request: RangeBlockDataRequest<E>,
     /// Payload envelopes for Gloas blocks.
@@ -135,6 +135,10 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
         blocks: Vec<Arc<SignedBeaconBlock<E>>>,
         peer_id: PeerId,
     ) -> Result<(), String> {
+        let blocks = blocks
+            .into_iter()
+            .map(|block| (get_block_root(&block), block))
+            .collect();
         self.blocks_request.finish(req_id, (blocks, peer_id))
     }
 
@@ -229,30 +233,28 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
             return Ok(());
         };
 
-        // Collect the data-bearing block roots that need custody columns. All blocks in a range
-        // batch share an epoch (EPOCHS_PER_BATCH == 1).
-        let block_roots = blocks
+        // Collect the data-bearing block roots and slots that need custody columns. All blocks in a
+        // range batch share an epoch (EPOCHS_PER_BATCH == 1).
+        let blocks = blocks
             .iter()
-            .filter(|block| block.num_expected_blobs() > 0)
-            .map(|block| get_block_root(block))
-            .filter(|root| {
+            .filter(|(_, block)| block.num_expected_blobs() > 0)
+            .map(|(block_root, block)| (*block_root, block.slot()))
+            .filter(|(root, _)| {
                 revealed_block_roots
                     .as_ref()
                     .is_none_or(|revealed| revealed.contains(root))
             })
             .collect::<Vec<_>>();
 
-        if block_roots.is_empty() {
+        if blocks.is_empty() {
             // No block in this batch has data; nothing to fetch.
             *state = DataColumnsRequest::Complete(vec![], PeerGroup::from_set(Default::default()));
             return Ok(());
         }
-        let block_epoch = blocks[0].slot().epoch(E::slots_per_epoch());
 
         match cx.custody_lookup_request(
             CustodyRequester::RangeSync(id),
-            &block_roots,
-            block_epoch,
+            &blocks,
             // ignore_cache: range blocks are historical and won't have gossip-imported columns
             true,
             // The peer that provided the blocks is a signal that some peer has the block's data.
@@ -260,7 +262,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
         ) {
             Ok(LookupRequestResult::RequestSent(_)) => {
                 *state = DataColumnsRequest::Requesting;
-                debug!(%id, blocks = block_roots.len(), "Initiated custody-by-root for range batch");
+                debug!(%id, blocks = blocks.len(), "Initiated custody-by-root for range batch");
                 Ok(())
             }
             Ok(LookupRequestResult::NoRequestNeeded(..)) => {
@@ -350,7 +352,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
     }
 
     fn responses_with_blobs<T>(
-        blocks: Vec<Arc<SignedBeaconBlock<E>>>,
+        blocks: Vec<(Hash256, Arc<SignedBeaconBlock<E>>)>,
         blobs: Vec<Arc<BlobSidecar<E>>>,
         custody_context: &CustodyContext<T>,
         spec: Arc<ChainSpec>,
@@ -362,7 +364,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
         // included) for a skipped slot is not permitted.
         let mut responses = Vec::with_capacity(blocks.len());
         let mut blob_iter = blobs.into_iter().peekable();
-        for block in blocks.into_iter() {
+        for (block_root, block) in blocks {
             let max_blobs_per_block = spec.max_blobs_per_block(block.epoch()) as usize;
             let mut blob_list = Vec::with_capacity(max_blobs_per_block);
             while {
@@ -401,7 +403,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
             })?;
             let block_data = AvailableBlockData::new_with_blobs(blobs);
             responses.push(
-                RangeSyncBlock::new(block, block_data, custody_context)
+                RangeSyncBlock::new(block_root, block, block_data, custody_context)
                     .map_err(|e| CouplingError::BlobPeerFailure(format!("{e:?}")))?,
             )
         }
@@ -419,7 +421,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
     }
 
     fn responses_with_custody_columns<T>(
-        blocks: Vec<Arc<SignedBeaconBlock<E>>>,
+        blocks: Vec<(Hash256, Arc<SignedBeaconBlock<E>>)>,
         columns: DataColumnSidecarList<E>,
         custody_context: &CustodyContext<T>,
         payload_envelopes: Option<Vec<Arc<SignedExecutionPayloadEnvelope<E>>>>,
@@ -447,8 +449,7 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
 
         let mut range_sync_blocks = Vec::with_capacity(blocks.len());
 
-        for block in blocks {
-            let block_root = get_block_root(&block);
+        for (block_root, block) in blocks {
             let custody_columns = if block.num_expected_blobs() > 0 {
                 columns_by_block_root
                     .remove(&block_root)
@@ -471,14 +472,19 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
                     .map(|env| AvailableEnvelope::new(env, custody_columns, bid, custody_context))
                     .transpose()?;
 
-                RangeSyncBlock::new_gloas(block, available_envelope)
+                RangeSyncBlock::new_gloas(block_root, block, available_envelope)
                     .map_err(CouplingError::EnvelopePeerFailure)?
             } else if custody_columns.is_empty() {
-                RangeSyncBlock::new(block, AvailableBlockData::NoData, custody_context)
-                    .map_err(|e| CouplingError::InternalError(format!("{:?}", e)))?
+                RangeSyncBlock::new(
+                    block_root,
+                    block,
+                    AvailableBlockData::NoData,
+                    custody_context,
+                )
+                .map_err(|e| CouplingError::InternalError(format!("{:?}", e)))?
             } else {
                 let block_data = AvailableBlockData::new_with_data_columns(custody_columns);
-                RangeSyncBlock::new(block, block_data, custody_context)
+                RangeSyncBlock::new(block_root, block, block_data, custody_context)
                     .map_err(|e| CouplingError::InternalError(format!("{:?}", e)))?
             };
             range_sync_blocks.push(range_sync_block);
@@ -548,7 +554,7 @@ mod tests {
     use tree_hash::TreeHash;
     use types::{
         ChainSpec, DataColumnSidecarList, Epoch, ExecutionPayloadEnvelope, ExecutionRequestsGloas,
-        ForkName, MinimalEthSpec as E, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+        ForkName, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Spec as E,
     };
 
     fn components_id() -> ComponentsByRangeRequestId {
@@ -608,22 +614,24 @@ mod tests {
     }
 
     fn matching_envelope(block: &SignedBeaconBlock<E>) -> Arc<SignedExecutionPayloadEnvelope<E>> {
-        let bid = block
+        let bid = &block
             .message()
             .body()
             .signed_execution_payload_bid()
             .expect("Gloas block should have payload bid")
-            .message();
+            .message;
         let mut envelope = SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope::empty(),
             signature: Signature::empty(),
         };
         envelope.message.beacon_block_root = block.canonical_root();
         envelope.message.parent_beacon_block_root = block.parent_root();
-        envelope.message.builder_index = bid.builder_index();
+        envelope.message.builder_index = bid.builder_index;
         envelope.message.payload.slot_number = block.slot();
-        envelope.message.payload.parent_hash = bid.parent_block_hash();
-        envelope.message.payload.block_hash = bid.block_hash();
+        envelope.message.payload.parent_hash = bid.parent_block_hash;
+        envelope.message.payload.block_hash = bid.block_hash;
+        envelope.message.payload.prev_randao = bid.prev_randao;
+        envelope.message.payload.gas_limit = bid.gas_limit;
         Arc::new(envelope)
     }
 
@@ -651,7 +659,7 @@ mod tests {
                 if let Ok(bid) = block
                     .message_mut()
                     .body_mut()
-                    .signed_execution_payload_bid_gloas_mut()
+                    .signed_execution_payload_bid_mut()
                 {
                     bid.message.execution_requests_root =
                         ExecutionRequestsGloas::<E>::default().tree_hash_root();
@@ -934,6 +942,7 @@ mod tests {
                 RangeSyncBlock::Gloas {
                     block,
                     envelope: Some(envelope),
+                    ..
                 } => {
                     assert_eq!(
                         envelope.envelope().beacon_block_root(),

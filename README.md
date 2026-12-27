@@ -69,6 +69,8 @@ server](https://discord.gg/cyAszAh).
 Sign up to the [Lighthouse Development Updates](https://eepurl.com/dh9Lvb) mailing list for email
 notifications about releases, network status and other important information.
 
+To report a vulnerability, see our [Security Policy](./SECURITY.md).
+
 Encrypt sensitive messages using our [PGP
 key](https://keybase.io/sigp/pgp_keys.asc?fingerprint=15e66d941f697e28f49381f426416dc3f30674b0).
 

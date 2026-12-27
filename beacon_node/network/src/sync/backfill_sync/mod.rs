@@ -169,7 +169,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         // genesis root) then backfill has been completed.
         let anchor_info = beacon_chain.store.get_anchor_info();
         let (state, current_start) =
-            if anchor_info.block_backfill_complete(beacon_chain.genesis_backfill_slot) {
+            if anchor_info.block_backfill_complete(beacon_chain.genesis_backfill_slot()) {
                 (BackFillState::Completed, Epoch::new(0))
             } else {
                 (
@@ -218,6 +218,12 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         match self.state() {
             BackFillState::Syncing => {} // already syncing ignore.
             BackFillState::Paused => {
+                // The target can move closer while paused, e.g. at the Gloas fork.
+                if self.check_completed() {
+                    info!("Backfill sync completed");
+                    self.set_state(BackFillState::Completed);
+                    return Ok(SyncStart::NotSyncing);
+                }
                 if self
                     .network_globals
                     .peers
@@ -280,7 +286,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
             remaining: self
                 .current_start
                 .start_slot(T::EthSpec::slots_per_epoch())
-                .saturating_sub(self.beacon_chain.genesis_backfill_slot)
+                .saturating_sub(self.beacon_chain.genesis_backfill_slot())
                 .as_usize(),
         })
     }
@@ -1085,7 +1091,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
     /// not required.
     fn reset_start_epoch(&mut self) -> Result<(), ResetEpochError> {
         let anchor_info = self.beacon_chain.store.get_anchor_info();
-        if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot) {
+        if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot()) {
             Err(ResetEpochError::SyncCompleted)
         } else {
             self.current_start = anchor_info
@@ -1101,7 +1107,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
             // Check that the beacon chain agrees
             let anchor_info = self.beacon_chain.store.get_anchor_info();
             // Conditions that we have completed a backfill sync
-            if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot) {
+            if anchor_info.block_backfill_complete(self.beacon_chain.genesis_backfill_slot()) {
                 return true;
             } else {
                 error!("Backfill out of sync with beacon chain");
@@ -1115,7 +1121,7 @@ impl<T: BeaconChainTypes> BackFillSync<T> {
         start_epoch
             <= self
                 .beacon_chain
-                .genesis_backfill_slot
+                .genesis_backfill_slot()
                 .epoch(T::EthSpec::slots_per_epoch())
     }
 
@@ -1159,18 +1165,18 @@ mod tests {
     use rand_08::RngCore;
     use rand_08::SeedableRng;
     use rand_08::prelude::StdRng;
-    use types::MinimalEthSpec;
+    use types::Spec;
 
     #[test]
     fn request_batches_should_not_loop_infinitely() {
-        let harness = BeaconChainHarness::builder(MinimalEthSpec)
+        let harness = BeaconChainHarness::builder(Spec::default())
             .default_spec()
             .deterministic_keypairs(8)
             .fresh_ephemeral_store()
             .build();
 
         let beacon_chain = harness.chain.clone();
-        let slots_per_epoch = MinimalEthSpec::slots_per_epoch();
+        let slots_per_epoch = Spec::slots_per_epoch();
 
         let network_globals = Arc::new(NetworkGlobals::new_test_globals(
             vec![],

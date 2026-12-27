@@ -4,6 +4,7 @@ use beacon_chain::block_verification_types::{AsBlock, ExecutedBlock, LookupBlock
 use beacon_chain::custody_context::CustodyContext;
 use beacon_chain::data_availability_checker::{AvailabilityCheckError, AvailableBlockData};
 use beacon_chain::data_column_verification::CustodyDataColumn;
+use beacon_chain::observed_block_producers::SeenBlock;
 use beacon_chain::payload_envelope_verification::AvailableEnvelope;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainTypes, ExecutionPendingBlock,
@@ -154,11 +155,19 @@ fn get_harness(
     validator_count: usize,
     node_custody_type: NodeCustodyType,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+    get_harness_with_config(validator_count, node_custody_type, ChainConfig::default())
+}
+
+fn get_harness_with_config(
+    validator_count: usize,
+    node_custody_type: NodeCustodyType,
+    config: ChainConfig,
+) -> BeaconChainHarness<EphemeralHarnessType<E>> {
     let harness = BeaconChainHarness::builder(Spec::default())
         .default_spec()
         .chain_config(ChainConfig {
             archive: true,
-            ..ChainConfig::default()
+            ..config
         })
         .keypairs(KEYPAIRS[0..validator_count].to_vec())
         .node_custody_type(node_custody_type)
@@ -203,6 +212,7 @@ fn build_range_sync_block<T>(
 where
     T: BeaconChainTypes<EthSpec = E>,
 {
+    let block_root = block.canonical_root();
     if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
         let columns = match data_sidecars {
             Some(DataSidecars::DataColumns(columns)) => columns
@@ -215,13 +225,13 @@ where
             .map(|envelope| AvailableEnvelope::new(envelope, columns, bid, &chain.custody_context))
             .transpose()
             .unwrap();
-        return RangeSyncBlock::new_gloas(block, envelope).unwrap();
+        return RangeSyncBlock::new_gloas(block_root, block, envelope).unwrap();
     }
 
     match data_sidecars {
         Some(DataSidecars::Blobs(blobs)) => {
             let block_data = AvailableBlockData::new_with_blobs(blobs.clone());
-            RangeSyncBlock::new(block, block_data, &chain.custody_context).unwrap()
+            RangeSyncBlock::new(block_root, block, block_data, &chain.custody_context).unwrap()
         }
         Some(DataSidecars::DataColumns(columns)) => {
             let block_data = AvailableBlockData::new_with_data_columns(
@@ -230,11 +240,15 @@ where
                     .map(|c| c.as_data_column().clone())
                     .collect::<Vec<_>>(),
             );
-            RangeSyncBlock::new(block, block_data, &chain.custody_context).unwrap()
+            RangeSyncBlock::new(block_root, block, block_data, &chain.custody_context).unwrap()
         }
-        None => {
-            RangeSyncBlock::new(block, AvailableBlockData::NoData, &chain.custody_context).unwrap()
-        }
+        None => RangeSyncBlock::new(
+            block_root,
+            block,
+            AvailableBlockData::NoData,
+            &chain.custody_context,
+        )
+        .unwrap(),
     }
 }
 
@@ -535,9 +549,10 @@ async fn chain_segment_non_linear_parent_roots() {
     let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature));
     blocks[3] = if mutated_block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass None to the envelope here because this is testing non linear parent roots and not envelope
-        RangeSyncBlock::new_gloas(mutated_block, None).unwrap()
+        RangeSyncBlock::new_gloas(mutated_block.canonical_root(), mutated_block, None).unwrap()
     } else {
         RangeSyncBlock::new(
+            mutated_block.canonical_root(),
             mutated_block,
             blocks[3].block_data().clone(),
             &harness.chain.custody_context,
@@ -580,9 +595,10 @@ async fn chain_segment_non_linear_slots() {
     let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature));
     blocks[3] = if mutated_block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass None to the envelope here because this is testing non linear slots and not envelope
-        RangeSyncBlock::new_gloas(mutated_block, None).unwrap()
+        RangeSyncBlock::new_gloas(mutated_block.canonical_root(), mutated_block, None).unwrap()
     } else {
         RangeSyncBlock::new(
+            mutated_block.canonical_root(),
             mutated_block,
             blocks[3].block_data().clone(),
             &harness.chain.custody_context,
@@ -615,9 +631,10 @@ async fn chain_segment_non_linear_slots() {
     let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature));
     blocks[3] = if mutated_block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass None to the envelope here because this is testing non linear slots and not envelope
-        RangeSyncBlock::new_gloas(mutated_block, None).unwrap()
+        RangeSyncBlock::new_gloas(mutated_block.canonical_root(), mutated_block, None).unwrap()
     } else {
         RangeSyncBlock::new(
+            mutated_block.canonical_root(),
             mutated_block,
             blocks[3].block_data().clone(),
             &harness.chain.custody_context,
@@ -750,7 +767,15 @@ async fn assert_invalid_signature(
 async fn get_invalid_sigs_harness(
     chain_segment: &[SegmentSnapshot],
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    let harness = get_harness(VALIDATOR_COUNT, NodeCustodyType::Fullnode);
+    // Exercise signature verification even for slashings suspended by EIP-8560.
+    let harness = get_harness_with_config(
+        VALIDATOR_COUNT,
+        NodeCustodyType::Fullnode,
+        ChainConfig {
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
+            ..ChainConfig::default()
+        },
+    );
     store_envelopes_for_chain_segment(chain_segment, &harness);
     harness
         .chain
@@ -795,7 +820,8 @@ async fn invalid_signature_gossip_block() {
             .into_block_error()
             .expect("should import all blocks prior to the one being tested");
         let signed_block = SignedBeaconBlock::from_block(block, junk_signature());
-        let lookup_block = LookupBlock::new(Arc::new(signed_block));
+        let block_root = signed_block.canonical_root();
+        let lookup_block = LookupBlock::new(block_root, Arc::new(signed_block));
         let process_res = harness
             .chain
             .process_block(
@@ -1066,6 +1092,21 @@ async fn invalid_signature_attester_slashing() {
                     })
                     .unwrap();
             }
+            BeaconBlockBodyRefMut::Izar(blk) => {
+                // Convert the Electra slashing into the Gloas type (EIP-7688). The SSZ bytes are
+                // the same, only the hash tree root differs.
+                let slashing = attester_slashing.as_electra().unwrap().clone();
+                blk.attester_slashings
+                    .push(AttesterSlashingGloas {
+                        attestation_1: IndexedAttestation::Electra(slashing.attestation_1)
+                            .to_gloas()
+                            .unwrap(),
+                        attestation_2: IndexedAttestation::Electra(slashing.attestation_2)
+                            .to_gloas()
+                            .unwrap(),
+                    })
+                    .unwrap();
+            }
         }
         snapshots[block_index].beacon_block =
             Arc::new(SignedBeaconBlock::from_block(block, signature));
@@ -1151,6 +1192,15 @@ async fn invalid_signature_deposit() {
             .as_ref()
             .clone()
             .deconstruct();
+        // Gloas removes legacy deposits. The list has a limit of zero, so there is no deposit
+        // signature to check.
+        if block.body().fork_name().gloas_enabled() {
+            assert!(
+                block.body_mut().deposits_push(deposit).is_err(),
+                "should not add a deposit to a gloas block"
+            );
+            return;
+        }
         block
             .body_mut()
             .deposits_push(deposit)
@@ -1328,7 +1378,7 @@ async fn block_gossip_verification() {
     *block.slot_mut() = expected_block_slot;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
             BlockError::FutureSlot {
                 present_slot,
                 block_slot,
@@ -1362,7 +1412,7 @@ async fn block_gossip_verification() {
     *block.slot_mut() = expected_finalized_slot;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
             BlockError::WouldRevertFinalizedSlot {
                 block_slot,
                 finalized_slot,
@@ -1397,7 +1447,8 @@ async fn block_gossip_verification() {
                         junk_signature()
                     )),)
                     .await
-            ),
+            )
+            .into_block_error(),
             BlockError::InvalidSignature(InvalidSignature::ProposerSignature)
         ),
         "should not import a block with an invalid proposal signature"
@@ -1420,7 +1471,7 @@ async fn block_gossip_verification() {
     *block.parent_root_mut() = parent_root;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
             BlockError::ParentUnknown {parent_root: p, ..}
             if p == parent_root
         ),
@@ -1446,7 +1497,7 @@ async fn block_gossip_verification() {
     *block.parent_root_mut() = parent_root;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
             BlockError::NotFinalizedDescendant { block_parent_root }
             if block_parent_root == parent_root
         ),
@@ -1481,30 +1532,33 @@ async fn block_gossip_verification() {
         harness.chain.genesis_validators_root,
         &harness.chain.spec,
     );
-    assert!(
-        matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await),
-            BlockError::IncorrectBlockProposer {
-                block,
-                local_shuffling,
-            }
-            if block == other_proposer && local_shuffling == expected_proposer
-        ),
-        "should not import a block with the wrong proposer index"
-    );
-    // Check to ensure that we registered this is a valid block from this proposer.
-    assert!(
-        matches!(
-            unwrap_err(
+    // The proposal is stored even though the block fails, so the same block is received twice to
+    // check that it fails with the same error instead of being reported as known.
+    for attempt in ["first", "second"] {
+        assert!(
+            matches!(
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
+                BlockError::IncorrectBlockProposer {
+                    block,
+                    local_shuffling,
+                }
+                if block == other_proposer && local_shuffling == expected_proposer
+            ),
+            "should not import a block with the wrong proposer index on the {attempt} attempt"
+        );
+        // Check to ensure that we registered this is a valid block from this proposer.
+        assert!(
+            matches!(
                 harness
                     .chain
-                    .verify_block_for_gossip(Arc::new(block.clone()))
-                    .await
+                    .observed_block_producers
+                    .read()
+                    .proposer_has_been_observed(block.message(), block.canonical_root()),
+                Ok(SeenBlock::Duplicate),
             ),
-            BlockError::DuplicateImportStatusUnknown(_),
-        ),
-        "should register any valid signature against the proposer, even if the block failed later verification"
-    );
+            "should register any valid signature against the proposer, even if the block failed later verification"
+        );
+    }
 
     let block = chain_segment[block_index].beacon_block.clone();
     assert!(
@@ -1528,7 +1582,8 @@ async fn block_gossip_verification() {
                 .chain
                 .verify_block_for_gossip(block.clone())
                 .await
-                .expect_err("should error when processing known block"),
+                .expect_err("should error when processing known block")
+                .into_block_error(),
             BlockError::DuplicateImportStatusUnknown(_)
         ),
         "the second proposal by this validator should be rejected"
@@ -1557,7 +1612,7 @@ async fn block_gossip_verification() {
             .unwrap();
         assert!(
             matches!(
-                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await),
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
                 BlockError::InvalidBlobCount {
                     max_blobs_at_epoch,
                     block,
@@ -1565,48 +1620,6 @@ async fn block_gossip_verification() {
                 if max_blobs_at_epoch == kzg_commitments_len && block == kzg_commitments_len + 1
             ),
             "should not import a block with higher blob_kzg_commitment length than the max_blobs at epoch"
-        );
-    }
-
-    /*
-     * This test ensures that:
-     *
-     * We do not accept gloas blocks with a non-empty `deposits` list. Gloas removes legacy
-     * eth1 deposits, so the effective limit for this progressive list is zero.
-     */
-    let (mut block, signature) = chain_segment[block_index]
-        .beacon_block
-        .as_ref()
-        .clone()
-        .deconstruct();
-
-    if let BeaconBlock::Gloas(gloas_block) = &mut block {
-        let deposit = Deposit {
-            proof: ssz_types::FixedVector::default(),
-            data: DepositData {
-                pubkey: bls::PublicKeyBytes::empty(),
-                withdrawal_credentials: Hash256::ZERO,
-                amount: 0,
-                signature: bls::SignatureBytes::empty(),
-            },
-        };
-        gloas_block.body.deposits = ssz_types::ProgressiveVariableList::new(vec![deposit]).unwrap();
-        assert!(
-            matches!(
-                unwrap_err(
-                    harness
-                        .chain
-                        .verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(
-                            block, signature
-                        )))
-                        .await
-                ),
-                BlockError::PerBlockProcessingError(BlockProcessingError::OperationListTooLong {
-                    kind: "deposits",
-                    ..
-                })
-            ),
-            "should not accept a gloas block with a non-empty deposits list"
         );
     }
 }
@@ -1875,7 +1888,8 @@ async fn add_base_block_to_altair_chain() {
             .chain
             .verify_block_for_gossip(Arc::new(base_block.clone()))
             .await
-            .expect_err("should error when processing base block"),
+            .expect_err("should error when processing base block")
+            .into_block_error(),
         BlockError::InconsistentFork(InconsistentFork {
             fork_at_slot: ForkName::Altair,
             object_fork: ForkName::Base,
@@ -1883,7 +1897,9 @@ async fn add_base_block_to_altair_chain() {
     ));
 
     // Ensure that it would be impossible to import via `BeaconChain::process_block`.
+    let base_block_root = base_block.canonical_root();
     let base_range_sync_block = RangeSyncBlock::new(
+        base_block_root,
         Arc::new(base_block.clone()),
         AvailableBlockData::NoData,
         &harness.chain.custody_context,
@@ -1914,6 +1930,7 @@ async fn add_base_block_to_altair_chain() {
             .process_chain_segment(
                 vec![
                     RangeSyncBlock::new(
+                        base_block_root,
                         Arc::new(base_block),
                         AvailableBlockData::NoData,
                         &harness.chain.custody_context,
@@ -2030,7 +2047,8 @@ async fn add_altair_block_to_base_chain() {
             .chain
             .verify_block_for_gossip(Arc::new(altair_block.clone()))
             .await
-            .expect_err("should error when processing altair block"),
+            .expect_err("should error when processing altair block")
+            .into_block_error(),
         BlockError::InconsistentFork(InconsistentFork {
             fork_at_slot: ForkName::Base,
             object_fork: ForkName::Altair,
@@ -2038,7 +2056,8 @@ async fn add_altair_block_to_base_chain() {
     ));
 
     // Ensure that it would be impossible to import via `BeaconChain::process_block`.
-    let altair_lookup_block = LookupBlock::new(Arc::new(altair_block.clone()));
+    let altair_block_root = altair_block.canonical_root();
+    let altair_lookup_block = LookupBlock::new(altair_block_root, Arc::new(altair_block.clone()));
     assert!(matches!(
         harness
             .chain
@@ -2064,6 +2083,7 @@ async fn add_altair_block_to_base_chain() {
             .process_chain_segment(
                 vec![
                     RangeSyncBlock::new(
+                        altair_block_root,
                         Arc::new(altair_block),
                         AvailableBlockData::NoData,
                         &harness.chain.custody_context,
@@ -2081,6 +2101,69 @@ async fn add_altair_block_to_base_chain() {
             })
         }
     ));
+}
+
+/// A block whose bid builds on neither the parent's full nor empty execution head must be rejected
+/// on gossip, including at the fork boundary where the parent is a pre-Gloas block.
+async fn gloas_gossip_rejects_bid_not_building_on_parent(gloas_fork_epoch: Epoch, slot: Slot) {
+    if !test_spec::<E>()
+        .fork_name_at_epoch(Epoch::new(0))
+        .gloas_enabled()
+    {
+        return;
+    }
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+    let harness = BeaconChainHarness::builder(E::default())
+        .spec(Arc::new(spec))
+        .keypairs(KEYPAIRS.to_vec())
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    harness.extend_to_slot(slot - 1).await;
+    harness.advance_slot();
+
+    // A valid block built on the parent's empty execution head.
+    let state = harness.get_current_state();
+    let ((valid_block, _), _, _) = harness
+        .make_block_with_envelope_on(state.clone(), slot, PayloadStatus::Empty)
+        .await;
+
+    let (mut invalid_block, _) = valid_block.as_ref().clone().deconstruct();
+    let bad_hash = ExecutionBlockHash::repeat_byte(0xde);
+    invalid_block
+        .body_mut()
+        .signed_execution_payload_bid_mut()
+        .unwrap()
+        .message
+        .parent_block_hash = bad_hash;
+    let invalid_block = Arc::new(harness.sign_beacon_block(invalid_block, &state));
+
+    assert!(matches!(
+        unwrap_err(harness.chain.verify_block_for_gossip(invalid_block).await).into_block_error(),
+        BlockError::EmptyParentPayloadHashMismatch { bid_parent_block_hash, .. }
+            if bid_parent_block_hash == bad_hash
+    ));
+    harness
+        .chain
+        .verify_block_for_gossip(valid_block)
+        .await
+        .expect("block building on the parent's execution head should pass gossip");
+}
+
+#[tokio::test]
+async fn gloas_gossip_rejects_bid_not_building_on_gloas_parent() {
+    gloas_gossip_rejects_bid_not_building_on_parent(Epoch::new(0), Slot::new(2)).await;
+}
+
+#[tokio::test]
+async fn gloas_gossip_rejects_bid_not_building_on_pre_gloas_parent() {
+    let gloas_fork_epoch = Epoch::new(1);
+    gloas_gossip_rejects_bid_not_building_on_parent(
+        gloas_fork_epoch,
+        gloas_fork_epoch.start_slot(E::slots_per_epoch()),
+    )
+    .await;
 }
 
 // This is a regression test for the bogus `InvalidBestNode` error which was reachable in Gloas
@@ -2287,9 +2370,10 @@ async fn import_duplicate_block_unrealized_justification() {
     let range_sync_block = if block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass no envelope as we are testing duplicate block import
         // which is not related.
-        RangeSyncBlock::new_gloas(block.clone(), None).unwrap()
+        RangeSyncBlock::new_gloas(block_root, block.clone(), None).unwrap()
     } else {
         RangeSyncBlock::new(
+            block_root,
             block.clone(),
             AvailableBlockData::NoData,
             &harness.chain.custody_context,
@@ -2425,7 +2509,7 @@ async fn range_sync_block_new_gloas_accepts_matching_envelope() {
         .unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
-    let result = RangeSyncBlock::new_gloas(block, Some(available_envelope));
+    let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
         result.is_ok(),
@@ -2440,7 +2524,7 @@ async fn range_sync_block_new_gloas_allows_missing_envelope() {
         return;
     };
 
-    let result = RangeSyncBlock::new_gloas(block, None);
+    let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, None);
 
     assert!(
         result.is_ok(),
@@ -2465,7 +2549,7 @@ async fn range_sync_block_new_gloas_rejects_slot_mismatch() {
         .unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
-    let result = RangeSyncBlock::new_gloas(block, Some(available_envelope));
+    let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
         matches!(result, Err(ref err) if err.contains("SlotMismatch")),
@@ -2490,7 +2574,7 @@ async fn range_sync_block_new_gloas_rejects_builder_index_mismatch() {
         .unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
-    let result = RangeSyncBlock::new_gloas(block, Some(available_envelope));
+    let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
         matches!(result, Err(ref err) if err.contains("BuilderIndexMismatch")),
@@ -2515,7 +2599,7 @@ async fn range_sync_block_new_gloas_rejects_block_hash_mismatch() {
         .unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
-    let result = RangeSyncBlock::new_gloas(block, Some(available_envelope));
+    let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
         matches!(result, Err(ref err) if err.contains("BlockHashMismatch")),
@@ -2777,6 +2861,7 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
     )
     .unwrap();
     let range_sync_block = RangeSyncBlock::Gloas {
+        block_root: checkpoint_root,
         block: checkpoint_block,
         envelope: Some(available_envelope),
     };
@@ -2851,8 +2936,12 @@ async fn range_sync_block_construction_fails_with_wrong_blob_count() {
             let block_data = AvailableBlockData::new_with_blobs(wrong_blobs);
 
             // Try to create RpcBlock with wrong blob count
-            let result =
-                RangeSyncBlock::new(Arc::new(block), block_data, &harness.chain.custody_context);
+            let result = RangeSyncBlock::new(
+                root,
+                Arc::new(block),
+                block_data,
+                &harness.chain.custody_context,
+            );
 
             // Should fail with MissingBlobs
             assert!(
@@ -2926,6 +3015,7 @@ async fn range_sync_block_rejects_missing_custody_columns() {
 
                 // Try to create RpcBlock with incomplete custody columns
                 let result = RangeSyncBlock::new(
+                    root,
                     Arc::new(block),
                     block_data,
                     &harness.chain.custody_context,
@@ -3016,6 +3106,7 @@ async fn rpc_block_allows_construction_past_da_boundary() {
             // Try to create RpcBlock with NoData for a block past DA boundary
             // This should succeed since columns are not expected for blocks past DA boundary
             let result = RangeSyncBlock::new(
+                root,
                 Arc::new(block),
                 AvailableBlockData::NoData,
                 &harness.chain.custody_context,
@@ -3074,7 +3165,9 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     )
     .unwrap();
 
-    let segment = vec![RangeSyncBlock::new_gloas(block, Some(available_envelope)).unwrap()];
+    let segment = vec![
+        RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope)).unwrap(),
+    ];
 
     let result = harness
         .chain
@@ -3137,7 +3230,12 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
         &import_harness.chain.custody_context,
     )
     .unwrap();
-    let range_sync_block1 = RangeSyncBlock::new_gloas(block1, Some(available_envelope1)).unwrap();
+    let range_sync_block1 = RangeSyncBlock::new_gloas(
+        chain_dump[0].beacon_block_root,
+        block1,
+        Some(available_envelope1),
+    )
+    .unwrap();
 
     // Block 2 with an invalid envelope
     let block2 = Arc::new(
@@ -3165,7 +3263,12 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
         &import_harness.chain.custody_context,
     )
     .unwrap();
-    let range_sync_block2 = RangeSyncBlock::new_gloas(block2, Some(available_envelope2)).unwrap();
+    let range_sync_block2 = RangeSyncBlock::new_gloas(
+        chain_dump[1].beacon_block_root,
+        block2,
+        Some(available_envelope2),
+    )
+    .unwrap();
 
     let range_sync_blocks = vec![range_sync_block1, range_sync_block2];
 
@@ -3237,7 +3340,8 @@ async fn process_chain_segment_import_fails_without_parent_envelope() {
             .unwrap(),
     );
     // Block 1 is without an envelope
-    let range_sync_block1 = RangeSyncBlock::new_gloas(block1, None).unwrap();
+    let range_sync_block1 =
+        RangeSyncBlock::new_gloas(chain_dump[0].beacon_block_root, block1, None).unwrap();
 
     let block2 = Arc::new(
         harness
@@ -3261,7 +3365,12 @@ async fn process_chain_segment_import_fails_without_parent_envelope() {
         &import_harness.chain.custody_context,
     )
     .unwrap();
-    let range_sync_block2 = RangeSyncBlock::new_gloas(block2, Some(available_envelope2)).unwrap();
+    let range_sync_block2 = RangeSyncBlock::new_gloas(
+        chain_dump[1].beacon_block_root,
+        block2,
+        Some(available_envelope2),
+    )
+    .unwrap();
 
     let block_root1 = range_sync_block1.block_root();
     let range_sync_blocks = vec![range_sync_block1, range_sync_block2];
@@ -3356,10 +3465,16 @@ async fn process_chain_segment_full_and_empty_transitions() {
         &import_harness.chain.custody_context,
     )
     .unwrap();
-    let range_sync_block1 = RangeSyncBlock::new_gloas(block1, Some(available_envelope1)).unwrap();
+    let range_sync_block1 = RangeSyncBlock::new_gloas(
+        chain_dump[0].beacon_block_root,
+        block1,
+        Some(available_envelope1),
+    )
+    .unwrap();
 
     // block2 is without envelope
-    let range_sync_block2 = RangeSyncBlock::new_gloas(block2, None).unwrap();
+    let range_sync_block2 =
+        RangeSyncBlock::new_gloas(chain_dump[1].beacon_block_root, block2, None).unwrap();
 
     // Produce block 3 as an empty child of block2
     // This simulates a proposer who did not see block2 payload, and build block3 with PayloadStatus::Empty
@@ -3384,7 +3499,9 @@ async fn process_chain_segment_full_and_empty_transitions() {
         &import_harness.chain.custody_context,
     )
     .unwrap();
-    let range_sync_block3 = RangeSyncBlock::new_gloas(block3, Some(available_envelope3)).unwrap();
+    let range_sync_block3 =
+        RangeSyncBlock::new_gloas(block3.canonical_root(), block3, Some(available_envelope3))
+            .unwrap();
 
     let block_root1 = range_sync_block1.block_root();
     let block_root2 = range_sync_block2.block_root();
@@ -3474,7 +3591,9 @@ async fn process_chain_segment_rejects_envelope_with_invalid_columns() {
     )
     .unwrap();
 
-    let segment = vec![RangeSyncBlock::new_gloas(block, Some(available_envelope)).unwrap()];
+    let segment = vec![
+        RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope)).unwrap(),
+    ];
 
     let result = import_harness
         .chain

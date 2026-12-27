@@ -18,11 +18,11 @@ use crate::sync::batch::ByRangeRequestType;
 use crate::sync::block_lookups::{DownloadResult, SingleLookupId};
 use crate::sync::block_sidecar_coupling::CouplingError;
 use crate::sync::range_data_column_batch_request::RangeDataColumnBatchRequest;
-use beacon_chain::block_verification_types::LookupBlock;
-use beacon_chain::block_verification_types::{AsBlock, RangeSyncBlock};
+use beacon_chain::block_verification_types::{AsBlock, LookupBlock, RangeSyncBlock};
 use beacon_chain::{BeaconChain, BeaconChainTypes, BlockProcessStatus, EngineState};
 use custody::CustodyRequestResult;
 use fnv::FnvHashMap;
+use itertools::Itertools;
 use lighthouse_network::rpc::methods::{
     BlobsByRangeRequest, DataColumnsByRangeRequest, PayloadEnvelopesByRangeRequest,
 };
@@ -31,7 +31,7 @@ use lighthouse_network::rpc::{
 };
 pub use lighthouse_network::service::api_types::RangeRequestId;
 use lighthouse_network::service::api_types::{
-    AppRequestId, BlobsByRangeRequestId, BlocksByRangeRequestId, ComponentsByRangeRequestId,
+    BlobsByRangeRequestId, BlocksByRangeRequestId, ComponentsByRangeRequestId,
     CustodyBackFillBatchRequestId, CustodyBackfillBatchId, CustodyId, CustodyRequester,
     DataColumnsByRangeRequestId, DataColumnsByRangeRequester, DataColumnsByRootRequestId,
     DataColumnsByRootRequester, Id, PayloadEnvelopesByRangeRequestId, SingleLookupReqId,
@@ -55,7 +55,7 @@ use task_executor::TaskExecutor;
 use tokio::sync::mpsc;
 use tracing::{Span, debug, debug_span, error, warn};
 use types::{
-    BlobSidecar, ChainSpec, ColumnIndex, DataColumnSidecar, DataColumnSidecarList, Epoch, EthSpec,
+    BlobSidecar, ChainSpec, ColumnIndex, DataColumnSidecar, DataColumnSidecarList, EthSpec,
     ForkContext, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
 };
 
@@ -450,11 +450,10 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             );
 
             let request = RequestType::Status(status_message.clone());
-            let app_request_id = AppRequestId::Router;
             let _ = self.send_network_msg(NetworkMessage::SendRequest {
                 peer_id,
                 request,
-                app_request_id,
+                sync_request_id: None,
             });
         }
     }
@@ -785,7 +784,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: network_request,
-                app_request_id: AppRequestId::Sync(SyncRequestId::SingleBlock { id }),
+                sync_request_id: Some(SyncRequestId::SingleBlock { id }),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -837,6 +836,17 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             ));
         }
 
+        if let Some(envelope) = self
+            .chain
+            .pending_payload_cache
+            .get_executed_payload_envelope(&block_root)
+        {
+            return Ok(LookupRequestResult::NoRequestNeeded(
+                "envelope executed, awaiting data",
+                envelope,
+            ));
+        }
+
         let payload_envelopes_by_root_per_peer =
             ActiveRequestsPerPeer::new(&self.payload_envelopes_by_root_requests);
         let Some(peer_id) = lookup_peers
@@ -875,7 +885,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: network_request,
-                app_request_id: AppRequestId::Sync(SyncRequestId::SinglePayloadEnvelope { id }),
+                sync_request_id: Some(SyncRequestId::SinglePayloadEnvelope { id }),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -921,12 +931,12 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                     &self.chain.spec,
                 )?,
             ),
-            app_request_id: AppRequestId::Sync(SyncRequestId::DataColumnsByRoot(id)),
+            sync_request_id: Some(SyncRequestId::DataColumnsByRoot(id)),
         })?;
 
         debug!(
             method = "DataColumnsByRoot",
-            block_roots = ?request.block_roots,
+            block_roots = ?request.blocks.iter().map(|(root, _)| root).collect::<Vec<_>>(),
             indices = ?request.indices,
             peer = %peer_id,
             %id,
@@ -951,15 +961,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     /// node. A custody request is a "super request" that may trigger 0 or more `data_columns_by_root`
     /// requests.
     ///
-    /// A single request may span multiple `block_roots`; callers must ensure all of them are within
-    /// `block_epoch`. When `ignore_cache` is true, the DA checker cache is not consulted and all
+    /// A single request may span multiple `blocks`; callers must ensure all of them are within the
+    /// same epoch. When `ignore_cache` is true, the DA checker cache is not consulted and all
     /// custody columns are fetched. This is used by range sync where blocks are historical and
     /// won't have gossip-imported columns in the cache.
     pub fn custody_lookup_request(
         &mut self,
         requester: CustodyRequester,
-        block_roots: &[Hash256],
-        block_epoch: Epoch,
+        blocks: &[(Hash256, Slot)],
         ignore_cache: bool,
         lookup_peers: Arc<RwLock<HashSet<PeerId>>>,
     ) -> Result<LookupRequestResult<DataColumnSidecarList<T::EthSpec>>, RpcRequestSendError> {
@@ -970,14 +979,33 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             return Ok(LookupRequestResult::Pending("no peers"));
         }
 
+        let epoch = match blocks
+            .iter()
+            .map(|(_, slot)| slot.epoch(T::EthSpec::slots_per_epoch()))
+            .all_equal_value()
+        {
+            Ok(epoch) => epoch,
+            Err(None) => {
+                // No blocks, do not issue any request
+                return Ok(LookupRequestResult::NoRequestNeeded(
+                    "no blocks to fetch",
+                    vec![],
+                ));
+            }
+            Err(Some((epoch, other_epoch))) => {
+                return Err(RpcRequestSendError::InternalError(format!(
+                    "Custody request spans multiple epochs: {epoch} and {other_epoch}"
+                )));
+            }
+        };
+
         let custody_indexes_imported = if ignore_cache {
             Default::default()
         } else {
-            block_roots
+            blocks
                 .first()
-                .and_then(|block_root| {
-                    self.chain
-                        .cached_data_column_indexes(block_root, block_epoch)
+                .and_then(|(block_root, _)| {
+                    self.chain.cached_data_column_indexes(block_root, epoch)
                 })
                 .unwrap_or_default()
         };
@@ -986,14 +1014,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         let mut custody_indexes_to_fetch = self
             .chain
             .custody_context
-            .sampling_columns_for_epoch(block_epoch)
+            .sampling_columns_for_epoch(epoch)
             .iter()
             .copied()
             .filter(|index| !custody_indexes_imported.contains(index))
             .collect::<Vec<_>>();
         custody_indexes_to_fetch.sort_unstable();
 
-        if block_roots.is_empty() || custody_indexes_to_fetch.is_empty() {
+        if custody_indexes_to_fetch.is_empty() {
             // No indexes required, do not issue any request
             return Ok(LookupRequestResult::NoRequestNeeded(
                 "no indices to fetch",
@@ -1002,7 +1030,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         }
 
         debug!(
-            blocks = block_roots.len(),
+            blocks = blocks.len(),
             indices = ?custody_indexes_to_fetch,
             %requester,
             "Starting custody columns request"
@@ -1017,8 +1045,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         };
 
         let mut request = ActiveCustodyRequest::new(
-            block_roots.to_vec(),
-            block_epoch.start_slot(T::EthSpec::slots_per_epoch()),
+            blocks.to_vec(),
             CustodyId { requester },
             &custody_indexes_to_fetch,
             lookup_peers,
@@ -1070,7 +1097,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: RequestType::BlocksByRange(request.clone().into()),
-                app_request_id: AppRequestId::Sync(SyncRequestId::BlocksByRange(id)),
+                sync_request_id: Some(SyncRequestId::BlocksByRange(id)),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1113,7 +1140,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .send(NetworkMessage::SendRequest {
                 peer_id,
                 request: RequestType::BlobsByRange(request.clone()),
-                app_request_id: AppRequestId::Sync(SyncRequestId::BlobsByRange(id)),
+                sync_request_id: Some(SyncRequestId::BlobsByRange(id)),
             })
             .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1156,7 +1183,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         self.send_network_msg(NetworkMessage::SendRequest {
             peer_id,
             request: RequestType::DataColumnsByRange(request.clone()),
-            app_request_id: AppRequestId::Sync(SyncRequestId::DataColumnsByRange(id)),
+            sync_request_id: Some(SyncRequestId::DataColumnsByRange(id)),
         })
         .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1202,7 +1229,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
         self.send_network_msg(NetworkMessage::SendRequest {
             peer_id,
             request: RequestType::PayloadEnvelopesByRange(request.clone()),
-            app_request_id: AppRequestId::Sync(SyncRequestId::PayloadEnvelopesByRange(id)),
+            sync_request_id: Some(SyncRequestId::PayloadEnvelopesByRange(id)),
         })
         .map_err(|_| RpcRequestSendError::InternalError("network send error".to_owned()))?;
 
@@ -1388,6 +1415,13 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
                 }
             })
         });
+        // A peer may not have the envelope yet: retry elsewhere without penalty.
+        if let Some(Err(RpcResponseError::VerifyError(
+            LookupVerifyError::NotEnoughResponsesReturned { actual: 0 },
+        ))) = &resp
+        {
+            return resp;
+        }
         self.on_rpc_response_result(resp, peer_id)
     }
 
@@ -1521,6 +1555,7 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     pub fn send_block_for_processing(
         &self,
         id: Id,
+        peer_id: PeerId,
         block_root: Hash256,
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
     ) -> Result<(), SendErrorProcessor> {
@@ -1528,13 +1563,14 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
             .beacon_processor_if_enabled()
             .ok_or(SendErrorProcessor::ProcessorNotAvailable)?;
 
-        let lookup_block = LookupBlock::new(block);
+        let lookup_block = LookupBlock::new(block_root, block);
 
         debug!(block = ?block_root, block_slot = %lookup_block.slot(), id, "Sending block for processing");
         // Lookup sync event safety: If `beacon_processor.send_rpc_beacon_block` returns Ok() sync
         // must receive a single `SyncMessage::BlockComponentProcessed` with this process type
         beacon_processor
             .send_lookup_beacon_block(
+                peer_id,
                 block_root,
                 lookup_block,
                 BlockProcessType::SingleBlock { id },

@@ -85,7 +85,7 @@ async fn rpc_columns_with_invalid_header_signature() {
         .chain
         .process_block(
             block_root,
-            LookupBlock::new(signed_block.clone()),
+            LookupBlock::new(block_root, signed_block.clone()),
             NotifyExecutionLayer::Yes,
             BlockImportSource::Lookup,
             || Ok(()),
@@ -158,7 +158,7 @@ async fn gloas_envelope_blobs_produce_valid_columns() {
         .signed_execution_payload_bid()
         .expect("Gloas block should have a payload bid");
     assert!(
-        !bid.message().blob_kzg_commitments().is_empty(),
+        !bid.message.blob_kzg_commitments.is_empty(),
         "Block should have blob KZG commitments"
     );
 
@@ -243,7 +243,7 @@ async fn verify_header_signature_fork_block_bug() {
         .chain
         .process_block(
             block_root,
-            LookupBlock::new(signed_block.clone()),
+            LookupBlock::new(block_root, signed_block.clone()),
             NotifyExecutionLayer::Yes,
             BlockImportSource::Lookup,
             || Ok(()),

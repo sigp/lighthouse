@@ -163,6 +163,26 @@ fn wss_checkpoint_flag() {
         .with_config(|config| assert_eq!(config.chain.weak_subjectivity_checkpoint, state));
 }
 #[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_short_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbe:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
+#[should_panic(expected = "must have 32 bytes")]
+fn wss_checkpoint_flag_long_root() {
+    CommandLineTest::new()
+        .flag(
+            "wss-checkpoint",
+            Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefde:1010"),
+        )
+        .run_with_zero_port();
+}
+#[test]
 fn max_skip_slots_flag() {
     CommandLineTest::new()
         .flag("max-skip-slots", Some("10"))
@@ -277,6 +297,70 @@ fn always_prepare_payload_override() {
         )
         .run_with_zero_port()
         .with_config(|config| assert!(config.chain.always_prepare_payload));
+}
+
+#[test]
+fn builder_bid_streaming_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| assert!(!config.chain.builder_bid_streaming));
+}
+
+#[test]
+fn builder_bid_streaming_flag() {
+    CommandLineTest::new()
+        .flag("builder-bid-streaming", None)
+        .run_with_zero_port()
+        .with_config(|config| assert!(config.chain.builder_bid_streaming));
+}
+
+#[test]
+fn builder_bid_timeout_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(500))
+        });
+}
+
+#[test]
+fn builder_bid_timeout_flag() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("750"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.chain.builder_bid_timeout, Duration::from_millis(750))
+        });
+}
+
+#[test]
+#[should_panic(expected = "builder-bid-timeout must be greater than 0")]
+fn builder_bid_timeout_zero() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("0"))
+        .run_with_zero_port();
+}
+
+/// The bid deadline of a 12 s slot is 2000 ms.
+#[test]
+fn builder_bid_timeout_at_deadline() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("2000"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.builder_bid_timeout,
+                Duration::from_millis(2000)
+            )
+        });
+}
+
+#[test]
+#[should_panic(expected = "builder-bid-timeout cannot exceed the bid deadline of 2000ms")]
+fn builder_bid_timeout_above_deadline() {
+    CommandLineTest::new()
+        .flag("builder-bid-timeout", Some("2001"))
+        .run_with_zero_port();
 }
 
 #[test]
@@ -694,6 +778,36 @@ fn builder_fallback_flags() {
             assert!(config.chain.builder_fallback_disable_checks);
         },
     );
+    run_payload_builder_flag_test_with_config(
+        "builder",
+        "http://meow.cats",
+        None,
+        None,
+        |config| {
+            assert_eq!(config.chain.builder_fallback_ban_slots, 32);
+        },
+    );
+    run_payload_builder_flag_test_with_config(
+        "builder",
+        "http://meow.cats",
+        Some("builder-fallback-ban-slots"),
+        Some("64"),
+        |config| {
+            assert_eq!(config.chain.builder_fallback_ban_slots, 64);
+        },
+    );
+}
+
+#[test]
+#[should_panic]
+fn builder_fallback_ban_slots_below_slots_per_epoch_is_rejected() {
+    run_payload_builder_flag_test_with_config(
+        "builder",
+        "http://meow.cats",
+        Some("builder-fallback-ban-slots"),
+        Some("31"),
+        |_| {},
+    );
 }
 
 #[test]
@@ -730,12 +844,10 @@ fn builder_user_agent() {
             );
         },
     );
-    run_payload_builder_flag_test_with_config(
-        "builder",
-        "http://meow.cats",
-        Some("builder-user-agent"),
-        Some("anon"),
-        |config| {
+    CommandLineTest::new()
+        .flag("builder-user-agent", Some("anon"))
+        .run_with_zero_port()
+        .with_config(|config| {
             assert_eq!(
                 config
                     .execution_layer
@@ -746,8 +858,7 @@ fn builder_user_agent() {
                     .unwrap(),
                 "anon"
             );
-        },
-    );
+        });
 }
 
 #[test]
@@ -767,21 +878,18 @@ fn test_builder_disable_ssz_flag() {
             );
         },
     );
-    run_payload_builder_flag_test_with_config(
-        "builder",
-        "http://meow.cats",
-        Some("builder-disable-ssz"),
-        None,
-        |config| {
+    CommandLineTest::new()
+        .flag("builder-disable-ssz", None)
+        .run_with_zero_port()
+        .with_config(|config| {
             assert!(
                 config
                     .execution_layer
                     .as_ref()
                     .unwrap()
-                    .disable_builder_ssz_requests,
+                    .disable_builder_ssz_requests
             );
-        },
-    );
+        });
 }
 
 fn run_jwt_optional_flags_test(jwt_flag: &str, jwt_id_flag: &str, jwt_version_flag: &str) {
@@ -827,6 +935,15 @@ fn network_target_peers_flag() {
         .run_with_zero_port()
         .with_config(|config| {
             assert_eq!(config.network.target_peers, "55".parse::<usize>().unwrap());
+        });
+}
+#[test]
+fn network_unknown_root_min_peers_flag() {
+    CommandLineTest::new()
+        .flag("unknown-root-min-peers", Some("5"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(config.network.unknown_root_min_peers, 5);
         });
 }
 #[test]
@@ -2345,6 +2462,16 @@ fn slasher_backend_override_to_default() {
 }
 
 #[test]
+#[should_panic(expected = "invalid value")]
+fn slasher_backend_mdbx_is_rejected() {
+    CommandLineTest::new()
+        .flag("slasher", None)
+        .flag("slasher-max-db-size", Some("1"))
+        .flag("slasher-backend", Some("mdbx"))
+        .run_with_zero_port();
+}
+
+#[test]
 fn malloc_tuning_flag() {
     CommandLineTest::new()
         .flag("disable-malloc-tuning", None)
@@ -2391,6 +2518,45 @@ fn disable_proposer_re_orgs() {
         .run_with_zero_port()
         // When --disable-proposer-reorg is used, the field in ChainConfig should become true
         .with_config(|config| assert!(config.chain.disable_proposer_reorg));
+}
+
+#[test]
+fn attester_slashings_default() {
+    CommandLineTest::new()
+        .run_with_zero_port()
+        .with_config_and_spec::<MainnetEthSpec, _>(|config, spec| {
+            assert_eq!(config.chain.attester_slashings_disabled_epoch, None);
+            assert_eq!(spec.attester_slashings_disabled_epoch, Epoch::new(501248));
+        });
+}
+
+#[test]
+fn attester_slashings_disabled_epoch_flag() {
+    CommandLineTest::new()
+        .flag("attester-slashings-disabled-epoch", Some("1234"))
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.attester_slashings_disabled_epoch,
+                Some(Epoch::new(1234))
+            )
+        });
+}
+
+#[test]
+fn attester_slashings_disabled_epoch_flag_opt_out() {
+    CommandLineTest::new()
+        .flag(
+            "attester-slashings-disabled-epoch",
+            Some("18446744073709551615"),
+        )
+        .run_with_zero_port()
+        .with_config(|config| {
+            assert_eq!(
+                config.chain.attester_slashings_disabled_epoch,
+                Some(Epoch::max_value())
+            )
+        });
 }
 
 #[test]

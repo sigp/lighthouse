@@ -1,21 +1,31 @@
 use crate::AvailabilityProcessingStatus;
+use crate::custody_context::{CustodyContext, NodeCustodyType};
 use crate::data_column_verification::KzgVerifiedCustodyDataColumn;
 use crate::fetch_blobs::fetch_blobs_beacon_adapter::MockFetchBlobsBeaconAdapter;
 use crate::fetch_blobs::{
     FetchEngineBlobError, PartialHeaderOrBid, fetch_and_process_engine_blobs_inner,
 };
+use crate::observed_data_sidecars::ObservationKey;
 use crate::partial_data_column_assembler::PartialDataColumnAssembler;
-use crate::test_utils::{EphemeralHarnessType, get_kzg};
+use crate::pending_payload_cache::{Availability, PendingPayloadCache};
+use crate::test_utils::{
+    EphemeralHarnessType, NumBlobs, generate_data_column_indices_rand_order,
+    generate_rand_block_and_blobs, get_kzg,
+};
 use bls::Signature;
 use eth2::types::BlobsBundle;
 use execution_layer::json_structures::{BlobAndProof, BlobAndProofV1, BlobAndProofV2};
 use execution_layer::test_utils::generate_blobs;
 use maplit::hashset;
+use slot_clock::{SlotClock, TestingSlotClock};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use task_executor::test_utils::TestRuntime;
+use types::test_utils::test_unstructured;
 use types::{
-    BeaconBlock, BeaconBlockFulu, EmptyBlock, EthSpec, ForkName, Hash256, SignedBeaconBlock,
-    SignedBeaconBlockFulu, Spec,
+    BeaconBlock, BeaconBlockFulu, ChainSpec, ColumnIndex, DataColumnSidecar, EmptyBlock, EthSpec,
+    ForkName, Hash256, SignedBeaconBlock, SignedBeaconBlockFulu, SignedExecutionPayloadBid, Slot,
+    Spec,
 };
 
 type E = Spec;
@@ -23,7 +33,7 @@ type T = EphemeralHarnessType<E>;
 
 mod get_blobs_v2 {
     use super::*;
-    use types::{ColumnIndex, PartialDataColumnHeader};
+    use types::PartialDataColumnHeader;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_fetch_blobs_v2_no_blobs_in_block() {
@@ -124,7 +134,7 @@ mod get_blobs_v2 {
 
         // All blobs returned, but fork choice already imported the block
         mock_get_blobs_v2_response(&mut mock_adapter, Some(blobs_and_proofs));
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![block.canonical_root()]);
+        mock_block_data_imported(&mut mock_adapter, vec![block.canonical_root()]);
         // No blobs should be processed
         mock_adapter.expect_process_engine_blobs_fulu().times(0);
 
@@ -161,7 +171,7 @@ mod get_blobs_v2 {
         // All blobs returned
         mock_get_blobs_v2_response(&mut mock_adapter, Some(blobs_and_proofs));
         // block not yet imported into fork choice
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![]);
+        mock_block_data_imported(&mut mock_adapter, vec![]);
         // All data columns already seen on gossip
         mock_adapter
             .expect_data_column_known_for_observation_key()
@@ -201,7 +211,7 @@ mod get_blobs_v2 {
 
         // All blobs returned, fork choice doesn't contain block
         mock_get_blobs_v2_response(&mut mock_adapter, Some(blobs_and_proofs));
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![]);
+        mock_block_data_imported(&mut mock_adapter, vec![]);
         mock_adapter
             .expect_data_column_known_for_observation_key()
             .returning(|_| None);
@@ -248,6 +258,50 @@ mod get_blobs_v2 {
         );
     }
 
+    /// The Gloas (bid) path also flows through V2: the columns computed from the EL's blobs merge
+    /// into the pending payload cache, are published, and envelope availability is processed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_fetch_blobs_v2_gloas_success() {
+        let mut mock_adapter = mock_beacon_adapter(ForkName::Gloas);
+        let cache = supernode_pending_payload_cache(mock_adapter.spec());
+        let (publish_fn, publish_fn_args) = mock_publish_fn();
+        let (block_root, bid, blobs_and_proofs) = create_test_gloas_bid_and_blobs(2);
+        let slot = bid.slot();
+
+        mock_adapter
+            .expect_pending_payload_cache()
+            .return_const(cache.clone());
+        mock_get_blobs_v2_response(&mut mock_adapter, Some(blobs_and_proofs));
+        mock_block_data_imported(&mut mock_adapter, vec![]);
+        mock_gloas_columns_import(&mut mock_adapter, block_root, slot);
+
+        let custody_columns: [ColumnIndex; 3] = [0, 1, 2];
+        let processing_status = fetch_and_process_engine_blobs_inner(
+            mock_adapter,
+            block_root,
+            PartialHeaderOrBid::Bid(bid.clone()),
+            &custody_columns,
+            publish_fn,
+        )
+        .await
+        .expect("fetch blobs should succeed");
+
+        assert_eq!(
+            processing_status,
+            Some(AvailabilityProcessingStatus::MissingComponents(
+                slot, block_root
+            ))
+        );
+
+        assert_gloas_custody_columns_imported(
+            publish_fn_args,
+            &cache,
+            block_root,
+            slot,
+            &custody_columns,
+        );
+    }
+
     fn mock_get_blobs_v2_response(
         mock_adapter: &mut MockFetchBlobsBeaconAdapter<T>,
         blobs_and_proofs_opt: Option<Vec<BlobAndProof<E>>>,
@@ -267,19 +321,81 @@ mod get_blobs_v2 {
     }
 }
 
+/// `PartialHeaderOrBid::try_from_block` picks the commitments source by fork: the execution payload
+/// bid (Gloas), the partial data column header (Deneb..=Fulu), or `None` for blocks that carry
+/// neither.
+mod try_from_block {
+    use super::*;
+
+    fn random_block(fork_name: ForkName, num_blobs: NumBlobs) -> SignedBeaconBlock<E> {
+        let mut u = test_unstructured();
+        let (block, _blobs) = generate_rand_block_and_blobs::<E>(fork_name, num_blobs, &mut u)
+            .expect("generate block");
+        block
+    }
+
+    #[test]
+    fn gloas_block_resolves_to_bid() {
+        let block = random_block(ForkName::Gloas, NumBlobs::Number(2));
+        let bid = block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+            .expect("gloas block has a bid");
+
+        let header_or_bid = PartialHeaderOrBid::try_from_block(&block)
+            .expect("Gloas block carries a commitments source");
+
+        assert!(
+            matches!(header_or_bid, PartialHeaderOrBid::Bid(_)),
+            "Gloas block should resolve to the execution payload bid"
+        );
+        assert_eq!(header_or_bid.slot(), bid.slot());
+        assert_eq!(
+            header_or_bid.kzg_commitments().to_vec(),
+            bid.message.blob_kzg_commitments.to_vec()
+        );
+    }
+
+    #[test]
+    fn fulu_block_resolves_to_partial_header() {
+        let block = random_block(ForkName::Fulu, NumBlobs::Number(2));
+
+        let header_or_bid = PartialHeaderOrBid::try_from_block(&block)
+            .expect("Fulu block carries a commitments source");
+
+        assert!(
+            matches!(header_or_bid, PartialHeaderOrBid::PartialHeader(_)),
+            "Fulu block should resolve to the partial data column header"
+        );
+        assert_eq!(header_or_bid.slot(), block.slot());
+        assert_eq!(
+            header_or_bid.kzg_commitments().to_vec(),
+            block
+                .message()
+                .body()
+                .blob_kzg_commitments()
+                .expect("fulu block has commitments")
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn pre_deneb_block_resolves_to_none() {
+        // Base blocks carry neither a bid nor blob commitments.
+        let block = random_block(ForkName::Base, NumBlobs::None);
+        assert!(
+            PartialHeaderOrBid::try_from_block(&block).is_none(),
+            "pre-Deneb block has no commitments source"
+        );
+    }
+}
+
 mod get_blobs_v4 {
     use super::*;
-    use crate::custody_context::{CustodyContext, NodeCustodyType};
-    use crate::pending_payload_cache::PendingPayloadCache;
-    use crate::test_utils::{
-        NumBlobs, generate_data_column_indices_rand_order, generate_rand_block_and_blobs,
-    };
     use execution_layer::json_structures::{BlobCellsAndProofsV1, GetBlobsV4List, JsonCell};
     use kzg::KzgProof;
-    use slot_clock::{SlotClock, TestingSlotClock};
-    use std::time::Duration;
-    use types::test_utils::test_unstructured;
-    use types::{Cell, ColumnIndex, PartialDataColumnHeader, Slot};
+    use types::{Cell, PartialDataColumnHeader};
 
     const CUSTODY_COLUMNS: [ColumnIndex; 3] = [0, 1, 2];
 
@@ -326,7 +442,7 @@ mod get_blobs_v4 {
         mock_adapter
             .expect_get_blobs_v4()
             .return_once(move |_, _| Ok(response));
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![]);
+        mock_block_data_imported(&mut mock_adapter, vec![]);
         mock_adapter
             .expect_data_column_known_for_observation_key()
             .returning(|_| None);
@@ -379,7 +495,7 @@ mod get_blobs_v4 {
         mock_adapter
             .expect_get_blobs_v4()
             .return_once(move |_, _| Ok(response));
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![]);
+        mock_block_data_imported(&mut mock_adapter, vec![]);
         mock_adapter
             .expect_data_column_known_for_observation_key()
             .returning(|_| None);
@@ -481,7 +597,7 @@ mod get_blobs_v4 {
         mock_adapter
             .expect_get_blobs_v4()
             .return_once(move |_, _| Ok(response));
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![]);
+        mock_block_data_imported(&mut mock_adapter, vec![]);
         mock_adapter
             .expect_data_column_known_for_observation_key()
             .returning(|_| Some(hashset![0, 1, 2]));
@@ -507,67 +623,27 @@ mod get_blobs_v4 {
     /// The Gloas (bid) path also flows through V4: a complete response merges into the pending
     /// payload cache, publishes the completed columns, and processes envelope availability. This is
     /// the regression test for the previously-missing Gloas support in the V4 path.
+    ///
+    /// The block itself is already imported, as usual by the time the EL responds: only an
+    /// imported payload makes the response redundant.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_fetch_blobs_v4_gloas_success() {
         let mut mock_adapter = mock_beacon_adapter_v4(ForkName::Gloas);
-        let spec = mock_adapter.spec().clone();
+        let cache = supernode_pending_payload_cache(mock_adapter.spec());
         let (publish_fn, publish_fn_args) = mock_publish_fn();
+        let (block_root, bid, _blobs_and_proofs) = create_test_gloas_bid_and_blobs(2);
+        let slot = bid.slot();
 
-        // A Gloas block carries its blob commitments in the execution payload bid.
-        let mut u = test_unstructured();
-        let (block, _blobs) =
-            generate_rand_block_and_blobs::<E>(ForkName::Gloas, NumBlobs::Number(2), &mut u)
-                .expect("generate gloas block");
-        let block_root = block.canonical_root();
-        let bid = Arc::new(
-            block
-                .message()
-                .body()
-                .signed_execution_payload_bid()
-                .expect("gloas block has a bid")
-                .clone_as_signed_execution_payload_bid(),
-        );
-
-        // Real pending payload cache: the Gloas path inserts the bid and merges partial columns into
-        // it, so a mock would not exercise the actual merge/availability logic.
-        let slot_clock = TestingSlotClock::new(
-            Slot::new(0),
-            Duration::from_secs(0),
-            spec.get_slot_duration(),
-        );
-        let custody_context = Arc::new(CustodyContext::<T>::new(
-            NodeCustodyType::Supernode,
-            generate_data_column_indices_rand_order::<E>(),
-            slot_clock,
-            false,
-            spec.clone(),
-        ));
-        let cache = Arc::new(
-            PendingPayloadCache::<T>::new(get_kzg(&spec), custody_context, false, spec.clone())
-                .expect("create pending payload cache"),
-        );
         mock_adapter
             .expect_pending_payload_cache()
-            .return_const(cache);
+            .return_const(cache.clone());
 
         let response = make_v4_response(2, CUSTODY_COLUMNS.len(), |_, _| true);
         mock_adapter
             .expect_get_blobs_v4()
             .return_once(move |_, _| Ok(response));
-        mock_fork_choice_contains_block(&mut mock_adapter, vec![]);
-        mock_adapter
-            .expect_data_column_known_for_observation_key()
-            .returning(|_| None);
-        mock_adapter
-            .expect_cached_data_column_indexes()
-            .returning(|_, _| None);
-        mock_adapter
-            .expect_process_payload_envelope_availability()
-            .return_once(move |slot, _availability| {
-                Ok(AvailabilityProcessingStatus::MissingComponents(
-                    slot, block_root,
-                ))
-            });
+        mock_block_data_imported(&mut mock_adapter, vec![]);
+        mock_gloas_columns_import(&mut mock_adapter, block_root, slot);
 
         let processing_status = fetch_and_process_engine_blobs_inner(
             mock_adapter,
@@ -579,15 +655,50 @@ mod get_blobs_v4 {
         .await
         .expect("fetch blobs should succeed");
 
-        assert!(
-            processing_status.is_some(),
-            "the gloas path should return an availability status"
-        );
         assert_eq!(
-            extract_published_blobs(publish_fn_args).len(),
-            CUSTODY_COLUMNS.len(),
-            "all three custody columns should complete and be published"
+            processing_status,
+            Some(AvailabilityProcessingStatus::MissingComponents(
+                slot, block_root
+            ))
         );
+        assert_gloas_custody_columns_imported(
+            publish_fn_args,
+            &cache,
+            block_root,
+            slot,
+            &CUSTODY_COLUMNS,
+        );
+    }
+
+    /// Once the Gloas payload is imported, its columns are available and the EL response is
+    /// ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_fetch_blobs_v4_gloas_payload_already_received() {
+        let mut mock_adapter = mock_beacon_adapter_v4(ForkName::Gloas);
+        let (publish_fn, publish_fn_args) = mock_publish_fn();
+        let (block_root, bid, _blobs_and_proofs) = create_test_gloas_bid_and_blobs(2);
+
+        let response = make_v4_response(2, CUSTODY_COLUMNS.len(), |_, _| true);
+        mock_adapter
+            .expect_get_blobs_v4()
+            .return_once(move |_, _| Ok(response));
+        mock_block_data_imported(&mut mock_adapter, vec![block_root]);
+        mock_adapter
+            .expect_process_payload_envelope_availability()
+            .times(0);
+
+        let processing_status = fetch_and_process_engine_blobs_inner(
+            mock_adapter,
+            block_root,
+            PartialHeaderOrBid::Bid(bid),
+            &CUSTODY_COLUMNS,
+            publish_fn,
+        )
+        .await
+        .expect("fetch blobs should succeed");
+
+        assert_eq!(processing_status, None);
+        assert_eq!(publish_fn_args.lock().unwrap().len(), 0);
     }
 }
 
@@ -609,13 +720,82 @@ fn mock_process_engine_blobs_result(
         .return_once(move |_, _, _| result);
 }
 
-fn mock_fork_choice_contains_block(
+fn mock_block_data_imported(
     mock_adapter: &mut MockFetchBlobsBeaconAdapter<T>,
     block_roots: Vec<Hash256>,
 ) {
     mock_adapter
-        .expect_fork_choice_contains_block()
-        .returning(move |block_root| block_roots.contains(block_root));
+        .expect_is_block_data_imported()
+        .returning(move |block_root| block_roots.contains(&block_root));
+}
+
+/// Expectations for a Gloas fetch whose columns are all new: neither gossip nor the availability
+/// cache knows any of them, and the merged columns are handed to envelope availability processing.
+fn mock_gloas_columns_import(
+    mock_adapter: &mut MockFetchBlobsBeaconAdapter<T>,
+    block_root: Hash256,
+    slot: Slot,
+) {
+    // Gloas keys gossip observation by block root rather than by proposer.
+    let expected_key = ObservationKey::new_block_root_key(block_root, slot);
+    mock_adapter
+        .expect_data_column_known_for_observation_key()
+        .withf(move |key| *key == expected_key)
+        .times(1)
+        .returning(|_| None);
+    mock_adapter
+        .expect_cached_data_column_indexes()
+        .returning(|_, _| None);
+    // No envelope has been inserted, so the merge reports the block's components as missing.
+    mock_adapter
+        .expect_process_payload_envelope_availability()
+        .withf(move |availability_slot, availability| {
+            *availability_slot == slot
+                && matches!(
+                    availability,
+                    Availability::MissingComponents(root) if *root == block_root
+                )
+        })
+        .return_once(move |slot, _availability| {
+            Ok(AvailabilityProcessingStatus::MissingComponents(
+                slot, block_root,
+            ))
+        });
+}
+
+/// Assert that a Gloas fetch published each of `custody_columns` exactly once, as Gloas sidecars
+/// for `block_root` at `slot`, and merged them into the pending payload `cache`.
+fn assert_gloas_custody_columns_imported(
+    publish_fn_args: Arc<Mutex<Vec<Vec<KzgVerifiedCustodyDataColumn<E>>>>>,
+    cache: &PendingPayloadCache<T>,
+    block_root: Hash256,
+    slot: Slot,
+    custody_columns: &[ColumnIndex],
+) {
+    let published_columns = extract_published_blobs(publish_fn_args);
+    let mut published_indices = published_columns
+        .iter()
+        .map(|column| column.index())
+        .collect::<Vec<_>>();
+    published_indices.sort_unstable();
+    let mut expected_indices = custody_columns.to_vec();
+    expected_indices.sort_unstable();
+    assert_eq!(
+        published_indices, expected_indices,
+        "should publish exactly the custody columns, each once"
+    );
+    for column in &published_columns {
+        let sidecar = column.as_data_column();
+        assert!(matches!(sidecar, DataColumnSidecar::Gloas(_)));
+        assert_eq!(sidecar.slot(), slot);
+        assert_eq!(sidecar.block_root(), block_root);
+    }
+    assert!(
+        custody_columns
+            .iter()
+            .all(|index| cache.is_column_complete(&block_root, *index)),
+        "the custody columns should be merged into the pending payload cache"
+    );
 }
 
 fn create_test_block_and_blobs(
@@ -626,19 +806,60 @@ fn create_test_block_and_blobs(
         SignedBeaconBlock::from_block(BeaconBlock::empty(mock_adapter.spec()), Signature::empty());
     let fork = block.fork_name_unchecked();
     let (blobs_bundle, _tx) = generate_blobs::<E>(blob_count, fork).unwrap();
-    let BlobsBundle {
-        commitments,
-        proofs,
-        blobs,
-    } = blobs_bundle;
 
     *block
         .message_mut()
         .body_mut()
         .blob_kzg_commitments_mut()
-        .unwrap() = commitments;
+        .unwrap() = blobs_bundle.commitments.clone();
 
-    let blobs_and_proofs = if fork.fulu_enabled() {
+    (Arc::new(block), blobs_and_proofs(blobs_bundle, fork))
+}
+
+/// Generate a Gloas block whose execution payload bid commits to `blob_count` blobs. Returns the
+/// block root, the bid, and the blobs with their proofs as the EL returns them.
+fn create_test_gloas_bid_and_blobs(
+    blob_count: usize,
+) -> (
+    Hash256,
+    Arc<SignedExecutionPayloadBid<E>>,
+    Vec<BlobAndProof<E>>,
+) {
+    let mut u = test_unstructured();
+    let (block, _blobs) =
+        generate_rand_block_and_blobs::<E>(ForkName::Gloas, NumBlobs::Number(blob_count), &mut u)
+            .expect("generate gloas block");
+    let bid = Arc::new(
+        block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+            .expect("gloas block has a bid")
+            .clone(),
+    );
+
+    // The bid commits to the mock EL's test blobs, but they are not returned for Gloas, so
+    // generate them again.
+    let (blobs_bundle, _tx) = generate_blobs::<E>(blob_count, ForkName::Gloas).unwrap();
+    assert!(
+        bid.message
+            .blob_kzg_commitments
+            .iter()
+            .eq(blobs_bundle.commitments.iter()),
+        "the generated blobs should match the bid's commitments"
+    );
+
+    (
+        block.canonical_root(),
+        bid,
+        blobs_and_proofs(blobs_bundle, ForkName::Gloas),
+    )
+}
+
+/// The blobs and proofs of `blobs_bundle`, as the EL returns them at `fork`.
+fn blobs_and_proofs(blobs_bundle: BlobsBundle<E>, fork: ForkName) -> Vec<BlobAndProof<E>> {
+    let BlobsBundle { proofs, blobs, .. } = blobs_bundle;
+    if fork.fulu_enabled() {
         let proofs_len = proofs.len() / blobs.len();
         blobs
             .into_iter()
@@ -656,9 +877,28 @@ fn create_test_block_and_blobs(
             .zip(proofs)
             .map(|(blob, proof)| BlobAndProof::V1(BlobAndProofV1 { blob, proof }))
             .collect()
-    };
+    }
+}
 
-    (Arc::new(block), blobs_and_proofs)
+/// A real pending payload cache for a supernode. The Gloas path inserts the bid and merges partial
+/// columns into it, so a mock would not exercise the actual merge/availability logic.
+fn supernode_pending_payload_cache(spec: &Arc<ChainSpec>) -> Arc<PendingPayloadCache<T>> {
+    let slot_clock = TestingSlotClock::new(
+        Slot::new(0),
+        Duration::from_secs(0),
+        spec.get_slot_duration(),
+    );
+    let custody_context = Arc::new(CustodyContext::<T>::new(
+        NodeCustodyType::Supernode,
+        generate_data_column_indices_rand_order::<E>(),
+        slot_clock,
+        false,
+        spec.clone(),
+    ));
+    Arc::new(
+        PendingPayloadCache::<T>::new(get_kzg(spec), custody_context, false, spec.clone())
+            .expect("create pending payload cache"),
+    )
 }
 
 #[allow(clippy::type_complexity)]

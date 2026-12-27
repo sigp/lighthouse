@@ -1,10 +1,11 @@
 use beacon_chain::custody_context::NodeCustodyType;
+use beacon_chain::proposer_preferences_verification::gossip_verified_proposer_preferences::GossipVerifiedProposerPreferences;
 use beacon_chain::test_utils::RelativeSyncCommittee;
 use beacon_chain::{
     BeaconChain, ChainConfig, StateSkipConfig, WhenSlotSkipped,
     test_utils::{
         AttestationStrategy, BeaconChainHarness, BlockStrategy, EphemeralHarnessType,
-        fork_name_from_env, test_spec,
+        fork_name_from_env, pooled_payload_attestation_bits, ptc_seats, test_spec,
     },
 };
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, SecretKey, Signature, SignatureBytes};
@@ -25,7 +26,7 @@ use execution_layer::test_utils::{
     MockBuilder, Operation, mock_builder_extra_data, mock_el_extra_data,
 };
 use fixed_bytes::FixedBytesExtended;
-use fork_choice::PayloadStatus;
+use fork_choice::{ForkChoiceStore, PayloadStatus};
 use futures::FutureExt;
 use futures::stream::{Stream, StreamExt};
 use http_api::{
@@ -36,9 +37,10 @@ use lighthouse_network::{Enr, PeerId, types::SyncState};
 use network::NetworkReceivers;
 use network_utils::enr_ext::EnrExt;
 use operation_pool::attestation_storage::CheckpointKey;
-use proto_array::{ExecutionStatus, PayloadBlockHash, core::ProtoNode};
+use proto_array::{ExecutionStatus, ParentPayloadStatus, PayloadBlockHash, core::ProtoNode};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use sensitive_url::SensitiveUrl;
+use serde_utils::quoted_u64::Quoted;
 use slot_clock::SlotClock;
 use ssz::{BitList, Decode};
 use state_processing::GloasVerificationContext;
@@ -52,9 +54,8 @@ use tokio::time::Duration;
 use tree_hash::TreeHash;
 use types::ApplicationDomain;
 use types::{
-    Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBidGloas,
-    ExecutionPayloadBidHeze, Hash256, ProposerPreferences, RelativeEpoch, SelectionProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
+    Address, Builder, Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, Hash256,
+    ProposerPreferences, RelativeEpoch, SelectionProof, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, SingleAttestation, Slot,
     Spec,
     attestation::AttestationBase,
@@ -63,8 +64,7 @@ use types::{
 
 type E = Spec;
 
-const SLOT_DURATION_MS: u64 = 12_000;
-const SLOTS_PER_EPOCH: u64 = 32;
+const SLOTS_PER_EPOCH: u64 = Spec::SLOTS_PER_EPOCH as u64;
 const VALIDATOR_COUNT: usize = SLOTS_PER_EPOCH as usize;
 const CHAIN_LENGTH: u64 = SLOTS_PER_EPOCH * 5 - 1; // Make `next_block` an epoch transition
 const JUSTIFIED_EPOCH: u64 = 4;
@@ -110,6 +110,16 @@ struct ApiTesterConfig {
 struct BuilderStateTestFixture {
     state_id: CoreStateId,
     pending_id: BuilderId,
+}
+
+struct BuilderPendingWithdrawalsTestFixture {
+    state_id: CoreStateId,
+    withdrawals: Vec<types::BuilderPendingWithdrawal>,
+}
+
+struct BuilderPendingPaymentsTestFixture {
+    state_id: CoreStateId,
+    payments: Vec<types::BuilderPendingPayment>,
 }
 
 impl Default for ApiTesterConfig {
@@ -325,7 +335,7 @@ impl ApiTester {
 
         let client = BeaconNodeHttpClient::new(
             beacon_url,
-            Timeouts::set_all(Duration::from_millis(SLOT_DURATION_MS)),
+            Timeouts::set_all(harness.spec.get_slot_duration()),
         );
 
         Self {
@@ -349,10 +359,10 @@ impl ApiTester {
         }
     }
 
-    pub async fn new_from_genesis() -> Self {
+    pub async fn new_from_genesis(spec: ChainSpec) -> Self {
         let harness = Arc::new(
             BeaconChainHarness::builder(E::default())
-                .default_spec()
+                .spec(Arc::new(spec))
                 .deterministic_keypairs(VALIDATOR_COUNT)
                 .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
                 .fresh_ephemeral_store()
@@ -413,7 +423,7 @@ impl ApiTester {
                 listening_socket.port()
             ))
             .unwrap(),
-            Timeouts::set_all(Duration::from_millis(SLOT_DURATION_MS)),
+            Timeouts::set_all(harness.spec.get_slot_duration()),
         );
 
         Self {
@@ -982,6 +992,146 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_beacon_states_validator_balances_ssz(self) -> Self {
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id.state(&self.chain).ok();
+            let validators: Vec<Validator> = match state_opt.as_ref() {
+                Some((state, _, _)) => state.validators().to_vec(),
+                None => vec![],
+            };
+            let all_ssz_result = self
+                .client
+                .get_beacon_states_validator_balances_ssz(state_id.0, None)
+                .await
+                .unwrap();
+
+            if all_ssz_result.is_some() || state_opt.is_some() {
+                let ssz_bytes = all_ssz_result.expect("response should exist");
+                let result = Vec::<ValidatorBalanceData>::from_ssz_bytes(&ssz_bytes)
+                    .expect("should decode SSZ validator balances");
+
+                let (state, _, _) = state_opt.as_ref().expect("state should exist");
+                let expected: Vec<ValidatorBalanceData> = state
+                    .balances()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, balance)| ValidatorBalanceData {
+                        index: index as u64,
+                        balance: *balance,
+                    })
+                    .collect();
+
+                assert_eq!(result, expected, "{:?}", state_id);
+            }
+
+            for validator_indices in self.interesting_validator_indices() {
+                let validator_index_ids: Vec<ValidatorId> = validator_indices
+                    .iter()
+                    .cloned()
+                    .map(ValidatorId::Index)
+                    .collect();
+
+                let validator_pubkey_ids: Vec<ValidatorId> = validator_indices
+                    .iter()
+                    .cloned()
+                    .map(|i| {
+                        ValidatorId::PublicKey(
+                            validators
+                                .get(i as usize)
+                                .map_or(PublicKeyBytes::empty(), |val| val.pubkey),
+                        )
+                    })
+                    .collect();
+
+                let ssz_result = match self
+                    .client
+                    .get_beacon_states_validator_balances_ssz(
+                        state_id.0,
+                        Some(validator_index_ids.as_slice()),
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(e) => panic!("query failed incorrectly: {e:?}"),
+                };
+
+                if ssz_result.is_none() && state_opt.is_none() {
+                    continue;
+                }
+
+                let ssz_bytes = ssz_result.expect("response should exist");
+                let get_result_index_ids = Vec::<ValidatorBalanceData>::from_ssz_bytes(&ssz_bytes)
+                    .expect("should decode SSZ validator balances");
+
+                let get_ssz_bytes_pubkey = self
+                    .client
+                    .get_beacon_states_validator_balances_ssz(
+                        state_id.0,
+                        Some(validator_pubkey_ids.as_slice()),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("response should exist");
+                let get_result_pubkey_ids =
+                    Vec::<ValidatorBalanceData>::from_ssz_bytes(&get_ssz_bytes_pubkey)
+                        .expect("should decode SSZ validator balances");
+
+                let post_ssz_bytes_index = self
+                    .client
+                    .post_beacon_states_validator_balances_ssz(state_id.0, validator_index_ids)
+                    .await
+                    .unwrap()
+                    .expect("response should exist");
+                let post_result_index_ids =
+                    Vec::<ValidatorBalanceData>::from_ssz_bytes(&post_ssz_bytes_index)
+                        .expect("should decode SSZ validator balances");
+
+                let post_ssz_bytes_pubkey = self
+                    .client
+                    .post_beacon_states_validator_balances_ssz(state_id.0, validator_pubkey_ids)
+                    .await
+                    .unwrap()
+                    .expect("response should exist");
+                let post_result_pubkey_ids =
+                    Vec::<ValidatorBalanceData>::from_ssz_bytes(&post_ssz_bytes_pubkey)
+                        .expect("should decode SSZ validator balances");
+
+                let expected: Vec<ValidatorBalanceData> = {
+                    let (state, _, _) = state_opt.as_ref().expect("state should exist");
+                    // If validator_indices is empty, all balances are returned.
+                    if validator_indices.is_empty() {
+                        state
+                            .balances()
+                            .iter()
+                            .enumerate()
+                            .map(|(index, balance)| ValidatorBalanceData {
+                                index: index as u64,
+                                balance: *balance,
+                            })
+                            .collect()
+                    } else {
+                        let mut validators = Vec::with_capacity(validator_indices.len());
+                        for i in validator_indices {
+                            if i < state.balances().len() as u64 {
+                                validators.push(ValidatorBalanceData {
+                                    index: i,
+                                    balance: *state.balances().get(i as usize).unwrap(),
+                                });
+                            }
+                        }
+                        validators
+                    }
+                };
+
+                assert_eq!(get_result_index_ids, expected, "{:?}", state_id);
+                assert_eq!(get_result_pubkey_ids, expected, "{:?}", state_id);
+                assert_eq!(post_result_index_ids, expected, "{:?}", state_id);
+                assert_eq!(post_result_pubkey_ids, expected, "{:?}", state_id);
+            }
+        }
+        self
+    }
+
     pub async fn test_beacon_states_validator_identities(self) -> Self {
         for state_id in self.interesting_state_ids() {
             for validator_indices in self.interesting_validator_indices() {
@@ -1308,6 +1458,63 @@ impl ApiTester {
         }
     }
 
+    fn builder_pending_withdrawals_test_fixture(&self) -> BuilderPendingWithdrawalsTestFixture {
+        let mut state = self.chain.head_snapshot().beacon_state.clone();
+
+        let withdrawals = (0..3u64)
+            .map(|i| types::BuilderPendingWithdrawal {
+                fee_recipient: Address::repeat_byte(i as u8 + 1),
+                amount: self.chain.spec.min_deposit_amount * (i + 1),
+                builder_index: i,
+            })
+            .collect::<Vec<_>>();
+
+        let pending_withdrawals = state.builder_pending_withdrawals_mut().unwrap();
+        assert!(pending_withdrawals.is_empty());
+        for withdrawal in &withdrawals {
+            pending_withdrawals.push(withdrawal.clone()).unwrap();
+        }
+
+        let state_root = state.update_tree_hash_cache().unwrap();
+        self.chain.store.put_state(&state_root, &state).unwrap();
+
+        BuilderPendingWithdrawalsTestFixture {
+            state_id: CoreStateId::Root(state_root),
+            withdrawals,
+        }
+    }
+
+    fn builder_pending_payments_test_fixture(&self) -> BuilderPendingPaymentsTestFixture {
+        let mut state = self.chain.head_snapshot().beacon_state.clone();
+
+        // Give every slot of the fixed-length vector a distinct, non-default payment.
+        let payments = (0..E::builder_pending_payments_limit() as u64)
+            .map(|i| types::BuilderPendingPayment {
+                weight: self.chain.spec.min_deposit_amount * (i + 1),
+                withdrawal: types::BuilderPendingWithdrawal {
+                    fee_recipient: Address::repeat_byte(i as u8 + 1),
+                    amount: self.chain.spec.min_deposit_amount * (i + 2),
+                    builder_index: i,
+                },
+                proposer_index: i + 10,
+            })
+            .collect::<Vec<_>>();
+
+        let pending_payments = state.builder_pending_payments_mut().unwrap();
+        assert_eq!(pending_payments.len(), payments.len());
+        for (index, payment) in payments.iter().enumerate() {
+            *pending_payments.get_mut(index).unwrap() = payment.clone();
+        }
+
+        let state_root = state.update_tree_hash_cache().unwrap();
+        self.chain.store.put_state(&state_root, &state).unwrap();
+
+        BuilderPendingPaymentsTestFixture {
+            state_id: CoreStateId::Root(state_root),
+            payments,
+        }
+    }
+
     pub async fn test_beacon_state_builders_filters(self) -> Self {
         let fixture = self.builder_state_test_fixture();
         let all_builders = self
@@ -1406,6 +1613,38 @@ impl ApiTester {
             .await
             .unwrap_err();
         assert_eq!(error.status(), Some(StatusCode::BAD_REQUEST));
+        self
+    }
+
+    pub async fn test_beacon_states_builder_pending_pre_gloas(self) -> Self {
+        let error = self
+            .client
+            .get_beacon_states_builder_pending_withdrawals(CoreStateId::Head)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::BAD_REQUEST));
+
+        let error = self
+            .client
+            .get_beacon_states_builder_pending_withdrawals_ssz(CoreStateId::Head)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::BAD_REQUEST));
+
+        let error = self
+            .client
+            .get_beacon_states_builder_pending_payments(CoreStateId::Head)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::BAD_REQUEST));
+
+        let error = self
+            .client
+            .get_beacon_states_builder_pending_payments_ssz(CoreStateId::Head)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::BAD_REQUEST));
+
         self
     }
 
@@ -1802,6 +2041,319 @@ impl ApiTester {
             let decoded = Vec::<u64>::from_ssz_bytes(&ssz_bytes)
                 .expect("should decode SSZ proposer lookahead");
             assert_eq!(decoded, expected.to_vec());
+        }
+
+        self
+    }
+
+    pub async fn test_beacon_states_builder_pending_withdrawals(self) -> Self {
+        let fixture = self.builder_pending_withdrawals_test_fixture();
+
+        let response = self
+            .client
+            .get_beacon_states_builder_pending_withdrawals(fixture.state_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response.data(), &fixture.withdrawals);
+        assert_eq!(response.metadata().execution_optimistic, Some(false));
+        assert_eq!(response.metadata().finalized, Some(false));
+
+        // Check that the version header is returned in the response
+        assert_eq!(response.version(), Some(ForkName::Gloas));
+
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id
+                .state(&self.chain)
+                .ok()
+                .map(|(state, _execution_optimistic, _finalized)| state);
+
+            let result = match self
+                .client
+                .get_beacon_states_builder_pending_withdrawals(state_id.0)
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => panic!("query failed incorrectly: {e:?}"),
+            };
+
+            if result.is_none() && state_opt.is_none() {
+                continue;
+            }
+
+            let state = state_opt.as_ref().expect("result should be none");
+            let expected = state.builder_pending_withdrawals().unwrap();
+
+            let response = result.unwrap();
+            assert_eq!(response.data(), &expected.to_vec(), "{:?}", state_id);
+
+            let fork_name = state.fork_name(&self.chain.spec).unwrap();
+            assert_eq!(response.version(), Some(fork_name));
+        }
+
+        self
+    }
+
+    pub async fn test_beacon_states_ptc(self) -> Self {
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id
+                .state(&self.chain)
+                .ok()
+                .map(|(state, _execution_optimistic, _finalized)| state);
+
+            let result = self
+                .client
+                .get_beacon_states_ptc::<E>(state_id.0, None)
+                .await
+                .unwrap()
+                .map(|res| res.data);
+
+            if result.is_none() && state_opt.is_none() {
+                continue;
+            }
+
+            let state = state_opt.as_ref().expect("result should be none");
+
+            // Without a `slot` query the committee for the state's own slot is returned.
+            let expected_ptc = state.get_ptc(state.slot(), &self.chain.spec).unwrap();
+            let result = result.unwrap();
+            assert_eq!(result.slot, state.slot(), "{}", state_id);
+            assert_eq!(
+                result
+                    .validators
+                    .iter()
+                    .map(|&i| i as usize)
+                    .collect::<Vec<_>>(),
+                expected_ptc.0.to_vec(),
+                "{}",
+                state_id
+            );
+
+            // A slot in the next epoch is within the state's PTC window.
+            let next_epoch_slot = state.slot() + E::slots_per_epoch();
+            let result = self
+                .client
+                .get_beacon_states_ptc::<E>(state_id.0, Some(next_epoch_slot))
+                .await
+                .unwrap()
+                .unwrap()
+                .data;
+            let expected_ptc = state.get_ptc(next_epoch_slot, &self.chain.spec).unwrap();
+            assert_eq!(result.slot, next_epoch_slot, "{}", state_id);
+            assert_eq!(
+                result
+                    .validators
+                    .iter()
+                    .map(|&i| i as usize)
+                    .collect::<Vec<_>>(),
+                expected_ptc.0.to_vec(),
+                "{}",
+                state_id
+            );
+        }
+
+        self
+    }
+
+    pub async fn test_beacon_states_builder_pending_withdrawals_ssz(self) -> Self {
+        let fixture = self.builder_pending_withdrawals_test_fixture();
+
+        let ssz_bytes = self
+            .client
+            .get_beacon_states_builder_pending_withdrawals_ssz(fixture.state_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let decoded = Vec::<types::BuilderPendingWithdrawal>::from_ssz_bytes(&ssz_bytes)
+            .expect("should decode SSZ builder pending withdrawals");
+        assert_eq!(decoded, fixture.withdrawals);
+
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id
+                .state(&self.chain)
+                .ok()
+                .map(|(state, _execution_optimistic, _finalized)| state);
+
+            let ssz_response = match self
+                .client
+                .get_beacon_states_builder_pending_withdrawals_ssz(state_id.0)
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => panic!("query failed incorrectly: {e:?}"),
+            };
+
+            if ssz_response.is_none() && state_opt.is_none() {
+                continue;
+            }
+
+            let state = state_opt.as_ref().expect("state should exist");
+            let expected = state.builder_pending_withdrawals().unwrap();
+
+            let response = ssz_response.expect("response should exist");
+            let decoded = Vec::<types::BuilderPendingWithdrawal>::from_ssz_bytes(&response)
+                .expect("should decode SSZ builder pending withdrawals");
+            assert_eq!(decoded, expected.to_vec(), "{:?}", state_id);
+        }
+
+        self
+    }
+
+    pub async fn test_beacon_states_builder_pending_payments(self) -> Self {
+        let fixture = self.builder_pending_payments_test_fixture();
+
+        let response = self
+            .client
+            .get_beacon_states_builder_pending_payments(fixture.state_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response.data(), &fixture.payments);
+        assert_eq!(response.metadata().execution_optimistic, Some(false));
+        assert_eq!(response.metadata().finalized, Some(false));
+
+        // Check that the version header is returned in the response
+        assert_eq!(response.version(), Some(ForkName::Gloas));
+
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id
+                .state(&self.chain)
+                .ok()
+                .map(|(state, _execution_optimistic, _finalized)| state);
+
+            let result = match self
+                .client
+                .get_beacon_states_builder_pending_payments(state_id.0)
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => panic!("query failed incorrectly: {e:?}"),
+            };
+
+            if result.is_none() && state_opt.is_none() {
+                continue;
+            }
+
+            let state = state_opt.as_ref().expect("result should be none");
+            let expected = state.builder_pending_payments().unwrap();
+
+            let response = result.unwrap();
+            assert_eq!(response.data(), &expected.to_vec(), "{:?}", state_id);
+
+            let fork_name = state.fork_name(&self.chain.spec).unwrap();
+            assert_eq!(response.version(), Some(fork_name));
+        }
+
+        self
+    }
+
+    pub async fn test_beacon_states_builder_pending_payments_ssz(self) -> Self {
+        let fixture = self.builder_pending_payments_test_fixture();
+
+        let ssz_bytes = self
+            .client
+            .get_beacon_states_builder_pending_payments_ssz(fixture.state_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let decoded = Vec::<types::BuilderPendingPayment>::from_ssz_bytes(&ssz_bytes)
+            .expect("should decode SSZ builder pending payments");
+        assert_eq!(decoded, fixture.payments);
+
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id
+                .state(&self.chain)
+                .ok()
+                .map(|(state, _execution_optimistic, _finalized)| state);
+
+            let ssz_response = match self
+                .client
+                .get_beacon_states_builder_pending_payments_ssz(state_id.0)
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => panic!("query failed incorrectly: {e:?}"),
+            };
+
+            if ssz_response.is_none() && state_opt.is_none() {
+                continue;
+            }
+
+            let state = state_opt.as_ref().expect("state should exist");
+            let expected = state.builder_pending_payments().unwrap();
+
+            let response = ssz_response.expect("response should exist");
+            let decoded = Vec::<types::BuilderPendingPayment>::from_ssz_bytes(&response)
+                .expect("should decode SSZ builder pending payments");
+            assert_eq!(decoded, expected.to_vec(), "{:?}", state_id);
+        }
+
+        self
+    }
+
+    pub async fn test_beacon_states_ptc_ssz(self) -> Self {
+        for state_id in self.interesting_state_ids() {
+            let state_opt = state_id
+                .state(&self.chain)
+                .ok()
+                .map(|(state, _execution_optimistic, _finalized)| state);
+
+            let result = match self
+                .client
+                .get_beacon_states_ptc_ssz(state_id.0, None)
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => panic!("query failed incorrectly: {e:?}"),
+            };
+
+            if result.is_none() && state_opt.is_none() {
+                continue;
+            }
+
+            let state = state_opt.as_ref().expect("result should be none");
+
+            // Without a `slot` query the committee for the state's own slot is returned.
+            let expected_ptc = state.get_ptc(state.slot(), &self.chain.spec).unwrap();
+            let decoded =
+                PtcData::<E>::from_ssz_bytes(&result.unwrap()).expect("should decode SSZ PTC");
+            assert_eq!(decoded.slot, state.slot(), "{}", state_id);
+            assert_eq!(
+                decoded
+                    .validators
+                    .iter()
+                    .map(|&i| i as usize)
+                    .collect::<Vec<_>>(),
+                expected_ptc.0.to_vec(),
+                "{}",
+                state_id
+            );
+
+            // A slot in the next epoch is within the state's PTC window.
+            let next_epoch_slot = state.slot() + E::slots_per_epoch();
+            let ssz_bytes = self
+                .client
+                .get_beacon_states_ptc_ssz(state_id.0, Some(next_epoch_slot))
+                .await
+                .unwrap()
+                .expect("response should exist");
+            let decoded = PtcData::<E>::from_ssz_bytes(&ssz_bytes).expect("should decode SSZ PTC");
+            let expected_ptc = state.get_ptc(next_epoch_slot, &self.chain.spec).unwrap();
+            assert_eq!(decoded.slot, next_epoch_slot, "{}", state_id);
+            assert_eq!(
+                decoded
+                    .validators
+                    .iter()
+                    .map(|&i| i as usize)
+                    .collect::<Vec<_>>(),
+                expected_ptc.0.to_vec(),
+                "{}",
+                state_id
+            );
         }
 
         self
@@ -2769,14 +3321,37 @@ impl ApiTester {
             .sync_committee_period(&self.chain.spec)
             .unwrap();
 
-        match self
+        let response = match self
             .client
             .get_beacon_light_client_updates_ssz::<E>(current_sync_committee_period, 1)
             .await
         {
-            Ok(result) => result,
+            Ok(result) => result.expect("light client update should exist"),
             Err(e) => panic!("query failed incorrectly: {e:?}"),
         };
+
+        let expected = self
+            .chain
+            .store
+            .get_light_client_updates(current_sync_committee_period, 1)
+            .unwrap();
+        assert_eq!(1, expected.len());
+        let expected_update = &expected[0];
+
+        // A single chunk: `response_chunk_len (u64 LE) ++ context ++ payload`, nothing trailing.
+        let (response_chunk_len, response_chunk) = response.split_at(8);
+        let response_chunk_len = u64::from_le_bytes(response_chunk_len.try_into().unwrap());
+        assert_eq!(response_chunk_len, response_chunk.len() as u64);
+
+        let (context, payload) = response_chunk.split_at(4);
+        let epoch = expected_update
+            .attested_header_slot()
+            .epoch(E::slots_per_epoch());
+        assert_eq!(context, self.chain.compute_fork_digest(epoch));
+
+        let fork_name = self.chain.spec.fork_name_at_epoch(epoch);
+        let update = LightClientUpdate::<E>::from_ssz_bytes(payload, &fork_name).unwrap();
+        assert_eq!(&update, expected_update);
 
         self
     }
@@ -3257,7 +3832,137 @@ impl ApiTester {
         let message = self.make_valid_payload_attestation_message(0);
         let fork_name = self.chain.spec.fork_name_at_slot::<E>(message.data.slot);
 
-        let pool_count_before = self.chain.op_pool.num_payload_attestation_messages();
+        let bits_before = pooled_payload_attestation_bits(&self.chain, &message.data);
+        let expected_bits = ptc_seats(&self.chain, message.data.slot, message.validator_index);
+
+        self.client
+            .post_beacon_pool_payload_attestations(std::slice::from_ref(&message), fork_name)
+            .await
+            .unwrap();
+
+        assert!(
+            self.network_rx.network_recv.recv().await.is_some(),
+            "valid payload attestation should be sent to network"
+        );
+
+        assert_eq!(
+            pooled_payload_attestation_bits(&self.chain, &message.data),
+            bits_before + expected_bits,
+            "payload attestation should be added to op pool"
+        );
+
+        self
+    }
+
+    pub async fn test_post_beacon_pool_payload_attestations_valid_ssz(mut self) -> Self {
+        let message = self.make_valid_payload_attestation_message(1);
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(message.data.slot);
+
+        let bits_before = pooled_payload_attestation_bits(&self.chain, &message.data);
+        let expected_bits = ptc_seats(&self.chain, message.data.slot, message.validator_index);
+
+        self.client
+            .post_beacon_pool_payload_attestations_ssz(std::slice::from_ref(&message), fork_name)
+            .await
+            .unwrap();
+
+        assert!(
+            self.network_rx.network_recv.recv().await.is_some(),
+            "valid payload attestation (SSZ) should be sent to network"
+        );
+
+        assert_eq!(
+            pooled_payload_attestation_bits(&self.chain, &message.data),
+            bits_before + expected_bits,
+            "payload attestation should be added to op pool"
+        );
+
+        self
+    }
+
+    pub async fn test_get_beacon_pool_payload_attestations(mut self) -> Self {
+        let pool_count_before = self.chain.op_pool.num_payload_attestations();
+
+        let first = self.make_valid_payload_attestation_message(0);
+        let first_slot = first.data.slot;
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(first_slot);
+
+        self.client
+            .post_beacon_pool_payload_attestations(std::slice::from_ref(&first), fork_name)
+            .await
+            .unwrap();
+
+        assert!(
+            self.network_rx.network_recv.recv().await.is_some(),
+            "valid payload attestation should be sent to network"
+        );
+
+        self.harness.extend_slots(1).await;
+
+        let first_only = self
+            .client
+            .get_beacon_pool_payload_attestations::<E>(Some(first_slot))
+            .await
+            .unwrap();
+
+        assert_eq!(first_only.version(), Some(ForkName::Gloas));
+        assert_eq!(first_only.data().len(), 1);
+        assert_eq!(first_only.data()[0].data, first.data);
+
+        let second = self.make_valid_payload_attestation_message(0);
+        let second_slot = second.data.slot;
+        assert!(second_slot > first_slot);
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(second_slot);
+
+        self.client
+            .post_beacon_pool_payload_attestations(std::slice::from_ref(&second), fork_name)
+            .await
+            .unwrap();
+
+        assert!(
+            self.network_rx.network_recv.recv().await.is_some(),
+            "valid payload attestation should be sent to network"
+        );
+
+        // An omitted slot returns every slot held, not just the current one.
+        let all = self
+            .client
+            .get_beacon_pool_payload_attestations::<E>(None)
+            .await
+            .unwrap();
+
+        assert_eq!(all.version(), Some(ForkName::Gloas));
+        assert_eq!(all.data().len(), pool_count_before + 2);
+        assert!(all.data().iter().any(|a| a.data == first.data));
+        assert!(all.data().iter().any(|a| a.data == second.data));
+
+        // An explicit slot excludes the others.
+        let second_only = self
+            .client
+            .get_beacon_pool_payload_attestations::<E>(Some(second_slot))
+            .await
+            .unwrap();
+
+        assert_eq!(second_only.data().len(), 1);
+        assert_eq!(second_only.data()[0].data, second.data);
+
+        // A slot with nothing in the pool is an empty list, not an error.
+        let empty = self
+            .client
+            .get_beacon_pool_payload_attestations::<E>(Some(first_slot - 1))
+            .await
+            .unwrap();
+
+        assert_eq!(empty.version(), Some(ForkName::Gloas));
+        assert!(empty.data().is_empty());
+
+        self
+    }
+
+    pub async fn test_get_beacon_pool_payload_attestations_ssz(mut self) -> Self {
+        let message = self.make_valid_payload_attestation_message(0);
+        let slot = message.data.slot;
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
 
         self.client
             .post_beacon_pool_payload_attestations(&[message], fork_name)
@@ -3269,36 +3974,23 @@ impl ApiTester {
             "valid payload attestation should be sent to network"
         );
 
-        assert_eq!(
-            self.chain.op_pool.num_payload_attestation_messages(),
-            pool_count_before + 1,
-            "payload attestation should be added to op pool"
-        );
-
-        self
-    }
-
-    pub async fn test_post_beacon_pool_payload_attestations_valid_ssz(mut self) -> Self {
-        let message = self.make_valid_payload_attestation_message(1);
-        let fork_name = self.chain.spec.fork_name_at_slot::<E>(message.data.slot);
-
-        let pool_count_before = self.chain.op_pool.num_payload_attestation_messages();
-
-        self.client
-            .post_beacon_pool_payload_attestations_ssz(&[message], fork_name)
+        let json = self
+            .client
+            .get_beacon_pool_payload_attestations::<E>(Some(slot))
             .await
             .unwrap();
 
-        assert!(
-            self.network_rx.network_recv.recv().await.is_some(),
-            "valid payload attestation (SSZ) should be sent to network"
-        );
+        let bytes = self
+            .client
+            .get_beacon_pool_payload_attestations_ssz(Some(slot))
+            .await
+            .unwrap()
+            .expect("SSZ response should be present");
 
-        assert_eq!(
-            self.chain.op_pool.num_payload_attestation_messages(),
-            pool_count_before + 1,
-            "payload attestation should be added to op pool"
-        );
+        let ssz = Vec::<PayloadAttestation<E>>::from_ssz_bytes(&bytes).unwrap();
+
+        assert!(!ssz.is_empty());
+        assert_eq!(&ssz, json.data());
 
         self
     }
@@ -3306,6 +3998,17 @@ impl ApiTester {
     fn make_valid_signed_proposer_preferences(
         &self,
         slot_offset: usize,
+    ) -> SignedProposerPreferences {
+        self.make_valid_signed_proposer_preferences_with_fee_recipient(
+            slot_offset,
+            Address::repeat_byte(0xaa),
+        )
+    }
+
+    fn make_valid_signed_proposer_preferences_with_fee_recipient(
+        &self,
+        slot_offset: usize,
+        fee_recipient: Address,
     ) -> SignedProposerPreferences {
         let head = self.chain.head_snapshot();
         let head_slot = head.beacon_block.slot();
@@ -3340,7 +4043,7 @@ impl ApiTester {
             dependent_root,
             proposal_slot,
             validator_index: validator_index as u64,
-            fee_recipient: Address::repeat_byte(0xaa),
+            fee_recipient,
             target_gas_limit: 30_000_000,
         };
 
@@ -3467,50 +4170,187 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_post_validator_proposer_preferences_registers_proposer(mut self) -> Self {
+        let el = self.chain.execution_layer.clone().unwrap();
+
+        let mut proposers = vec![];
+        for slot_offset in 0..E::slots_per_epoch() as usize {
+            let fee_recipient = Address::repeat_byte(0xb0 + proposers.len() as u8);
+            let signed = self.make_valid_signed_proposer_preferences_with_fee_recipient(
+                slot_offset,
+                fee_recipient,
+            );
+            if proposers.iter().all(|p: &SignedProposerPreferences| {
+                p.message.validator_index != signed.message.validator_index
+            }) {
+                proposers.push(signed);
+            }
+            if proposers.len() == 3 {
+                break;
+            }
+        }
+        let [posted, gossiped, kept] = <[_; 3]>::try_from(proposers).unwrap();
+
+        // Seen on gossip first: gossip alone does not register the proposer.
+        self.chain
+            .verify_proposer_preferences_for_gossip(Arc::new(gossiped.clone()))
+            .unwrap();
+        assert!(
+            !el.has_proposer_preparation_data(gossiped.message.validator_index)
+                .await
+        );
+
+        // Already registered by the VC: the existing fee recipient is kept.
+        let registered_fee_recipient = Address::repeat_byte(0xc0);
+        el.update_proposer_preparation(
+            kept.message.proposal_slot.epoch(E::slots_per_epoch()),
+            [(
+                &ProposerPreparationData {
+                    validator_index: kept.message.validator_index,
+                    fee_recipient: registered_fee_recipient,
+                },
+                &None,
+            )],
+        )
+        .await;
+
+        let fork_name = self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(posted.message.proposal_slot);
+        self.client
+            .post_validator_proposer_preferences(
+                &[kept.clone(), gossiped.clone(), posted.clone()],
+                fork_name,
+            )
+            .await
+            .unwrap();
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if el
+                .has_proposer_preparation_data(posted.message.validator_index)
+                .await
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registered,
+            "posted preferences should register the proposer"
+        );
+
+        for signed in [&posted, &gossiped] {
+            assert_eq!(
+                el.get_suggested_fee_recipient(signed.message.validator_index)
+                    .await,
+                signed.message.fee_recipient
+            );
+        }
+        assert_eq!(
+            el.get_suggested_fee_recipient(kept.message.validator_index)
+                .await,
+            registered_fee_recipient
+        );
+
+        while self.network_rx.network_recv.try_recv().is_ok() {}
+
+        self
+    }
+
+    pub async fn test_get_beacon_proposer_preferences(mut self) -> Self {
+        let signed = self.make_valid_signed_proposer_preferences(6);
+        let fork_name = self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(signed.message.proposal_slot);
+
+        self.client
+            .post_validator_proposer_preferences(std::slice::from_ref(&signed), fork_name)
+            .await
+            .unwrap();
+
+        assert!(
+            self.network_rx.network_recv.recv().await.is_some(),
+            "valid proposer preferences should be sent to network"
+        );
+
+        let response = self
+            .client
+            .get_beacon_proposer_preferences(
+                Some(signed.message.proposal_slot),
+                Some(signed.message.dependent_root),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.data(), &vec![signed]);
+
+        assert_eq!(response.version(), Some(ForkName::Gloas));
+
+        self
+    }
+
+    pub async fn test_get_beacon_proposer_preferences_ssz(mut self) -> Self {
+        let signed = self.make_valid_signed_proposer_preferences(7);
+        let fork_name = self
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(signed.message.proposal_slot);
+
+        self.client
+            .post_validator_proposer_preferences(std::slice::from_ref(&signed), fork_name)
+            .await
+            .unwrap();
+
+        assert!(
+            self.network_rx.network_recv.recv().await.is_some(),
+            "valid proposer preferences should be sent to network"
+        );
+
+        let ssz_bytes = self
+            .client
+            .get_beacon_proposer_preferences_ssz(
+                Some(signed.message.proposal_slot),
+                Some(signed.message.dependent_root),
+            )
+            .await
+            .unwrap()
+            .expect("SSZ response should be present");
+
+        let decoded = Vec::<SignedProposerPreferences>::from_ssz_bytes(&ssz_bytes)
+            .expect("should decode SSZ proposer preferences");
+        assert_eq!(decoded, vec![signed]);
+
+        self
+    }
+
     /// Build a `SignedExecutionPayloadBid`
     fn make_signed_execution_payload_bid(&self) -> (SignedExecutionPayloadBid<E>, ForkName) {
         let head = self.chain.canonical_head.cached_head();
         let slot = self.chain.slot().unwrap();
         let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
 
-        let signature = bls::Signature::empty();
-        let signed = if fork_name.heze_enabled() {
-            SignedExecutionPayloadBid::Heze(SignedExecutionPayloadBidHeze {
-                message: ExecutionPayloadBidHeze {
-                    parent_block_hash: ExecutionBlockHash::zero(),
-                    parent_block_root: head.head_block_root(),
-                    block_hash: ExecutionBlockHash::zero(),
-                    prev_randao: Hash256::zero(),
-                    fee_recipient: Address::zero(),
-                    gas_limit: 30_000_000,
-                    builder_index: 0,
-                    slot,
-                    value: 100,
-                    execution_payment: 0,
-                    blob_kzg_commitments: Default::default(),
-                    execution_requests_root: Hash256::zero(),
-                    inclusion_list_bits: Default::default(),
-                },
-                signature,
-            })
-        } else {
-            SignedExecutionPayloadBid::Gloas(SignedExecutionPayloadBidGloas {
-                message: ExecutionPayloadBidGloas {
-                    parent_block_hash: ExecutionBlockHash::zero(),
-                    parent_block_root: head.head_block_root(),
-                    block_hash: ExecutionBlockHash::zero(),
-                    prev_randao: Hash256::zero(),
-                    fee_recipient: Address::zero(),
-                    gas_limit: 30_000_000,
-                    builder_index: 0,
-                    slot,
-                    value: 100,
-                    execution_payment: 0,
-                    blob_kzg_commitments: Default::default(),
-                    execution_requests_root: Hash256::zero(),
-                },
-                signature,
-            })
+        let bid = ExecutionPayloadBid {
+            parent_block_hash: ExecutionBlockHash::zero(),
+            parent_block_root: head.head_block_root(),
+            block_hash: ExecutionBlockHash::zero(),
+            prev_randao: Hash256::zero(),
+            fee_recipient: Address::zero(),
+            gas_limit: 30_000_000,
+            builder_index: 0,
+            slot,
+            value: 100,
+            execution_payment: 0,
+            blob_kzg_commitments: Default::default(),
+            execution_requests_root: Hash256::zero(),
+        };
+
+        let signed = SignedExecutionPayloadBid {
+            message: bid,
+            signature: bls::Signature::empty(),
         };
 
         (signed, fork_name)
@@ -3564,7 +4404,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_config_spec(self) -> Self {
-        let result = if self.chain.spec.is_heze_scheduled() {
+        let result = if self.chain.spec.is_izar_scheduled() {
+            self.client
+                .get_config_spec::<ConfigAndPresetIzar>()
+                .await
+                .map(|res| ConfigAndPreset::Izar(res.data))
+        } else if self.chain.spec.is_heze_scheduled() {
             self.client
                 .get_config_spec::<ConfigAndPresetHeze>()
                 .await
@@ -3616,6 +4461,42 @@ impl ApiTester {
 
         let expected = VersionData {
             version: lighthouse_version::version_with_platform(),
+        };
+
+        assert_eq!(result, expected);
+
+        self
+    }
+
+    pub async fn test_get_node_version_v2(self) -> Self {
+        let result = self.client.get_node_version_v2().await.unwrap().data;
+
+        let beacon_node = eth2::types::version_with_commit();
+        let execution_client = self
+            .chain
+            .execution_layer
+            .as_ref()
+            .unwrap()
+            .get_engine_version(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let expected = VersionDataV2 {
+            beacon_node: JsonClientVersion {
+                code: beacon_node.code,
+                name: beacon_node.name,
+                version: beacon_node.version,
+                commit: beacon_node.commit,
+            },
+            execution_client: Some(JsonClientVersion {
+                code: execution_client.code.to_string(),
+                name: execution_client.name,
+                version: execution_client.version,
+                commit: format!("0x{}", execution_client.commit),
+            }),
         };
 
         assert_eq!(result, expected);
@@ -3873,8 +4754,8 @@ impl ApiTester {
         self
     }
 
-    pub async fn test_get_debug_fork_choice(self) -> Self {
-        let result = self.client.get_debug_fork_choice().await.unwrap();
+    pub async fn test_get_debug_fork_choice_v1(self) -> Self {
+        let result = self.client.get_debug_fork_choice_v1().await.unwrap();
 
         let beacon_fork_choice = self.chain.canonical_head.fork_choice_read_lock();
 
@@ -3947,6 +4828,167 @@ impl ApiTester {
             .collect();
 
         assert_eq!(result.fork_choice_nodes, expected_fork_choice_nodes);
+
+        // need to drop beacon_fork_choice here, else borrow checker will complain
+        // that self cannot be moved out since beacon_fork_choice borrowed self.chain
+        // and might still live after self is moved out
+        drop(beacon_fork_choice);
+        self
+    }
+
+    pub async fn test_get_debug_fork_choice_v2(self) -> Self {
+        let result = self.client.get_debug_fork_choice().await.unwrap().data;
+
+        // Read before taking the fork choice lock, so the two locks are never held together.
+        let cached_head = self.chain.canonical_head.cached_head();
+        let beacon_fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+        let proto_array_fork_choice = beacon_fork_choice.proto_array();
+        let proto_array = proto_array_fork_choice.core_proto_array();
+
+        assert_eq!(
+            result.justified_checkpoint,
+            beacon_fork_choice.justified_checkpoint()
+        );
+        assert_eq!(
+            result.finalized_checkpoint,
+            beacon_fork_choice.finalized_checkpoint()
+        );
+
+        let head_root = cached_head.head_block_root();
+        let expected_extra_data = ForkChoiceExtraDataV2 {
+            head_root,
+            // Fork choice tracks a pre-Gloas head as `Empty`, but the response shows it as its
+            // single `Full` node.
+            head_payload_status: match proto_array.get_block(head_root) {
+                Some(ProtoNode::V17(_)) => PayloadStatus::Full,
+                _ => cached_head.head_payload_status(),
+            },
+            proposer_boost_root: beacon_fork_choice.proposer_boost_root(),
+            unrealized_justified_checkpoint: beacon_fork_choice.unrealized_justified_checkpoint(),
+            unrealized_finalized_checkpoint: beacon_fork_choice.unrealized_finalized_checkpoint(),
+        };
+        assert_eq!(result.extra_data, expected_extra_data);
+
+        // Each proto-array node expands into its block's `(block_root, payload_status)` nodes, in
+        // the order the handler pushes them.
+        let mut expected_fork_choice_nodes = vec![];
+        for proto_node in &proto_array.nodes {
+            let block_root = proto_node.root();
+            let parent = proto_node
+                .parent()
+                .and_then(|index| proto_array.nodes.get(index));
+            // A pruned parent gives a zero root.
+            let parent_root = parent.map_or_else(Hash256::zero, |parent| parent.root());
+            let extra_data = ForkChoiceNodeExtraDataV2 {
+                target_root: proto_node.target_root(),
+                state_root: proto_node.state_root(),
+                unrealized_justified_checkpoint: proto_node.unrealized_justified_checkpoint(),
+                unrealized_finalized_checkpoint: proto_node.unrealized_finalized_checkpoint(),
+                execution_status: proto_node.execution_status().to_string(),
+            };
+
+            match proto_node {
+                // A pre-Gloas block is a single `Full` node.
+                ProtoNode::V17(_) => expected_fork_choice_nodes.push(ForkChoiceNodeV2 {
+                    slot: proto_node.slot(),
+                    block_root,
+                    payload_status: PayloadStatus::Full,
+                    parent_root,
+                    parent_payload_status: parent.map(|_| PayloadStatus::Full),
+                    justified_checkpoint: *proto_node.justified_checkpoint(),
+                    finalized_checkpoint: *proto_node.finalized_checkpoint(),
+                    weight: proto_node.weight(),
+                    validity: proto_array_fork_choice
+                        .get_block_execution_status_assuming_full(&block_root)
+                        .unwrap(),
+                    execution_block_hash: match proto_node.block_hash() {
+                        PayloadBlockHash::Hash(block_hash) => block_hash,
+                        PayloadBlockHash::PreMerge => ExecutionBlockHash::zero(),
+                    },
+                    payload_attester_count: 0,
+                    payload_availability_yes_count: 0,
+                    payload_data_availability_yes_count: 0,
+                    extra_data,
+                }),
+                // A Gloas block is a `Pending` node, with `Empty` below it and `Full` once the
+                // payload arrives.
+                ProtoNode::V29(gloas_node) => {
+                    let pending = ForkChoiceNodeV2 {
+                        slot: proto_node.slot(),
+                        block_root,
+                        payload_status: PayloadStatus::Pending,
+                        parent_root,
+                        parent_payload_status: parent.map(|_| {
+                            match gloas_node.parent_payload_status {
+                                ParentPayloadStatus::Empty => PayloadStatus::Empty,
+                                ParentPayloadStatus::Full | ParentPayloadStatus::PreGloas => {
+                                    PayloadStatus::Full
+                                }
+                            }
+                        }),
+                        justified_checkpoint: *proto_node.justified_checkpoint(),
+                        finalized_checkpoint: *proto_node.finalized_checkpoint(),
+                        weight: gloas_node.weight,
+                        validity: proto_array.inherited_execution_status(block_root).unwrap(),
+                        execution_block_hash: gloas_node.execution_payload_parent_hash,
+                        payload_attester_count: gloas_node.ptc_participation.num_set_bits() as u64,
+                        payload_availability_yes_count: gloas_node
+                            .payload_timeliness_votes
+                            .num_set_bits()
+                            as u64,
+                        payload_data_availability_yes_count: gloas_node
+                            .payload_data_availability_votes
+                            .num_set_bits()
+                            as u64,
+                        extra_data,
+                    };
+                    let empty = ForkChoiceNodeV2 {
+                        payload_status: PayloadStatus::Empty,
+                        parent_root: block_root,
+                        parent_payload_status: Some(PayloadStatus::Pending),
+                        weight: gloas_node.empty_payload_weight,
+                        ..pending.clone()
+                    };
+                    expected_fork_choice_nodes.push(pending);
+                    expected_fork_choice_nodes.push(empty.clone());
+                    if gloas_node.payload_received {
+                        expected_fork_choice_nodes.push(ForkChoiceNodeV2 {
+                            payload_status: PayloadStatus::Full,
+                            weight: gloas_node.full_payload_weight,
+                            validity: proto_array_fork_choice
+                                .get_block_execution_status_assuming_full(&block_root)
+                                .unwrap(),
+                            execution_block_hash: gloas_node.execution_payload_block_hash,
+                            ..empty
+                        });
+                    }
+                }
+            }
+        }
+        assert_eq!(result.fork_choice_nodes, expected_fork_choice_nodes);
+
+        let has_node = |block_root: Hash256, payload_status: PayloadStatus| {
+            result
+                .fork_choice_nodes
+                .iter()
+                .any(|node| node.block_root == block_root && node.payload_status == payload_status)
+        };
+
+        // The head and every parent link name a node in the response.
+        assert!(has_node(
+            result.extra_data.head_root,
+            result.extra_data.head_payload_status
+        ));
+        for node in &result.fork_choice_nodes {
+            if let Some(parent_payload_status) = node.parent_payload_status {
+                assert!(
+                    has_node(node.parent_root, parent_payload_status),
+                    "dangling parent link on {:?} {:?}",
+                    node.block_root,
+                    node.payload_status
+                );
+            }
+        }
 
         // need to drop beacon_fork_choice here, else borrow checker will complain
         // that self cannot be moved out since beacon_fork_choice borrowed self.chain
@@ -4947,10 +5989,14 @@ impl ApiTester {
             return self;
         };
 
-        let (sk, _, mut envelope) = self
+        let (sk, _, envelope) = self
             .build_and_post_block_for_envelope(slot, epoch, &fork, genesis_validators_root)
             .await;
-        envelope.payload.gas_limit = envelope.payload.gas_limit.saturating_add(1);
+        // The envelope passes gossip checks, and the EL rejects its payload on import.
+        let parent_hash = envelope.payload.parent_hash;
+        self.harness.mock_execution_layer.as_ref().inspect(|el| {
+            el.server.all_payloads_invalid_on_new_payload(parent_hash);
+        });
         let signed_envelope =
             self.sign_envelope(envelope, &sk, epoch, &fork, genesis_validators_root);
 
@@ -4970,6 +6016,9 @@ impl ApiTester {
             .await
             .unwrap();
 
+        self.harness.mock_execution_layer.as_ref().inspect(|el| {
+            el.server.all_payloads_valid();
+        });
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(self.network_rx.network_recv.recv().now_or_never().is_some());
 
@@ -5376,9 +6425,9 @@ impl ApiTester {
             .chain
             .pending_payload_envelopes
             .write()
-            .take_blobs(envelope.beacon_block_root);
+            .take_blobs_and_proofs(envelope.beacon_block_root);
         assert!(
-            drained_blobs.is_some_and(|blobs| !blobs.is_empty()),
+            drained_blobs.is_some_and(|(blobs, _)| !blobs.is_empty()),
             "precondition: the block should commit to blobs"
         );
 
@@ -8693,7 +9742,7 @@ impl ApiTester {
         let trusted_peers = self.ctx.network_globals.as_ref().unwrap().trusted_peers();
         // Check that there aren't any trusted peers on startup
         assert!(trusted_peers.is_empty());
-        let enr = AdminPeer {enr: "enr:-QESuEDpVVjo8dmDuneRhLnXdIGY3e9NQiaG4sJR3GS-VMQCQDsmBYoQhJRaPeZzPlTsZj2F8v-iV4lKJEYIRIyztqexHodhdHRuZXRziAwAAAAAAAAAhmNsaWVudNiKTGlnaHRob3VzZYw3LjAuMC1iZXRhLjSEZXRoMpDS8Zl_YAAJEAAIAAAAAAAAgmlkgnY0gmlwhIe11XmDaXA2kCoBBPkAOitZAAAAAAAAAAKEcXVpY4IjKYVxdWljNoIjg4lzZWNwMjU2azGhA43ihEr9BUVVnIHIfFqBR3Izs4YRHHPsTqIbUgEb3Hc8iHN5bmNuZXRzD4N0Y3CCIyiEdGNwNoIjgoN1ZHCCIyiEdWRwNoIjgg".to_string()};
+        let enr = AdminPeer { enr: "enr:-QESuEDpVVjo8dmDuneRhLnXdIGY3e9NQiaG4sJR3GS-VMQCQDsmBYoQhJRaPeZzPlTsZj2F8v-iV4lKJEYIRIyztqexHodhdHRuZXRziAwAAAAAAAAAhmNsaWVudNiKTGlnaHRob3VzZYw3LjAuMC1iZXRhLjSEZXRoMpDS8Zl_YAAJEAAIAAAAAAAAgmlkgnY0gmlwhIe11XmDaXA2kCoBBPkAOitZAAAAAAAAAAKEcXVpY4IjKYVxdWljNoIjg4lzZWNwMjU2azGhA43ihEr9BUVVnIHIfFqBR3Izs4YRHHPsTqIbUgEb3Hc8iHN5bmNuZXRzD4N0Y3CCIyiEdGNwNoIjgoN1ZHCCIyiEdWRwNoIjgg".to_string() };
         self.client
             .post_lighthouse_add_peer(enr.clone())
             .await
@@ -8809,6 +9858,60 @@ impl ApiTester {
 
         assert_eq!(result, expected);
 
+        self
+    }
+
+    pub async fn test_get_lighthouse_attestation_weight(self) -> Self {
+        let attestations = &self.single_attestations;
+        let slot = attestations[0].data.slot;
+        let (expected_weight, expected_committee_weight) = {
+            let fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+            let justified = fork_choice.fc_store().justified_balances();
+            let weight: u64 = attestations
+                .iter()
+                .map(|attestation| {
+                    justified.effective_balances[attestation.attester_index as usize]
+                })
+                .sum();
+            (
+                weight,
+                justified.total_effective_balance / E::slots_per_epoch(),
+            )
+        };
+
+        let weights = self
+            .client
+            .get_lighthouse_attestation_weight()
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(weights.committee_weight_gwei, expected_committee_weight);
+        assert!(weights.slots.iter().all(|s| s.slot != slot));
+
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
+        self.client
+            .post_beacon_pool_attestations_v2::<E>(attestations.clone(), fork_name)
+            .await
+            .unwrap();
+
+        let slot_weights = self
+            .client
+            .get_lighthouse_attestation_weight()
+            .await
+            .unwrap()
+            .data
+            .slots
+            .into_iter()
+            .find(|s| s.slot == slot)
+            .expect("slot of the posted attestations");
+        assert_eq!(slot_weights.voters, attestations.len() as u64);
+        assert_eq!(slot_weights.equivocating_weight_gwei, 0);
+        assert_eq!(slot_weights.weights.len(), 1);
+        assert_eq!(
+            slot_weights.weights[0].block_root,
+            attestations[0].data.beacon_block_root
+        );
+        assert_eq!(slot_weights.weights[0].weight_gwei, expected_weight);
         self
     }
 
@@ -8936,6 +10039,8 @@ impl ApiTester {
             block: block_root,
             slot: next_slot,
             execution_optimistic: false,
+            builder_index: None,
+            block_hash: None,
         });
 
         let expected_head = EventKind::Head(SseHead {
@@ -9226,19 +10331,29 @@ impl ApiTester {
             .await
             .unwrap();
 
-        let block_root = self.next_block.signed_block().canonical_root();
-        let next_slot = self.next_block.signed_block().slot();
+        let signed_block = self.next_block.signed_block();
+        let block_root = signed_block.canonical_root();
+        let next_slot = signed_block.slot();
+        let bid = signed_block
+            .message()
+            .body()
+            .signed_execution_payload_bid()
+            .ok();
 
         let expected_block = EventKind::Block(SseBlock {
             block: block_root,
             slot: next_slot,
             execution_optimistic: false,
+            builder_index: bid.as_ref().map(|bid| Quoted {
+                value: bid.message.builder_index,
+            }),
+            block_hash: bid.map(|bid| bid.message.block_hash),
         });
 
         let expected_head = EventKind::Head(SseHead {
             block: block_root,
             slot: next_slot,
-            state: self.next_block.signed_block().state_root(),
+            state: signed_block.state_root(),
             current_duty_dependent_root: self.chain.genesis_block_root,
             previous_duty_dependent_root: self.chain.genesis_block_root,
             epoch_transition: false,
@@ -9315,12 +10430,16 @@ impl ApiTester {
             .unwrap()
             .data;
 
+        let signed_bid = block.body().signed_execution_payload_bid().unwrap();
+        let expected_builder_index = signed_bid.message.builder_index;
+        let expected_block_hash = signed_bid.message.block_hash;
+        assert_eq!(expected_builder_index, BUILDER_INDEX_SELF_BUILD);
         let signed_block = block.sign(&sk, &fork, genesis_validators_root, &self.chain.spec);
         let block_root = signed_block.canonical_root();
         let state_root = signed_block.state_root();
         let signed_block_request = PublishBlockRequest::try_from(Arc::new(signed_block)).unwrap();
 
-        let topics = vec![EventTopic::HeadV2];
+        let topics = vec![EventTopic::HeadV2, EventTopic::Block];
         let mut events_future = self
             .client
             .get_events::<E>(topics.as_slice())
@@ -9332,8 +10451,22 @@ impl ApiTester {
             .await
             .unwrap();
 
-        let head_v2_events_first_emission =
-            poll_events(&mut events_future, 1, Duration::from_millis(10000)).await;
+        let initial_events = poll_events(&mut events_future, 2, Duration::from_millis(10000)).await;
+
+        let block_event = initial_events
+            .iter()
+            .find_map(|event| match event {
+                EventKind::Block(data) => Some(data),
+                _ => None,
+            })
+            .expect("Gloas block event");
+        assert_eq!(block_event.block, block_root);
+        assert_eq!(block_event.slot, slot);
+        assert_eq!(
+            block_event.builder_index.as_ref().map(|index| index.value),
+            Some(expected_builder_index)
+        );
+        assert_eq!(block_event.block_hash, Some(expected_block_hash));
 
         let expected_fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
 
@@ -9353,14 +10486,14 @@ impl ApiTester {
             },
         }));
 
-        assert_eq!(
-            head_v2_events_first_emission.as_slice(),
-            &[expected_head_v2]
-        );
+        assert!(initial_events.contains(&expected_head_v2));
 
-        let result_fork_name = match &head_v2_events_first_emission[0] {
+        let result_fork_name = match initial_events
+            .iter()
+            .find(|event| matches!(event, EventKind::HeadV2(_)))
+        {
             // head_v2 event should have a version field
-            EventKind::HeadV2(result) => result.version,
+            Some(EventKind::HeadV2(result)) => result.version,
             _ => panic!("Should have a version in response"),
         };
 
@@ -9389,6 +10522,71 @@ impl ApiTester {
         assert_eq!(result.block, block_root);
         // PayloadStatus should be Full on the second emission of the head_v2 event
         assert_eq!(result.payload_status, PayloadStatus::Full);
+
+        self
+    }
+
+    pub async fn test_get_head_v2_events_pre_gloas(self) -> Self {
+        assert!(!self.chain.spec.is_gloas_scheduled());
+
+        let signed_block = self.next_block.signed_block();
+        let block_root = signed_block.canonical_root();
+        let slot = signed_block.slot();
+        let state_root = signed_block.state_root();
+        let epoch = slot.epoch(E::slots_per_epoch());
+        let old_head_slot = self.chain.head_snapshot().beacon_block.slot();
+        let is_epoch_transition = epoch > old_head_slot.epoch(E::slots_per_epoch());
+
+        let current_epoch_dependent_root = self
+            .chain
+            .block_root_at_slot(
+                (epoch - 1).start_slot(E::slots_per_epoch()) - 1,
+                WhenSlotSkipped::Prev,
+            )
+            .unwrap()
+            .unwrap_or(self.chain.head_beacon_block_root());
+
+        let next_epoch_dependent_root = self
+            .chain
+            .block_root_at_slot(
+                epoch.start_slot(E::slots_per_epoch()) - 1,
+                WhenSlotSkipped::Prev,
+            )
+            .unwrap()
+            .unwrap_or(self.chain.head_beacon_block_root());
+
+        let expected_fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
+
+        let topics = vec![EventTopic::HeadV2];
+        let mut events_future = self
+            .client
+            .get_events::<E>(topics.as_slice())
+            .await
+            .unwrap();
+
+        self.client
+            .post_beacon_blocks_v2(&self.next_block, None)
+            .await
+            .unwrap();
+
+        let events = poll_events(&mut events_future, 1, Duration::from_millis(10000)).await;
+
+        let expected_head_v2 = EventKind::HeadV2(Box::new(ForkVersionedResponse {
+            version: expected_fork_name,
+            metadata: Default::default(),
+            data: SseHeadV2 {
+                block: block_root,
+                slot,
+                state: state_root,
+                payload_status: PayloadStatus::Full,
+                epoch_transition: is_epoch_transition,
+                current_epoch_dependent_root,
+                next_epoch_dependent_root,
+                execution_optimistic: false,
+            },
+        }));
+
+        assert_eq!(events.as_slice(), &[expected_head_v2]);
 
         self
     }
@@ -9713,6 +10911,18 @@ async fn get_events_altair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_lighthouse_attestation_weight() {
+    let config = ApiTesterConfig {
+        spec: ForkName::Electra.make_genesis_spec(E::default_spec()),
+        ..<_>::default()
+    };
+    ApiTester::new_from_config(config)
+        .await
+        .test_get_lighthouse_attestation_weight()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_electra() {
     let mut config = ApiTesterConfig::default();
     config.spec.altair_fork_epoch = Some(Epoch::new(0));
@@ -9728,7 +10938,7 @@ async fn get_events_electra() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_from_genesis() {
-    ApiTester::new_from_genesis()
+    ApiTester::new_from_genesis(test_spec::<E>())
         .await
         .test_get_events_from_genesis()
         .await;
@@ -9747,6 +10957,22 @@ async fn get_head_v2_events() {
     ApiTester::new_from_config(config)
         .await
         .test_get_head_v2_events()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_head_v2_events_pre_gloas() {
+    let mut config = ApiTesterConfig::default();
+    config.spec.altair_fork_epoch = Some(Epoch::new(0));
+    config.spec.bellatrix_fork_epoch = Some(Epoch::new(0));
+    config.spec.capella_fork_epoch = Some(Epoch::new(0));
+    config.spec.deneb_fork_epoch = Some(Epoch::new(0));
+    config.spec.electra_fork_epoch = Some(Epoch::new(0));
+    config.spec.fulu_fork_epoch = Some(Epoch::new(0));
+    config.spec.gloas_fork_epoch = None;
+    ApiTester::new_from_config(config)
+        .await
+        .test_get_head_v2_events_pre_gloas()
         .await;
 }
 
@@ -9797,6 +11023,8 @@ async fn beacon_get_state_info() {
         .test_beacon_states_randao()
         .await
         .test_beacon_states_validator_identities_ssz()
+        .await
+        .test_beacon_states_validator_balances_ssz()
         .await;
 }
 
@@ -9842,6 +11070,32 @@ async fn beacon_get_state_info_fulu() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_get_state_info_gloas() {
+    let mut config = ApiTesterConfig::default();
+    config.spec.altair_fork_epoch = Some(Epoch::new(0));
+    config.spec.bellatrix_fork_epoch = Some(Epoch::new(0));
+    config.spec.capella_fork_epoch = Some(Epoch::new(0));
+    config.spec.deneb_fork_epoch = Some(Epoch::new(0));
+    config.spec.electra_fork_epoch = Some(Epoch::new(0));
+    config.spec.fulu_fork_epoch = Some(Epoch::new(0));
+    config.spec.gloas_fork_epoch = Some(Epoch::new(0));
+    ApiTester::new_from_config(config)
+        .await
+        .test_beacon_states_builder_pending_withdrawals()
+        .await
+        .test_beacon_states_builder_pending_withdrawals_ssz()
+        .await
+        .test_beacon_states_builder_pending_payments()
+        .await
+        .test_beacon_states_builder_pending_payments_ssz()
+        .await
+        .test_beacon_states_ptc()
+        .await
+        .test_beacon_states_ptc_ssz()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn beacon_state_builders_gloas() {
     let mut config = ApiTesterConfig::default();
     config.spec.altair_fork_epoch = Some(Epoch::new(0));
@@ -9862,6 +11116,8 @@ async fn beacon_state_builders_pre_gloas() {
     ApiTester::new()
         .await
         .test_beacon_state_builders_pre_gloas()
+        .await
+        .test_beacon_states_builder_pending_pre_gloas()
         .await;
 }
 
@@ -10011,6 +11267,29 @@ async fn beacon_pools_post_attester_slashings_invalid_v1() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gloas_api_refuses_attester_slashing_without_broadcast() {
+    let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    spec.attester_slashings_disabled_epoch = Epoch::new(0);
+    let mut tester = ApiTester::new_from_genesis(spec).await;
+    let slashing = tester.harness.make_attester_slashing(vec![0]);
+    let error = tester
+        .client
+        .post_beacon_pool_attester_slashings_v2(&slashing, ForkName::Gloas)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("AttesterSlashingsDisabled"));
+    assert_eq!(tester.chain.op_pool.num_attester_slashings(), 0);
+    assert!(
+        tester
+            .network_rx
+            .network_recv
+            .recv()
+            .now_or_never()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn beacon_pools_post_attester_slashings_valid_v2() {
     let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
     spec.gloas_fork_epoch = Some(Epoch::new(6));
@@ -10081,13 +11360,15 @@ async fn config_get() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn debug_get() {
-    ApiTester::new()
+    ApiTester::new_with_hard_forks()
         .await
         .test_get_debug_beacon_states()
         .await
         .test_get_debug_beacon_heads()
         .await
-        .test_get_debug_fork_choice()
+        .test_get_debug_fork_choice_v1()
+        .await
+        .test_get_debug_fork_choice_v2()
         .await;
 }
 
@@ -10096,6 +11377,8 @@ async fn node_get() {
     ApiTester::new()
         .await
         .test_get_node_version()
+        .await
+        .test_get_node_version_v2()
         .await
         .test_get_node_syncing()
         .await
@@ -10537,6 +11820,28 @@ async fn post_beacon_pool_payload_attestations_valid_ssz() {
     ApiTester::new_with_hard_forks()
         .await
         .test_post_beacon_pool_payload_attestations_valid_ssz()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_beacon_pool_payload_attestations() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_get_beacon_pool_payload_attestations()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_beacon_pool_payload_attestations_ssz() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_get_beacon_pool_payload_attestations_ssz()
         .await;
 }
 
@@ -11303,6 +12608,65 @@ async fn post_validator_proposer_preferences() {
         .await
         .test_post_validator_proposer_preferences_duplicate()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_validator_proposer_preferences_registers_proposer() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_post_validator_proposer_preferences_registers_proposer()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_beacon_proposer_preferences() {
+    if !fork_name_from_env().is_some_and(|f| f.gloas_enabled()) {
+        return;
+    }
+    ApiTester::new_with_hard_forks()
+        .await
+        .test_get_beacon_proposer_preferences()
+        .await
+        .test_get_beacon_proposer_preferences_ssz()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_beacon_proposer_preferences_before_gloas() {
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(Epoch::new(6));
+    let config = ApiTesterConfig {
+        spec,
+        ..<_>::default()
+    };
+    let tester = ApiTester::new_from_config(config).await;
+
+    assert_eq!(
+        tester
+            .chain
+            .spec
+            .fork_name_at_slot::<E>(tester.chain.slot().unwrap()),
+        ForkName::Fulu
+    );
+    let mut signed = SignedProposerPreferences::empty();
+    signed.message.proposal_slot = Epoch::new(6).start_slot(E::slots_per_epoch());
+    tester
+        .chain
+        .gossip_verified_proposer_preferences_cache
+        .insert_preferences(GossipVerifiedProposerPreferences {
+            signed_preferences: Arc::new(signed.clone()),
+        });
+
+    let response = tester
+        .client
+        .get_beacon_proposer_preferences(Some(signed.message.proposal_slot), None)
+        .await
+        .unwrap();
+    assert_eq!(response.data(), &vec![signed]);
+    assert_eq!(response.version(), Some(ForkName::Gloas));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

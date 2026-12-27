@@ -249,17 +249,6 @@ pub enum PayloadVerificationStatus {
     Irrelevant,
 }
 
-impl PayloadVerificationStatus {
-    /// Returns `true` if the payload was optimistically imported.
-    pub fn is_optimistic(&self) -> bool {
-        match self {
-            PayloadVerificationStatus::Verified => false,
-            PayloadVerificationStatus::Optimistic => true,
-            PayloadVerificationStatus::Irrelevant => false,
-        }
-    }
-}
-
 /// Calculate how far `slot` lies from the start of its epoch.
 ///
 /// ## Specification
@@ -435,9 +424,9 @@ where
             if let Ok(signed_bid) = anchor_block.message().body().signed_execution_payload_bid() {
                 // Gloas: checkpoint sync fetches the anchor's payload later.
                 (
-                    ExecutionStatus::NotYetRevealed(signed_bid.message().block_hash()),
-                    Some(signed_bid.message().parent_block_hash()),
-                    Some(signed_bid.message().block_hash()),
+                    ExecutionStatus::NotYetRevealed(signed_bid.message.block_hash),
+                    Some(signed_bid.message.parent_block_hash),
+                    Some(signed_bid.message.block_hash),
                 )
             } else if let Ok(execution_payload) = anchor_block.message().execution_payload() {
                 // Pre-Gloas forks: do not set payload hashes, they are only used post-Gloas.
@@ -841,7 +830,7 @@ where
             let builds_on_full = block
                 .body()
                 .signed_execution_payload_bid()
-                .is_ok_and(|bid| bid.message().parent_block_hash() == parent_block_hash);
+                .is_ok_and(|bid| bid.message.parent_block_hash == parent_block_hash);
             if builds_on_full && !self.is_payload_received(&block.parent_root()) {
                 return Err(Error::InvalidBlock(InvalidBlock::ParentPayloadNotVerified(
                     block.parent_root(),
@@ -1067,8 +1056,8 @@ where
         let (execution_payload_parent_hash, execution_payload_block_hash) =
             if let Ok(signed_bid) = block.body().signed_execution_payload_bid() {
                 (
-                    Some(signed_bid.message().parent_block_hash()),
-                    Some(signed_bid.message().block_hash()),
+                    Some(signed_bid.message.parent_block_hash),
+                    Some(signed_bid.message.block_hash),
                 )
             } else {
                 (None, None)
@@ -1642,6 +1631,22 @@ where
             && self.is_finalized_checkpoint_or_descendant(*block_root)
     }
 
+    /// Returns `true` if the PTC majority voted that the payload for `block_root` was timely,
+    /// regardless of whether this node has received the payload itself.
+    ///
+    /// Returns `false` for unknown or pre-Gloas blocks.
+    pub fn ptc_votes_payload_timely(&self, block_root: &Hash256) -> bool {
+        self.proto_array.ptc_votes_payload_timely::<E>(block_root)
+    }
+
+    /// Returns `true` if the PTC majority voted that the blob data for `block_root` was
+    /// available, regardless of this node's own availability view.
+    ///
+    /// Returns `false` for unknown or pre-Gloas blocks.
+    pub fn ptc_votes_data_available(&self, block_root: &Hash256) -> bool {
+        self.proto_array.ptc_votes_data_available::<E>(block_root)
+    }
+
     /// Returns `true` if the block's parent is imported (and, for a post-Gloas FULL child, its
     /// parent's payload is imported too). See [`Self::get_parent_import_status`].
     pub fn is_parent_imported(&self, block: &SignedBeaconBlock<E>) -> bool {
@@ -2114,11 +2119,11 @@ impl From<PersistedForkChoiceV29> for PersistedForkChoiceV28 {
 
 #[cfg(test)]
 mod tests {
-    use types::MainnetEthSpec;
+    use types::Spec;
 
     use super::*;
 
-    type E = MainnetEthSpec;
+    type E = Spec;
 
     #[test]
     fn slots_since_epoch_start() {

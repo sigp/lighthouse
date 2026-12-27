@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use types::{
     AttestationShufflingId, ChainSpec, Checkpoint, Epoch, EthSpec, ExecutionBlockHash, Hash256,
-    MainnetEthSpec, Slot,
+    Slot, Spec,
 };
 
 pub use execution_status::*;
@@ -110,6 +110,22 @@ pub enum Operation {
     ProcessExecutionPayloadEnvelope {
         block_root: Hash256,
     },
+    /// Like `ProcessExecutionPayloadEnvelope`, but the EL answers SYNCING.
+    ProcessOptimisticExecutionPayloadEnvelope {
+        block_root: Hash256,
+    },
+    /// The EL answers VALID for `block_hash`.
+    ValidatePayload {
+        block_hash: ExecutionBlockHash,
+    },
+    AssertPayloadInvalid {
+        block_hash: ExecutionBlockHash,
+        expected: bool,
+    },
+    AssertExecutionStatus {
+        block_root: Hash256,
+        expected: ExecutionStatus,
+    },
     AssertPayloadReceived {
         block_root: Hash256,
         expected: bool,
@@ -152,7 +168,7 @@ pub struct ForkChoiceTestDefinition {
 impl ForkChoiceTestDefinition {
     pub fn run(self) {
         let spec = self.spec.unwrap_or_else(|| {
-            let mut spec = MainnetEthSpec::default_spec();
+            let mut spec = Spec::default_spec();
             spec.proposer_score_boost = 50;
             // Legacy test definitions target pre-Gloas behaviour unless explicitly overridden.
             spec.gloas_fork_epoch = None;
@@ -161,7 +177,7 @@ impl ForkChoiceTestDefinition {
 
         let junk_shuffling_id =
             AttestationShufflingId::from_components(Epoch::new(0), Hash256::zero());
-        let mut fork_choice = ProtoArrayForkChoice::new::<MainnetEthSpec>(
+        let mut fork_choice = ProtoArrayForkChoice::new::<Spec>(
             self.finalized_block_slot,
             self.finalized_block_slot,
             Hash256::zero(),
@@ -193,7 +209,7 @@ impl ForkChoiceTestDefinition {
                         JustifiedBalances::from_effective_balances(justified_state_balances)
                             .unwrap();
                     let (head, payload_status) = fork_choice
-                        .find_head::<MainnetEthSpec>(
+                        .find_head::<Spec>(
                             justified_checkpoint,
                             finalized_checkpoint,
                             &justified_balances,
@@ -243,7 +259,7 @@ impl ForkChoiceTestDefinition {
                         JustifiedBalances::from_effective_balances(justified_state_balances)
                             .unwrap();
                     let (head, payload_status) = fork_choice
-                        .find_head::<MainnetEthSpec>(
+                        .find_head::<Spec>(
                             justified_checkpoint,
                             finalized_checkpoint,
                             &justified_balances,
@@ -281,7 +297,7 @@ impl ForkChoiceTestDefinition {
                     let justified_balances =
                         JustifiedBalances::from_effective_balances(justified_state_balances)
                             .unwrap();
-                    let result = fork_choice.find_head::<MainnetEthSpec>(
+                    let result = fork_choice.find_head::<Spec>(
                         justified_checkpoint,
                         finalized_checkpoint,
                         &justified_balances,
@@ -336,7 +352,7 @@ impl ForkChoiceTestDefinition {
                         payload_received: false,
                     };
                     fork_choice
-                        .process_block::<MainnetEthSpec>(block, slot, &spec, Duration::ZERO)
+                        .process_block::<Spec>(block, slot, &spec, Duration::ZERO)
                         .unwrap_or_else(|e| {
                             panic!(
                                 "process_block op at index {} returned error: {:?}",
@@ -437,7 +453,7 @@ impl ForkChoiceTestDefinition {
                         InvalidationOperation::InvalidateOne { head_hash }
                     };
                     fork_choice
-                        .process_execution_payload_invalidation::<MainnetEthSpec>(
+                        .process_execution_payload_invalidation::<Spec>(
                             &op,
                             self.finalized_checkpoint,
                         )
@@ -589,6 +605,64 @@ impl ForkChoiceTestDefinition {
                         });
                     check_bytes_round_trip(&fork_choice);
                 }
+                Operation::ProcessOptimisticExecutionPayloadEnvelope { block_root } => {
+                    let block_hash = fork_choice
+                        .get_block(&block_root)
+                        .and_then(|block| block.execution_payload_block_hash)
+                        .unwrap_or_else(|| {
+                            panic!("no Gloas block {:?} at op index {}", block_root, op_index)
+                        });
+                    fork_choice
+                        .on_payload_envelope_received(
+                            block_root,
+                            ExecutionStatus::Optimistic(block_hash),
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "on_execution_payload op at index {} returned error: {}",
+                                op_index, e
+                            )
+                        });
+                    check_bytes_round_trip(&fork_choice);
+                }
+                Operation::ValidatePayload { block_hash } => {
+                    fork_choice
+                        .process_execution_payload_validation(block_hash)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "validate_payload op at index {} returned error: {}",
+                                op_index, e
+                            )
+                        });
+                    check_bytes_round_trip(&fork_choice);
+                }
+                Operation::AssertPayloadInvalid {
+                    block_hash,
+                    expected,
+                } => {
+                    assert_eq!(
+                        fork_choice.proto_array.is_payload_invalid(&block_hash),
+                        expected,
+                        "is_payload_invalid mismatch at op index {}",
+                        op_index
+                    );
+                }
+                Operation::AssertExecutionStatus {
+                    block_root,
+                    expected,
+                } => {
+                    let actual = fork_choice
+                        .get_block(&block_root)
+                        .unwrap_or_else(|| {
+                            panic!("unknown block {:?} at op index {}", block_root, op_index)
+                        })
+                        .execution_status;
+                    assert_eq!(
+                        actual, expected,
+                        "execution status mismatch at op index {}",
+                        op_index
+                    );
+                }
                 Operation::AssertPayloadReceived {
                     block_root,
                     expected,
@@ -607,7 +681,7 @@ impl ForkChoiceTestDefinition {
                     proposer_boost_root,
                 } => {
                     let actual = fork_choice
-                        .get_canonical_payload_status::<MainnetEthSpec>(
+                        .get_canonical_payload_status::<Spec>(
                             &block_root,
                             current_slot.unwrap_or(last_current_slot),
                             proposer_boost_root.unwrap_or_else(Hash256::zero),
@@ -627,7 +701,7 @@ impl ForkChoiceTestDefinition {
                     expected,
                 } => {
                     let actual = fork_choice
-                        .should_build_on_full::<MainnetEthSpec>(
+                        .should_build_on_full::<Spec>(
                             &block_root,
                             parent_payload_status,
                             proposal_slot,
@@ -679,7 +753,7 @@ fn assert_canonical_payload_status_matches_find_head(
     expected: PayloadStatus,
     op_index: usize,
 ) {
-    match fork_choice.get_canonical_payload_status::<MainnetEthSpec>(
+    match fork_choice.get_canonical_payload_status::<Spec>(
         head,
         current_slot,
         proposer_boost_root,

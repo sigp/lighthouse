@@ -15,6 +15,7 @@ use lighthouse_network::SyncInfo;
 use lighthouse_network::service::api_types::Id;
 use logging::crit;
 use smallvec::SmallVec;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -223,17 +224,13 @@ impl<T: BeaconChainTypes> ChainCollection<T> {
         self.purge_outdated_chains(local, awaiting_head_peers);
 
         let local_head_epoch = local.head_slot.epoch(T::EthSpec::slots_per_epoch());
+        let start_epoch = self.beacon_chain.range_sync_start_epoch();
         // Choose the best finalized chain if one needs to be selected.
-        self.update_finalized_chains(network, local.finalized_epoch, local_head_epoch);
+        self.update_finalized_chains(network, start_epoch, local_head_epoch);
 
         if !matches!(self.state, RangeSyncState::Finalized(_)) {
             // Handle head syncing chains if there are no finalized chains left.
-            self.update_head_chains(
-                network,
-                local.finalized_epoch,
-                local_head_epoch,
-                awaiting_head_peers,
-            );
+            self.update_head_chains(network, start_epoch, local_head_epoch, awaiting_head_peers);
         }
     }
 
@@ -372,13 +369,13 @@ impl<T: BeaconChainTypes> ChainCollection<T> {
         let mut preferred_ids = self
             .head_chains
             .iter()
-            .map(|(id, chain)| (chain.available_peers(), !chain.is_syncing(), *id))
+            .map(|(id, chain)| (chain.available_peers(), chain.is_syncing(), Reverse(*id)))
             .collect::<Vec<_>>();
         // Sort in descending order
         preferred_ids.sort_unstable_by(|a, b| b.cmp(a));
 
         let mut syncing_chains = SmallVec::<[Id; PARALLEL_HEAD_CHAINS]>::new();
-        for (_, _, id) in preferred_ids {
+        for (_, _, Reverse(id)) in preferred_ids {
             let chain = self.head_chains.get_mut(&id).expect("known chain");
             if syncing_chains.len() < PARALLEL_HEAD_CHAINS {
                 // start this chain if it's not already syncing

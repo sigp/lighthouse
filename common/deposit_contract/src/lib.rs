@@ -45,25 +45,15 @@ impl From<SszDecodeError> for Error {
 
 pub const CONTRACT_DEPLOY_GAS: usize = 4_000_000;
 pub const DEPOSIT_GAS: usize = 400_000;
-pub const ABI: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/v0.12.1_validator_registration.json"
-));
-pub const BYTECODE: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/v0.12.1_validator_registration.bytecode"
-));
+pub const ABI: &[u8] = include_bytes!("../contract/v0.12.1_validator_registration.json");
+pub const BYTECODE: &[u8] = include_bytes!("../contract/v0.12.1_validator_registration.bytecode");
 pub const DEPOSIT_DATA_LEN: usize = 420; // lol
 
 pub mod testnet {
-    pub const ABI: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/v0.12.1_testnet_validator_registration.json"
-    ));
-    pub const BYTECODE: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/v0.12.1_testnet_validator_registration.bytecode"
-    ));
+    pub const ABI: &[u8] =
+        include_bytes!("../contract/v0.12.1_testnet_validator_registration.json");
+    pub const BYTECODE: &[u8] =
+        include_bytes!("../contract/v0.12.1_testnet_validator_registration.bytecode");
 }
 
 pub fn encode_eth1_tx_data(deposit_data: &DepositData) -> Result<Vec<u8>, Error> {
@@ -128,9 +118,9 @@ pub fn decode_eth1_tx_data(bytes: &[u8], amount: u64) -> Result<(DepositData, Ha
 mod tests {
     use super::*;
     use bls::{Keypair, Signature};
-    use types::{ChainSpec, EthSpec, MinimalEthSpec, test_utils::generate_deterministic_keypair};
+    use types::{ChainSpec, EthSpec, Spec, test_utils::generate_deterministic_keypair};
 
-    type E = MinimalEthSpec;
+    type E = Spec;
 
     fn get_deposit(keypair: Keypair, spec: &ChainSpec) -> DepositData {
         let mut deposit_data = DepositData {

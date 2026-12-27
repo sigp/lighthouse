@@ -2,9 +2,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eth2::types::{EventKind, SseExecutionPayload, SseExecutionPayloadAvailable};
+use execution_layer::PayloadStatus;
 use fork_choice::PayloadVerificationStatus;
 use slot_clock::SlotClock;
-use state_processing::{VerifySignatures, envelope_processing::verify_execution_payload_envelope};
+use state_processing::{
+    VerifySignatures,
+    envelope_processing::{
+        verify_execution_payload_envelope, verify_execution_payload_envelope_at_slot,
+    },
+};
 use store::StoreOp;
 use tracing::{debug, error, info, info_span, instrument, warn};
 use types::{
@@ -18,7 +24,7 @@ use super::{
 };
 use crate::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainError, BeaconChainTypes, BlockError,
-    NotifyExecutionLayer,
+    ExecutionPayloadError, NotifyExecutionLayer,
     block_verification_types::AvailableBlockData,
     metrics,
     payload_envelope_verification::{
@@ -62,8 +68,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .message()
                 .body()
                 .signed_execution_payload_bid()?
-                .clone_as_signed_execution_payload_bid(),
+                .clone(),
         );
+        let builder_index = bid.message.builder_index;
 
         // Set observed time if not already set. Usually this should be set by gossip or RPC,
         // but just in case we set it again here (useful for tests).
@@ -140,6 +147,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Ok(status)
             }
             Err(err) => {
+                // A definitive EL rejection is attributable to the builder: the envelope's
+                // signature was verified at gossip and its payload is hash-bound to the committed
+                // bid, so no peer could have forged it and no other payload satisfies the bid.
+                // Transient failures (EL unreachable, syncing) never take this error path.
+                if let BlockError::EnvelopeError(envelope_error) = &err
+                    && let EnvelopeError::ExecutionPayloadError(
+                        ExecutionPayloadError::RejectedByExecutionEngine {
+                            status:
+                                PayloadStatus::Invalid { .. } | PayloadStatus::InvalidBlockHash { .. },
+                        },
+                    ) = envelope_error.as_ref()
+                {
+                    self.record_builder_ban_for_invalid_payload(
+                        builder_index,
+                        block_root,
+                        block_slot,
+                    );
+                }
                 warn!(
                     reason = err.to_string(),
                     "Execution payload envelope rejected"
@@ -265,8 +290,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // corrupt the node's database permanently.
 
         // Store the envelope, its post-state, and any data columns.
-        // If the write fails, revert fork choice to the version from disk, else we can
-        // end up with envelopes in fork choice that are missing from disk.
+        // If the write fails, poison fork choice and shut down, else we can end up with envelopes
+        // in fork choice that are missing from disk.
         // See https://github.com/sigp/lighthouse/issues/2028
         let (signed_envelope, columns) = signed_envelope.deconstruct();
 
@@ -291,16 +316,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         if let Err(e) = self.store.do_atomically_with_block_and_blobs_cache(ops) {
             error!(
-                msg = "Restoring fork choice from disk",
                 error = ?e,
                 "Database write failed!"
             );
+            self.handle_import_block_db_write_error(fork_choice, block_root);
             return Err(e.into());
-            // TODO(gloas) handle db write failure
-            // return Err(self
-            //    .handle_import_block_db_write_error(fork_choice)
-            //    .err()
-            //    .unwrap_or(e.into()));
         }
 
         drop(db_span);
@@ -326,7 +346,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         self.import_envelope_update_metrics_and_events(
             signed_envelope,
             block_root,
-            payload_verification_status,
             envelope_time_imported,
         );
 
@@ -337,7 +356,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         &self,
         signed_envelope: Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>,
         block_root: Hash256,
-        payload_verification_status: PayloadVerificationStatus,
         envelope_time_imported: Duration,
     ) {
         let envelope_slot = signed_envelope.slot();
@@ -362,12 +380,22 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         if let Some(event_handler) = self.event_handler.as_ref()
             && event_handler.has_execution_payload_subscribers()
         {
+            let execution_optimistic = match self
+                .canonical_head
+                .fork_choice_read_lock()
+                .get_block_execution_status_assuming_full(&block_root)
+            {
+                Ok(Some(verdict)) => verdict.is_optimistic_or_invalid(),
+                // Unreachable: never claim a verification we could not read.
+                Ok(None) | Err(_) => true,
+            };
+
             event_handler.register(EventKind::ExecutionPayload(SseExecutionPayload {
                 slot: envelope_slot,
                 builder_index: signed_envelope.message.builder_index,
                 block_hash: signed_envelope.block_hash(),
                 block_root,
-                execution_optimistic: payload_verification_status.is_optimistic(),
+                execution_optimistic,
             }));
         }
 
@@ -397,21 +425,43 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<(), EnvelopeError> {
         let signed_envelope = available_envelope.envelope().clone();
 
-        // Load the state snapshot for envelope processing
-        let state_root = block.state_root();
-        let snapshot = load_snapshot_from_state_root::<T>(block_root, state_root, &self.store)?;
+        let split = self.store.get_split_info();
+        if block_root == split.block_root && block.slot() < split.slot {
+            // The anchor's post-state isn't stored, so verify against the split state.
+            let state = self
+                .store
+                .get_hot_state(&split.state_root, false)?
+                .ok_or_else(|| {
+                    BeaconChainError::DBInconsistent(format!(
+                        "Missing split state {:?}",
+                        split.state_root
+                    ))
+                })?;
+            verify_execution_payload_envelope_at_slot(
+                &state,
+                &signed_envelope,
+                VerifySignatures::True,
+                block.state_root(),
+                block.slot(),
+                &self.spec,
+            )?;
+        } else {
+            // Load the state snapshot for envelope processing
+            let snapshot =
+                load_snapshot_from_state_root::<T>(block_root, block.state_root(), &self.store)?;
 
-        // Verify envelope signature and state processing
-        verify_execution_payload_envelope(
-            &snapshot.pre_state,
-            &signed_envelope,
-            VerifySignatures::True,
-            snapshot.state_root,
-            &self.spec,
-        )?;
+            // Verify envelope signature and state processing
+            verify_execution_payload_envelope(
+                &snapshot.pre_state,
+                &signed_envelope,
+                VerifySignatures::True,
+                snapshot.state_root,
+                &self.spec,
+            )?;
+        }
 
-        // EIP-8025: execution layer verifications must be done on the CL.
-        if self.execution_proofs_enabled() && self.config.verify_envelope_payload_hash_on_cl {
+        // No execution layer to check the payload hash, so check it here.
+        if self.execution_layer.is_none() {
             verify_envelope_payload_hash(&signed_envelope, &block)?;
         }
 
@@ -427,19 +477,20 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         // Import directly — we already have all components (envelope + columns).
         let chain = self.clone();
-        let _ = self
-            .spawn_blocking_handle(
-                move || {
-                    chain.import_execution_payload_envelope(
-                        available_envelope,
-                        block_root,
-                        payload_verification_status,
-                    )
-                },
-                "range_sync_envelope_import",
-            )
-            .await
-            .map_err(|e| EnvelopeError::BeaconChainError(Box::new(e)))?;
+        // Propagate both the spawn_blocking_handle (outer `?`) and the import_execution_payload_envelope error (inner `?`).
+        // So a failed envelope import returns Err(EnvelopeError) and retried
+        self.spawn_blocking_handle(
+            move || {
+                chain.import_execution_payload_envelope(
+                    available_envelope,
+                    block_root,
+                    payload_verification_status,
+                )
+            },
+            "range_sync_envelope_import",
+        )
+        .await
+        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(e)))??;
 
         Ok(())
     }

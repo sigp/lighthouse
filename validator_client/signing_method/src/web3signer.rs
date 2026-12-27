@@ -38,6 +38,7 @@ pub enum ForkName {
     Fulu,
     Gloas,
     Heze,
+    Izar,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -152,6 +153,11 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> Web3SignerObject<'a, E, Pa
                 block: None,
                 block_header: Some(block.block_header()),
             }),
+            BeaconBlock::Izar(_) => Ok(Web3SignerObject::BeaconBlock {
+                version: ForkName::Izar,
+                block: None,
+                block_header: Some(block.block_header()),
+            }),
         }
     }
 
@@ -221,9 +227,9 @@ mod tests {
     use super::*;
     use bls::FixedBytesExtended;
     use builder_types::RequestAuthData;
-    use types::{FullPayload, MainnetEthSpec};
+    use types::{FullPayload, Spec};
 
-    type E = MainnetEthSpec;
+    type E = Spec;
     type Payload = FullPayload<E>;
 
     fn dummy_fork_info() -> ForkInfo {

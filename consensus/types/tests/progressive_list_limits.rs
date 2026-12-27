@@ -1,5 +1,8 @@
 use ssz::{Decode, Encode};
-use ssz_types::{ProgressiveVariableList, typenum::Unsigned};
+use ssz_types::{
+    ProgressiveVariableList,
+    typenum::{U0, Unsigned},
+};
 use types::{test_utils::test_arbitrary_instance, *};
 
 fn round_trip<T: Encode + Decode>(value: &T) -> Result<T, ssz::DecodeError> {
@@ -41,7 +44,8 @@ fn check_limits<E: EthSpec>() {
         E::MaxAttesterSlashingsElectra
     );
     check!(block, body.attestations, E::MaxAttestationsElectra);
-    check!(block, body.deposits, E::MaxDeposits);
+    // Gloas removed legacy deposits, so the list only permits the empty list.
+    check!(block, body.deposits, U0);
     check!(block, body.voluntary_exits, E::MaxVoluntaryExits);
     check!(
         block,
@@ -108,30 +112,29 @@ fn progressive_list_limits() {
 #[test]
 fn progressive_block_body_errors_propagate() {
     type E = Spec;
-    for fork in [ForkName::Gloas, ForkName::Heze] {
+    for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
         let spec = fork.make_genesis_spec(E::default_spec());
         let mut block = BeaconBlock::<E>::empty(&spec);
         let mut body = block.body_mut();
         if fork == ForkName::Gloas {
-            body.set_deposits_from_iter(vec![
-                test_arbitrary_instance();
-                <E as EthSpec>::MaxDeposits::to_usize()
-            ])
-            .unwrap();
+            // The deposits list has a limit of zero in Gloas.
+            body.set_deposits_from_iter(vec![]).unwrap();
             assert!(matches!(
                 body.deposits_push(test_arbitrary_instance()),
                 Err(BeaconStateError::SszTypesError(_))
             ));
             assert!(matches!(
-                body.set_deposits_from_iter(vec![
-                    test_arbitrary_instance();
-                    <E as EthSpec>::MaxDeposits::to_usize() + 1
-                ]),
+                body.set_deposits_from_iter(vec![test_arbitrary_instance()]),
                 Err(BeaconStateError::SszTypesError(_))
             ));
         } else {
+            // EIP-8015 removes the deposits list from Heze onwards.
             assert!(matches!(
                 body.deposits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+            assert!(matches!(
+                body.set_deposits_from_iter(vec![]),
                 Err(BeaconStateError::IncorrectStateVariant)
             ));
         }
@@ -153,14 +156,7 @@ fn progressive_block_body_errors_propagate() {
             body.voluntary_exits_push(test_arbitrary_instance()),
             Err(BeaconStateError::SszTypesError(_))
         ));
-        if fork == ForkName::Gloas {
-            assert_eq!(
-                block.body().deposits().unwrap().len(),
-                <E as EthSpec>::MaxDeposits::to_usize()
-            );
-        } else {
-            assert!(block.body().deposits().is_err());
-        }
+        assert!(block.body().deposits().is_empty());
     }
 }
 

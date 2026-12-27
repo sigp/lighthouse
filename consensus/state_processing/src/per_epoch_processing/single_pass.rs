@@ -560,10 +560,18 @@ pub fn process_ptc_window<E: EthSpec>(
 
     // Build a committee cache for the lookahead epoch (beyond the normal Next bound)
     let committee_cache = state.initialize_committee_cache_for_lookahead(next_epoch, spec)?;
+    // Collect the effective balances once, as looking up each candidate in the tree is slow.
+    // TODO(gloas): consider using the epoch cache here.
+    let effective_balances: Vec<u64> = state
+        .validators()
+        .iter()
+        .map(|validator| validator.effective_balance)
+        .collect();
 
     for i in 0..slots_per_epoch {
         let slot = start_slot.safe_add(i as u64)?;
-        let ptc = state.compute_ptc_with_cache(slot, &committee_cache, spec)?;
+        let ptc =
+            state.compute_ptc_with_cache(slot, &committee_cache, &effective_balances, spec)?;
         let ptc_u64: Vec<u64> = ptc.into_iter().map(|v| v as u64).collect();
         let entry = ssz_types::FixedVector::new(ptc_u64)
             .map_err(|e| Error::BeaconStateError(BeaconStateError::SszTypesError(e)))?;

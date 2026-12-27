@@ -2,7 +2,7 @@ use crate::custody_context::NodeCustodyType;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
-use types::{Checkpoint, Hash256};
+use types::{ChainSpec, Checkpoint, Epoch, Hash256};
 
 pub const DEFAULT_FORK_CHOICE_BEFORE_PROPOSAL_TIMEOUT: u64 = 250;
 
@@ -49,10 +49,21 @@ pub struct ChainConfig {
     pub builder_fallback_epochs_since_finalization: usize,
     /// Whether any chain health checks should be considered when deciding whether to use the builder API.
     pub builder_fallback_disable_checks: bool,
+    /// Post-Gloas: number of slots for which a builder's bids are ignored after it fails to reveal
+    /// the payload for a sufficiently-attested block that carried its bid.
+    ///
+    /// Never less than `SLOTS_PER_EPOCH`; smaller values are raised to that minimum.
+    pub builder_fallback_ban_slots: u64,
+    /// Post-Gloas: open builder bid streams for the stored `builder_preferences` entries of this
+    /// node's upcoming proposals, and use a stream's latest bid at block production.
+    pub builder_bid_streaming: bool,
+    /// Post-Gloas: timeout of a bid request to a builder, also sent to the builder as
+    /// `X-Timeout-Ms`. Bid streams do not use it.
+    pub builder_bid_timeout: Duration,
     /// When set to `true`, forget any valid/invalid/optimistic statuses in fork choice during start
     /// up.
     pub always_reset_payload_statuses: bool,
-    /// Whether to apply paranoid checks to blocks proposed by this beacon node.
+    /// Whether to re-check signatures of operations in blocks proposed by this node.
     pub paranoid_block_proposal: bool,
     /// Optionally set timeout for calls to checkpoint sync endpoint.
     pub checkpoint_sync_url_timeout: u64,
@@ -109,6 +120,9 @@ pub struct ChainConfig {
     /// Whether the Fast Confirmation Rule (FCR), which feeds `confirmed_root` into the
     /// EL's `safe_block_hash` for faster block confirmation, is enabled.
     pub fast_confirmation: FastConfirmationMode,
+    /// Overrides `ChainSpec::attester_slashings_disabled_epoch` (EIP-8560).
+    #[serde(default)]
+    pub attester_slashings_disabled_epoch: Option<Epoch>,
     /// Disable proposer re-org
     pub disable_proposer_reorg: bool,
     /// Verify the recomputed execution block hash of Gloas payload envelopes during historical
@@ -137,6 +151,17 @@ impl FastConfirmationMode {
     }
 }
 
+impl ChainConfig {
+    pub fn attester_slashings_disabled(&self, epoch: Epoch, spec: &ChainSpec) -> bool {
+        // EIP-8560 ends at Izar.
+        epoch
+            >= self
+                .attester_slashings_disabled_epoch
+                .unwrap_or(spec.attester_slashings_disabled_epoch)
+            && !spec.fork_name_at_epoch(epoch).izar_enabled()
+    }
+}
+
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
@@ -150,6 +175,11 @@ impl Default for ChainConfig {
             builder_fallback_skips_per_epoch: 8,
             builder_fallback_epochs_since_finalization: 3,
             builder_fallback_disable_checks: false,
+            builder_fallback_ban_slots: 32,
+            builder_bid_streaming: false,
+            builder_bid_timeout: Duration::from_millis(
+                builder_client::builder_http_client::DEFAULT_GET_EXECUTION_PAYLOAD_BID_TIMEOUT_MILLIS,
+            ),
             always_reset_payload_statuses: false,
             paranoid_block_proposal: false,
             checkpoint_sync_url_timeout: 60,
@@ -171,11 +201,52 @@ impl Default for ChainConfig {
             invalid_block_roots: HashSet::new(),
             ignore_ws_check: false,
             disable_get_blobs: false,
-            enable_partial_columns: false,
+            enable_partial_columns: true,
             node_custody_type: NodeCustodyType::Fullnode,
             fast_confirmation: FastConfirmationMode::Disabled,
+            attester_slashings_disabled_epoch: None,
             disable_proposer_reorg: false,
             verify_envelope_payload_hash_on_cl: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod attester_slashings_tests {
+    use super::*;
+    use types::{EthSpec, ForkName, MainnetEthSpec};
+
+    #[test]
+    fn disabled_from_configured_epoch() {
+        let mut spec = ForkName::Fulu.make_genesis_spec(MainnetEthSpec::default_spec());
+        spec.gloas_fork_epoch = Some(Epoch::new(10));
+        let config = ChainConfig::default();
+
+        // The default epoch is never, also after Gloas.
+        assert!(!config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The configured epoch does not have to be a fork epoch.
+        spec.attester_slashings_disabled_epoch = Epoch::new(5);
+        assert!(!config.attester_slashings_disabled(Epoch::new(4), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(5), &spec));
+        assert!(config.attester_slashings_disabled(Epoch::new(10), &spec));
+
+        // The rule ends at Izar.
+        spec.izar_fork_epoch = Some(Epoch::new(20));
+        assert!(config.attester_slashings_disabled(Epoch::new(19), &spec));
+        assert!(!config.attester_slashings_disabled(Epoch::new(20), &spec));
+
+        // The CLI override wins over the network config.
+        let early = ChainConfig {
+            attester_slashings_disabled_epoch: Some(Epoch::new(2)),
+            ..ChainConfig::default()
+        };
+        assert!(early.attester_slashings_disabled(Epoch::new(2), &spec));
+
+        let allow = ChainConfig {
+            attester_slashings_disabled_epoch: Some(Epoch::max_value()),
+            ..ChainConfig::default()
+        };
+        assert!(!allow.attester_slashings_disabled(Epoch::new(10), &spec));
     }
 }

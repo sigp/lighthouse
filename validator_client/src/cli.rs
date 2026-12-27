@@ -410,6 +410,39 @@ pub struct ValidatorClient {
 
     #[clap(
         long,
+        value_name = "NETWORK_ADDRESSES",
+        value_delimiter = ',',
+        help = "Comma-separated HTTP(S) URLs of ePBS builders. From Gloas, used as the global \
+                builder list when builder_definitions.yml contains no builders. A non-empty \
+                file list takes precedence.",
+        display_order = 0
+    )]
+    pub builder_urls: Option<Vec<String>>,
+
+    #[clap(
+        long,
+        value_name = "GWEI",
+        help = "Fallback minimum total builder payment in gwei from Gloas. Used when \
+                builder_definitions.yml leaves the global min_bid at 0. Any other file value \
+                takes precedence, as do per-validator and per-builder values. Bids below this \
+                value rank last.",
+        display_order = 0
+    )]
+    pub builder_min_bid: Option<u64>,
+
+    #[clap(
+        long,
+        value_name = "GWEI",
+        requires = "builder_urls",
+        help = "Maximum trusted execution payment in gwei for each URL in --builder-urls. \
+                Defaults to 0. Applies from Gloas when builder_definitions.yml contains no \
+                builders. Per-validator builder configurations take precedence.",
+        display_order = 0
+    )]
+    pub builder_max_execution_payment: Option<u64>,
+
+    #[clap(
+        long,
         value_name = "UNIX-TIMESTAMP",
         help = "This flag takes a unix timestamp value that will be used to override the \
                 timestamp used in the builder api registration.",
@@ -420,9 +453,10 @@ pub struct ValidatorClient {
     #[clap(
         long,
         value_name = "INTEGER",
-        requires = "builder_proposals",
-        help = "The gas limit to be used in all builder proposals for all validators managed \
-                by this validator client. If this value is not set, the gas limit schedule from \
+        help = "The gas limit for all validators managed by this validator client. \
+                pre-Gloas, it is sent to builders in the validator registration. \
+                post-Gloas, it is the target_gas_limit in proposer preferences. \
+                If this value is not set, the gas limit schedule from \
                 the network config is used, falling back to a default of 60,000,000. Note this \
                 will not necessarily be used if the gas limit set here moves too far from the \
                 previous block's gas limit.",
@@ -456,7 +490,9 @@ pub struct ValidatorClient {
         help = "Defines the boost factor, \
                 a percentage multiplier to apply to the builder's payload value \
                 when choosing between a builder payload header and payload from \
-                the local execution node.",
+                the local execution node. From Gloas, used when builder_definitions.yml \
+                leaves the global builder_boost_factor at 100. Per-validator values in \
+                builder_definitions.yml and validator_definitions.yml take precedence.",
         conflicts_with = "prefer_builder_proposals",
         display_order = 0
     )]
@@ -465,7 +501,8 @@ pub struct ValidatorClient {
     #[clap(
         long,
         help = "If this flag is set, Lighthouse will always prefer blocks \
-                constructed by builders, regardless of payload value.",
+                constructed by builders, regardless of payload value. From Gloas, used \
+                when builder_definitions.yml leaves the global builder_boost_factor at 100.",
         display_order = 0,
         help_heading = FLAG_HEADER
     )]

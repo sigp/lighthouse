@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 const PASSWORD_BYTES: &[u8] = &[42, 50, 37];
 pub const TEST_DEFAULT_FEE_RECIPIENT: Address = Address::repeat_byte(42);
 
-type E = MainnetEthSpec;
+type E = Spec;
 
 struct ApiTester {
     client: ValidatorClientHttpClient,
@@ -219,7 +219,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_lighthouse_spec(self) -> Self {
-        let result = if self.spec.is_heze_scheduled() {
+        let result = if self.spec.is_izar_scheduled() {
+            self.client
+                .get_lighthouse_spec::<ConfigAndPresetIzar>()
+                .await
+                .map(|res| ConfigAndPreset::Izar(res.data))
+        } else if self.spec.is_heze_scheduled() {
             self.client
                 .get_lighthouse_spec::<ConfigAndPresetHeze>()
                 .await
@@ -1151,6 +1156,67 @@ async fn builder_configuration_lifecycle() {
         tester.client.get_builder_config(&validator).await.unwrap(),
         inherited
     );
+}
+
+#[tokio::test]
+async fn builder_configuration_uses_validator_definitions_boost_factor() {
+    let (tester, validator) = builder_configuration_tester().await;
+    tester
+        .configured_builders
+        .insert(BuilderDefinition {
+            enabled: true,
+            url: "https://global-builder.example".parse().unwrap(),
+            auth_data: None,
+            builder_pubkeys: vec![],
+            max_execution_payment: 0,
+            min_bid: None,
+            builder_boost_factor: Some(95),
+        })
+        .unwrap();
+    let boosts = |config: BuilderConfig| {
+        (
+            config.builder_boost_factor.unwrap().value,
+            config.builders.unwrap()[0]
+                .builder_boost_factor
+                .unwrap()
+                .value,
+        )
+    };
+    let get = |tester: &ApiTester| {
+        let client = tester.client.clone();
+        async move { boosts(client.get_builder_config(&validator).await.unwrap()) }
+    };
+
+    assert_eq!(get(&tester).await, (100, 95));
+
+    let tester = tester.set_builder_boost_factor(0, 50).await;
+    assert_eq!(get(&tester).await, (50, 50));
+
+    let tester = tester.set_prefer_builder_proposals(0, true).await;
+    assert_eq!(get(&tester).await, (u64::MAX, u64::MAX));
+
+    let tester = tester.set_prefer_builder_proposals(0, false).await;
+    assert_eq!(get(&tester).await, (50, 50));
+
+    tester
+        .client
+        .post_builder_config(
+            &validator,
+            &BuilderConfig {
+                builder_boost_factor: Some(Quoted { value: 30 }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(get(&tester).await, (30, 30));
+
+    tester
+        .client
+        .delete_builder_config(&validator)
+        .await
+        .unwrap();
+    assert_eq!(get(&tester).await, (50, 50));
 }
 
 #[tokio::test]

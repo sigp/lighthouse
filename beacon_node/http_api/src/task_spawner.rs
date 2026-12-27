@@ -1,6 +1,7 @@
 use beacon_processor::{BeaconProcessorSend, BlockingOrAsync, Work, WorkEvent};
 use serde::Serialize;
 use std::future::Future;
+use std::pin::Pin;
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use types::EthSpec;
 use warp::reply::{Reply, Response};
@@ -104,62 +105,68 @@ impl<E: EthSpec> TaskSpawner<E> {
     }
 
     /// Executes an async task which may return a `Rejection`, which will be converted to a response.
-    pub async fn spawn_async_with_rejection(
+    pub fn spawn_async_with_rejection(
         self,
         priority: Priority,
         func: impl Future<Output = Result<Response, warp::Rejection>> + Send + Sync + 'static,
-    ) -> Response {
-        let result = self
-            .spawn_async_with_rejection_no_conversion(priority, func)
-            .await;
-        convert_rejection(result).await
+    ) -> impl Future<Output = Response> {
+        let result = self.spawn_async_with_rejection_no_conversion(priority, func);
+        async move { convert_rejection(result.await).await }
     }
 
     /// Same as `spawn_async_with_rejection` but returning a result with the unhandled rejection.
     ///
     /// If you call this function you MUST convert the rejection to a response and not let it
     /// propagate into Warp's filters. See `convert_rejection`.
-    pub async fn spawn_async_with_rejection_no_conversion(
+    pub fn spawn_async_with_rejection_no_conversion(
         self,
         priority: Priority,
         func: impl Future<Output = Result<Response, warp::Rejection>> + Send + Sync + 'static,
-    ) -> Result<Response, warp::Rejection> {
-        if let Some(beacon_processor_send) = &self.beacon_processor_send {
-            // Create a wrapper future that will execute `func` and send the
-            // result to a channel held by this thread.
-            let (tx, rx) = oneshot::channel();
-            let process_fn = async move {
-                // Await the future, collect the return value.
-                let func_result = func.await;
-                // Send the result down the channel. Ignore any failures; the
-                // send can only fail if the receiver is dropped.
-                let _ = tx.send(func_result);
-            };
+    ) -> impl Future<Output = Result<Response, warp::Rejection>> {
+        // Box `func` so it stays within the recursion limit
+        // https://github.com/rust-lang/rust/pull/164209
+        let func: Pin<Box<dyn Future<Output = _> + Send + Sync>> = Box::pin(func);
+        async move {
+            if let Some(beacon_processor_send) = &self.beacon_processor_send {
+                // Create a wrapper future that will execute `func` and send the
+                // result to a channel held by this thread.
+                let (tx, rx) = oneshot::channel();
+                let process_fn = async move {
+                    // Await the future, collect the return value.
+                    let func_result = func.await;
+                    // Send the result down the channel. Ignore any failures; the
+                    // send can only fail if the receiver is dropped.
+                    let _ = tx.send(func_result);
+                };
 
-            // Send the function to the beacon processor for execution at some arbitrary time.
-            send_to_beacon_processor(
-                beacon_processor_send,
-                priority,
-                BlockingOrAsync::Async(Box::pin(process_fn)),
-                rx,
-            )
-            .await
-            .and_then(|x| x)
-        } else {
-            // There is no beacon processor so spawn a task directly on the
-            // tokio executor.
-            tokio::task::spawn(func)
+                // Send the function to the beacon processor for execution at some arbitrary time.
+                send_to_beacon_processor(
+                    beacon_processor_send,
+                    priority,
+                    BlockingOrAsync::Async(Box::pin(process_fn)),
+                    rx,
+                )
                 .await
-                .map_err(|_| {
-                    warp_utils::reject::custom_server_error("Tokio failed to spawn task".into())
-                })
                 .and_then(|x| x)
+            } else {
+                // There is no beacon processor so spawn a task directly on the
+                // tokio executor.
+                tokio::task::spawn(func)
+                    .await
+                    .map_err(|_| {
+                        warp_utils::reject::custom_server_error("Tokio failed to spawn task".into())
+                    })
+                    .and_then(|x| x)
+            }
         }
     }
 
     pub fn try_send(&self, work_event: WorkEvent<E>) -> Result<(), warp::Rejection> {
         if let Some(beacon_processor_send) = &self.beacon_processor_send {
-            let error_message = match beacon_processor_send.try_send(work_event) {
+            let error_message = match beacon_processor_send
+                .try_send(work_event)
+                .map_err(|error| *error)
+            {
                 Ok(()) => None,
                 Err(TrySendError::Full(_)) => {
                     Some("The task was dropped. The server is overloaded.")
@@ -194,7 +201,10 @@ async fn send_to_beacon_processor<E: EthSpec, T>(
     process_fn: BlockingOrAsync,
     rx: oneshot::Receiver<T>,
 ) -> Result<T, warp::Rejection> {
-    let error_message = match beacon_processor_send.try_send(priority.work_event(process_fn)) {
+    let error_message = match beacon_processor_send
+        .try_send(priority.work_event(process_fn))
+        .map_err(|error| *error)
+    {
         Ok(()) => {
             match rx.await {
                 // The beacon processor executed the task and sent a result.

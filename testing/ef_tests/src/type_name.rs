@@ -60,6 +60,7 @@ type_name_generic!(BeaconBlockBodyElectra, "BeaconBlockBody");
 type_name_generic!(BeaconBlockBodyFulu, "BeaconBlockBody");
 type_name_generic!(BeaconBlockBodyGloas, "BeaconBlockBody");
 type_name_generic!(BeaconBlockBodyHeze, "BeaconBlockBody");
+type_name_generic!(BeaconBlockBodyIzar, "BeaconBlockBody");
 type_name!(BeaconBlockHeader);
 type_name_generic!(BeaconState);
 type_name!(BlobIdentifier);
@@ -81,6 +82,13 @@ type_name!(BuilderDepositRequest);
 type_name!(BuilderExitRequest);
 type_name!(BuilderPendingPayment);
 type_name!(BuilderPendingWithdrawal);
+type_name!(BuilderPqRegistration, "BuilderPQRegistration");
+type_name!(BuilderPqRegistrationRequest, "BuilderPQRegistrationRequest");
+type_name!(ValidatorPqRegistration, "ValidatorPQRegistration");
+type_name!(
+    ValidatorPqRegistrationRequest,
+    "ValidatorPQRegistrationRequest"
+);
 type_name!(WithdrawalRequest);
 type_name_generic!(ExecutionPayload);
 type_name_generic!(ExecutionPayloadBellatrix, "ExecutionPayload");
@@ -90,6 +98,7 @@ type_name_generic!(ExecutionPayloadElectra, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadFulu, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadGloas, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadHeze, "ExecutionPayload");
+type_name_generic!(ExecutionPayloadIzar, "ExecutionPayload");
 type_name_generic!(FullPayload, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadHeader);
 type_name_generic!(ExecutionPayloadHeaderBellatrix, "ExecutionPayloadHeader");
@@ -98,13 +107,10 @@ type_name_generic!(ExecutionPayloadHeaderDeneb, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadHeaderElectra, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadHeaderFulu, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadBid);
-type_name_generic!(ExecutionPayloadBidGloas, "ExecutionPayloadBid");
-type_name_generic!(ExecutionPayloadBidHeze, "ExecutionPayloadBid");
 type_name_generic!(SignedExecutionPayloadBid);
-type_name_generic!(SignedExecutionPayloadBidGloas, "SignedExecutionPayloadBid");
-type_name_generic!(SignedExecutionPayloadBidHeze, "SignedExecutionPayloadBid");
 type_name_generic!(ExecutionRequestsElectra, "ExecutionRequests");
 type_name_generic!(ExecutionRequestsGloas, "ExecutionRequests");
+type_name_generic!(ExecutionRequestsHeze, "ExecutionRequests");
 type_name_generic!(ExecutionPayloadEnvelope);
 type_name_generic!(SignedExecutionPayloadEnvelope);
 type_name_generic!(BlindedPayload, "ExecutionPayloadHeader");
@@ -122,6 +128,7 @@ type_name_generic!(LightClientBootstrapCapella, "LightClientBootstrap");
 type_name_generic!(LightClientBootstrapDeneb, "LightClientBootstrap");
 type_name_generic!(LightClientBootstrapElectra, "LightClientBootstrap");
 type_name_generic!(LightClientBootstrapFulu, "LightClientBootstrap");
+type_name_generic!(LightClientBootstrapGloas, "LightClientBootstrap");
 type_name_generic!(LightClientFinalityUpdate);
 type_name_generic!(LightClientFinalityUpdateAltair, "LightClientFinalityUpdate");
 type_name_generic!(
@@ -134,12 +141,14 @@ type_name_generic!(
     "LightClientFinalityUpdate"
 );
 type_name_generic!(LightClientFinalityUpdateFulu, "LightClientFinalityUpdate");
+type_name_generic!(LightClientFinalityUpdateGloas, "LightClientFinalityUpdate");
 type_name_generic!(LightClientHeader);
 type_name_generic!(LightClientHeaderAltair, "LightClientHeader");
 type_name_generic!(LightClientHeaderCapella, "LightClientHeader");
 type_name_generic!(LightClientHeaderDeneb, "LightClientHeader");
 type_name_generic!(LightClientHeaderElectra, "LightClientHeader");
 type_name_generic!(LightClientHeaderFulu, "LightClientHeader");
+type_name_generic!(LightClientHeaderGloas, "LightClientHeader");
 type_name_generic!(LightClientOptimisticUpdate);
 type_name_generic!(
     LightClientOptimisticUpdateAltair,
@@ -161,12 +170,17 @@ type_name_generic!(
     LightClientOptimisticUpdateFulu,
     "LightClientOptimisticUpdate"
 );
+type_name_generic!(
+    LightClientOptimisticUpdateGloas,
+    "LightClientOptimisticUpdate"
+);
 type_name_generic!(LightClientUpdate);
 type_name_generic!(LightClientUpdateAltair, "LightClientUpdate");
 type_name_generic!(LightClientUpdateCapella, "LightClientUpdate");
 type_name_generic!(LightClientUpdateDeneb, "LightClientUpdate");
 type_name_generic!(LightClientUpdateElectra, "LightClientUpdate");
 type_name_generic!(LightClientUpdateFulu, "LightClientUpdate");
+type_name_generic!(LightClientUpdateGloas, "LightClientUpdate");
 type_name_generic!(PendingAttestation);
 type_name_generic!(PayloadAttestation);
 type_name!(PayloadAttestationData);

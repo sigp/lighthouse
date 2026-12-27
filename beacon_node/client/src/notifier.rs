@@ -157,7 +157,7 @@ pub fn spawn_notifier<T: BeaconChainTypes>(
                     let current_oldest_block_slot =
                         beacon_chain.store.get_anchor_info().oldest_block_slot;
                     sync_distance = current_oldest_block_slot
-                        .saturating_sub(beacon_chain.genesis_backfill_slot);
+                        .saturating_sub(beacon_chain.genesis_backfill_slot());
                     speedo
                         // For backfill sync use a fake slot which is the distance we've progressed
                         // from the starting `original_oldest_block_slot`.
@@ -167,37 +167,32 @@ pub fn spawn_notifier<T: BeaconChainTypes>(
                         );
                 }
                 SyncState::CustodyBackFillSyncing { .. } => {
-                    match beacon_chain.store.get_data_column_custody_info() {
-                        Ok(data_column_custody_info) => {
-                            if let Some(earliest_data_column_slot) = data_column_custody_info
-                                .and_then(|info| info.earliest_data_column_slot)
-                                && let Some(da_boundary) = beacon_chain
-                                    .custody_context
-                                    .column_data_availability_boundary()
-                            {
-                                sync_distance = earliest_data_column_slot.saturating_sub(
-                                    da_boundary.start_slot(T::EthSpec::slots_per_epoch()),
-                                );
+                    if let Some(earliest_data_column_slot) = beacon_chain
+                        .store
+                        .get_data_column_custody_info()
+                        .and_then(|info| info.earliest_data_column_slot)
+                        && let Some(da_boundary) = beacon_chain
+                            .custody_context
+                            .column_data_availability_boundary()
+                    {
+                        sync_distance = earliest_data_column_slot
+                            .saturating_sub(da_boundary.start_slot(T::EthSpec::slots_per_epoch()));
 
-                                // We keep track of our starting point for custody backfill sync
-                                // so we can measure our speed of progress.
-                                if original_earliest_data_column_slot.is_none() {
-                                    original_earliest_data_column_slot =
-                                        Some(earliest_data_column_slot)
-                                }
-
-                                if let Some(original_earliest_data_column_slot) =
-                                    original_earliest_data_column_slot
-                                {
-                                    speedo.observe(
-                                        original_earliest_data_column_slot
-                                            .saturating_sub(earliest_data_column_slot),
-                                        Instant::now(),
-                                    );
-                                }
-                            }
+                        // We keep track of our starting point for custody backfill sync
+                        // so we can measure our speed of progress.
+                        if original_earliest_data_column_slot.is_none() {
+                            original_earliest_data_column_slot = Some(earliest_data_column_slot)
                         }
-                        Err(e) => error!(error=?e, "Unable to get data column custody info"),
+
+                        if let Some(original_earliest_data_column_slot) =
+                            original_earliest_data_column_slot
+                        {
+                            speedo.observe(
+                                original_earliest_data_column_slot
+                                    .saturating_sub(earliest_data_column_slot),
+                                Instant::now(),
+                            );
+                        }
                     }
                 }
                 SyncState::SyncingFinalized { .. }
@@ -260,7 +255,7 @@ pub fn spawn_notifier<T: BeaconChainTypes>(
                         est_time = estimated_time_pretty(
                             speedo.estimated_time_till_slot(
                                 original_oldest_block_slot
-                                    .saturating_sub(beacon_chain.genesis_backfill_slot)
+                                    .saturating_sub(beacon_chain.genesis_backfill_slot())
                             )
                         ),
                         "Downloading historical blocks"
@@ -271,7 +266,7 @@ pub fn spawn_notifier<T: BeaconChainTypes>(
                         est_time = estimated_time_pretty(
                             speedo.estimated_time_till_slot(
                                 original_oldest_block_slot
-                                    .saturating_sub(beacon_chain.genesis_backfill_slot)
+                                    .saturating_sub(beacon_chain.genesis_backfill_slot())
                             )
                         ),
                         "Downloading historical blocks"
@@ -563,7 +558,7 @@ fn methods_required_for_fork(
                 missing_methods.push(ENGINE_NEW_PAYLOAD_V4);
             }
         }
-        ForkName::Gloas | ForkName::Heze => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
             if !capabilities.get_payload_v6 {
                 missing_methods.push(ENGINE_GET_PAYLOAD_V6);
             }

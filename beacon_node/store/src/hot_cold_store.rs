@@ -72,6 +72,10 @@ pub struct HotColdDB<E: EthSpec, Hot: ItemStore, Cold: ItemStore> {
     pub hot_db: Hot,
     /// LRU cache of deserialized blocks and blobs. Updated whenever a block or blob is loaded.
     block_cache: Option<Mutex<BlockCache<E>>>,
+    /// Cache of the `DataColumnCustodyInfo` DB item (`None` if absent from the DB).
+    ///
+    /// This is set on startup, so should always be `Some` for blob enabled networks.
+    data_column_custody_info_cache: RwLock<Option<DataColumnCustodyInfo>>,
     /// Cache of beacon states.
     ///
     /// LOCK ORDERING: this lock must always be locked *after* the `split` if both are required.
@@ -92,7 +96,6 @@ struct BlockCache<E: EthSpec> {
     block_cache: LruCache<Hash256, SignedBeaconBlock<E>>,
     blob_cache: LruCache<Hash256, BlobSidecarList<E>>,
     data_column_cache: LruCache<Hash256, HashMap<ColumnIndex, Arc<DataColumnSidecar<E>>>>,
-    data_column_custody_info_cache: Option<DataColumnCustodyInfo>,
 }
 
 impl<E: EthSpec> BlockCache<E> {
@@ -101,7 +104,6 @@ impl<E: EthSpec> BlockCache<E> {
             block_cache: LruCache::new(size),
             blob_cache: LruCache::new(size),
             data_column_cache: LruCache::new(size),
-            data_column_custody_info_cache: None,
         }
     }
     pub fn put_block(&mut self, block_root: Hash256, block: SignedBeaconBlock<E>) {
@@ -115,12 +117,6 @@ impl<E: EthSpec> BlockCache<E> {
             .entry(block_root)
             .or_insert_with(Default::default)
             .insert(*data_column.index(), data_column);
-    }
-    pub fn put_data_column_custody_info(
-        &mut self,
-        data_column_custody_info: Option<DataColumnCustodyInfo>,
-    ) {
-        self.data_column_custody_info_cache = data_column_custody_info;
     }
     pub fn get_block<'a>(&'a mut self, block_root: &Hash256) -> Option<&'a SignedBeaconBlock<E>> {
         self.block_cache.get(block_root)
@@ -138,9 +134,6 @@ impl<E: EthSpec> BlockCache<E> {
         self.data_column_cache
             .get(block_root)
             .and_then(|map| map.get(column_index).cloned())
-    }
-    pub fn get_data_column_custody_info(&self) -> Option<DataColumnCustodyInfo> {
-        self.data_column_custody_info_cache.clone()
     }
     pub fn delete_block(&mut self, block_root: &Hash256) {
         let _ = self.block_cache.remove(block_root);
@@ -235,6 +228,7 @@ impl<E: EthSpec> HotColdDB<E, MemoryStore, MemoryStore> {
             hot_db: MemoryStore::open(),
             block_cache: (config.block_cache_size > 0)
                 .then(|| Mutex::new(BlockCache::new(config.block_cache_size))),
+            data_column_custody_info_cache: RwLock::new(None),
             state_cache: Mutex::new(StateCache::new(
                 config.state_cache_size,
                 config.state_cache_headroom,
@@ -278,15 +272,20 @@ impl<E: EthSpec> HotColdDB<E, BeaconNodeBackend, BeaconNodeBackend> {
         let anchor_info = RwLock::new(Self::load_anchor_info(&hot_db)?);
         debug!(?anchor_info, "Loaded anchor info");
 
+        let blobs_db = BeaconNodeBackend::open(&config, blobs_db_path)?;
+        let data_column_custody_info =
+            blobs_db.get::<DataColumnCustodyInfo>(&DATA_COLUMN_CUSTODY_INFO_KEY)?;
+
         let db = HotColdDB {
             split: RwLock::new(Split::default()),
             anchor_info,
             data_info: RwLock::new(DataInfo::default()),
-            blobs_db: BeaconNodeBackend::open(&config, blobs_db_path)?,
+            blobs_db,
             cold_db: BeaconNodeBackend::open(&config, cold_path)?,
             hot_db,
             block_cache: (config.block_cache_size > 0)
                 .then(|| Mutex::new(BlockCache::new(config.block_cache_size))),
+            data_column_custody_info_cache: RwLock::new(data_column_custody_info),
             state_cache: Mutex::new(StateCache::new(
                 config.state_cache_size,
                 config.state_cache_headroom,
@@ -978,11 +977,7 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
         self.blobs_db
             .put(&DATA_COLUMN_CUSTODY_INFO_KEY, &data_column_custody_info)?;
 
-        self.block_cache.as_ref().inspect(|cache| {
-            cache
-                .lock()
-                .put_data_column_custody_info(Some(data_column_custody_info))
-        });
+        *self.data_column_custody_info_cache.write() = Some(data_column_custody_info);
 
         Ok(())
     }
@@ -1465,59 +1460,28 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
         &self,
         batch: Vec<StoreOp<E>>,
     ) -> Result<(), Error> {
-        let mut blobs_to_delete = Vec::new();
-        let mut data_columns_to_delete = Vec::new();
         let (blobs_ops, hot_db_ops): (Vec<StoreOp<E>>, Vec<StoreOp<E>>) =
-            batch.into_iter().partition(|store_op| match store_op {
-                StoreOp::PutBlobs(_, _) | StoreOp::PutDataColumns(_, _) => true,
-                StoreOp::DeleteBlobs(block_root) => {
-                    match self.get_blobs(block_root) {
-                        Ok(BlobSidecarListFromRoot::Blobs(blob_sidecar_list)) => {
-                            blobs_to_delete.push((*block_root, blob_sidecar_list));
-                        }
-                        Ok(BlobSidecarListFromRoot::NoBlobs | BlobSidecarListFromRoot::NoRoot) => {}
-                        Err(e) => {
-                            error!(
-                                %block_root,
-                                error = ?e,
-                                "Error getting blobs"
-                            );
-                        }
-                    }
-                    true
-                }
-                StoreOp::DeleteDataColumns(block_root, indices, fork_name) => {
-                    match indices
-                        .iter()
-                        .map(|index| self.get_data_column(block_root, index, *fork_name))
-                        .collect::<Result<Vec<_>, _>>()
-                    {
-                        Ok(data_column_sidecar_list_opt) => {
-                            let data_column_sidecar_list = data_column_sidecar_list_opt
-                                .into_iter()
-                                .flatten()
-                                .collect::<Vec<_>>();
-                            // Must push the same number of items as StoreOp::DeleteDataColumns items to
-                            // prevent a `HotColdDBError::Rollback` error below in case of rollback
-                            data_columns_to_delete.push((*block_root, data_column_sidecar_list));
-                        }
-                        Err(e) => {
-                            error!(
-                                %block_root,
-                                error = ?e,
-                                "Error getting data columns"
-                            );
-                        }
-                    }
-                    true
-                }
-                StoreOp::PutBlock(_, _) | StoreOp::DeleteBlock(_) => false,
-                _ => false,
+            batch.into_iter().partition(|store_op| {
+                matches!(
+                    store_op,
+                    StoreOp::PutBlobs(..)
+                        | StoreOp::PutDataColumns(..)
+                        | StoreOp::DeleteBlobs(..)
+                        | StoreOp::DeleteDataColumns(..)
+                )
+            });
+        // Delete blobs after the hot DB write, so a crash can't leave a block without its blobs.
+        let (blobs_delete_ops, blobs_ops): (Vec<StoreOp<E>>, Vec<StoreOp<E>>) =
+            blobs_ops.into_iter().partition(|store_op| {
+                matches!(
+                    store_op,
+                    StoreOp::DeleteBlobs(..) | StoreOp::DeleteDataColumns(..)
+                )
             });
 
         // Update database whilst holding a lock on cache, to ensure that the cache updates
         // atomically with the database.
-        let guard = self.block_cache.as_ref().map(|cache| cache.lock());
+        let mut guard = self.block_cache.as_ref().map(|cache| cache.lock());
 
         let blob_cache_ops = blobs_ops.clone();
         // Try to execute blobs store ops.
@@ -1565,16 +1529,6 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
                             None => return Err(HotColdDBError::Rollback.into()),
                         }
                     }
-                    StoreOp::DeleteBlobs(_) => match blobs_to_delete.pop() {
-                        Some((block_root, blobs)) => StoreOp::PutBlobs(block_root, blobs),
-                        None => return Err(HotColdDBError::Rollback.into()),
-                    },
-                    StoreOp::DeleteDataColumns(_, _, _) => match data_columns_to_delete.pop() {
-                        Some((block_root, data_columns)) => {
-                            StoreOp::PutDataColumns(block_root, data_columns)
-                        }
-                        None => return Err(HotColdDBError::Rollback.into()),
-                    },
                     _ => return Err(HotColdDBError::Rollback.into()),
                 };
                 *op = reverse_op;
@@ -1598,7 +1552,7 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
         }
 
         // If the block cache is enabled, also delete from the block cache.
-        if let Some(mut guard) = guard {
+        if let Some(guard) = guard.as_mut() {
             for op in hot_db_cache_ops {
                 match op {
                     StoreOp::PutBlock(block_root, block) => {
@@ -1637,7 +1591,10 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
                 }
             }
 
-            for op in blob_cache_ops {
+            for op in blob_cache_ops
+                .into_iter()
+                .chain(blobs_delete_ops.iter().cloned())
+            {
                 match op {
                     StoreOp::PutBlobs(block_root, blobs) => {
                         guard.put_blobs(block_root, blobs);
@@ -1654,6 +1611,12 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
                     _ => (),
                 }
             }
+        }
+
+        if !blobs_delete_ops.is_empty() {
+            let _span = debug_span!("delete_blobs_db").entered();
+            self.blobs_db
+                .do_atomically(self.convert_to_kv_batch(blobs_delete_ops)?)?;
         }
 
         Ok(())
@@ -2593,27 +2556,9 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
             })
     }
 
-    /// Fetch custody info from the cache.
-    /// If custody info doesn't exist in the cache,
-    /// try to fetch from the DB and prime the cache.
-    pub fn get_data_column_custody_info(&self) -> Result<Option<DataColumnCustodyInfo>, Error> {
-        if let Some(cache) = &self.block_cache
-            && let Some(data_column_custody_info) = cache.lock().get_data_column_custody_info()
-        {
-            return Ok(Some(data_column_custody_info));
-        }
-        let data_column_custody_info = self
-            .blobs_db
-            .get::<DataColumnCustodyInfo>(&DATA_COLUMN_CUSTODY_INFO_KEY)?;
-
-        // Update the cache
-        self.block_cache.as_ref().inspect(|cache| {
-            cache
-                .lock()
-                .put_data_column_custody_info(data_column_custody_info.clone())
-        });
-
-        Ok(data_column_custody_info)
+    /// Fetch custody info from the `data_column_custody_info_cache`.
+    pub fn get_data_column_custody_info(&self) -> Option<DataColumnCustodyInfo> {
+        self.data_column_custody_info_cache.read().clone()
     }
 
     /// Fetch all columns for a given block from the store.
@@ -3383,9 +3328,17 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
         let mut blobs_db_ops = vec![];
 
         // Iterate blocks backwards until we reach a block for which we've already pruned
-        // blobs/columns.
+        // blobs/columns, or the oldest block in the database (whose parent is not stored unless
+        // we have backfilled to genesis).
+        let oldest_block_slot = self.get_anchor_info().oldest_block_slot;
         let mut child_block: Option<SignedBlindedBeaconBlock<E>> = None;
-        for tuple in ParentRootBlockIterator::new(self, end_block_root) {
+        for tuple in
+            ParentRootBlockIterator::new(self, end_block_root).take_while_inclusive(|result| {
+                result
+                    .as_ref()
+                    .map_or(true, |(_, block)| block.slot() > oldest_block_slot)
+            })
+        {
             let (block_root, blinded_block) = tuple?;
             let slot = blinded_block.slot();
             let fork_name = blinded_block.fork_name_unchecked();
@@ -4091,7 +4044,7 @@ mod tests {
 
     #[test]
     fn payload_pruning_fast_path_skips_withheld_gloas_blocks() {
-        type E = MinimalEthSpec;
+        type E = Spec;
 
         let mut spec = E::default_spec();
         spec.gloas_fork_epoch = Some(Epoch::new(0));

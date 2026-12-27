@@ -108,22 +108,23 @@ pub fn get_config<E: EthSpec>(
 
     set_network_config(&mut client_config.network, cli_args, &data_dir_ref)?;
 
-    let enable_partial_columns = parse_required::<bool>(cli_args, "enable-partial-columns")?;
+    let mut enable_partial_columns = parse_required::<bool>(cli_args, "enable-partial-columns")?;
 
-    if enable_partial_columns {
-        // Partial messages assume that each subnet maps to exactly one column.
-        // Check this here to avoid weird issues on networks where this is not the case.
-        if spec.data_column_sidecar_subnet_count == E::number_of_columns() as u64 {
-            client_config.network.enable_partial_columns = true;
-            client_config.chain.enable_partial_columns = true;
-        } else {
-            warn!(
-                subnets = spec.data_column_sidecar_subnet_count,
-                columns = E::number_of_columns(),
-                "Not enabling partial columns on networks with multiple columns per subnet"
-            )
-        }
+    // Partial messages assume that each subnet maps to exactly one column.
+    // Check this here to avoid weird issues on networks where this is not the case.
+    if enable_partial_columns
+        && spec.data_column_sidecar_subnet_count != E::number_of_columns() as u64
+    {
+        warn!(
+            subnets = spec.data_column_sidecar_subnet_count,
+            columns = E::number_of_columns(),
+            "Not enabling partial columns on networks with multiple columns per subnet"
+        );
+        enable_partial_columns = false;
     }
+
+    client_config.network.enable_partial_columns = enable_partial_columns;
+    client_config.chain.enable_partial_columns = enable_partial_columns;
 
     // Parse custody mode from CLI flags
     let is_supernode = parse_flag(cli_args, "supernode");
@@ -350,14 +351,13 @@ pub fn get_config<E: EthSpec>(
         let payload_builder = parse_only_one_value(endpoint, SensitiveUrl::parse, "--builder")?;
         el_config.builder_url = Some(payload_builder);
 
-        el_config.builder_user_agent = clap_utils::parse_optional(cli_args, "builder-user-agent")?;
-
         el_config.builder_header_timeout =
             clap_utils::parse_optional(cli_args, "builder-header-timeout")?
                 .map(Duration::from_millis);
-
-        el_config.disable_builder_ssz_requests = cli_args.get_flag("builder-disable-ssz");
     }
+
+    el_config.builder_user_agent = clap_utils::parse_optional(cli_args, "builder-user-agent")?;
+    el_config.disable_builder_ssz_requests = cli_args.get_flag("builder-disable-ssz");
 
     // Set config values from parse values.
     el_config.suggested_fee_recipient =
@@ -632,7 +632,7 @@ pub fn get_config<E: EthSpec>(
             );
         }
 
-        if !root_str.chars().count() == 66 {
+        if root_str.len() != 66 {
             return Err(
                 "Unable to parse weak subjectivity checkpoint root, must have 32 bytes".to_string(),
             );
@@ -662,6 +662,10 @@ pub fn get_config<E: EthSpec>(
     }
 
     client_config.chain.max_network_size = spec.max_payload_size as usize;
+
+    client_config.chain.attester_slashings_disabled_epoch =
+        clap_utils::parse_optional::<u64>(cli_args, "attester-slashings-disabled-epoch")?
+            .map(Epoch::new);
 
     if cli_args.get_flag("slasher") {
         let slasher_dir = if let Some(slasher_dir) = cli_args.get_one::<String>("slasher-dir") {
@@ -830,6 +834,27 @@ pub fn get_config<E: EthSpec>(
         clap_utils::parse_required(cli_args, "builder-fallback-epochs-since-finalization")?;
     client_config.chain.builder_fallback_disable_checks =
         cli_args.get_flag("builder-fallback-disable-checks");
+    client_config.chain.builder_bid_streaming = cli_args.get_flag("builder-bid-streaming");
+    if let Some(millis) = clap_utils::parse_optional::<u64>(cli_args, "builder-bid-timeout")? {
+        let builder_bid_deadline = spec.get_builder_bid_deadline();
+        let timeout = Duration::from_millis(millis);
+        if timeout > builder_bid_deadline {
+            return Err(format!(
+                "builder-bid-timeout cannot exceed the bid deadline of {}ms",
+                builder_bid_deadline.as_millis()
+            ));
+        }
+        client_config.chain.builder_bid_timeout = timeout;
+    }
+    let builder_fallback_ban_slots: u64 =
+        clap_utils::parse_required(cli_args, "builder-fallback-ban-slots")?;
+    if builder_fallback_ban_slots < E::slots_per_epoch() {
+        return Err(format!(
+            "--builder-fallback-ban-slots must be at least SLOTS_PER_EPOCH ({})",
+            E::slots_per_epoch()
+        ));
+    }
+    client_config.chain.builder_fallback_ban_slots = builder_fallback_ban_slots;
 
     // Graphical user interface config.
     if cli_args.get_flag("gui") {
@@ -1210,6 +1235,15 @@ pub fn set_network_config(
         config.target_peers = target_peers_str
             .parse::<usize>()
             .map_err(|_| format!("Invalid number of target peers: {}", target_peers_str))?;
+    }
+
+    if let Some(unknown_root_min_peers) =
+        clap_utils::parse_optional(cli_args, "unknown-root-min-peers")?
+    {
+        if unknown_root_min_peers == 0 {
+            return Err("--unknown-root-min-peers must be a non-zero value".to_string());
+        }
+        config.unknown_root_min_peers = unknown_root_min_peers;
     }
 
     if let Some(value) = cli_args.get_one::<String>("network-load") {
