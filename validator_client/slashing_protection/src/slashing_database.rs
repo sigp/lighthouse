@@ -177,6 +177,8 @@ impl SlashingDatabase {
     fn apply_pragmas(conn: &mut rusqlite::Connection) -> Result<(), rusqlite::Error> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        // A commit is on disk when it returns. The XMSS leaf counter relies on this.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         Ok(())
     }
 
@@ -1357,6 +1359,12 @@ mod tests {
                     .unwrap()
                     .to_uppercase(),
                 "EXCLUSIVE"
+            );
+            // 2 is FULL.
+            assert_eq!(
+                conn.pragma_query_value(None, "synchronous", |row| { row.get::<_, i64>(0) })
+                    .unwrap(),
+                2
             );
         };
 
