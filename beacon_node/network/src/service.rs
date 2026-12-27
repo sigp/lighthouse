@@ -64,14 +64,14 @@ const UNSUBSCRIBE_DELAY_EPOCHS: u64 = 2;
 /// able to run tens of thousands of validators on one BN.
 const VALIDATOR_SUBSCRIPTION_MESSAGE_QUEUE_SIZE: usize = 65_536;
 
-/// Capture the `cl` telemetry application handoff of an API-submitted block before the network
-/// channel send, without touching payload bytes. Returns `message` unchanged unless the `cl`
-/// telemetry-event profile is enabled and the message publishes a beacon block.
+/// Capture the `cl` telemetry application handoff of an API-submitted block or envelope before the
+/// network channel send, without touching payload bytes. Returns `message` unchanged unless the
+/// `cl` telemetry-event profile is enabled and the message publishes a block or an envelope.
 pub fn observe_api_publication<E: EthSpec>(
     message: NetworkMessage<E>,
     block_root: Option<Hash256>,
 ) -> NetworkMessage<E> {
-    use lighthouse_network::service::cl_telemetry::block_object;
+    use lighthouse_network::service::cl_telemetry::observed_object;
     let cl_enabled = eth_telemetry::cl_global().is_some();
     let votes = eth_telemetry::cl_votes::recorder();
     if !cl_enabled && votes.is_none() {
@@ -81,7 +81,11 @@ pub fn observe_api_publication<E: EthSpec>(
     match message {
         NetworkMessage::Publish { messages }
             if messages.iter().any(|message| {
-                (cl_enabled && matches!(message, PubsubMessage::BeaconBlock(_)))
+                (cl_enabled
+                    && matches!(
+                        message,
+                        PubsubMessage::BeaconBlock(_) | PubsubMessage::ExecutionPayload(_)
+                    ))
                     || (votes.is_some() && message.vote_metadata(profiles).is_some())
             }) =>
         {
@@ -90,14 +94,16 @@ pub fn observe_api_publication<E: EthSpec>(
                     .into_iter()
                     .map(|message| {
                         let publication = cl_enabled
-                            .then(|| block_object(&message))
+                            .then(|| observed_object(&message))
                             .flatten()
-                            .and_then(|mut object| {
-                                if let Some(block_root) = block_root {
+                            .and_then(|(kind, mut object)| {
+                                if let (eth_telemetry::cl::Kind::Block, Some(block_root)) =
+                                    (kind, block_root)
+                                {
                                     object["beacon_block_root"] = format!("{block_root:#x}").into();
                                 }
                                 eth_telemetry::cl::publication(
-                                    eth_telemetry::cl::Kind::Block,
+                                    kind,
                                     object,
                                     eth_telemetry::cl::PublicationSource::Api,
                                 )

@@ -216,7 +216,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let process_peer_id = peer_id;
         // `cl` telemetry: stamp the queue submission directly before the send and move the
         // attempt guard into the queued work, so work discarded by the processor is observed.
-        let cl_attempt = cl_telemetry::submit_block(&message_id);
+        let cl_attempt = cl_telemetry::submit(&message_id);
         let cl_submission = cl_attempt.as_ref().map(|attempt| attempt.submission());
         let process_fn = async move {
             let invalid_block_storage = processor.invalid_block_storage.clone();
@@ -510,21 +510,31 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         seen_timestamp: Duration,
     ) -> Result<(), Error<T::EthSpec>> {
         let processor = self.clone();
+        // `cl` telemetry: stamp the queue submission directly before the send and move the
+        // attempt guard into the queued work, so work discarded by the processor is observed.
+        let cl_attempt = cl_telemetry::submit(&message_id);
+        let cl_submission = cl_attempt.as_ref().map(|attempt| attempt.submission());
         let process_fn = async move {
             processor
-                .process_gossip_execution_payload_envelope(
+                .process_gossip_execution_payload_envelope_observed(
                     message_id,
                     peer_id,
                     Arc::new(*execution_payload),
                     seen_timestamp,
+                    cl_attempt,
                 )
                 .await
         };
 
-        self.try_send(BeaconWorkEvent {
+        let result = self.try_send(BeaconWorkEvent {
             drop_during_sync: false,
             work: Work::GossipExecutionPayload(Box::pin(process_fn)),
-        })
+        });
+        if let Some(submission) = cl_submission {
+            // Resolved while a refused send still owns the work it returned.
+            cl_telemetry::admission(submission, &result);
+        }
+        result
     }
 
     /// Create a new `Work` event for some execution proof.

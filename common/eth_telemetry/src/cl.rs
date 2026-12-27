@@ -1,5 +1,5 @@
 //! Opt-in consensus-object lifecycle observations (`cl` profile). The registry protects only
-//! bounded, small metadata and is touched solely on block paths; callers never wait for
+//! bounded, small metadata and is touched solely on block and envelope paths; callers never wait for
 //! it or change consensus work on observation loss. Export happens unlocked.
 //!
 //! Lock ordering: `STATE` is the only lock in this module. It is always acquired with `try_lock`,
@@ -32,11 +32,13 @@ pub fn missing(reason: &str) -> Value {
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
     Block,
+    Envelope,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Block => "beacon_block",
+            Self::Envelope => "execution_payload_envelope",
         }
     }
 }
@@ -370,6 +372,9 @@ fn emit_stage(
 fn readiness_gaps(kind: Kind) -> Value {
     match kind {
         Kind::Block => json!({"import":"not_exposed"}),
+        Kind::Envelope => {
+            json!({"import":"not_exposed","data_availability":"not_exposed","execution":"not_exposed"})
+        }
     }
 }
 /// `_created` is the attempt-creation stamp. It is never exported and only bounds observation of
@@ -908,7 +913,7 @@ pub(crate) const WALL_RESOLUTION_NS: &str = if cfg!(target_os = "macos") {
 } else {
     "1"
 };
-pub const INSTRUMENTATION_REVISION: &str = "lighthouse-cl/spec-fbd0188-registry-0.19.0; beacon_block only; decode-before-queue; block data-availability/execution stages and Gloas envelopes not instrumented";
+pub const INSTRUMENTATION_REVISION: &str = "lighthouse-cl/spec-fbd0188-registry-0.19.0; beacon_block and execution_payload_envelope; decode-before-queue; data-availability/execution stages not instrumented";
 
 /// The immutable `eth.cl.context` body. Hook descriptions name the actual boundaries in this
 /// client; anything that exists but is not instrumented is `not_exposed`, never `not_applicable`.
@@ -943,16 +948,21 @@ pub fn context(
         "receive_sources":["gossip"],"publication_roles":["originator","api_submission","unknown"]});
     let mut coverage = vec![block];
     if envelope_scheduled {
-        // A fork with a separately gossiped envelope is configured. Its hooks exist in this
-        // client but are not instrumented on this branch.
-        let gap = || {
-            hook("not_exposed","Exists for the configured fork's execution payload envelope; not instrumented in this build.".into())
-        };
         coverage.push(json!({"object_kind":"execution_payload_envelope","hooks":{
-            "handoff":gap(),"network_result":gap(),"receipt":gap(),"decode":gap(),"validation":gap(),
-            "import":gap(),"payload_available":gap(),"execution_validation":gap()},
-            "receipt_after_decompression":"unknown","receipt_after_deduplication":"unknown","receipt_after_validation_queue":"unknown",
-            "receive_sources":["gossip"],"publication_roles":[]}));
+            "handoff":hook("available","http_api::utils::publish_network_message, before the network-service channel send, for envelopes submitted through the beacon API (beacon::execution_payload_envelopes, after gossip verification and, for consensus broadcast validation, after import; role api_submission, originator only if the operator sets resource attribute eth.cl.producer.ref). The object carries the decoded slot, beacon block root, builder index and execution block hash; signed_envelope_root is not_exposed. A message discarded before the networking call closes as a local cancelled result whose time is not exposed. A gossip-cache retry of an already encoded envelope (lighthouse_network Network::inject_gs_event on Subscribed) is a separate publication with role unknown, object not_exposed and handoff taken directly before invocation. Received or forwarded envelopes create no publication.".into()),
+            "network_result":hook("available",format!("lighthouse_network Network::publish_observed (and the gossip-cache retry) immediately around the synchronous gossipsub publish call on the network task; rust-libp2p {network_library_revision}. Same typed results as beacon_block: Ok is accepted with the message ID (at least one peer outbound queue accepted it, not delivery); Duplicate is duplicate_suppressed/duplicate; NoPeersSubscribedToTopic is failed/no_peers; AllQueuesFull is failed/queue_full; other errors are failed/other. A publication still unresolved at the two-slot sweep or at shutdown closes with an unknown result.")),
+            "receipt":hook("available","lighthouse_network Network::inject_gs_event, gossipsub Event::Message on an execution_payload topic: first complete-object application delivery, captured before PubsubMessage::decode and before any application queue or validation. Preceded by the connection-handler to behaviour dispatch, gossipsub snappy decompression, message-ID computation and gossipsub duplicate suppression. Gossip only: RPC envelope lookups and range sync, HTTP API submissions and locally built envelopes create no receipt. A later application delivery of the same message ID inside the 64-slot window is a new attempt bound to the first receipt.".into()),
+            "decode":hook("available","PubsubMessage::decode start and return, inline on the network task before queue submission (decode-before-queue), including failed returns: a failed decode closes decode_error with the object not_decoded and submitted/admission not_reached. Covers fork-digest resolution and SSZ decoding of the whole signed envelope including its execution payload.".into()),
+            "validation":hook("available","Queue: the beacon-processor event channel. submitted is stamped in NetworkBeaconProcessor::send_gossip_execution_payload directly before try_send of Work::GossipExecutionPayload; a refusal is a rejected admission (queue_full or shutdown) timed at the error return; success is accepted with the acceptance instant not exposed. Work discarded after admission closes cancelled with the cause not exposed. validation_started is taken in process_gossip_unverified_execution_payload_envelope directly before BeaconChain::verify_envelope_for_gossip and validation_finished at its return, where the typed EnvelopeError fixes the disposition; there are no serialized-byte checks. The interval includes blocking-executor dispatch, block and state access, lock waits and builder signature verification; it excludes the engine newPayload call and import. Outcomes: accepted; rejected/invalid; ignored/duplicate; ignored/other; error/other for internal errors and execution-layer failures that are not the envelope's fault. An envelope whose beacon block is unknown closes deferred/unknown_parent when the reprocess queue accepts it, or dropped/queue_full when that send fails; its later re-verification is not observed and opens no retry attempt. An envelope ahead of the slot clock is accepted here and its import deferred through the reprocess queue, which is not a validation retry.".into()),
+            "import":hook("available","BeaconChain::import_execution_payload_envelope: success is captured after fork-choice on_payload_envelope_received and the atomic store write have completed and the fork-choice write lock is released, before event notification; optimistic imports included. Errors are captured at the error return of the same function: store failures are error/storage_error, others error/other. Covers gossip, RPC lookup, range sync and HTTP API ingress. related_receipt and related_attempt are not_exposed because the import task carries no receipt reference; join by beacon block root and execution block hash.".into()),
+            "payload_available":hook("not_exposed","The operation exists: an envelope that commits to blobs is imported only after its custody data columns are available. Not instrumented in this build.".into()),
+            "execution_validation":if execution_enabled {
+                hook("not_exposed","The operation exists: the engine newPayload result for the envelope's execution payload (payload_envelope_verification::payload_notifier). Not instrumented in this build.".into())
+            } else {
+                hook("not_applicable","No execution engine is configured for this process.".into())
+            }},
+            "receipt_after_decompression":"yes","receipt_after_deduplication":"yes","receipt_after_validation_queue":"no",
+            "receive_sources":["gossip"],"publication_roles":["originator","api_submission","unknown"]}));
     }
     json!({
         "chain":{"genesis_validators_root":genesis_root,"genesis_time_unix_seconds":genesis_time,"slot_duration_ns":slot_duration.as_nanos().to_string()},
@@ -971,6 +981,18 @@ pub fn context(
 pub type Object = Value;
 pub fn block_object(slot: u64, proposer: u64) -> Object {
     json!({"kind":"beacon_block","slot":slot,"proposer_index":proposer,"beacon_block_root":missing("not_exposed")})
+}
+/// Decoded claims of a signed envelope. The signed-envelope root needs telemetry-only hashing,
+/// so it is not exposed.
+pub fn envelope_object(
+    slot: u64,
+    builder_index: u64,
+    beacon_block_root: String,
+    execution_block_hash: String,
+) -> Object {
+    json!({"kind":"execution_payload_envelope","slot":slot,"builder_index":builder_index.to_string(),
+        "beacon_block_root":beacon_block_root,"execution_block_hash":execution_block_hash,
+        "signed_envelope_root":missing("not_exposed")})
 }
 #[cfg(test)]
 #[path = "cl_tests.rs"]

@@ -2,8 +2,8 @@
 //!
 //! Observation only. With the profile disabled every function here returns after one atomic
 //! load, and nothing in this module can change a subscription, a validation result or a peer
-//! score. Only beacon blocks are observed; every other topic returns before any timestamp,
-//! allocation or lock.
+//! score. Only beacon blocks and execution payload envelopes are observed; every other topic
+//! returns before any timestamp, allocation or lock.
 
 use crate::types::PubsubMessage;
 use eth_telemetry::cl::{self, Attempt, Kind, Publication, PublicationSource};
@@ -18,59 +18,71 @@ pub fn gossip_id(id: &MessageId) -> String {
 
 /// The topic-kind segment of beacon block topics (`GossipKind::BeaconBlock`, checked in tests).
 const BEACON_BLOCK_TOPIC: &str = "beacon_block";
+/// The topic-kind segment of envelope topics (`GossipKind::ExecutionPayload`, checked in tests).
+const EXECUTION_PAYLOAD_TOPIC: &str = "execution_payload";
 
-/// Whether `topic` is `/eth2/<digest>/beacon_block/<encoding>`, without allocating.
-fn is_block_topic(topic: &str) -> bool {
+/// The observed kind of `/eth2/<digest>/<kind>/<encoding>`, without allocating.
+fn topic_kind(topic: &str) -> Option<Kind> {
     let mut parts = topic.split('/');
-    parts.nth(3) == Some(BEACON_BLOCK_TOPIC) && parts.next().is_some() && parts.next().is_none()
+    let kind = match parts.nth(3)? {
+        BEACON_BLOCK_TOPIC => Kind::Block,
+        EXECUTION_PAYLOAD_TOPIC => Kind::Envelope,
+        _ => return None,
+    };
+    (parts.next().is_some() && parts.next().is_none()).then_some(kind)
 }
 
-/// Complete-object application delivery of a gossip block, before SSZ decode.
+/// Complete-object application delivery of a gossip block or envelope, before SSZ decode.
 ///
 /// The receipt time is read after one constant-time topic-kind comparison and before the message
 /// ID is formatted or any registry is touched. The receipt record is admitted to the exporter
 /// here, independently of the later decode and validation results.
-pub(super) fn block_receipt(topic: &TopicHash, id: &MessageId) -> Option<Attempt> {
+pub(super) fn object_receipt(topic: &TopicHash, id: &MessageId) -> Option<Attempt> {
     let recorder = eth_telemetry::cl_global()?;
-    if !is_block_topic(topic.as_str()) {
-        return None;
-    }
+    let kind = topic_kind(topic.as_str())?;
     let received = recorder.point();
-    cl::received_at(Kind::Block, topic.as_str(), &gossip_id(id), received)
+    cl::received_at(kind, topic.as_str(), &gossip_id(id), received)
 }
 
 /// Attach existing decoded scalars to the attempt and release this task's guard: the attempt
 /// stays registered until the beacon-processor submission adopts it by message ID.
-pub(super) fn block_decoded<E: EthSpec>(
+pub(super) fn object_decoded<E: EthSpec>(
     attempt: Attempt,
     id: &MessageId,
     message: &PubsubMessage<E>,
 ) {
-    if let Some(object) = block_object(message) {
+    if let Some((_, object)) = observed_object(message) {
         cl::decoded(&attempt, &gossip_id(id), object);
     }
     cl::handoff(attempt);
 }
 
 /// Existing scalar metadata only: never computes a root or encodes a payload for telemetry.
-pub fn block_object<E: EthSpec>(message: &PubsubMessage<E>) -> Option<cl::Object> {
+pub fn observed_object<E: EthSpec>(message: &PubsubMessage<E>) -> Option<(Kind, cl::Object)> {
     match message {
-        PubsubMessage::BeaconBlock(block) => Some(cl::block_object(
-            block.slot().as_u64(),
-            block.message().proposer_index(),
+        PubsubMessage::BeaconBlock(block) => Some((
+            Kind::Block,
+            cl::block_object(block.slot().as_u64(), block.message().proposer_index()),
+        )),
+        PubsubMessage::ExecutionPayload(envelope) => Some((
+            Kind::Envelope,
+            cl::envelope_object(
+                envelope.slot().as_u64(),
+                envelope.builder_index(),
+                format!("{:#x}", envelope.beacon_block_root()),
+                format!("{:#x}", envelope.block_hash().into_root()),
+            ),
         )),
         _ => None,
     }
 }
 
-/// A publication of an already encoded block retried from the gossip cache. No origin evidence
-/// or decoded identity is retained there, so the role is `unknown` and the object `not_exposed`.
-pub(super) fn cached_block_retry(topic_kind_is_block: bool) -> Option<Publication> {
-    if !topic_kind_is_block {
-        return None;
-    }
+/// A publication of an already encoded block or envelope retried from the gossip cache. No origin
+/// evidence or decoded identity is retained there, so the role is `unknown` and the object
+/// `not_exposed`.
+pub(super) fn cached_object_retry(kind: Option<Kind>) -> Option<Publication> {
     cl::publication(
-        Kind::Block,
+        kind?,
         cl::missing("not_exposed"),
         PublicationSource::Unknown,
     )
@@ -130,22 +142,40 @@ mod tests {
     }
 
     #[test]
-    fn only_block_topics_are_observed() {
+    fn only_block_and_envelope_topics_are_observed() {
         use crate::types::{GossipEncoding, GossipKind, GossipTopic};
         let topic = GossipTopic::new(GossipKind::BeaconBlock, GossipEncoding::default(), [1; 4]);
-        assert!(is_block_topic(&topic.to_string()));
-        assert!(is_block_topic("/eth2/01234567/beacon_block/ssz_snappy"));
+        assert!(matches!(topic_kind(&topic.to_string()), Some(Kind::Block)));
+        let topic = GossipTopic::new(
+            GossipKind::ExecutionPayload,
+            GossipEncoding::default(),
+            [1; 4],
+        );
+        assert!(matches!(
+            topic_kind(&topic.to_string()),
+            Some(Kind::Envelope)
+        ));
+        assert!(matches!(
+            topic_kind("/eth2/01234567/beacon_block/ssz_snappy"),
+            Some(Kind::Block)
+        ));
+        assert!(matches!(
+            topic_kind("/eth2/01234567/execution_payload/ssz_snappy"),
+            Some(Kind::Envelope)
+        ));
         for topic in [
             "/eth2/01234567/beacon_attestation_3/ssz_snappy",
             "/eth2/01234567/beacon_aggregate_and_proof/ssz_snappy",
             "/eth2/01234567/data_column_sidecar_5/ssz_snappy",
+            "/eth2/01234567/execution_payload_bid/ssz_snappy",
+            "/eth2/01234567/execution_payload",
             "/eth2/01234567/beacon_block",
             "/eth2/01234567/beacon_block/ssz_snappy/extra",
             "/eth2/beacon_block/ssz_snappy",
             "beacon_block",
             "",
         ] {
-            assert!(!is_block_topic(topic), "{topic}");
+            assert!(topic_kind(topic).is_none(), "{topic}");
         }
     }
 
@@ -155,8 +185,14 @@ mod tests {
         if eth_telemetry::cl_global().is_some() {
             return;
         }
-        let topic = TopicHash::from_raw("/eth2/01234567/beacon_block/ssz_snappy");
-        assert!(block_receipt(&topic, &MessageId::new(&[1; 20])).is_none());
-        assert!(cached_block_retry(true).is_none());
+        for topic in [
+            "/eth2/01234567/beacon_block/ssz_snappy",
+            "/eth2/01234567/execution_payload/ssz_snappy",
+        ] {
+            let topic = TopicHash::from_raw(topic);
+            assert!(object_receipt(&topic, &MessageId::new(&[1; 20])).is_none());
+        }
+        assert!(cached_object_retry(Some(Kind::Block)).is_none());
+        assert!(cached_object_retry(Some(Kind::Envelope)).is_none());
     }
 }

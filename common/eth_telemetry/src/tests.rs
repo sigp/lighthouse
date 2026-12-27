@@ -49,7 +49,7 @@ pub(crate) fn cl_context() -> Value {
         "test-commit",
         "test-node",
         true,
-        false,
+        true,
         "test-libp2p",
     )
 }

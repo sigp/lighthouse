@@ -4150,6 +4150,26 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         }
     }
 
+    pub async fn process_gossip_execution_payload_envelope(
+        self: Arc<Self>,
+        message_id: MessageId,
+        peer_id: PeerId,
+        envelope: Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>,
+        seen_timestamp: Duration,
+    ) {
+        self.process_gossip_execution_payload_envelope_observed(
+            message_id,
+            peer_id,
+            envelope,
+            seen_timestamp,
+            None,
+        )
+        .await
+    }
+
+    /// `process_gossip_execution_payload_envelope`, optionally carrying the `cl` telemetry attempt
+    /// of this delivery. The attempt is observation only and never changes how the envelope is
+    /// processed.
     #[allow(clippy::too_many_arguments)]
     #[instrument(
         name = "lh_process_execution_payload_envelope",
@@ -4158,12 +4178,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         skip_all,
         fields(beacon_block_root = tracing::field::Empty),
     )]
-    pub async fn process_gossip_execution_payload_envelope(
+    pub(crate) async fn process_gossip_execution_payload_envelope_observed(
         self: Arc<Self>,
         message_id: MessageId,
         peer_id: PeerId,
         envelope: Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>,
         seen_timestamp: Duration,
+        cl_attempt: Option<eth_telemetry::cl::Attempt>,
     ) {
         if let Some(gossip_verified_envelope) = self
             .process_gossip_unverified_execution_payload_envelope(
@@ -4171,6 +4192,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 peer_id,
                 envelope.clone(),
                 seen_timestamp,
+                cl_attempt,
             )
             .await
         {
@@ -4196,15 +4218,29 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         envelope: Arc<SignedExecutionPayloadEnvelope<T::EthSpec>>,
         seen_duration: Duration,
+        cl_attempt: Option<eth_telemetry::cl::Attempt>,
     ) -> Option<GossipVerifiedEnvelope<T>> {
         let envelope_delay =
             get_slot_delay_ms(seen_duration, envelope.slot(), &self.chain.slot_clock);
 
+        if let Some(attempt) = &cl_attempt {
+            attempt.validation_started();
+        }
         let verification_result = self
             .chain
             .clone()
             .verify_envelope_for_gossip(envelope.clone(), EnvelopeSource::Gossip)
             .await;
+        // `cl` telemetry: the typed verifier result fixes the gossip disposition applied below.
+        // An envelope whose block is unknown closes once the reprocess send has returned.
+        let mut cl_attempt = cl_attempt;
+        if !matches!(
+            verification_result,
+            Err(EnvelopeError::BlockRootUnknown { .. })
+        ) && let Some(attempt) = cl_attempt.take()
+        {
+            super::cl_telemetry::envelope_verified(&attempt, verification_result.as_ref().err());
+        }
 
         let verified_envelope = match verification_result {
             Ok(verified_envelope) => {
@@ -4319,7 +4355,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                             }
                         });
 
-                        if self
+                        let queued = self
                             .beacon_processor_send
                             .try_send(WorkEvent {
                                 drop_during_sync: false,
@@ -4334,8 +4370,11 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                                     ),
                                 ),
                             })
-                            .is_err()
-                        {
+                            .is_ok();
+                        if let Some(attempt) = cl_attempt.take() {
+                            super::cl_telemetry::envelope_deferred(&attempt, queued);
+                        }
+                        if !queued {
                             error!(
                                 %envelope_slot,
                                 ?block_root,
