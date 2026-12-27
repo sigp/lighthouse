@@ -80,6 +80,13 @@ async fn process_pending_deposits(
     let harness = BeaconChainHarness::builder(Spec::default())
         .spec(spec.clone())
         .deterministic_keypairs(Spec::slots_per_epoch() as usize)
+        .with_genesis_state_builder(move |builder| {
+            if heze_fork_epoch.is_some_and(|epoch| epoch > Epoch::new(0)) {
+                builder.set_deposit_requests_start_index(Spec::slots_per_epoch())
+            } else {
+                builder
+            }
+        })
         .fresh_ephemeral_store()
         .mock_execution_layer()
         .build();
