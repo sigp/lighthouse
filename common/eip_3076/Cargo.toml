@@ -6,7 +6,7 @@ edition = { workspace = true }
 
 [features]
 default = []
-arbitrary = ["dep:arbitrary", "types/arbitrary"]
+arbitrary = ["dep:arbitrary", "types/arbitrary", "xmss/arbitrary"]
 json = ["dep:serde_json"]
 
 [dependencies]
@@ -17,6 +17,7 @@ fixed_bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 types = { workspace = true }
+xmss = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

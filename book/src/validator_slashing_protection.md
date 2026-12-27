@@ -92,7 +92,16 @@ lighthouse account validator slashing-protection export filename.json
 The validator client needs to be stopped in order to export, to guarantee that the data exported is
 up to date.
 
+leanXMSS keys use a separate file, in the [EIP-8559][] format. This file also records the leaves that
+each key used. The `import` command accepts both formats. To export leanXMSS keys, add the `--xmss`
+flag:
+
+```
+lighthouse account validator slashing-protection export --xmss filename.json
+```
+
 [EIP-3076]: https://eips.ethereum.org/EIPS/eip-3076
+[EIP-8559]: https://eips.ethereum.org/EIPS/eip-8559
 
 ### How Import Works
 

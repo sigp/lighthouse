@@ -3350,6 +3350,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "types",
+ "xmss",
 ]
 
 [[package]]

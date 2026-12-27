@@ -1,10 +1,11 @@
 use bls::PublicKeyBytes;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cmp::max;
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "json")]
 use std::io;
 use types::{Epoch, Hash256, Slot};
+use xmss::XmssPublicKey;
 
 #[derive(Debug)]
 pub enum Error {
@@ -23,8 +24,8 @@ pub struct InterchangeMetadata {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct InterchangeData {
-    pub pubkey: PublicKeyBytes,
+pub struct InterchangeData<K = PublicKeyBytes> {
+    pub pubkey: K,
     pub signed_blocks: Vec<SignedBlock>,
     pub signed_attestations: Vec<SignedAttestation>,
 }
@@ -53,12 +54,36 @@ pub struct SignedAttestation {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct Interchange {
+pub struct Interchange<D = InterchangeData> {
     pub metadata: InterchangeMetadata,
-    pub data: Vec<InterchangeData>,
+    pub data: Vec<D>,
 }
 
-impl Interchange {
+/// The EIP-8559 interchange format, for XMSS keys.
+pub type XmssInterchange = Interchange<XmssInterchangeData>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct XmssInterchangeData {
+    pub pubkey: XmssPublicKey,
+    pub used_leaf_ranges: Vec<LeafRange>,
+    pub signed_blocks: Vec<SignedBlock>,
+    pub signed_attestations: Vec<SignedAttestation>,
+}
+
+/// Leaves that may have been used to sign, from `first` to `last` included.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct LeafRange {
+    #[serde(with = "serde_utils::quoted_u32::require_quotes")]
+    pub first: u32,
+    #[serde(with = "serde_utils::quoted_u32::require_quotes")]
+    pub last: u32,
+}
+
+impl<D: Serialize + DeserializeOwned> Interchange<D> {
     #[cfg(feature = "json")]
     pub fn from_json_str(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
@@ -76,6 +101,15 @@ impl Interchange {
     #[cfg(feature = "json")]
     pub fn write_to(&self, writer: impl std::io::Write) -> Result<(), serde_json::Error> {
         serde_json::to_writer(writer, self)
+    }
+}
+
+impl Interchange {
+    /// The format version of an interchange file. It tells which type to parse the file as.
+    #[cfg(feature = "json")]
+    pub fn version_from_json_str(json: &str) -> Result<u64, serde_json::Error> {
+        let interchange: Interchange<serde::de::IgnoredAny> = serde_json::from_str(json)?;
+        Ok(interchange.metadata.interchange_format_version)
     }
 
     /// Do these two `Interchange`s contain the same data (ignoring ordering)?
@@ -224,7 +258,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let file_path = temp_dir.path().join("empty.json");
 
-        let empty = Interchange {
+        let empty: Interchange = Interchange {
             metadata: InterchangeMetadata {
                 interchange_format_version: 5,
                 genesis_validators_root: Hash256::zero(),
