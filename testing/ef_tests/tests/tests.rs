@@ -639,7 +639,7 @@ mod ssz_static {
 
     #[test]
     fn validator_pq_registration() {
-        SszStaticHandler::<ValidatorPqRegistration, Spec>::heze_and_later().run();
+        SszStaticHandler::<ValidatorPqRegistration, Spec>::heze_only().run();
     }
 
     #[test]
@@ -649,7 +649,7 @@ mod ssz_static {
 
     #[test]
     fn builder_pq_registration() {
-        SszStaticHandler::<BuilderPqRegistration, Spec>::heze_and_later().run();
+        SszStaticHandler::<BuilderPqRegistration, Spec>::heze_only().run();
     }
 }
 

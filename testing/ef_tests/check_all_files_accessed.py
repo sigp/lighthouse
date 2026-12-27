@@ -51,7 +51,7 @@ excluded_paths = [
     "tests/.*/eip7805",
     # Heze fork is not implemented
     "tests/.*/heze/.*",
-    # Lighthouse has no Izar fork yet.
+    # Izar fork is not implemented
     "tests/.*/izar/.*",
     # Every case has a config.yaml since v1.7.0-beta.5, only some handlers apply it.
     "tests/.*/config\\.yaml",
