@@ -102,6 +102,60 @@ fn raise_counter_drops_the_batch() {
 }
 
 #[test]
+fn failed_counter_write_gives_no_leaf() {
+    let dir = tempdir().unwrap();
+    let db = new_db(&dir.path().join("db.sqlite"));
+    let leaves = XmssLeaves::new(batch_size(2));
+    let k = key(0);
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(0)));
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(1)));
+
+    // Make every counter write fail.
+    db.with_transaction(|txn| {
+        txn.execute_batch(
+            "CREATE TRIGGER fail_write BEFORE UPDATE ON xmss_leaf_counters
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .map_err(NotSafe::from)
+    })
+    .unwrap();
+    assert!(leaves.next_leaf(&db, &k, FULL_KEY).is_err());
+    assert_eq!(counter(&db, &k), 2);
+
+    db.with_transaction(|txn| {
+        txn.execute_batch("DROP TRIGGER fail_write")
+            .map_err(NotSafe::from)
+    })
+    .unwrap();
+    assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(2)));
+}
+
+#[test]
+fn db_behind_memory_is_an_error() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let backup = dir.path().join("backup.sqlite");
+    let k = key(0);
+    let leaves = XmssLeaves::new(batch_size(4));
+    drop(new_db(&path));
+    std::fs::copy(&path, &backup).unwrap();
+
+    let db = SlashingDatabase::open(&path).unwrap();
+    for expected in 0..4 {
+        assert_eq!(leaves.next_leaf(&db, &k, FULL_KEY), Ok(Some(expected)));
+    }
+
+    // Swap in the old DB without telling `leaves`. It must not report the key as used up.
+    drop(db);
+    std::fs::copy(&backup, &path).unwrap();
+    let db = SlashingDatabase::open(&path).unwrap();
+    assert_eq!(
+        leaves.next_leaf(&db, &k, FULL_KEY),
+        Err(NotSafe::ConsistencyError)
+    );
+}
+
+#[test]
 fn parallel_signs_get_different_leaves() {
     let dir = tempdir().unwrap();
     let db = new_db(&dir.path().join("db.sqlite"));

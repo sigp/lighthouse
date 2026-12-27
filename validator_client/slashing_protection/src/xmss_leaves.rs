@@ -11,6 +11,9 @@ use xmss_leaf_counter::{Batch, KeyLeaves, LeafIndex, empty_batch, load_batch, ne
 ///
 /// One lock covers every key. A sign that needs a new batch holds it while the DB commits the
 /// new counter, so no other sign can get a leaf from a batch that isn't on disk.
+///
+/// Use one `XmssLeaves` per DB. Two of them hand out the same leaves after a restore or import.
+/// Never call it inside a DB transaction: the pool has one connection, so it deadlocks.
 pub struct XmssLeaves {
     batches: Mutex<HashMap<XmssPublicKey, Batch>>,
     batch_size: NonZeroU64,
@@ -46,7 +49,8 @@ impl XmssLeaves {
         // The new counter is on disk, so the batch is safe to load.
         let batch = batches.entry(*key).or_insert_with(|| empty_batch(counter));
         *batch = load_batch(batch, counter, reservation);
-        Ok(next_leaf(batch))
+        // The batch is only empty if the DB is behind memory, e.g. it was swapped while running.
+        next_leaf(batch).map(Some).ok_or(NotSafe::ConsistencyError)
     }
 
     /// Moves the counter of `key` up to `floor` on restore or import, and drops its batch.
