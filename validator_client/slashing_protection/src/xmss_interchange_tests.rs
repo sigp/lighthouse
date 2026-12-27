@@ -1,7 +1,7 @@
 //! Tests of the EIP-8559 interchange format.
 #![cfg(test)]
 
-use crate::interchange::{Interchange, XmssInterchange};
+use crate::interchange::{Interchange, InterchangeV5, InterchangeV6};
 use crate::test_utils::{DEFAULT_GENESIS_VALIDATORS_ROOT, pubkey};
 use crate::*;
 use serde_json::{Value, json};
@@ -52,7 +52,7 @@ fn file(version: u64, genesis_validators_root: Hash256, data: Vec<Value>) -> Str
 }
 
 fn import(db: &SlashingDatabase, data: Vec<Value>) -> Result<(), InterchangeError> {
-    let interchange = XmssInterchange::from_json_str(&file(6, GVR, data)).unwrap();
+    let interchange = serde_json::from_str::<InterchangeV6>(&file(6, GVR, data)).unwrap();
     db.import_xmss_interchange_info(interchange, GVR)
         .map(|_| ())
 }
@@ -96,7 +96,7 @@ fn export_and_import_again() {
     assert_eq!(exported, expected(vec![used.clone(), leaves(key(2), &[])]));
 
     let (_dir, new_db) = new_db();
-    let interchange = XmssInterchange::from_json_str(&exported.to_string()).unwrap();
+    let interchange = serde_json::from_str::<InterchangeV6>(&exported.to_string()).unwrap();
     new_db
         .import_xmss_interchange_info(interchange, GVR)
         .unwrap();
@@ -196,9 +196,8 @@ fn a_refused_file_changes_nothing() {
     };
     assert_eq!(refused, key(2));
 
-    let import_file = |json: &str| {
-        db.import_xmss_interchange_info(XmssInterchange::from_json_str(json).unwrap(), GVR)
-    };
+    let import_file =
+        |json: &str| db.import_xmss_interchange_info(serde_json::from_str(json).unwrap(), GVR);
     let Err(InterchangeError::GenesisValidatorsMismatch { .. }) =
         import_file(&file(6, Hash256::repeat_byte(1), vec![valid(10)]))
     else {
@@ -223,14 +222,18 @@ fn versions_5_and_6_do_not_mix() {
     assert_eq!(bls.data[0].pubkey, pubkey(0));
     assert_eq!(export(&db, None), expected(vec![leaves(key(1), &[(0, 6)])]));
 
-    let bls = serde_json::to_string(&bls).unwrap();
+    let bls = Interchange::V5(bls);
+    let bls_json = serde_json::to_string(&bls).unwrap();
+    assert_eq!(Interchange::from_json_str(&bls_json).unwrap(), bls);
     let xmss = file(6, GVR, vec![leaves(key(1), &[(0, 6)])]);
-    assert_eq!(Interchange::version_from_json_str(&bls).unwrap(), 5);
-    assert_eq!(Interchange::version_from_json_str(&xmss).unwrap(), 6);
+    let Interchange::V6(_) = Interchange::from_json_str(&xmss).unwrap() else {
+        panic!("a version 6 file must be parsed as version 6");
+    };
     // Neither is parsed as the other, whatever version it claims.
     let as_version_5 = file(5, GVR, vec![leaves(key(1), &[(0, 6)])]);
-    assert!(<Interchange>::from_json_str(&as_version_5).is_err());
-    assert!(XmssInterchange::from_json_str(&bls).is_err());
+    assert!(Interchange::from_json_str(&as_version_5).is_err());
+    assert!(serde_json::from_str::<InterchangeV5>(&xmss).is_err());
+    assert!(serde_json::from_str::<InterchangeV6>(&bls_json).is_err());
 }
 
 #[test]

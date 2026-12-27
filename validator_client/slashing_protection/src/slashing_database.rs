@@ -3,9 +3,9 @@ use crate::signed_block::InvalidBlock;
 use crate::{NotSafe, Safe, SignedAttestation, SignedBlock, SigningRoot, signing_root_from_row};
 use bls::PublicKeyBytes;
 use eip_3076::{
-    Interchange, InterchangeData, InterchangeMetadata, LeafRange,
-    SignedAttestation as InterchangeAttestation, SignedBlock as InterchangeBlock, XmssInterchange,
-    XmssInterchangeData,
+    InterchangeDataRef, InterchangeDataV5, InterchangeDataV6, InterchangeMetadata, InterchangeV5,
+    InterchangeV6, LeafRange, SignedAttestation as InterchangeAttestation,
+    SignedBlock as InterchangeBlock, XMSS_INTERCHANGE_FORMAT_VERSION,
 };
 use filesystem::restrict_file_permissions;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -33,9 +33,6 @@ pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Supported version of the interchange format.
 pub const SUPPORTED_INTERCHANGE_FORMAT_VERSION: u64 = 5;
-
-/// Version of the EIP-8559 interchange format, for XMSS keys.
-pub const XMSS_INTERCHANGE_FORMAT_VERSION: u64 = 6;
 
 /// Column ID of the `validators.enabled` column.
 pub const VALIDATORS_ENABLED_CID: i64 = 2;
@@ -1062,7 +1059,7 @@ impl SlashingDatabase {
     /// record cannot be imported.
     pub fn import_interchange_info(
         &self,
-        interchange: Interchange,
+        interchange: InterchangeV5,
         genesis_validators_root: Hash256,
     ) -> Result<Vec<InterchangeImportOutcome>, InterchangeError> {
         check_metadata(
@@ -1081,7 +1078,7 @@ impl SlashingDatabase {
 
         for record in interchange.data {
             let pubkey = record.pubkey;
-            match self.import_interchange_record(record, &txn) {
+            match self.import_interchange_record(&pubkey, InterchangeDataRef::V5(&record), &txn) {
                 Ok(summary) => {
                     import_outcomes.push(InterchangeImportOutcome::Success { pubkey, summary });
                 }
@@ -1106,7 +1103,7 @@ impl SlashingDatabase {
     /// each key with its next leaf.
     pub fn import_xmss_interchange_info(
         &self,
-        interchange: XmssInterchange,
+        interchange: InterchangeV6,
         genesis_validators_root: Hash256,
     ) -> Result<Vec<(XmssPublicKey, u64, ValidatorSummary)>, InterchangeError> {
         check_metadata(
@@ -1116,12 +1113,12 @@ impl SlashingDatabase {
         )?;
 
         self.with_transaction(|txn| {
-            let import_record = |record: XmssInterchangeData| {
+            let import_record = |record: InterchangeDataV6| {
                 let pubkey = record.pubkey;
                 let mut floor = 0;
-                for range in record.used_leaf_ranges {
+                for range in &record.used_leaf_ranges {
                     if range.first > range.last {
-                        return Err(InterchangeError::InvalidLeafRange(pubkey, range));
+                        return Err(InterchangeError::InvalidLeafRange(pubkey, range.clone()));
                     }
                     // A key that used its last leaf cannot sign any more.
                     let next_leaf = range
@@ -1131,13 +1128,8 @@ impl SlashingDatabase {
                     floor = std::cmp::max(floor, u64::from(next_leaf));
                 }
                 let next_leaf = self.register_xmss_key_in_txn(txn, &pubkey, floor)?;
-
-                let record = InterchangeData {
-                    pubkey,
-                    signed_blocks: record.signed_blocks,
-                    signed_attestations: record.signed_attestations,
-                };
-                let summary = self.import_interchange_record(record, txn)?;
+                let summary =
+                    self.import_interchange_record(&pubkey, InterchangeDataRef::V6(&record), txn)?;
                 Ok((pubkey, next_leaf, summary))
             };
             interchange.data.into_iter().map(import_record).collect()
@@ -1146,18 +1138,17 @@ impl SlashingDatabase {
 
     pub fn import_interchange_record(
         &self,
-        record: InterchangeData<impl ValidatorKey>,
+        pubkey: &impl ValidatorKey,
+        record: InterchangeDataRef,
         txn: &Transaction,
     ) -> Result<ValidatorSummary, NotSafe> {
-        let pubkey = &record.pubkey;
-
         self.register_validators_in_txn(std::iter::once(pubkey), txn)?;
 
         // Summary of minimum and maximum messages pre-import.
         let prev_summary = self.validator_summary(pubkey, txn)?;
 
         // If the interchange contains any blocks, update the database with the new max slot.
-        let max_block = record.signed_blocks.iter().max_by_key(|b| b.slot);
+        let max_block = record.signed_blocks().iter().max_by_key(|b| b.slot);
 
         if let Some(max_block) = max_block {
             // Store new synthetic block with maximum slot and null signing root. Remove all other
@@ -1173,11 +1164,11 @@ impl SlashingDatabase {
         // data these two attestations should be identical, but we also handle the case where they
         // are not.
         let max_source_attestation = record
-            .signed_attestations
+            .signed_attestations()
             .iter()
             .max_by_key(|att| att.source_epoch);
         let max_target_attestation = record
-            .signed_attestations
+            .signed_attestations()
             .iter()
             .max_by_key(|att| att.target_epoch);
 
@@ -1200,13 +1191,13 @@ impl SlashingDatabase {
             self.insert_attestation(txn, pubkey, source_epoch, target_epoch, signing_root)?;
         }
 
-        let summary = self.validator_summary(&record.pubkey, txn)?;
+        let summary = self.validator_summary(pubkey, txn)?;
 
         // Check that the summary is consistent with having added the new data.
-        if summary.check_block_consistency(&prev_summary, !record.signed_blocks.is_empty())
+        if summary.check_block_consistency(&prev_summary, !record.signed_blocks().is_empty())
             && summary.check_attestation_consistency(
                 &prev_summary,
-                !record.signed_attestations.is_empty(),
+                !record.signed_attestations().is_empty(),
             )
         {
             Ok(summary)
@@ -1219,7 +1210,7 @@ impl SlashingDatabase {
     pub fn export_all_interchange_info(
         &self,
         genesis_validators_root: Hash256,
-    ) -> Result<Interchange, InterchangeError> {
+    ) -> Result<InterchangeV5, InterchangeError> {
         self.export_interchange_info(genesis_validators_root, None)
     }
 
@@ -1227,7 +1218,7 @@ impl SlashingDatabase {
         &self,
         genesis_validators_root: Hash256,
         selected_pubkeys: Option<&[PublicKeyBytes]>,
-    ) -> Result<Interchange, InterchangeError> {
+    ) -> Result<InterchangeV5, InterchangeError> {
         let mut conn = self.conn_pool.get()?;
         let txn = &conn.transaction()?;
         self.export_interchange_info_in_txn(genesis_validators_root, selected_pubkeys, txn)
@@ -1238,7 +1229,7 @@ impl SlashingDatabase {
         genesis_validators_root: Hash256,
         selected_pubkeys: Option<&[PublicKeyBytes]>,
         txn: &Transaction,
-    ) -> Result<Interchange, InterchangeError> {
+    ) -> Result<InterchangeV5, InterchangeError> {
         // Determine the validator IDs and public keys to export data for.
         let to_export = if let Some(selected_pubkeys) = selected_pubkeys {
             selected_pubkeys
@@ -1259,7 +1250,7 @@ impl SlashingDatabase {
                     self.export_interchange_blocks_for_validator(validator_id, txn)?;
                 let signed_attestations =
                     self.export_interchange_attestations_for_validator(validator_id, txn)?;
-                Ok(InterchangeData {
+                Ok(InterchangeDataV5 {
                     pubkey,
                     signed_blocks,
                     signed_attestations,
@@ -1272,7 +1263,7 @@ impl SlashingDatabase {
             genesis_validators_root,
         };
 
-        Ok(Interchange { metadata, data })
+        Ok(InterchangeV5 { metadata, data })
     }
 
     /// Export `selected_pubkeys`, or every XMSS key, in the EIP-8559 interchange format.
@@ -1282,7 +1273,7 @@ impl SlashingDatabase {
         &self,
         genesis_validators_root: Hash256,
         selected_pubkeys: Option<&[XmssPublicKey]>,
-    ) -> Result<XmssInterchange, InterchangeError> {
+    ) -> Result<InterchangeV6, InterchangeError> {
         self.with_transaction(|txn| {
             let pubkeys = if let Some(selected_pubkeys) = selected_pubkeys {
                 selected_pubkeys.to_vec()
@@ -1302,7 +1293,7 @@ impl SlashingDatabase {
                             u32::try_from(counter - 1).map_err(|_| NotSafe::ConsistencyError)?;
                         vec![LeafRange { first: 0, last }]
                     };
-                    Ok(XmssInterchangeData {
+                    Ok(InterchangeDataV6 {
                         pubkey,
                         used_leaf_ranges,
                         signed_blocks: self.export_interchange_blocks_for_validator(id, txn)?,
@@ -1317,7 +1308,7 @@ impl SlashingDatabase {
                 genesis_validators_root,
             };
 
-            Ok(Interchange { metadata, data })
+            Ok(InterchangeV6 { metadata, data })
         })
     }
 

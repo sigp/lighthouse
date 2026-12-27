@@ -14,7 +14,7 @@ use itertools::Itertools;
 use lighthouse_validator_store::DEFAULT_GAS_LIMIT;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use slashing_protection::interchange::{Interchange, InterchangeMetadata};
+use slashing_protection::interchange::{InterchangeMetadata, InterchangeV5};
 use std::{collections::HashMap, path::Path};
 use tokio::runtime::Handle;
 use types::Address;
@@ -575,7 +575,7 @@ async fn import_invalid_slashing_protection() {
             .collect::<Vec<_>>();
 
         // Invalid slashing protection data with mismatched version and mismatched GVR.
-        let slashing_protection = Interchange {
+        let slashing_protection = InterchangeV5 {
             metadata: InterchangeMetadata {
                 interchange_format_version: 0,
                 genesis_validators_root: Hash256::zero(),

@@ -4,8 +4,7 @@ use clap_utils::FLAG_HEADER;
 use environment::Environment;
 use slashing_protection::{
     InterchangeError, InterchangeImportOutcome, SLASHING_PROTECTION_FILENAME, SlashingDatabase,
-    XMSS_INTERCHANGE_FORMAT_VERSION,
-    interchange::{Interchange, XmssInterchange},
+    interchange::{Interchange, InterchangeV6},
 };
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -89,7 +88,7 @@ pub fn cli_run<E: EthSpec>(
     match matches.subcommand() {
         Some((IMPORT_CMD, matches)) => {
             let import_filename: PathBuf = clap_utils::parse_required(matches, IMPORT_FILE_ARG)?;
-            let json = std::fs::read_to_string(&import_filename).map_err(|e| {
+            let import_file = File::open(&import_filename).map_err(|e| {
                 format!(
                     "Unable to open import file at {}: {:?}",
                     import_filename.display(),
@@ -98,14 +97,19 @@ pub fn cli_run<E: EthSpec>(
             })?;
 
             eprint!("Loading JSON file into memory & deserializing");
-            let version = Interchange::version_from_json_str(&json)
-                .map_err(|e| format!("Error parsing file for import: {:?}", e))?;
-            if version == XMSS_INTERCHANGE_FORMAT_VERSION {
-                return import_xmss(&json, genesis_validators_root, &slashing_protection_db_path);
-            }
-            let interchange = Interchange::from_json_str(&json)
+            let interchange = Interchange::from_json_reader(&import_file)
                 .map_err(|e| format!("Error parsing file for import: {:?}", e))?;
             eprintln!(" [done].");
+            let interchange = match interchange {
+                Interchange::V5(interchange) => interchange,
+                Interchange::V6(interchange) => {
+                    return import_xmss(
+                        interchange,
+                        genesis_validators_root,
+                        &slashing_protection_db_path,
+                    );
+                }
+            };
 
             let slashing_protection_database =
                 SlashingDatabase::open_or_create(&slashing_protection_db_path).map_err(|e| {
@@ -240,7 +244,7 @@ pub fn cli_run<E: EthSpec>(
             let output_file = File::create(export_filename)
                 .map_err(|e| format!("Error creating output file: {:?}", e))?;
 
-            interchange
+            Interchange::V5(interchange)
                 .write_to(&output_file)
                 .map_err(|e| format!("Error writing output file: {:?}", e))?;
 
@@ -267,14 +271,10 @@ pub fn cli_run<E: EthSpec>(
 }
 
 fn import_xmss(
-    json: &str,
+    interchange: InterchangeV6,
     genesis_validators_root: Hash256,
     slashing_protection_db_path: &Path,
 ) -> Result<(), String> {
-    let interchange = XmssInterchange::from_json_str(json)
-        .map_err(|e| format!("Error parsing file for import: {:?}", e))?;
-    eprintln!(" [done].");
-
     let records = SlashingDatabase::open_or_create(slashing_protection_db_path)
         .map_err(|e| format!("Unable to open slashing protection database: {:?}", e))?
         .import_xmss_interchange_info(interchange, genesis_validators_root)
@@ -314,7 +314,7 @@ fn export_xmss(
         .export_xmss_interchange_info(genesis_validators_root, selected_pubkeys.as_deref())
         .map_err(|e| format!("Error during export: {:?}", e))?;
 
-    interchange
+    Interchange::V6(interchange)
         .write_to(
             File::create(export_filename)
                 .map_err(|e| format!("Error creating output file: {:?}", e))?,
