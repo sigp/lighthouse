@@ -14,6 +14,9 @@ namespace LeafCounterProofs
 /-- The counter inside a `Reservation`. -/
 def Reservation.val (r : Reservation) : Nat := UScalar.val (show U64 from r)
 
+/-- The number of leaves in a `KeyLeaves`. -/
+def KeyLeaves.val (k : KeyLeaves) : Nat := UScalar.val (show U64 from k)
+
 @[step]
 theorem leaves_spec : LEAVES ⦃ x => x.val = 2 ^ 32 ⦄ := by
   unfold LEAVES
@@ -34,22 +37,21 @@ theorem empty_batch_spec (counter : U64) :
   unfold empty_batch
   simp
 
-/-- Returns `none` if the window has no leaf at or past the counter. Otherwise returns the new
-counter: `size` leaves past the start, capped at the end of the window. -/
-theorem reserve_batch_spec (counter size : U64) (window : Window) :
-    reserve_batch counter size window ⦃ r =>
+/-- Returns `none` if the key has no leaf at or past the counter. Otherwise returns the new
+counter: `size` leaves past the old one, capped at the key's last leaf and 2^32. -/
+theorem reserve_batch_spec (counter size : U64) (leaves : KeyLeaves) :
+    reserve_batch counter size leaves ⦃ r =>
       match r with
-      | none => min window.limit.val (2 ^ 32) ≤ max counter.val window.first.val
+      | none => min leaves.val (2 ^ 32) ≤ counter.val
       | some n =>
-        max counter.val window.first.val < min window.limit.val (2 ^ 32) ∧
-          n.val = min (max counter.val window.first.val + size.val)
-            (min window.limit.val (2 ^ 32)) ⦄ := by
+        counter.val < min leaves.val (2 ^ 32) ∧
+          n.val = min (counter.val + size.val) (min leaves.val (2 ^ 32)) ⦄ := by
   unfold reserve_batch
   step*
 
-theorem load_batch_spec (batch : Batch) (counter : U64) (r : Reservation) (window : Window) :
-    load_batch batch counter r window ⦃ b =>
-      b.next.val = max (max batch.next.val counter.val) window.first.val ∧
+theorem load_batch_spec (batch : Batch) (counter : U64) (r : Reservation) :
+    load_batch batch counter r ⦃ b =>
+      b.next.val = max batch.next.val counter.val ∧
         b.end.val = max r.val b.next.val ⦄ := by
   unfold load_batch
   step*

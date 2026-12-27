@@ -30,37 +30,37 @@ def Start (n : Node) : Prop :=
   n.batch.next = n.counter ∧ n.batch.end = n.counter ∧ ∀ l ∈ n.signed, l < n.counter.val
 
 -- TODO: test that the slashing protection DB follows these steps, with a stateful proptest.
-inductive Step (window : Window) : Node → Node → Prop
+inductive Step (leaves : KeyLeaves) : Node → Node → Prop
   /-- Sign with the next leaf of the batch. -/
   | sign {n : Node} {leaf : U32} {b : Batch}
       (h : next_leaf n.batch = ok (some leaf, b)) :
-      Step window n { n with batch := b, signed := leaf.val :: n.signed }
+      Step leaves n { n with batch := b, signed := leaf.val :: n.signed }
   /-- Reserve a batch, write the new counter to disk, then load the batch. A crash before the
   write is a plain `crash`. A crash after the write is `reserve` then `crash`. -/
   | reserve {n : Node} {size : U64} {r : Reservation} {b : Batch}
-      (hr : reserve_batch n.counter size window = ok (some r))
-      (hl : load_batch n.batch n.counter r window = ok b) :
-      Step window n { n with counter := r, batch := b }
+      (hr : reserve_batch n.counter size leaves = ok (some r))
+      (hl : load_batch n.batch n.counter r = ok b) :
+      Step leaves n { n with counter := r, batch := b }
   /-- Crash and restart. The batch is lost. The counter on disk survives. -/
   | crash {n : Node} {b : Batch}
       (h : empty_batch n.counter = ok b) :
-      Step window n { n with batch := b }
+      Step leaves n { n with batch := b }
   /-- Restore the database from a backup with counter `backup`, then raise it to `floor`. -/
   | restore {n : Node} {c : U64} {b : Batch} (backup floor : U64)
       (hf : FloorAboveSigned n.signed floor.val)
       (hc : raise_counter backup floor = ok c)
       (hb : empty_batch c = ok b) :
-      Step window n { n with counter := c, batch := b }
+      Step leaves n { n with counter := c, batch := b }
   /-- Import the key after other machines signed leaves `others` with it, and raise the counter
   to `floor`. The batch is dropped. -/
   | importKey {n : Node} {c : U64} {b : Batch} (others : List Nat) (floor : U64)
       (hf : FloorAboveSigned (others ++ n.signed) floor.val)
       (hc : raise_counter n.counter floor = ok c)
       (hb : empty_batch c = ok b) :
-      Step window n { counter := c, batch := b, signed := others ++ n.signed }
+      Step leaves n { counter := c, batch := b, signed := others ++ n.signed }
 
 /-- Any sequence of steps. -/
-def Run (window : Window) : Node → Node → Prop :=
-  Relation.ReflTransGen (Step window)
+def Run (leaves : KeyLeaves) : Node → Node → Prop :=
+  Relation.ReflTransGen (Step leaves)
 
 end LeafCounterProofs

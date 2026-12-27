@@ -13,10 +13,10 @@ The statements are in `LeafCounterProofs/Headline.lean`. Each one takes a node t
 | Theorem | Says |
 |---|---|
 | `no_leaf_signed_twice` | The next leaf `n` signs with has never been signed, on this machine or another. |
-| `every_leaf_is_in_the_window` | That leaf is inside the window. |
+| `every_leaf_is_in_the_key` | That leaf is in the key. |
 | `signed_leaves_are_on_disk` | The counter on disk is past every signed leaf. A crash can't reuse one. |
 | `reserve_gives_a_leaf` | After a reserve of at least one leaf, the next sign gets a leaf. |
-| `out_of_leaves_iff` | `reserve_batch` returns `None` only when the window has no leaf left. |
+| `out_of_leaves_iff` | `reserve_batch` returns `None` only when the key has no leaf left. |
 | `new_key_starts` | `Start` holds for a new key. |
 | `a_new_key_signs` | A new key reserves a batch and signs leaves 1, 2 and 3. |
 
