@@ -268,7 +268,7 @@ fn build_chain_inner(
     for _ in 0..seed_validators {
         seed_state
             .validators_mut()
-            .push(Validator {
+            .push(ValidatorBase {
                 effective_balance: spec.max_effective_balance,
                 activation_epoch: Epoch::new(0),
                 exit_epoch: spec.far_future_epoch,

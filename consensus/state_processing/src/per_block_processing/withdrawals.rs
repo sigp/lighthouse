@@ -10,7 +10,7 @@ use tree_hash::TreeHash;
 use types::{
     AbstractExecPayload, BeaconState, BeaconStateError, ChainSpec, EthSpec, ExecPayload,
     ExpectedWithdrawals, ExpectedWithdrawalsCapella, ExpectedWithdrawalsElectra,
-    ExpectedWithdrawalsGloas, Validator, Withdrawal, Withdrawals,
+    ExpectedWithdrawalsGloas, ValidatorBase, Withdrawal, Withdrawals,
 };
 
 /// Compute the next batch of withdrawals which should be included in a block.
@@ -346,7 +346,7 @@ pub fn get_builder_balance_after_withdrawals<E: EthSpec>(
 }
 
 fn is_eligible_for_partial_withdrawals(
-    validator: &Validator,
+    validator: &ValidatorBase,
     balance: u64,
     spec: &ChainSpec,
 ) -> bool {

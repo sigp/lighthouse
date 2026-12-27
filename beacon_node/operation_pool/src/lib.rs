@@ -43,7 +43,7 @@ use types::{
     BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, PTC, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessage, ProposerSlashing, SignedBeaconBlock,
     SignedBlsToExecutionChange, SignedVoluntaryExit, Slot, SyncAggregate, SyncAggregateError,
-    SyncCommitteeContribution, Validator,
+    SyncCommitteeContribution, ValidatorBase,
 };
 
 type SyncContributions<E> = RwLock<HashMap<SyncAggregateId, Vec<SyncCommitteeContribution<E>>>>;
@@ -882,7 +882,7 @@ fn prune_validator_hash_map<T, F, E: EthSpec>(
     prune_if: F,
     state: &BeaconState<E>,
 ) where
-    F: Fn(u64, &Validator) -> bool,
+    F: Fn(u64, &ValidatorBase) -> bool,
     T: VerifyOperation<E>,
 {
     map.retain(|&validator_index, op| {

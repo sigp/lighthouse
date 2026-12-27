@@ -2,7 +2,7 @@
 use arbitrary::Arbitrary;
 use rpds::HashTrieSetSync as HashTrieSet;
 
-use crate::{core::Slot, state::BeaconStateError, validator::Validator};
+use crate::{core::Slot, state::BeaconStateError, validator::ValidatorBase};
 
 /// Persistent (cheap to clone) cache of all slashed validator indices.
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
@@ -17,8 +17,8 @@ impl SlashingsCache {
     /// Initialize a new cache for the given list of validators.
     pub fn new<'a, V, I>(latest_block_slot: Slot, validators: V) -> Self
     where
-        V: IntoIterator<Item = &'a Validator, IntoIter = I>,
-        I: ExactSizeIterator + Iterator<Item = &'a Validator>,
+        V: IntoIterator<Item = &'a ValidatorBase, IntoIter = I>,
+        I: ExactSizeIterator + Iterator<Item = &'a ValidatorBase>,
     {
         let slashed_validators = validators
             .into_iter()
@@ -73,8 +73,8 @@ mod tests {
 
     /// Build a minimal validator with the given `slashed` flag. The other fields are irrelevant to
     /// the slashings cache.
-    fn validator(slashed: bool) -> Validator {
-        Validator {
+    fn validator(slashed: bool) -> ValidatorBase {
+        ValidatorBase {
             pubkey: PublicKeyBytes::empty(),
             withdrawal_credentials: Hash256::ZERO,
             effective_balance: 0,
@@ -87,7 +87,7 @@ mod tests {
     }
 
     /// Validators 1 and 3 are slashed, the rest are not.
-    fn validators() -> Vec<Validator> {
+    fn validators() -> Vec<ValidatorBase> {
         vec![
             validator(false),
             validator(true),

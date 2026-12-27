@@ -11,7 +11,7 @@ use crate::{
     attestation::{AttestationDuty, BeaconCommittee, CommitteeIndex},
     core::{ChainSpec, Domain, Epoch, EthSpec, Slot},
     state::{BeaconState, BeaconStateError},
-    validator::Validator,
+    validator::ValidatorBase,
 };
 
 // Define "legacy" implementations of `Option<Epoch>`, `Option<NonZeroUsize>` which use four bytes
@@ -413,8 +413,8 @@ pub fn compute_committee_range_in_epoch(
 /// Spec v0.12.1
 pub fn get_active_validator_indices<'a, V, I>(validators: V, epoch: Epoch) -> Vec<usize>
 where
-    V: IntoIterator<Item = &'a Validator, IntoIter = I>,
-    I: ExactSizeIterator + Iterator<Item = &'a Validator>,
+    V: IntoIterator<Item = &'a ValidatorBase, IntoIter = I>,
+    I: ExactSizeIterator + Iterator<Item = &'a ValidatorBase>,
 {
     let iter = validators.into_iter();
 

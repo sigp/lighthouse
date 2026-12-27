@@ -5,7 +5,7 @@ use safe_arith::SafeArith;
 use crate::{
     core::{ChainSpec, Epoch},
     state::BeaconStateError,
-    validator::Validator,
+    validator::ValidatorBase,
 };
 
 /// Map from exit epoch to the number of validators with that exit epoch.
@@ -23,8 +23,8 @@ impl ExitCache {
     /// Initialize a new cache for the given list of validators.
     pub fn new<'a, V, I>(validators: V, spec: &ChainSpec) -> Result<Self, BeaconStateError>
     where
-        V: IntoIterator<Item = &'a Validator, IntoIter = I>,
-        I: ExactSizeIterator + Iterator<Item = &'a Validator>,
+        V: IntoIterator<Item = &'a ValidatorBase, IntoIter = I>,
+        I: ExactSizeIterator + Iterator<Item = &'a ValidatorBase>,
     {
         let mut exit_cache = ExitCache {
             initialized: true,

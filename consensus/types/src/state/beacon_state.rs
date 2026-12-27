@@ -52,7 +52,7 @@ use crate::{
         get_active_validator_indices,
     },
     sync_committee::{SyncCommittee, SyncDuty},
-    validator::Validator,
+    validator::ValidatorBase,
     withdrawal::PendingPartialWithdrawal,
 };
 
@@ -74,23 +74,31 @@ const MAX_RANDOM_VALUE: u64 = (1 << 16) - 1;
 const SAFETY_DECAY: u64 = 10;
 
 pub type Validators<E> =
-    List<Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
+    List<ValidatorBase, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, ValidatorBase>>;
 pub type Balances<E> = List<u64, <E as EthSpec>::ValidatorRegistryLimit>;
 
 // Progressive (EIP-7688) variants of the above, used from Gloas onwards.
-pub type ValidatorsGloas = ProgressiveList<Validator, BTreeMap<usize, Validator>>;
+pub type ValidatorsGloas = ProgressiveList<ValidatorBase, BTreeMap<usize, ValidatorBase>>;
 pub type BalancesGloas = ProgressiveList<u64>;
 
 // Views over list fields that are (fixed-capacity) `List`s pre-Gloas and `ProgressiveList`s
 // from Gloas onwards (EIP-7688).
-pub type ValidatorsRef<'a, E> =
-    AnyListRef<'a, Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
-pub type ValidatorsMut<'a, E> =
-    AnyListMut<'a, Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
+pub type ValidatorsRef<'a, E> = AnyListRef<
+    'a,
+    ValidatorBase,
+    <E as EthSpec>::ValidatorRegistryLimit,
+    BTreeMap<usize, ValidatorBase>,
+>;
+pub type ValidatorsMut<'a, E> = AnyListMut<
+    'a,
+    ValidatorBase,
+    <E as EthSpec>::ValidatorRegistryLimit,
+    BTreeMap<usize, ValidatorBase>,
+>;
 pub type BalancesRef<'a, E> = AnyListRef<'a, u64, <E as EthSpec>::ValidatorRegistryLimit>;
 pub type BalancesMut<'a, E> = AnyListMut<'a, u64, <E as EthSpec>::ValidatorRegistryLimit>;
 pub type ValidatorsOwned<E> =
-    AnyList<Validator, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, Validator>>;
+    AnyList<ValidatorBase, <E as EthSpec>::ValidatorRegistryLimit, BTreeMap<usize, ValidatorBase>>;
 pub type BalancesOwned<E> = AnyList<u64, <E as EthSpec>::ValidatorRegistryLimit>;
 
 #[derive(Debug, PartialEq, Clone)]
@@ -2198,7 +2206,7 @@ impl<E: EthSpec> BeaconState<E> {
     /// Replace the validators list, preserving the fork-appropriate representation.
     pub fn set_validators_from_iter(
         &mut self,
-        iter: impl IntoIterator<Item = Validator>,
+        iter: impl IntoIterator<Item = ValidatorBase>,
     ) -> Result<(), BeaconStateError> {
         match self {
             Self::Base(state) => state.validators = List::try_from_iter(iter)?,
@@ -2420,7 +2428,10 @@ impl<E: EthSpec> BeaconState<E> {
     }
 
     /// Safe indexer for the `validators` list.
-    pub fn get_validator(&self, validator_index: usize) -> Result<&Validator, BeaconStateError> {
+    pub fn get_validator(
+        &self,
+        validator_index: usize,
+    ) -> Result<&ValidatorBase, BeaconStateError> {
         self.validators()
             .get(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))
@@ -2430,7 +2441,7 @@ impl<E: EthSpec> BeaconState<E> {
     pub fn get_validator_mut(
         &mut self,
         validator_index: usize,
-    ) -> Result<&mut Validator, BeaconStateError> {
+    ) -> Result<&mut ValidatorBase, BeaconStateError> {
         self.validators_mut()
             .into_get_mut(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))
@@ -2455,7 +2466,7 @@ impl<E: EthSpec> BeaconState<E> {
     ) -> Result<usize, BeaconStateError> {
         let index = self.validators().len();
         let fork_name = self.fork_name_unchecked();
-        self.validators_mut().push(Validator::from_deposit(
+        self.validators_mut().push(ValidatorBase::from_deposit(
             pubkey,
             withdrawal_credentials,
             amount,
@@ -2543,7 +2554,7 @@ impl<E: EthSpec> BeaconState<E> {
     pub fn get_validator_cow(
         &mut self,
         validator_index: usize,
-    ) -> Result<milhouse::Cow<'_, Validator>, BeaconStateError> {
+    ) -> Result<milhouse::Cow<'_, ValidatorBase>, BeaconStateError> {
         self.validators_mut()
             .into_get_cow(validator_index)
             .ok_or(BeaconStateError::UnknownValidator(validator_index))
@@ -3110,7 +3121,7 @@ impl<E: EthSpec> BeaconState<E> {
     pub fn is_eligible_validator(
         &self,
         previous_epoch: Epoch,
-        val: &Validator,
+        val: &ValidatorBase,
     ) -> Result<bool, BeaconStateError> {
         Ok(val.is_active_at(previous_epoch)
             || (val.slashed && previous_epoch.safe_add(Epoch::new(1))? < val.withdrawable_epoch))

@@ -60,7 +60,7 @@ pub fn get_slashable_indices_modular<F, E: EthSpec>(
     is_slashable: F,
 ) -> Result<Vec<u64>>
 where
-    F: Fn(u64, &Validator) -> bool,
+    F: Fn(u64, &ValidatorBase) -> bool,
 {
     let attestation_1 = attester_slashing.attestation_1();
     let attestation_2 = attester_slashing.attestation_2();
