@@ -1305,6 +1305,12 @@ async fn prepare_payload_on_fork_boundary(
     // Advance the slot clock to just before the prepare slot so the lookahead check passes.
     harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
 
+    let mut events = harness
+        .chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_payload_attributes();
     harness
         .chain
         .prepare_beacon_proposer(current_slot)
@@ -1328,10 +1334,16 @@ async fn prepare_payload_on_fork_boundary(
          advanced state"
     );
 
-    let PayloadAttributes::V4(attributes) = attributes else {
+    let PayloadAttributes::V4(v4) = &attributes else {
         panic!("expected V4 payload attributes, got {attributes:?}");
     };
-    assert_eq!(attributes.target_gas_limit, DEFAULT_GAS_LIMIT);
+    assert_eq!(v4.target_gas_limit, DEFAULT_GAS_LIMIT);
+    assert_payload_attributes_event(
+        events.try_recv().unwrap(),
+        spec.fork_name_at_slot::<E>(prepare_slot),
+        prepare_slot,
+        &attributes,
+    );
 }
 
 #[tokio::test]
@@ -1741,6 +1753,12 @@ async fn prepare_payload_gas_limit_generic(
     }
 
     harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+    let mut events = harness
+        .chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_payload_attributes();
     harness
         .chain
         .prepare_beacon_proposer(current_slot)
@@ -1755,10 +1773,119 @@ async fn prepare_payload_gas_limit_generic(
         )
         .await
         .unwrap();
-    let PayloadAttributes::V4(attributes) = attributes else {
+    let PayloadAttributes::V4(v4) = &attributes else {
         panic!("expected V4 payload attributes, got {attributes:?}");
     };
-    assert_eq!(attributes.target_gas_limit, expected_gas_limit);
+    assert_eq!(v4.target_gas_limit, expected_gas_limit);
+
+    let initial_event = assert_payload_attributes_event(
+        events.try_recv().unwrap(),
+        spec.fork_name_at_slot::<E>(prepare_slot),
+        prepare_slot,
+        &attributes,
+    );
+
+    harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap();
+    let cached_event = assert_payload_attributes_event(
+        events.try_recv().unwrap(),
+        spec.fork_name_at_slot::<E>(prepare_slot),
+        prepare_slot,
+        &attributes,
+    );
+    assert_eq!(cached_event, initial_event);
+}
+
+#[tokio::test]
+async fn prepare_payload_fulu_event_omits_gloas_fields() {
+    let spec = Arc::new(ForkName::Fulu.make_genesis_spec(E::default_spec()));
+    let db_path = tempdir().unwrap();
+    let store = get_store(&db_path, spec.clone());
+    let harness = get_harness(store, LOW_VALIDATOR_COUNT);
+
+    let prepare_slot = Slot::new(1);
+    let current_slot = Slot::new(0);
+    let mut advanced_state = harness.get_current_state();
+    complete_state_advance(&mut advanced_state, None, prepare_slot, None, &spec).unwrap();
+    let proposer_index = advanced_state
+        .get_beacon_proposer_index(prepare_slot, &spec)
+        .unwrap();
+    let el = harness.chain.execution_layer.as_ref().unwrap();
+    el.update_proposer_preparation(
+        prepare_slot.epoch(E::slots_per_epoch()),
+        [(
+            &ProposerPreparationData {
+                validator_index: proposer_index as u64,
+                fee_recipient: Address::repeat_byte(42),
+            },
+            &None,
+        )],
+    )
+    .await;
+
+    harness.advance_to_slot_lookahead(prepare_slot, harness.chain.config.prepare_payload_lookahead);
+    let mut events = harness
+        .chain
+        .event_handler
+        .as_ref()
+        .unwrap()
+        .subscribe_payload_attributes();
+    let parent_root = harness
+        .chain
+        .prepare_beacon_proposer(current_slot)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let attributes = el
+        .payload_attributes(prepare_slot, parent_root, PayloadStatus::Empty)
+        .await
+        .unwrap();
+    assert!(matches!(attributes, PayloadAttributes::V3(_)));
+
+    assert_payload_attributes_event(
+        events.try_recv().unwrap(),
+        ForkName::Fulu,
+        prepare_slot,
+        &attributes,
+    );
+}
+
+fn assert_payload_attributes_event(
+    event: EventKind<E>,
+    fork: ForkName,
+    prepare_slot: Slot,
+    cached: &PayloadAttributes,
+) -> serde_json::Value {
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["version"], fork.to_string());
+    assert_eq!(json["data"]["proposal_slot"], prepare_slot.to_string());
+
+    let mut expected = serde_json::json!({
+        "timestamp": cached.timestamp().to_string(),
+        "prev_randao": format!("{:#x}", cached.prev_randao()),
+        "suggested_fee_recipient": format!("{:#x}", cached.suggested_fee_recipient()),
+    });
+    if fork >= ForkName::Capella {
+        expected["withdrawals"] = serde_json::to_value(cached.withdrawals().unwrap()).unwrap();
+    }
+    if fork >= ForkName::Deneb {
+        expected["parent_beacon_block_root"] =
+            serde_json::json!(format!("{:#x}", cached.parent_beacon_block_root().unwrap()));
+    }
+    if fork >= ForkName::Gloas {
+        expected["slot_number"] = serde_json::json!(prepare_slot.to_string());
+        expected["target_gas_limit"] =
+            serde_json::json!(cached.target_gas_limit().unwrap().to_string());
+    }
+    assert_eq!(json["data"]["payload_attributes"], expected);
+
+    let decoded = EventKind::<E>::from_sse_bytes("payload_attributes", &json.to_string()).unwrap();
+    assert_eq!(decoded, event);
+    json
 }
 
 /// A builder serving bid streams and bid requests on one address. It records the path of each
