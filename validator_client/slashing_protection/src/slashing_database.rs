@@ -190,6 +190,8 @@ impl SlashingDatabase {
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         // A commit is on disk when it returns. The XMSS leaf counter relies on this.
         conn.pragma_update(None, "synchronous", "FULL")?;
+        // Makes fsync flush the disk cache on macOS.
+        conn.pragma_update(None, "fullfsync", true)?;
         Ok(())
     }
 
@@ -1439,6 +1441,10 @@ mod tests {
                 conn.pragma_query_value(None, "synchronous", |row| { row.get::<_, i64>(0) })
                     .unwrap(),
                 2
+            );
+            assert!(
+                conn.pragma_query_value(None, "fullfsync", |row| { row.get::<_, bool>(0) })
+                    .unwrap()
             );
         };
 
