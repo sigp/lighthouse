@@ -258,6 +258,26 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         block_root: Hash256,
         payload_verification_status: PayloadVerificationStatus,
     ) -> Result<Hash256, EnvelopeError> {
+        // `cl` telemetry: inert unless the profile is enabled.
+        let mut cl_stage =
+            crate::cl_telemetry::envelope_import(signed_envelope.envelope(), block_root);
+        let result = self.import_execution_payload_envelope_inner(
+            signed_envelope,
+            block_root,
+            payload_verification_status,
+            &mut cl_stage,
+        );
+        crate::cl_telemetry::envelope_import_returned(&mut cl_stage, &result);
+        result
+    }
+
+    fn import_execution_payload_envelope_inner(
+        &self,
+        signed_envelope: AvailableEnvelope<T::EthSpec>,
+        block_root: Hash256,
+        payload_verification_status: PayloadVerificationStatus,
+        cl_stage: &mut eth_telemetry::cl::Stage,
+    ) -> Result<Hash256, EnvelopeError> {
         // Everything in this initial section is on the hot path for processing the envelope.
         // Take an upgradable read lock on fork choice so we can check if this block has already
         // been imported. We don't want to repeat work importing a block that is already imported.
@@ -328,6 +348,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // The fork choice write-lock is dropped *after* the on-disk database has been updated.
         // This prevents inconsistency between the two at the expense of concurrency.
         drop(fork_choice);
+
+        // `cl` telemetry: fork choice and the database both hold the envelope and no consensus
+        // lock is held here.
+        cl_stage.finish("success", "none");
 
         self.observed_execution_payloads.insert(
             signed_envelope.payload().block_hash,

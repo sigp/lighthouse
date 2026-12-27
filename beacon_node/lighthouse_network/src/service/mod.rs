@@ -1563,7 +1563,7 @@ impl<E: EthSpec> Network<E> {
             } => {
                 // Note: We are keeping track here of the peer that sent us the message, not the
                 // peer that originally published the message.
-                let cl_attempt = cl_telemetry::block_receipt(&gs_msg.topic, &id);
+                let cl_attempt = cl_telemetry::object_receipt(&gs_msg.topic, &id);
                 if let Some(attempt) = &cl_attempt {
                     attempt.decode_started();
                 }
@@ -1604,7 +1604,7 @@ impl<E: EthSpec> Network<E> {
                     }
                     Ok(msg) => {
                         if let Some(attempt) = cl_attempt {
-                            cl_telemetry::block_decoded(attempt, &id, &msg);
+                            cl_telemetry::object_decoded(attempt, &id, &msg);
                         }
                         if let (Some(observer), Some((_, route)), Some((mono, wall))) =
                             (&mut self.vote_observer, vote_route, received)
@@ -1697,10 +1697,13 @@ impl<E: EthSpec> Network<E> {
                     if let Some(msgs) = self.gossip_cache.retrieve(&topic) {
                         for data in msgs {
                             let topic_str: &str = topic.kind().as_ref();
-                            let cl_retry = cl_telemetry::cached_block_retry(matches!(
-                                topic.kind(),
-                                GossipKind::BeaconBlock
-                            ));
+                            let cl_retry = cl_telemetry::cached_object_retry(match topic.kind() {
+                                GossipKind::BeaconBlock => Some(eth_telemetry::cl::Kind::Block),
+                                GossipKind::ExecutionPayload => {
+                                    Some(eth_telemetry::cl::Kind::Envelope)
+                                }
+                                _ => None,
+                            });
                             if let Some(publication) = &cl_retry {
                                 publication.invoked();
                             }

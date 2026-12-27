@@ -241,37 +241,36 @@ mod tests {
             );
             let coverage = context["coverage"].as_array().unwrap();
             assert_eq!(coverage.len(), 1 + usize::from(envelope_scheduled));
-            let hooks = &coverage[0]["hooks"];
             assert_eq!(coverage[0]["object_kind"], "beacon_block");
-            for hook in [
-                "handoff",
-                "network_result",
-                "receipt",
-                "decode",
-                "validation",
-                "import",
-            ] {
-                assert_eq!(hooks[hook]["status"], "available", "{hook}");
-            }
-            // The operations exist on embedded-payload forks but are not instrumented: never
-            // `not_applicable`, and never `available` without stage rows.
-            assert_eq!(hooks["payload_available"]["status"], "not_exposed");
-            assert_eq!(
-                hooks["execution_validation"]["status"],
-                if execution_enabled {
-                    "not_exposed"
-                } else {
-                    "not_applicable"
-                }
-            );
-            for hook in hooks.as_object().unwrap().values() {
-                let text = hook["description"].as_str().unwrap();
-                assert!(!text.is_empty() && text.len() <= 2048);
-            }
             if envelope_scheduled {
                 assert_eq!(coverage[1]["object_kind"], "execution_payload_envelope");
-                for hook in coverage[1]["hooks"].as_object().unwrap().values() {
-                    assert_eq!(hook["status"], "not_exposed");
+            }
+            for entry in coverage {
+                let hooks = &entry["hooks"];
+                for hook in [
+                    "handoff",
+                    "network_result",
+                    "receipt",
+                    "decode",
+                    "validation",
+                    "import",
+                ] {
+                    assert_eq!(hooks[hook]["status"], "available", "{hook}");
+                }
+                // The operations exist but are not instrumented: never `not_applicable`, and
+                // never `available` without stage rows.
+                assert_eq!(hooks["payload_available"]["status"], "not_exposed");
+                assert_eq!(
+                    hooks["execution_validation"]["status"],
+                    if execution_enabled {
+                        "not_exposed"
+                    } else {
+                        "not_applicable"
+                    }
+                );
+                for hook in hooks.as_object().unwrap().values() {
+                    let text = hook["description"].as_str().unwrap();
+                    assert!(!text.is_empty() && text.len() <= 2048);
                 }
             }
         }

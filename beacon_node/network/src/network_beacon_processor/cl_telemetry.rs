@@ -1,9 +1,11 @@
-//! Beacon-processor hooks of the opt-in `cl` telemetry-event profile for gossip blocks.
+//! Beacon-processor hooks of the opt-in `cl` telemetry-event profile for gossip blocks and
+//! execution payload envelopes.
 //!
 //! Observation only: nothing here changes what is queued, verified, propagated or penalised.
 //! With the profile disabled each function returns after one atomic load.
 
 use beacon_chain::BlockError;
+use beacon_chain::payload_envelope_verification::EnvelopeError;
 use eth_telemetry::cl::{self, Attempt, Submission};
 use lighthouse_network::MessageId;
 use lighthouse_network::service::cl_telemetry::gossip_id;
@@ -12,7 +14,7 @@ use types::Hash256;
 
 /// Stamp the queue submission of the attempt opened at delivery for this message ID and adopt
 /// its guard. Call directly before the beacon-processor `try_send`.
-pub(super) fn submit_block(message_id: &MessageId) -> Option<Attempt> {
+pub(super) fn submit(message_id: &MessageId) -> Option<Attempt> {
     eth_telemetry::cl_global()?;
     cl::submit(&gossip_id(message_id))
 }
@@ -89,6 +91,65 @@ fn block_disposition(error: Option<&BlockError>, has_root: bool) -> (&'static st
     }
 }
 
+/// Close the attempt at the return of `BeaconChain::verify_envelope_for_gossip`, where the typed
+/// result fixes the gossip disposition. An envelope whose block is unknown is closed by
+/// `envelope_deferred` instead, once the reprocess send has returned.
+pub(super) fn envelope_verified(attempt: &Attempt, error: Option<&EnvelopeError>) {
+    let (outcome, reason) = envelope_disposition(error);
+    attempt.finish_validation(None, outcome, reason);
+}
+
+/// Close the attempt of an envelope that waits for its unknown block. `queued` is the result of
+/// the send to the reprocess queue. Its later re-verification is not observed.
+pub(super) fn envelope_deferred(attempt: &Attempt, queued: bool) {
+    let (outcome, reason) = if queued {
+        ("deferred", "unknown_parent")
+    } else {
+        ("dropped", "queue_full")
+    };
+    attempt.finish_validation(None, outcome, reason);
+}
+
+/// Telemetry `(outcome, reason)` of a gossip envelope verification result, mirroring the gossip
+/// dispositions applied by `process_gossip_unverified_execution_payload_envelope`. Exhaustive on
+/// purpose: a new `EnvelopeError` variant must be classified here.
+fn envelope_disposition(error: Option<&EnvelopeError>) -> (&'static str, &'static str) {
+    let Some(error) = error else {
+        return ("accepted", "none");
+    };
+    match error {
+        EnvelopeError::ExecutionPayloadError(error) if !error.penalize_peer() => ("error", "other"),
+        EnvelopeError::BeaconChainError(_)
+        | EnvelopeError::BeaconStateError(_)
+        | EnvelopeError::BlockRootNotInForkChoice(_)
+        | EnvelopeError::InternalError(_) => ("error", "other"),
+        EnvelopeError::BlockRootUnknown { .. } => ("deferred", "unknown_parent"),
+        EnvelopeError::EnvelopeAlreadySeen { .. } => ("ignored", "duplicate"),
+        EnvelopeError::PriorToFinalization { .. }
+        | EnvelopeError::UnknownBlockEnvelopeRejected { .. } => ("ignored", "other"),
+        EnvelopeError::BadSignature
+        | EnvelopeError::BuilderIndexMismatch { .. }
+        | EnvelopeError::SlotMismatch { .. }
+        | EnvelopeError::ForkMismatch
+        | EnvelopeError::BlockHashMismatch { .. }
+        | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
+        | EnvelopeError::PrevRandaoMismatch { .. }
+        | EnvelopeError::GasLimitMismatch { .. }
+        | EnvelopeError::ParentHashMismatch { .. }
+        | EnvelopeError::IncorrectTimestamp { .. }
+        | EnvelopeError::EmptyTransaction { .. }
+        | EnvelopeError::TooManyTransactions { .. }
+        | EnvelopeError::WithdrawalsMismatch { .. }
+        | EnvelopeError::InvalidPayloadHash(_)
+        | EnvelopeError::ExecutionRequestsRootMismatch { .. }
+        | EnvelopeError::UnknownValidator { .. }
+        | EnvelopeError::IncorrectBlockProposer { .. }
+        | EnvelopeError::ExecutionPayloadError(_)
+        | EnvelopeError::OperationListTooLong { .. }
+        | EnvelopeError::EnvelopeProcessingError(_) => ("rejected", "invalid"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,10 +207,64 @@ mod tests {
     }
 
     #[test]
+    fn envelope_dispositions_match_gossip_results() {
+        let root = Hash256::repeat_byte(1);
+        assert_eq!(envelope_disposition(None), ("accepted", "none"));
+        for (error, expected) in [
+            (
+                EnvelopeError::BlockRootUnknown { block_root: root },
+                ("deferred", "unknown_parent"),
+            ),
+            (
+                EnvelopeError::EnvelopeAlreadySeen {
+                    block_root: root,
+                    builder_index: 7,
+                },
+                ("ignored", "duplicate"),
+            ),
+            (
+                EnvelopeError::PriorToFinalization {
+                    payload_slot: Slot::new(1),
+                    latest_finalized_slot: Slot::new(2),
+                },
+                ("ignored", "other"),
+            ),
+            (
+                EnvelopeError::UnknownBlockEnvelopeRejected {
+                    block_root: root,
+                    reason: "test",
+                },
+                ("ignored", "other"),
+            ),
+            (EnvelopeError::BadSignature, ("rejected", "invalid")),
+            (EnvelopeError::ForkMismatch, ("rejected", "invalid")),
+            (
+                EnvelopeError::SlotMismatch {
+                    block: Slot::new(1),
+                    envelope: Slot::new(2),
+                },
+                ("rejected", "invalid"),
+            ),
+            (
+                EnvelopeError::BeaconChainError(Box::new(
+                    BeaconChainError::CannotAttestToFutureState,
+                )),
+                ("error", "other"),
+            ),
+            (
+                EnvelopeError::InternalError("test".into()),
+                ("error", "other"),
+            ),
+        ] {
+            assert_eq!(envelope_disposition(Some(&error)), expected, "{error:?}");
+        }
+    }
+
+    #[test]
     fn admission_is_a_no_op_when_the_profile_is_disabled() {
         if eth_telemetry::cl_global().is_some() {
             return;
         }
-        assert!(submit_block(&MessageId::new(&[1; 20])).is_none());
+        assert!(submit(&MessageId::new(&[1; 20])).is_none());
     }
 }

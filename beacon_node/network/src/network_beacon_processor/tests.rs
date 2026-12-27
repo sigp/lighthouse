@@ -4058,3 +4058,119 @@ async fn cl_telemetry_observes_gossip_block_lifecycle() {
     assert_eq!(generated("eth.cl.object_publication"), 0);
     assert_eq!(generated("eth.cl.object_received"), 1);
 }
+
+/// A gossip envelope with the `cl` profile enabled: the hooks observe its receipt, queue
+/// admission, gossip verification and import, and leave its processing unchanged. An envelope
+/// that arrives before its block closes its attempt once the reprocess queue holds it.
+#[tokio::test]
+async fn cl_telemetry_observes_gossip_envelope_lifecycle() {
+    use eth_telemetry::cl;
+    if test_spec::<E>().gloas_fork_epoch.is_none() {
+        return;
+    }
+    let mut config = eth_telemetry::Config::new("http://127.0.0.1:1", "test-node", "test").unwrap();
+    config.cl_context_data = Some(cl::context(
+        &format!("{:#x}", Hash256::ZERO),
+        0,
+        Duration::from_secs(12),
+        "test",
+        "test-node",
+        true,
+        true,
+        "test-libp2p",
+    ));
+    let recorder = eth_telemetry::Recorder::start(config).unwrap();
+    assert!(eth_telemetry::install_global(recorder.clone()).is_ok());
+    let generated = |name: &str| {
+        recorder
+            .snapshot()
+            .families
+            .into_iter()
+            .find(|(family, _)| *family == name)
+            .unwrap()
+            .1
+            .generated
+    };
+
+    let mut rig = TestRig::new_parametric(TestRigParams {
+        chain_length: SMALL_CHAIN,
+        beacon_processor_config: Default::default(),
+        node_custody_type: Default::default(),
+        generate_blobs: false,
+        enable_partial_columns: true,
+        spec: test_spec::<E>(),
+    })
+    .await;
+    let envelope = rig.next_block_envelope.clone().unwrap();
+    let block_root = rig.next_block.canonical_root();
+    let id = lighthouse_network::service::cl_telemetry::gossip_id(&junk_message_id());
+    // Delivery and inline decode, as `lighthouse_network` performs them before this crate.
+    let deliver = || {
+        let attempt = cl::received(
+            cl::Kind::Envelope,
+            "/eth2/00000000/execution_payload/ssz_snappy",
+            &id,
+        )
+        .unwrap();
+        attempt.decode_started();
+        attempt.decode_finished();
+        cl::decoded(
+            &attempt,
+            &id,
+            cl::envelope_object(
+                envelope.slot().as_u64(),
+                envelope.builder_index(),
+                format!("{:#x}", envelope.beacon_block_root()),
+                format!("{:#x}", envelope.block_hash().into_root()),
+            ),
+        );
+        cl::handoff(attempt);
+    };
+    let stages_before = generated("eth.cl.object_stage");
+
+    // The block is unknown: the envelope waits in the reprocess queue.
+    deliver();
+    assert_eq!(generated("eth.cl.object_received"), 1);
+    rig.enqueue_gossip_envelope();
+    rig.assert_event_journal_completes(&[WorkType::GossipExecutionPayload])
+        .await;
+    assert_eq!(generated("eth.cl.object_processed"), 1);
+    assert!(cl::submit(&id).is_none());
+
+    // The block arrives: its import is one stage result, and it releases the waiting envelope,
+    // whose re-verification opens no attempt and whose import is one stage result.
+    rig.enqueue_gossip_block();
+    rig.assert_event_journal_contains_ordered(&[
+        WorkType::GossipBlock,
+        WorkType::DelayedImportEnvelope,
+    ])
+    .await;
+    // The released work finishes its import after the worker is freed.
+    let imported = async {
+        while rig
+            .chain
+            .get_payload_envelope(&block_root)
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), imported)
+        .await
+        .expect("the released envelope is imported");
+    assert_eq!(generated("eth.cl.object_processed"), 1);
+    assert_eq!(generated("eth.cl.object_stage"), stages_before + 2);
+
+    // A later copy of the same message is a new attempt on the first receipt. It is now a
+    // duplicate, and the gossip verifier closes it.
+    deliver();
+    rig.enqueue_gossip_envelope();
+    rig.assert_event_journal_contains_ordered(&[WorkType::GossipExecutionPayload])
+        .await;
+    assert_eq!(generated("eth.cl.object_processed"), 2);
+    assert!(cl::submit(&id).is_none());
+    assert_eq!(generated("eth.cl.object_stage"), stages_before + 2);
+    assert_eq!(generated("eth.cl.object_received"), 1);
+    assert_eq!(generated("eth.cl.object_publication"), 0);
+}
