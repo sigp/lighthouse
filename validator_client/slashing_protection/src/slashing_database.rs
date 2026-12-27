@@ -530,14 +530,12 @@ impl SlashingDatabase {
             .collect()
     }
 
-    /// List every registered XMSS key.
+    /// List every XMSS key that has a leaf counter.
     pub fn list_all_registered_xmss_keys(
         &self,
         txn: &Transaction,
     ) -> Result<Vec<XmssPublicKey>, InterchangeError> {
-        let sql = "SELECT public_key FROM validators
-                   WHERE typeof(public_key) = 'blob' ORDER BY id ASC";
-        txn.prepare(sql)?
+        txn.prepare("SELECT public_key FROM xmss_leaf_counters ORDER BY rowid ASC")?
             .query_map(params![], |row| row.get::<_, [u8; 40]>(0))?
             .map(|bytes| Ok(XmssPublicKey::from(bytes?)))
             .collect()

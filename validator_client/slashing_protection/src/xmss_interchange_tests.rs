@@ -276,3 +276,20 @@ fn a_disabled_key_takes_no_leaf() {
         Err(NotSafe::DisabledXmssKey(key(1)))
     );
 }
+
+#[test]
+fn a_counter_without_a_validator_is_not_left_out_of_the_export() {
+    let (_dir, db) = new_db();
+    db.register_xmss_key(&key(1), 1).unwrap();
+    db.with_transaction(|txn| {
+        txn.execute("DELETE FROM validators", [])
+            .map_err(NotSafe::from)
+    })
+    .unwrap();
+    let Err(InterchangeError::NotSafe(NotSafe::UnregisteredXmssKey(unregistered))) =
+        db.export_xmss_interchange_info(GVR, None)
+    else {
+        panic!("the export must fail");
+    };
+    assert_eq!(unregistered, key(1));
+}
