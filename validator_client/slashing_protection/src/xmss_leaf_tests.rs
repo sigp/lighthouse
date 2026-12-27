@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Path;
 use tempfile::tempdir;
-use types::Slot;
+use types::{Epoch, Slot};
 use xmss::XmssPublicKey;
 use xmss_leaf_counter::{KeyLeaves, LeafIndex};
 
@@ -191,6 +191,46 @@ fn refused_block_costs_no_leaf() {
 }
 
 #[test]
+fn attestation_batch_skips_refused_votes() {
+    let dir = tempdir().unwrap();
+    let db = new_db(&dir.path().join("db.sqlite"));
+    for i in 0..2 {
+        db.register_validator(pubkey(i)).unwrap();
+    }
+
+    // Votes are (validator, block root, leaves in the key), all for the same target.
+    let sign_batch = |votes: &[(u8, u8, KeyLeaves)]| {
+        db.with_transaction(|txn| {
+            let results = votes.iter().map(|&(i, root, leaves)| {
+                let safe = db.check_and_insert_attestation_signing_root(
+                    &pubkey(i.into()),
+                    Epoch::new(0),
+                    Epoch::new(1),
+                    Hash256::repeat_byte(root).into(),
+                    txn,
+                )?;
+                Ok((safe, db.reserve_xmss_leaf_in_txn(txn, &key(i), leaves)?))
+            });
+            Ok::<Vec<Result<_, NotSafe>>, NotSafe>(results.collect())
+        })
+        .unwrap()
+    };
+
+    let results = sign_batch(&[(1, 1, KeyLeaves(1)), (0, 1, FULL_KEY), (0, 2, FULL_KEY)]);
+    assert_eq!(results[0], Err(NotSafe::XmssKeyOutOfLeaves(key(1))));
+    assert_eq!(results[1], Ok((Safe::Valid, 1)));
+    assert!(results[2].is_err());
+    assert_eq!(counter(&db, &key(0)), 2);
+    assert_eq!(counter(&db, &key(1)), 1);
+
+    // A vote that was recorded but never signed, as after a crash, can still be signed.
+    assert_eq!(
+        sign_batch(&[(1, 1, FULL_KEY)]),
+        vec![Ok((Safe::SameData, 1))]
+    );
+}
+
+#[test]
 fn failed_counter_write_gives_no_leaf() {
     let dir = tempdir().unwrap();
     let db = new_db(&dir.path().join("db.sqlite"));
@@ -228,6 +268,21 @@ fn unregistered_key_is_an_error() {
         db.raise_xmss_leaf_counter(&k, 10),
         Err(NotSafe::UnregisteredXmssKey(k))
     );
+}
+
+#[test]
+fn failed_registration_leaves_no_key() {
+    let dir = tempdir().unwrap();
+    let db = new_db(&dir.path().join("db.sqlite"));
+    let k = key(9);
+
+    // The caller handles the error and commits.
+    db.with_transaction(|txn| {
+        assert!(db.register_xmss_key_in_txn(txn, &k, u64::MAX).is_err());
+        Ok::<_, NotSafe>(())
+    })
+    .unwrap();
+    assert_eq!(sign(&db, &k), Err(NotSafe::UnregisteredXmssKey(k)));
 }
 
 #[test]

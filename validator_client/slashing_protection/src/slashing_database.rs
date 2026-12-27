@@ -252,7 +252,8 @@ impl SlashingDatabase {
 
     /// Registers `key` with its counter at `floor`, and returns the counter. `floor` must be
     /// past any leaf the key used, including the one that signed its registration. If `key` is
-    /// already registered, this raises its counter and enables it.
+    /// already registered, this raises its counter and enables it. A disabled key needs a
+    /// `floor` past its counter.
     ///
     /// Only call this on key import, never on startup: a new DB can't tell that a key was used.
     pub fn register_xmss_key_in_txn(
@@ -261,36 +262,56 @@ impl SlashingDatabase {
         key: &XmssPublicKey,
         floor: u64,
     ) -> Result<u64, NotSafe> {
-        let counter = match self.get_xmss_leaf_counter_with_status(txn, key)? {
-            // At `floor == counter` this could be the export from when the key was disabled, and
-            // the key may have signed elsewhere since.
-            Some((counter, false)) if floor <= counter => {
-                return Err(NotSafe::XmssFloorTooLow {
-                    key: *key,
-                    floor,
-                    counter,
-                });
-            }
-            Some((counter, _)) => raise_counter(counter, floor),
-            None => floor,
+        let Some((counter, enabled)) = self.get_xmss_leaf_counter_with_status(txn, key)? else {
+            let sql_floor = i64::try_from(floor).map_err(|_| NotSafe::ConsistencyError)?;
+            txn.execute(
+                "INSERT INTO xmss_leaf_counters (public_key, counter, enabled) VALUES (?1, ?2, TRUE)",
+                params![key.as_bytes().as_slice(), sql_floor],
+            )?;
+            return Ok(floor);
         };
-        self.set_xmss_leaf_counter_in_txn(txn, key, counter, true)?;
+        // At `floor == counter` this could be the export from when the key was disabled, and the
+        // key may have signed elsewhere since.
+        if !enabled && floor <= counter {
+            return Err(NotSafe::XmssFloorTooLow {
+                key: *key,
+                floor,
+                counter,
+            });
+        }
+        let counter = raise_counter(counter, floor);
+        self.update_xmss_leaf_counter(txn, key, counter)?;
+        self.update_xmss_key_status(txn, key, true)?;
         Ok(counter)
     }
 
-    fn set_xmss_leaf_counter_in_txn(
+    /// Writes the counter of a registered `key`. Errors if that would lower it.
+    fn update_xmss_leaf_counter(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
         counter: u64,
-        enabled: bool,
     ) -> Result<(), NotSafe> {
         let counter = i64::try_from(counter).map_err(|_| NotSafe::ConsistencyError)?;
+        let updated = txn.execute(
+            "UPDATE xmss_leaf_counters SET counter = ?2 WHERE public_key = ?1 AND counter <= ?2",
+            params![key.as_bytes().as_slice(), counter],
+        )?;
+        if updated != 1 {
+            return Err(NotSafe::ConsistencyError);
+        }
+        Ok(())
+    }
+
+    fn update_xmss_key_status(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        enabled: bool,
+    ) -> Result<(), NotSafe> {
         txn.execute(
-            "INSERT INTO xmss_leaf_counters (public_key, counter, enabled) VALUES (?1, ?2, ?3)
-            ON CONFLICT(public_key) DO UPDATE SET
-                counter = excluded.counter, enabled = excluded.enabled",
-            params![key.as_bytes().as_slice(), counter, enabled],
+            "UPDATE xmss_leaf_counters SET enabled = ?2 WHERE public_key = ?1",
+            params![key.as_bytes().as_slice(), enabled],
         )?;
         Ok(())
     }
@@ -308,7 +329,7 @@ impl SlashingDatabase {
         key: &XmssPublicKey,
     ) -> Result<u64, NotSafe> {
         let counter = self.get_xmss_leaf_counter_in_txn(txn, key)?;
-        self.set_xmss_leaf_counter_in_txn(txn, key, counter, false)?;
+        self.update_xmss_key_status(txn, key, false)?;
         Ok(counter)
     }
 
@@ -320,9 +341,12 @@ impl SlashingDatabase {
     /// Reserves the next leaf of `key` and writes the new counter. Errors if the key is
     /// unregistered, disabled or out of leaves.
     ///
-    /// Call this in the same transaction as the slashing protection check, and only sign after
-    /// the transaction commits. If the check fails, return the error so the transaction rolls
-    /// back and the leaf isn't used. BLS attestations are signed before the check: XMSS ones must not be.
+    /// Call this in the same transaction as the slashing protection check, once it passes, and
+    /// only sign after the transaction commits. BLS attestations are signed before the check:
+    /// XMSS ones must not be.
+    ///
+    /// An error uses no leaf. Return it to also roll back the slashing protection record. A batch
+    /// can instead skip that message and commit the others, which leaves its record unsigned.
     pub fn reserve_xmss_leaf_in_txn(
         &self,
         txn: &Transaction,
@@ -336,7 +360,7 @@ impl SlashingDatabase {
             return Err(NotSafe::DisabledXmssKey(*key));
         }
         let reservation = reserve_leaf(counter, leaves).ok_or(NotSafe::XmssKeyOutOfLeaves(*key))?;
-        self.set_xmss_leaf_counter_in_txn(txn, key, reservation.counter(), true)?;
+        self.update_xmss_leaf_counter(txn, key, reservation.counter())?;
         Ok(reservation.leaf())
     }
 
@@ -359,11 +383,8 @@ impl SlashingDatabase {
         key: &XmssPublicKey,
         floor: u64,
     ) -> Result<u64, NotSafe> {
-        let (counter, enabled) = self
-            .get_xmss_leaf_counter_with_status(txn, key)?
-            .ok_or(NotSafe::UnregisteredXmssKey(*key))?;
-        let counter = raise_counter(counter, floor);
-        self.set_xmss_leaf_counter_in_txn(txn, key, counter, enabled)?;
+        let counter = raise_counter(self.get_xmss_leaf_counter_in_txn(txn, key)?, floor);
+        self.update_xmss_leaf_counter(txn, key, counter)?;
         Ok(counter)
     }
 
@@ -1480,6 +1501,20 @@ impl From<serde_json::Error> for InterchangeError {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn xmss_leaf_counter_update_never_lowers() {
+        let dir = tempdir().unwrap();
+        let db = SlashingDatabase::create(&dir.path().join("db.sqlite")).unwrap();
+        let key = XmssPublicKey::empty();
+        db.register_xmss_key(&key, 5).unwrap();
+
+        assert_eq!(
+            db.with_transaction(|txn| db.update_xmss_leaf_counter(txn, &key, 4)),
+            Err(NotSafe::ConsistencyError)
+        );
+        assert_eq!(db.disable_xmss_key(&key), Ok(5));
+    }
 
     #[test]
     fn open_non_existent_error() {
