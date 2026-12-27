@@ -9257,6 +9257,8 @@ dependencies = [
  "ethereum_serde_utils",
  "filesystem",
  "fixed_bytes",
+ "parking_lot",
+ "proptest",
  "r2d2",
  "r2d2_sqlite",
  "rayon",
@@ -9266,6 +9268,8 @@ dependencies = [
  "tempfile",
  "tracing",
  "types",
+ "xmss",
+ "xmss_leaf_counter",
 ]
 
 [[package]]

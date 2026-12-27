@@ -16,6 +16,7 @@ eip_3076 = { workspace = true, features = ["json"] }
 ethereum_serde_utils = { workspace = true }
 filesystem = { workspace = true }
 fixed_bytes = { workspace = true }
+parking_lot = { workspace = true }
 r2d2 = { workspace = true }
 r2d2_sqlite = "0.36"
 rusqlite = { workspace = true }
@@ -24,8 +25,11 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 types = { workspace = true, features = ["sqlite"] }
+xmss = { workspace = true }
+xmss_leaf_counter = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 rayon = { workspace = true }
 
 [[test]]

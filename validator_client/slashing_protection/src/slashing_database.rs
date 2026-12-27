@@ -14,6 +14,8 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::instrument;
 use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot};
+use xmss::XmssPublicKey;
+use xmss_leaf_counter::{KeyLeaves, Reservation, raise_counter, reserve_batch};
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 
@@ -152,6 +154,15 @@ impl SlashingDatabase {
             )?;
         }
 
+        // One XMSS leaf counter per XMSS key.
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS xmss_leaf_counters (
+                public_key BLOB PRIMARY KEY,
+                counter INTEGER NOT NULL
+            )",
+            params![],
+        )?;
+
         Ok(())
     }
 
@@ -202,6 +213,69 @@ impl SlashingDatabase {
         let value = f(&txn)?;
         txn.commit().map_err(NotSafe::from)?;
         Ok(value)
+    }
+
+    /// The XMSS leaf counter of `key`, or 0 if it has none.
+    pub fn xmss_leaf_counter_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+    ) -> Result<u64, NotSafe> {
+        let counter = txn
+            .query_row(
+                "SELECT counter FROM xmss_leaf_counters WHERE public_key = ?1",
+                params![key.as_bytes().as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        u64::try_from(counter.unwrap_or(0)).map_err(|_| NotSafe::ConsistencyError)
+    }
+
+    fn set_xmss_leaf_counter_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        counter: u64,
+    ) -> Result<(), NotSafe> {
+        let counter = i64::try_from(counter).map_err(|_| NotSafe::ConsistencyError)?;
+        txn.execute(
+            "INSERT INTO xmss_leaf_counters (public_key, counter) VALUES (?1, ?2)
+            ON CONFLICT(public_key) DO UPDATE SET counter = excluded.counter",
+            params![key.as_bytes().as_slice(), counter],
+        )?;
+        Ok(())
+    }
+
+    /// Reserves the next `size` leaves of `key` and writes the new counter. Returns the old
+    /// counter and the reservation, or `None` if the key is out of leaves.
+    ///
+    /// Only load the batch after the transaction commits.
+    pub fn reserve_xmss_leaves_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        size: u64,
+        leaves: KeyLeaves,
+    ) -> Result<(u64, Option<Reservation>), NotSafe> {
+        let counter = self.xmss_leaf_counter_in_txn(txn, key)?;
+        let reservation = reserve_batch(counter, size, leaves);
+        if let Some(reservation) = &reservation {
+            self.set_xmss_leaf_counter_in_txn(txn, key, reservation.counter())?;
+        }
+        Ok((counter, reservation))
+    }
+
+    /// Moves the XMSS leaf counter of `key` up to `floor` on restore or import, and returns
+    /// it. `floor` must be past any used leaves.
+    pub fn raise_xmss_leaf_counter_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        floor: u64,
+    ) -> Result<u64, NotSafe> {
+        let counter = raise_counter(self.xmss_leaf_counter_in_txn(txn, key)?, floor);
+        self.set_xmss_leaf_counter_in_txn(txn, key, counter)?;
+        Ok(counter)
     }
 
     /// Register a validator with the slashing protection database.
