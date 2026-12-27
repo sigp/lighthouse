@@ -805,6 +805,10 @@ pub fn mock_execution_layer_from_parts<E: EthSpec>(
         HARNESS_GENESIS_TIME
             + (spec.get_slot_duration().as_secs()) * E::slots_per_epoch() * epoch.as_u64()
     });
+    let izar_time = spec.izar_fork_epoch.map(|epoch| {
+        HARNESS_GENESIS_TIME
+            + (spec.get_slot_duration().as_secs()) * E::slots_per_epoch() * epoch.as_u64()
+    });
 
     let kzg = get_kzg(&spec);
 
@@ -816,6 +820,7 @@ pub fn mock_execution_layer_from_parts<E: EthSpec>(
         osaka_time,
         amsterdam_time,
         heze_time,
+        izar_time,
         Some(JwtKey::from_slice(&DEFAULT_JWT_SECRET).unwrap()),
         spec,
         Some(kzg),
@@ -1373,7 +1378,7 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot).heze_enabled() {
+            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot) == ForkName::Heze {
                 ExecutionRequestsHeze::<E>::default().tree_hash_root()
             } else {
                 ExecutionRequestsGloas::<E>::default().tree_hash_root()
@@ -1440,22 +1445,28 @@ where
         let builder_index = bid.builder_index;
         let beacon_block_root = block.canonical_root();
         let parent_beacon_block_root = post_state.latest_block_header().parent_root;
-        let envelope = if block.fork_name_unchecked().heze_enabled() {
-            ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
+        let envelope = match block.fork_name_unchecked() {
+            ForkName::Heze => ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
                 payload,
                 execution_requests: ExecutionRequestsHeze::default(),
                 builder_index,
                 beacon_block_root,
                 parent_beacon_block_root,
-            })
-        } else {
-            ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+            }),
+            ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
                 payload,
                 execution_requests: ExecutionRequestsGloas::default(),
                 builder_index,
                 beacon_block_root,
                 parent_beacon_block_root,
-            })
+            }),
+            _ => ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
+                payload,
+                execution_requests: ExecutionRequestsGloas::default(),
+                builder_index,
+                beacon_block_root,
+                parent_beacon_block_root,
+            }),
         };
 
         let builder_pubkey = post_state

@@ -870,6 +870,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | GossipDataColumnError::InvalidKzgProof { .. }
                     | GossipDataColumnError::MismatchesCachedColumn
                     | GossipDataColumnError::UnexpectedDataColumn
+                    | GossipDataColumnError::ForkMismatch
                     | GossipDataColumnError::InvalidColumnIndex(_)
                     | GossipDataColumnError::MaxBlobsPerBlockExceeded { .. }
                     | GossipDataColumnError::InconsistentCommitmentsLength { .. }
@@ -1244,6 +1245,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 | GossipDataColumnError::InvalidKzgProof { .. }
                 | GossipDataColumnError::MismatchesCachedColumn
                 | GossipDataColumnError::UnexpectedDataColumn
+                | GossipDataColumnError::ForkMismatch
                 | GossipDataColumnError::InvalidColumnIndex(_)
                 | GossipDataColumnError::MaxBlobsPerBlockExceeded { .. }
                 | GossipDataColumnError::InconsistentCommitmentsLength { .. }
@@ -1852,6 +1854,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             | Err(e @ BlockError::ExecutionPayloadError(_))
             | Err(e @ BlockError::KnownInvalidExecutionPayload(_))
             | Err(e @ BlockError::GenesisBlock)
+            | Err(e @ BlockError::AttesterSlashingsDisabled)
             | Err(e @ BlockError::InvalidBlobCount { .. })
             | Err(e @ BlockError::BidParentRootMismatch { .. })
             | Err(e @ BlockError::EmptyParentPayloadHashMismatch { .. }) => {
@@ -2277,6 +2280,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 );
                 (MessageAcceptance::Ignore, None)
             }
+            Err(BeaconChainError::AttesterSlashingsDisabled) => (MessageAcceptance::Ignore, None),
             Err(e) => {
                 debug!(
                     %peer_id,
@@ -3988,6 +3992,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | EnvelopeError::BuilderIndexMismatch { .. }
                     | EnvelopeError::SlotMismatch { .. }
                     | EnvelopeError::InconsistentFork(_)
+                    | EnvelopeError::ForkMismatch
                     | EnvelopeError::BlockHashMismatch { .. }
                     | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
                     | EnvelopeError::PrevRandaoMismatch { .. }

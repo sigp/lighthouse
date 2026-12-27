@@ -1703,6 +1703,8 @@ async fn fill_in_selection_proofs_selections_endpoint<
 /// 1. Block production can happen immediately and does not have to wait for the proposer duties to
 ///    download.
 /// 2. We won't miss a block if the duties for the current slot happen to change with this poll.
+/// 3. When the next epoch is on the Gloas fork, fetch next-epoch proposer duties asynchronously
+///    for the proposer preferences service.
 ///
 /// This sounds great, but is it safe? Firstly, the additional notification will only contain block
 /// producers that were not included in the first notification. This should be safe enough.
@@ -1714,8 +1716,8 @@ async fn fill_in_selection_proofs_selections_endpoint<
 /// through the slow path every time. I.e., the proposal will only happen after we've been able to
 /// download and process the duties from the BN. This means it is very important to ensure this
 /// function is as fast as possible.
-async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
-    duties_service: &DutiesService<S, T>,
+async fn poll_beacon_proposers<S: ValidatorStore + 'static, T: SlotClock + 'static>(
+    duties_service: &Arc<DutiesService<S, T>>,
     block_service_tx: &mut Sender<BlockServiceNotification>,
 ) -> Result<(), Error<S::Error>> {
     let _timer = validator_metrics::start_timer_vec(
@@ -1752,9 +1754,8 @@ async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
     // Only download duties and push out additional block production events if we have some
     // validators.
     if !local_pubkeys.is_empty() {
-        for epoch in [current_epoch, current_epoch + 1] {
-            fetch_and_store_proposer_duties(duties_service, epoch, &local_pubkeys).await;
-        }
+        // Download the duties and update the duties for the current epoch.
+        fetch_and_store_proposer_duties(duties_service, current_epoch, &local_pubkeys).await;
 
         // Compute the block proposers for this slot again, now that we've received an update from
         // the BN.
@@ -1784,6 +1785,22 @@ async fn poll_beacon_proposers<S: ValidatorStore, T: SlotClock + 'static>(
                 "Detected new block proposer"
             );
             validator_metrics::inc_counter(&validator_metrics::PROPOSAL_CHANGED);
+        }
+
+        let next_epoch = current_epoch + 1;
+        if duties_service
+            .spec
+            .fork_name_at_epoch(next_epoch)
+            .gloas_enabled()
+        {
+            let subservice = duties_service.clone();
+            let local_pubkeys = local_pubkeys.clone();
+            duties_service.executor.spawn(
+                async move {
+                    fetch_and_store_proposer_duties(&subservice, next_epoch, &local_pubkeys).await;
+                },
+                "duties_service_proposers_next_epoch",
+            );
         }
     }
 
@@ -2083,7 +2100,9 @@ async fn notify_block_production_service<S: ValidatorStore>(
 mod test {
     use super::*;
     use std::future::{Ready, ready};
+    use tokio::{sync::mpsc, time::timeout};
     use types::test_utils::generate_deterministic_keypair;
+    use validator_test_rig::validator_client_harness::ValidatorClientHarness;
 
     type PtcDutiesMap = RwLock<HashMap<Epoch, (DependentRoot, Vec<PtcDuty>)>>;
     type FetchDutiesResult = Result<DutiesResponse<Vec<PtcDuty>>, ()>;
@@ -2421,5 +2440,72 @@ mod test {
         let (root, duties) = map.get(&epoch).expect("should have duties for epoch");
         assert_eq!(*root, dependent_root);
         assert_eq!(sorted(duties), stored_duties);
+    }
+
+    #[tokio::test]
+    async fn block_notification_does_not_wait_for_next_epoch_proposer_duties() {
+        let mut harness = ValidatorClientHarness::new(1).await;
+        let current_slot = Slot::new(0);
+        let current_epoch = Epoch::new(0);
+        let next_epoch = Epoch::new(1);
+        let pubkey = harness.pubkeys[0];
+
+        let current_epoch_mock = harness
+            .mock_beacon_node_1
+            .mock_get_validator_duties_proposer_v2(
+                current_epoch,
+                vec![ProposerData {
+                    pubkey,
+                    validator_index: 0,
+                    slot: current_slot,
+                }],
+                Duration::ZERO,
+            );
+        // The delay must stay below the 1 second timeout of the mock beacon node client.
+        let next_epoch_mock = harness
+            .mock_beacon_node_1
+            .mock_get_validator_duties_proposer_v2(next_epoch, vec![], Duration::from_millis(500));
+
+        let duties_service = Arc::new(
+            DutiesServiceBuilder::new()
+                .validator_store(harness.validator_store.clone())
+                .slot_clock(harness.slot_clock.clone())
+                .beacon_nodes(harness.beacon_nodes.clone())
+                .executor(harness.test_runtime.task_executor.clone())
+                .spec(harness.spec.clone())
+                .build()
+                .unwrap(),
+        );
+        let (mut block_service_tx, mut block_service_rx) = mpsc::channel(1);
+
+        let (poll_result, (notification, next_epoch_stored)) = tokio::join!(
+            poll_beacon_proposers(&duties_service, &mut block_service_tx),
+            async {
+                let notification = timeout(Duration::from_secs(5), block_service_rx.recv())
+                    .await
+                    .expect("should notify the block service")
+                    .unwrap();
+                let next_epoch_stored = duties_service.proposers.read().contains_key(&next_epoch);
+                (notification, next_epoch_stored)
+            }
+        );
+
+        poll_result.unwrap();
+        assert_eq!(notification.slot, current_slot);
+        assert_eq!(notification.block_proposers, vec![pubkey]);
+        assert!(
+            !next_epoch_stored,
+            "the notification must arrive before the next-epoch duties"
+        );
+
+        timeout(Duration::from_secs(5), async {
+            while !duties_service.proposers.read().contains_key(&next_epoch) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("should store the next-epoch duties");
+        current_epoch_mock.assert();
+        next_epoch_mock.assert();
     }
 }

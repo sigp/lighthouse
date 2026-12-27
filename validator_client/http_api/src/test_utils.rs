@@ -258,7 +258,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_lighthouse_spec(self) -> Self {
-        let result = if self.spec.is_heze_scheduled() {
+        let result = if self.spec.is_izar_scheduled() {
+            self.client
+                .get_lighthouse_spec::<ConfigAndPresetIzar>()
+                .await
+                .map(|res| ConfigAndPreset::Izar(res.data))
+        } else if self.spec.is_heze_scheduled() {
             self.client
                 .get_lighthouse_spec::<ConfigAndPresetHeze>()
                 .await

@@ -79,6 +79,7 @@ pub enum BeaconChainError {
     SyncCommitteeMessageValidationError(SyncCommitteeMessageValidationError),
     ExitValidationError(ExitValidationError),
     ProposerSlashingValidationError(ProposerSlashingValidationError),
+    AttesterSlashingsDisabled,
     AttesterSlashingValidationError(AttesterSlashingValidationError),
     BlsExecutionChangeValidationError(BlsExecutionChangeValidationError),
     MissingFinalizedStateRoot(Slot),
@@ -342,6 +343,7 @@ pub enum BlockProductionError {
     GloasNotImplemented(String),
     // TODO(heze): Remove this once Heze is implemented
     HezeNotImplemented(String),
+    IzarNotImplemented(String),
 }
 
 easy_from_to!(BlockProcessingError, BlockProductionError);

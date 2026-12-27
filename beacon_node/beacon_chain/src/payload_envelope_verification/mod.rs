@@ -229,6 +229,8 @@ pub enum EnvelopeError {
     SlotMismatch { block: Slot, envelope: Slot },
     /// The envelope has the wrong structure for the fork of its block.
     InconsistentFork(InconsistentFork),
+    /// The envelope's block is from before Gloas, so it has no envelope.
+    ForkMismatch,
     /// The validator index is unknown
     UnknownValidator { proposer_index: u64 },
     /// The block hash doesn't match the committed bid
@@ -320,6 +322,7 @@ impl EnvelopeError {
             | EnvelopeError::BuilderIndexMismatch { .. }
             | EnvelopeError::SlotMismatch { .. }
             | EnvelopeError::InconsistentFork(_)
+            | EnvelopeError::ForkMismatch
             | EnvelopeError::BlockHashMismatch { .. }
             | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
             | EnvelopeError::PrevRandaoMismatch { .. }

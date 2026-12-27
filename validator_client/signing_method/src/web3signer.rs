@@ -38,6 +38,7 @@ pub enum ForkName {
     Fulu,
     Gloas,
     Heze,
+    Izar,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -152,6 +153,11 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> Web3SignerObject<'a, E, Pa
                 block: None,
                 block_header: Some(block.block_header()),
             }),
+            BeaconBlock::Izar(_) => Ok(Web3SignerObject::BeaconBlock {
+                version: ForkName::Izar,
+                block: None,
+                block_header: Some(block.block_header()),
+            }),
         }
     }
 
@@ -159,6 +165,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> Web3SignerObject<'a, E, Pa
         let version = match envelope {
             ExecutionPayloadEnvelope::Gloas(_) => ForkName::Gloas,
             ExecutionPayloadEnvelope::Heze(_) => ForkName::Heze,
+            ExecutionPayloadEnvelope::Izar(_) => ForkName::Izar,
         };
         Web3SignerObject::ExecutionPayloadEnvelope(VersionedForkData {
             version,

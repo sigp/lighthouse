@@ -284,6 +284,19 @@ pub struct ChainSpec {
     pub heze_fork_epoch: Option<Epoch>,
 
     /*
+     * Izar hard fork params
+     */
+    pub izar_fork_version: [u8; 4],
+    /// The Izar fork epoch is optional, with `None` representing "Izar never happens".
+    pub izar_fork_epoch: Option<Epoch>,
+
+    /*
+     * EIP-8560
+     */
+    /// The first epoch at which attester slashings are disabled, until Izar. `u64::MAX` means never.
+    pub attester_slashings_disabled_epoch: Epoch,
+
+    /*
      * Networking
      */
     pub boot_nodes: Vec<String>,
@@ -410,6 +423,7 @@ impl ChainSpec {
     /// Returns the name of the fork which is active at `epoch`.
     pub fn fork_name_at_epoch(&self, epoch: Epoch) -> ForkName {
         let forks = [
+            (self.izar_fork_epoch, ForkName::Izar),
             (self.heze_fork_epoch, ForkName::Heze),
             (self.gloas_fork_epoch, ForkName::Gloas),
             (self.fulu_fork_epoch, ForkName::Fulu),
@@ -444,6 +458,7 @@ impl ChainSpec {
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version,
+            ForkName::Izar => self.izar_fork_version,
         }
     }
 
@@ -464,6 +479,7 @@ impl ChainSpec {
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch,
+            ForkName::Izar => self.izar_fork_epoch,
         }
     }
 
@@ -512,6 +528,12 @@ impl ChainSpec {
     pub fn is_heze_scheduled(&self) -> bool {
         self.heze_fork_epoch
             .is_some_and(|heze_fork_epoch| heze_fork_epoch != self.far_future_epoch)
+    }
+
+    /// Returns true if `IZAR_FORK_EPOCH` is set and is not set to `FAR_FUTURE_EPOCH`.
+    pub fn is_izar_scheduled(&self) -> bool {
+        self.izar_fork_epoch
+            .is_some_and(|izar_fork_epoch| izar_fork_epoch != self.far_future_epoch)
     }
 
     /// Returns a full `Fork` struct for a given epoch.
@@ -1398,6 +1420,7 @@ impl ChainSpec {
                 .expect("terminal_total_difficulty is a valid integer"),
             terminal_block_hash: ExecutionBlockHash::zero(),
             terminal_block_hash_activation_epoch: Epoch::new(u64::MAX),
+            attester_slashings_disabled_epoch: Epoch::new(501248),
 
             /*
              * Capella hard fork params
@@ -1458,7 +1481,7 @@ impl ChainSpec {
              * Gloas hard fork params
              */
             gloas_fork_version: [0x07, 0x00, 0x00, 0x00],
-            gloas_fork_epoch: None,
+            gloas_fork_epoch: Some(Epoch::new(505600)),
             builder_payment_threshold_numerator: 6,
             builder_payment_threshold_denominator: 10,
             min_builder_withdrawability_delay: Epoch::new(64),
@@ -1470,7 +1493,10 @@ impl ChainSpec {
                 u64::checked_pow(2, 8)?.checked_mul(u64::checked_pow(10, 9)?)
             })
             .expect("calculation does not overflow"),
-            gas_limit_schedule: GasLimitSchedule::default(),
+            gas_limit_schedule: GasLimitSchedule::new(vec![GasLimitScheduleEntry {
+                epoch: Epoch::new(505600),
+                gas_limit: 200000000,
+            }]),
             max_request_payloads: 128,
             min_transaction_gas: 4096,
 
@@ -1479,6 +1505,12 @@ impl ChainSpec {
              */
             heze_fork_version: [0x08, 0x00, 0x00, 0x00],
             heze_fork_epoch: None,
+
+            /*
+             * Izar hard fork params
+             */
+            izar_fork_version: [0x09, 0x00, 0x00, 0x00],
+            izar_fork_epoch: None,
 
             /*
              * Network specific
@@ -1575,6 +1607,7 @@ impl ChainSpec {
             min_genesis_time: 1578009600,
             eth1_follow_distance: 16,
             genesis_fork_version: [0x00, 0x00, 0x00, 0x01],
+            attester_slashings_disabled_epoch: Epoch::new(u64::MAX),
             shard_committee_period: 64,
             genesis_delay: 300,
             seconds_per_slot: 6,
@@ -1636,6 +1669,9 @@ impl ChainSpec {
             // Heze
             heze_fork_version: [0x08, 0x00, 0x00, 0x01],
             heze_fork_epoch: None,
+            // Izar
+            izar_fork_version: [0x09, 0x00, 0x00, 0x01],
+            izar_fork_epoch: None,
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -1855,6 +1891,7 @@ impl ChainSpec {
                 .expect("terminal_total_difficulty is a valid integer"),
             terminal_block_hash: ExecutionBlockHash::zero(),
             terminal_block_hash_activation_epoch: Epoch::new(u64::MAX),
+            attester_slashings_disabled_epoch: Epoch::new(u64::MAX),
 
             /*
              * Capella hard fork params
@@ -1935,6 +1972,12 @@ impl ChainSpec {
              */
             heze_fork_version: [0x08, 0x00, 0x00, 0x64],
             heze_fork_epoch: None,
+
+            /*
+             * Izar hard fork params
+             */
+            izar_fork_version: [0x09, 0x00, 0x00, 0x64],
+            izar_fork_epoch: None,
 
             /*
              * Network specific
@@ -2195,6 +2238,9 @@ pub struct Config {
     pub terminal_block_hash: ExecutionBlockHash,
     #[serde(default = "default_terminal_block_hash_activation_epoch")]
     pub terminal_block_hash_activation_epoch: Epoch,
+    #[serde(default = "default_attester_slashings_disabled_epoch")]
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attester_slashings_disabled_epoch: Epoch,
 
     #[serde(with = "serde_utils::quoted_u64")]
     min_genesis_active_validator_count: u64,
@@ -2266,6 +2312,14 @@ pub struct Config {
     #[serde(serialize_with = "serialize_fork_epoch")]
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub heze_fork_epoch: Option<MaybeQuoted<Epoch>>,
+
+    #[serde(default = "default_izar_fork_version")]
+    #[serde(with = "serde_utils::bytes_4_hex")]
+    izar_fork_version: [u8; 4],
+    #[serde(default)]
+    #[serde(serialize_with = "serialize_fork_epoch")]
+    #[serde(deserialize_with = "deserialize_fork_epoch")]
+    pub izar_fork_epoch: Option<MaybeQuoted<Epoch>>,
 
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2515,6 +2569,11 @@ fn default_heze_fork_version() -> [u8; 4] {
     [0xff, 0xff, 0xff, 0xff]
 }
 
+fn default_izar_fork_version() -> [u8; 4] {
+    // This value shouldn't be used.
+    [0xff, 0xff, 0xff, 0xff]
+}
+
 /// Placeholder value: 2^256-2^10 (115792089237316195423570985008687907853269984665640564039457584007913129638912).
 ///
 /// Taken from https://github.com/ethereum/consensus-specs/blob/d5e4828aecafaf1c57ef67a5f23c4ae7b08c5137/configs/mainnet.yaml#L15-L16
@@ -2532,6 +2591,10 @@ fn default_terminal_block_hash() -> ExecutionBlockHash {
 }
 
 fn default_terminal_block_hash_activation_epoch() -> Epoch {
+    Epoch::new(u64::MAX)
+}
+
+fn default_attester_slashings_disabled_epoch() -> Epoch {
     Epoch::new(u64::MAX)
 }
 
@@ -2898,6 +2961,7 @@ impl Config {
             terminal_total_difficulty: spec.terminal_total_difficulty,
             terminal_block_hash: spec.terminal_block_hash,
             terminal_block_hash_activation_epoch: spec.terminal_block_hash_activation_epoch,
+            attester_slashings_disabled_epoch: spec.attester_slashings_disabled_epoch,
 
             min_genesis_active_validator_count: spec.min_genesis_active_validator_count,
             min_genesis_time: spec.min_genesis_time,
@@ -2942,6 +3006,11 @@ impl Config {
             heze_fork_version: spec.heze_fork_version,
             heze_fork_epoch: spec
                 .heze_fork_epoch
+                .map(|epoch| MaybeQuoted { value: epoch }),
+
+            izar_fork_version: spec.izar_fork_version,
+            izar_fork_epoch: spec
+                .izar_fork_epoch
                 .map(|epoch| MaybeQuoted { value: epoch }),
 
             seconds_per_slot: Some(MaybeQuoted {
@@ -3053,6 +3122,7 @@ impl Config {
             terminal_total_difficulty,
             terminal_block_hash,
             terminal_block_hash_activation_epoch,
+            attester_slashings_disabled_epoch,
             min_genesis_active_validator_count,
             min_genesis_time,
             genesis_fork_version,
@@ -3073,6 +3143,8 @@ impl Config {
             gloas_fork_epoch,
             heze_fork_version,
             heze_fork_epoch,
+            izar_fork_version,
+            izar_fork_epoch,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3209,6 +3281,8 @@ impl Config {
             gloas_fork_epoch: gloas_fork_epoch.map(|q| q.value),
             heze_fork_version,
             heze_fork_epoch: heze_fork_epoch.map(|q| q.value),
+            izar_fork_version,
+            izar_fork_epoch: izar_fork_epoch.map(|q| q.value),
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,
@@ -3243,6 +3317,7 @@ impl Config {
             terminal_total_difficulty,
             terminal_block_hash,
             terminal_block_hash_activation_epoch,
+            attester_slashings_disabled_epoch,
             max_payload_size,
             min_epochs_for_block_requests,
             ttfb_timeout,
@@ -4163,6 +4238,7 @@ mod yaml_tests {
         check_default!(terminal_total_difficulty);
         check_default!(terminal_block_hash);
         check_default!(terminal_block_hash_activation_epoch);
+        check_default!(attester_slashings_disabled_epoch);
         check_default!(bellatrix_fork_version);
         check_default!(max_payload_size);
         check_default!(min_epochs_for_block_requests);
