@@ -62,6 +62,8 @@ pub const DEFAULT_ENGINE_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     // prefer the advertised version and get method-not-found errors instead of blobs.
     get_blobs_v3: false,
     get_blobs_v4: true,
+    // Likewise there is no `engine_hasBlobs` handler in the mock server.
+    has_blobs: false,
 };
 
 pub static DEFAULT_CLIENT_VERSION: LazyLock<JsonClientVersionV1> =
