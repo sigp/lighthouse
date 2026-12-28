@@ -1,5 +1,8 @@
-//! Provides a JSON keystore for a BLS keypair, as specified by
-//! [EIP-2335](https://eips.ethereum.org/EIPS/eip-2335).
+//! Provides JSON keystores for:
+//!
+//! - A BLS keypair, as specified by [EIP-2335](https://eips.ethereum.org/EIPS/eip-2335).
+//! - The account seed of an XMSS key, as specified by
+//!   [ERC-8519](https://eips.ethereum.org/EIPS/eip-8519).
 
 mod derived_key;
 mod keystore;
