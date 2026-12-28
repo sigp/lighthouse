@@ -63,8 +63,8 @@ pub fn cli_app() -> Command {
                         .action(ArgAction::SetTrue)
                         .help_heading(FLAG_HEADER)
                         .help(
-                            "Export XMSS keys, as an EIP-8559 file. BLS keys are exported if \
-                             omitted, as an EIP-3076 file",
+                            "Export XMSS keys, as an EIP-8559 file, and disable them in this \
+                             database. BLS keys are exported if omitted, as an EIP-3076 file",
                         )
                         .display_order(0)
                 )
@@ -258,7 +258,7 @@ pub fn cli_run<E: EthSpec>(
             if !xmss_keys.is_empty() {
                 eprintln!(
                     "WARNING: the database has XMSS keys, which are not in this file. \
-                     Export them with --{}",
+                     To move them, export them with --{}, which disables them here",
                     XMSS_FLAG
                 );
             }
@@ -322,5 +322,6 @@ fn export_xmss(
         .map_err(|e| format!("Error writing output file: {:?}", e))?;
 
     eprintln!("Export completed successfully");
+    eprintln!("The exported keys are now disabled in this database");
     Ok(())
 }

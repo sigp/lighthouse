@@ -82,9 +82,10 @@ fn import_sign_export() {
     .unwrap_err();
     assert_eq!(sign_block(Slot::new(96251)), Ok(1611415505));
 
+    // The export disables the key, which skips a leaf.
     let expected = json!({"metadata": metadata, "data": [{
         "pubkey": key(0),
-        "used_leaf_ranges": [{"first": "0", "last": "1611415505"}],
+        "used_leaf_ranges": [{"first": "0", "last": "1611415506"}],
         "signed_blocks": [{"slot": "96250"}, {"slot": "96251", "signing_root": root}],
         "signed_attestations": [{"source_epoch": "3007", "target_epoch": "3008"}],
     }]});
@@ -132,9 +133,7 @@ fn import_only_raises_the_counter() {
         assert_eq!(imported.unwrap()[0].1, expected, "{ranges:?}");
     }
     assert_eq!(db.reserve_xmss_leaf(&key(0), FULL_KEY), Ok(u32::MAX));
-    assert_eq!(export(&db), file(&[&[(0, u32::MAX)]]));
     // This moves the counter past the number of leaves.
-    db.disable_xmss_key(&key(0)).unwrap();
     assert_eq!(export(&db), file(&[&[(0, u32::MAX)]]));
 }
 
@@ -165,8 +164,8 @@ fn a_refused_file_changes_nothing() {
         assert!(imported.is_err(), "fault {i}");
         assert_eq!(export(&db), file(&[]), "fault {i}");
     }
-    db.import_xmss_interchange_info(good.clone(), GVR).unwrap();
-    assert_eq!(export(&db), good);
+    db.import_xmss_interchange_info(good, GVR).unwrap();
+    assert_eq!(export(&db), file(&[&[(0, 11)], &[(0, 1)]]));
 }
 
 #[test]
@@ -177,7 +176,7 @@ fn each_version_has_its_own_keys() {
 
     let bls = db.export_all_interchange_info(GVR).unwrap();
     assert_eq!(bls.data.len(), 1);
-    assert_eq!(export(&db), file(&[&[]]));
+    assert_eq!(export(&db), file(&[&[(0, 0)]]));
 
     for interchange in [Interchange::V5(bls), Interchange::V6(export(&db))] {
         let json = serde_json::to_string(&interchange).unwrap();
@@ -189,12 +188,25 @@ fn each_version_has_its_own_keys() {
 }
 
 #[test]
-fn a_moved_key_is_not_enabled_by_its_own_export() {
-    let (_dir, db) = new_db();
-    db.register_xmss_key(&key(0), 1).unwrap();
-    db.disable_xmss_key(&key(0)).unwrap();
-    db.import_xmss_interchange_info(export(&db), GVR)
+fn an_exported_key_only_signs_where_it_moved() {
+    let (_old_dir, old) = new_db();
+    let (_new_dir, new) = new_db();
+    old.register_xmss_key(&key(0), 1).unwrap();
+
+    // A failed export does not disable the key.
+    old.export_xmss_interchange_info(GVR, Some(&[key(0), key(9)]))
         .unwrap_err();
-    let leaf = db.reserve_xmss_leaf(&key(0), FULL_KEY);
+    assert_eq!(old.reserve_xmss_leaf(&key(0), FULL_KEY), Ok(1));
+
+    let moved = export(&old);
+    // A lost file can be exported again.
+    assert_eq!(export(&old), moved);
+
+    old.import_xmss_interchange_info(moved.clone(), GVR)
+        .unwrap_err();
+    let leaf = old.reserve_xmss_leaf(&key(0), FULL_KEY);
     assert_eq!(leaf, Err(NotSafe::DisabledXmssKey(key(0))));
+
+    new.import_xmss_interchange_info(moved, GVR).unwrap();
+    assert_eq!(new.reserve_xmss_leaf(&key(0), FULL_KEY), Ok(3));
 }

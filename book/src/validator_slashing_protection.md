@@ -100,6 +100,8 @@ flag:
 lighthouse account validator slashing-protection export --xmss filename.json
 ```
 
+This also disables the exported keys in Lighthouse, because others can forge the signatures of a key that signs in two clients. To use a key in Lighthouse again, export it from the other client and import that file. Lighthouse refuses the file if the key has no newer leaves in it.
+
 [EIP-3076]: https://eips.ethereum.org/EIPS/eip-3076
 [EIP-8559]: https://eips.ethereum.org/EIPS/eip-8559
 

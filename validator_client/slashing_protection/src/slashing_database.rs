@@ -300,7 +300,8 @@ impl SlashingDatabase {
         key: &XmssPublicKey,
         floor: u64,
     ) -> Result<u64, NotSafe> {
-        // The slashing protection checks need the key in `validators`.
+        // The slashing protection checks need the key in `validators`. Its `enabled` there stays
+        // true: disabling an XMSS key only changes `xmss_leaf_counters`.
         self.register_validators_in_txn(std::iter::once(key), txn)?;
         let Some((counter, enabled)) = self.get_xmss_leaf_counter_with_status(txn, key)? else {
             let sql_floor = i64::try_from(floor).map_err(|_| NotSafe::ConsistencyError)?;
@@ -1264,7 +1265,8 @@ impl SlashingDatabase {
         Ok(InterchangeV5 { metadata, data })
     }
 
-    /// Export `selected_pubkeys`, or every XMSS key, in the EIP-8559 interchange format.
+    /// Export `selected_pubkeys`, or every XMSS key, in the EIP-8559 interchange format, and disable
+    /// them.
     ///
     /// The range of a key is every leaf below its counter, also the leaves that it skipped.
     pub fn export_xmss_interchange_info(
@@ -1283,17 +1285,12 @@ impl SlashingDatabase {
                 .into_iter()
                 .map(|pubkey| {
                     let id = self.get_validator_id_ignoring_status(txn, &pubkey)?;
-                    let counter = self.get_xmss_leaf_counter_in_txn(txn, &pubkey)?;
-                    let used_leaf_ranges = if counter == 0 {
-                        vec![]
-                    } else {
-                        // Disabling a key with no leaves left moves its counter past the last leaf.
-                        let last = u32::try_from(counter - 1).unwrap_or(u32::MAX);
-                        vec![LeafRange { first: 0, last }]
-                    };
+                    let counter = self.disable_xmss_key_in_txn(txn, &pubkey)?;
+                    // Disabling a key with no leaves left moves its counter past the last leaf.
+                    let last = u32::try_from(counter.saturating_sub(1)).unwrap_or(u32::MAX);
                     Ok(InterchangeDataV6 {
                         pubkey,
-                        used_leaf_ranges,
+                        used_leaf_ranges: vec![LeafRange { first: 0, last }],
                         signed_blocks: self.export_interchange_blocks_for_validator(id, txn)?,
                         signed_attestations: self
                             .export_interchange_attestations_for_validator(id, txn)?,
