@@ -1,14 +1,15 @@
 use bls::PublicKeyBytes;
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap_utils::FLAG_HEADER;
 use environment::Environment;
 use slashing_protection::{
     InterchangeError, InterchangeImportOutcome, SLASHING_PROTECTION_FILENAME, SlashingDatabase,
-    interchange::Interchange,
+    interchange::{Interchange, InterchangeV6},
 };
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use types::{Epoch, EthSpec, Slot};
+use types::{Epoch, EthSpec, Hash256, Slot};
 
 pub const CMD: &str = "slashing-protection";
 pub const IMPORT_CMD: &str = "import";
@@ -18,6 +19,7 @@ pub const IMPORT_FILE_ARG: &str = "IMPORT-FILE";
 pub const EXPORT_FILE_ARG: &str = "EXPORT-FILE";
 
 pub const PUBKEYS_FLAG: &str = "pubkeys";
+pub const XMSS_FLAG: &str = "xmss";
 
 pub fn cli_app() -> Command {
     Command::new(CMD)
@@ -55,6 +57,17 @@ pub fn cli_app() -> Command {
                         )
                         .display_order(0)
                 )
+                .arg(
+                    Arg::new(XMSS_FLAG)
+                        .long(XMSS_FLAG)
+                        .action(ArgAction::SetTrue)
+                        .help_heading(FLAG_HEADER)
+                        .help(
+                            "Export XMSS keys, as an EIP-8559 file, and disable them in this \
+                             database. BLS keys are exported if omitted, as an EIP-3076 file",
+                        )
+                        .display_order(0)
+                )
         )
 }
 
@@ -87,6 +100,16 @@ pub fn cli_run<E: EthSpec>(
             let interchange = Interchange::from_json_reader(&import_file)
                 .map_err(|e| format!("Error parsing file for import: {:?}", e))?;
             eprintln!(" [done].");
+            let interchange = match interchange {
+                Interchange::V5(interchange) => interchange,
+                Interchange::V6(interchange) => {
+                    return import_xmss(
+                        interchange,
+                        genesis_validators_root,
+                        &slashing_protection_db_path,
+                    );
+                }
+            };
 
             let slashing_protection_database =
                 SlashingDatabase::open_or_create(&slashing_protection_db_path).map_err(|e| {
@@ -176,6 +199,22 @@ pub fn cli_run<E: EthSpec>(
         Some((EXPORT_CMD, matches)) => {
             let export_filename: PathBuf = clap_utils::parse_required(matches, EXPORT_FILE_ARG)?;
 
+            if !slashing_protection_db_path.exists() {
+                return Err(format!(
+                    "No slashing protection database exists at: {}",
+                    slashing_protection_db_path.display()
+                ));
+            }
+
+            if matches.get_flag(XMSS_FLAG) {
+                return export_xmss(
+                    matches,
+                    &export_filename,
+                    genesis_validators_root,
+                    &slashing_protection_db_path,
+                );
+            }
+
             let selected_pubkeys = if let Some(pubkeys) =
                 clap_utils::parse_optional::<String>(matches, PUBKEYS_FLAG)?
             {
@@ -188,13 +227,6 @@ pub fn cli_run<E: EthSpec>(
             } else {
                 None
             };
-
-            if !slashing_protection_db_path.exists() {
-                return Err(format!(
-                    "No slashing protection database exists at: {}",
-                    slashing_protection_db_path.display()
-                ));
-            }
 
             let slashing_protection_database = SlashingDatabase::open(&slashing_protection_db_path)
                 .map_err(|e| {
@@ -212,15 +244,84 @@ pub fn cli_run<E: EthSpec>(
             let output_file = File::create(export_filename)
                 .map_err(|e| format!("Error creating output file: {:?}", e))?;
 
-            interchange
+            Interchange::V5(interchange)
                 .write_to(&output_file)
                 .map_err(|e| format!("Error writing output file: {:?}", e))?;
 
             eprintln!("Export completed successfully");
+
+            let xmss_keys = slashing_protection_database
+                .with_transaction(|txn| {
+                    slashing_protection_database.list_all_registered_xmss_keys(txn)
+                })
+                .map_err(|e| format!("Error listing XMSS keys: {:?}", e))?;
+            if !xmss_keys.is_empty() {
+                eprintln!(
+                    "WARNING: the database has XMSS keys, which are not in this file. \
+                     To move them, export them with --{}, which disables them here",
+                    XMSS_FLAG
+                );
+            }
 
             Ok(())
         }
         Some((command, _)) => Err(format!("No such subcommand `{}`", command)),
         _ => Err("No subcommand provided, see --help for options".to_string()),
     }
+}
+
+fn import_xmss(
+    interchange: InterchangeV6,
+    genesis_validators_root: Hash256,
+    slashing_protection_db_path: &Path,
+) -> Result<(), String> {
+    let records = SlashingDatabase::open_or_create(slashing_protection_db_path)
+        .map_err(|e| format!("Unable to open slashing protection database: {:?}", e))?
+        .import_xmss_interchange_info(interchange, genesis_validators_root)
+        .map_err(|e| {
+            format!(
+                "Fatal error during import, no data has been imported: {:?}\n\
+                 IT IS NOT SAFE TO START VALIDATING",
+                e
+            )
+        })?;
+
+    eprintln!("Import completed successfully. Please double-check these records:");
+    for (pubkey, next_leaf, summary) in records {
+        eprintln!("- {:?}: next leaf {}, {:?}", pubkey, next_leaf, summary);
+    }
+    Ok(())
+}
+
+fn export_xmss(
+    matches: &ArgMatches,
+    export_filename: &Path,
+    genesis_validators_root: Hash256,
+    slashing_protection_db_path: &Path,
+) -> Result<(), String> {
+    let selected_pubkeys = clap_utils::parse_optional::<String>(matches, PUBKEYS_FLAG)?
+        .map(|pubkeys| {
+            pubkeys
+                .split(',')
+                .map(FromStr::from_str)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|e| format!("Invalid --{} value: {:?}", PUBKEYS_FLAG, e))?;
+
+    let interchange = SlashingDatabase::open(slashing_protection_db_path)
+        .map_err(|e| format!("Unable to open slashing protection database: {:?}", e))?
+        .export_xmss_interchange_info(genesis_validators_root, selected_pubkeys.as_deref())
+        .map_err(|e| format!("Error during export: {:?}", e))?;
+
+    Interchange::V6(interchange)
+        .write_to(
+            File::create(export_filename)
+                .map_err(|e| format!("Error creating output file: {:?}", e))?,
+        )
+        .map_err(|e| format!("Error writing output file: {:?}", e))?;
+
+    eprintln!("Export completed successfully");
+    eprintln!("The exported keys are now disabled in this database");
+    Ok(())
 }

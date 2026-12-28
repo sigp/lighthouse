@@ -4,7 +4,12 @@ use std::cmp::max;
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "json")]
 use std::io;
+use superstruct::superstruct;
 use types::{Epoch, Hash256, Slot};
+use xmss::XmssPublicKey;
+
+/// Version of the EIP-8559 interchange format, for XMSS keys.
+pub const XMSS_INTERCHANGE_FORMAT_VERSION: u64 = 6;
 
 #[derive(Debug)]
 pub enum Error {
@@ -20,11 +25,22 @@ pub struct InterchangeMetadata {
     pub genesis_validators_root: Hash256,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+/// The record of one key: BLS in version 5 (EIP-3076), XMSS in version 6 (EIP-8559).
+#[superstruct(
+    variants(V5, V6),
+    variant_attributes(
+        derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize),
+        serde(deny_unknown_fields),
+        cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))
+    )
+)]
 pub struct InterchangeData {
+    #[superstruct(only(V5), partial_getter(rename = "bls_pubkey"))]
     pub pubkey: PublicKeyBytes,
+    #[superstruct(only(V6), partial_getter(rename = "xmss_pubkey"))]
+    pub pubkey: XmssPublicKey,
+    #[superstruct(only(V6))]
+    pub used_leaf_ranges: Vec<LeafRange>,
     pub signed_blocks: Vec<SignedBlock>,
     pub signed_attestations: Vec<SignedAttestation>,
 }
@@ -51,17 +67,49 @@ pub struct SignedAttestation {
     pub signing_root: Option<Hash256>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[superstruct(
+    variants(V5, V6),
+    variant_attributes(
+        derive(Debug, Clone, PartialEq, Deserialize, Serialize),
+        cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
 pub struct Interchange {
     pub metadata: InterchangeMetadata,
-    pub data: Vec<InterchangeData>,
+    #[superstruct(only(V5), partial_getter(rename = "bls_data"))]
+    pub data: Vec<InterchangeDataV5>,
+    #[superstruct(only(V6), partial_getter(rename = "xmss_data"))]
+    pub data: Vec<InterchangeDataV6>,
+}
+
+/// Leaves that may have been used to sign, from `first` to `last` included.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct LeafRange {
+    #[serde(with = "serde_utils::quoted_u32::require_quotes")]
+    pub first: u32,
+    #[serde(with = "serde_utils::quoted_u32::require_quotes")]
+    pub last: u32,
 }
 
 impl Interchange {
+    /// Parse an interchange file as the variant of its `interchange_format_version`.
     #[cfg(feature = "json")]
     pub fn from_json_str(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        #[derive(Deserialize)]
+        struct Header {
+            metadata: InterchangeMetadata,
+        }
+        let header: Header = serde_json::from_str(json)?;
+        if header.metadata.interchange_format_version == XMSS_INTERCHANGE_FORMAT_VERSION {
+            serde_json::from_str(json).map(Self::V6)
+        } else {
+            // Other versions also parse as V5, and the import refuses them.
+            serde_json::from_str(json).map(Self::V5)
+        }
     }
 
     #[cfg(feature = "json")]
@@ -77,7 +125,9 @@ impl Interchange {
     pub fn write_to(&self, writer: impl std::io::Write) -> Result<(), serde_json::Error> {
         serde_json::to_writer(writer, self)
     }
+}
 
+impl InterchangeV5 {
     /// Do these two `Interchange`s contain the same data (ignoring ordering)?
     pub fn equiv(&self, other: &Self) -> bool {
         let self_set = self.data.iter().collect::<HashSet<_>>();
@@ -153,7 +203,7 @@ impl Interchange {
 
         let data = validator_data
             .into_iter()
-            .map(|(pubkey, (maybe_block, maybe_att))| InterchangeData {
+            .map(|(pubkey, (maybe_block, maybe_att))| InterchangeDataV5 {
                 pubkey,
                 signed_blocks: maybe_block.into_iter().collect(),
                 signed_attestations: maybe_att.into_iter().collect(),
@@ -175,14 +225,14 @@ mod tests {
     use std::fs::File;
     use tempfile::tempdir;
 
-    fn get_interchange() -> Interchange {
-        Interchange {
+    fn get_interchange() -> InterchangeV5 {
+        InterchangeV5 {
             metadata: InterchangeMetadata {
                 interchange_format_version: 5,
                 genesis_validators_root: Hash256::from_low_u64_be(555),
             },
             data: vec![
-                InterchangeData {
+                InterchangeDataV5 {
                     pubkey: PublicKeyBytes::deserialize(&[1u8; 48]).unwrap(),
                     signed_blocks: vec![SignedBlock {
                         slot: Slot::new(100),
@@ -194,7 +244,7 @@ mod tests {
                         signing_root: Some(Hash256::from_low_u64_be(2)),
                     }],
                 },
-                InterchangeData {
+                InterchangeDataV5 {
                     pubkey: PublicKeyBytes::deserialize(&[2u8; 48]).unwrap(),
                     signed_blocks: vec![],
                     signed_attestations: vec![],
@@ -208,7 +258,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let file_path = temp_dir.path().join("interchange.json");
 
-        let interchange = get_interchange();
+        let interchange = Interchange::V5(get_interchange());
 
         let mut file = File::create(&file_path).unwrap();
         interchange.write_to(&mut file).unwrap();
@@ -224,13 +274,13 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let file_path = temp_dir.path().join("empty.json");
 
-        let empty = Interchange {
+        let empty = Interchange::V5(InterchangeV5 {
             metadata: InterchangeMetadata {
                 interchange_format_version: 5,
                 genesis_validators_root: Hash256::zero(),
             },
             data: vec![],
-        };
+        });
 
         let mut file = File::create(&file_path).unwrap();
         empty.write_to(&mut file).unwrap();
@@ -245,7 +295,7 @@ mod tests {
     fn test_minify_roundtrip() {
         let interchange = get_interchange();
 
-        let minified = interchange.minify().unwrap();
+        let minified = Interchange::V5(interchange.minify().unwrap());
 
         let temp_dir = tempdir().unwrap();
         let file_path = temp_dir.path().join("minified.json");
