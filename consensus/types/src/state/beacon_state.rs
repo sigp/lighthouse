@@ -119,6 +119,7 @@ pub enum BeaconStateError {
     RandaoMixesOutOfBounds(usize),
     CommitteeCachesOutOfBounds(usize),
     ParticipationOutOfBounds(usize),
+    PqRegistrationOutOfBounds(usize),
     InactivityScoresOutOfBounds(usize),
     TooManyValidators,
     InsufficientValidators,
