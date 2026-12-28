@@ -564,11 +564,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     block: BeaconBlockRef<'_, E, Payload>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let bid_parent_block_hash = block
-        .body()
-        .signed_execution_payload_bid()?
-        .message
-        .parent_block_hash;
+    let bid_parent_block_hash = block.body().execution_payload_bid()?.parent_block_hash;
     let parent_bid = state.latest_execution_payload_bid()?;
     let requests = block.body().parent_execution_requests()?;
 

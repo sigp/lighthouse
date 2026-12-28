@@ -282,10 +282,10 @@ impl<T: BeaconChainTypes> PendingPayloadCache<T> {
         block: Arc<SignedBeaconBlock<T::EthSpec>>,
         source: BlockImportSource,
     ) {
-        let Ok(bid) = block.message().body().signed_execution_payload_bid() else {
+        let Ok(bid) = block.message().body().execution_payload_bid() else {
             return;
         };
-        let bid = Arc::new(bid.message.clone());
+        let bid = Arc::new(bid.clone());
 
         let mut write_lock = self.availability_cache.write();
         let entry = write_lock
@@ -736,9 +736,8 @@ mod data_availability_checker_tests {
             block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .expect("Gloas block has bid")
-                .message
                 .clone(),
         );
         let epoch = bid.slot.epoch(E::slots_per_epoch());

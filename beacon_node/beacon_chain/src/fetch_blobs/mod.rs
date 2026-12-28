@@ -64,8 +64,8 @@ impl<E: EthSpec> PartialHeaderOrBid<E> {
     pub fn try_from_block<P: AbstractExecPayload<E>>(
         block: &SignedBeaconBlock<E, P>,
     ) -> Option<Self> {
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
-            Some(PartialHeaderOrBid::Bid(Arc::new(bid.message.clone())))
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
+            Some(PartialHeaderOrBid::Bid(Arc::new(bid.clone())))
         } else {
             PartialDataColumnHeader::try_from(block)
                 .ok()

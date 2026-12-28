@@ -67,8 +67,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .block
                 .message()
                 .body()
-                .signed_execution_payload_bid()?
-                .message
+                .execution_payload_bid()?
                 .clone(),
         );
         let builder_index = bid.builder_index;

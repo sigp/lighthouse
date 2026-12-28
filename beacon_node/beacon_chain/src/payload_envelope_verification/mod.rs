@@ -445,12 +445,11 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
     envelope: &'a SignedExecutionPayloadEnvelope<E>,
     block: &'a types::SignedBeaconBlock<E>,
 ) -> Result<execution_layer::NewPayloadRequest<'a, E>, EnvelopeError> {
-    let bid = &block
+    let bid = block
         .message()
         .body()
-        .signed_execution_payload_bid()
-        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?
-        .message;
+        .execution_payload_bid()
+        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?;
 
     let versioned_hashes = bid
         .blob_kzg_commitments

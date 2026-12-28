@@ -465,13 +465,11 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
                 let bid = block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     // this really should never fail
                     .map_err(|_| AvailabilityCheckError::MissingBid(block_root))?;
                 let available_envelope = envelope
-                    .map(|env| {
-                        AvailableEnvelope::new(env, custody_columns, &bid.message, custody_context)
-                    })
+                    .map(|env| AvailableEnvelope::new(env, custody_columns, bid, custody_context))
                     .transpose()?;
 
                 RangeSyncBlock::new_gloas(block_root, block, available_envelope)
@@ -616,12 +614,11 @@ mod tests {
     }
 
     fn matching_envelope(block: &SignedBeaconBlock<E>) -> Arc<SignedExecutionPayloadEnvelope<E>> {
-        let bid = &block
+        let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
-            .expect("Gloas block should have payload bid")
-            .message;
+            .execution_payload_bid()
+            .expect("Gloas block should have payload bid");
         let mut envelope = SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope::empty(),
             signature: Signature::empty(),

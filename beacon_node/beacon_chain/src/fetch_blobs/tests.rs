@@ -339,7 +339,7 @@ mod try_from_block {
         let bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .expect("gloas block has a bid");
 
         let header_or_bid = PartialHeaderOrBid::try_from_block(&block)
@@ -349,10 +349,10 @@ mod try_from_block {
             matches!(header_or_bid, PartialHeaderOrBid::Bid(_)),
             "Gloas block should resolve to the execution payload bid"
         );
-        assert_eq!(header_or_bid.slot(), bid.slot());
+        assert_eq!(header_or_bid.slot(), bid.slot);
         assert_eq!(
             header_or_bid.kzg_commitments().to_vec(),
-            bid.message.blob_kzg_commitments.to_vec()
+            bid.blob_kzg_commitments.to_vec()
         );
     }
 
@@ -828,9 +828,8 @@ fn create_test_gloas_bid_and_blobs(
         block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .expect("gloas block has a bid")
-            .message
             .clone(),
     );
 

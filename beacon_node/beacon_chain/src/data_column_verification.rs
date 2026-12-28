@@ -1662,9 +1662,8 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
             block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .map_err(BeaconChainError::BeaconStateError)?
-                .message
                 .clone(),
         )
     } else {
@@ -1677,18 +1676,16 @@ pub(crate) fn load_gloas_payload_bid<T: BeaconChainTypes>(
                 block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
-                    .message
                     .clone(),
             ),
             Some(DatabaseBlock::Blinded(block)) => Arc::new(
                 block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .map_err(BeaconChainError::BeaconStateError)?
-                    .message
                     .clone(),
             ),
             None => {
@@ -2219,9 +2216,8 @@ mod test {
         let expected_bid = block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
-            .message
             .clone();
 
         // Put the block on disk only, so the bid can only be found via the store fallback.
@@ -2862,9 +2858,9 @@ mod test {
             .beacon_block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
-            .slot();
+            .slot;
         // A column slot that differs from the bid's but still passes the finalized/future gates.
         let column_slot = if bid_slot == Slot::new(1) {
             Slot::new(2)
