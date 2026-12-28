@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use signing_method::Error as SigningError;
 use signing_method::{SignableMessage, SigningContext, SigningMethod};
 use slashing_protection::{
-    CheckSlashability, InterchangeError, NotSafe, Safe, SlashingDatabase, interchange::Interchange,
+    CheckSlashability, InterchangeError, NotSafe, Safe, SlashingDatabase,
+    interchange::InterchangeV5,
 };
 use slot_clock::SlotClock;
 use std::marker::PhantomData;
@@ -429,7 +430,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
 
     pub fn import_slashing_protection(
         &self,
-        interchange: Interchange,
+        interchange: InterchangeV5,
     ) -> Result<(), InterchangeError> {
         self.slashing_protection
             .import_interchange_info(interchange, self.genesis_validators_root)?;
@@ -444,7 +445,7 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
     pub fn export_slashing_protection_for_keys(
         &self,
         pubkeys: &[PublicKeyBytes],
-    ) -> Result<Interchange, InterchangeError> {
+    ) -> Result<InterchangeV5, InterchangeError> {
         self.slashing_protection.with_transaction(|txn| {
             let known_pubkeys = pubkeys
                 .iter()

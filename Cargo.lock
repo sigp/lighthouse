@@ -3348,8 +3348,10 @@ dependencies = [
  "fixed_bytes",
  "serde",
  "serde_json",
+ "superstruct",
  "tempfile",
  "types",
+ "xmss",
 ]
 
 [[package]]

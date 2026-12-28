@@ -64,7 +64,7 @@ mod serde_option_auth_data {
     }
 }
 
-pub use eip_3076::Interchange;
+pub use eip_3076::InterchangeV5;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct GetFeeRecipientResponse {
@@ -182,7 +182,7 @@ impl std::ops::Deref for KeystoreJsonStr {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct InterchangeJsonStr(#[serde(with = "serde_utils::json_str")] pub Interchange);
+pub struct InterchangeJsonStr(#[serde(with = "serde_utils::json_str")] pub InterchangeV5);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ImportKeystoresResponse {
@@ -230,7 +230,7 @@ pub struct DeleteKeystoresRequest {
 pub struct DeleteKeystoresResponse {
     pub data: Vec<Status<DeleteKeystoreStatus>>,
     #[serde(with = "serde_utils::json_str")]
-    pub slashing_protection: Interchange,
+    pub slashing_protection: InterchangeV5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
