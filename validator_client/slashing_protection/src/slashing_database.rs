@@ -14,6 +14,8 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::instrument;
 use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot};
+use xmss::XmssPublicKey;
+use xmss_leaf_counter::{KeyLeaves, LeafIndex, raise_counter, reserve_leaf};
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 
@@ -152,6 +154,16 @@ impl SlashingDatabase {
             )?;
         }
 
+        // One XMSS leaf counter per XMSS key.
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS xmss_leaf_counters (
+                public_key BLOB PRIMARY KEY,
+                counter INTEGER NOT NULL,
+                enabled BOOL NOT NULL
+            )",
+            params![],
+        )?;
+
         Ok(())
     }
 
@@ -177,6 +189,11 @@ impl SlashingDatabase {
     fn apply_pragmas(conn: &mut rusqlite::Connection) -> Result<(), rusqlite::Error> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        // A commit is on disk when it returns. The XMSS leaf counter relies on this.
+        // EXTRA keeps this true even without locking_mode=EXCLUSIVE.
+        conn.pragma_update(None, "synchronous", "EXTRA")?;
+        // Makes fsync flush the disk cache on macOS.
+        conn.pragma_update(None, "fullfsync", true)?;
         Ok(())
     }
 
@@ -200,6 +217,189 @@ impl SlashingDatabase {
         let value = f(&txn)?;
         txn.commit().map_err(NotSafe::from)?;
         Ok(value)
+    }
+
+    /// The XMSS leaf counter of `key`. Errors if `key` isn't registered, so a new or deleted DB
+    /// never starts a used key at 0.
+    pub fn get_xmss_leaf_counter_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+    ) -> Result<u64, NotSafe> {
+        self.get_xmss_leaf_counter_with_status(txn, key)?
+            .map(|(counter, _)| counter)
+            .ok_or(NotSafe::UnregisteredXmssKey(*key))
+    }
+
+    /// The counter of `key` and whether `key` is enabled, or `None` if it isn't registered.
+    fn get_xmss_leaf_counter_with_status(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+    ) -> Result<Option<(u64, bool)>, NotSafe> {
+        txn.query_row(
+            "SELECT counter, enabled FROM xmss_leaf_counters WHERE public_key = ?1",
+            params![key.as_bytes().as_slice()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .map(|(counter, enabled)| {
+            let counter = u64::try_from(counter).map_err(|_| NotSafe::ConsistencyError)?;
+            Ok((counter, enabled))
+        })
+        .transpose()
+    }
+
+    /// Registers `key` with its counter at `floor`, and returns the counter. `floor` must be
+    /// past any leaf the key used, including the one that signed its registration. If `key` is
+    /// already registered, this raises its counter and enables it. A disabled key needs a
+    /// `floor` past its counter.
+    ///
+    /// Only call this on key import, never on startup: a new DB can't tell that a key was used.
+    pub fn register_xmss_key_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        floor: u64,
+    ) -> Result<u64, NotSafe> {
+        let Some((counter, enabled)) = self.get_xmss_leaf_counter_with_status(txn, key)? else {
+            let sql_floor = i64::try_from(floor).map_err(|_| NotSafe::ConsistencyError)?;
+            txn.execute(
+                "INSERT INTO xmss_leaf_counters (public_key, counter, enabled) VALUES (?1, ?2, TRUE)",
+                params![key.as_bytes().as_slice(), sql_floor],
+            )?;
+            return Ok(floor);
+        };
+        // At `floor == counter` this could be the export from when the key was disabled, and the
+        // key may have signed elsewhere since.
+        if !enabled && floor <= counter {
+            return Err(NotSafe::XmssFloorTooLow {
+                key: *key,
+                floor,
+                counter,
+            });
+        }
+        let counter = raise_counter(counter, floor);
+        self.update_xmss_leaf_counter(txn, key, counter)?;
+        self.update_xmss_key_status(txn, key, true)?;
+        Ok(counter)
+    }
+
+    /// Writes the counter of a registered `key`. Errors if that would lower it.
+    fn update_xmss_leaf_counter(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        counter: u64,
+    ) -> Result<(), NotSafe> {
+        let counter = i64::try_from(counter).map_err(|_| NotSafe::ConsistencyError)?;
+        let updated = txn.execute(
+            "UPDATE xmss_leaf_counters SET counter = ?2 WHERE public_key = ?1 AND counter <= ?2",
+            params![key.as_bytes().as_slice(), counter],
+        )?;
+        if updated != 1 {
+            return Err(NotSafe::ConsistencyError);
+        }
+        Ok(())
+    }
+
+    fn update_xmss_key_status(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        enabled: bool,
+    ) -> Result<(), NotSafe> {
+        txn.execute(
+            "UPDATE xmss_leaf_counters SET enabled = ?2 WHERE public_key = ?1",
+            params![key.as_bytes().as_slice(), enabled],
+        )?;
+        Ok(())
+    }
+
+    /// As for `register_xmss_key_in_txn`, in its own transaction.
+    pub fn register_xmss_key(&self, key: &XmssPublicKey, floor: u64) -> Result<u64, NotSafe> {
+        self.with_transaction(|txn| self.register_xmss_key_in_txn(txn, key, floor))
+    }
+
+    /// Stops `key` from reserving leaves, and returns its counter. Call this before moving the
+    /// key, and register it elsewhere with that counter as the floor.
+    ///
+    /// Skips a leaf, so a key that comes back without signing elsewhere has a new floor.
+    pub fn disable_xmss_key_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+    ) -> Result<u64, NotSafe> {
+        let (counter, enabled) = self
+            .get_xmss_leaf_counter_with_status(txn, key)?
+            .ok_or(NotSafe::UnregisteredXmssKey(*key))?;
+        if !enabled {
+            return Ok(counter);
+        }
+        let counter = counter.saturating_add(1);
+        self.update_xmss_leaf_counter(txn, key, counter)?;
+        self.update_xmss_key_status(txn, key, false)?;
+        Ok(counter)
+    }
+
+    /// As for `disable_xmss_key_in_txn`, in its own transaction.
+    pub fn disable_xmss_key(&self, key: &XmssPublicKey) -> Result<u64, NotSafe> {
+        self.with_transaction(|txn| self.disable_xmss_key_in_txn(txn, key))
+    }
+
+    /// Reserves the next leaf of `key` and writes the new counter. Errors if the key is
+    /// unregistered, disabled or out of leaves.
+    ///
+    /// Call this in the same transaction as the slashing protection check, once it passes, and
+    /// only sign after the transaction commits. BLS attestations are signed before the check:
+    /// XMSS ones must not be.
+    ///
+    /// An error uses no leaf. Return it to also roll back the slashing protection record. A batch
+    /// can instead skip that message and commit the others, which leaves its record unsigned.
+    pub fn reserve_xmss_leaf_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        leaves: KeyLeaves,
+    ) -> Result<LeafIndex, NotSafe> {
+        let (counter, enabled) = self
+            .get_xmss_leaf_counter_with_status(txn, key)?
+            .ok_or(NotSafe::UnregisteredXmssKey(*key))?;
+        if !enabled {
+            return Err(NotSafe::DisabledXmssKey(*key));
+        }
+        let reservation = reserve_leaf(counter, leaves).ok_or(NotSafe::XmssKeyOutOfLeaves(*key))?;
+        self.update_xmss_leaf_counter(txn, key, reservation.counter())?;
+        Ok(reservation.leaf())
+    }
+
+    /// As for `reserve_xmss_leaf_in_txn`, in its own transaction. For messages with no slashing
+    /// protection record.
+    pub fn reserve_xmss_leaf(
+        &self,
+        key: &XmssPublicKey,
+        leaves: KeyLeaves,
+    ) -> Result<LeafIndex, NotSafe> {
+        self.with_transaction(|txn| self.reserve_xmss_leaf_in_txn(txn, key, leaves))
+    }
+
+    /// Moves the counter of a registered `key` up to `floor` on restore or import, and returns
+    /// it. `floor` must be past any used leaves. A disabled key stays disabled, but a backup from
+    /// before the key was disabled restores it as enabled.
+    pub fn raise_xmss_leaf_counter_in_txn(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+        floor: u64,
+    ) -> Result<u64, NotSafe> {
+        let counter = raise_counter(self.get_xmss_leaf_counter_in_txn(txn, key)?, floor);
+        self.update_xmss_leaf_counter(txn, key, counter)?;
+        Ok(counter)
+    }
+
+    /// As for `raise_xmss_leaf_counter_in_txn`, in its own transaction.
+    pub fn raise_xmss_leaf_counter(&self, key: &XmssPublicKey, floor: u64) -> Result<u64, NotSafe> {
+        self.with_transaction(|txn| self.raise_xmss_leaf_counter_in_txn(txn, key, floor))
     }
 
     /// Register a validator with the slashing protection database.
@@ -1312,6 +1512,20 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn xmss_leaf_counter_update_never_lowers() {
+        let dir = tempdir().unwrap();
+        let db = SlashingDatabase::create(&dir.path().join("db.sqlite")).unwrap();
+        let key = XmssPublicKey::empty();
+        db.register_xmss_key(&key, 5).unwrap();
+
+        assert_eq!(
+            db.with_transaction(|txn| db.update_xmss_leaf_counter(txn, &key, 4)),
+            Err(NotSafe::ConsistencyError)
+        );
+        assert_eq!(db.disable_xmss_key(&key), Ok(6));
+    }
+
+    #[test]
     fn open_non_existent_error() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("db.sqlite");
@@ -1357,6 +1571,16 @@ mod tests {
                     .unwrap()
                     .to_uppercase(),
                 "EXCLUSIVE"
+            );
+            // 3 is EXTRA.
+            assert_eq!(
+                conn.pragma_query_value(None, "synchronous", |row| { row.get::<_, i64>(0) })
+                    .unwrap(),
+                3
+            );
+            assert!(
+                conn.pragma_query_value(None, "fullfsync", |row| { row.get::<_, bool>(0) })
+                    .unwrap()
             );
         };
 
