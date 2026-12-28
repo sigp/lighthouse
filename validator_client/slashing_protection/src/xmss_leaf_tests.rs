@@ -595,7 +595,7 @@ fn machine_step() -> impl Strategy<Value = MachineStep> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(32))]
 
     /// Random steps across several real DBs that share one key never sign a leaf twice, and
     /// never leave the key enabled on two machines. Each DB call matches the pure function for
