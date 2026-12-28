@@ -80,7 +80,7 @@ fn import_sign_export() {
         db.check_and_insert_attestation_signing_root(&key(0), source, target, root.into(), txn)
     })
     .unwrap_err();
-    assert_eq!(sign_block(Slot::new(96251)), Ok(Some(1611415505)));
+    assert_eq!(sign_block(Slot::new(96251)), Ok(1611415505));
 
     let expected = json!({"metadata": metadata, "data": [{
         "pubkey": key(0),
@@ -105,8 +105,10 @@ fn import_only_raises_the_counter() {
         let imported = db.import_xmss_interchange_info(file(&[ranges]), GVR);
         assert_eq!(imported.unwrap()[0].1, expected, "{ranges:?}");
     }
-    assert_eq!(db.reserve_xmss_leaf(&key(0), FULL_KEY), Ok(Some(u32::MAX)));
-    assert_eq!(db.reserve_xmss_leaf(&key(0), FULL_KEY), Ok(None));
+    assert_eq!(db.reserve_xmss_leaf(&key(0), FULL_KEY), Ok(u32::MAX));
+    assert_eq!(export(&db), file(&[&[(0, u32::MAX)]]));
+    // This moves the counter past the number of leaves.
+    db.disable_xmss_key(&key(0)).unwrap();
     assert_eq!(export(&db), file(&[&[(0, u32::MAX)]]));
 }
 
@@ -151,14 +153,12 @@ fn each_version_has_its_own_keys() {
 }
 
 #[test]
-fn a_disabled_key_takes_no_leaf() {
+fn a_moved_key_is_not_enabled_by_its_own_export() {
     let (_dir, db) = new_db();
     db.register_xmss_key(&key(0), 1).unwrap();
-    db.with_transaction(|txn| {
-        let id = db.get_validator_id_in_txn(txn, &key(0))?;
-        db.update_validator_status(txn, id, false)
-    })
-    .unwrap();
+    db.disable_xmss_key(&key(0)).unwrap();
+    db.import_xmss_interchange_info(export(&db), GVR)
+        .unwrap_err();
     let leaf = db.reserve_xmss_leaf(&key(0), FULL_KEY);
     assert_eq!(leaf, Err(NotSafe::DisabledXmssKey(key(0))));
 }

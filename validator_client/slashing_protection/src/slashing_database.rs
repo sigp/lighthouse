@@ -1291,8 +1291,8 @@ impl SlashingDatabase {
                     let used_leaf_ranges = if counter == 0 {
                         vec![]
                     } else {
-                        let last =
-                            u32::try_from(counter - 1).map_err(|_| NotSafe::ConsistencyError)?;
+                        // Disabling a key with no leaves left moves its counter past the last leaf.
+                        let last = u32::try_from(counter - 1).unwrap_or(u32::MAX);
                         vec![LeafRange { first: 0, last }]
                     };
                     Ok(InterchangeDataV6 {
