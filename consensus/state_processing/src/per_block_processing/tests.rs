@@ -1,5 +1,6 @@
 #![cfg(all(test, not(feature = "fake_crypto"), not(debug_assertions)))]
 
+use crate::common::initiate_validator_exit;
 use crate::per_block_processing::errors::{
     AttestationInvalid, AttesterSlashingInvalid, BlockOperationError, BlockProcessingError,
     DepositInvalid, HeaderInvalid, IndexedAttestationInvalid, IntoWithIndex,
@@ -12,6 +13,7 @@ use crate::{
 };
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, Signature, SignatureBytes};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use ssz_types::BitList;
 use ssz_types::VariableList;
 use std::sync::{Arc, LazyLock};
@@ -1088,4 +1090,503 @@ async fn block_replayer_peeking_state_roots() {
             .unwrap(),
         (dummy_state_root, dummy_slot)
     );
+}
+
+async fn get_heze_state() -> (BeaconState<Spec>, Arc<ChainSpec>) {
+    let spec = Arc::new(ForkName::Heze.make_genesis_spec(Spec::default_spec()));
+    let harness = BeaconChainHarness::<EphemeralHarnessType<Spec>>::builder(Spec::default())
+        .spec(spec.clone())
+        .keypairs(KEYPAIRS[0..VALIDATOR_COUNT].to_vec())
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    let mut state = harness.get_current_state();
+    state.update_pubkey_cache().unwrap();
+    (state, spec)
+}
+
+/// Give the validator at `index` withdrawal credentials with `prefix` for `address`.
+fn set_withdrawal_address(
+    state: &mut BeaconState<Spec>,
+    index: usize,
+    prefix: u8,
+    address: Address,
+) {
+    let mut withdrawal_credentials = Hash256::ZERO;
+    withdrawal_credentials.as_mut_slice()[0] = prefix;
+    withdrawal_credentials.as_mut_slice()[12..].copy_from_slice(address.as_slice());
+    state
+        .get_validator_mut(index)
+        .unwrap()
+        .withdrawal_credentials = withdrawal_credentials;
+}
+
+fn validator_pq_registration_request(
+    state: &BeaconState<Spec>,
+    index: usize,
+    address: Address,
+    pq_data: Bytes80,
+    sweep_threshold: u16,
+) -> ValidatorPqRegistrationRequest {
+    ValidatorPqRegistrationRequest {
+        source_address: address,
+        validator_pubkey: state.get_validator(index).unwrap().pubkey,
+        pq_data,
+        sweep_threshold,
+    }
+}
+
+/// PQ data whose first and last 40 bytes are filled with `first` and `second`.
+fn pq_data(first: u8, second: u8) -> Bytes80 {
+    let mut pq_data = Bytes80::ZERO;
+    pq_data.as_mut_slice()[..40].fill(first);
+    pq_data.as_mut_slice()[40..].fill(second);
+    pq_data
+}
+
+/// PQ data for a consolidation into the validator at `target`.
+fn consolidation_pq_data(state: &BeaconState<Spec>, target: usize) -> Bytes80 {
+    let mut pq_data = Bytes80::ZERO;
+    pq_data.as_mut_slice()[32..]
+        .copy_from_slice(state.get_validator(target).unwrap().pubkey.as_serialized());
+    pq_data
+}
+
+fn validator_pq_registration(
+    validator_index: u64,
+    pq_data: Bytes80,
+    target_index: u64,
+    sweep_threshold: u16,
+    slot: u64,
+) -> ValidatorPqRegistration {
+    ValidatorPqRegistration {
+        validator_index,
+        pq_data,
+        target_index,
+        sweep_threshold,
+        slot: Slot::new(slot),
+    }
+}
+
+fn validator_pq_registrations(state: &BeaconState<Spec>) -> Vec<ValidatorPqRegistration> {
+    state.validator_pq_registrations().unwrap().to_vec()
+}
+
+#[tokio::test]
+async fn validator_pq_registration_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
+    set_withdrawal_address(
+        &mut state,
+        1,
+        spec.eth1_address_withdrawal_prefix_byte,
+        address,
+    );
+    set_withdrawal_address(&mut state, 2, spec.bls_withdrawal_prefix_byte, address);
+
+    // Requests from the wrong address and for a validator with BLS credentials are ignored.
+    let requests = [
+        validator_pq_registration_request(&state, 0, Address::repeat_byte(0x43), pq_data(1, 1), 0),
+        validator_pq_registration_request(&state, 2, address, pq_data(1, 1), 0),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert!(validator_pq_registrations(&state).is_empty());
+
+    // A second validator cannot register the same first 40 bytes, even with different last bytes.
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 1), 5),
+        validator_pq_registration_request(&state, 1, address, pq_data(1, 2), 0),
+        validator_pq_registration_request(&state, 1, address, pq_data(2, 2), 0),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            validator_pq_registration(0, pq_data(1, 1), 0, 5, 0),
+            validator_pq_registration(1, pq_data(2, 2), 1, 0, 0),
+        ]
+    );
+
+    // A validator can update the last bytes of its own registration, and the first 40 bytes it
+    // gives up can then be registered by another validator. An update records its slot.
+    *state.slot_mut() = Slot::new(3);
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 3), 5),
+        validator_pq_registration_request(&state, 1, address, pq_data(3, 3), 0),
+        validator_pq_registration_request(&state, 0, address, pq_data(2, 2), 7),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            validator_pq_registration(0, pq_data(2, 2), 0, 7, 3),
+            validator_pq_registration(1, pq_data(3, 3), 1, 0, 3),
+        ]
+    );
+
+    // An exit keeps the registration, but an exiting validator cannot update it.
+    let registrations = validator_pq_registrations(&state);
+    initiate_validator_exit(&mut state, 0, &spec).unwrap();
+    assert_eq!(validator_pq_registrations(&state), registrations);
+    let requests = [validator_pq_registration_request(
+        &state,
+        0,
+        address,
+        pq_data(4, 4),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state), registrations);
+
+    // The PQ key of an exiting validator stays reserved.
+    let requests = [validator_pq_registration_request(
+        &state,
+        1,
+        address,
+        pq_data(2, 9),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state), registrations);
+}
+
+#[tokio::test]
+async fn validator_pq_consolidation_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    for index in 0..5 {
+        set_withdrawal_address(
+            &mut state,
+            index,
+            spec.compounding_withdrawal_prefix_byte,
+            address,
+        );
+    }
+
+    // Validator 0 registers for itself, so validator 1 can consolidate into it. Validator 2
+    // cannot consolidate into validator 3, which has not registered, or into validator 1, which
+    // has registered a consolidation. Consolidations must have a zero sweep threshold and target
+    // another validator.
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 1), 0),
+        validator_pq_registration_request(&state, 1, address, consolidation_pq_data(&state, 0), 0),
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(&state, 3), 0),
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(&state, 1), 0),
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(&state, 0), 1),
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(&state, 2), 0),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            validator_pq_registration(0, pq_data(1, 1), 0, 0, 0),
+            validator_pq_registration(1, Bytes80::ZERO, 0, 0, 0),
+        ]
+    );
+
+    // Consolidations have zero PQ data, so several validators can consolidate into the same
+    // target. A validator can replace its consolidation with its own registration.
+    let requests = [
+        validator_pq_registration_request(&state, 2, address, consolidation_pq_data(&state, 0), 0),
+        validator_pq_registration_request(&state, 1, address, pq_data(2, 2), 3),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![
+            validator_pq_registration(0, pq_data(1, 1), 0, 0, 0),
+            validator_pq_registration(1, pq_data(2, 2), 1, 3, 0),
+            validator_pq_registration(2, Bytes80::ZERO, 0, 0, 0),
+        ]
+    );
+
+    // A validator cannot consolidate into a target that is not active.
+    state.get_validator_mut(1).unwrap().activation_epoch = spec.far_future_epoch;
+    let requests = [validator_pq_registration_request(
+        &state,
+        3,
+        address,
+        consolidation_pq_data(&state, 1),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state).len(), 3);
+
+    // A validator cannot consolidate into a target that is active but has initiated an exit, even
+    // though the target keeps its registration.
+    initiate_validator_exit(&mut state, 0, &spec).unwrap();
+    assert!(
+        state
+            .get_validator(0)
+            .unwrap()
+            .is_active_at(state.current_epoch())
+    );
+    let requests = [validator_pq_registration_request(
+        &state,
+        3,
+        address,
+        consolidation_pq_data(&state, 0),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state).len(), 3);
+}
+
+#[tokio::test]
+async fn consolidation_source_keeps_pq_registration() {
+    let (mut state, spec) = get_heze_state().await;
+    // Allow enough consolidation churn for a small validator set.
+    let mut spec = spec.as_ref().clone();
+    spec.consolidation_churn_limit_quotient = 1;
+    spec.shard_committee_period = 0;
+
+    let address = Address::repeat_byte(0x42);
+    for index in 0..2 {
+        set_withdrawal_address(
+            &mut state,
+            index,
+            spec.compounding_withdrawal_prefix_byte,
+            address,
+        );
+    }
+    let requests = [
+        validator_pq_registration_request(&state, 0, address, pq_data(1, 1), 0),
+        validator_pq_registration_request(&state, 1, address, pq_data(2, 2), 0),
+    ];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    let registrations = validator_pq_registrations(&state);
+    assert_eq!(registrations.len(), 2);
+
+    let request = ConsolidationRequest {
+        source_address: address,
+        source_pubkey: state.get_validator(0).unwrap().pubkey,
+        target_pubkey: state.get_validator(1).unwrap().pubkey,
+    };
+    process_operations::process_consolidation_requests(&mut state, &[request], &spec).unwrap();
+    assert_eq!(state.pending_consolidations().unwrap().len(), 1);
+    assert_eq!(validator_pq_registrations(&state), registrations);
+}
+
+#[tokio::test]
+async fn builder_pq_registration_requests() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    for i in 0..2 {
+        state
+            .builders_mut()
+            .unwrap()
+            .push(Builder {
+                pubkey: KEYPAIRS[VALIDATOR_COUNT + i].pk.compress(),
+                version: 0,
+                execution_address: address,
+                balance: spec.min_deposit_amount,
+                deposit_epoch: Epoch::new(0),
+                withdrawable_epoch: spec.far_future_epoch,
+            })
+            .unwrap();
+    }
+    let request = |builder_pubkey, source_address, pq_data| BuilderPqRegistrationRequest {
+        source_address,
+        builder_pubkey,
+        pq_data,
+    };
+    let registration = |builder_pubkey, pq_data, slot| BuilderPqRegistration {
+        builder_pubkey,
+        pq_data,
+        slot: Slot::new(slot),
+    };
+    let builder_0 = KEYPAIRS[VALIDATOR_COUNT].pk.compress();
+    let builder_1 = KEYPAIRS[VALIDATOR_COUNT + 1].pk.compress();
+
+    // The second builder cannot register PQ data already registered by the first, or register
+    // from the wrong address. Once the first builder overwrites its registration, the second can
+    // register the PQ data it gave up.
+    let requests = [
+        request(builder_0, address, Bytes40::repeat_byte(1)),
+        request(builder_1, address, Bytes40::repeat_byte(1)),
+        request(
+            builder_1,
+            Address::repeat_byte(0x43),
+            Bytes40::repeat_byte(2),
+        ),
+    ];
+    process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    *state.slot_mut() = Slot::new(3);
+    let requests = [
+        request(builder_0, address, Bytes40::repeat_byte(3)),
+        request(builder_1, address, Bytes40::repeat_byte(1)),
+    ];
+    process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        vec![
+            registration(builder_0, Bytes40::repeat_byte(3), 3),
+            registration(builder_1, Bytes40::repeat_byte(1), 3),
+        ]
+    );
+
+    // A builder exit keeps the registration. The builders must be active to exit.
+    *state.finalized_checkpoint_mut() = Checkpoint {
+        epoch: Epoch::new(1),
+        root: Hash256::ZERO,
+    };
+    let exit_requests = [BuilderExitRequest {
+        source_address: address,
+        pubkey: builder_0,
+    }];
+    process_operations::process_builder_exit_requests(&mut state, &exit_requests, &spec).unwrap();
+    assert_ne!(
+        state.get_builder(0).unwrap().withdrawable_epoch,
+        spec.far_future_epoch
+    );
+    let registrations = vec![
+        registration(builder_0, Bytes40::repeat_byte(3), 3),
+        registration(builder_1, Bytes40::repeat_byte(1), 3),
+    ];
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        registrations
+    );
+
+    // An exiting builder cannot update its registration.
+    let requests = [request(builder_0, address, Bytes40::repeat_byte(4))];
+    process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        registrations
+    );
+}
+
+/// Batches of requests give the same result as applying the spec to one request at a time, with a
+/// scan of all registrations for each request.
+#[tokio::test]
+async fn pq_registration_requests_match_spec_scan() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    let validator_count = 6;
+    for index in 0..validator_count {
+        set_withdrawal_address(
+            &mut state,
+            index,
+            spec.compounding_withdrawal_prefix_byte,
+            address,
+        );
+        let pubkey = KEYPAIRS[VALIDATOR_COUNT + index].pk.compress();
+        let builder = Builder {
+            pubkey,
+            version: 0,
+            execution_address: address,
+            balance: spec.min_deposit_amount,
+            deposit_epoch: Epoch::new(0),
+            withdrawable_epoch: spec.far_future_epoch,
+        };
+        state.builders_mut().unwrap().push(builder).unwrap();
+    }
+
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut expected_validators: Vec<ValidatorPqRegistration> = vec![];
+    let mut expected_builders: Vec<BuilderPqRegistration> = vec![];
+    for slot in 0..200 {
+        *state.slot_mut() = Slot::new(slot % Spec::slots_per_epoch());
+        let slot = state.slot();
+
+        // Few validators and keys, so that requests often conflict with others in their batch.
+        let mut requests = vec![];
+        for _ in 0..8 {
+            let index = rng.random_range(0..validator_count);
+            let target = rng.random_range(0..validator_count);
+            let consolidation = rng.random_bool(0.3);
+            let data = if consolidation {
+                consolidation_pq_data(&state, target)
+            } else {
+                pq_data(rng.random_range(1..8), rng.random_range(1..3))
+            };
+            requests.push(validator_pq_registration_request(
+                &state, index, address, data, 0,
+            ));
+
+            let (index, target) = (index as u64, target as u64);
+            let registration = if consolidation {
+                let target_registered = expected_validators
+                    .iter()
+                    .any(|r| r.validator_index == target && r.target_index == target);
+                if target == index || !target_registered {
+                    continue;
+                }
+                validator_pq_registration(index, Bytes80::ZERO, target, 0, slot.as_u64())
+            } else {
+                let key_taken = expected_validators
+                    .iter()
+                    .any(|r| r.validator_index != index && r.pq_data[..40] == data[..40]);
+                if key_taken {
+                    continue;
+                }
+                validator_pq_registration(index, data, index, 0, slot.as_u64())
+            };
+            match expected_validators
+                .iter_mut()
+                .find(|r| r.validator_index == index)
+            {
+                Some(existing) => *existing = registration,
+                None => expected_validators.push(registration),
+            }
+        }
+        process_operations::process_validator_pq_registration_requests(
+            &mut state, &requests, &spec,
+        )
+        .unwrap();
+        assert_eq!(validator_pq_registrations(&state), expected_validators);
+
+        let mut requests = vec![];
+        for _ in 0..8 {
+            let builder_index = rng.random_range(0..validator_count);
+            let builder_pubkey = KEYPAIRS[VALIDATOR_COUNT + builder_index].pk.compress();
+            let pq_data = Bytes40::repeat_byte(rng.random_range(1..8));
+            requests.push(BuilderPqRegistrationRequest {
+                source_address: address,
+                builder_pubkey,
+                pq_data,
+            });
+            if expected_builders.iter().any(|r| r.pq_data == pq_data) {
+                continue;
+            }
+            let registration = BuilderPqRegistration {
+                builder_pubkey,
+                pq_data,
+                slot,
+            };
+            match expected_builders
+                .iter_mut()
+                .find(|r| r.builder_pubkey == builder_pubkey)
+            {
+                Some(existing) => *existing = registration,
+                None => expected_builders.push(registration),
+            }
+        }
+        process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
+            .unwrap();
+        assert_eq!(
+            state.builder_pq_registrations().unwrap().to_vec(),
+            expected_builders
+        );
+    }
 }
