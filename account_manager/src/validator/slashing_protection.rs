@@ -199,6 +199,13 @@ pub fn cli_run<E: EthSpec>(
         Some((EXPORT_CMD, matches)) => {
             let export_filename: PathBuf = clap_utils::parse_required(matches, EXPORT_FILE_ARG)?;
 
+            if !slashing_protection_db_path.exists() {
+                return Err(format!(
+                    "No slashing protection database exists at: {}",
+                    slashing_protection_db_path.display()
+                ));
+            }
+
             if matches.get_flag(XMSS_FLAG) {
                 return export_xmss(
                     matches,
@@ -220,13 +227,6 @@ pub fn cli_run<E: EthSpec>(
             } else {
                 None
             };
-
-            if !slashing_protection_db_path.exists() {
-                return Err(format!(
-                    "No slashing protection database exists at: {}",
-                    slashing_protection_db_path.display()
-                ));
-            }
 
             let slashing_protection_database = SlashingDatabase::open(&slashing_protection_db_path)
                 .map_err(|e| {
