@@ -64,12 +64,8 @@ pub const DEFAULT_PBKDF2_C: u32 = 262_144;
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
-    InvalidSecretKeyLen {
-        len: usize,
-        expected: usize,
-    },
+    InvalidSecretKeyLen { len: usize, expected: usize },
     InvalidPassword,
-    /// ERC-8519 keystores only: their checksum also covers the public key.
     InvalidPasswordOrModifiedKeystore,
     InvalidPasswordBytes,
     InvalidSecretKeyBytes(bls::Error),
@@ -82,10 +78,7 @@ pub enum Error {
     InvalidPbkdf2Param,
     InvalidScryptParam,
     InvalidSaltLength,
-    IncorrectIvSize {
-        expected: usize,
-        len: usize,
-    },
+    IncorrectIvSize { expected: usize, len: usize },
     ScryptInvalidParams(InvalidParams),
     ScryptInvaidOutputLen(InvalidOutputLen),
 }
