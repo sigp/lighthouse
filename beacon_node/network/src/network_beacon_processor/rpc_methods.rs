@@ -1435,18 +1435,16 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             "Received ExecutionPayloadEnvelopesByRange Request"
         );
 
-        let request_start_slot = Slot::from(req_start_slot);
-        let fork_name = self
-            .chain
-            .spec
-            .fork_name_at_slot::<T::EthSpec>(request_start_slot);
+        let Some(gloas_epoch) = self.chain.spec.gloas_fork_epoch else {
+            return Err((RpcErrorResponse::InvalidRequest, "Gloas fork is disabled"));
+        };
 
-        if !fork_name.gloas_enabled() {
-            return Err((
-                RpcErrorResponse::InvalidRequest,
-                "Requested envelopes for pre-gloas slots",
-            ));
-        }
+        let gloas_start_slot = gloas_epoch.start_slot(T::EthSpec::slots_per_epoch());
+        let Some((effective_start_slot, effective_count)) =
+            clamp_payload_envelopes_range(req_start_slot, req_count, gloas_start_slot)
+        else {
+            return Ok(());
+        };
 
         // Spawn a blocking handle since get_block_roots_for_slot_range takes a sync lock on the
         // fork-choice.
@@ -1456,8 +1454,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .spawn_blocking_handle(
                 move || {
                     network_beacon_processor.get_block_roots_for_slot_range(
-                        req_start_slot,
-                        req_count,
+                        effective_start_slot,
+                        effective_count,
                         "ExecutionPayloadEnvelopesByRange",
                     )
                 },
@@ -1476,22 +1474,22 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             .unwrap_or_else(|_| self.chain.slot_clock.genesis_slot());
 
         let log_results = |peer_id, payloads_sent| {
-            if payloads_sent < (req_count as usize) {
+            if payloads_sent < (effective_count as usize) {
                 debug!(
                     %peer_id,
                     msg = "Failed to return all requested payload envelopes",
-                    start_slot = %req_start_slot,
+                    start_slot = %effective_start_slot,
                     %current_slot,
-                    requested = req_count,
+                    requested = effective_count,
                     returned = payloads_sent,
                     "ExecutionPayloadEnvelopesByRange outgoing response processed"
                 );
             } else {
                 debug!(
                     %peer_id,
-                    start_slot = %req_start_slot,
+                    start_slot = %effective_start_slot,
                     %current_slot,
-                    requested = req_count,
+                    requested = effective_count,
                     returned = payloads_sent,
                     "ExecutionPayloadEnvelopesByRange outgoing response processed"
                 );
@@ -1509,8 +1507,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 Ok(Some(envelope)) => {
                     // Due to skip slots, blocks could be out of the range, we ensure they
                     // are in the range before sending
-                    if envelope.slot() >= req_start_slot
-                        && envelope.slot() < req_start_slot.saturating_add(req.count)
+                    if envelope.slot() >= effective_start_slot
+                        && envelope.slot() < effective_start_slot.saturating_add(effective_count)
                     {
                         envelopes_sent += 1;
                         self.send_network_message(NetworkMessage::SendResponse {
@@ -1997,6 +1995,31 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     }
 }
 
+/// Clamps a `PayloadEnvelopesByRange` slot range to `[gloas_start_slot, ..)`.
+///
+/// Returns `None` when the request is empty or lies entirely before `gloas_start_slot`.
+fn clamp_payload_envelopes_range(
+    req_start_slot: u64,
+    req_count: u64,
+    gloas_start_slot: Slot,
+) -> Option<(u64, u64)> {
+    if req_count == 0 {
+        return None;
+    }
+    let gloas_start = gloas_start_slot.as_u64();
+    let req_end_exclusive = (req_start_slot as u128) + (req_count as u128);
+    if req_end_exclusive <= (gloas_start as u128) {
+        return None;
+    }
+    if req_start_slot < gloas_start {
+        let effective_count =
+            (req_end_exclusive - (gloas_start as u128)).min(u64::MAX as u128) as u64;
+        Some((gloas_start, effective_count))
+    } else {
+        Some((req_start_slot, req_count))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2019,5 +2042,43 @@ mod tests {
                 EnvelopeStreamerError::PayloadBodyMissingWithdrawals(block_hash)
             )
         ));
+    }
+
+    #[test]
+    fn clamps_payload_envelopes_range_across_gloas_boundary() {
+        let gloas_start = Slot::new(32);
+
+        // Entirely pre-Gloas -> empty response
+        assert_eq!(clamp_payload_envelopes_range(0, 32, gloas_start), None);
+        assert_eq!(clamp_payload_envelopes_range(10, 5, gloas_start), None);
+
+        // Zero count -> empty response
+        assert_eq!(clamp_payload_envelopes_range(32, 0, gloas_start), None);
+
+        // Cross-fork -> clamped to start at gloas_start
+        assert_eq!(
+            clamp_payload_envelopes_range(28, 10, gloas_start),
+            Some((32, 6))
+        );
+        assert_eq!(
+            clamp_payload_envelopes_range(31, 2, gloas_start),
+            Some((32, 1))
+        );
+
+        // Already post-Gloas -> unchanged
+        assert_eq!(
+            clamp_payload_envelopes_range(32, 8, gloas_start),
+            Some((32, 8))
+        );
+        assert_eq!(
+            clamp_payload_envelopes_range(64, 16, gloas_start),
+            Some((64, 16))
+        );
+
+        // Overflow-safe upper range
+        assert_eq!(
+            clamp_payload_envelopes_range(u64::MAX - 5, 20, gloas_start),
+            Some((u64::MAX - 5, 20))
+        );
     }
 }
