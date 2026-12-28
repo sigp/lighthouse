@@ -92,6 +92,32 @@ fn import_sign_export() {
 }
 
 #[test]
+fn prunes_the_history_of_an_xmss_key() {
+    let (_dir, db) = new_db();
+    db.register_xmss_key(&key(0), 0).unwrap();
+    let root = Hash256::repeat_byte(1).into();
+    db.with_transaction(|txn| {
+        for i in 1..4 {
+            let (source, target) = (Epoch::new(i - 1), Epoch::new(i));
+            db.check_and_insert_block_signing_root_txn(&key(0), Slot::new(i), root, txn)?;
+            db.check_and_insert_attestation_signing_root(&key(0), source, target, root, txn)?;
+        }
+        Ok::<_, NotSafe>(())
+    })
+    .unwrap();
+
+    db.prune_all_signed_blocks([key(0)].iter(), Slot::new(3))
+        .unwrap();
+    db.prune_all_signed_attestations([key(0)].iter(), Epoch::new(3))
+        .unwrap();
+    let record = &export(&db).data[0];
+    assert_eq!(record.signed_blocks.len(), 1);
+    assert_eq!(record.signed_blocks[0].slot, 3);
+    assert_eq!(record.signed_attestations.len(), 1);
+    assert_eq!(record.signed_attestations[0].target_epoch, 3);
+}
+
+#[test]
 fn import_only_raises_the_counter() {
     let (_dir, db) = new_db();
     let imports: [(&[(u32, u32)], u64); 5] = [

@@ -1361,7 +1361,7 @@ impl SlashingDatabase {
     /// Remove all blocks for `public_key` with slots less than `new_min_slot`.
     fn prune_signed_blocks(
         &self,
-        public_key: &PublicKeyBytes,
+        public_key: &impl ValidatorKey,
         new_min_slot: Slot,
         txn: &Transaction,
     ) -> Result<(), NotSafe> {
@@ -1382,9 +1382,9 @@ impl SlashingDatabase {
     }
 
     /// Prune the signed blocks table for the given public keys.
-    pub fn prune_all_signed_blocks<'a>(
+    pub fn prune_all_signed_blocks<'a, K: ValidatorKey + 'a>(
         &self,
-        mut public_keys: impl Iterator<Item = &'a PublicKeyBytes>,
+        mut public_keys: impl Iterator<Item = &'a K>,
         new_min_slot: Slot,
     ) -> Result<(), NotSafe> {
         let mut conn = self.conn_pool.get()?;
@@ -1401,7 +1401,7 @@ impl SlashingDatabase {
     /// attestations in the database.
     fn prune_signed_attestations(
         &self,
-        public_key: &PublicKeyBytes,
+        public_key: &impl ValidatorKey,
         new_min_target: Epoch,
         txn: &Transaction,
     ) -> Result<(), NotSafe> {
@@ -1462,9 +1462,9 @@ impl SlashingDatabase {
     }
 
     /// Prune the signed attestations table for the given validator keys.
-    pub fn prune_all_signed_attestations<'a>(
+    pub fn prune_all_signed_attestations<'a, K: ValidatorKey + 'a>(
         &self,
-        mut public_keys: impl Iterator<Item = &'a PublicKeyBytes>,
+        mut public_keys: impl Iterator<Item = &'a K>,
         new_min_target: Epoch,
     ) -> Result<(), NotSafe> {
         let mut conn = self.conn_pool.get()?;
