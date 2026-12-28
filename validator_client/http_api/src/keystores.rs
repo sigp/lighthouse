@@ -35,8 +35,8 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
         .validator_definitions()
         .iter()
         .filter(|def| def.enabled)
-        .map(|def| {
-            let validating_pubkey = def.voting_public_key.compress();
+        .filter_map(|def| {
+            let validating_pubkey = *def.voting_public_key.as_bls()?;
 
             let (derivation_path, readonly) = initialized_validators
                 .signing_method(&validating_pubkey)
@@ -48,11 +48,11 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
                     SigningMethod::Web3Signer { .. } => (None, Some(true)),
                 });
 
-            SingleKeystoreResponse {
+            Some(SingleKeystoreResponse {
                 validating_pubkey,
                 derivation_path,
                 readonly,
-            }
+            })
         })
         .collect::<Vec<_>>();
 

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use types::graffiti::GraffitiString;
-use types::{Address, Graffiti};
+use types::{Address, Graffiti, ValidatorPubkey};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
 use zeroize::Zeroizing;
@@ -85,8 +85,8 @@ pub enum Error {
     Lockfile(LockfileError),
     /// The voting public key in the definition did not match the one in the keystore.
     VotingPublicKeyMismatch {
-        definition: Box<PublicKey>,
-        keystore: Box<PublicKey>,
+        definition: Box<ValidatorPubkey>,
+        keystore: Box<ValidatorPubkey>,
     },
     /// There was a filesystem error when opening the keystore.
     UnableToOpenVotingKeystore(io::Error),
@@ -137,6 +137,8 @@ pub enum Error {
     UnableToSaveKeyCache(key_cache::Error),
     UnableToDecryptKeyCache(key_cache::Error),
     UnableToDeletePasswordFile(PathBuf, io::Error),
+    /// BLS signing needs a valid BLS key, and never takes an XMSS key.
+    NotABlsKey(ValidatorPubkey),
 }
 
 impl From<LockfileError> for Error {
@@ -206,6 +208,13 @@ impl InitializedValidator {
 fn open_keystore(path: &Path) -> Result<Keystore, Error> {
     let keystore_file = File::open(path).map_err(Error::UnableToOpenVotingKeystore)?;
     Keystore::from_json_reader(keystore_file).map_err(Error::UnableToParseVotingKeystore)
+}
+
+fn bls_key(pubkey: &ValidatorPubkey) -> Result<PublicKey, Error> {
+    pubkey
+        .as_bls()
+        .and_then(|bytes| bytes.decompress().ok())
+        .ok_or(Error::NotABlsKey(*pubkey))
 }
 
 fn get_lockfile_path(file_path: &Path) -> Option<PathBuf> {
@@ -294,10 +303,10 @@ impl InitializedValidator {
                     keypair
                 };
 
-                if voting_keypair.pk != def.voting_public_key {
+                if def.voting_public_key != voting_keypair.pk {
                     return Err(Error::VotingPublicKeyMismatch {
                         definition: Box::new(def.voting_public_key),
-                        keystore: Box::new(voting_keypair.pk),
+                        keystore: Box::new(voting_keypair.pk.into()),
                     });
                 }
 
@@ -360,7 +369,7 @@ impl InitializedValidator {
                 SigningMethod::Web3Signer {
                     signing_url,
                     http_client,
-                    voting_public_key: def.voting_public_key,
+                    voting_public_key: bls_key(&def.voting_public_key)?,
                 }
             }
         };
@@ -375,16 +384,6 @@ impl InitializedValidator {
             prefer_builder_proposals: def.prefer_builder_proposals,
             index: None,
         })
-    }
-
-    /// Returns the voting public key for this validator.
-    pub fn voting_public_key(&self) -> &PublicKey {
-        match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore { voting_keypair, .. } => &voting_keypair.pk,
-            SigningMethod::Web3Signer {
-                voting_public_key, ..
-            } => voting_public_key,
-        }
     }
 }
 
@@ -433,7 +432,10 @@ pub fn load_pkcs12_identity<P: AsRef<Path>>(
         .map_err(Error::InvalidWeb3SignerClientIdentityCertificate)
 }
 
-fn build_web3_signer_url(base_url: &str, voting_public_key: &PublicKey) -> Result<Url, ParseError> {
+fn build_web3_signer_url(
+    base_url: &str,
+    voting_public_key: &ValidatorPubkey,
+) -> Result<Url, ParseError> {
     Url::parse(base_url)?.join(&format!("api/v1/eth2/sign/{}", voting_public_key))
 }
 
@@ -524,7 +526,7 @@ pub struct InitializedValidators {
     /// The directory that the `self.definitions` will be saved into.
     validators_dir: PathBuf,
     /// The canonical set of validators.
-    validators: HashMap<PublicKeyBytes, InitializedValidator>,
+    validators: HashMap<ValidatorPubkey, InitializedValidator>,
     /// The clients used for communications with a remote signer.
     web3_signer_client_map: Option<HashMap<Web3SignerDefinition, Client>>,
     config: Config,
@@ -559,8 +561,9 @@ impl InitializedValidators {
     }
 
     /// Iterate through all voting public keys in `self` that should be used when querying for duties.
+    /// These are BLS keys: no duty signs with an XMSS key yet.
     pub fn iter_voting_pubkeys(&self) -> impl Iterator<Item = &PublicKeyBytes> {
-        self.validators.keys()
+        self.validators.keys().filter_map(ValidatorPubkey::as_bls)
     }
 
     /// Returns the voting `Keypair` for a given voting `PublicKey`, if all are true:
@@ -569,7 +572,7 @@ impl InitializedValidators {
     ///  - The validator is enabled.
     pub fn signing_method(&self, voting_public_key: &PublicKeyBytes) -> Option<Arc<SigningMethod>> {
         self.validators
-            .get(voting_public_key)
+            .get(&(*voting_public_key).into())
             .map(|v| v.signing_method.clone())
     }
 
@@ -695,7 +698,7 @@ impl InitializedValidators {
 
         // 3. Delete from `self.validators`, which holds the signing method.
         //    Delete the keystore files.
-        if let Some(initialized_validator) = self.validators.remove(&pubkey.compress())
+        if let Some(initialized_validator) = self.validators.remove(&pubkey.into())
             && let SigningMethod::LocalKeystore {
                 ref voting_keystore_path,
                 ref voting_keystore_lockfile,
@@ -775,7 +778,9 @@ impl InitializedValidators {
 
     /// Returns the `graffiti` for a given public key specified in the `ValidatorDefinitions`.
     pub fn graffiti(&self, public_key: &PublicKeyBytes) -> Option<Graffiti> {
-        self.validators.get(public_key).and_then(|v| v.graffiti)
+        self.validators
+            .get(&(*public_key).into())
+            .and_then(|v| v.graffiti)
     }
 
     /// Sets the `InitializedValidator` and `ValidatorDefinition` `graffiti` values.
@@ -800,10 +805,7 @@ impl InitializedValidators {
             def.graffiti = Some(graffiti.clone());
         }
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             val.graffiti = Some(graffiti.into());
         }
 
@@ -832,10 +834,7 @@ impl InitializedValidators {
             def.graffiti = None;
         }
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             val.graffiti = None;
         }
 
@@ -849,7 +848,7 @@ impl InitializedValidators {
     /// Returns a `HashMap` of `public_key` -> `graffiti` for all initialized validators.
     pub fn get_all_validators_graffiti(&self) -> HashMap<&PublicKeyBytes, Option<Graffiti>> {
         let mut result = HashMap::new();
-        for public_key in self.validators.keys() {
+        for public_key in self.iter_voting_pubkeys() {
             result.insert(public_key, self.graffiti(public_key));
         }
         result
@@ -859,21 +858,23 @@ impl InitializedValidators {
     /// `ValidatorDefinitions`.
     pub fn suggested_fee_recipient(&self, public_key: &PublicKeyBytes) -> Option<Address> {
         self.validators
-            .get(public_key)
+            .get(&(*public_key).into())
             .and_then(|v| v.suggested_fee_recipient)
     }
 
     /// Returns the `gas_limit` for a given public key specified in the
     /// `ValidatorDefinitions`.
     pub fn gas_limit(&self, public_key: &PublicKeyBytes) -> Option<u64> {
-        self.validators.get(public_key).and_then(|v| v.gas_limit)
+        self.validators
+            .get(&(*public_key).into())
+            .and_then(|v| v.gas_limit)
     }
 
     /// Returns the `builder_proposals` for a given public key specified in the
     /// `ValidatorDefinitions`.
     pub fn builder_proposals(&self, public_key: &PublicKeyBytes) -> Option<bool> {
         self.validators
-            .get(public_key)
+            .get(&(*public_key).into())
             .and_then(|v| v.builder_proposals)
     }
 
@@ -881,7 +882,7 @@ impl InitializedValidators {
     /// `ValidatorDefinitions`.
     pub fn builder_boost_factor(&self, public_key: &PublicKeyBytes) -> Option<u64> {
         self.validators
-            .get(public_key)
+            .get(&(*public_key).into())
             .and_then(|v| v.builder_boost_factor)
     }
 
@@ -889,14 +890,14 @@ impl InitializedValidators {
     /// `ValidatorDefinitions`.
     pub fn prefer_builder_proposals(&self, public_key: &PublicKeyBytes) -> Option<bool> {
         self.validators
-            .get(public_key)
+            .get(&(*public_key).into())
             .and_then(|v| v.prefer_builder_proposals)
     }
 
     /// Returns an `Option` of a reference to an `InitializedValidator` for a given public key specified in the
     /// `ValidatorDefinitions`.
     pub fn validator(&self, public_key: &PublicKeyBytes) -> Option<&InitializedValidator> {
-        self.validators.get(public_key)
+        self.validators.get(&(*public_key).into())
     }
 
     /// Sets the `InitializedValidator` and `ValidatorDefinition` `enabled`, `gas_limit`,
@@ -953,10 +954,7 @@ impl InitializedValidators {
 
         self.update_validators().await?;
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             // Don't overwrite fields if they are not set in this request.
             if let Some(gas_limit) = gas_limit {
                 val.gas_limit = Some(gas_limit);
@@ -1004,10 +1002,7 @@ impl InitializedValidators {
             def.suggested_fee_recipient = Some(fee_recipient);
         }
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             val.suggested_fee_recipient = Some(fee_recipient);
         }
 
@@ -1040,10 +1035,7 @@ impl InitializedValidators {
             def.suggested_fee_recipient = None;
         }
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             val.suggested_fee_recipient = None;
         }
 
@@ -1076,10 +1068,7 @@ impl InitializedValidators {
             def.gas_limit = Some(gas_limit);
         }
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             val.gas_limit = Some(gas_limit);
         }
 
@@ -1112,10 +1101,7 @@ impl InitializedValidators {
             def.gas_limit = None;
         }
 
-        if let Some(val) = self
-            .validators
-            .get_mut(&PublicKeyBytes::from(voting_public_key))
-        {
+        if let Some(val) = self.validators.get_mut(&voting_public_key.into()) {
             val.gas_limit = None;
         }
 
@@ -1146,7 +1132,12 @@ impl InitializedValidators {
     ) -> Result<KeyCache, Error> {
         // Read relevant key stores from the filesystem.
         let mut definitions_map = HashMap::new();
-        for def in self.definitions.as_slice().iter().filter(|def| def.enabled) {
+        for def in self
+            .definitions
+            .as_slice()
+            .iter()
+            .filter(|def| def.enabled && def.voting_public_key.as_bls().is_some())
+        {
             match &def.signing_definition {
                 SigningDefinition::LocalKeystore {
                     voting_keystore_path,
@@ -1200,7 +1191,7 @@ impl InitializedValidators {
                             .into()
                     };
                     passwords.push(pw);
-                    public_keys.push(def.voting_public_key.clone());
+                    public_keys.push(bls_key(&def.voting_public_key)?);
                 }
                 // Remote signer validators don't interact with the key cache.
                 SigningDefinition::Web3Signer { .. } => (),
@@ -1244,10 +1235,7 @@ impl InitializedValidators {
 
         // Check if there is at least one local definition.
         let has_local_definitions = self.definitions.as_slice().iter().any(|def| {
-            matches!(
-                def.signing_definition,
-                SigningDefinition::LocalKeystore { .. }
-            )
+            def.voting_public_key.as_bls().is_some() && def.signing_definition.is_local_keystore()
         });
 
         // Only decrypt cache when there is at least one local definition.
@@ -1263,9 +1251,7 @@ impl InitializedValidators {
         let mut disabled_uuids = HashSet::new();
         for def in self.definitions.as_slice() {
             if def.enabled {
-                let pubkey_bytes = def.voting_public_key.compress();
-
-                if self.validators.contains_key(&pubkey_bytes) {
+                if self.validators.contains_key(&def.voting_public_key) {
                     continue;
                 }
 
@@ -1294,8 +1280,7 @@ impl InitializedValidators {
                                     .filter(|l| l.file_existed())
                                     .map(|l| l.path().to_owned());
 
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(def.voting_public_key, init);
                                 info!(
                                     signing_method = "local_keystore",
                                     voting_pubkey = format!("{:?}", def.voting_public_key),
@@ -1336,8 +1321,7 @@ impl InitializedValidators {
                         .await
                         {
                             Ok(init) => {
-                                self.validators
-                                    .insert(init.voting_public_key().compress(), init);
+                                self.validators.insert(def.voting_public_key, init);
 
                                 info!(
                                     signing_method = "remote_signer",
@@ -1360,7 +1344,7 @@ impl InitializedValidators {
                     }
                 }
             } else {
-                self.validators.remove(&def.voting_public_key.compress());
+                self.validators.remove(&def.voting_public_key);
                 match &def.signing_definition {
                     SigningDefinition::LocalKeystore {
                         voting_keystore_path,
@@ -1415,11 +1399,13 @@ impl InitializedValidators {
     }
 
     pub fn get_index(&self, pubkey: &PublicKeyBytes) -> Option<u64> {
-        self.validators.get(pubkey).and_then(|val| val.index)
+        self.validators
+            .get(&(*pubkey).into())
+            .and_then(|val| val.index)
     }
 
     pub fn set_index(&mut self, pubkey: &PublicKeyBytes, index: u64) {
-        if let Some(val) = self.validators.get_mut(pubkey) {
+        if let Some(val) = self.validators.get_mut(&(*pubkey).into()) {
             val.index = Some(index);
         }
     }
@@ -1430,7 +1416,7 @@ impl InitializedValidators {
     /// This should only be used for testing, it's rather destructive.
     pub fn delete_passwords_from_validator_definitions(
         &mut self,
-    ) -> Result<HashMap<PublicKey, Zeroizing<String>>, Error> {
+    ) -> Result<HashMap<ValidatorPubkey, Zeroizing<String>>, Error> {
         let mut passwords = HashMap::default();
 
         for def in self.definitions.as_mut_slice() {
@@ -1440,7 +1426,7 @@ impl InitializedValidators {
                     ..
                 } => {
                     if let Some(password) = voting_keystore_password.take() {
-                        passwords.insert(def.voting_public_key.clone(), password);
+                        passwords.insert(def.voting_public_key, password);
                     }
                 }
                 // Remote signers don't have passwords.

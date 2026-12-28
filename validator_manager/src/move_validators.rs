@@ -1042,7 +1042,7 @@ mod test {
                     .into_iter()
                     .map(|(pubkey, password)| {
                         (
-                            PublicKeyBytes::from(&pubkey),
+                            *pubkey.as_bls().unwrap(),
                             vec![password.as_str().to_string()],
                         )
                     })

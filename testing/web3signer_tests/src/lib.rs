@@ -434,7 +434,7 @@ mod tests {
             let local_signer_validator_store = {
                 let validator_definition = ValidatorDefinition {
                     enabled: true,
-                    voting_public_key: validator_pubkey.clone(),
+                    voting_public_key: (&validator_pubkey).into(),
                     graffiti: None,
                     suggested_fee_recipient: None,
                     gas_limit: None,
@@ -461,7 +461,7 @@ mod tests {
             let remote_signer_validator_store = {
                 let validator_definition = ValidatorDefinition {
                     enabled: true,
-                    voting_public_key: validator_pubkey.clone(),
+                    voting_public_key: (&validator_pubkey).into(),
                     graffiti: None,
                     suggested_fee_recipient: None,
                     gas_limit: None,

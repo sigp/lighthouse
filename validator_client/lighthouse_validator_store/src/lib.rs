@@ -193,7 +193,10 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         &self,
         validator_def: ValidatorDefinition,
     ) -> Result<ValidatorDefinition, String> {
-        let validator_pubkey = validator_def.voting_public_key.compress();
+        let validator_pubkey = *validator_def
+            .voting_public_key
+            .as_bls()
+            .ok_or("not a BLS validator")?;
 
         self.slashing_protection
             .register_validator(validator_pubkey)
@@ -900,7 +903,7 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
     }
 
     fn num_voting_validators(&self) -> usize {
-        self.validators.read().num_enabled()
+        self.validators.read().iter_voting_pubkeys().count()
     }
 
     fn graffiti(&self, validator_pubkey: &PublicKeyBytes) -> Option<Graffiti> {

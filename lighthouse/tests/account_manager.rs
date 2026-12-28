@@ -498,7 +498,7 @@ fn validator_import_launchpad() {
         builder_proposals: None,
         builder_boost_factor: None,
         prefer_builder_proposals: None,
-        voting_public_key: keystore.public_key().unwrap(),
+        voting_public_key: keystore.public_key().unwrap().into(),
         signing_definition: SigningDefinition::LocalKeystore {
             voting_keystore_path,
             voting_keystore_password_path: None,
@@ -622,7 +622,7 @@ fn validator_import_launchpad_no_password_then_add_password() {
         builder_proposals: None,
         builder_boost_factor: None,
         prefer_builder_proposals: None,
-        voting_public_key: keystore.public_key().unwrap(),
+        voting_public_key: keystore.public_key().unwrap().into(),
         signing_definition: SigningDefinition::LocalKeystore {
             voting_keystore_path,
             voting_keystore_password_path: None,
@@ -652,7 +652,7 @@ fn validator_import_launchpad_no_password_then_add_password() {
         builder_proposals: None,
         builder_boost_factor: None,
         prefer_builder_proposals: None,
-        voting_public_key: keystore.public_key().unwrap(),
+        voting_public_key: keystore.public_key().unwrap().into(),
         signing_definition: SigningDefinition::LocalKeystore {
             voting_keystore_path: dst_keystore_dir.join(KEYSTORE_NAME),
             voting_keystore_password_path: None,
@@ -749,7 +749,7 @@ fn validator_import_launchpad_password_file() {
     let expected_def = ValidatorDefinition {
         enabled: true,
         description: "".into(),
-        voting_public_key: keystore.public_key().unwrap(),
+        voting_public_key: keystore.public_key().unwrap().into(),
         graffiti: None,
         suggested_fee_recipient: None,
         gas_limit: None,

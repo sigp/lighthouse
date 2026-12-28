@@ -342,10 +342,12 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                     .read()
                     .validator_definitions()
                     .iter()
-                    .map(|def| api_types::ValidatorData {
-                        enabled: def.enabled,
-                        description: def.description.clone(),
-                        voting_pubkey: PublicKeyBytes::from(&def.voting_public_key),
+                    .filter_map(|def| {
+                        Some(api_types::ValidatorData {
+                            enabled: def.enabled,
+                            description: def.description.clone(),
+                            voting_pubkey: *def.voting_public_key.as_bls()?,
+                        })
                     })
                     .collect::<Vec<_>>();
 
@@ -372,7 +374,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                         .map(|def| api_types::ValidatorData {
                             enabled: def.enabled,
                             description: def.description.clone(),
-                            voting_pubkey: PublicKeyBytes::from(&def.voting_public_key),
+                            voting_pubkey: PublicKeyBytes::from(&validator_pubkey),
                         })
                         .ok_or_else(|| {
                             warp_utils::reject::custom_not_found(format!(
@@ -677,7 +679,7 @@ pub async fn serve<T: 'static + SlotClock + Clone, E: EthSpec>(
                             .into_iter()
                             .map(|web3signer| ValidatorDefinition {
                                 enabled: web3signer.enable,
-                                voting_public_key: web3signer.voting_public_key,
+                                voting_public_key: web3signer.voting_public_key.into(),
                                 graffiti: web3signer.graffiti,
                                 suggested_fee_recipient: web3signer.suggested_fee_recipient,
                                 gas_limit: web3signer.gas_limit,

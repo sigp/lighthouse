@@ -4,16 +4,15 @@
 //! attempt) to load into the `crate::intialized_validators::InitializedValidators` struct.
 
 use crate::{default_keystore_password_path, read_password_string, write_file_via_temporary};
-use bls::PublicKey;
 use eth2_keystore::Keystore;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, create_dir_all};
 use std::io;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error};
-use types::{Address, graffiti::GraffitiString};
+use types::{Address, ValidatorPubkey, graffiti::GraffitiString};
 use validator_dir::VOTING_KEYSTORE_FILE;
 use zeroize::Zeroizing;
 
@@ -134,6 +133,18 @@ impl SigningDefinition {
     }
 }
 
+/// `PublicKeyBytes` can hold an invalid key, which the definitions file must not have.
+fn valid_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ValidatorPubkey, D::Error> {
+    let pubkey = ValidatorPubkey::deserialize(deserializer)?;
+    match &pubkey {
+        ValidatorPubkey::Bls(bytes) => bytes
+            .decompress()
+            .map(|_| pubkey)
+            .map_err(|e| serde::de::Error::custom(format!("{e:?}"))),
+        ValidatorPubkey::Xmss(_) => Ok(pubkey),
+    }
+}
+
 /// A validator that may be initialized by this validator client.
 ///
 /// Presently there is only a single variant, however we expect more variants to arise (e.g.,
@@ -141,7 +152,8 @@ impl SigningDefinition {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidatorDefinition {
     pub enabled: bool,
-    pub voting_public_key: PublicKey,
+    #[serde(deserialize_with = "valid_pubkey")]
+    pub voting_public_key: ValidatorPubkey,
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graffiti: Option<GraffitiString>,
@@ -197,7 +209,7 @@ impl ValidatorDefinition {
 
         Ok(ValidatorDefinition {
             enabled: true,
-            voting_public_key,
+            voting_public_key: voting_public_key.into(),
             description: keystore.description().unwrap_or("").to_string(),
             graffiti,
             suggested_fee_recipient,
@@ -213,7 +225,10 @@ impl ValidatorDefinition {
         })
     }
 
-    pub fn check_fee_recipient(&self, global_fee_recipient: Option<Address>) -> Option<&PublicKey> {
+    pub fn check_fee_recipient(
+        &self,
+        global_fee_recipient: Option<Address>,
+    ) -> Option<&ValidatorPubkey> {
         // Skip disabled validators. Also skip if validator has its own fee set, or the global flag is set
         if !self.enabled || self.suggested_fee_recipient.is_some() || global_fee_recipient.is_some()
         {
@@ -295,11 +310,8 @@ impl ValidatorDefinitions {
             })
             .collect();
 
-        let known_pubkeys: HashSet<PublicKey> = self
-            .0
-            .iter()
-            .map(|def| def.voting_public_key.clone())
-            .collect();
+        let known_pubkeys: HashSet<ValidatorPubkey> =
+            self.0.iter().map(|def| def.voting_public_key).collect();
 
         let mut new_defs = keystore_paths
             .into_iter()
@@ -335,7 +347,7 @@ impl ValidatorDefinitions {
                 ))
                 .filter(|path| path.exists());
 
-                let voting_public_key = match keystore.public_key() {
+                let voting_public_key = match keystore.public_key().map(ValidatorPubkey::from) {
                     Some(pubkey) => {
                         if known_pubkeys.contains(&pubkey) {
                             return None;
@@ -426,7 +438,7 @@ impl ValidatorDefinitions {
         &self,
         global_fee_recipient: Option<Address>,
     ) -> Result<(), String> {
-        let missing: Vec<&PublicKey> = self
+        let missing: Vec<&ValidatorPubkey> = self
             .0
             .iter()
             .filter_map(|def| def.check_fee_recipient(global_fee_recipient))
@@ -577,6 +589,29 @@ mod tests {
         assert!(!is_voting_keystore("keystore-.json"));
         assert!(!is_voting_keystore("keystore-0a.json"));
         assert!(!is_voting_keystore("keystore-cats.json"));
+    }
+
+    #[test]
+    fn bls_and_xmss_entries_load_and_save_unchanged() {
+        let file = "\
+- enabled: true
+  voting_public_key: 0xaf3c7ddab7e293834710fca2d39d068f884455ede270e0d0293dc818e4f2f0f975355067e8437955cb29aec674e5c9e7
+  suggested_fee_recipient: 0x0101010101010101010101010101010101010101
+  description: ''
+  type: local_keystore
+  voting_keystore_path: a.json
+  voting_keystore_password_path: a.txt
+- enabled: false
+  voting_public_key: 0x339e9836c5d85a099cd0f35afe9e64f0831975cd310a2085e2f7215762566dbb1bd38cd14a458361
+  description: ''
+  type: web3signer
+  url: http://localhost
+";
+        let definitions: ValidatorDefinitions = yaml_serde::from_str(file).unwrap();
+        let is_bls = |def: &ValidatorDefinition| def.voting_public_key.as_bls().is_some();
+        let kinds: Vec<_> = definitions.as_slice().iter().map(is_bls).collect();
+        assert_eq!(kinds, [true, false]);
+        assert_eq!(yaml_serde::to_string(&definitions).unwrap(), file);
     }
 
     #[test]
@@ -744,7 +779,7 @@ mod tests {
     fn fee_recipient_check_enabled_validator_cases() {
         let def = ValidatorDefinition {
             enabled: true,
-            voting_public_key: PublicKey::from_str(
+            voting_public_key: ValidatorPubkey::from_str(
                 "0xaf3c7ddab7e293834710fca2d39d068f884455ede270e0d0293dc818e4f2f0f975355067e8437955cb29aec674e5c9e7"
             ).unwrap(),
             description: String::new(),
@@ -776,7 +811,7 @@ mod tests {
     fn fee_recipient_check_passes_with_validator_specific() {
         let def = ValidatorDefinition {
             enabled: true,
-            voting_public_key: PublicKey::from_str(
+            voting_public_key: ValidatorPubkey::from_str(
                 "0xaf3c7ddab7e293834710fca2d39d068f884455ede270e0d0293dc818e4f2f0f975355067e8437955cb29aec674e5c9e7"
             ).unwrap(),
             description: String::new(),
@@ -802,7 +837,7 @@ mod tests {
     fn fee_recipient_check_skips_disabled_validators() {
         let def = ValidatorDefinition {
             enabled: false,
-            voting_public_key: PublicKey::from_str(
+            voting_public_key: ValidatorPubkey::from_str(
                 "0xaf3c7ddab7e293834710fca2d39d068f884455ede270e0d0293dc818e4f2f0f975355067e8437955cb29aec674e5c9e7"
             ).unwrap(),
             description: String::new(),
@@ -831,7 +866,7 @@ mod tests {
 
         let def1 = ValidatorDefinition {
             enabled: true,
-            voting_public_key: keypair1.pk.clone(),
+            voting_public_key: keypair1.pk.clone().into(),
             description: String::new(),
             graffiti: None,
             suggested_fee_recipient: None,
@@ -848,7 +883,7 @@ mod tests {
 
         let def2 = ValidatorDefinition {
             enabled: true,
-            voting_public_key: keypair2.pk.clone(),
+            voting_public_key: keypair2.pk.clone().into(),
             description: String::new(),
             graffiti: None,
             suggested_fee_recipient: None, // Missing recipient
@@ -884,7 +919,7 @@ mod tests {
         let keypair = Keypair::random();
         let def1 = ValidatorDefinition {
             enabled: true,
-            voting_public_key: keypair.pk.clone(),
+            voting_public_key: keypair.pk.clone().into(),
             description: String::new(),
             graffiti: None,
             suggested_fee_recipient: Some(
@@ -903,7 +938,7 @@ mod tests {
 
         let def2 = ValidatorDefinition {
             enabled: true,
-            voting_public_key: keypair.pk.clone(),
+            voting_public_key: keypair.pk.clone().into(),
             description: String::new(),
             graffiti: None,
             suggested_fee_recipient: Some(
@@ -931,7 +966,7 @@ mod tests {
         let keypair = Keypair::random();
         let def1 = ValidatorDefinition {
             enabled: true,
-            voting_public_key: keypair.pk.clone(),
+            voting_public_key: keypair.pk.clone().into(),
             description: String::new(),
             graffiti: None,
             suggested_fee_recipient: None,
@@ -948,7 +983,7 @@ mod tests {
 
         let def2 = ValidatorDefinition {
             enabled: true,
-            voting_public_key: keypair.pk.clone(),
+            voting_public_key: keypair.pk.clone().into(),
             description: String::new(),
             graffiti: None,
             suggested_fee_recipient: None,

@@ -31,7 +31,7 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
         .iter()
         .filter(|def| def.enabled)
         .filter_map(|def| {
-            let validating_pubkey = def.voting_public_key.compress();
+            let validating_pubkey = *def.voting_public_key.as_bls()?;
 
             match &def.signing_definition {
                 SigningDefinition::LocalKeystore { .. } => None,
@@ -123,7 +123,7 @@ fn import_single_remotekey<T: SlotClock + 'static, E: EthSpec>(
     // The remotekey API provides less confgiuration option than the web3signer API.
     let web3signer_validator = ValidatorDefinition {
         enabled: true,
-        voting_public_key: pubkey,
+        voting_public_key: pubkey.into(),
         graffiti: None,
         suggested_fee_recipient: None,
         gas_limit: None,
