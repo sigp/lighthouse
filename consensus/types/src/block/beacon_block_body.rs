@@ -247,11 +247,14 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
     #[superstruct(
-        only(Gloas, Izar),
+        only(Gloas),
         partial_getter(rename = "parent_execution_requests_gloas")
     )]
     pub parent_execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(only(Heze), partial_getter(rename = "parent_execution_requests_heze"))]
+    #[superstruct(
+        only(Heze, Izar),
+        partial_getter(rename = "parent_execution_requests_heze")
+    )]
     pub parent_execution_requests: ExecutionRequestsHeze<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze, Izar))]
     #[metastruct(exclude_from(fields))]
@@ -328,7 +331,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Gloas(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
             Self::Heze(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
-            Self::Izar(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
+            Self::Izar(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
         }
     }
 

@@ -1378,7 +1378,7 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot) == ForkName::Heze {
+            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot).heze_enabled() {
                 ExecutionRequestsHeze::<E>::default().tree_hash_root()
             } else {
                 ExecutionRequestsGloas::<E>::default().tree_hash_root()
@@ -1455,7 +1455,7 @@ where
             }),
             ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
                 payload,
-                execution_requests: ExecutionRequestsGloas::default(),
+                execution_requests: ExecutionRequestsHeze::default(),
                 builder_index,
                 beacon_block_root,
                 parent_beacon_block_root,

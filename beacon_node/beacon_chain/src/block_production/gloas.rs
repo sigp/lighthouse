@@ -200,14 +200,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Extract the parent's execution requests from the envelope (if building on full).
         // When a Heze block builds on a full parent from before the fork, the parent's Gloas
         // requests are converted to the Heze type with empty PQ registration request lists.
-        // Izar removes the PQ registration requests again.
         let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
-        let has_pq_registrations = fork_name.heze_enabled() && !fork_name.izar_enabled();
         let parent_execution_requests = if should_build_on_full {
             let summary = parent_envelope
                 .as_ref()
                 .ok_or(BlockProductionError::MissingParentExecutionPayload)?;
-            match (summary.execution_requests(), has_pq_registrations) {
+            match (summary.execution_requests(), fork_name.heze_enabled()) {
                 (ExecutionRequestsRef::Gloas(requests), false) => {
                     ExecutionRequests::Gloas(requests.clone())
                 }
@@ -224,7 +222,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     )));
                 }
             }
-        } else if has_pq_registrations {
+        } else if fork_name.heze_enabled() {
             ExecutionRequests::Heze(ExecutionRequestsHeze::default())
         } else {
             ExecutionRequests::Gloas(ExecutionRequestsGloas::default())
@@ -823,7 +821,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     },
                 })
             }
-            (BeaconState::Izar(_), ExecutionRequests::Gloas(parent_execution_requests)) => {
+            (BeaconState::Izar(_), ExecutionRequests::Heze(parent_execution_requests)) => {
                 BeaconBlock::Izar(BeaconBlockIzar {
                     slot,
                     proposer_index,
@@ -947,7 +945,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         parent_beacon_block_root,
                     })
                 }
-                (ForkName::Izar, ExecutionRequests::Gloas(execution_requests)) => {
+                (ForkName::Izar, ExecutionRequests::Heze(execution_requests)) => {
                     ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
                         payload: payload_data.payload,
                         execution_requests,

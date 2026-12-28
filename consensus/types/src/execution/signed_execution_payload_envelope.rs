@@ -402,9 +402,9 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 #[ssz(enum_behaviour = "transparent")]
 pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub payload_header: ExecutionPayloadHeaderGloas<E>,
-    #[superstruct(only(Gloas, Izar), partial_getter(rename = "execution_requests_gloas"))]
+    #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
+    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_heze"))]
     pub execution_requests: ExecutionRequestsHeze<E>,
     #[superstruct(getter(copy))]
     pub builder_index: u64,
@@ -467,7 +467,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
         match self {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
-            Self::Izar(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
         }
     }
 

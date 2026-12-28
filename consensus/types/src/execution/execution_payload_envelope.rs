@@ -42,10 +42,10 @@ use tree_hash_derive::TreeHash;
 pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
     // [Modified in Gloas:EIP7688]
-    #[superstruct(only(Gloas, Izar), partial_getter(rename = "execution_requests_gloas"))]
+    #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsGloas<E>,
     // [Modified in Heze:EIP8483]
-    #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
+    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_heze"))]
     pub execution_requests: ExecutionRequestsHeze<E>,
     #[serde(with = "serde_utils::quoted_u64")]
     #[superstruct(getter(copy))]
@@ -83,7 +83,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
         match self {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
-            Self::Izar(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
         }
     }
 
@@ -171,7 +171,7 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeIzar<E> {
     pub fn empty() -> Self {
         Self {
             payload: ExecutionPayloadGloas::default(),
-            execution_requests: ExecutionRequestsGloas::default(),
+            execution_requests: ExecutionRequestsHeze::default(),
             builder_index: 0,
             beacon_block_root: Hash256::zero(),
             parent_beacon_block_root: Hash256::zero(),
