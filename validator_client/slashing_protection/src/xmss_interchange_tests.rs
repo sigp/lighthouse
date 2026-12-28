@@ -139,14 +139,24 @@ fn import_only_raises_the_counter() {
 }
 
 #[test]
+fn import_of_the_last_leaf_stops_the_key() {
+    let (_dir, db) = new_db();
+    db.register_xmss_key(&key(0), 1).unwrap();
+    db.import_xmss_interchange_info(file(&[&[(u32::MAX, u32::MAX)], &[(0, 5)]]), GVR)
+        .unwrap();
+    let leaf = db.reserve_xmss_leaf(&key(0), FULL_KEY);
+    assert_eq!(leaf, Err(NotSafe::XmssKeyOutOfLeaves(key(0))));
+    assert_eq!(db.reserve_xmss_leaf(&key(1), FULL_KEY), Ok(6));
+}
+
+#[test]
 fn a_refused_file_changes_nothing() {
     let (_dir, db) = new_db();
     let good = file(&[&[(0, 10)], &[(0, 0)]]);
-    let faults: [fn(&mut InterchangeV6); 4] = [
+    let faults: [fn(&mut InterchangeV6); 3] = [
         |file| file.metadata.interchange_format_version = 5,
         |file| file.metadata.genesis_validators_root = Hash256::repeat_byte(1),
         |file| file.data[1].used_leaf_ranges[0].first = 1,
-        |file| file.data[1].used_leaf_ranges[0].last = u32::MAX,
     ];
     for (i, add_fault) in faults.iter().enumerate() {
         let mut bad = good.clone();

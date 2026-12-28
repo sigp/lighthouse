@@ -1123,11 +1123,7 @@ impl SlashingDatabase {
                         return Err(InterchangeError::InvalidLeafRange(pubkey, range.clone()));
                     }
                     // A key that used its last leaf cannot sign any more.
-                    let next_leaf = range
-                        .last
-                        .checked_add(1)
-                        .ok_or(InterchangeError::XmssLeavesExhausted(pubkey))?;
-                    floor = std::cmp::max(floor, u64::from(next_leaf));
+                    floor = std::cmp::max(floor, u64::from(range.last) + 1);
                 }
                 let next_leaf = self.register_xmss_key_in_txn(txn, &pubkey, floor)?;
                 let summary =
@@ -1636,7 +1632,6 @@ pub enum InterchangeError {
     NotSafe(NotSafe),
     AtomicBatchAborted(Vec<InterchangeImportOutcome>),
     InvalidLeafRange(XmssPublicKey, LeafRange),
-    XmssLeavesExhausted(XmssPublicKey),
 }
 
 impl From<NotSafe> for InterchangeError {

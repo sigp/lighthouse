@@ -110,6 +110,8 @@ update the low watermarks for blocks and attestations. It will store only the ma
 for each validator, and the maximum source/target attestation. This is faster than importing
 all data while also being more resilient to repeated imports & stale data.
 
+For a leanXMSS key, Lighthouse only uses the leaves above the highest leaf in the file. A key that used its last leaf cannot sign in Lighthouse.
+
 ## Troubleshooting
 
 ### Misplaced Slashing Database
