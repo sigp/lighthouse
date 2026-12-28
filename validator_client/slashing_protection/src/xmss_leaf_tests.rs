@@ -5,12 +5,17 @@ use crate::test_utils::pubkey;
 use crate::*;
 use proptest::prelude::*;
 use rayon::prelude::*;
+use rusqlite::OptionalExtension;
 use std::collections::HashSet;
-use std::path::Path;
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 use types::{Epoch, Slot};
 use xmss::XmssPublicKey;
-use xmss_leaf_counter::{KeyLeaves, LeafIndex};
+use xmss_leaf_counter::{
+    FloorTooLow, KeyLeaves, KeyState, LeafIndex, ReserveError, disable_key, raise_counter,
+    register_key, reserve_leaf,
+};
 
 const FULL_KEY: KeyLeaves = KeyLeaves(1 << 32);
 
@@ -449,6 +454,329 @@ proptest! {
                     prop_assert!(db.register_xmss_key(&k, floor).is_err());
                     db.register_xmss_key(&k, above_used.max(floor + 1)).unwrap();
                 }
+            }
+        }
+    }
+}
+
+const MACHINES: usize = 3;
+
+/// The key's row on a machine, or `None` if there is no row.
+fn row(db: &SlashingDatabase, key: &XmssPublicKey) -> Option<KeyState> {
+    db.with_transaction(|txn| {
+        txn.query_row(
+            "SELECT counter, enabled FROM xmss_leaf_counters WHERE public_key = ?1",
+            rusqlite::params![key.as_bytes().as_slice()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(NotSafe::from)
+    })
+    .unwrap()
+    .map(|(counter, enabled)| KeyState {
+        counter: u64::try_from(counter).unwrap(),
+        enabled,
+    })
+}
+
+/// Runs `call` on `db` and checks it against `model`, the pure function for the same
+/// operation. `model` gets the row before, and gives the result and the row after. An error
+/// must leave the row as it was.
+fn lockstep<T: Debug + PartialEq>(
+    db: &SlashingDatabase,
+    key: &XmssPublicKey,
+    call: impl FnOnce(&SlashingDatabase) -> Result<T, NotSafe>,
+    model: impl FnOnce(Option<KeyState>) -> Result<(T, KeyState), NotSafe>,
+) -> Result<Result<T, NotSafe>, TestCaseError> {
+    let before = row(db, key);
+    let result = call(db);
+    let after = row(db, key);
+    match model(before) {
+        Ok((value, state)) => {
+            prop_assert_eq!(&result, &Ok(value));
+            prop_assert_eq!(after, Some(state));
+        }
+        Err(e) => {
+            prop_assert_eq!(&result, &Err(e));
+            prop_assert_eq!(after, before);
+        }
+    }
+    Ok(result)
+}
+
+/// [`reserve_leaf`] as `reserve_xmss_leaf` sees it.
+fn sign_model(
+    key: &XmssPublicKey,
+    leaves: KeyLeaves,
+    before: Option<KeyState>,
+) -> Result<(LeafIndex, KeyState), NotSafe> {
+    let state = before.ok_or(NotSafe::UnregisteredXmssKey(*key))?;
+    let reservation = reserve_leaf(state, leaves).map_err(|e| match e {
+        ReserveError::Disabled => NotSafe::DisabledXmssKey(*key),
+        ReserveError::OutOfLeaves => NotSafe::XmssKeyOutOfLeaves(*key),
+    })?;
+    Ok((
+        reservation.leaf(),
+        KeyState {
+            counter: reservation.counter(),
+            enabled: state.enabled,
+        },
+    ))
+}
+
+/// [`register_key`] as `register_xmss_key` sees it.
+fn register_model(
+    key: &XmssPublicKey,
+    floor: u64,
+    before: Option<KeyState>,
+) -> Result<(u64, KeyState), NotSafe> {
+    let state = register_key(before, floor).map_err(|FloorTooLow { counter }| {
+        NotSafe::XmssFloorTooLow {
+            key: *key,
+            floor,
+            counter,
+        }
+    })?;
+    Ok((state.counter, state))
+}
+
+/// [`disable_key`] as `disable_xmss_key` sees it.
+fn disable_model(
+    key: &XmssPublicKey,
+    before: Option<KeyState>,
+) -> Result<(u64, KeyState), NotSafe> {
+    let state = disable_key(before.ok_or(NotSafe::UnregisteredXmssKey(*key))?);
+    Ok((state.counter, state))
+}
+
+/// [`raise_counter`] as `raise_xmss_leaf_counter` sees it.
+fn raise_model(
+    key: &XmssPublicKey,
+    floor: u64,
+    before: Option<KeyState>,
+) -> Result<(u64, KeyState), NotSafe> {
+    let state = raise_counter(before.ok_or(NotSafe::UnregisteredXmssKey(*key))?, floor);
+    Ok((state.counter, state))
+}
+
+#[derive(Clone, Debug)]
+enum MachineStep {
+    Sign(usize),
+    /// Moves the key from the enabled machine to another one. Skipped if no machine has it
+    /// enabled, and never targets the machine it leaves.
+    Move(usize),
+    /// Imports a stale floor, at or below the counter, on a machine with the key disabled.
+    StaleImport(usize, u64),
+    Reopen(usize),
+    /// Raises the counter to a floor near it, from 3 below to 4 above.
+    Raise(usize, u64),
+    /// Closes the DB, copies its file and reopens it.
+    Backup(usize),
+    /// Skipped if the backup has the key enabled while another machine has it enabled.
+    Restore(usize, usize),
+    /// Replaces the DB with a new empty one.
+    Delete(usize),
+    /// Registers the key with a floor past every used leaf. Skipped if a machine has it enabled.
+    Import(usize, u64),
+}
+
+fn machine_step() -> impl Strategy<Value = MachineStep> {
+    prop_oneof![
+        10 => (0..MACHINES).prop_map(MachineStep::Sign),
+        3 => (1..MACHINES).prop_map(MachineStep::Move),
+        2 => (0..MACHINES, any::<u64>()).prop_map(|(i, back)| MachineStep::StaleImport(i, back)),
+        2 => (0..MACHINES).prop_map(MachineStep::Reopen),
+        2 => (0..MACHINES, 0..8u64).prop_map(|(i, offset)| MachineStep::Raise(i, offset)),
+        1 => (0..MACHINES).prop_map(MachineStep::Backup),
+        2 => (0..MACHINES, any::<usize>()).prop_map(|(i, b)| MachineStep::Restore(i, b)),
+        1 => (0..MACHINES).prop_map(MachineStep::Delete),
+        2 => (0..MACHINES, 0..10u64).prop_map(|(i, extra)| MachineStep::Import(i, extra)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Random steps across several real DBs that share one key never sign a leaf twice, and
+    /// never leave the key enabled on two machines. Each DB call matches the pure function for
+    /// it in `xmss_leaf_counter`, in its result and in the row it writes.
+    #[test]
+    fn no_leaf_twice_across_machines(
+        len in 0..60u64,
+        steps in prop::collection::vec(machine_step(), 0..300),
+    ) {
+        let dir = tempdir().unwrap();
+        let paths = (0..MACHINES)
+            .map(|i| dir.path().join(format!("machine-{i}.sqlite")))
+            .collect::<Vec<_>>();
+        let mut dbs = paths
+            .iter()
+            .map(|path| Some(SlashingDatabase::create(path).unwrap()))
+            .collect::<Vec<_>>();
+        let k = key(0);
+        let key_leaves = KeyLeaves(1 + len);
+        lockstep(
+            dbs[0].as_ref().unwrap(),
+            &k,
+            |db| db.register_xmss_key(&k, 1),
+            |before| register_model(&k, 1, before),
+        )?
+        .unwrap();
+        let mut enabled_on = Some(0);
+        let mut used = HashSet::from([0u64]);
+        let mut backups: Vec<Vec<(PathBuf, Option<KeyState>)>> = vec![vec![]; MACHINES];
+
+        for step in steps {
+            let above_used = used.iter().max().map_or(0, |leaf| leaf + 1);
+            match step {
+                MachineStep::Sign(i) => {
+                    let db = dbs[i].as_ref().unwrap();
+                    let result = lockstep(
+                        db,
+                        &k,
+                        |db| db.reserve_xmss_leaf(&k, key_leaves),
+                        |before| sign_model(&k, key_leaves, before),
+                    )?;
+                    if let Ok(leaf) = result {
+                        let leaf = u64::from(leaf);
+                        prop_assert_eq!(enabled_on, Some(i));
+                        prop_assert!(used.insert(leaf), "leaf {leaf} signed twice");
+                    }
+                }
+                MachineStep::Move(offset) => {
+                    let Some(source) = enabled_on else {
+                        continue;
+                    };
+                    let target = (source + offset) % MACHINES;
+                    let source_db = dbs[source].as_ref().unwrap();
+                    let floor = lockstep(
+                        source_db,
+                        &k,
+                        |db| db.disable_xmss_key(&k),
+                        |before| disable_model(&k, before),
+                    )?
+                    .unwrap();
+                    let back = lockstep(
+                        source_db,
+                        &k,
+                        |db| db.register_xmss_key(&k, floor),
+                        |before| register_model(&k, floor, before),
+                    )?;
+                    prop_assert!(back.is_err());
+                    let registered = lockstep(
+                        dbs[target].as_ref().unwrap(),
+                        &k,
+                        |db| db.register_xmss_key(&k, floor),
+                        |before| register_model(&k, floor, before),
+                    )?;
+                    enabled_on = registered.is_ok().then_some(target);
+                }
+                MachineStep::StaleImport(i, back) => {
+                    let db = dbs[i].as_ref().unwrap();
+                    let Some(KeyState { counter, enabled: false }) = row(db, &k) else {
+                        continue;
+                    };
+                    let floor = counter.saturating_sub(back % (counter + 1));
+                    let result = lockstep(
+                        db,
+                        &k,
+                        |db| db.register_xmss_key(&k, floor),
+                        |before| register_model(&k, floor, before),
+                    )?;
+                    prop_assert!(result.is_err());
+                }
+                MachineStep::Reopen(i) => {
+                    drop(dbs[i].take());
+                    dbs[i] = Some(SlashingDatabase::open(&paths[i]).unwrap());
+                }
+                MachineStep::Raise(i, offset) => {
+                    let db = dbs[i].as_ref().unwrap();
+                    let base = row(db, &k).map_or(above_used, |state| state.counter);
+                    let floor = base.saturating_sub(3) + offset;
+                    let _ = lockstep(
+                        db,
+                        &k,
+                        |db| db.raise_xmss_leaf_counter(&k, floor),
+                        |before| raise_model(&k, floor, before),
+                    )?;
+                }
+                MachineStep::Backup(i) => {
+                    let snapshot = row(dbs[i].as_ref().unwrap(), &k);
+                    let backup = dir
+                        .path()
+                        .join(format!("backup-{i}-{}.sqlite", backups[i].len()));
+                    drop(dbs[i].take());
+                    std::fs::copy(&paths[i], &backup).unwrap();
+                    dbs[i] = Some(SlashingDatabase::open(&paths[i]).unwrap());
+                    backups[i].push((backup, snapshot));
+                }
+                MachineStep::Restore(i, b) => {
+                    if backups[i].is_empty() {
+                        continue;
+                    }
+                    let (backup, snapshot) = &backups[i][b % backups[i].len()];
+                    let snapshot_enabled = snapshot.is_some_and(|state| state.enabled);
+                    if snapshot_enabled && enabled_on.is_some_and(|j| j != i) {
+                        continue;
+                    }
+                    drop(dbs[i].take());
+                    std::fs::copy(backup, &paths[i]).unwrap();
+                    let db = SlashingDatabase::open(&paths[i]).unwrap();
+                    prop_assert_eq!(row(&db, &k), *snapshot);
+                    let result = lockstep(
+                        &db,
+                        &k,
+                        |db| db.raise_xmss_leaf_counter(&k, above_used),
+                        |before| raise_model(&k, above_used, before),
+                    )?;
+                    if snapshot.is_none() {
+                        prop_assert_eq!(result, Err(NotSafe::UnregisteredXmssKey(k)));
+                    }
+                    dbs[i] = Some(db);
+                    if snapshot_enabled {
+                        enabled_on = Some(i);
+                    } else if enabled_on == Some(i) {
+                        enabled_on = None;
+                    }
+                }
+                MachineStep::Delete(i) => {
+                    drop(dbs[i].take());
+                    std::fs::remove_file(&paths[i]).unwrap();
+                    let db = SlashingDatabase::create(&paths[i]).unwrap();
+                    prop_assert_eq!(row(&db, &k), None);
+                    dbs[i] = Some(db);
+                    if enabled_on == Some(i) {
+                        enabled_on = None;
+                    }
+                }
+                MachineStep::Import(i, extra) => {
+                    if enabled_on.is_some() {
+                        continue;
+                    }
+                    let db = dbs[i].as_ref().unwrap();
+                    let disabled_floor = row(db, &k).map_or(0, |state| state.counter + 1);
+                    let floor = above_used.max(disabled_floor) + extra;
+                    let result = lockstep(
+                        db,
+                        &k,
+                        |db| db.register_xmss_key(&k, floor),
+                        |before| register_model(&k, floor, before),
+                    )?;
+                    prop_assert!(result.is_ok());
+                    enabled_on = Some(i);
+                }
+            }
+
+            let rows = dbs
+                .iter()
+                .map(|db| row(db.as_ref().unwrap(), &k))
+                .collect::<Vec<_>>();
+            let enabled = (0..MACHINES)
+                .filter(|&i| rows[i].is_some_and(|state| state.enabled))
+                .collect::<Vec<_>>();
+            prop_assert_eq!(enabled, enabled_on.into_iter().collect::<Vec<_>>());
+            if let Some(Some(state)) = enabled_on.map(|i| rows[i]) {
+                prop_assert!(used.iter().all(|&leaf| leaf < state.counter));
             }
         }
     }
