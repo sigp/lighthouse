@@ -737,8 +737,13 @@ pub fn post_validator_register_validator<T: BeaconChainTypes>(
                                             .beacon_state
                                             .get_validator(validator_index)
                                             .ok()?;
+                                        let balance = head_snapshot
+                                            .beacon_state
+                                            .get_balance(validator_index)
+                                            .ok()?;
                                         let validator_status = ValidatorStatus::from_validator(
                                             validator,
+                                            balance,
                                             current_epoch,
                                             spec.far_future_epoch,
                                         )

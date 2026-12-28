@@ -48,6 +48,7 @@ pub fn get_beacon_state_validators<T: BeaconChainTypes>(
                         .filter_map(|(index, (validator, balance))| {
                             let status = api_types::ValidatorStatus::from_validator(
                                 validator,
+                                *balance,
                                 epoch,
                                 far_future_epoch,
                             );

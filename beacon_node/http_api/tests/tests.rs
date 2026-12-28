@@ -1389,8 +1389,10 @@ impl ApiTester {
                                 continue;
                             }
                             let validator = state.validators().get(i as usize).unwrap().clone();
+                            let balance = *state.balances().get(i as usize).unwrap();
                             let status = ValidatorStatus::from_validator(
                                 &validator,
+                                balance,
                                 epoch,
                                 far_future_epoch,
                             );
@@ -1400,7 +1402,7 @@ impl ApiTester {
                             {
                                 validators.push(ValidatorData {
                                     index: i,
-                                    balance: *state.balances().get(i as usize).unwrap(),
+                                    balance,
                                     status,
                                     validator,
                                 });
@@ -1683,11 +1685,13 @@ impl ApiTester {
                         let epoch = state.current_epoch();
                         let far_future_epoch = self.chain.spec.far_future_epoch;
 
+                        let balance = *state.balances().get(i).unwrap();
                         ValidatorData {
                             index: i as u64,
-                            balance: *state.balances().get(i).unwrap(),
+                            balance,
                             status: ValidatorStatus::from_validator(
                                 &validator,
+                                balance,
                                 epoch,
                                 far_future_epoch,
                             ),
@@ -12680,4 +12684,122 @@ async fn post_beacon_execution_payload_bids() {
         .await
         .test_post_beacon_execution_payload_bids_ssz()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beacon_states_validators_withdrawal_status_uses_balance() {
+    let tester = ApiTester::new_with_hard_forks().await;
+    let mut state = tester.chain.head_snapshot().beacon_state.clone();
+    let epoch = state.current_epoch();
+
+    // Validator 0: fully withdrawn this epoch (balance == 0, effective_balance still non-zero).
+    {
+        let v0 = state.get_validator_mut(0).unwrap();
+        v0.exit_epoch = epoch;
+        v0.withdrawable_epoch = epoch;
+        v0.effective_balance = 32_000_000_000;
+        *state.get_balance_mut(0).unwrap() = 0;
+    }
+
+    // Validator 1: exited and credited 0.5 ETH (balance > 0, effective_balance == 0).
+    {
+        let v1 = state.get_validator_mut(1).unwrap();
+        v1.exit_epoch = epoch;
+        v1.withdrawable_epoch = epoch;
+        v1.effective_balance = 0;
+        *state.get_balance_mut(1).unwrap() = 500_000_000;
+    }
+
+    let state_root = state.update_tree_hash_cache().unwrap();
+    tester.chain.store.put_state(&state_root, &state).unwrap();
+    let state_id = CoreStateId::Root(state_root);
+
+    // Single-validator endpoint reflects balance-based withdrawal status.
+    let v0_res = tester
+        .client
+        .get_beacon_states_validator_id(state_id, &ValidatorId::Index(0))
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(v0_res.balance, 0);
+    assert_eq!(v0_res.status, ValidatorStatus::WithdrawalDone);
+
+    let v1_res = tester
+        .client
+        .get_beacon_states_validator_id(state_id, &ValidatorId::Index(1))
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(v1_res.balance, 500_000_000);
+    assert_eq!(v1_res.status, ValidatorStatus::WithdrawalPossible);
+
+    // GET and POST validators status filters match balance-based withdrawal status.
+    for statuses in [
+        vec![ValidatorStatus::WithdrawalDone],
+        vec![ValidatorStatus::WithdrawalPossible],
+    ] {
+        let expected_index = if statuses[0] == ValidatorStatus::WithdrawalDone {
+            0
+        } else {
+            1
+        };
+
+        let get_res = tester
+            .client
+            .get_beacon_states_validators(state_id, None, Some(statuses.as_slice()))
+            .await
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(get_res.len(), 1);
+        assert_eq!(get_res[0].index, expected_index);
+        assert_eq!(get_res[0].status, statuses[0]);
+
+        let post_res = tester
+            .client
+            .post_beacon_states_validators(state_id, None, Some(statuses.clone()))
+            .await
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(post_res.len(), 1);
+        assert_eq!(post_res[0].index, expected_index);
+        assert_eq!(post_res[0].status, statuses[0]);
+    }
+
+    // Superstatus `withdrawal` includes both `withdrawal_done` and `withdrawal_possible`.
+    let withdrawal_superstatus = vec![ValidatorStatus::Withdrawal];
+    let get_withdrawal = tester
+        .client
+        .get_beacon_states_validators(state_id, None, Some(withdrawal_superstatus.as_slice()))
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(get_withdrawal.len(), 2);
+    assert_eq!(get_withdrawal[0].index, 0);
+    assert_eq!(get_withdrawal[0].status, ValidatorStatus::WithdrawalDone);
+    assert_eq!(get_withdrawal[1].index, 1);
+    assert_eq!(
+        get_withdrawal[1].status,
+        ValidatorStatus::WithdrawalPossible
+    );
+
+    let post_withdrawal = tester
+        .client
+        .post_beacon_states_validators(state_id, None, Some(withdrawal_superstatus))
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(post_withdrawal.len(), 2);
+    assert_eq!(post_withdrawal[0].index, 0);
+    assert_eq!(post_withdrawal[0].status, ValidatorStatus::WithdrawalDone);
+    assert_eq!(post_withdrawal[1].index, 1);
+    assert_eq!(
+        post_withdrawal[1].status,
+        ValidatorStatus::WithdrawalPossible
+    );
 }

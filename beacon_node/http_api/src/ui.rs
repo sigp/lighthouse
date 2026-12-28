@@ -5,6 +5,7 @@ use eth2::types::{Epoch, ValidatorStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use types::{BeaconState, EthSpec};
 use warp_utils::reject::unhandled_error;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,57 +21,44 @@ pub struct ValidatorCountResponse {
     pub exited_slashed: u64,
 }
 
+fn validator_count_from_state<E: EthSpec>(
+    state: &BeaconState<E>,
+    far_future_epoch: Epoch,
+) -> ValidatorCountResponse {
+    let mut response = ValidatorCountResponse::default();
+    let epoch = state.current_epoch();
+    for (validator, &balance) in state.validators().iter().zip(state.balances().iter()) {
+        let status = ValidatorStatus::from_validator(validator, balance, epoch, far_future_epoch);
+
+        match status {
+            ValidatorStatus::ActiveOngoing => response.active_ongoing += 1,
+            ValidatorStatus::ActiveExiting => response.active_exiting += 1,
+            ValidatorStatus::ActiveSlashed => response.active_slashed += 1,
+            ValidatorStatus::PendingInitialized => response.pending_initialized += 1,
+            ValidatorStatus::PendingQueued => response.pending_queued += 1,
+            ValidatorStatus::WithdrawalPossible => response.withdrawal_possible += 1,
+            ValidatorStatus::WithdrawalDone => response.withdrawal_done += 1,
+            ValidatorStatus::ExitedUnslashed => response.exited_unslashed += 1,
+            ValidatorStatus::ExitedSlashed => response.exited_slashed += 1,
+            // Since we are not invoking `superset`, all other variants will be 0.
+            _ => (),
+        }
+    }
+    response
+}
+
 pub fn get_validator_count<T: BeaconChainTypes>(
     chain: Arc<BeaconChain<T>>,
 ) -> Result<ValidatorCountResponse, warp::Rejection> {
     let spec = &chain.spec;
-    let mut active_ongoing = 0;
-    let mut active_exiting = 0;
-    let mut active_slashed = 0;
-    let mut pending_initialized = 0;
-    let mut pending_queued = 0;
-    let mut withdrawal_possible = 0;
-    let mut withdrawal_done = 0;
-    let mut exited_unslashed = 0;
-    let mut exited_slashed = 0;
-
     chain
         .with_head(|head| {
-            let state = &head.beacon_state;
-            let epoch = state.current_epoch();
-            for validator in state.validators() {
-                let status =
-                    ValidatorStatus::from_validator(validator, epoch, spec.far_future_epoch);
-
-                match status {
-                    ValidatorStatus::ActiveOngoing => active_ongoing += 1,
-                    ValidatorStatus::ActiveExiting => active_exiting += 1,
-                    ValidatorStatus::ActiveSlashed => active_slashed += 1,
-                    ValidatorStatus::PendingInitialized => pending_initialized += 1,
-                    ValidatorStatus::PendingQueued => pending_queued += 1,
-                    ValidatorStatus::WithdrawalPossible => withdrawal_possible += 1,
-                    ValidatorStatus::WithdrawalDone => withdrawal_done += 1,
-                    ValidatorStatus::ExitedUnslashed => exited_unslashed += 1,
-                    ValidatorStatus::ExitedSlashed => exited_slashed += 1,
-                    // Since we are not invoking `superset`, all other variants will be 0.
-                    _ => (),
-                }
-            }
-            Ok::<(), BeaconChainError>(())
+            Ok::<ValidatorCountResponse, BeaconChainError>(validator_count_from_state(
+                &head.beacon_state,
+                spec.far_future_epoch,
+            ))
         })
-        .map_err(unhandled_error)?;
-
-    Ok(ValidatorCountResponse {
-        active_ongoing,
-        active_exiting,
-        active_slashed,
-        pending_initialized,
-        pending_queued,
-        withdrawal_possible,
-        withdrawal_done,
-        exited_unslashed,
-        exited_slashed,
-    })
+        .map_err(unhandled_error)
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -250,4 +238,72 @@ pub fn post_validator_monitor_metrics<T: BeaconChainTypes>(
     }
 
     Ok(ValidatorMetricsResponse { validators })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bls::PublicKeyBytes;
+    use types::{Eth1Data, Hash256, MinimalEthSpec, Validator};
+
+    #[test]
+    fn validator_count_withdrawal_status_uses_balance() {
+        let spec = MinimalEthSpec::default_spec();
+        let mut state = BeaconState::<MinimalEthSpec>::new(0, Eth1Data::default(), &spec);
+        let epoch = state.current_epoch();
+
+        // Fully withdrawn validator (balance == 0, effective_balance still 32 ETH).
+        state
+            .validators_mut()
+            .push(Validator {
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::repeat_byte(0x01),
+                effective_balance: 32_000_000_000,
+                slashed: false,
+                activation_eligibility_epoch: Epoch::new(0),
+                activation_epoch: Epoch::new(0),
+                exit_epoch: epoch,
+                withdrawable_epoch: epoch,
+            })
+            .unwrap();
+        state.balances_mut().push(0).unwrap();
+
+        // Withdrawable validator with small balance credit (balance > 0, effective_balance == 0).
+        state
+            .validators_mut()
+            .push(Validator {
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::repeat_byte(0x01),
+                effective_balance: 0,
+                slashed: false,
+                activation_eligibility_epoch: Epoch::new(0),
+                activation_epoch: Epoch::new(0),
+                exit_epoch: epoch,
+                withdrawable_epoch: epoch,
+            })
+            .unwrap();
+        state.balances_mut().push(500_000_000).unwrap();
+
+        // Active validator for baseline sanity.
+        state
+            .validators_mut()
+            .push(Validator {
+                pubkey: PublicKeyBytes::empty(),
+                withdrawal_credentials: Hash256::repeat_byte(0x01),
+                effective_balance: 32_000_000_000,
+                slashed: false,
+                activation_eligibility_epoch: Epoch::new(0),
+                activation_epoch: Epoch::new(0),
+                exit_epoch: spec.far_future_epoch,
+                withdrawable_epoch: spec.far_future_epoch,
+            })
+            .unwrap();
+        state.balances_mut().push(32_000_000_000).unwrap();
+
+        let counts = validator_count_from_state(&state, spec.far_future_epoch);
+        assert_eq!(counts.withdrawal_done, 1);
+        assert_eq!(counts.withdrawal_possible, 1);
+        assert_eq!(counts.active_ongoing, 1);
+        assert_eq!(counts.exited_unslashed, 0);
+    }
 }
