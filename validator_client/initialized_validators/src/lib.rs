@@ -16,13 +16,13 @@ use account_utils::{
     },
 };
 use bls::{Keypair, PublicKey, PublicKeyBytes};
-use eth2_keystore::Keystore;
+use eth2_keystore::{Keystore, PqKeystore};
 use lockfile::{Lockfile, LockfileError};
 use metrics::set_gauge;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use reqwest::{Certificate, Client, Error as ReqwestError, Identity};
 use serde::{Deserialize, Serialize};
-use signing_method::SigningMethod;
+use signing_method::{SigningMethod, XmssSigningMethod};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -34,6 +34,7 @@ use types::graffiti::GraffitiString;
 use types::{Address, Graffiti, ValidatorPubkey};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
+use xmss::{XmssPublicKey, XmssSecretKey};
 use zeroize::Zeroizing;
 
 use key_cache::KeyCache;
@@ -139,6 +140,20 @@ pub enum Error {
     UnableToDeletePasswordFile(PathBuf, io::Error),
     /// BLS signing needs a valid BLS key, and never takes an XMSS key.
     NotABlsKey(ValidatorPubkey),
+    UnableToReadXmssKeystorePassword(validator_definitions::Error),
+    UnableToReadTreeCache(PathBuf, io::Error),
+    UnsupportedTreeCacheVersion {
+        path: PathBuf,
+        version: u8,
+        supported: u8,
+    },
+    UnsupportedTreeCacheLevel {
+        path: PathBuf,
+        level: u8,
+        supported: u8,
+    },
+    /// The tree cache has a wrong length, or is not the one of the key in the keystore.
+    InvalidTreeCache(PathBuf),
 }
 
 impl From<LockfileError> for Error {
@@ -147,9 +162,27 @@ impl From<LockfileError> for Error {
     }
 }
 
+/// The signing method of a validator, by the kind of its key.
+enum KeySigningMethod {
+    Bls(Arc<SigningMethod>),
+    Xmss(Arc<XmssSigningMethod>),
+}
+
+impl From<SigningMethod> for KeySigningMethod {
+    fn from(method: SigningMethod) -> Self {
+        Self::Bls(Arc::new(method))
+    }
+}
+
+impl From<XmssSigningMethod> for KeySigningMethod {
+    fn from(method: XmssSigningMethod) -> Self {
+        Self::Xmss(Arc::new(method))
+    }
+}
+
 /// A validator that is ready to sign messages.
 pub struct InitializedValidator {
-    signing_method: Arc<SigningMethod>,
+    signing_method: KeySigningMethod,
     graffiti: Option<Graffiti>,
     suggested_fee_recipient: Option<Address>,
     gas_limit: Option<u64>,
@@ -163,17 +196,21 @@ pub struct InitializedValidator {
 impl InitializedValidator {
     /// Return a reference to this validator's lockfile if it has one.
     pub fn keystore_lockfile(&self) -> Option<MappedMutexGuard<'_, Lockfile>> {
-        match self.signing_method.as_ref() {
-            SigningMethod::LocalKeystore {
-                voting_keystore_lockfile,
-                ..
-            } => MutexGuard::try_map(voting_keystore_lockfile.lock(), |option_lockfile| {
-                option_lockfile.as_mut()
-            })
-            .ok(),
-            // Web3Signer validators do not have any lockfiles.
-            SigningMethod::Web3Signer { .. } => None,
-        }
+        let lockfile = match &self.signing_method {
+            KeySigningMethod::Bls(method) => match method.as_ref() {
+                SigningMethod::LocalKeystore {
+                    voting_keystore_lockfile,
+                    ..
+                } => voting_keystore_lockfile,
+                // Web3Signer validators do not have any lockfiles.
+                SigningMethod::Web3Signer { .. } => return None,
+            },
+            KeySigningMethod::Xmss(method) => match method.as_ref() {
+                XmssSigningMethod::LocalKeystore { lockfile, .. } => lockfile,
+                XmssSigningMethod::Web3Signer { .. } => return None,
+            },
+        };
+        MutexGuard::try_map(lockfile.lock(), |option_lockfile| option_lockfile.as_mut()).ok()
     }
 
     pub fn get_suggested_fee_recipient(&self) -> Option<Address> {
@@ -217,6 +254,59 @@ fn bls_key(pubkey: &ValidatorPubkey) -> Result<PublicKey, Error> {
         .ok_or(Error::NotABlsKey(*pubkey))
 }
 
+/// Opens an ERC-8519 keystore, with the tree cache next to it. Blocking.
+fn open_xmss_key(
+    public_key: XmssPublicKey,
+    keystore_path: &Path,
+    definition: &SigningDefinition,
+) -> Result<(XmssSecretKey, Lockfile), Error> {
+    let lockfile_path = get_lockfile_path(keystore_path)
+        .ok_or_else(|| Error::BadVotingKeystorePath(keystore_path.into()))?;
+    let lockfile = Lockfile::new(lockfile_path)?;
+    let keystore =
+        PqKeystore::from_json_file(keystore_path).map_err(Error::UnableToParseVotingKeystore)?;
+    if keystore.pubkey() != public_key.as_bytes() {
+        return Err(Error::VotingPublicKeyMismatch {
+            definition: Box::new(ValidatorPubkey::Xmss(public_key)),
+            keystore: Box::new(ValidatorPubkey::Xmss((*keystore.pubkey()).into())),
+        });
+    }
+    let password = definition
+        .voting_keystore_password()
+        .map_err(Error::UnableToReadXmssKeystorePassword)?
+        .unwrap_or_default();
+    let seed = keystore
+        .decrypt(password.as_bytes())
+        .map_err(Error::UnableToDecryptKeystore)?
+        .xmss_seed();
+
+    let path = keystore_path.with_extension("treecache");
+    let tree_cache = fs::read(&path).map_err(|e| Error::UnableToReadTreeCache(path.clone(), e))?;
+    let &[version, level, ref nodes @ ..] = tree_cache.as_slice() else {
+        return Err(Error::InvalidTreeCache(path));
+    };
+    if version != 1 {
+        return Err(Error::UnsupportedTreeCacheVersion {
+            path,
+            version,
+            supported: 1,
+        });
+    }
+    if level != 10 {
+        return Err(Error::UnsupportedTreeCacheLevel {
+            path,
+            level,
+            supported: 10,
+        });
+    }
+    // `from_cache_bytes` wants the first and last leaf before the nodes. With all 2^32 leaves, it
+    // refuses any other number of nodes than 2^22.
+    let cache = [&[0; 4], &[0xff; 4], nodes].concat();
+    let key = XmssSecretKey::from_cache_bytes(&seed, public_key, &cache)
+        .ok_or(Error::InvalidTreeCache(path))?;
+    Ok((key, lockfile))
+}
+
 fn get_lockfile_path(file_path: &Path) -> Option<PathBuf> {
     file_path
         .file_name()
@@ -244,7 +334,27 @@ impl InitializedValidator {
             return Err(Error::UnableToInitializeDisabledValidator);
         }
 
-        let signing_method = match def.signing_definition {
+        let signing_method: KeySigningMethod = match def.signing_definition {
+            // Load the XMSS key of an ERC-8519 keystore. This hashes the whole tree cache, so it
+            // also stays off the core executor.
+            SigningDefinition::LocalKeystore {
+                ref voting_keystore_path,
+                ..
+            } if let ValidatorPubkey::Xmss(public_key) = def.voting_public_key => {
+                let path = voting_keystore_path.clone();
+                let definition = def.signing_definition.clone();
+                let (key, lockfile) = tokio::task::spawn_blocking(move || {
+                    open_xmss_key(public_key, &path, &definition)
+                })
+                .await
+                .map_err(Error::TokioJoin)??;
+
+                XmssSigningMethod::LocalKeystore {
+                    key: Arc::new(key),
+                    lockfile: Mutex::new(Some(lockfile)),
+                }
+                .into()
+            }
             // Load the keystore, password, decrypt the keypair and create a lockfile for a
             // EIP-2335 keystore on the local filesystem.
             SigningDefinition::LocalKeystore {
@@ -322,6 +432,7 @@ impl InitializedValidator {
                     voting_keystore: voting_keystore.clone(),
                     voting_keypair: Arc::new(voting_keypair),
                 }
+                .into()
             }
             SigningDefinition::Web3Signer(web3_signer) => {
                 let signing_url = build_web3_signer_url(&web3_signer.url, &def.voting_public_key)
@@ -366,16 +477,25 @@ impl InitializedValidator {
                     client
                 };
 
-                SigningMethod::Web3Signer {
-                    signing_url,
-                    http_client,
-                    voting_public_key: bls_key(&def.voting_public_key)?,
+                match def.voting_public_key {
+                    ValidatorPubkey::Bls(_) => SigningMethod::Web3Signer {
+                        signing_url,
+                        http_client,
+                        voting_public_key: bls_key(&def.voting_public_key)?,
+                    }
+                    .into(),
+                    ValidatorPubkey::Xmss(voting_public_key) => XmssSigningMethod::Web3Signer {
+                        signing_url,
+                        http_client,
+                        voting_public_key,
+                    }
+                    .into(),
                 }
             }
         };
 
         Ok(Self {
-            signing_method: Arc::new(signing_method),
+            signing_method,
             graffiti: def.graffiti.map(Into::into),
             suggested_fee_recipient: def.suggested_fee_recipient,
             gas_limit: def.gas_limit,
@@ -573,7 +693,36 @@ impl InitializedValidators {
     pub fn signing_method(&self, voting_public_key: &PublicKeyBytes) -> Option<Arc<SigningMethod>> {
         self.validators
             .get(&(*voting_public_key).into())
-            .map(|v| v.signing_method.clone())
+            .and_then(|v| match &v.signing_method {
+                KeySigningMethod::Bls(method) => Some(method.clone()),
+                KeySigningMethod::Xmss(_) => None,
+            })
+    }
+
+    /// As `signing_method`, for an XMSS key.
+    pub fn xmss_signing_method(&self, key: &XmssPublicKey) -> Option<Arc<XmssSigningMethod>> {
+        match &self
+            .validators
+            .get(&ValidatorPubkey::Xmss(*key))?
+            .signing_method
+        {
+            KeySigningMethod::Bls(_) => None,
+            KeySigningMethod::Xmss(method) => Some(method.clone()),
+        }
+    }
+
+    /// Iterate through the enabled XMSS keys and how they sign.
+    pub fn iter_xmss_signing_methods(
+        &self,
+    ) -> impl Iterator<Item = (&XmssPublicKey, &Arc<XmssSigningMethod>)> {
+        self.validators.iter().filter_map(|(key, validator)| {
+            match (key, &validator.signing_method) {
+                (ValidatorPubkey::Xmss(key), KeySigningMethod::Xmss(method)) => Some((key, method)),
+                (ValidatorPubkey::Xmss(_), KeySigningMethod::Bls(_))
+                | (ValidatorPubkey::Bls(_), KeySigningMethod::Bls(_))
+                | (ValidatorPubkey::Bls(_), KeySigningMethod::Xmss(_)) => None,
+            }
+        })
     }
 
     /// Add a validator definition to `self`, replacing any disabled definition with the same
@@ -699,12 +848,13 @@ impl InitializedValidators {
         // 3. Delete from `self.validators`, which holds the signing method.
         //    Delete the keystore files.
         if let Some(initialized_validator) = self.validators.remove(&pubkey.into())
+            && let KeySigningMethod::Bls(signing_method) = initialized_validator.signing_method
             && let SigningMethod::LocalKeystore {
                 ref voting_keystore_path,
                 ref voting_keystore_lockfile,
                 ref voting_keystore,
                 ..
-            } = *initialized_validator.signing_method
+            } = *signing_method
         {
             // Drop the lock file so that it may be deleted. This is particularly important on
             // Windows where the lockfile will fail to be deleted if it is still open.
