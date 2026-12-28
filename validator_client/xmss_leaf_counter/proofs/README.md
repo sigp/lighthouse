@@ -1,9 +1,10 @@
 # XMSS leaf counter proofs
 
-Lean proofs that no XMSS leaf signs twice, on any machine that runs the validator client with
+Lean proofs that no XMSS leaf signs twice, on any machine whose slashing protection DB holds
 the key. They cover any sequence of signs, key moves, raises, restores and DB deletes, when the
-operator meets the conditions under "Assumptions". The code itself refuses one common operator
-mistake: importing a key on a machine with that machine's own old export.
+operator meets the conditions under "Assumptions". The code can't see other machines, so safety
+across machines rests on those conditions. The code itself refuses one common operator mistake:
+importing a key on a machine with that machine's own old export.
 
 Charon and Aeneas translate `../src/lib.rs` to `LeafCounterProofs/Generated.lean`. Those
 functions make every decision about the counter: `reserve_leaf`, `register_key`, `disable_key`
@@ -19,7 +20,7 @@ The statements are in `LeafCounterProofs/Headline.lean`. Each one takes a world 
 |---|---|
 | `no_leaf_signed_twice` | No leaf is in the signed list twice. |
 | `next_leaf_is_new` | The next leaf any machine reserves has never been signed. |
-| `one_machine_enabled` | At most one machine has the key enabled. |
+| `one_machine_enabled` | At most one machine has the key enabled. This follows from the import condition. |
 | `signed_leaves_are_on_disk` | That machine's counter on disk is past every signed leaf. |
 | `stale_export_refused` | A machine where the key is disabled refuses its own exports as a floor. |
 | `export_is_a_floor` | Right after `disable_key` on the machine with the key, its counter is a valid floor on any machine. |
@@ -55,12 +56,13 @@ transaction:
 
 Listed in `LeafCounterProofs/Assumptions.lean`. Facts about the system:
 
-- Every signature with the key comes from `reserve_leaf` on a machine in the model, except leaf
-  0, which signs the registration.
+- Every signature with the key comes from `reserve_leaf` on a machine in the model, except the
+  leaves the world starts with, such as leaf 0, which signs the registration.
 - Each DB change is one SQLite transaction, under an exclusive lock. A crash never undoes a
   commit (`synchronous=EXTRA`, `fullfsync`).
 - The caller signs only after the new counter is committed, once, with the leaf it got back.
-- Every call passes the key's own `KeyLeaves`.
+- `every_leaf_is_in_the_key` needs the caller to pass the key's own `KeyLeaves`. No safety
+  theorem needs it.
 - Charon, Aeneas and Lean are correct.
 
 What the operator must get right (the `hother` and `hf` fields in `Model.lean`):
@@ -68,18 +70,19 @@ What the operator must get right (the `hother` and `hf` fields in `Model.lean`):
 - On import, no other machine has the key enabled. The floor is past every signed leaf, or it is
   one of this machine's own exports since its last restore or delete. The counter from
   `disable_key` on the machine that had the key is a valid floor (`export_is_a_floor`).
-- On restore, the floor is past every signed leaf, and a backup with the key enabled is restored
-  only when no other machine has it enabled. The validator client doesn't run until the counter
-  is raised.
+- On restore of a backup with the key enabled, the floor is past every signed leaf, and no other
+  machine has the key enabled. The validator client doesn't run until the counter is raised.
 
 ## Not covered
 
-- Operator mistakes the code can't see. A stale export from another machine, or any export after
-  a restore or delete, can reuse a leaf.
+- Operator mistakes the code can't see. A stale export from another machine can reuse a leaf. So
+  can an export from before this machine's last restore or delete: after a restore, use only a
+  new export.
+- The signing path. No caller in the validator client uses these functions yet.
 - The SQL in `slashing_protection` that reads and writes the row. Its proptest
   `no_leaf_twice_across_machines` runs every step against three real DBs. After each call it
   checks the row and the return value against the Rust functions.
-- Making the caller sign only after the commit.
+- Making that caller sign only after the commit.
 
 ## Building
 

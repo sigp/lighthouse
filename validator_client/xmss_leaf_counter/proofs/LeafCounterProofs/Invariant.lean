@@ -186,7 +186,8 @@ theorem inv_step {leaves : KeyLeaves} {w w' : World} (hinv : Start w)
     obtain ⟨hc, he⟩ := post_of_ok (raise_counter_spec _ _) h
     refine ⟨?_, exports_below_forget hexp⟩
     by_cases hen : s.enabled = true
-    · exact safe_set_enabled hsafe (hother (he ▸ hen)) (fun l hl => by have := hf l hl; omega)
+    · exact safe_set_enabled hsafe (hother (he ▸ hen))
+        (fun l hl => by have := hf (he ▸ hen) l hl; omega)
     · exact safe_set_disabled hsafe (fun t ht => by cases ht; simpa using hen)
   | delete i =>
     exact ⟨safe_set_disabled hsafe (fun t ht => by cases ht), exports_below_forget hexp⟩

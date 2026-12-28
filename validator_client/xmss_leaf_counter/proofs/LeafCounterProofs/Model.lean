@@ -75,10 +75,10 @@ inductive Step (leaves : KeyLeaves) : World → World → Prop
       (h : raise_counter s floor = ok s') :
       Step leaves w (w.set i (some s'))
   /-- Replace machine `i`'s DB with a backup, whose row is `backup`, and raise its counter to
-  `floor` before the validator client starts. -/
+  `floor` before the validator client starts. A disabled backup needs no particular floor. -/
   | restore {w : World} {i : Nat} {s : KeyState} (backup : KeyState) (floor : U64)
       (hother : backup.enabled = true → OnlyEnabled w i)
-      (hf : FloorAboveSigned w.signed floor.val)
+      (hf : backup.enabled = true → FloorAboveSigned w.signed floor.val)
       (h : raise_counter backup floor = ok s) :
       Step leaves w ((w.set i (some s)).forget i)
   /-- Delete machine `i`'s DB, or restore a backup without the key. -/

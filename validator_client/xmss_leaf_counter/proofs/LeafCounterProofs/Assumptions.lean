@@ -12,7 +12,8 @@ Facts about the system:
   `fullfsync`.
 - The caller signs only after the new counter from `reserve_leaf` is committed. It signs with the
   leaf it got back, once.
-- Every call for the key passes the same `KeyLeaves`, the key's leaf count.
+- `every_leaf_is_in_the_key` needs the caller to pass the key's own `KeyLeaves`. No safety
+  theorem needs it.
 - Charon and Aeneas translate the Rust faithfully, and Lean checks proofs correctly.
 
 What the operator must get right. These are the fields named `hother` and `hf` in
@@ -22,9 +23,13 @@ What the operator must get right. These are the fields named `hother` and `hf` i
   it is one of this machine's own exports since its last restore or delete.
   `export_is_a_floor` proves the first case holds right after `disable_key` on the machine that
   had the key. In the second case, `register_key` refuses the floor if the key is disabled.
-- `Step.restore`: the floor is past every signed leaf. If the backup has the key enabled, no
-  other machine has it enabled. The validator client doesn't run between copying the backup and
-  raising its counter.
+- `Step.restore`: if the backup has the key enabled, the floor is past every signed leaf and no
+  other machine has the key enabled. The validator client doesn't run between copying the backup
+  and raising its counter.
+
+The code can't see other machines. So `one_machine_enabled` and every theorem about several
+machines rest on these conditions. The one mistake the code catches is a machine's own export
+used again while the key is disabled there.
 -/
 
 namespace LeafCounterProofs

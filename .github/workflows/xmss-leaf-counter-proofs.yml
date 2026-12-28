@@ -1,5 +1,5 @@
-# Checks the Lean proofs of the XMSS leaf counter. Runs only when the crate, its proofs or this
-# file change.
+# Checks the Lean proofs of the XMSS leaf counter. Runs only when the crate, its proofs, this
+# file or the workspace Cargo files change.
 name: xmss-leaf-counter-proofs
 
 on:
@@ -10,10 +10,14 @@ on:
     paths:
       - "validator_client/xmss_leaf_counter/**"
       - ".github/workflows/xmss-leaf-counter-proofs.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
   pull_request:
     paths:
       - "validator_client/xmss_leaf_counter/**"
       - ".github/workflows/xmss-leaf-counter-proofs.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 concurrency:

@@ -3,11 +3,11 @@ import LeafCounterProofs.Headline
 /-!
 # A key can sign, move and come back
 
-The theorems in `Headline.lean` are true for a world that never signs. This file shows that every
+The theorems in `Headline.lean` are true for a world that never signs. This file shows that each
 kind of step can happen. A new key signs on machine 0 and moves to machine 1 with machine 0's
 export as the floor. It signs there and comes back to machine 0 the same way. On the way back,
-machine 0 refuses its own old export. Then machine 1 restores a backup and machine 2 deletes its
-DB.
+machine 0 refuses its own old export. Then machine 1 restores a disabled backup, machine 2
+deletes its DB, machine 0 raises its counter and restores an enabled backup.
 -/
 
 open Aeneas Aeneas.Std Result xmss_leaf_counter
@@ -66,7 +66,8 @@ theorem set_self (w : World) (i : Nat) (s : Option KeyState) : (w.set i s).machi
 
 /-- A new key signs leaf 1 on machine 0, moves to machine 1 and signs leaf 3, then comes back
 to machine 0 and signs leaf 5. In the middle world `w₁`, machine 0 refuses its own export. After
-that, machine 1 restores a backup and machine 2 deletes its DB. -/
+that, machine 1 restores a disabled backup, machine 2 deletes its DB, and machine 0 raises its
+counter and restores an enabled backup. -/
 theorem a_key_moves_and_comes_back :
     ∃ w₁ w, Run fullKey newKey w₁ ∧ Run fullKey w₁ w ∧
       (∃ e : U64, e.val ∈ w₁.exports 0 ∧ ∃ err, register_key (w₁.machines 0) e = ok (.Err err)) ∧
@@ -129,19 +130,31 @@ theorem a_key_moves_and_comes_back :
   obtain ⟨s9, h9, -, -⟩ := can_raise s6 q7.counter
   let w9 := (w8.set 1 (some s9)).forget 1
   have r9 : Run fullKey w6 w9 := r8.tail
-    (Step.restore s6 q7.counter (fun h => by simp [hdis6] at h) habove8 h9)
+    (Step.restore s6 q7.counter (fun h => by simp [hdis6] at h) (fun _ => habove8) h9)
   let w10 := (w9.set 2 none).forget 2
   have r10 : Run fullKey w6 w10 := r9.tail (Step.delete 2)
-  refine ⟨w6, w10, r6, r10, ⟨s3.counter, hexp6, hstale⟩, ?_,
-    ⟨{ s7 with counter := q7.counter }, ?_, he7⟩⟩
-  · simp only [w10, w9, w8, w7, w6, w5, w4, w3, w2, w1, World.set, World.forget, newKey]
-    simp [s5, s2] at hc3 hc6
-    simp only [List.cons.injEq, and_true]
-    refine ⟨?_, ?_, ?_⟩ <;> scalar_tac
-  · show (w9.set 2 none).machines 0 = _
+  have hm10 : w10.machines 0 = some { s7 with counter := q7.counter } := by
+    show (w9.set 2 none).machines 0 = _
     rw [set_apply, if_neg (by decide)]
     show (w8.set 1 (some s9)).machines 0 = _
     rw [set_apply, if_neg (by decide)]
     exact hm8
+  obtain ⟨s11, h11, -, he11⟩ := can_raise { s7 with counter := q7.counter } q7.counter
+  let w11 := w10.set 0 (some s11)
+  have r11 : Run fullKey w6 w11 := r10.tail (Step.raise q7.counter hm10 h11)
+  have he11' : s11.enabled = true := by rw [he11]; exact he7
+  obtain ⟨s12, h12, -, he12⟩ := can_raise s11 q7.counter
+  let w12 := (w11.set 0 (some s12)).forget 0
+  have r12 : Run fullKey w6 w12 := r11.tail
+    (Step.restore s11 q7.counter
+      (fun _ j hj => one_machine_enabled new_key_starts (r6.trans r11) hj
+        ⟨s11, set_self w10 0 _, he11'⟩)
+      (fun _ => habove8) h12)
+  refine ⟨w6, w12, r6, r12, ⟨s3.counter, hexp6, hstale⟩, ?_,
+    ⟨s12, set_self w11 0 _, by rw [he12]; exact he11'⟩⟩
+  simp only [w12, w11, w10, w9, w8, w7, w6, w5, w4, w3, w2, w1, World.set, World.forget, newKey]
+  simp [s5, s2] at hc3 hc6
+  simp only [List.cons.injEq, and_true]
+  refine ⟨?_, ?_, ?_⟩ <;> scalar_tac
 
 end LeafCounterProofs

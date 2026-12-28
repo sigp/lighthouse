@@ -29,7 +29,7 @@ if grep -n 'LeafCounterProofs/.*declaration uses' build.log; then
 fi
 
 # Every theorem in Headline.lean and NonVacuity.lean must be in Axioms.lean.
-for name in $(sed -n 's/^theorem \([A-Za-z_]*\).*/\1/p' \
+for name in $(sed -nE 's/^(@\[[^]]*\] *)?((private|protected) +)?(theorem|lemma) +([^ :({]+).*/\5/p' \
     LeafCounterProofs/Headline.lean LeafCounterProofs/NonVacuity.lean); do
     if ! grep -qx "#print axioms LeafCounterProofs.$name" LeafCounterProofs/Axioms.lean; then
         echo "error: $name is missing from Axioms.lean" >&2
