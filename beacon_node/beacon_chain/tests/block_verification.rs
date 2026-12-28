@@ -222,7 +222,9 @@ where
             Some(DataSidecars::Blobs(_)) | None => vec![],
         };
         let envelope = execution_envelope
-            .map(|envelope| AvailableEnvelope::new(envelope, columns, bid, &chain.custody_context))
+            .map(|envelope| {
+                AvailableEnvelope::new(envelope, columns, &bid.message, &chain.custody_context)
+            })
             .transpose()
             .unwrap();
         return RangeSyncBlock::new_gloas(block_root, block, envelope).unwrap();
@@ -2508,7 +2510,8 @@ async fn range_sync_block_new_gloas_accepts_matching_envelope() {
         .signed_execution_payload_bid()
         .unwrap();
     let available_envelope =
-        AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
+        AvailableEnvelope::new(Arc::new(envelope), columns, &bid.message, &custody_context)
+            .unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
@@ -2548,7 +2551,8 @@ async fn range_sync_block_new_gloas_rejects_slot_mismatch() {
         .signed_execution_payload_bid()
         .unwrap();
     let available_envelope =
-        AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
+        AvailableEnvelope::new(Arc::new(envelope), columns, &bid.message, &custody_context)
+            .unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
@@ -2573,7 +2577,8 @@ async fn range_sync_block_new_gloas_rejects_builder_index_mismatch() {
         .signed_execution_payload_bid()
         .unwrap();
     let available_envelope =
-        AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
+        AvailableEnvelope::new(Arc::new(envelope), columns, &bid.message, &custody_context)
+            .unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
@@ -2598,7 +2603,8 @@ async fn range_sync_block_new_gloas_rejects_block_hash_mismatch() {
         .signed_execution_payload_bid()
         .unwrap();
     let available_envelope =
-        AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
+        AvailableEnvelope::new(Arc::new(envelope), columns, &bid.message, &custody_context)
+            .unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
 
     assert!(
@@ -2856,7 +2862,7 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
     let available_envelope = AvailableEnvelope::new(
         Arc::new(envelope),
         columns,
-        bid,
+        &bid.message,
         &harness.chain.custody_context,
     )
     .unwrap();
@@ -3160,7 +3166,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     let available_envelope = AvailableEnvelope::new(
         Arc::new(envelope),
         columns,
-        bid,
+        &bid.message,
         &harness.chain.custody_context,
     )
     .unwrap();
@@ -3226,7 +3232,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let available_envelope1 = AvailableEnvelope::new(
         envelope1,
         columns1,
-        bid1,
+        &bid1.message,
         &import_harness.chain.custody_context,
     )
     .unwrap();
@@ -3259,7 +3265,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let available_envelope2 = AvailableEnvelope::new(
         Arc::new(envelope2),
         columns2,
-        bid2,
+        &bid2.message,
         &import_harness.chain.custody_context,
     )
     .unwrap();
@@ -3361,7 +3367,7 @@ async fn process_chain_segment_import_fails_without_parent_envelope() {
     let available_envelope2 = AvailableEnvelope::new(
         envelope2,
         columns2,
-        bid2,
+        &bid2.message,
         &import_harness.chain.custody_context,
     )
     .unwrap();
@@ -3461,7 +3467,7 @@ async fn process_chain_segment_full_and_empty_transitions() {
     let available_envelope1 = AvailableEnvelope::new(
         envelope1,
         columns1,
-        bid1,
+        &bid1.message,
         &import_harness.chain.custody_context,
     )
     .unwrap();
@@ -3495,7 +3501,7 @@ async fn process_chain_segment_full_and_empty_transitions() {
     let available_envelope3 = AvailableEnvelope::new(
         Arc::new(envelope3),
         columns3,
-        bid3,
+        &bid3.message,
         &import_harness.chain.custody_context,
     )
     .unwrap();
@@ -3586,7 +3592,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_columns() {
     let available_envelope = AvailableEnvelope::new(
         envelope,
         columns,
-        bid,
+        &bid.message,
         &import_harness.chain.custody_context,
     )
     .unwrap();

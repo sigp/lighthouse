@@ -24,8 +24,7 @@ use task_executor::test_utils::TestRuntime;
 use types::test_utils::test_unstructured;
 use types::{
     BeaconBlock, BeaconBlockFulu, ChainSpec, ColumnIndex, DataColumnSidecar, EmptyBlock, EthSpec,
-    ForkName, Hash256, SignedBeaconBlock, SignedBeaconBlockFulu, SignedExecutionPayloadBid, Slot,
-    Spec,
+    ExecutionPayloadBid, ForkName, Hash256, SignedBeaconBlock, SignedBeaconBlockFulu, Slot, Spec,
 };
 
 type E = Spec;
@@ -266,7 +265,7 @@ mod get_blobs_v2 {
         let cache = supernode_pending_payload_cache(mock_adapter.spec());
         let (publish_fn, publish_fn_args) = mock_publish_fn();
         let (block_root, bid, blobs_and_proofs) = create_test_gloas_bid_and_blobs(2);
-        let slot = bid.slot();
+        let slot = bid.slot;
 
         mock_adapter
             .expect_pending_payload_cache()
@@ -632,7 +631,7 @@ mod get_blobs_v4 {
         let cache = supernode_pending_payload_cache(mock_adapter.spec());
         let (publish_fn, publish_fn_args) = mock_publish_fn();
         let (block_root, bid, _blobs_and_proofs) = create_test_gloas_bid_and_blobs(2);
-        let slot = bid.slot();
+        let slot = bid.slot;
 
         mock_adapter
             .expect_pending_payload_cache()
@@ -820,11 +819,7 @@ fn create_test_block_and_blobs(
 /// block root, the bid, and the blobs with their proofs as the EL returns them.
 fn create_test_gloas_bid_and_blobs(
     blob_count: usize,
-) -> (
-    Hash256,
-    Arc<SignedExecutionPayloadBid<E>>,
-    Vec<BlobAndProof<E>>,
-) {
+) -> (Hash256, Arc<ExecutionPayloadBid<E>>, Vec<BlobAndProof<E>>) {
     let mut u = test_unstructured();
     let (block, _blobs) =
         generate_rand_block_and_blobs::<E>(ForkName::Gloas, NumBlobs::Number(blob_count), &mut u)
@@ -835,6 +830,7 @@ fn create_test_gloas_bid_and_blobs(
             .body()
             .signed_execution_payload_bid()
             .expect("gloas block has a bid")
+            .message
             .clone(),
     );
 
@@ -842,8 +838,7 @@ fn create_test_gloas_bid_and_blobs(
     // generate them again.
     let (blobs_bundle, _tx) = generate_blobs::<E>(blob_count, ForkName::Gloas).unwrap();
     assert!(
-        bid.message
-            .blob_kzg_commitments
+        bid.blob_kzg_commitments
             .iter()
             .eq(blobs_bundle.commitments.iter()),
         "the generated blobs should match the bid's commitments"

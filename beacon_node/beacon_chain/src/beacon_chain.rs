@@ -3845,7 +3845,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .any(|c| matches!(c.as_ref(), DataColumnSidecar::Gloas(_)))
         {
             let bid = self.get_or_load_gloas_payload_bid(block_root).await?;
-            let block_slot = bid.message.slot;
+            let block_slot = bid.slot;
             if let Some(column) = custody_columns.iter().find(|c| c.slot() != block_slot) {
                 return Err(BlockError::DataColumnSlotMismatch {
                     column_index: *column.index(),
@@ -4384,7 +4384,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         slot: Slot,
         block_root: Hash256,
         custody_columns: DataColumnSidecarList<T::EthSpec>,
-        bid: Option<Arc<SignedExecutionPayloadBid<T::EthSpec>>>,
+        bid: Option<Arc<ExecutionPayloadBid<T::EthSpec>>>,
     ) -> Result<AvailabilityProcessingStatus, BlockError> {
         // TODO(gloas) ensure that this check is no longer relevant post gloas
         self.check_data_column_sidecar_header_signature_and_slashability(
@@ -4426,7 +4426,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub(crate) async fn get_or_load_gloas_payload_bid(
         self: &Arc<Self>,
         block_root: Hash256,
-    ) -> Result<Arc<SignedExecutionPayloadBid<T::EthSpec>>, BlockError> {
+    ) -> Result<Arc<ExecutionPayloadBid<T::EthSpec>>, BlockError> {
         if let Some(bid) = self.pending_payload_cache.get_bid(&block_root) {
             return Ok(bid);
         }

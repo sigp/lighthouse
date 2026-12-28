@@ -469,7 +469,9 @@ impl<E: EthSpec> RangeBlockComponentsRequest<E> {
                     // this really should never fail
                     .map_err(|_| AvailabilityCheckError::MissingBid(block_root))?;
                 let available_envelope = envelope
-                    .map(|env| AvailableEnvelope::new(env, custody_columns, bid, custody_context))
+                    .map(|env| {
+                        AvailableEnvelope::new(env, custody_columns, &bid.message, custody_context)
+                    })
                     .transpose()?;
 
                 RangeSyncBlock::new_gloas(block_root, block, available_envelope)

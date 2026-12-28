@@ -3540,7 +3540,12 @@ where
                     .unwrap()
                     .map(Arc::new)
                     .map(|envelope| {
-                        AvailableEnvelope::new(envelope, vec![], bid, &self.chain.custody_context)
+                        AvailableEnvelope::new(
+                            envelope,
+                            vec![],
+                            &bid.message,
+                            &self.chain.custody_context,
+                        )
                     })
                     .transpose()
                     .unwrap();
@@ -3575,7 +3580,7 @@ where
                         AvailableEnvelope::new(
                             envelope,
                             custody_columns,
-                            bid,
+                            &bid.message,
                             &self.chain.custody_context,
                         )
                     })
@@ -3616,7 +3621,12 @@ where
                 .map_err(|e| BlockError::BeaconChainError(Box::new(e)))?
                 .map(Arc::new)
                 .map(|envelope| {
-                    AvailableEnvelope::new(envelope, columns, bid, &self.chain.custody_context)
+                    AvailableEnvelope::new(
+                        envelope,
+                        columns,
+                        &bid.message,
+                        &self.chain.custody_context,
+                    )
                 })
                 .transpose()
                 .unwrap();
