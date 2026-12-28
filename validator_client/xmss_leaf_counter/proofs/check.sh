@@ -16,8 +16,7 @@ fi
 # The hand-written files must not skip or weaken a proof.
 if grep -nwE 'sorry|admit|axiom|implemented_by|extern|unsafe|skipKernelTC|native_decide' \
     $(ls LeafCounterProofs/*.lean | grep -v Generated.lean) LeafCounterProofs.lean \
-    | grep -v '^LeafCounterProofs/Axioms.lean:.*#print axioms' \
-    | grep -v '^LeafCounterProofs/Axioms.lean:--'; then
+    | grep -vE '^LeafCounterProofs/Axioms.lean:[0-9]+:(--|#print axioms)'; then
     echo "error: a hand-written file uses a forbidden word" >&2
     exit 1
 fi
