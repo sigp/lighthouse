@@ -170,7 +170,7 @@ async fn new_bls_withdrawal_credentials_deposits_are_skipped_from_heze() {
 }
 
 #[tokio::test]
-async fn bls_withdrawal_credentials_deposit_queued_before_heze_is_skipped() {
+async fn bls_withdrawal_credentials_deposit_queued_before_heze_is_applied() {
     let spec = Spec::default_spec();
     // The deposit is from slot 0, before Heze activates at epoch 1.
     let deposit = pending_deposit(100, spec.bls_withdrawal_prefix_byte, true, &spec);
@@ -178,7 +178,7 @@ async fn bls_withdrawal_credentials_deposit_queued_before_heze_is_skipped() {
     let (_, state) =
         process_pending_deposits(Some(Epoch::new(1)), std::slice::from_ref(&deposit)).await;
     assert!(state.fork_name_unchecked().heze_enabled());
-    assert!(!is_validator(&state, &deposit));
+    assert!(is_validator(&state, &deposit));
 }
 
 #[tokio::test]
