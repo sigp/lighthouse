@@ -28,8 +28,9 @@ use crate::{
         ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
         ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas,
         ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsHeze,
-        ExecutionRequestsRef, FullPayload, FullPayloadBellatrix, FullPayloadCapella,
-        FullPayloadDeneb, FullPayloadElectra, FullPayloadFulu, SignedBlsToExecutionChange,
+        ExecutionRequestsIzar, ExecutionRequestsRef, FullPayload, FullPayloadBellatrix,
+        FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra, FullPayloadFulu,
+        SignedBlsToExecutionChange,
     },
     exit::SignedVoluntaryExit,
     fork::{ForkName, map_fork_name},
@@ -251,11 +252,10 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
         partial_getter(rename = "parent_execution_requests_gloas")
     )]
     pub parent_execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(
-        only(Heze, Izar),
-        partial_getter(rename = "parent_execution_requests_heze")
-    )]
+    #[superstruct(only(Heze), partial_getter(rename = "parent_execution_requests_heze"))]
     pub parent_execution_requests: ExecutionRequestsHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "parent_execution_requests_izar"))]
+    pub parent_execution_requests: ExecutionRequestsIzar<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze, Izar))]
     #[metastruct(exclude_from(fields))]
     #[ssz(skip_serializing, skip_deserializing)]
@@ -331,7 +331,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Gloas(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
             Self::Heze(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
-            Self::Izar(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
+            Self::Izar(body) => Ok(ExecutionRequestsRef::Izar(&body.parent_execution_requests)),
         }
     }
 

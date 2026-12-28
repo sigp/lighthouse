@@ -10,9 +10,8 @@ use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
     BeaconState, ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelopeRef, ExecutionRequestsRef, Hash256, InconsistentFork,
-    SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelopeRef, Hash256, InconsistentFork, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
 use crate::payload_envelope_verification::observed_payload_envelopes::ObservedPayloadEnvelopes;
@@ -143,15 +142,18 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
         ),
     ];
     // [New in Heze:EIP8483]
-    if let ExecutionRequestsRef::Heze(requests) = requests {
+    if let (Ok(validator_pq_registrations), Ok(builder_pq_registrations)) = (
+        requests.validator_pq_registrations(),
+        requests.builder_pq_registrations(),
+    ) {
         request_limits.push((
             "validator_pq_registration_requests",
-            requests.validator_pq_registrations.len(),
+            validator_pq_registrations.len(),
             E::max_validator_pq_registration_requests_per_payload(),
         ));
         request_limits.push((
             "builder_pq_registration_requests",
-            requests.builder_pq_registrations.len(),
+            builder_pq_registrations.len(),
             E::max_builder_pq_registration_requests_per_payload(),
         ));
     }

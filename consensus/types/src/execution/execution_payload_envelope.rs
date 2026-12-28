@@ -1,5 +1,6 @@
 use crate::execution::{
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsRef,
+    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsIzar,
+    ExecutionRequestsRef,
 };
 use crate::{EthSpec, ForkName, ForkVersionDecode, Hash256, SignedRoot, Slot};
 use context_deserialize::{ContextDeserialize, context_deserialize};
@@ -45,8 +46,10 @@ pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsGloas<E>,
     // [Modified in Heze:EIP8483]
-    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_heze"))]
+    #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
     pub execution_requests: ExecutionRequestsHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    pub execution_requests: ExecutionRequestsIzar<E>,
     #[serde(with = "serde_utils::quoted_u64")]
     #[superstruct(getter(copy))]
     pub builder_index: u64,
@@ -83,7 +86,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
         match self {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
-            Self::Izar(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
         }
     }
 
@@ -171,7 +174,7 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeIzar<E> {
     pub fn empty() -> Self {
         Self {
             payload: ExecutionPayloadGloas::default(),
-            execution_requests: ExecutionRequestsHeze::default(),
+            execution_requests: ExecutionRequestsIzar::default(),
             builder_index: 0,
             beacon_block_root: Hash256::zero(),
             parent_beacon_block_root: Hash256::zero(),

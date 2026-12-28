@@ -3,9 +3,9 @@ use crate::{
     ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
     ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef,
     ExecutionPayloadEnvelopeRefMut, ExecutionPayloadGloas, ExecutionRequestsGloas,
-    ExecutionRequestsHeze, ExecutionRequestsRef, Fork, ForkName, ForkVersionDecode, Hash256,
-    ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot, Uint256,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionRequestsHeze, ExecutionRequestsIzar, ExecutionRequestsRef, Fork, ForkName,
+    ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
+    Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 use bls::{PublicKey, Signature};
 use context_deserialize::{ContextDeserialize, context_deserialize};
@@ -404,8 +404,10 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub payload_header: ExecutionPayloadHeaderGloas<E>,
     #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
     pub execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(only(Heze, Izar), partial_getter(rename = "execution_requests_heze"))]
+    #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
     pub execution_requests: ExecutionRequestsHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    pub execution_requests: ExecutionRequestsIzar<E>,
     #[superstruct(getter(copy))]
     pub builder_index: u64,
     #[superstruct(getter(copy))]
@@ -467,7 +469,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
         match self {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
-            Self::Izar(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
         }
     }
 

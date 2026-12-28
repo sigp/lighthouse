@@ -1455,7 +1455,7 @@ where
             }),
             ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
                 payload,
-                execution_requests: ExecutionRequestsHeze::default(),
+                execution_requests: ExecutionRequestsIzar::default(),
                 builder_index,
                 beacon_block_root,
                 parent_beacon_block_root,

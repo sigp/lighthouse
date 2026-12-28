@@ -580,6 +580,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
             }
             ExecutionRequestsRef::Gloas(requests) => *requests == ExecutionRequestsGloas::default(),
             ExecutionRequestsRef::Heze(requests) => *requests == ExecutionRequestsHeze::default(),
+            ExecutionRequestsRef::Izar(requests) => *requests == ExecutionRequestsIzar::default(),
         };
         block_verify!(
             is_empty,
@@ -590,21 +591,21 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 
     let requests_root = match requests {
         // [New in Heze:EIP8483]
-        ExecutionRequestsRef::Heze(requests)
+        ExecutionRequestsRef::Heze(_) | ExecutionRequestsRef::Izar(_)
             if !spec.fork_name_at_slot::<E>(parent_bid.slot).heze_enabled() =>
         {
             // Parent was FULL before the fork -- its bid commits to the Gloas type
             block_verify!(
-                requests.validator_pq_registrations.is_empty()
-                    && requests.builder_pq_registrations.is_empty(),
+                requests.validator_pq_registrations()?.is_empty()
+                    && requests.builder_pq_registrations()?.is_empty(),
                 BlockProcessingError::PreForkParentPqRegistrationRequests
             );
             ExecutionRequestsGloas::<E> {
-                deposits: requests.deposits.clone(),
-                withdrawals: requests.withdrawals.clone(),
-                consolidations: requests.consolidations.clone(),
-                builder_deposits: requests.builder_deposits.clone(),
-                builder_exits: requests.builder_exits.clone(),
+                deposits: requests.deposits_gloas()?.clone(),
+                withdrawals: requests.withdrawals_gloas()?.clone(),
+                consolidations: requests.consolidations_gloas()?.clone(),
+                builder_deposits: requests.builder_deposits()?.clone(),
+                builder_exits: requests.builder_exits()?.clone(),
             }
             .tree_hash_root()
         }
@@ -683,15 +684,18 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     )?;
     process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
     // [New in Heze:EIP8483]
-    if let ExecutionRequestsRef::Heze(requests) = requests {
+    if let (Ok(validator_pq_registrations), Ok(builder_pq_registrations)) = (
+        requests.validator_pq_registrations(),
+        requests.builder_pq_registrations(),
+    ) {
         process_operations::process_validator_pq_registration_requests(
             state,
-            &requests.validator_pq_registrations,
+            validator_pq_registrations,
             spec,
         )?;
         process_operations::process_builder_pq_registration_requests(
             state,
-            &requests.builder_pq_registrations,
+            builder_pq_registrations,
             spec,
         )?;
     }
@@ -739,15 +743,18 @@ pub fn verify_execution_request_list_lengths<E: EthSpec>(
         ),
     ];
     // [New in Heze:EIP8483]
-    if let ExecutionRequestsRef::Heze(requests) = requests {
+    if let (Ok(validator_pq_registrations), Ok(builder_pq_registrations)) = (
+        requests.validator_pq_registrations(),
+        requests.builder_pq_registrations(),
+    ) {
         checks.push((
             "validator_pq_registration_requests",
-            requests.validator_pq_registrations.len(),
+            validator_pq_registrations.len(),
             E::MaxValidatorPqRegistrationRequestsPerPayload::to_usize(),
         ));
         checks.push((
             "builder_pq_registration_requests",
-            requests.builder_pq_registrations.len(),
+            builder_pq_registrations.len(),
             E::MaxBuilderPqRegistrationRequestsPerPayload::to_usize(),
         ));
     }

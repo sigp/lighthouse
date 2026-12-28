@@ -33,11 +33,12 @@ use types::{
     BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
     ExecutionPayloadEnvelopeIzar, ExecutionRequests, ExecutionRequestsGloas, ExecutionRequestsHeze,
-    ExecutionRequestsRef, ForkName, FullPayload, Graffiti, Hash256, IndexedAttestation, KzgProofs,
-    PayloadAttestation, ProposerSlashing, RelativeEpoch, SignedBeaconBlock,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedExecutionPayloadEnvelopeSummary, SignedProposerPreferences, SignedVoluntaryExit, Slot,
-    SyncAggregate, Uint256, Withdrawal, Withdrawals,
+    ExecutionRequestsIzar, ExecutionRequestsRef, ForkName, FullPayload, Graffiti, Hash256,
+    IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
+    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
+    SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
+    Withdrawals,
 };
 
 use builder_client::BidRequestContext;
@@ -198,36 +199,46 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             })?;
 
         // Extract the parent's execution requests from the envelope (if building on full).
-        // When a Heze block builds on a full parent from before the fork, the parent's Gloas
-        // requests are converted to the Heze type with empty PQ registration request lists.
+        // When a block builds on a full parent from before its fork, the parent's requests are
+        // converted to the block's fork type, with empty lists for any newer request kinds.
         let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
         let parent_execution_requests = if should_build_on_full {
             let summary = parent_envelope
                 .as_ref()
                 .ok_or(BlockProductionError::MissingParentExecutionPayload)?;
-            match (summary.execution_requests(), fork_name.heze_enabled()) {
-                (ExecutionRequestsRef::Gloas(requests), false) => {
+            match (summary.execution_requests(), fork_name) {
+                (ExecutionRequestsRef::Gloas(requests), ForkName::Gloas) => {
                     ExecutionRequests::Gloas(requests.clone())
                 }
-                (ExecutionRequestsRef::Gloas(requests), true) => {
+                (ExecutionRequestsRef::Gloas(requests), ForkName::Heze) => {
                     ExecutionRequests::Heze(requests.into())
                 }
-                (ExecutionRequestsRef::Heze(requests), true) => {
+                (ExecutionRequestsRef::Heze(requests), ForkName::Heze) => {
                     ExecutionRequests::Heze(requests.clone())
                 }
-                (ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Heze(_), _) => {
+                (ExecutionRequestsRef::Gloas(requests), ForkName::Izar) => {
+                    ExecutionRequests::Izar(requests.into())
+                }
+                (ExecutionRequestsRef::Heze(requests), ForkName::Izar) => {
+                    ExecutionRequests::Izar(requests.into())
+                }
+                (ExecutionRequestsRef::Izar(requests), ForkName::Izar) => {
+                    ExecutionRequests::Izar(requests.clone())
+                }
+                _ => {
                     return Err(BlockProductionError::InvalidBlockVariant(format!(
                         "Cannot build a {fork_name} block on parent execution requests of a \
                          different fork"
                     )));
                 }
             }
+        } else if fork_name.izar_enabled() {
+            ExecutionRequests::Izar(ExecutionRequestsIzar::default())
         } else if fork_name.heze_enabled() {
             ExecutionRequests::Heze(ExecutionRequestsHeze::default())
         } else {
             ExecutionRequests::Gloas(ExecutionRequestsGloas::default())
         };
-
         // Part 1/3 (blocking)
         //
         // Perform the state advance and block-packing functions.
@@ -821,7 +832,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     },
                 })
             }
-            (BeaconState::Izar(_), ExecutionRequests::Heze(parent_execution_requests)) => {
+            (BeaconState::Izar(_), ExecutionRequests::Izar(parent_execution_requests)) => {
                 BeaconBlock::Izar(BeaconBlockIzar {
                     slot,
                     proposer_index,
@@ -945,7 +956,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         parent_beacon_block_root,
                     })
                 }
-                (ForkName::Izar, ExecutionRequests::Heze(execution_requests)) => {
+                (ForkName::Izar, ExecutionRequests::Izar(execution_requests)) => {
                     ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
                         payload: payload_data.payload,
                         execution_requests,
