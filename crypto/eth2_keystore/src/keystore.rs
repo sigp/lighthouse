@@ -66,6 +66,7 @@ pub const DEFAULT_PBKDF2_C: u32 = 262_144;
 pub enum Error {
     InvalidSecretKeyLen { len: usize, expected: usize },
     InvalidPassword,
+    InvalidPasswordOrModifiedKeystore,
     InvalidPasswordBytes,
     InvalidSecretKeyBytes(bls::Error),
     PublicKeyMismatch,
@@ -334,10 +335,8 @@ pub fn encrypt(
     kdf: &Kdf,
     cipher: &Cipher,
 ) -> Result<(Vec<u8>, [u8; HASH_SIZE]), Error> {
-    validate_parameters(kdf)?;
-    let mut password = normalize(password)?;
-
-    password.retain(|c| !is_control_character(c));
+    validate_parameters(kdf, DKLEN)?;
+    let password = normalize(password)?;
 
     let derived_key = derive_key(password.as_ref(), kdf)?;
 
@@ -370,11 +369,9 @@ pub fn encrypt(
 /// - The provided password is incorrect.
 /// - The `crypto.kdf` is badly formed (e.g., has some values set to zero).
 pub fn decrypt(password: &[u8], crypto: &Crypto) -> Result<PlainText, Error> {
-    let mut password = normalize(password)?;
+    let password = normalize(password)?;
 
-    password.retain(|c| !is_control_character(c));
-
-    validate_parameters(&crypto.kdf.params)?;
+    validate_parameters(&crypto.kdf.params, DKLEN)?;
 
     let cipher_message = &crypto.cipher.message;
 
@@ -411,15 +408,18 @@ fn is_control_character(c: char) -> bool {
     c.is_control()
 }
 
-/// Takes a slice of bytes and returns a NFKD normalized string representation.
+/// Takes a slice of bytes and returns a NFKD normalized string representation without control
+/// characters.
 ///
 /// Returns an error if the bytes are not valid utf8.
-fn normalize(bytes: &[u8]) -> Result<Zeroizing<String>, Error> {
-    Ok(str::from_utf8(bytes)
+pub(crate) fn normalize(bytes: &[u8]) -> Result<Zeroizing<String>, Error> {
+    let mut password: Zeroizing<String> = str::from_utf8(bytes)
         .map_err(|_| Error::InvalidPasswordBytes)?
         .nfkd()
         .collect::<String>()
-        .into())
+        .into();
+    password.retain(|c| !is_control_character(c));
+    Ok(password)
 }
 
 /// Generates a checksum to indicate that the `derived_key` is associated with the
@@ -435,7 +435,10 @@ fn generate_checksum(derived_key: &DerivedKey, cipher_message: &[u8]) -> [u8; HA
 }
 
 /// Derive a private key from the given `password` using the given `kdf` (key derivation function).
-fn derive_key(password: &[u8], kdf: &Kdf) -> Result<DerivedKey, Error> {
+pub(crate) fn derive_key<const N: usize>(
+    password: &[u8],
+    kdf: &Kdf,
+) -> Result<DerivedKey<N>, Error> {
     let mut dk = DerivedKey::zero();
 
     match &kdf {
@@ -453,7 +456,7 @@ fn derive_key(password: &[u8], kdf: &Kdf) -> Result<DerivedKey, Error> {
             scrypt(
                 password,
                 params.salt.as_bytes(),
-                &ScryptParams::new(log2_int(params.n) as u8, params.r, params.p, DKLEN as usize)
+                &ScryptParams::new(log2_int(params.n) as u8, params.r, params.p, N)
                     .map_err(Error::ScryptInvalidParams)?,
                 dk.as_mut_bytes(),
             )
@@ -496,12 +499,12 @@ fn validate_aes_iv(iv: &[u8]) -> Result<(), Error> {
 
 // Validates the kdf parameters to ensure they are sufficiently secure, in addition to
 // preventing DoS attacks from excessively large parameters.
-fn validate_parameters(kdf: &Kdf) -> Result<(), Error> {
+pub(crate) fn validate_parameters(kdf: &Kdf, dklen: u32) -> Result<(), Error> {
     match kdf {
         Kdf::Pbkdf2(params) => {
-            // We always compute a derived key of 32 bytes so reject anything that
+            // We always compute a derived key of `dklen` bytes so reject anything that
             // says otherwise.
-            if params.dklen != DKLEN {
+            if params.dklen != dklen {
                 return Err(Error::InvalidPbkdf2Param);
             }
 
@@ -551,9 +554,9 @@ fn validate_parameters(kdf: &Kdf) -> Result<(), Error> {
                 return Err(Error::InvalidScryptParam);
             }
 
-            // We always compute a derived key of 32 bytes so reject anything that
+            // We always compute a derived key of `dklen` bytes so reject anything that
             // says otherwise.
-            if params.dklen != DKLEN {
+            if params.dklen != dklen {
                 return Err(Error::InvalidScryptParam);
             }
 
