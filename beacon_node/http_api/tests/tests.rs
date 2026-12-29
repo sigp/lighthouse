@@ -10334,20 +10334,16 @@ impl ApiTester {
         let signed_block = self.next_block.signed_block();
         let block_root = signed_block.canonical_root();
         let next_slot = signed_block.slot();
-        let bid = signed_block
-            .message()
-            .body()
-            .signed_execution_payload_bid()
-            .ok();
+        let bid = signed_block.message().body().execution_payload_bid().ok();
 
         let expected_block = EventKind::Block(SseBlock {
             block: block_root,
             slot: next_slot,
             execution_optimistic: false,
             builder_index: bid.as_ref().map(|bid| Quoted {
-                value: bid.message.builder_index,
+                value: bid.builder_index,
             }),
-            block_hash: bid.map(|bid| bid.message.block_hash),
+            block_hash: bid.map(|bid| bid.block_hash),
         });
 
         let expected_head = EventKind::Head(SseHead {
@@ -10430,9 +10426,9 @@ impl ApiTester {
             .unwrap()
             .data;
 
-        let signed_bid = block.body().signed_execution_payload_bid().unwrap();
-        let expected_builder_index = signed_bid.message.builder_index;
-        let expected_block_hash = signed_bid.message.block_hash;
+        let bid = block.body().execution_payload_bid().unwrap();
+        let expected_builder_index = bid.builder_index;
+        let expected_block_hash = bid.block_hash;
         assert_eq!(expected_builder_index, BUILDER_INDEX_SELF_BUILD);
         let signed_block = block.sign(&sk, &fork, genesis_validators_root, &self.chain.spec);
         let block_root = signed_block.canonical_root();
