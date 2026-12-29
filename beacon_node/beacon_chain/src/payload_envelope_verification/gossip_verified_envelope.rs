@@ -740,6 +740,16 @@ mod tests {
         }
     }
 
+    fn verify_gloas(
+        envelope: &ExecutionPayloadEnvelopeGloas<E>,
+        block: &SignedBeaconBlock<E>,
+        bid: &ExecutionPayloadBid<E>,
+        latest_finalized_slot: Slot,
+    ) -> Result<(), EnvelopeError> {
+        let envelope = ExecutionPayloadEnvelopeRef::Gloas(envelope);
+        verify_envelope_consistency(envelope, block, bid, latest_finalized_slot)
+    }
+
     #[test]
     fn test_valid_envelope() {
         let slot = Slot::new(10);
@@ -750,15 +760,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
-        assert!(
-            verify_envelope_consistency::<E>(
-                ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-                &block,
-                &bid,
-                Slot::new(0)
-            )
-            .is_ok()
-        );
+        assert!(verify_gloas(&envelope, &block, &bid, Slot::new(0)).is_ok());
     }
 
     #[test]
@@ -772,12 +774,7 @@ mod tests {
         let bid = make_bid(builder_index, block_hash);
         let latest_finalized_slot = Slot::new(10);
 
-        let result = verify_envelope_consistency::<E>(
-            ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-            &block,
-            &bid,
-            latest_finalized_slot,
-        );
+        let result = verify_gloas(&envelope, &block, &bid, latest_finalized_slot);
         assert!(matches!(
             result,
             Err(EnvelopeError::PriorToFinalization { .. })
@@ -793,12 +790,7 @@ mod tests {
         let block = make_block(Slot::new(20));
         let bid = make_bid(builder_index, block_hash);
 
-        let result = verify_envelope_consistency::<E>(
-            ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-            &block,
-            &bid,
-            Slot::new(0),
-        );
+        let result = verify_gloas(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(result, Err(EnvelopeError::SlotMismatch { .. })));
     }
 
@@ -840,12 +832,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(2, block_hash);
 
-        let result = verify_envelope_consistency::<E>(
-            ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-            &block,
-            &bid,
-            Slot::new(0),
-        );
+        let result = verify_gloas(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::BuilderIndexMismatch { .. })
@@ -865,12 +852,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, block_hash);
 
-        let result = verify_envelope_consistency::<E>(
-            ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-            &block,
-            &bid,
-            Slot::new(0),
-        );
+        let result = verify_gloas(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::ParentBeaconBlockRootMismatch { .. })
@@ -886,12 +868,7 @@ mod tests {
         let block = make_block(slot);
         let bid = make_bid(builder_index, ExecutionBlockHash::repeat_byte(0xff));
 
-        let result = verify_envelope_consistency::<E>(
-            ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-            &block,
-            &bid,
-            Slot::new(0),
-        );
+        let result = verify_gloas(&envelope, &block, &bid, Slot::new(0));
         assert!(matches!(
             result,
             Err(EnvelopeError::BlockHashMismatch { .. })
@@ -917,15 +894,7 @@ mod tests {
         let max = E::max_withdrawals_per_payload();
         envelope.payload.withdrawals =
             ProgressiveVariableList::new(vec![withdrawal.clone(); max]).unwrap();
-        assert!(
-            verify_envelope_consistency::<E>(
-                ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-                &block,
-                &bid,
-                Slot::new(0)
-            )
-            .is_ok()
-        );
+        assert!(verify_gloas(&envelope, &block, &bid, Slot::new(0)).is_ok());
 
         assert!(
             ProgressiveVariableList::<Withdrawal, <E as EthSpec>::MaxWithdrawalsPerPayload>::new(
@@ -955,13 +924,7 @@ mod tests {
             ..ExecutionPayloadBid::default()
         };
         assert!(
-            verify_envelope_consistency::<E>(
-                ExecutionPayloadEnvelopeRef::Gloas(&envelope),
-                &block,
-                &bid,
-                Slot::new(0)
-            )
-            .is_ok(),
+            verify_gloas(&envelope, &block, &bid, Slot::new(0)).is_ok(),
             "{kind} at max should be accepted"
         );
 
