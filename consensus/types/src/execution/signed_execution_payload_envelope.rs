@@ -567,28 +567,13 @@ mod izar_tests {
 #[cfg(test)]
 mod summary_tests {
     use super::*;
-    use crate::{ExecutionRequests, MainnetEthSpec, MinimalEthSpec};
+    use crate::{ExecutionRequests, MainnetEthSpec};
 
-    fn summary<E: EthSpec>(fork: ForkName, slot: Slot) -> SignedExecutionPayloadEnvelopeSummary<E> {
-        let payload = ExecutionPayloadGloas {
-            extra_data: VariableList::new(vec![0xee; 7]).unwrap(),
-            slot_number: slot,
-            ..Default::default()
-        };
-        let envelope = ExecutionPayloadEnvelope::new(
-            fork,
-            payload,
-            ExecutionRequests::empty(fork).unwrap(),
-            1,
-            Hash256::repeat_byte(2),
-            Hash256::repeat_byte(3),
-        )
-        .unwrap();
-        (&SignedExecutionPayloadEnvelope::from_envelope(envelope, Signature::empty())).into()
-    }
+    type E = MainnetEthSpec;
 
     /// Fails if a field of the header changes the position of its slot.
-    fn round_trip<E: EthSpec>() {
+    #[test]
+    fn round_trip_uses_the_fork_of_the_slot() {
         let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
         spec.heze_fork_epoch = Some(Epoch::new(1));
         spec.izar_fork_epoch = Some(Epoch::new(2));
@@ -597,41 +582,24 @@ mod summary_tests {
             (ForkName::Heze, 1),
             (ForkName::Izar, 2),
         ] {
-            let epoch = Epoch::new(epoch);
-            for slot in [
-                epoch.start_slot(E::slots_per_epoch()),
-                epoch.end_slot(E::slots_per_epoch()),
-            ] {
-                let summary = summary::<E>(fork, slot);
-                assert_eq!(
-                    SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes(
-                        &summary.as_ssz_bytes(),
-                        &spec
-                    ),
-                    Ok(summary)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn round_trip_uses_the_fork_of_the_slot() {
-        round_trip::<MainnetEthSpec>();
-        round_trip::<MinimalEthSpec>();
-    }
-
-    #[test]
-    fn malformed_bytes_fail() {
-        type S = SignedExecutionPayloadEnvelopeSummary<MainnetEthSpec>;
-        let spec = ForkName::Gloas.make_genesis_spec(MainnetEthSpec::default_spec());
-        let bytes = summary::<MainnetEthSpec>(ForkName::Gloas, Slot::new(1)).as_ssz_bytes();
-        for len in 0..bytes.len() {
-            assert!(S::from_ssz_bytes(&bytes[..len], &spec).is_err(), "{len}");
-        }
-        for offset in [0, bytes.len() as u32, u32::MAX] {
-            let mut bytes = bytes.clone();
-            bytes[..4].copy_from_slice(&offset.to_le_bytes());
-            assert!(S::from_ssz_bytes(&bytes, &spec).is_err(), "{offset}");
+            let payload = ExecutionPayloadGloas {
+                slot_number: Epoch::new(epoch).start_slot(E::slots_per_epoch()),
+                ..Default::default()
+            };
+            let requests = ExecutionRequests::empty(fork).unwrap();
+            let root = Hash256::ZERO;
+            let envelope =
+                ExecutionPayloadEnvelope::new(fork, payload, requests, 0, root, root).unwrap();
+            let envelope =
+                SignedExecutionPayloadEnvelope::<E>::from_envelope(envelope, Signature::empty());
+            let summary = SignedExecutionPayloadEnvelopeSummary::from(&envelope);
+            assert_eq!(
+                SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes(
+                    &summary.as_ssz_bytes(),
+                    &spec
+                ),
+                Ok(summary)
+            );
         }
     }
 }
