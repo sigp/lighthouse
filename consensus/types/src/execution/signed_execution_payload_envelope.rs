@@ -370,10 +370,7 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 /// summary retains enough information to reconstruct the envelope from a body returned by the EL.
 #[superstruct(
     variants(Gloas, Heze, Izar),
-    variant_attributes(
-        derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode),
-        serde(bound = "E: EthSpec"),
-    )
+    variant_attributes(derive(Debug, Clone, PartialEq, Encode, Decode),)
 )]
 #[derive(Debug, Clone, PartialEq, Encode)]
 #[ssz(enum_behaviour = "transparent")]
@@ -482,15 +479,18 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
         self,
         payload_body: ExecutionPayloadBody<E>,
     ) -> SignedExecutionPayloadEnvelope<E> {
+        let payload = |header: ExecutionPayloadHeaderGloas<E>| {
+            header.into_payload(
+                payload_body.transactions,
+                payload_body.withdrawals,
+                payload_body.block_access_list,
+            )
+        };
         match self {
             Self::Gloas(summary) => {
                 SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
                     message: ExecutionPayloadEnvelopeGloas {
-                        payload: summary.payload_header.into_payload(
-                            payload_body.transactions,
-                            payload_body.withdrawals,
-                            payload_body.block_access_list,
-                        ),
+                        payload: payload(summary.payload_header),
                         execution_requests: summary.execution_requests,
                         builder_index: summary.builder_index,
                         beacon_block_root: summary.beacon_block_root,
@@ -502,11 +502,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
             Self::Heze(summary) => {
                 SignedExecutionPayloadEnvelope::Heze(SignedExecutionPayloadEnvelopeHeze {
                     message: ExecutionPayloadEnvelopeHeze {
-                        payload: summary.payload_header.into_payload(
-                            payload_body.transactions,
-                            payload_body.withdrawals,
-                            payload_body.block_access_list,
-                        ),
+                        payload: payload(summary.payload_header),
                         execution_requests: summary.execution_requests,
                         builder_index: summary.builder_index,
                         beacon_block_root: summary.beacon_block_root,
@@ -518,11 +514,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
             Self::Izar(summary) => {
                 SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
                     message: ExecutionPayloadEnvelopeIzar {
-                        payload: summary.payload_header.into_payload(
-                            payload_body.transactions,
-                            payload_body.withdrawals,
-                            payload_body.block_access_list,
-                        ),
+                        payload: payload(summary.payload_header),
                         execution_requests: summary.execution_requests,
                         builder_index: summary.builder_index,
                         beacon_block_root: summary.beacon_block_root,
@@ -549,7 +541,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
 }
 
 #[cfg(test)]
-mod gloas_tests {
+mod tests {
     use super::*;
     use crate::Spec;
 
