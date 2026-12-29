@@ -155,10 +155,10 @@ async fn gloas_envelope_blobs_produce_valid_columns() {
     let bid = signed_block
         .message()
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .expect("Gloas block should have a payload bid");
     assert!(
-        !bid.message.blob_kzg_commitments.is_empty(),
+        !bid.blob_kzg_commitments.is_empty(),
         "Block should have blob KZG commitments"
     );
 

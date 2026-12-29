@@ -503,12 +503,7 @@ impl TestRig {
     /// return the blobs with the block, so the columns are built from the blobs held by the mock
     /// EL.
     pub fn next_block_sampling_columns(&self) -> DataColumnSidecarList<E> {
-        let Ok(bid) = self
-            .next_block
-            .message()
-            .body()
-            .signed_execution_payload_bid()
-        else {
+        let Ok(bid) = self.next_block.message().body().execution_payload_bid() else {
             return self.next_data_columns.clone().unwrap_or_default();
         };
         let blobs = self
@@ -520,7 +515,7 @@ impl TestRig {
                 bundle
                     .commitments
                     .iter()
-                    .eq(bid.message.blob_kzg_commitments.iter())
+                    .eq(bid.blob_kzg_commitments.iter())
             })
             .expect("the mock EL should hold the blobs of the next block")
             .blobs
@@ -2470,7 +2465,7 @@ async fn rpc_columns_notify_after_deferred_envelope_import() {
         .next_block
         .message()
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .expect("Gloas payload bid");
     let blobs = {
         let generator = rig._harness.execution_block_generator();
@@ -2481,7 +2476,7 @@ async fn rpc_columns_notify_after_deferred_envelope_import() {
                 bundle
                     .commitments
                     .iter()
-                    .eq(bid.message.blob_kzg_commitments.iter())
+                    .eq(bid.blob_kzg_commitments.iter())
             })
             .expect("blobs for next block")
             .blobs
@@ -2722,7 +2717,7 @@ async fn reconstructed_columns_notify_after_deferred_envelope_import() {
         .next_block
         .message()
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .expect("Gloas payload bid");
     let blobs = {
         let generator = rig._harness.execution_block_generator();
@@ -2733,7 +2728,7 @@ async fn reconstructed_columns_notify_after_deferred_envelope_import() {
                 bundle
                     .commitments
                     .iter()
-                    .eq(bid.message.blob_kzg_commitments.iter())
+                    .eq(bid.blob_kzg_commitments.iter())
             })
             .expect("blobs for next block")
             .blobs
