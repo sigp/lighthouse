@@ -10,8 +10,8 @@ use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
     BeaconState, ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelopeRef, Hash256, InconsistentFork, SignedBeaconBlock,
-    SignedExecutionPayloadEnvelope, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelopeRef, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
+    consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
 use crate::payload_envelope_verification::observed_payload_envelopes::ObservedPayloadEnvelopes;
@@ -72,16 +72,6 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
             block: block.slot(),
             envelope: envelope.slot(),
         });
-    }
-
-    // Ensure the envelope is the correct structure for the fork of its block.
-    let fork_at_slot = block.fork_name_unchecked();
-    let object_fork = envelope.fork_name_unchecked();
-    if object_fork != fork_at_slot {
-        return Err(EnvelopeError::InconsistentFork(InconsistentFork {
-            fork_at_slot,
-            object_fork,
-        }));
     }
 
     if envelope.parent_beacon_block_root() != block.parent_root() {
@@ -818,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inconsistent_fork() {
+    fn test_envelope_of_another_fork() {
         let slot = Slot::new(10);
         let builder_index = 1;
         let block_hash = ExecutionBlockHash::repeat_byte(0xcd);
@@ -840,8 +830,12 @@ mod tests {
             &bid,
             Slot::new(0),
         );
-        assert!(matches!(result, Err(EnvelopeError::InconsistentFork(_))));
+        assert!(matches!(
+            result,
+            Err(EnvelopeError::ExecutionRequestsRootMismatch { .. })
+        ));
     }
+
     #[test]
     fn test_builder_index_mismatch() {
         let slot = Slot::new(10);
