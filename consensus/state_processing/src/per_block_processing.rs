@@ -572,7 +572,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 
     if bid_parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
-        let empty_requests = ExecutionRequests::empty(requests.fork_name())
+        let empty_requests = ExecutionRequests::empty(requests.fork_name_unchecked())
             .map_err(BlockProcessingError::InconsistentStateFork)?;
         block_verify!(
             requests == empty_requests.to_ref(),

@@ -1640,8 +1640,19 @@ fn process_parent(
     )
 }
 
+/// Non-empty Gloas requests. The deposit request is always queued, so it shows the requests ran.
 fn gloas_requests_with_builder_exit() -> ExecutionRequestsGloas<Spec> {
     let mut requests = ExecutionRequestsGloas::<Spec>::default();
+    requests
+        .deposits
+        .push(DepositRequest {
+            pubkey: PublicKeyBytes::empty(),
+            withdrawal_credentials: Hash256::ZERO,
+            amount: 1,
+            signature: SignatureBytes::empty(),
+            index: 0,
+        })
+        .unwrap();
     requests
         .builder_exits
         .push(BuilderExitRequest {
@@ -1694,8 +1705,13 @@ async fn pre_fork_full_parent_requests_commit_to_the_gloas_root() {
     ));
 
     set_parent_bid(&mut state, gloas_root);
+    let pending_deposits = state.pending_deposits().unwrap().len();
     process_parent(&mut state, &block, &spec).unwrap();
     assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+    assert_eq!(
+        state.pending_deposits().unwrap().len(),
+        pending_deposits + 1
+    );
 }
 
 #[tokio::test]
@@ -1741,8 +1757,13 @@ async fn post_fork_full_parent_requests_commit_to_the_heze_root() {
     ));
 
     set_parent_bid(&mut state, heze_root);
+    let pending_deposits = state.pending_deposits().unwrap().len();
     process_parent(&mut state, &block, &spec).unwrap();
     assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+    assert_eq!(
+        state.pending_deposits().unwrap().len(),
+        pending_deposits + 1
+    );
 }
 
 #[tokio::test]
