@@ -549,6 +549,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attestation_2: IndexedAttestation::Electra(a.attestation_2).to_gloas()?,
                     },
                     AttesterSlashing::Gloas(a) => a,
+                    AttesterSlashing::Izar(a) => AttesterSlashingGloas {
+                        attestation_1: IndexedAttestation::Izar(a.attestation_1).to_gloas()?,
+                        attestation_2: IndexedAttestation::Izar(a.attestation_2).to_gloas()?,
+                    },
                 })
             })
             .collect::<Result<Vec<_>, ssz_types::Error>>()
@@ -558,10 +562,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .into_iter()
             .filter_map(|a| match a {
                 Attestation::Base(_) => None,
+                Attestation::Izar(_) => Some(Err(BlockProductionError::InvalidBlockVariant(
+                    "Izar attestation in a Gloas block".to_owned(),
+                ))),
                 // Convert Electra attestations left over from before the fork into the Gloas
                 // type. The SSZ bytes are the same, only the hash tree root differs.
                 // TODO(post-gloas): remove this conversion once mainnet has forked to Gloas.
-                Attestation::Electra(a) => Some(AttestationGloas {
+                Attestation::Electra(a) => Some(Ok(AttestationGloas {
                     aggregation_bits: ProgressiveBitList::from_bytes(
                         a.aggregation_bits.into_bytes(),
                     )
@@ -572,10 +579,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     data: a.data,
                     signature: a.signature,
                     committee_bits: a.committee_bits,
-                }),
-                Attestation::Gloas(a) => Some(a),
+                })),
+                Attestation::Gloas(a) => Some(Ok(a)),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let slot = state.slot();
 

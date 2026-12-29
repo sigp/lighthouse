@@ -1851,6 +1851,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         .committee_index()
                         .ok_or(Error::AttestationCommitteeIndexNotSet)?,
                 ),
+            // Izar has no aggregates.
+            AttestationRef::Izar(_) => Ok(None),
         }
     }
 
@@ -6219,6 +6221,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         IndexedAttestation::Gloas(slashing.attestation_1),
                         IndexedAttestation::Gloas(slashing.attestation_2),
                     ),
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a pre-Izar block".to_owned(),
+                        ));
+                    }
                 };
                 match (attestation_1.to_electra(), attestation_2.to_electra()) {
                     (Ok(attestation_1), Ok(attestation_2)) => {
@@ -6240,6 +6247,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         block_slot = %slot,
                         "Dropping post-Electra attester slashing in pre-Electra block production"
                     ),
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a pre-Izar block".to_owned(),
+                        ));
+                    }
                 }
             }
         }
@@ -6254,6 +6266,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     block_slot = %slot,
                     "Dropping Gloas attestation in pre-Gloas block production"
                 ),
+                Attestation::Izar(_) => {
+                    return Err(BlockProductionError::InvalidBlockVariant(
+                        "Izar attestation in a pre-Izar block".to_owned(),
+                    ));
+                }
             }
         }
 

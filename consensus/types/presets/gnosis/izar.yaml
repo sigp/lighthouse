@@ -1,1 +1,8 @@
 # Gnosis preset - Izar
+
+# Max operations per block
+# ---------------------------------------------------------------
+# 2**4 (= 16)
+MAX_ATTESTATIONS_IZAR: 16
+# 2**6 (= 64)
+MAX_ATTESTER_SLASHINGS_IZAR: 64

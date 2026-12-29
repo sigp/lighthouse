@@ -8,10 +8,10 @@ use std::borrow::{Borrow, Cow};
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{
-    AbstractExecPayload, AttesterSlashingRef, BeaconBlockRef, BeaconState, BeaconStateError,
-    BuilderIndex, ChainSpec, DepositData, Domain, Epoch, EthSpec, Fork, Hash256, InconsistentFork,
-    IndexedAttestation, IndexedAttestationRef, IndexedPayloadAttestation, ProposerSlashingRef,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeaderRef,
+    AbstractExecPayload, AttestationSignatureRef, AttesterSlashingRef, BeaconBlockRef, BeaconState,
+    BeaconStateError, BuilderIndex, ChainSpec, DepositData, Domain, Epoch, EthSpec, Fork, Hash256,
+    InconsistentFork, IndexedAttestation, IndexedAttestationRef, IndexedPayloadAttestation,
+    ProposerSlashingRef, SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeaderRef,
     SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBidRef,
     SignedProposerPreferences, SignedRoot, SignedVoluntaryExit, SigningData, Slot, SyncAggregate,
     SyncAggregatorSelectionData, consts::gloas::BUILDER_INDEX_SELF_BUILD,
@@ -318,7 +318,7 @@ fn block_header_signature_set<'a, E: EthSpec>(
 pub fn indexed_attestation_signature_set<'a, 'b, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
-    signature: &'a AggregateSignature,
+    signature: AttestationSignatureRef<'a, E>,
     indexed_attestation: IndexedAttestationRef<'b, E>,
     spec: &'a ChainSpec,
 ) -> Result<SignatureSet<'a>>
@@ -342,14 +342,22 @@ where
 
     let message = indexed_attestation.data().signing_root(domain);
 
-    Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+    match signature {
+        AttestationSignatureRef::Bls(signature) => {
+            Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+        }
+        AttestationSignatureRef::Xmss(signatures) => {
+            let signers = indexed_attestation.attesting_indices_to_vec();
+            xmss_signature_set(&signers, signatures, message)
+        }
+    }
 }
 
 /// Returns the signature set for the given `indexed_attestation` but pubkeys are supplied directly
 /// instead of from the state.
 pub fn indexed_attestation_signature_set_from_pubkeys<'a, 'b, E, F>(
     get_pubkey: F,
-    signature: &'a AggregateSignature,
+    signature: AttestationSignatureRef<'a, E>,
     indexed_attestation: &'b IndexedAttestation<E>,
     fork: &Fork,
     genesis_validators_root: Hash256,
@@ -375,7 +383,15 @@ where
 
     let message = indexed_attestation.data().signing_root(domain);
 
-    Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+    match signature {
+        AttestationSignatureRef::Bls(signature) => {
+            Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+        }
+        AttestationSignatureRef::Xmss(signatures) => {
+            let signers = indexed_attestation.attesting_indices_to_vec();
+            xmss_signature_set(&signers, signatures, message)
+        }
+    }
 }
 
 pub fn indexed_payload_attestation_signature_set<'a, 'b, E, F>(

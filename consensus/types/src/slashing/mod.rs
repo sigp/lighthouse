@@ -3,7 +3,7 @@ mod proposer_slashing;
 
 pub use attester_slashing::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingElectra, AttesterSlashingGloas,
-    AttesterSlashingOnDisk, AttesterSlashingRef, AttesterSlashingRefOnDisk,
+    AttesterSlashingIzar, AttesterSlashingOnDisk, AttesterSlashingRef, AttesterSlashingRefOnDisk,
 };
 pub use proposer_slashing::{
     ProposerSlashing, ProposerSlashingBase, ProposerSlashingIzar, ProposerSlashingOnDisk,

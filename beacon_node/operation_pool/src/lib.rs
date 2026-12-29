@@ -335,6 +335,7 @@ impl<E: EthSpec> OperationPool<E> {
         validity_filter: impl FnMut(&CompactAttestationRef<'a, E>) -> bool + Send,
         spec: &'a ChainSpec,
     ) -> impl Iterator<Item = AttMaxCover<'a, E>> + Send {
+        let is_izar = state.fork_name_unchecked().izar_enabled();
         all_attestations
             .get_attestations(checkpoint_key)
             .filter(|att| {
@@ -342,7 +343,11 @@ impl<E: EthSpec> OperationPool<E> {
                     && state.slot() <= att.data.slot + E::slots_per_epoch()
             })
             .filter(validity_filter)
-            .filter(|att| !att.indexed.signature().is_infinity())
+            // A block can only include attestations with the signature type of its fork.
+            .filter(move |att| match att.indexed.signature_bls() {
+                Ok(signature) => !is_izar && !signature.is_infinity(),
+                Err(_) => is_izar,
+            })
             .filter_map(move |att| {
                 AttMaxCover::new(att, state, reward_cache, total_active_balance, spec)
             })
@@ -422,7 +427,9 @@ impl<E: EthSpec> OperationPool<E> {
             )
             .inspect(|_| num_curr_valid += 1);
 
-        let curr_epoch_limit = if fork_name.electra_enabled() {
+        let curr_epoch_limit = if fork_name.izar_enabled() {
+            E::MaxAttestationsIzar::to_usize()
+        } else if fork_name.electra_enabled() {
             E::MaxAttestationsElectra::to_usize()
         } else {
             E::MaxAttestations::to_usize()
@@ -556,14 +563,20 @@ impl<E: EthSpec> OperationPool<E> {
         let reader = self.attester_slashings.read();
 
         let relevant_attester_slashings = reader.iter().flat_map(|slashing| {
-            if slashing.signature_is_still_valid(&state.fork()) {
+            // A block can only include slashings with the signature type of its fork.
+            if slashing.signature_is_still_valid(&state.fork())
+                && slashing.as_inner().as_izar().is_ok()
+                    == state.fork_name_unchecked().izar_enabled()
+            {
                 AttesterSlashingMaxCover::new(slashing.as_inner().to_ref(), to_be_slashed, state)
             } else {
                 None
             }
         });
 
-        let max_attester_slashings = if state.fork_name_unchecked().electra_enabled() {
+        let max_attester_slashings = if state.fork_name_unchecked().izar_enabled() {
+            E::MaxAttesterSlashingsIzar::to_usize()
+        } else if state.fork_name_unchecked().electra_enabled() {
             E::max_attester_slashings_electra()
         } else {
             E::MaxAttesterSlashings::to_usize()

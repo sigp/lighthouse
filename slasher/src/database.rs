@@ -22,9 +22,9 @@ use tracing::info;
 use tree_hash::TreeHash;
 use types::{
     AttestationData, ChainSpec, Epoch, EthSpec, Hash256, IndexedAttestation,
-    IndexedAttestationBase, IndexedAttestationElectra, IndexedAttestationGloas, ProposerSlashing,
-    ProposerSlashingBase, ProposerSlashingIzar, SignedBeaconBlockHeader,
-    SignedBeaconBlockHeaderBase, SignedBeaconBlockHeaderIzar, Slot,
+    IndexedAttestationBase, IndexedAttestationElectra, IndexedAttestationGloas,
+    IndexedAttestationIzar, ProposerSlashing, ProposerSlashingBase, ProposerSlashingIzar,
+    SignedBeaconBlockHeader, SignedBeaconBlockHeaderBase, SignedBeaconBlockHeaderIzar, Slot,
 };
 
 /// Current database schema version, to check compatibility of on-disk DB with software.
@@ -545,6 +545,10 @@ impl<E: EthSpec> SlasherDB<E> {
             .ok_or(Error::MissingIndexedAttestation {
                 id: indexed_attestation_id.as_u64(),
             })?;
+        // The first SSZ offset is different in Izar, so only an Izar attestation decodes here.
+        if let Ok(attestation) = IndexedAttestationIzar::from_ssz_bytes(&bytes) {
+            return Ok(IndexedAttestation::Izar(attestation));
+        }
         let indexed_attestation_on_disk: IndexedAttestationOnDisk = ssz_decode(bytes)?;
         indexed_attestation_on_disk.into_indexed_attestation(&self.spec)
     }

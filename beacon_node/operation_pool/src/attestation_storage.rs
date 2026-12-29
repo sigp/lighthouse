@@ -7,7 +7,8 @@ use superstruct::superstruct;
 use typenum::Unsigned;
 use types::{
     Attestation, AttestationData, BeaconState, Checkpoint, Epoch, EthSpec, Hash256, Slot,
-    attestation::{AttestationBase, AttestationElectra, AttestationGloas},
+    attestation::{AttestationBase, AttestationElectra, AttestationGloas, AttestationIzar},
+    xmss_ext::XmssSignatures,
 };
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
@@ -25,7 +26,7 @@ pub struct CompactAttestationData {
 }
 
 #[superstruct(
-    variants(Base, Electra, Gloas),
+    variants(Base, Electra, Gloas, Izar),
     variant_attributes(derive(Debug, PartialEq,))
 )]
 #[derive(Debug, PartialEq)]
@@ -35,10 +36,13 @@ pub struct CompactIndexedAttestation<E: EthSpec> {
     pub aggregation_bits: BitList<E::MaxValidatorsPerCommittee>,
     #[superstruct(only(Electra), partial_getter(rename = "aggregation_bits_electra"))]
     pub aggregation_bits: BitList<E::MaxValidatorsPerSlot>,
-    #[superstruct(only(Gloas), partial_getter(rename = "aggregation_bits_gloas"))]
+    #[superstruct(only(Gloas, Izar), partial_getter(rename = "aggregation_bits_gloas"))]
     pub aggregation_bits: ProgressiveBitList,
+    #[superstruct(only(Base, Electra, Gloas), partial_getter(rename = "signature_bls"))]
     pub signature: AggregateSignature,
-    #[superstruct(only(Electra, Gloas))]
+    #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
+    pub signature: XmssSignatures<E>,
+    #[superstruct(only(Electra, Gloas, Izar))]
     pub committee_bits: BitVector<E::MaxCommitteesPerSlot>,
 }
 
@@ -84,14 +88,14 @@ impl<E: EthSpec> SplitAttestation<E> {
                 CompactIndexedAttestation::Base(CompactIndexedAttestationBase {
                     attesting_indices,
                     aggregation_bits: attn.aggregation_bits,
-                    signature: attestation.signature().clone(),
+                    signature: attn.signature,
                 })
             }
             Attestation::Electra(attn) => {
                 CompactIndexedAttestation::Electra(CompactIndexedAttestationElectra {
                     attesting_indices,
                     aggregation_bits: attn.aggregation_bits,
-                    signature: attestation.signature().clone(),
+                    signature: attn.signature,
                     committee_bits: attn.committee_bits,
                 })
             }
@@ -99,7 +103,15 @@ impl<E: EthSpec> SplitAttestation<E> {
                 CompactIndexedAttestation::Gloas(CompactIndexedAttestationGloas {
                     attesting_indices,
                     aggregation_bits: attn.aggregation_bits,
-                    signature: attestation.signature().clone(),
+                    signature: attn.signature,
+                    committee_bits: attn.committee_bits,
+                })
+            }
+            Attestation::Izar(attn) => {
+                CompactIndexedAttestation::Izar(CompactIndexedAttestationIzar {
+                    attesting_indices,
+                    aggregation_bits: attn.aggregation_bits,
+                    signature: attn.signature,
                     committee_bits: attn.committee_bits,
                 })
             }
@@ -150,6 +162,12 @@ impl<E: EthSpec> CompactAttestationRef<'_, E> {
                 .enumerate()
                 .filter_map(|(index, bit)| if bit { Some(index as u64) } else { None })
                 .collect(),
+            CompactIndexedAttestation::Izar(indexed_att) => indexed_att
+                .committee_bits
+                .iter()
+                .enumerate()
+                .filter_map(|(index, bit)| if bit { Some(index as u64) } else { None })
+                .collect(),
         }
     }
 
@@ -169,6 +187,12 @@ impl<E: EthSpec> CompactAttestationRef<'_, E> {
                 })
             }
             CompactIndexedAttestation::Gloas(indexed_att) => Attestation::Gloas(AttestationGloas {
+                aggregation_bits: indexed_att.aggregation_bits.clone(),
+                data: self.attestation_data(),
+                signature: indexed_att.signature.clone(),
+                committee_bits: indexed_att.committee_bits.clone(),
+            }),
+            CompactIndexedAttestation::Izar(indexed_att) => Attestation::Izar(AttestationIzar {
                 aggregation_bits: indexed_att.aggregation_bits.clone(),
                 data: self.attestation_data(),
                 signature: indexed_att.signature.clone(),
