@@ -228,6 +228,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                 .num_total()
                 .saturating_sub(validators.num_enabled()),
             enabled = validators.num_enabled(),
+            enabled_xmss = validators.iter_xmss_signing_methods().count(),
             "Initialized validators"
         );
 
