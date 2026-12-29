@@ -280,22 +280,6 @@ mod gloas_tests {
 }
 
 #[cfg(test)]
-mod heze_tests {
-    use super::*;
-    use crate::Spec;
-
-    ssz_and_tree_hash_tests!(ExecutionPayloadEnvelopeHeze<Spec>);
-}
-
-#[cfg(test)]
-mod izar_tests {
-    use super::*;
-    use crate::Spec;
-
-    ssz_and_tree_hash_tests!(ExecutionPayloadEnvelopeIzar<Spec>);
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::MainnetEthSpec;
