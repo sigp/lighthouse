@@ -623,13 +623,16 @@ mod ssz_static {
     #[test]
     fn execution_payload_envelope() {
         SszStaticHandler::<ExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
+        // `run` skips Heze for now.
+        SszStaticHandler::<ExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only()
+            .run_for_fork(ForkName::Heze);
     }
 
     #[test]
     fn signed_execution_payload_envelope() {
         SszStaticHandler::<SignedExecutionPayloadEnvelopeGloas<Spec>, Spec>::gloas_only().run();
-        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only().run();
+        SszStaticHandler::<SignedExecutionPayloadEnvelopeHeze<Spec>, Spec>::heze_only()
+            .run_for_fork(ForkName::Heze);
     }
 
     #[test]
