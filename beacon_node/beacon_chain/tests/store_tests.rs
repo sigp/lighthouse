@@ -2185,11 +2185,59 @@ async fn heze_block_production_across_boundary() {
 
     // Build through the first Heze epoch, ending at the first slot of the next epoch
     let last_slot = (heze_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let heze_fork_slot = heze_fork_epoch.start_slot(E::slots_per_epoch());
     let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    let (slots, later_slots) = slots.split_at(heze_fork_slot.as_usize() - 2);
     let state = harness.get_current_state();
-    let (_, _, head_block_root, head_state) = harness
-        .add_attested_blocks_at_slots(state, &slots, &all_validators)
+    let (_, _, _, state) = harness
+        .add_attested_blocks_at_slots(state, slots, &all_validators)
         .await;
+
+    // The payload of the last Gloas block has a request, which the first Heze block carries. An odd
+    // validator has eth1 withdrawal credentials.
+    let mut requests = ExecutionRequestsGloas::<E>::default();
+    requests
+        .consolidations
+        .push(harness.make_switch_to_compounding_request(1))
+        .unwrap();
+    harness
+        .execution_block_generator()
+        .set_next_execution_requests(ExecutionRequests::Gloas(requests.clone()));
+    let (block_roots, _, head_block_root, head_state) = harness
+        .add_attested_blocks_at_slots(state, later_slots, &all_validators)
+        .await;
+
+    let first_heze_block_root: Hash256 = block_roots[&heze_fork_slot].into();
+    let first_heze_block = harness
+        .chain
+        .get_block(&first_heze_block_root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_heze_block
+            .message()
+            .body()
+            .parent_execution_requests()
+            .unwrap(),
+        ExecutionRequestsRef::Heze(&requests.into())
+    );
+    assert!(
+        head_state
+            .get_validator(1)
+            .unwrap()
+            .has_compounding_withdrawal_credential(&harness.spec),
+        "the first Heze block should process the consolidation request"
+    );
+    // The import of the envelope checks its withdrawals against the state of its block.
+    assert!(
+        harness
+            .chain
+            .get_payload_envelope(&first_heze_block_root, ForkName::Heze)
+            .unwrap()
+            .is_some(),
+        "the envelope of the first Heze block should be imported"
+    );
 
     assert_eq!(head_state.current_epoch(), heze_fork_epoch + 1);
     let state_json = serde_json::to_value(&head_state).unwrap();

@@ -238,30 +238,6 @@ impl<E: EthSpec> ExecutionRequests<E> {
             })
         }
     }
-
-    /// Converts the requests to the type that `fork` uses, one fork at a time.
-    ///
-    /// A block on a full parent from before its fork carries the parent's requests in the new
-    /// type. Request kinds that are new in a later fork start empty.
-    pub fn upgrade_to(self, fork: ForkName) -> Result<Self, InconsistentFork> {
-        let mut requests = self;
-        loop {
-            if requests.to_ref().matches_fork(fork) {
-                return Ok(requests);
-            }
-            requests = match requests {
-                Self::Gloas(r) if fork.heze_enabled() => Self::Heze((&r).into()),
-                Self::Heze(r) if fork.izar_enabled() => Self::Izar((&r).into()),
-                // There is no step from Electra, and no step to an older type.
-                other => {
-                    return Err(InconsistentFork {
-                        fork_at_slot: fork,
-                        object_fork: other.to_ref().fork_name(),
-                    });
-                }
-            };
-        }
-    }
 }
 
 impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
@@ -273,12 +249,6 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
             Self::Heze(r) => ExecutionRequests::Heze((*r).clone()),
             Self::Izar(r) => ExecutionRequests::Izar((*r).clone()),
         }
-    }
-
-    /// An owned copy of the requests in the type that `fork` uses. See
-    /// [`ExecutionRequests::upgrade_to`].
-    pub fn upgrade_to(&self, fork: ForkName) -> Result<ExecutionRequests<E>, InconsistentFork> {
-        self.cloned().upgrade_to(fork)
     }
 
     /// The first fork that uses this type.
@@ -480,33 +450,33 @@ impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloa
     }
 }
 
-impl<E: EthSpec> From<&ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
+impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
     /// Re-type the Gloas requests as the Heze variant.
     /// The Heze-only PQ registration request lists start empty.
-    fn from(requests: &ExecutionRequestsGloas<E>) -> Self {
+    fn from(requests: ExecutionRequestsGloas<E>) -> Self {
         Self {
-            deposits: requests.deposits.clone(),
-            withdrawals: requests.withdrawals.clone(),
-            consolidations: requests.consolidations.clone(),
-            builder_deposits: requests.builder_deposits.clone(),
-            builder_exits: requests.builder_exits.clone(),
+            deposits: requests.deposits,
+            withdrawals: requests.withdrawals,
+            consolidations: requests.consolidations,
+            builder_deposits: requests.builder_deposits,
+            builder_exits: requests.builder_exits,
             validator_pq_registrations: ProgressiveVariableList::default(),
             builder_pq_registrations: ProgressiveVariableList::default(),
         }
     }
 }
 
-impl<E: EthSpec> From<&ExecutionRequestsHeze<E>> for ExecutionRequestsIzar<E> {
+impl<E: EthSpec> From<ExecutionRequestsHeze<E>> for ExecutionRequestsIzar<E> {
     /// Re-type the Heze requests as the Izar variant.
-    fn from(requests: &ExecutionRequestsHeze<E>) -> Self {
+    fn from(requests: ExecutionRequestsHeze<E>) -> Self {
         Self {
-            deposits: requests.deposits.clone(),
-            withdrawals: requests.withdrawals.clone(),
-            consolidations: requests.consolidations.clone(),
-            builder_deposits: requests.builder_deposits.clone(),
-            builder_exits: requests.builder_exits.clone(),
-            validator_pq_registrations: requests.validator_pq_registrations.clone(),
-            builder_pq_registrations: requests.builder_pq_registrations.clone(),
+            deposits: requests.deposits,
+            withdrawals: requests.withdrawals,
+            consolidations: requests.consolidations,
+            builder_deposits: requests.builder_deposits,
+            builder_exits: requests.builder_exits,
+            validator_pq_registrations: requests.validator_pq_registrations,
+            builder_pq_registrations: requests.builder_pq_registrations,
         }
     }
 }
@@ -584,68 +554,9 @@ mod izar_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MainnetEthSpec, core::Address};
-    use bls::PublicKeyBytes;
+    use crate::MainnetEthSpec;
 
     type E = MainnetEthSpec;
-
-    fn gloas_requests() -> ExecutionRequestsGloas<E> {
-        let mut requests = ExecutionRequestsGloas::<E>::default();
-        requests
-            .builder_exits
-            .push(BuilderExitRequest {
-                source_address: Address::repeat_byte(1),
-                pubkey: PublicKeyBytes::empty(),
-            })
-            .unwrap();
-        requests
-    }
-
-    #[test]
-    fn upgrade_to_same_fork_is_unchanged() {
-        let requests = ExecutionRequests::Gloas(gloas_requests());
-        assert_eq!(requests.clone().upgrade_to(ForkName::Gloas), Ok(requests));
-    }
-
-    #[test]
-    fn upgrade_gloas_to_heze_and_izar_keeps_requests() {
-        let gloas = gloas_requests();
-        let requests = ExecutionRequests::Gloas(gloas.clone());
-
-        let ExecutionRequests::Heze(heze) = requests.clone().upgrade_to(ForkName::Heze).unwrap()
-        else {
-            panic!("expected Heze requests");
-        };
-        assert_eq!(heze.builder_exits, gloas.builder_exits);
-        assert!(heze.validator_pq_registrations.is_empty());
-        assert!(heze.builder_pq_registrations.is_empty());
-
-        let ExecutionRequests::Izar(izar) = requests.upgrade_to(ForkName::Izar).unwrap() else {
-            panic!("expected Izar requests");
-        };
-        assert_eq!(izar.builder_exits, gloas.builder_exits);
-        assert!(izar.validator_pq_registrations.is_empty());
-        assert!(izar.builder_pq_registrations.is_empty());
-    }
-
-    #[test]
-    fn upgrade_to_older_fork_fails() {
-        let requests = ExecutionRequests::<E>::empty(ForkName::Heze).unwrap();
-        assert_eq!(
-            requests.upgrade_to(ForkName::Gloas),
-            Err(InconsistentFork {
-                fork_at_slot: ForkName::Gloas,
-                object_fork: ForkName::Heze,
-            })
-        );
-    }
-
-    #[test]
-    fn upgrade_from_electra_fails() {
-        let requests = ExecutionRequests::<E>::empty(ForkName::Fulu).unwrap();
-        assert!(matches!(requests, ExecutionRequests::Electra(_)));
-        assert!(requests.upgrade_to(ForkName::Gloas).is_err());
-    }
 
     #[test]
     fn empty_before_electra_fails() {

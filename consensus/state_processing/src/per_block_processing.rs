@@ -644,16 +644,44 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     let parent_block_hash = parent_bid.block_hash;
     let parent_epoch = parent_slot.epoch(E::slots_per_epoch());
 
-    // The caller converts requests from before the fork to the state's type.
+    // The requests have the type of the state's fork, or of the fork before it if the parent is from
+    // before the fork.
     let state_fork = state.fork_name_unchecked();
-    if !requests.matches_fork(state_fork) {
-        return Err(BlockProcessingError::InconsistentStateFork(
-            InconsistentFork {
-                fork_at_slot: state_fork,
-                object_fork: requests.fork_name(),
-            },
-        ));
-    }
+    let heze_requests = match (state_fork, requests) {
+        (ForkName::Gloas | ForkName::Heze, ExecutionRequestsRef::Gloas(_)) => None,
+        // [New in Heze:EIP8483]
+        (ForkName::Heze, ExecutionRequestsRef::Heze(requests)) => Some(requests),
+        // [Modified in Izar:EIP8530] PQ registrations are not processed
+        (ForkName::Izar, ExecutionRequestsRef::Heze(_) | ExecutionRequestsRef::Izar(_)) => None,
+        (
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu,
+            ExecutionRequestsRef::Electra(_)
+            | ExecutionRequestsRef::Gloas(_)
+            | ExecutionRequestsRef::Heze(_)
+            | ExecutionRequestsRef::Izar(_),
+        )
+        | (
+            ForkName::Gloas,
+            ExecutionRequestsRef::Electra(_)
+            | ExecutionRequestsRef::Heze(_)
+            | ExecutionRequestsRef::Izar(_),
+        )
+        | (ForkName::Heze, ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Izar(_))
+        | (ForkName::Izar, ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Gloas(_)) => {
+            return Err(BlockProcessingError::InconsistentStateFork(
+                InconsistentFork {
+                    fork_at_slot: state_fork,
+                    object_fork: requests.fork_name(),
+                },
+            ));
+        }
+    };
 
     verify_execution_request_list_lengths(requests)?;
 
@@ -696,7 +724,7 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     )?;
     process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
     // [New in Heze:EIP8483] [Removed in Izar:EIP8530]
-    if let ExecutionRequestsRef::Heze(requests) = requests {
+    if let Some(requests) = heze_requests {
         process_operations::process_validator_pq_registration_requests(
             state,
             &requests.validator_pq_registrations,

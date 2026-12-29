@@ -38,8 +38,8 @@ fn gwei_to_wei(gwei: u64) -> Uint256 {
 /// Data needed to construct an `ExecutionPayloadEnvelope`, carried by the local candidate and
 /// materialized only if it wins.
 ///
-/// Fork-coupling seam: `payload`/`execution_requests` are concrete Gloas types. Selection never
-/// inspects them.
+/// Fork-coupling seam: `payload` is a concrete Gloas type. Selection never inspects `payload` or
+/// `execution_requests`.
 pub struct ExecutionPayloadData<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
     pub execution_requests: ExecutionRequests<E>,

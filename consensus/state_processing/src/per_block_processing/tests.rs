@@ -9,7 +9,7 @@ use crate::per_block_processing::errors::{
 use crate::{BlockReplayError, BlockReplayer, per_block_processing};
 use crate::{
     BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot, VerifySignatures,
-    per_block_processing::process_operations,
+    per_block_processing::{apply_parent_execution_payload, process_operations},
 };
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, Signature, SignatureBytes};
@@ -1682,7 +1682,7 @@ fn spec_with_heze_at_epoch_1(spec: &ChainSpec) -> ChainSpec {
 async fn parent_execution_requests_must_be_empty_on_empty_parent() {
     let (mut state, spec) = get_heze_state().await;
     set_parent_bid(&mut state, Hash256::ZERO);
-    let requests = ExecutionRequestsHeze::from(&gloas_requests_with_builder_exit());
+    let requests = ExecutionRequestsHeze::from(gloas_requests_with_builder_exit());
     let block = heze_block_on_parent(false, requests, &spec);
 
     assert!(matches!(
@@ -1696,7 +1696,7 @@ async fn pre_fork_full_parent_requests_commit_to_the_gloas_root() {
     let (mut state, spec) = get_heze_state().await;
     let spec = spec_with_heze_at_epoch_1(&spec);
     let gloas_requests = gloas_requests_with_builder_exit();
-    let heze_requests = ExecutionRequestsHeze::from(&gloas_requests);
+    let heze_requests = ExecutionRequestsHeze::from(gloas_requests.clone());
     let block = heze_block_on_parent(true, heze_requests.clone(), &spec);
 
     // The parent bid commits to the Gloas root. The Heze root of the same requests differs.
@@ -1745,7 +1745,7 @@ async fn pre_fork_full_parent_rejects_pq_registration_requests() {
 async fn post_fork_full_parent_requests_commit_to_the_heze_root() {
     let (mut state, spec) = get_heze_state().await;
     let gloas_requests = gloas_requests_with_builder_exit();
-    let heze_requests = ExecutionRequestsHeze::from(&gloas_requests);
+    let heze_requests = ExecutionRequestsHeze::from(gloas_requests.clone());
     let block = heze_block_on_parent(true, heze_requests.clone(), &spec);
     let gloas_root = gloas_requests.tree_hash_root();
     let heze_root = heze_requests.tree_hash_root();
@@ -1798,8 +1798,17 @@ async fn izar_block_on_full_heze_parent_with_pq_registration() {
     let mut spec = (*spec).clone();
     spec.izar_fork_epoch = Some(Epoch::new(1));
     crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
-    process_full_parent_in_izar(&mut state, ExecutionRequestsIzar::from(&requests), &spec).unwrap();
-    assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+    let mut izar_state = state.clone();
+    process_full_parent_in_izar(&mut izar_state, requests.clone().into(), &spec).unwrap();
+    assert_eq!(
+        *izar_state.latest_block_hash().unwrap(),
+        parent_block_hash()
+    );
+
+    // Block production applies the requests in the type of the parent.
+    apply_parent_execution_payload(&mut state, ExecutionRequestsRef::Heze(&requests), &spec)
+        .unwrap();
+    assert_eq!(state, izar_state);
 }
 
 /// Izar always hashes the requests with its own type, even if the parent bid is from Gloas.
@@ -1810,7 +1819,7 @@ async fn izar_block_on_full_gloas_parent_commits_to_the_izar_root() {
     spec.izar_fork_epoch = Some(Epoch::new(1));
     crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
     let gloas_requests = gloas_requests_with_builder_exit();
-    let requests = ExecutionRequestsIzar::from(&ExecutionRequestsHeze::from(&gloas_requests));
+    let requests = ExecutionRequestsIzar::from(ExecutionRequestsHeze::from(gloas_requests.clone()));
     let gloas_root = gloas_requests.tree_hash_root();
     let izar_root = requests.tree_hash_root();
 
@@ -1827,22 +1836,63 @@ async fn izar_block_on_full_gloas_parent_commits_to_the_izar_root() {
     assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
 }
 
+/// Block production applies the requests of a full Gloas parent to a Heze state without conversion.
+#[tokio::test]
+async fn apply_gloas_requests_to_heze_state() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.eth1_address_withdrawal_prefix_byte,
+        address,
+    );
+    let pubkey = state.get_validator(0).unwrap().pubkey;
+    let mut requests = gloas_requests_with_builder_exit();
+    requests
+        .consolidations
+        .push(ConsolidationRequest {
+            source_address: address,
+            source_pubkey: pubkey,
+            target_pubkey: pubkey,
+        })
+        .unwrap();
+    set_parent_bid(&mut state, Hash256::ZERO);
+
+    let mut converted_state = state.clone();
+    apply_parent_execution_payload(&mut state, ExecutionRequestsRef::Gloas(&requests), &spec)
+        .unwrap();
+    assert!(
+        state
+            .get_validator(0)
+            .unwrap()
+            .has_compounding_withdrawal_credential(&spec),
+        "the consolidation request should be processed"
+    );
+    apply_parent_execution_payload(
+        &mut converted_state,
+        ExecutionRequestsRef::Heze(&requests.into()),
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(state, converted_state);
+}
+
 #[tokio::test]
 async fn apply_parent_execution_payload_rejects_requests_of_another_fork() {
     let (mut state, spec) = get_heze_state().await;
     set_parent_bid(&mut state, Hash256::ZERO);
-    let requests = gloas_requests_with_builder_exit();
 
     assert!(matches!(
-        crate::per_block_processing::apply_parent_execution_payload(
+        apply_parent_execution_payload(
             &mut state,
-            ExecutionRequestsRef::Gloas(&requests),
+            ExecutionRequestsRef::Izar(&ExecutionRequestsIzar::default()),
             &spec,
         ),
         Err(BlockProcessingError::InconsistentStateFork(
             InconsistentFork {
                 fork_at_slot: ForkName::Heze,
-                object_fork: ForkName::Gloas,
+                object_fork: ForkName::Izar,
             }
         ))
     ));

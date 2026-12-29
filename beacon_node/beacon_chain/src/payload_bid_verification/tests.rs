@@ -15,9 +15,9 @@ use types::{
     Address, BeaconState, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint,
     Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests,
-    ExecutionRequestsGloas, Hash256, ProposerPreferences, SignedBeaconBlock,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -331,20 +331,22 @@ impl TestContext {
         slot: Slot,
         builder_exit: BuilderExitRequest,
     ) {
-        let mut execution_requests = ExecutionRequestsGloas::<E>::default();
-        execution_requests.builder_exits.push(builder_exit).unwrap();
         let fork_name = self.spec.fork_name_at_slot::<E>(slot);
+        let mut execution_requests = ExecutionRequests::<E>::empty(fork_name).unwrap();
+        execution_requests
+            .builder_exits_mut()
+            .unwrap()
+            .push(builder_exit)
+            .unwrap();
         let envelope = ExecutionPayloadEnvelope::new(
             fork_name,
             ExecutionPayloadGloas::default(),
-            ExecutionRequests::Gloas(execution_requests)
-                .upgrade_to(fork_name)
-                .expect("Gloas requests upgrade to any later fork"),
+            execution_requests,
             0,
             Hash256::ZERO,
             Hash256::ZERO,
         )
-        .expect("upgraded requests match the fork");
+        .expect("the requests match the fork");
         self.store
             .put_payload_envelope(
                 &block_root,

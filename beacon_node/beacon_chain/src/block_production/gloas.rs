@@ -196,18 +196,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 BlockProductionError::BeaconChain(Box::new(BeaconChainError::ForkChoiceError(e)))
             })?;
 
-        // The parent's execution requests (if building on full), in the type of the block's
-        // fork. A parent from before the fork has requests of the older type.
+        // The parent's execution requests (if building on full), in the type of the parent's fork.
         let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
         let parent_execution_requests = if should_build_on_full {
             let summary = parent_envelope
                 .as_ref()
                 .ok_or(BlockProductionError::MissingParentExecutionPayload)?;
-            summary.execution_requests().upgrade_to(fork_name)
+            summary.execution_requests().cloned()
         } else {
-            ExecutionRequests::empty(fork_name)
-        }
-        .map_err(BlockProductionError::InconsistentFork)?;
+            ExecutionRequests::empty(fork_name).map_err(BlockProductionError::InconsistentFork)?
+        };
 
         // Part 1/3 (blocking)
         //
@@ -748,7 +746,16 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         bls_to_execution_changes,
                     )
                     .map_err(BlockProductionError::SszTypesError)?,
-                    parent_execution_requests: parent_execution_requests.as_gloas()?.clone(),
+                    parent_execution_requests: match parent_execution_requests {
+                        ExecutionRequests::Gloas(requests) => requests,
+                        ExecutionRequests::Electra(_)
+                        | ExecutionRequests::Heze(_)
+                        | ExecutionRequests::Izar(_) => {
+                            return Err(BlockProductionError::InvalidBlockVariant(
+                                "Gloas block with parent requests of another fork".to_owned(),
+                            ));
+                        }
+                    },
                     signed_execution_payload_bid,
                     payload_attestations: ProgressiveVariableList::try_from_iter(
                         payload_attestations,
@@ -779,7 +786,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         bls_to_execution_changes,
                     )
                     .map_err(BlockProductionError::SszTypesError)?,
-                    parent_execution_requests: parent_execution_requests.as_heze()?.clone(),
+                    parent_execution_requests: match parent_execution_requests {
+                        ExecutionRequests::Gloas(requests) => requests.into(),
+                        ExecutionRequests::Heze(requests) => requests,
+                        ExecutionRequests::Electra(_) | ExecutionRequests::Izar(_) => {
+                            return Err(BlockProductionError::InvalidBlockVariant(
+                                "Heze block with parent requests of another fork".to_owned(),
+                            ));
+                        }
+                    },
                     signed_execution_payload_bid,
                     payload_attestations: ProgressiveVariableList::try_from_iter(
                         payload_attestations,
@@ -810,7 +825,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         bls_to_execution_changes,
                     )
                     .map_err(BlockProductionError::SszTypesError)?,
-                    parent_execution_requests: parent_execution_requests.as_izar()?.clone(),
+                    parent_execution_requests: match parent_execution_requests {
+                        ExecutionRequests::Heze(requests) => requests.into(),
+                        ExecutionRequests::Izar(requests) => requests,
+                        ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
+                            return Err(BlockProductionError::InvalidBlockVariant(
+                                "Izar block with parent requests of another fork".to_owned(),
+                            ));
+                        }
+                    },
                     signed_execution_payload_bid,
                     payload_attestations: ProgressiveVariableList::try_from_iter(
                         payload_attestations,
@@ -1386,11 +1409,11 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
     let withdrawals = if is_parent_block_full {
         if let Some(envelope) = parent_envelope {
             let mut withdrawals_state = state.clone();
-            let requests = envelope
-                .execution_requests()
-                .upgrade_to(state.fork_name_unchecked())
-                .map_err(BlockProductionError::InconsistentFork)?;
-            apply_parent_execution_payload(&mut withdrawals_state, requests.to_ref(), spec)?;
+            apply_parent_execution_payload(
+                &mut withdrawals_state,
+                envelope.execution_requests(),
+                spec,
+            )?;
             Withdrawals::<T::EthSpec>::from(get_expected_withdrawals(&withdrawals_state, spec)?)
                 .into()
         } else {
