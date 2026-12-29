@@ -752,20 +752,20 @@ pub fn verify_execution_request_list_lengths<E: EthSpec>(
         ),
     ];
     // [New in Heze:EIP8483]
-    if matches!(
-        requests,
-        ExecutionRequestsRef::Heze(_) | ExecutionRequestsRef::Izar(_)
-    ) {
-        checks.push((
-            "validator_pq_registration_requests",
-            requests.validator_pq_registrations()?.len(),
-            E::MaxValidatorPqRegistrationRequestsPerPayload::to_usize(),
-        ));
-        checks.push((
-            "builder_pq_registration_requests",
-            requests.builder_pq_registrations()?.len(),
-            E::MaxBuilderPqRegistrationRequestsPerPayload::to_usize(),
-        ));
+    match requests {
+        ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Gloas(_) => {}
+        ExecutionRequestsRef::Heze(_) | ExecutionRequestsRef::Izar(_) => {
+            checks.push((
+                "validator_pq_registration_requests",
+                requests.validator_pq_registrations()?.len(),
+                E::MaxValidatorPqRegistrationRequestsPerPayload::to_usize(),
+            ));
+            checks.push((
+                "builder_pq_registration_requests",
+                requests.builder_pq_registrations()?.len(),
+                E::MaxBuilderPqRegistrationRequestsPerPayload::to_usize(),
+            ));
+        }
     }
     for (kind, length, max) in checks {
         block_verify!(

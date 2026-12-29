@@ -26,7 +26,10 @@ use crate::{
     },
     validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache},
 };
-use state_processing::builder_deposits_cache::OnboardBuildersCache;
+use state_processing::{
+    BlockProcessingError, builder_deposits_cache::OnboardBuildersCache,
+    per_block_processing::verify_execution_request_list_lengths,
+};
 
 /// Bundles only the dependencies needed for gossip verification of execution payload envelopes,
 /// decoupling `GossipVerifiedEnvelope::new` from the full `BeaconChain`.
@@ -119,49 +122,13 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     }
 
     let requests = envelope.execution_requests();
-    let mut request_limits = vec![
-        (
-            "withdrawal_requests",
-            requests.withdrawals_gloas()?.len(),
-            E::max_withdrawal_requests_per_payload(),
-        ),
-        (
-            "consolidation_requests",
-            requests.consolidations_gloas()?.len(),
-            E::max_consolidation_requests_per_payload(),
-        ),
-        (
-            "builder_deposit_requests",
-            requests.builder_deposits()?.len(),
-            E::max_builder_deposit_requests_per_payload(),
-        ),
-        (
-            "builder_exit_requests",
-            requests.builder_exits()?.len(),
-            E::max_builder_exit_requests_per_payload(),
-        ),
-    ];
-    // [New in Heze:EIP8483]
-    if let (Ok(validator_pq_registrations), Ok(builder_pq_registrations)) = (
-        requests.validator_pq_registrations(),
-        requests.builder_pq_registrations(),
-    ) {
-        request_limits.push((
-            "validator_pq_registration_requests",
-            validator_pq_registrations.len(),
-            E::max_validator_pq_registration_requests_per_payload(),
-        ));
-        request_limits.push((
-            "builder_pq_registration_requests",
-            builder_pq_registrations.len(),
-            E::max_builder_pq_registration_requests_per_payload(),
-        ));
-    }
-    for (kind, length, max) in request_limits {
-        if length > max {
-            return Err(EnvelopeError::OperationListTooLong { kind, length, max });
+    verify_execution_request_list_lengths(requests).map_err(|e| match e {
+        BlockProcessingError::OperationListTooLong { kind, length, max } => {
+            EnvelopeError::OperationListTooLong { kind, length, max }
         }
-    }
+        BlockProcessingError::BeaconStateError(e) => EnvelopeError::BeaconStateError(e),
+        e => EnvelopeError::InternalError(format!("{e:?}")),
+    })?;
     if envelope.payload().withdrawals.len() > E::max_withdrawals_per_payload() {
         return Err(EnvelopeError::OperationListTooLong {
             kind: "withdrawals",
