@@ -2178,47 +2178,17 @@ async fn heze_block_production_across_boundary() {
     let harness = TestHarness::builder(E::default())
         .spec(spec.into())
         .keypairs(validators_keypairs)
-        .with_genesis_state_builder(|builder| {
-            builder
-                .set_alternating_eth1_withdrawal_credentials()
-                .set_deposit_requests_start_index(LOW_VALIDATOR_COUNT as u64)
-        })
         .fresh_disk_store(store)
         .mock_execution_layer()
         .build();
     let all_validators = harness.get_all_validators();
 
-    // Stop in Gloas to verify the EIP-8015 activation condition.
-    let pre_heze_slot = heze_fork_epoch.start_slot(E::slots_per_epoch()) - 1;
-    let pre_heze_slots: Vec<Slot> = (1..=pre_heze_slot.as_u64()).map(Into::into).collect();
-    let state = harness.get_current_state();
-    let (_, _, _, pre_heze_state) = harness
-        .add_attested_blocks_at_slots(state, &pre_heze_slots, &all_validators)
-        .await;
-    assert!(matches!(pre_heze_state, BeaconState::Gloas(_)));
-    assert_eq!(
-        pre_heze_state.eth1_deposit_index().unwrap(),
-        pre_heze_state.deposit_requests_start_index().unwrap()
-    );
-    let mut invalid_state = pre_heze_state.clone();
-    let request_start_index = invalid_state.deposit_requests_start_index().unwrap();
-    *invalid_state.deposit_requests_start_index_mut().unwrap() =
-        request_start_index.saturating_add(1);
-    assert!(matches!(
-        state_processing::upgrade::heze::upgrade_state_to_heze(
-            &mut invalid_state,
-            &harness.chain.spec
-        ),
-        Err(BeaconStateError::LegacyDepositMigrationIncomplete { .. })
-    ));
-
-    // Build through the first Heze epoch, ending at the first slot of the next epoch.
+    // Build through the first Heze epoch, ending at the first slot of the next epoch
     let last_slot = (heze_fork_epoch + 1).start_slot(E::slots_per_epoch());
-    let slots: Vec<Slot> = ((pre_heze_slot.as_u64() + 1)..=last_slot.as_u64())
-        .map(Into::into)
-        .collect();
+    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    let state = harness.get_current_state();
     let (_, _, head_block_root, head_state) = harness
-        .add_attested_blocks_at_slots(pre_heze_state, &slots, &all_validators)
+        .add_attested_blocks_at_slots(state, &slots, &all_validators)
         .await;
 
     assert_eq!(head_state.current_epoch(), heze_fork_epoch + 1);
@@ -2284,9 +2254,6 @@ async fn izar_block_production_across_boundary() {
     let harness = TestHarness::builder(E::default())
         .spec(spec.into())
         .keypairs(validators_keypairs)
-        .with_genesis_state_builder(|builder| {
-            builder.set_deposit_requests_start_index(LOW_VALIDATOR_COUNT as u64)
-        })
         .fresh_disk_store(store)
         .mock_execution_layer()
         .build();

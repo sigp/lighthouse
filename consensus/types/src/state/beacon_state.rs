@@ -176,10 +176,6 @@ pub enum BeaconStateError {
         deposit_count: u64,
         deposit_index: u64,
     },
-    LegacyDepositMigrationIncomplete {
-        deposit_index: u64,
-        deposit_requests_start_index: u64,
-    },
     /// Attestation slipped through block processing with a non-matching source.
     IncorrectAttestationSource,
     /// An arithmetic operation occurred which would have overflowed or divided by 0.
