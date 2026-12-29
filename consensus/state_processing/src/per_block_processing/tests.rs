@@ -1745,6 +1745,56 @@ async fn post_fork_full_parent_requests_commit_to_the_heze_root() {
     assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
 }
 
+/// The Izar state has no PQ registration lists, so the first Izar block ignores the registrations of
+/// a full Heze parent.
+#[tokio::test]
+async fn izar_block_on_full_heze_parent_with_pq_registration() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
+    let mut requests = ExecutionRequestsHeze::<Spec>::default();
+    requests
+        .validator_pq_registrations
+        .push(validator_pq_registration_request(
+            &state,
+            0,
+            address,
+            pq_data(1, 1),
+            0,
+        ))
+        .unwrap();
+    set_parent_bid(&mut state, requests.tree_hash_root());
+
+    // The same requests register the validator in Heze.
+    let mut heze_state = state.clone();
+    let block = heze_block_on_parent(true, requests.clone(), &spec);
+    process_parent(&mut heze_state, &block, &spec).unwrap();
+    assert_eq!(validator_pq_registrations(&heze_state).len(), 1);
+
+    let mut spec = (*spec).clone();
+    spec.izar_fork_epoch = Some(Epoch::new(1));
+    crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
+    let mut block = BeaconBlockIzar::<Spec, FullPayload<Spec>>::empty(&spec);
+    block
+        .body
+        .signed_execution_payload_bid
+        .message
+        .parent_block_hash = parent_block_hash();
+    block.body.parent_execution_requests = ExecutionRequestsIzar::from(&requests);
+    crate::per_block_processing::process_parent_execution_payload(
+        &mut state,
+        BeaconBlockRef::Izar(&block),
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+}
+
 #[tokio::test]
 async fn apply_parent_execution_payload_rejects_requests_of_another_fork() {
     let (mut state, spec) = get_heze_state().await;

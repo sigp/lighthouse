@@ -692,16 +692,16 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
         spec,
     )?;
     process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
-    // [New in Heze:EIP8483]
-    if state_fork.heze_enabled() {
+    // [New in Heze:EIP8483] [Removed in Izar:EIP8530]
+    if let ExecutionRequestsRef::Heze(requests) = requests {
         process_operations::process_validator_pq_registration_requests(
             state,
-            requests.validator_pq_registrations()?,
+            &requests.validator_pq_registrations,
             spec,
         )?;
         process_operations::process_builder_pq_registration_requests(
             state,
-            requests.builder_pq_registrations()?,
+            &requests.builder_pq_registrations,
             spec,
         )?;
     }
