@@ -106,6 +106,23 @@ async fn loads_bls_and_xmss_entries() {
 }
 
 #[tokio::test]
+async fn disables_entries_of_both_kinds() {
+    let dir = dir_with_validators(&Keypair::random(), &tree_cache());
+    let mut validators = load(&dir).await.unwrap();
+    // The entries are a local XMSS key, a BLS key and a remote XMSS key.
+    for (i, (bls, xmss)) in [(1, 1), (0, 1), (0, 0)].into_iter().enumerate() {
+        validators.as_mut_slice_testing_only()[i].enabled = false;
+        validators.update_validators().await.unwrap();
+        assert_eq!(validators.iter_voting_pubkeys().count(), bls);
+        assert_eq!(validators.iter_xmss_signing_methods().count(), xmss);
+        assert_eq!(validators.num_enabled(), bls + xmss);
+    }
+    for lockfile in ["bls.json.lock", "xmss.json.lock"] {
+        assert!(!dir.path().join(lockfile).exists());
+    }
+}
+
+#[tokio::test]
 async fn refuses_a_wrong_tree_cache() {
     let mut other_node = tree_cache();
     other_node[2] ^= 1;
