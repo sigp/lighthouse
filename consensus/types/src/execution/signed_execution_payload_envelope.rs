@@ -118,7 +118,12 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
 
     /// Returns the minimum SSZ-encoded size of any variant (all variable-length fields empty).
     pub fn min_size() -> usize {
-        SignedExecutionPayloadEnvelopeGloas::<E>::min_size()
+        SignedExecutionPayloadEnvelopeGloas::<E> {
+            message: ExecutionPayloadEnvelopeGloas::empty(),
+            signature: Signature::empty(),
+        }
+        .as_ssz_bytes()
+        .len()
     }
 
     /// Returns the maximum SSZ-encoded size of any variant.
@@ -196,18 +201,6 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
     }
 }
 
-impl<E: EthSpec> SignedExecutionPayloadEnvelopeGloas<E> {
-    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
-    pub fn min_size() -> usize {
-        Self {
-            message: ExecutionPayloadEnvelopeGloas::empty(),
-            signature: Signature::empty(),
-        }
-        .as_ssz_bytes()
-        .len()
-    }
-}
-
 impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelope<E> {
     fn from_ssz_bytes_by_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, ssz::DecodeError> {
         match fork_name {
@@ -238,12 +231,6 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPaylo
     where
         D: Deserializer<'de>,
     {
-        let convert_err = |e| {
-            serde::de::Error::custom(format!(
-                "SignedExecutionPayloadEnvelope failed to deserialize: {:?}",
-                e
-            ))
-        };
         Ok(match context {
             ForkName::Base
             | ForkName::Altair
@@ -257,15 +244,9 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPaylo
                     context
                 )));
             }
-            ForkName::Gloas => {
-                Self::Gloas(Deserialize::deserialize(deserializer).map_err(convert_err)?)
-            }
-            ForkName::Heze => {
-                Self::Heze(Deserialize::deserialize(deserializer).map_err(convert_err)?)
-            }
-            ForkName::Izar => {
-                Self::Izar(Deserialize::deserialize(deserializer).map_err(convert_err)?)
-            }
+            ForkName::Gloas => Self::Gloas(Deserialize::deserialize(deserializer)?),
+            ForkName::Heze => Self::Heze(Deserialize::deserialize(deserializer)?),
+            ForkName::Izar => Self::Izar(Deserialize::deserialize(deserializer)?),
         })
     }
 }
