@@ -714,7 +714,7 @@ mod tests {
     use types::{
         BeaconBlock, ChainSpec, Epoch, EthSpec, ExecutionPayloadEnvelopeGloas, ForkName,
         LightClientFinalityUpdateFulu, LightClientHeaderFulu, LightClientOptimisticUpdateFulu,
-        SignedExecutionPayloadEnvelopeGloas, Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
+        Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
     };
 
     type E = Spec;
@@ -811,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn proposer_preferences_and_bids_use_slot_epoch_fork_digest() {
+    fn preferences_bids_and_envelopes_use_slot_epoch_fork_digest() {
         let gloas_epoch = Epoch::new(2);
         let mut spec = pre_gloas_spec();
         spec.gloas_fork_epoch = Some(gloas_epoch);
@@ -826,12 +826,19 @@ mod tests {
                 preferences.message.proposal_slot = message_slot;
                 let mut bid = SignedExecutionPayloadBid::<E>::empty();
                 bid.message.slot = message_slot;
+                let mut envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
+                envelope.payload.slot_number = message_slot;
+                let envelope = SignedExecutionPayloadEnvelope::from_envelope(
+                    envelope.into(),
+                    Signature::empty(),
+                );
 
                 let expected_digest =
                     fork_context.context_bytes(message_slot.epoch(E::slots_per_epoch()));
                 for message in [
                     PubsubMessage::<E>::ProposerPreferences(Arc::new(preferences)),
                     PubsubMessage::ExecutionPayloadBid(Box::new(bid)),
+                    PubsubMessage::ExecutionPayload(Box::new(envelope)),
                 ] {
                     assert_eq!(
                         message.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,
@@ -842,37 +849,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn last_gloas_envelope_decodes_when_published_in_heze() {
-        let heze_epoch = Epoch::new(2);
-        let mut spec = pre_gloas_spec();
-        spec.gloas_fork_epoch = Some(Epoch::new(0));
-        spec.heze_fork_epoch = Some(heze_epoch);
-        let heze_slot = heze_epoch.start_slot(E::slots_per_epoch());
-        let fork_context = ForkContext::new::<E>(heze_slot, Hash256::ZERO, &spec);
-
-        let mut message = ExecutionPayloadEnvelopeGloas::<E>::empty();
-        message.payload.slot_number = heze_slot - 1;
-        let envelope = PubsubMessage::ExecutionPayload(Box::new(
-            SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
-                message,
-                signature: Signature::empty(),
-            }),
-        ));
-
-        let topics = envelope.topics(GossipEncoding::default(), &fork_context);
-        assert_eq!(
-            topics[0].fork_digest,
-            fork_context.context_bytes(heze_epoch - 1)
-        );
-        let topic_hash = TopicHash::from_raw(String::from(topics[0].clone()));
-        let data = envelope.encode(GossipEncoding::default());
-        assert_eq!(
-            PubsubMessage::decode(&topic_hash, &data, &fork_context),
-            Ok(envelope)
-        );
     }
 
     #[test]
