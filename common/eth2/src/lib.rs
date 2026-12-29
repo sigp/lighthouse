@@ -3993,15 +3993,7 @@ impl BeaconNodeHttpClient {
             Accept::Ssz,
             self.timeouts.attestation,
             |response, headers| async move {
-                let fork_name = headers
-                    .get(CONSENSUS_VERSION_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<ForkName>().ok())
-                    .ok_or_else(|| {
-                        Error::InvalidHeaders(
-                            "missing or invalid Eth-Consensus-Version header".into(),
-                        )
-                    })?;
+                let fork_name = consensus_version_from_headers(&headers)?;
                 let bytes = response.bytes().await?.into_iter().collect::<Vec<_>>();
                 let attestation = if fork_name.electra_enabled() {
                     AttestationElectra::<E>::from_ssz_bytes(&bytes)
