@@ -238,6 +238,10 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
             .execution_requests
             .withdrawals
             .push(withdrawal_request),
+        ExecutionPayloadEnvelopeRefMut::Izar(message) => message
+            .execution_requests
+            .withdrawals
+            .push(withdrawal_request),
     }
     .unwrap();
 
@@ -288,7 +292,7 @@ async fn gossip_checks_envelope_for_unknown_block() {
     ));
 
     let mut bad_signature = signed_envelope.clone();
-    bad_signature.signature = Signature::empty();
+    *bad_signature.signature_mut() = Signature::empty();
     assert!(matches!(
         verify(bad_signature).await,
         Err(EnvelopeError::UnknownBlockEnvelopeRejected {
