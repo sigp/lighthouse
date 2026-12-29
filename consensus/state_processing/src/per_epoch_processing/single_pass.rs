@@ -414,6 +414,9 @@ pub fn process_epoch_single_pass<E: EthSpec>(
                     .first()
                     .map(|byte| *byte == spec.bls_withdrawal_prefix_byte)
                     .unwrap_or(false)
+                && spec.heze_fork_epoch.is_some_and(|heze_fork_epoch| {
+                    deposit.slot.epoch(E::slots_per_epoch()) >= heze_fork_epoch
+                })
             {
                 // [New in Heze:EIP8365] Do not create validators with BLS withdrawal credentials.
                 continue;
