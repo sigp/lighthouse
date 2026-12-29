@@ -1379,12 +1379,8 @@ mod tests {
         let received = node.execution_payload_envelope_contents.lock().unwrap();
         assert_eq!(received.len(), 1, "Expected one envelope contents publish");
         assert_eq!(
-            received[0]
-                .signed_execution_payload_envelope
-                .clone()
-                .deconstruct()
-                .0,
-            contents.execution_payload_envelope
+            received[0].signed_execution_payload_envelope.message(),
+            contents.execution_payload_envelope.to_ref()
         );
         assert_eq!(received[0].kzg_proofs, contents.kzg_proofs);
         assert_eq!(received[0].blobs, contents.blobs);
@@ -1994,7 +1990,7 @@ mod tests {
             .lock()
             .unwrap();
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0].clone().deconstruct().0, envelope);
+        assert_eq!(published[0].message(), envelope.to_ref());
     }
 
     #[tokio::test]
