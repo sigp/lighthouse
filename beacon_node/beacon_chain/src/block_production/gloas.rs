@@ -208,6 +208,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             ExecutionRequests::empty(fork_name)
         }
         .map_err(BlockProductionError::InconsistentFork)?;
+
         // Part 1/3 (blocking)
         //
         // Perform the state advance and block-packing functions.
@@ -706,145 +707,118 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             bls_to_execution_changes,
         } = partial_beacon_block;
 
-        let beacon_block = match (&state, parent_execution_requests) {
-            (
-                BeaconState::Base(_)
-                | BeaconState::Altair(_)
-                | BeaconState::Bellatrix(_)
-                | BeaconState::Capella(_)
-                | BeaconState::Deneb(_)
-                | BeaconState::Electra(_)
-                | BeaconState::Fulu(_),
-                _,
-            ) => {
+        let beacon_block = match &state {
+            BeaconState::Base(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_) => {
                 return Err(BlockProductionError::InvalidBlockVariant(
                     "Cannot construct a block pre-Gloas".to_owned(),
                 ));
             }
-            (BeaconState::Gloas(_), ExecutionRequests::Gloas(parent_execution_requests)) => {
-                BeaconBlock::Gloas(BeaconBlockGloas {
-                    slot,
-                    proposer_index,
-                    parent_root,
-                    state_root: Hash256::ZERO,
-                    body: BeaconBlockBodyGloas {
-                        randao_reveal,
-                        eth1_data: eth1_data.ok_or_else(|| {
-                            BlockProductionError::InvalidBlockVariant(
-                                "Gloas block production requires Eth1 data".to_string(),
-                            )
-                        })?,
-                        graffiti,
-                        // The operation list lengths are bounded by the op pool packing limits above.
-                        proposer_slashings: ProgressiveVariableList::try_from_iter(
-                            proposer_slashings,
+            BeaconState::Gloas(_) => BeaconBlock::Gloas(BeaconBlockGloas {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Hash256::ZERO,
+                body: BeaconBlockBodyGloas {
+                    randao_reveal,
+                    eth1_data: eth1_data.ok_or_else(|| {
+                        BlockProductionError::InvalidBlockVariant(
+                            "Gloas block production requires Eth1 data".to_string(),
                         )
+                    })?,
+                    graffiti,
+                    // The operation list lengths are bounded by the op pool packing limits above.
+                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attester_slashings: ProgressiveVariableList::try_from_iter(
-                            attester_slashings,
-                        )
+                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attestations: ProgressiveVariableList::try_from_iter(attestations)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        deposits: ProgressiveVariableList::try_from_iter(deposits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        sync_aggregate,
-                        bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
-                            bls_to_execution_changes,
-                        )
+                    attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        parent_execution_requests,
-                        signed_execution_payload_bid,
-                        payload_attestations: ProgressiveVariableList::try_from_iter(
-                            payload_attestations,
-                        )
+                    deposits: ProgressiveVariableList::try_from_iter(deposits)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        _phantom: PhantomData::<FullPayload<T::EthSpec>>,
-                    },
-                })
-            }
-            (BeaconState::Heze(_), ExecutionRequests::Heze(parent_execution_requests)) => {
-                BeaconBlock::Heze(BeaconBlockHeze {
-                    slot,
-                    proposer_index,
-                    parent_root,
-                    state_root: Hash256::ZERO,
-                    body: BeaconBlockBodyHeze {
-                        randao_reveal,
-                        graffiti,
-                        // The operation list lengths are bounded by the op pool packing limits above.
-                        proposer_slashings: ProgressiveVariableList::try_from_iter(
-                            proposer_slashings,
-                        )
+                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attester_slashings: ProgressiveVariableList::try_from_iter(
-                            attester_slashings,
-                        )
+                    sync_aggregate,
+                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
+                        bls_to_execution_changes,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    parent_execution_requests: parent_execution_requests.as_gloas()?.clone(),
+                    signed_execution_payload_bid,
+                    payload_attestations: ProgressiveVariableList::try_from_iter(
+                        payload_attestations,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+                },
+            }),
+            BeaconState::Heze(_) => BeaconBlock::Heze(BeaconBlockHeze {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Hash256::ZERO,
+                body: BeaconBlockBodyHeze {
+                    randao_reveal,
+                    graffiti,
+                    // The operation list lengths are bounded by the op pool packing limits above.
+                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attestations: ProgressiveVariableList::try_from_iter(attestations)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        sync_aggregate,
-                        bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
-                            bls_to_execution_changes,
-                        )
+                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        parent_execution_requests,
-                        signed_execution_payload_bid,
-                        payload_attestations: ProgressiveVariableList::try_from_iter(
-                            payload_attestations,
-                        )
+                    attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        _phantom: PhantomData::<FullPayload<T::EthSpec>>,
-                    },
-                })
-            }
-            (BeaconState::Izar(_), ExecutionRequests::Izar(parent_execution_requests)) => {
-                BeaconBlock::Izar(BeaconBlockIzar {
-                    slot,
-                    proposer_index,
-                    parent_root,
-                    state_root: Hash256::ZERO,
-                    body: BeaconBlockBodyIzar {
-                        randao_reveal,
-                        graffiti,
-                        // The operation list lengths are bounded by the op pool packing limits above.
-                        proposer_slashings: ProgressiveVariableList::try_from_iter(
-                            proposer_slashings,
-                        )
+                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attester_slashings: ProgressiveVariableList::try_from_iter(
-                            attester_slashings,
-                        )
+                    sync_aggregate,
+                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
+                        bls_to_execution_changes,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    parent_execution_requests: parent_execution_requests.as_heze()?.clone(),
+                    signed_execution_payload_bid,
+                    payload_attestations: ProgressiveVariableList::try_from_iter(
+                        payload_attestations,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+                },
+            }),
+            BeaconState::Izar(_) => BeaconBlock::Izar(BeaconBlockIzar {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Hash256::ZERO,
+                body: BeaconBlockBodyIzar {
+                    randao_reveal,
+                    graffiti,
+                    // The operation list lengths are bounded by the op pool packing limits above.
+                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        attestations: ProgressiveVariableList::try_from_iter(attestations)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
-                            .map_err(BlockProductionError::SszTypesError)?,
-                        sync_aggregate,
-                        bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
-                            bls_to_execution_changes,
-                        )
+                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        parent_execution_requests,
-                        signed_execution_payload_bid,
-                        payload_attestations: ProgressiveVariableList::try_from_iter(
-                            payload_attestations,
-                        )
+                    attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
-                        _phantom: PhantomData::<FullPayload<T::EthSpec>>,
-                    },
-                })
-            }
-            (BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Izar(_), _) => {
-                return Err(BlockProductionError::InvalidBlockVariant(
-                    "Cannot construct a block with parent execution requests of a different fork"
-                        .to_owned(),
-                ));
-            }
+                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
+                        .map_err(BlockProductionError::SszTypesError)?,
+                    sync_aggregate,
+                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
+                        bls_to_execution_changes,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    parent_execution_requests: parent_execution_requests.as_izar()?.clone(),
+                    signed_execution_payload_bid,
+                    payload_attestations: ProgressiveVariableList::try_from_iter(
+                        payload_attestations,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+                },
+            }),
         };
 
         let signed_beacon_block = SignedBeaconBlock::from_block(
