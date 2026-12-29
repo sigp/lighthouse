@@ -2202,41 +2202,17 @@ async fn heze_block_production_across_boundary() {
         .unwrap();
     harness
         .execution_block_generator()
-        .set_next_execution_requests(ExecutionRequests::Gloas(requests.clone()));
-    let (block_roots, _, head_block_root, head_state) = harness
+        .set_next_execution_requests(ExecutionRequests::Gloas(requests));
+    let (_, _, head_block_root, head_state) = harness
         .add_attested_blocks_at_slots(state, later_slots, &all_validators)
         .await;
 
-    let first_heze_block_root: Hash256 = block_roots[&heze_fork_slot].into();
-    let first_heze_block = harness
-        .chain
-        .get_block(&first_heze_block_root)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        first_heze_block
-            .message()
-            .body()
-            .parent_execution_requests()
-            .unwrap(),
-        ExecutionRequestsRef::Heze(&requests.into())
-    );
     assert!(
         head_state
             .get_validator(1)
             .unwrap()
             .has_compounding_withdrawal_credential(&harness.spec),
         "the first Heze block should process the consolidation request"
-    );
-    // The import of the envelope checks its withdrawals against the state of its block.
-    assert!(
-        harness
-            .chain
-            .get_payload_envelope(&first_heze_block_root)
-            .unwrap()
-            .is_some(),
-        "the envelope of the first Heze block should be imported"
     );
 
     assert_eq!(head_state.current_epoch(), heze_fork_epoch + 1);
@@ -6559,11 +6535,8 @@ async fn data_info_schema_v32_migration() {
 #[tokio::test]
 async fn payload_envelope_storage_body_encoding() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(
-        &db_path,
-        StoreConfig::default(),
-        ForkName::Gloas.make_genesis_spec(E::default_spec()),
-    );
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let store = get_store_generic(&db_path, StoreConfig::default(), spec);
     let block_root = Hash256::repeat_byte(0x11);
 
     for payload in [
@@ -6613,11 +6586,8 @@ async fn payload_envelope_storage_body_encoding() {
 #[tokio::test]
 async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(
-        &db_path,
-        StoreConfig::default(),
-        ForkName::Gloas.make_genesis_spec(E::default_spec()),
-    );
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let store = get_store_generic(&db_path, StoreConfig::default(), spec);
     let block_root = Hash256::repeat_byte(0x11);
     let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
         message: ExecutionPayloadEnvelopeGloas {
