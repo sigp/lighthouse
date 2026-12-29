@@ -228,9 +228,8 @@ async fn gloas_block_production_parent_root_with_unadvanced_state() {
         assert_eq!(
             block
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .unwrap()
-                .message
                 .parent_block_hash,
             parent_bid.parent_block_hash,
         );
@@ -1072,9 +1071,8 @@ async fn prepare_payload_generic(
     };
     let produced_execution_parent_hash = produced_block
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .unwrap()
-        .message
         .parent_block_hash;
     assert_eq!(
         produced_execution_parent_hash, expected_execution_parent_hash,

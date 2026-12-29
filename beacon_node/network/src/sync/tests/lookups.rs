@@ -1338,7 +1338,7 @@ impl TestRig {
                         AvailableEnvelope::new(
                             envelope,
                             columns.unwrap_or_default(),
-                            bid,
+                            &bid.message,
                             &self.harness.chain.custody_context,
                         )
                     })

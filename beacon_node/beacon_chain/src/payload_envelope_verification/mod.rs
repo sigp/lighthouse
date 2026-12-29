@@ -30,8 +30,8 @@ use strum::AsRefStr;
 use tracing::{instrument, warn};
 use types::{
     BeaconState, BeaconStateError, BuilderIndex, DataColumnSidecarList, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelopeRef, Hash256, InconsistentFork,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, Slot,
+    ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelopeRef, Hash256,
+    InconsistentFork, SignedExecutionPayloadEnvelope, Slot,
 };
 
 pub mod execution_pending_envelope;
@@ -70,7 +70,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
     pub fn new<T>(
         envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
         columns: DataColumnSidecarList<E>,
-        bid: &SignedExecutionPayloadBid<E>,
+        bid: &ExecutionPayloadBid<E>,
         custody_context: &CustodyContext<T>,
     ) -> Result<Self, AvailabilityCheckError>
     where
@@ -448,12 +448,11 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
     envelope: &'a SignedExecutionPayloadEnvelope<E>,
     block: &'a types::SignedBeaconBlock<E>,
 ) -> Result<execution_layer::NewPayloadRequest<'a, E>, EnvelopeError> {
-    let bid = &block
+    let bid = block
         .message()
         .body()
-        .signed_execution_payload_bid()
-        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?
-        .message;
+        .execution_payload_bid()
+        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?;
 
     let versioned_hashes = bid
         .blob_kzg_commitments

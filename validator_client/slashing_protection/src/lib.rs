@@ -8,17 +8,18 @@ mod signed_attestation;
 mod signed_block;
 mod slashing_database;
 pub mod test_utils;
+mod xmss_interchange_tests;
 mod xmss_leaf_tests;
 
 pub mod interchange {
-    pub use eip_3076::{Interchange, InterchangeMetadata};
+    pub use eip_3076::{Interchange, InterchangeMetadata, InterchangeV5, InterchangeV6};
 }
 
 pub use crate::signed_attestation::{InvalidAttestation, SignedAttestation};
 pub use crate::signed_block::{InvalidBlock, SignedBlock};
 pub use crate::slashing_database::{
     CheckSlashability, InterchangeError, InterchangeImportOutcome,
-    SUPPORTED_INTERCHANGE_FORMAT_VERSION, SlashingDatabase,
+    SUPPORTED_INTERCHANGE_FORMAT_VERSION, SlashingDatabase, ValidatorKey,
 };
 use bls::PublicKeyBytes;
 use rusqlite::Error as SQLError;

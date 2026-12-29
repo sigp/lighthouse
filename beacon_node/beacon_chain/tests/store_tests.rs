@@ -2262,7 +2262,7 @@ async fn izar_block_production_across_boundary() {
     assert!(
         harness
             .chain
-            .get_payload_envelope(&head_block_root)
+            .get_payload_envelope(&head_block_root, head_block.fork_name_unchecked())
             .unwrap()
             .is_some(),
         "the Izar block's execution payload envelope should be stored"
@@ -4537,7 +4537,7 @@ async fn checkpoint_sync_unaligned_anchor_full_child_imports() {
     let wss_envelope = harness
         .chain
         .store
-        .get_signed_payload_envelope(&wss_block_root)
+        .get_signed_payload_envelope(&wss_block_root, wss_block.fork_name_unchecked())
         .unwrap()
         .unwrap();
     verify_execution_payload_envelope(

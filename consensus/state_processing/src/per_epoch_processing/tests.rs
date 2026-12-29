@@ -169,16 +169,52 @@ async fn new_bls_withdrawal_credentials_deposits_are_skipped_from_heze() {
     assert!(!is_validator(&state, &deposits[1]));
 }
 
+/// Mirrors `test_new_bls_withdrawal_credentials_by_deposit_slot` in consensus-specs.
 #[tokio::test]
-async fn bls_withdrawal_credentials_deposit_queued_before_heze_is_skipped() {
-    let spec = Spec::default_spec();
-    // The deposit is from slot 0, before Heze activates at epoch 1.
-    let deposit = pending_deposit(100, spec.bls_withdrawal_prefix_byte, true, &spec);
+async fn new_bls_withdrawal_credentials_by_deposit_slot() {
+    let fork_epoch = Epoch::new(1);
+    let mut spec = ForkName::Gloas.make_genesis_spec(Spec::default_spec());
+    spec.heze_fork_epoch = Some(fork_epoch);
+    let spec = Arc::new(spec);
+    let harness = BeaconChainHarness::builder(Spec::default())
+        .spec(spec.clone())
+        .deterministic_keypairs(Spec::slots_per_epoch() as usize)
+        .fresh_ephemeral_store()
+        .mock_execution_layer()
+        .build();
+    harness
+        .extend_to_slot((fork_epoch + 1).end_slot(Spec::slots_per_epoch()))
+        .await;
 
-    let (_, state) =
-        process_pending_deposits(Some(Epoch::new(1)), std::slice::from_ref(&deposit)).await;
-    assert!(state.fork_name_unchecked().heze_enabled());
-    assert!(!is_validator(&state, &deposit));
+    let mut state = harness.get_current_state();
+    state.finalized_checkpoint_mut().epoch = fork_epoch;
+    let fork_slot = fork_epoch.start_slot(Spec::slots_per_epoch());
+    let deposits = [(100, fork_slot - 1), (101, fork_slot)].map(|(index, slot)| {
+        let mut deposit = pending_deposit(index, spec.bls_withdrawal_prefix_byte, true, &spec);
+        deposit.slot = slot;
+        deposit
+    });
+    for deposit in &deposits {
+        state
+            .pending_deposits_mut()
+            .unwrap()
+            .push(deposit.clone())
+            .unwrap();
+    }
+    *state.deposit_balance_to_consume_mut().unwrap() = 2 * spec.min_activation_balance;
+    let validator_count = state.validators().len();
+
+    process_epoch(&mut state, &spec).unwrap();
+    assert_eq!(state.validators().len(), validator_count + 1);
+    assert_eq!(
+        state.get_validator(validator_count).unwrap().pubkey,
+        deposits[0].pubkey
+    );
+    assert_eq!(
+        state.get_balance(validator_count).unwrap(),
+        spec.min_activation_balance
+    );
+    assert!(state.pending_deposits().unwrap().is_empty());
 }
 
 #[tokio::test]
