@@ -138,6 +138,17 @@ async fn refuses_a_wrong_tree_cache() {
     }
 }
 
+#[tokio::test]
+async fn refuses_an_xmss_keystore_without_a_password() {
+    let dir = dir_with_validators(&Keypair::random(), &tree_cache());
+    let path = dir.path().join(CONFIG_FILENAME);
+    let definitions = fs::read_to_string(&path).unwrap();
+    let definitions = definitions.replacen("  voting_keystore_password: password\n", "", 1);
+    fs::write(&path, definitions).unwrap();
+    let error = load(&dir).await.err().unwrap();
+    assert!(error.contains("UnableToReadValidatorPassword"), "{error}");
+}
+
 /// So neither key can sign as the other.
 #[tokio::test]
 async fn refuses_the_keystore_of_the_other_kind() {

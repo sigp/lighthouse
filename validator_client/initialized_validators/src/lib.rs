@@ -141,7 +141,6 @@ pub enum Error {
     /// BLS signing never takes an XMSS key.
     NotABlsKey(ValidatorPubkey),
     InvalidBlsKey(PublicKeyBytes, bls::Error),
-    UnableToReadXmssKeystorePassword(validator_definitions::Error),
     UnableToReadTreeCache(PathBuf, io::Error),
     UnsupportedTreeCacheVersion {
         path: PathBuf,
@@ -289,8 +288,10 @@ fn open_xmss_key(
     }
     let password = definition
         .voting_keystore_password()
-        .map_err(Error::UnableToReadXmssKeystorePassword)?
-        .unwrap_or_default();
+        .map_err(|e| Error::UnableToReadValidatorPassword(format!("{e:?}")))?
+        .ok_or_else(|| {
+            Error::UnableToReadValidatorPassword("the XMSS keystore has no password".into())
+        })?;
     let seed = keystore
         .decrypt(password.as_bytes())
         .map_err(Error::UnableToDecryptKeystore)?
