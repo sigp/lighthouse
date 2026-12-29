@@ -13,7 +13,7 @@ BUILD_PATH_AARCH64 = "target/$(AARCH64_TAG)/release"
 RISCV64_TAG = "riscv64gc-unknown-linux-gnu"
 BUILD_PATH_RISCV64 = "target/$(RISCV64_TAG)/release"
 
-PINNED_NIGHTLY ?= nightly
+PINNED_NIGHTLY ?= nightly-2026-12-27
 
 # List of features to use when cross-compiling. Can be overridden via the environment.
 CROSS_FEATURES ?= gnosis,slasher-lmdb,slasher-redb,beacon-node-leveldb,beacon-node-redb

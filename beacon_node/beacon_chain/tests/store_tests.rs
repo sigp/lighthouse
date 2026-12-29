@@ -1790,7 +1790,7 @@ async fn proposer_shuffling_changing_with_lookahead() {
     // XXX: This is a really nasty way to do this, but we need better test facilities in
     // MockExecutionLayer to address this.
     let deposit_request: DepositRequest = DepositRequest {
-        index: pre_deposit_state.eth1_deposit_index(),
+        index: pre_deposit_state.eth1_deposit_index().unwrap(),
         pubkey: validator_to_topup.pubkey,
         withdrawal_credentials: validator_to_topup.withdrawal_credentials,
         amount: 63_000_000_000,
@@ -2192,6 +2192,28 @@ async fn heze_block_production_across_boundary() {
         .await;
 
     assert_eq!(head_state.current_epoch(), heze_fork_epoch + 1);
+    let state_json = serde_json::to_value(&head_state).unwrap();
+    for field in [
+        "eth1_data",
+        "eth1_data_votes",
+        "eth1_deposit_index",
+        "deposit_requests_start_index",
+    ] {
+        assert!(
+            state_json.get(field).is_none(),
+            "Heze state contains {field}"
+        );
+    }
+    assert_eq!(head_state.get_beacon_state_leaves().len(), 44);
+    let mut active_fields = [0u8; 32];
+    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0xff]);
+    assert_eq!(
+        head_state
+            .compute_current_sync_committee_proof()
+            .unwrap()
+            .last(),
+        Some(&Hash256::from(active_fields))
+    );
 
     let head_block_root: Hash256 = head_block_root.into();
     let head_block = harness
