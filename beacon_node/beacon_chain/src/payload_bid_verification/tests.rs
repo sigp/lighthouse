@@ -14,11 +14,10 @@ use store::{HotColdDB, StoreConfig, StoreOp};
 use types::{
     Address, BeaconState, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint,
     Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
-    ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar,
-    ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequestsGloas, ForkName, Hash256,
-    ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
-    consts::gloas::PAYLOAD_BUILDER_VERSION,
+    ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests,
+    ExecutionRequestsGloas, Hash256, ProposerPreferences, SignedBeaconBlock,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -334,21 +333,18 @@ impl TestContext {
     ) {
         let mut execution_requests = ExecutionRequestsGloas::<E>::default();
         execution_requests.builder_exits.push(builder_exit).unwrap();
-        let envelope = match self.spec.fork_name_at_slot::<E>(slot) {
-            ForkName::Heze => ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
-                execution_requests: (&execution_requests).into(),
-                ..ExecutionPayloadEnvelopeHeze::empty()
-            }),
-            ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
-                execution_requests: (&types::ExecutionRequestsHeze::from(&execution_requests))
-                    .into(),
-                ..ExecutionPayloadEnvelopeIzar::empty()
-            }),
-            _ => ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
-                execution_requests,
-                ..ExecutionPayloadEnvelopeGloas::empty()
-            }),
-        };
+        let fork_name = self.spec.fork_name_at_slot::<E>(slot);
+        let envelope = ExecutionPayloadEnvelope::new(
+            fork_name,
+            ExecutionPayloadGloas::default(),
+            ExecutionRequests::Gloas(execution_requests)
+                .upgrade_to(fork_name)
+                .expect("Gloas requests upgrade to any later fork"),
+            0,
+            Hash256::ZERO,
+            Hash256::ZERO,
+        )
+        .expect("upgraded requests match the fork");
         self.store
             .put_payload_envelope(
                 &block_root,

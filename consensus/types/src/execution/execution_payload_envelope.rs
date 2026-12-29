@@ -1,8 +1,8 @@
 use crate::execution::{
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsIzar,
-    ExecutionRequestsRef,
+    ExecutionPayloadGloas, ExecutionRequests, ExecutionRequestsGloas, ExecutionRequestsHeze,
+    ExecutionRequestsIzar, ExecutionRequestsRef,
 };
-use crate::{EthSpec, ForkName, ForkVersionDecode, Hash256, SignedRoot, Slot};
+use crate::{EthSpec, ForkName, ForkVersionDecode, Hash256, InconsistentFork, SignedRoot, Slot};
 use context_deserialize::{ContextDeserialize, context_deserialize};
 use educe::Educe;
 use fixed_bytes::FixedBytesExtended;
@@ -60,6 +60,55 @@ pub struct ExecutionPayloadEnvelope<E: EthSpec> {
 }
 
 impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
+    /// An envelope for a block of `fork`. The variant follows the type of `execution_requests`,
+    /// which must be the type that `fork` uses.
+    pub fn new(
+        fork: ForkName,
+        payload: ExecutionPayloadGloas<E>,
+        execution_requests: ExecutionRequests<E>,
+        builder_index: u64,
+        beacon_block_root: Hash256,
+        parent_beacon_block_root: Hash256,
+    ) -> Result<Self, InconsistentFork> {
+        let error = InconsistentFork {
+            fork_at_slot: fork,
+            object_fork: execution_requests.to_ref().fork_name(),
+        };
+        if !execution_requests.to_ref().matches_fork(fork) {
+            return Err(error);
+        }
+        Ok(match execution_requests {
+            ExecutionRequests::Electra(_) => return Err(error),
+            ExecutionRequests::Gloas(execution_requests) => {
+                Self::Gloas(ExecutionPayloadEnvelopeGloas {
+                    payload,
+                    execution_requests,
+                    builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root,
+                })
+            }
+            ExecutionRequests::Heze(execution_requests) => {
+                Self::Heze(ExecutionPayloadEnvelopeHeze {
+                    payload,
+                    execution_requests,
+                    builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root,
+                })
+            }
+            ExecutionRequests::Izar(execution_requests) => {
+                Self::Izar(ExecutionPayloadEnvelopeIzar {
+                    payload,
+                    execution_requests,
+                    builder_index,
+                    beacon_block_root,
+                    parent_beacon_block_root,
+                })
+            }
+        })
+    }
+
     pub fn slot(&self) -> Slot {
         self.to_ref().slot()
     }
@@ -267,4 +316,49 @@ mod izar_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(ExecutionPayloadEnvelopeIzar<Spec>);
+}
+
+#[cfg(test)]
+mod new_tests {
+    use super::*;
+    use crate::MainnetEthSpec;
+
+    type E = MainnetEthSpec;
+
+    fn new_envelope(
+        fork: ForkName,
+        requests: ExecutionRequests<E>,
+    ) -> Result<ExecutionPayloadEnvelope<E>, InconsistentFork> {
+        ExecutionPayloadEnvelope::new(
+            fork,
+            ExecutionPayloadGloas::default(),
+            requests,
+            0,
+            Hash256::ZERO,
+            Hash256::ZERO,
+        )
+    }
+
+    #[test]
+    fn new_picks_the_variant_of_the_requests() {
+        for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
+            let requests = ExecutionRequests::empty(fork).unwrap();
+            assert_eq!(
+                new_envelope(fork, requests).unwrap().fork_name_unchecked(),
+                fork
+            );
+        }
+    }
+
+    #[test]
+    fn new_rejects_requests_of_another_fork() {
+        let requests = ExecutionRequests::empty(ForkName::Gloas).unwrap();
+        assert_eq!(
+            new_envelope(ForkName::Heze, requests),
+            Err(InconsistentFork {
+                fork_at_slot: ForkName::Heze,
+                object_fork: ForkName::Gloas,
+            })
+        );
+    }
 }

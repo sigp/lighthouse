@@ -31,10 +31,9 @@ use types::{
     BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockGloas,
     BeaconBlockHeze, BeaconBlockIzar, BeaconState, BeaconStateError, BlobsList, BuilderExitRequest,
     BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
-    ExecutionPayloadEnvelopeIzar, ExecutionRequests, ExecutionRequestsRef, ForkName, FullPayload,
-    Graffiti, Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing,
-    RelativeEpoch, SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    ExecutionPayloadEnvelope, ExecutionRequests, ExecutionRequestsRef, FullPayload, Graffiti,
+    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
+    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
     Withdrawals,
@@ -902,44 +901,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let payload_contents = if let Some(payload_data) = payload_data {
             let beacon_block_root = block.tree_hash_root();
             let parent_beacon_block_root = block.parent_root();
-            let execution_payload_envelope = match (
+            let execution_payload_envelope = ExecutionPayloadEnvelope::new(
                 block.to_ref().fork_name_unchecked(),
+                payload_data.payload,
                 payload_data.execution_requests,
-            ) {
-                (ForkName::Gloas, ExecutionRequests::Gloas(execution_requests)) => {
-                    ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
-                        payload: payload_data.payload,
-                        execution_requests,
-                        builder_index: payload_data.builder_index,
-                        beacon_block_root,
-                        parent_beacon_block_root,
-                    })
-                }
-                (ForkName::Heze, ExecutionRequests::Heze(execution_requests)) => {
-                    ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
-                        payload: payload_data.payload,
-                        execution_requests,
-                        builder_index: payload_data.builder_index,
-                        beacon_block_root,
-                        parent_beacon_block_root,
-                    })
-                }
-                (ForkName::Izar, ExecutionRequests::Izar(execution_requests)) => {
-                    ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
-                        payload: payload_data.payload,
-                        execution_requests,
-                        builder_index: payload_data.builder_index,
-                        beacon_block_root,
-                        parent_beacon_block_root,
-                    })
-                }
-                (fork_name, _) => {
-                    return Err(BlockProductionError::InvalidBlockVariant(format!(
-                        "Cannot construct a {fork_name} execution payload envelope with \
-                         execution requests of a different fork"
-                    )));
-                }
-            };
+                payload_data.builder_index,
+                beacon_block_root,
+                parent_beacon_block_root,
+            )
+            .map_err(BlockProductionError::InconsistentFork)?;
 
             let signed_envelope = SignedExecutionPayloadEnvelope::from_envelope(
                 execution_payload_envelope,

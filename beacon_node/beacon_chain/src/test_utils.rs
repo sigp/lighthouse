@@ -1445,29 +1445,16 @@ where
         let builder_index = bid.builder_index;
         let beacon_block_root = block.canonical_root();
         let parent_beacon_block_root = post_state.latest_block_header().parent_root;
-        let envelope = match block.fork_name_unchecked() {
-            ForkName::Heze => ExecutionPayloadEnvelope::Heze(ExecutionPayloadEnvelopeHeze {
-                payload,
-                execution_requests: ExecutionRequestsHeze::default(),
-                builder_index,
-                beacon_block_root,
-                parent_beacon_block_root,
-            }),
-            ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
-                payload,
-                execution_requests: ExecutionRequestsIzar::default(),
-                builder_index,
-                beacon_block_root,
-                parent_beacon_block_root,
-            }),
-            _ => ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
-                payload,
-                execution_requests: ExecutionRequestsGloas::default(),
-                builder_index,
-                beacon_block_root,
-                parent_beacon_block_root,
-            }),
-        };
+        let fork_name = block.fork_name_unchecked();
+        let envelope = ExecutionPayloadEnvelope::new(
+            fork_name,
+            payload,
+            ExecutionRequests::empty(fork_name).expect("Gloas and later forks have requests"),
+            builder_index,
+            beacon_block_root,
+            parent_beacon_block_root,
+        )
+        .expect("empty requests match the block's fork");
 
         let builder_pubkey = post_state
             .get_builder(bid.builder_index)
