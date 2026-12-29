@@ -70,6 +70,7 @@ tracing = { workspace = true }
 tree_hash = { workspace = true }
 tree_hash_derive = { workspace = true }
 typenum = { workspace = true }
+xmss = { workspace = true }
 yaml_serde = { workspace = true }
 
 [dev-dependencies]
