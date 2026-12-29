@@ -19,7 +19,7 @@ use types::execution::{
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
 use types::{
-    ChainSpec, Domain, EthSpec, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+    ChainSpec, Domain, EthSpec, ForkName, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
 };
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
@@ -70,6 +70,12 @@ impl GossipVerifiedExecutionProof {
                 beacon_block_root: block_root,
             })?;
         let block_slot = proto_block.slot;
+
+        // TODO(EIP8025): EIP-8025 is only specified on Gloas.
+        let fork_name = ctx.spec.fork_name_at_slot::<T::EthSpec>(block_slot);
+        if fork_name != ForkName::Gloas {
+            return Err(Error::UnsupportedFork { fork_name });
+        }
 
         // [IGNORE] Deduplication rules, checked before any expensive work.
         match ctx
@@ -123,7 +129,6 @@ impl GossipVerifiedExecutionProof {
         }
 
         // [REJECT] The signature is valid with respect to the validator's public key.
-        let fork_name = ctx.spec.fork_name_at_slot::<T::EthSpec>(block_slot);
         let domain = ctx.spec.compute_domain(
             Domain::ExecutionProof,
             ctx.spec.fork_version_for_name(fork_name),
@@ -245,11 +250,9 @@ fn get_execution_proof<T: BeaconChainTypes>(
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,
         })?;
-    // TODO(EIP8025): EIP-8025 is only specified on Gloas, so Heze envelopes are not supported yet.
+    let fork_name = signed_envelope.message().fork_name_unchecked();
     let SignedExecutionPayloadEnvelope::Gloas(signed_envelope) = signed_envelope else {
-        return Err(Error::BeaconChainError(Box::new(
-            BeaconChainError::UnsupportedFork,
-        )));
+        return Err(Error::UnsupportedFork { fork_name });
     };
     let payload_envelope = signed_envelope.message;
 

@@ -68,7 +68,7 @@ impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
     ) -> Result<Self, InconsistentFork> {
         let error = InconsistentFork {
             fork_at_slot: fork,
-            object_fork: execution_requests.to_ref().fork_name(),
+            object_fork: execution_requests.to_ref().fork_name_unchecked(),
         };
         if !execution_requests.to_ref().matches_fork(fork) {
             return Err(error);
@@ -315,7 +315,7 @@ mod izar_tests {
 }
 
 #[cfg(test)]
-mod new_tests {
+mod tests {
     use super::*;
     use crate::MainnetEthSpec;
 

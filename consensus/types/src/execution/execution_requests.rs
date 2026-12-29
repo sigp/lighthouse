@@ -251,8 +251,8 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
         }
     }
 
-    /// The first fork that uses this type.
-    pub fn fork_name(&self) -> ForkName {
+    /// Returns the name of the first fork that uses this type.
+    pub fn fork_name_unchecked(&self) -> ForkName {
         match self {
             Self::Electra(_) => ForkName::Electra,
             Self::Gloas(_) => ForkName::Gloas,

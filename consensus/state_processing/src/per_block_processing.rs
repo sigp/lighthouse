@@ -677,7 +677,7 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
             return Err(BlockProcessingError::InconsistentStateFork(
                 InconsistentFork {
                     fork_at_slot: state_fork,
-                    object_fork: requests.fork_name(),
+                    object_fork: requests.fork_name_unchecked(),
                 },
             ));
         }

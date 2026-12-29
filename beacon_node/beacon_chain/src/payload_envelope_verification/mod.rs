@@ -227,7 +227,6 @@ pub enum EnvelopeError {
     BuilderIndexMismatch { committed_bid: u64, envelope: u64 },
     /// The envelope slot doesn't match the block
     SlotMismatch { block: Slot, envelope: Slot },
-    /// The envelope has the wrong structure for the fork of its block.
     /// The envelope's block is from before Gloas, so it has no envelope.
     ForkMismatch,
     /// The validator index is unknown

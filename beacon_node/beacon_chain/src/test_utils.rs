@@ -1378,11 +1378,11 @@ where
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
             // Commit to empty execution requests so an envelope answering this bid can exist.
-            execution_requests_root: if self.spec.fork_name_at_slot::<E>(slot).heze_enabled() {
-                ExecutionRequestsHeze::<E>::default().tree_hash_root()
-            } else {
-                ExecutionRequestsGloas::<E>::default().tree_hash_root()
-            },
+            execution_requests_root: ExecutionRequests::<E>::empty(
+                self.spec.fork_name_at_slot::<E>(slot),
+            )
+            .expect("Gloas bids use post-Electra requests")
+            .tree_hash_root(),
         };
 
         let builder_pubkey = state

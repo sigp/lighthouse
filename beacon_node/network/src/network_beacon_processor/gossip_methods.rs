@@ -4344,7 +4344,8 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | ExecutionProofError::DuplicateFromValidator { .. }
                     | ExecutionProofError::UnknownBlockRoot { .. }
                     | ExecutionProofError::PastFinalizedSlot { .. }
-                    | ExecutionProofError::PayloadUnavailable { .. } => {
+                    | ExecutionProofError::PayloadUnavailable { .. }
+                    | ExecutionProofError::UnsupportedFork { .. } => {
                         (MessageAcceptance::Ignore, None)
                     }
                     // REJECT: the proof is invalid.

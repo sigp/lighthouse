@@ -1056,6 +1056,12 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             kzg_proofs,
             blobs,
         } = contents;
+        if envelope.fork_name_unchecked() != fork_name {
+            return Err(BlockError::Recoverable(format!(
+                "Beacon node returned a {} execution payload envelope for a {fork_name} slot",
+                envelope.fork_name_unchecked(),
+            )));
+        }
         let beacon_block_root = envelope.beacon_block_root();
         info!(
             slot = slot.as_u64(),
