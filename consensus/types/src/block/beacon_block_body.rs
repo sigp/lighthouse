@@ -294,12 +294,6 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBody<E, Payload> {
     pub fn fork_name(&self) -> ForkName {
         self.to_ref().fork_name()
     }
-
-    pub fn parent_execution_requests(
-        &self,
-    ) -> Result<ExecutionRequestsRef<'_, E>, BeaconStateError> {
-        self.to_ref().parent_execution_requests()
-    }
 }
 
 impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, Payload> {
