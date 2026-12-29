@@ -27,8 +27,7 @@ use crate::{
     validator_pubkey_cache::{HeadPubkeys, ValidatorPubkeyCache},
 };
 use state_processing::{
-    BlockProcessingError, builder_deposits_cache::OnboardBuildersCache,
-    per_block_processing::verify_execution_request_list_lengths,
+    builder_deposits_cache::OnboardBuildersCache, per_block_processing::request_list_over_limit,
 };
 
 /// Bundles only the dependencies needed for gossip verification of execution payload envelopes,
@@ -112,13 +111,9 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
     }
 
     let requests = envelope.execution_requests();
-    verify_execution_request_list_lengths(requests).map_err(|e| match e {
-        BlockProcessingError::OperationListTooLong { kind, length, max } => {
-            EnvelopeError::OperationListTooLong { kind, length, max }
-        }
-        BlockProcessingError::BeaconStateError(e) => EnvelopeError::BeaconStateError(e),
-        e => EnvelopeError::InternalError(format!("{e:?}")),
-    })?;
+    if let Some((kind, length, max)) = request_list_over_limit(requests)? {
+        return Err(EnvelopeError::OperationListTooLong { kind, length, max });
+    }
     if envelope.payload().withdrawals.len() > E::max_withdrawals_per_payload() {
         return Err(EnvelopeError::OperationListTooLong {
             kind: "withdrawals",

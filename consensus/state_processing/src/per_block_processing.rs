@@ -752,11 +752,22 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     Ok(())
 }
 
-/// Deposit requests are deliberately unbounded (see the `deposit_requests_greater_than_electra_max`
-/// spec test).
 pub fn verify_execution_request_list_lengths<E: EthSpec>(
     requests: ExecutionRequestsRef<'_, E>,
 ) -> Result<(), BlockProcessingError> {
+    if let Some((kind, length, max)) = request_list_over_limit(requests)? {
+        return Err(BlockProcessingError::OperationListTooLong { kind, length, max });
+    }
+    Ok(())
+}
+
+/// Returns the name, length and limit of the first request list that is too long.
+///
+/// Deposit requests are deliberately unbounded (see the `deposit_requests_greater_than_electra_max`
+/// spec test).
+pub fn request_list_over_limit<E: EthSpec>(
+    requests: ExecutionRequestsRef<'_, E>,
+) -> Result<Option<(&'static str, usize, usize)>, BeaconStateError> {
     let mut checks = vec![
         (
             "withdrawal_requests",
@@ -795,13 +806,7 @@ pub fn verify_execution_request_list_lengths<E: EthSpec>(
             ));
         }
     }
-    for (kind, length, max) in checks {
-        block_verify!(
-            length <= max,
-            BlockProcessingError::OperationListTooLong { kind, length, max }
-        );
-    }
-    Ok(())
+    Ok(checks.into_iter().find(|(_, length, max)| length > max))
 }
 
 /// Spec: `settle_builder_payment`.
