@@ -14,7 +14,7 @@ use crate::{
     consolidation::ConsolidationRequest,
     core::{EthSpec, Hash256},
     deposit::DepositRequest,
-    fork::{ForkName, ForkVersionDecode},
+    fork::{ForkName, ForkVersionDecode, InconsistentFork},
     pq_registration::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
     state::BeaconStateError,
     withdrawal::WithdrawalRequest,
@@ -220,9 +220,87 @@ impl<E: EthSpec> ExecutionRequests<E> {
     pub fn requests_hash(&self) -> Hash256 {
         execution_requests_hash(&self.get_execution_requests_list())
     }
+
+    /// The empty requests of the type that `fork` uses.
+    pub fn empty(fork: ForkName) -> Result<Self, InconsistentFork> {
+        if fork.izar_enabled() {
+            Ok(Self::Izar(ExecutionRequestsIzar::default()))
+        } else if fork.heze_enabled() {
+            Ok(Self::Heze(ExecutionRequestsHeze::default()))
+        } else if fork.gloas_enabled() {
+            Ok(Self::Gloas(ExecutionRequestsGloas::default()))
+        } else if fork.electra_enabled() {
+            Ok(Self::Electra(ExecutionRequestsElectra::default()))
+        } else {
+            Err(InconsistentFork {
+                fork_at_slot: fork,
+                object_fork: ForkName::Electra,
+            })
+        }
+    }
+
+    /// Converts the requests to the type that `fork` uses, one fork at a time.
+    ///
+    /// A block on a full parent from before its fork carries the parent's requests in the new
+    /// type. Request kinds that are new in a later fork start empty.
+    pub fn upgrade_to(self, fork: ForkName) -> Result<Self, InconsistentFork> {
+        let mut requests = self;
+        loop {
+            if requests.to_ref().matches_fork(fork) {
+                return Ok(requests);
+            }
+            requests = match requests {
+                Self::Gloas(r) if fork.heze_enabled() => Self::Heze((&r).into()),
+                Self::Heze(r) if fork.izar_enabled() => Self::Izar((&r).into()),
+                // There is no step from Electra, and no step to an older type.
+                other => {
+                    return Err(InconsistentFork {
+                        fork_at_slot: fork,
+                        object_fork: other.to_ref().fork_name(),
+                    });
+                }
+            };
+        }
+    }
 }
 
 impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
+    /// An owned copy of the requests.
+    pub fn cloned(&self) -> ExecutionRequests<E> {
+        match self {
+            Self::Electra(r) => ExecutionRequests::Electra((*r).clone()),
+            Self::Gloas(r) => ExecutionRequests::Gloas((*r).clone()),
+            Self::Heze(r) => ExecutionRequests::Heze((*r).clone()),
+            Self::Izar(r) => ExecutionRequests::Izar((*r).clone()),
+        }
+    }
+
+    /// An owned copy of the requests in the type that `fork` uses. See
+    /// [`ExecutionRequests::upgrade_to`].
+    pub fn upgrade_to(&self, fork: ForkName) -> Result<ExecutionRequests<E>, InconsistentFork> {
+        self.cloned().upgrade_to(fork)
+    }
+
+    /// The first fork that uses this type.
+    pub fn fork_name(&self) -> ForkName {
+        match self {
+            Self::Electra(_) => ForkName::Electra,
+            Self::Gloas(_) => ForkName::Gloas,
+            Self::Heze(_) => ForkName::Heze,
+            Self::Izar(_) => ForkName::Izar,
+        }
+    }
+
+    /// True if `fork` uses this type.
+    pub fn matches_fork(&self, fork: ForkName) -> bool {
+        match self {
+            Self::Electra(_) => fork.electra_enabled() && !fork.gloas_enabled(),
+            Self::Gloas(_) => fork.gloas_enabled() && !fork.heze_enabled(),
+            Self::Heze(_) => fork.heze_enabled() && !fork.izar_enabled(),
+            Self::Izar(_) => fork.izar_enabled(),
+        }
+    }
+
     /// Returns the encoding according to EIP-7685 to send to the execution layer over the engine
     /// api.
     pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
@@ -418,22 +496,6 @@ impl<E: EthSpec> From<&ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
     }
 }
 
-impl<E: EthSpec> From<&ExecutionRequestsGloas<E>> for ExecutionRequestsIzar<E> {
-    /// Re-type the Gloas requests as the Izar variant.
-    /// The PQ registration request lists start empty.
-    fn from(requests: &ExecutionRequestsGloas<E>) -> Self {
-        Self {
-            deposits: requests.deposits.clone(),
-            withdrawals: requests.withdrawals.clone(),
-            consolidations: requests.consolidations.clone(),
-            builder_deposits: requests.builder_deposits.clone(),
-            builder_exits: requests.builder_exits.clone(),
-            validator_pq_registrations: ProgressiveVariableList::default(),
-            builder_pq_registrations: ProgressiveVariableList::default(),
-        }
-    }
-}
-
 impl<E: EthSpec> From<&ExecutionRequestsHeze<E>> for ExecutionRequestsIzar<E> {
     /// Re-type the Heze requests as the Izar variant.
     fn from(requests: &ExecutionRequestsHeze<E>) -> Self {
@@ -517,4 +579,76 @@ mod izar_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(ExecutionRequestsIzar<Spec>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MainnetEthSpec, core::Address};
+    use bls::PublicKeyBytes;
+
+    type E = MainnetEthSpec;
+
+    fn gloas_requests() -> ExecutionRequestsGloas<E> {
+        let mut requests = ExecutionRequestsGloas::<E>::default();
+        requests
+            .builder_exits
+            .push(BuilderExitRequest {
+                source_address: Address::repeat_byte(1),
+                pubkey: PublicKeyBytes::empty(),
+            })
+            .unwrap();
+        requests
+    }
+
+    #[test]
+    fn upgrade_to_same_fork_is_unchanged() {
+        let requests = ExecutionRequests::Gloas(gloas_requests());
+        assert_eq!(requests.clone().upgrade_to(ForkName::Gloas), Ok(requests));
+    }
+
+    #[test]
+    fn upgrade_gloas_to_heze_and_izar_keeps_requests() {
+        let gloas = gloas_requests();
+        let requests = ExecutionRequests::Gloas(gloas.clone());
+
+        let ExecutionRequests::Heze(heze) = requests.clone().upgrade_to(ForkName::Heze).unwrap()
+        else {
+            panic!("expected Heze requests");
+        };
+        assert_eq!(heze.builder_exits, gloas.builder_exits);
+        assert!(heze.validator_pq_registrations.is_empty());
+        assert!(heze.builder_pq_registrations.is_empty());
+
+        let ExecutionRequests::Izar(izar) = requests.upgrade_to(ForkName::Izar).unwrap() else {
+            panic!("expected Izar requests");
+        };
+        assert_eq!(izar.builder_exits, gloas.builder_exits);
+        assert!(izar.validator_pq_registrations.is_empty());
+        assert!(izar.builder_pq_registrations.is_empty());
+    }
+
+    #[test]
+    fn upgrade_to_older_fork_fails() {
+        let requests = ExecutionRequests::<E>::empty(ForkName::Heze).unwrap();
+        assert_eq!(
+            requests.upgrade_to(ForkName::Gloas),
+            Err(InconsistentFork {
+                fork_at_slot: ForkName::Gloas,
+                object_fork: ForkName::Heze,
+            })
+        );
+    }
+
+    #[test]
+    fn upgrade_from_electra_fails() {
+        let requests = ExecutionRequests::<E>::empty(ForkName::Fulu).unwrap();
+        assert!(matches!(requests, ExecutionRequests::Electra(_)));
+        assert!(requests.upgrade_to(ForkName::Gloas).is_err());
+    }
+
+    #[test]
+    fn empty_before_electra_fails() {
+        assert!(ExecutionRequests::<E>::empty(ForkName::Deneb).is_err());
+    }
 }

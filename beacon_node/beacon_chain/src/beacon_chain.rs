@@ -5603,12 +5603,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 }
             };
 
-            apply_parent_execution_payload(
-                &mut advanced_state,
-                parent_summary.execution_requests(),
-                &self.spec,
-            )
-            .map_err(Error::PrepareProposerFailed)?;
+            let requests = parent_summary
+                .execution_requests()
+                .upgrade_to(advanced_state.fork_name_unchecked())
+                .map_err(Error::InconsistentFork)?;
+            apply_parent_execution_payload(&mut advanced_state, requests.to_ref(), &self.spec)
+                .map_err(Error::PrepareProposerFailed)?;
         }
 
         get_expected_withdrawals(&advanced_state, &self.spec)

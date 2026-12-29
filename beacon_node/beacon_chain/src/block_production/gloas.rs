@@ -32,10 +32,9 @@ use types::{
     BeaconBlockHeze, BeaconBlockIzar, BeaconState, BeaconStateError, BlobsList, BuilderExitRequest,
     BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
-    ExecutionPayloadEnvelopeIzar, ExecutionRequests, ExecutionRequestsGloas, ExecutionRequestsHeze,
-    ExecutionRequestsIzar, ExecutionRequestsRef, ForkName, FullPayload, Graffiti, Hash256,
-    IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    ExecutionPayloadEnvelopeIzar, ExecutionRequests, ExecutionRequestsRef, ForkName, FullPayload,
+    Graffiti, Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing,
+    RelativeEpoch, SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
     Withdrawals,
@@ -198,47 +197,18 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 BlockProductionError::BeaconChain(Box::new(BeaconChainError::ForkChoiceError(e)))
             })?;
 
-        // Extract the parent's execution requests from the envelope (if building on full).
-        // When a block builds on a full parent from before its fork, the parent's requests are
-        // converted to the block's fork type, with empty lists for any newer request kinds.
+        // The parent's execution requests (if building on full), in the type of the block's
+        // fork. A parent from before the fork has requests of the older type.
         let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
         let parent_execution_requests = if should_build_on_full {
             let summary = parent_envelope
                 .as_ref()
                 .ok_or(BlockProductionError::MissingParentExecutionPayload)?;
-            match (summary.execution_requests(), fork_name) {
-                (ExecutionRequestsRef::Gloas(requests), ForkName::Gloas) => {
-                    ExecutionRequests::Gloas(requests.clone())
-                }
-                (ExecutionRequestsRef::Gloas(requests), ForkName::Heze) => {
-                    ExecutionRequests::Heze(requests.into())
-                }
-                (ExecutionRequestsRef::Heze(requests), ForkName::Heze) => {
-                    ExecutionRequests::Heze(requests.clone())
-                }
-                (ExecutionRequestsRef::Gloas(requests), ForkName::Izar) => {
-                    ExecutionRequests::Izar(requests.into())
-                }
-                (ExecutionRequestsRef::Heze(requests), ForkName::Izar) => {
-                    ExecutionRequests::Izar(requests.into())
-                }
-                (ExecutionRequestsRef::Izar(requests), ForkName::Izar) => {
-                    ExecutionRequests::Izar(requests.clone())
-                }
-                _ => {
-                    return Err(BlockProductionError::InvalidBlockVariant(format!(
-                        "Cannot build a {fork_name} block on parent execution requests of a \
-                         different fork"
-                    )));
-                }
-            }
-        } else if fork_name.izar_enabled() {
-            ExecutionRequests::Izar(ExecutionRequestsIzar::default())
-        } else if fork_name.heze_enabled() {
-            ExecutionRequests::Heze(ExecutionRequestsHeze::default())
+            summary.execution_requests().upgrade_to(fork_name)
         } else {
-            ExecutionRequests::Gloas(ExecutionRequestsGloas::default())
-        };
+            ExecutionRequests::empty(fork_name)
+        }
+        .map_err(BlockProductionError::InconsistentFork)?;
         // Part 1/3 (blocking)
         //
         // Perform the state advance and block-packing functions.
@@ -1472,11 +1442,11 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
     let withdrawals = if is_parent_block_full {
         if let Some(envelope) = parent_envelope {
             let mut withdrawals_state = state.clone();
-            apply_parent_execution_payload(
-                &mut withdrawals_state,
-                envelope.execution_requests(),
-                spec,
-            )?;
+            let requests = envelope
+                .execution_requests()
+                .upgrade_to(state.fork_name_unchecked())
+                .map_err(BlockProductionError::InconsistentFork)?;
+            apply_parent_execution_payload(&mut withdrawals_state, requests.to_ref(), spec)?;
             Withdrawals::<T::EthSpec>::from(get_expected_withdrawals(&withdrawals_state, spec)?)
                 .into()
         } else {

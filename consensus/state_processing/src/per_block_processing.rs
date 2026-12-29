@@ -641,6 +641,17 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     let parent_block_hash = parent_bid.block_hash;
     let parent_epoch = parent_slot.epoch(E::slots_per_epoch());
 
+    // The caller converts requests from before the fork to the state's type.
+    let state_fork = state.fork_name_unchecked();
+    if !requests.matches_fork(state_fork) {
+        return Err(BlockProcessingError::InconsistentStateFork(
+            InconsistentFork {
+                fork_at_slot: state_fork,
+                object_fork: requests.fork_name(),
+            },
+        ));
+    }
+
     verify_execution_request_list_lengths(requests)?;
 
     // Settle the builder payment before the requests so a builder exit is rejected while the
@@ -682,18 +693,15 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     )?;
     process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
     // [New in Heze:EIP8483]
-    if let (Ok(validator_pq_registrations), Ok(builder_pq_registrations)) = (
-        requests.validator_pq_registrations(),
-        requests.builder_pq_registrations(),
-    ) {
+    if state_fork.heze_enabled() {
         process_operations::process_validator_pq_registration_requests(
             state,
-            validator_pq_registrations,
+            requests.validator_pq_registrations()?,
             spec,
         )?;
         process_operations::process_builder_pq_registration_requests(
             state,
-            builder_pq_registrations,
+            requests.builder_pq_registrations()?,
             spec,
         )?;
     }
@@ -741,18 +749,18 @@ pub fn verify_execution_request_list_lengths<E: EthSpec>(
         ),
     ];
     // [New in Heze:EIP8483]
-    if let (Ok(validator_pq_registrations), Ok(builder_pq_registrations)) = (
-        requests.validator_pq_registrations(),
-        requests.builder_pq_registrations(),
+    if matches!(
+        requests,
+        ExecutionRequestsRef::Heze(_) | ExecutionRequestsRef::Izar(_)
     ) {
         checks.push((
             "validator_pq_registration_requests",
-            validator_pq_registrations.len(),
+            requests.validator_pq_registrations()?.len(),
             E::MaxValidatorPqRegistrationRequestsPerPayload::to_usize(),
         ));
         checks.push((
             "builder_pq_registration_requests",
-            builder_pq_registrations.len(),
+            requests.builder_pq_registrations()?.len(),
             E::MaxBuilderPqRegistrationRequestsPerPayload::to_usize(),
         ));
     }

@@ -340,7 +340,8 @@ impl TestContext {
                 ..ExecutionPayloadEnvelopeHeze::empty()
             }),
             ForkName::Izar => ExecutionPayloadEnvelope::Izar(ExecutionPayloadEnvelopeIzar {
-                execution_requests: (&execution_requests).into(),
+                execution_requests: (&types::ExecutionRequestsHeze::from(&execution_requests))
+                    .into(),
                 ..ExecutionPayloadEnvelopeIzar::empty()
             }),
             _ => ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelopeGloas {
