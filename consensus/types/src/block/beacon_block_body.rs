@@ -253,15 +253,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     #[superstruct(only(Gloas, Heze, Izar))]
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
-    #[superstruct(
-        only(Gloas),
-        partial_getter(rename = "parent_execution_requests_gloas")
-    )]
-    pub parent_execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(only(Heze), partial_getter(rename = "parent_execution_requests_heze"))]
-    pub parent_execution_requests: ExecutionRequestsHeze<E>,
-    #[superstruct(only(Izar), partial_getter(rename = "parent_execution_requests_izar"))]
-    pub parent_execution_requests: ExecutionRequestsIzar<E>,
+    #[superstruct(flatten(Gloas, Heze, Izar))]
+    pub parent_execution_requests: ExecutionRequests<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze, Izar))]
     #[metastruct(exclude_from(fields))]
     #[ssz(skip_serializing, skip_deserializing)]

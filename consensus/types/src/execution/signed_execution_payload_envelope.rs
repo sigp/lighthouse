@@ -42,12 +42,8 @@ use tree_hash_derive::TreeHash;
 #[ssz(enum_behaviour = "transparent")]
 #[tree_hash(enum_behaviour = "transparent")]
 pub struct SignedExecutionPayloadEnvelope<E: EthSpec> {
-    #[superstruct(only(Gloas), partial_getter(rename = "message_gloas"))]
-    pub message: ExecutionPayloadEnvelopeGloas<E>,
-    #[superstruct(only(Heze), partial_getter(rename = "message_heze"))]
-    pub message: ExecutionPayloadEnvelopeHeze<E>,
-    #[superstruct(only(Izar), partial_getter(rename = "message_izar"))]
-    pub message: ExecutionPayloadEnvelopeIzar<E>,
+    #[superstruct(flatten)]
+    pub message: ExecutionPayloadEnvelope<E>,
     pub signature: Signature,
 }
 
@@ -402,12 +398,8 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 #[ssz(enum_behaviour = "transparent")]
 pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub payload_header: ExecutionPayloadHeaderGloas<E>,
-    #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
-    pub execution_requests: ExecutionRequestsGloas<E>,
-    #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
-    pub execution_requests: ExecutionRequestsHeze<E>,
-    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
-    pub execution_requests: ExecutionRequestsIzar<E>,
+    #[superstruct(flatten)]
+    pub execution_requests: ExecutionRequests<E>,
     #[superstruct(getter(copy))]
     pub builder_index: u64,
     #[superstruct(getter(copy))]

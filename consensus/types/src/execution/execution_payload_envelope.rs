@@ -43,13 +43,9 @@ use tree_hash_derive::TreeHash;
 pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     pub payload: ExecutionPayloadGloas<E>,
     // [Modified in Gloas:EIP7688]
-    #[superstruct(only(Gloas), partial_getter(rename = "execution_requests_gloas"))]
-    pub execution_requests: ExecutionRequestsGloas<E>,
     // [Modified in Heze:EIP8483]
-    #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
-    pub execution_requests: ExecutionRequestsHeze<E>,
-    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
-    pub execution_requests: ExecutionRequestsIzar<E>,
+    #[superstruct(flatten)]
+    pub execution_requests: ExecutionRequests<E>,
     #[serde(with = "serde_utils::quoted_u64")]
     #[superstruct(getter(copy))]
     pub builder_index: u64,
