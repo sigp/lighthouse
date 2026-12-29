@@ -162,11 +162,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
             genesis_validators_root,
         );
 
-        let message = match self {
-            Self::Gloas(inner) => inner.message.signing_root(domain),
-            Self::Heze(inner) => inner.message.signing_root(domain),
-            Self::Izar(inner) => inner.message.signing_root(domain),
-        };
+        let message = self.message().signing_root(domain);
 
         self.signature().verify(pubkey, message)
     }

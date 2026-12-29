@@ -28,6 +28,10 @@ use tree_hash_derive::TreeHash;
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1, 1, 1)
         ),
+    ),
+    ref_attributes(
+        derive(Debug, PartialEq, TreeHash),
+        tree_hash(enum_behaviour = "transparent")
     )
 )]
 #[cfg_attr(
@@ -66,15 +70,19 @@ impl<E: EthSpec> ExecutionPayloadEnvelope<E> {
         beacon_block_root: Hash256,
         parent_beacon_block_root: Hash256,
     ) -> Result<Self, InconsistentFork> {
-        let error = InconsistentFork {
-            fork_at_slot: fork,
-            object_fork: execution_requests.to_ref().fork_name_unchecked(),
-        };
         if !execution_requests.to_ref().matches_fork(fork) {
-            return Err(error);
+            return Err(InconsistentFork {
+                fork_at_slot: fork,
+                object_fork: execution_requests.to_ref().fork_name_unchecked(),
+            });
         }
         Ok(match execution_requests {
-            ExecutionRequests::Electra(_) => return Err(error),
+            ExecutionRequests::Electra(_) => {
+                return Err(InconsistentFork {
+                    fork_at_slot: fork,
+                    object_fork: ForkName::Electra,
+                });
+            }
             ExecutionRequests::Gloas(execution_requests) => {
                 Self::Gloas(ExecutionPayloadEnvelopeGloas {
                     payload,
@@ -214,23 +222,8 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeHeze<E> {
     }
 }
 
-impl<E: EthSpec> ExecutionPayloadEnvelopeIzar<E> {
-    /// Returns an empty envelope with all fields zeroed.
-    pub fn empty() -> Self {
-        Self {
-            payload: ExecutionPayloadGloas::default(),
-            execution_requests: ExecutionRequestsIzar::default(),
-            builder_index: 0,
-            beacon_block_root: Hash256::zero(),
-            parent_beacon_block_root: Hash256::zero(),
-        }
-    }
-}
-
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
-impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeGloas<E> {}
-impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeHeze<E> {}
-impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeIzar<E> {}
+impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeRef<'_, E> {}
 
 impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadEnvelope<E> {
     fn from_ssz_bytes_by_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, ssz::DecodeError> {
@@ -258,12 +251,6 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadEnve
     where
         D: Deserializer<'de>,
     {
-        let convert_err = |e| {
-            serde::de::Error::custom(format!(
-                "ExecutionPayloadEnvelope failed to deserialize: {:?}",
-                e
-            ))
-        };
         Ok(match context {
             ForkName::Base
             | ForkName::Altair
@@ -277,15 +264,9 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadEnve
                     context
                 )));
             }
-            ForkName::Gloas => {
-                Self::Gloas(Deserialize::deserialize(deserializer).map_err(convert_err)?)
-            }
-            ForkName::Heze => {
-                Self::Heze(Deserialize::deserialize(deserializer).map_err(convert_err)?)
-            }
-            ForkName::Izar => {
-                Self::Izar(Deserialize::deserialize(deserializer).map_err(convert_err)?)
-            }
+            ForkName::Gloas => Self::Gloas(Deserialize::deserialize(deserializer)?),
+            ForkName::Heze => Self::Heze(Deserialize::deserialize(deserializer)?),
+            ForkName::Izar => Self::Izar(Deserialize::deserialize(deserializer)?),
         })
     }
 }
