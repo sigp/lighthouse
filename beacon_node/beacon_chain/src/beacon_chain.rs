@@ -2988,12 +2988,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     /// Verify a proposer slashing before allowing it to propagate on the gossip network.
     pub fn verify_proposer_slashing_for_gossip(
         &self,
-        proposer_slashing: ProposerSlashing,
+        proposer_slashing: impl Into<ProposerSlashing>,
     ) -> Result<ObservationOutcome<ProposerSlashing, T::EthSpec>, Error> {
         let wall_clock_state = self.wall_clock_state()?;
 
         Ok(self.observed_proposer_slashings.lock().verify_and_observe(
-            proposer_slashing,
+            proposer_slashing.into(),
             &wall_clock_state,
             &self.spec,
         )?)
@@ -6193,6 +6193,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             prepare_payload_handle: _,
             bls_to_execution_changes,
         } = partial_beacon_block;
+
+        let proposer_slashings = proposer_slashings
+            .into_iter()
+            .map(|slashing| slashing.as_base().cloned())
+            .collect::<Result<Vec<_>, _>>()?;
 
         let fork_name = state.fork_name_unchecked();
         let mut attester_slashings_base = Vec::new();

@@ -20,7 +20,7 @@ use crate::{
         BeaconBlockBodyAltair, BeaconBlockBodyBase, BeaconBlockBodyBellatrix,
         BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
         BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockBodyRef,
-        BeaconBlockBodyRefMut, BeaconBlockHeader, SignedBeaconBlock, SignedBeaconBlockHeader,
+        BeaconBlockBodyRefMut, BeaconBlockHeader, SignedBeaconBlock, SignedBeaconBlockHeaderBase,
     },
     core::{ChainSpec, Domain, Epoch, EthSpec, Graffiti, Hash256, SignedRoot, Slot},
     deposit::{Deposit, DepositData},
@@ -30,7 +30,7 @@ use crate::{
     },
     exit::{SignedVoluntaryExit, VoluntaryExit},
     fork::{Fork, ForkName, InconsistentFork, map_fork_name},
-    slashing::{AttesterSlashingBase, ProposerSlashing},
+    slashing::{AttesterSlashingBase, ProposerSlashingBase},
     state::BeaconStateError,
     sync_committee::SyncAggregate,
 };
@@ -402,7 +402,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBase<E, Payload> {
             body_root: Hash256::zero(),
         };
 
-        let signed_header = SignedBeaconBlockHeader {
+        let signed_header = SignedBeaconBlockHeaderBase {
             message: header,
             signature: Signature::empty(),
         };
@@ -422,7 +422,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBase<E, Payload> {
             amount: 0,
             signature: SignatureBytes::empty(),
         };
-        let proposer_slashing = ProposerSlashing {
+        let proposer_slashing = ProposerSlashingBase {
             signed_header_1: signed_header.clone(),
             signed_header_2: signed_header,
         };

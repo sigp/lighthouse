@@ -44,7 +44,7 @@ use crate::{
     },
     slashing::{
         AttesterSlashingBase, AttesterSlashingElectra, AttesterSlashingGloas, AttesterSlashingRef,
-        ProposerSlashing,
+        ProposerSlashing, ProposerSlashingBase, ProposerSlashingRef,
     },
     state::BeaconStateError,
     sync_committee::SyncAggregate,
@@ -157,12 +157,12 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
         only(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu),
         partial_getter(rename = "proposer_slashings_basic")
     )]
-    pub proposer_slashings: VariableList<ProposerSlashing, E::MaxProposerSlashings>,
+    pub proposer_slashings: VariableList<ProposerSlashingBase, E::MaxProposerSlashings>,
     #[superstruct(
         only(Gloas, Heze, Izar),
         partial_getter(rename = "proposer_slashings_progressive")
     )]
-    pub proposer_slashings: ProgressiveVariableList<ProposerSlashing, E::MaxProposerSlashings>,
+    pub proposer_slashings: ProgressiveVariableList<ProposerSlashingBase, E::MaxProposerSlashings>,
     #[superstruct(
         only(Base, Altair, Bellatrix, Capella, Deneb),
         partial_getter(rename = "attester_slashings_base")
@@ -269,10 +269,6 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
 impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBody<E, Payload> {
     pub fn execution_payload(&self) -> Result<Payload::Ref<'_>, BeaconStateError> {
         self.to_ref().execution_payload()
-    }
-
-    pub fn proposer_slashings(&self) -> ListRef<'_, ProposerSlashing, E::MaxProposerSlashings> {
-        self.to_ref().proposer_slashings()
     }
 
     pub fn deposits(&self) -> &[Deposit] {
@@ -535,10 +531,13 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
         })
     }
 
-    pub fn proposer_slashings(&self) -> ListRef<'a, ProposerSlashing, E::MaxProposerSlashings> {
+    pub fn proposer_slashings(
+        &self,
+    ) -> Box<dyn ExactSizeIterator<Item = ProposerSlashingRef<'a>> + 'a> {
         map_beacon_block_body_ref!(&'a _, self, |inner, cons| {
             cons(inner);
-            ListRef::from(&inner.proposer_slashings)
+            Box::new(inner.proposer_slashings.iter().map(Into::into))
+                as Box<dyn ExactSizeIterator<Item = _>>
         })
     }
 
@@ -710,47 +709,60 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
         &mut self,
         slashing: ProposerSlashing,
     ) -> Result<(), BeaconStateError> {
-        match self {
-            Self::Base(body) => body
+        match (self, slashing) {
+            (Self::Base(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Altair(body) => body
+            (Self::Altair(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Bellatrix(body) => body
+            (Self::Bellatrix(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Capella(body) => body
+            (Self::Capella(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Deneb(body) => body
+            (Self::Deneb(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Electra(body) => body
+            (Self::Electra(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Fulu(body) => body
+            (Self::Fulu(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Gloas(body) => body
+            (Self::Gloas(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Heze(body) => body
+            (Self::Heze(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
-            Self::Izar(body) => body
+            (Self::Izar(body), ProposerSlashing::Base(slashing)) => body
                 .proposer_slashings
                 .push(slashing)
                 .map_err(BeaconStateError::SszTypesError),
+            (
+                Self::Base(_)
+                | Self::Altair(_)
+                | Self::Bellatrix(_)
+                | Self::Capella(_)
+                | Self::Deneb(_)
+                | Self::Electra(_)
+                | Self::Fulu(_)
+                | Self::Gloas(_)
+                | Self::Heze(_)
+                | Self::Izar(_),
+                ProposerSlashing::Izar(_),
+            ) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 

@@ -29,7 +29,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
     process_proposer_slashings(
         state,
-        &block_body.proposer_slashings().to_cow_slice(),
+        block_body.proposer_slashings(),
         verify_signatures,
         ctxt,
         spec,
@@ -475,9 +475,9 @@ pub mod gloas {
 ///
 /// Returns `Ok(())` if the validation and state updates completed successfully, otherwise returns
 /// an `Err` describing the invalid object or cause of failure.
-pub fn process_proposer_slashings<E: EthSpec>(
+pub fn process_proposer_slashings<'a, E: EthSpec>(
     state: &mut BeaconState<E>,
-    proposer_slashings: &[ProposerSlashing],
+    proposer_slashings: impl IntoIterator<Item: Into<ProposerSlashingRef<'a>>>,
     verify_signatures: VerifySignatures,
     ctxt: &mut ConsensusContext<E>,
     spec: &ChainSpec,
@@ -488,15 +488,16 @@ pub fn process_proposer_slashings<E: EthSpec>(
     // We have to verify in series because an invalid block may contain multiple slashings
     // for the same validator, and we need to correctly detect and reject that.
     proposer_slashings
-        .iter()
+        .into_iter()
         .enumerate()
         .try_for_each(|(i, proposer_slashing)| {
+            let proposer_slashing = proposer_slashing.into();
             verify_proposer_slashing(proposer_slashing, state, verify_signatures, spec)
                 .map_err(|e| e.into_with_index(i))?;
 
             slash_validator(
                 state,
-                proposer_slashing.signed_header_1.message.proposer_index as usize,
+                proposer_slashing.proposer_index() as usize,
                 None,
                 ctxt,
                 spec,

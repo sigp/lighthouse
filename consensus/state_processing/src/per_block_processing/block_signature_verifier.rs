@@ -235,7 +235,6 @@ where
             .message()
             .body()
             .proposer_slashings()
-            .iter()
             .try_for_each(|proposer_slashing| {
                 let (set_1, set_2) = proposer_slashing_signature_set(
                     self.state,

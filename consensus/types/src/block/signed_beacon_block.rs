@@ -11,7 +11,7 @@ use superstruct::superstruct;
 use tracing::instrument;
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
-use xmss::XmssSignature;
+use xmss::{XMSS_MESSAGE_BYTES_LEN, XmssPublicKey, XmssSignature};
 
 use crate::{
     ExecutionBlockHash,
@@ -21,7 +21,7 @@ use crate::{
         BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu, BeaconBlockCapella,
         BeaconBlockDeneb, BeaconBlockElectra, BeaconBlockFulu, BeaconBlockGloas, BeaconBlockHeader,
         BeaconBlockHeze, BeaconBlockIzar, BeaconBlockRef, BeaconBlockRefMut,
-        SignedBeaconBlockHeader,
+        SignedBeaconBlockHeader, SignedBeaconBlockHeaderBase,
     },
     core::{ChainSpec, Domain, Epoch, EthSpec, Hash256, SignedRoot, SigningData, Slot},
     execution::{
@@ -81,6 +81,34 @@ impl<'a> From<&'a Arc<XmssSignature>> for BlockSignatureRef<'a> {
     fn from(signature: &'a Arc<XmssSignature>) -> Self {
         BlockSignatureRef::Xmss(signature)
     }
+}
+
+/// A key that verifies block signatures: a BLS key, or an XMSS key from Izar on.
+#[derive(Debug, Clone, Copy)]
+pub enum BlockPublicKey<'a> {
+    Bls(&'a PublicKey),
+    Xmss(&'a XmssPublicKey),
+}
+
+impl<'a> From<&'a PublicKey> for BlockPublicKey<'a> {
+    fn from(public_key: &'a PublicKey) -> Self {
+        BlockPublicKey::Bls(public_key)
+    }
+}
+
+impl<'a> From<&'a XmssPublicKey> for BlockPublicKey<'a> {
+    fn from(public_key: &'a XmssPublicKey) -> Self {
+        BlockPublicKey::Xmss(public_key)
+    }
+}
+
+/// The spec pads the signing root with zeros to the length of an XMSS message.
+pub(super) fn xmss_message(signing_root: Hash256) -> [u8; XMSS_MESSAGE_BYTES_LEN] {
+    let mut message = [0; XMSS_MESSAGE_BYTES_LEN];
+    for (byte, root_byte) in message.iter_mut().zip(signing_root) {
+        *byte = root_byte;
+    }
+    message
 }
 
 /// A `BeaconBlock` and a signature from its proposer.
@@ -313,10 +341,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
     /// Produce a signed beacon block header corresponding to this block.
     #[instrument(level = "debug", skip_all)]
     pub fn signed_block_header(&self) -> SignedBeaconBlockHeader {
-        SignedBeaconBlockHeader {
+        SignedBeaconBlockHeaderBase {
             message: self.message().block_header(),
             signature: self.signature().clone(),
         }
+        .into()
     }
 
     /// Produce a signed beacon block header AND a merkle proof for the KZG commitments.
@@ -326,7 +355,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
         &self,
     ) -> Result<
         (
-            SignedBeaconBlockHeader,
+            SignedBeaconBlockHeaderBase,
             FixedVector<Hash256, E::KzgCommitmentsInclusionProofDepth>,
         ),
         BeaconStateError,
@@ -358,7 +387,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> SignedBeaconBlock<E, Payload> 
             body_root: body_merkle_tree.hash(),
         };
 
-        let signed_header = SignedBeaconBlockHeader {
+        let signed_header = SignedBeaconBlockHeaderBase {
             message: block_header,
             signature: self.signature().clone(),
         };

@@ -5,4 +5,7 @@ pub use attester_slashing::{
     AttesterSlashing, AttesterSlashingBase, AttesterSlashingElectra, AttesterSlashingGloas,
     AttesterSlashingOnDisk, AttesterSlashingRef, AttesterSlashingRefOnDisk,
 };
-pub use proposer_slashing::ProposerSlashing;
+pub use proposer_slashing::{
+    ProposerSlashing, ProposerSlashingBase, ProposerSlashingIzar, ProposerSlashingOnDisk,
+    ProposerSlashingRef,
+};

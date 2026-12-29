@@ -29,8 +29,8 @@ use types::consts::altair::{
 use types::{
     Attestation, AttestationData, AttesterSlashingRef, BeaconBlockRef, BeaconState,
     BeaconStateError, ChainSpec, Epoch, EthSpec, Hash256, IndexedAttestation,
-    IndexedAttestationRef, ProposerSlashing, SignedAggregateAndProof, SignedContributionAndProof,
-    Slot, SyncCommitteeMessage, VoluntaryExit,
+    IndexedAttestationRef, ProposerSlashing, ProposerSlashingRef, SignedAggregateAndProof,
+    SignedContributionAndProof, Slot, SyncCommitteeMessage, VoluntaryExit,
 };
 
 /// Used for Prometheus labels.
@@ -1775,25 +1775,25 @@ impl<E: EthSpec> ValidatorMonitor<E> {
 
     /// Register a proposer slashing from the gossip network.
     pub fn register_gossip_proposer_slashing(&self, slashing: &ProposerSlashing) {
-        self.register_proposer_slashing("gossip", slashing)
+        self.register_proposer_slashing("gossip", slashing.to_ref())
     }
 
     /// Register a proposer slashing from the HTTP API.
     pub fn register_api_proposer_slashing(&self, slashing: &ProposerSlashing) {
-        self.register_proposer_slashing("api", slashing)
+        self.register_proposer_slashing("api", slashing.to_ref())
     }
 
     /// Register a proposer slashing included in a *valid* `BeaconBlock`.
-    pub fn register_block_proposer_slashing(&self, slashing: &ProposerSlashing) {
+    pub fn register_block_proposer_slashing(&self, slashing: ProposerSlashingRef<'_>) {
         self.register_proposer_slashing("block", slashing)
     }
 
-    fn register_proposer_slashing(&self, src: &str, slashing: &ProposerSlashing) {
-        let proposer = slashing.signed_header_1.message.proposer_index;
-        let slot = slashing.signed_header_1.message.slot;
+    fn register_proposer_slashing(&self, src: &str, slashing: ProposerSlashingRef<'_>) {
+        let proposer = slashing.signed_header_1().message().proposer_index;
+        let slot = slashing.signed_header_1().message().slot;
         let epoch = slot.epoch(E::slots_per_epoch());
-        let root_1 = slashing.signed_header_1.message.canonical_root();
-        let root_2 = slashing.signed_header_2.message.canonical_root();
+        let root_1 = slashing.signed_header_1().message().canonical_root();
+        let root_2 = slashing.signed_header_2().message().canonical_root();
 
         if let Some(validator) = self.get_validator(proposer) {
             let id = &validator.id;

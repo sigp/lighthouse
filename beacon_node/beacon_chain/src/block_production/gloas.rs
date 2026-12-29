@@ -705,6 +705,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             bls_to_execution_changes,
         } = partial_beacon_block;
 
+        let proposer_slashings = proposer_slashings
+            .into_iter()
+            .map(|slashing| slashing.as_base().cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+
         let beacon_block = match &state {
             BeaconState::Base(_)
             | BeaconState::Altair(_)

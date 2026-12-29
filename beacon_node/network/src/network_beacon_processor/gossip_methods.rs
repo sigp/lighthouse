@@ -2201,7 +2201,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         peer_id: PeerId,
         proposer_slashing: ProposerSlashing,
     ) -> MessageAcceptance {
-        let validator_index = proposer_slashing.signed_header_1.message.proposer_index;
+        let validator_index = proposer_slashing.proposer_index();
 
         let (validation_result, verified_slashing_opt) = match self
             .chain

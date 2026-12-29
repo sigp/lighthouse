@@ -140,11 +140,11 @@ fn progressive_block_body_errors_propagate() {
         }
 
         for _ in 0..<E as EthSpec>::MaxProposerSlashings::to_usize() {
-            body.proposer_slashings_push(test_arbitrary_instance())
+            body.proposer_slashings_push(test_arbitrary_instance::<ProposerSlashingBase>().into())
                 .unwrap();
         }
         assert!(matches!(
-            body.proposer_slashings_push(test_arbitrary_instance()),
+            body.proposer_slashings_push(test_arbitrary_instance::<ProposerSlashingBase>().into()),
             Err(BeaconStateError::SszTypesError(_))
         ));
 

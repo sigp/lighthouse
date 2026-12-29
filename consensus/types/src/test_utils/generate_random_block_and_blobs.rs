@@ -41,7 +41,7 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
             blob: blob.clone(),
             kzg_commitment,
             kzg_proof,
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block.signed_block_header().as_base().unwrap().clone(),
             kzg_commitment_inclusion_proof: block
                 .message()
                 .body()

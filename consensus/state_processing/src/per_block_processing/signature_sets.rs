@@ -10,8 +10,8 @@ use typenum::Unsigned;
 use types::{
     AbstractExecPayload, AttesterSlashingRef, BeaconBlockRef, BeaconState, BeaconStateError,
     BuilderIndex, ChainSpec, DepositData, Domain, Epoch, EthSpec, Fork, Hash256, InconsistentFork,
-    IndexedAttestation, IndexedAttestationRef, IndexedPayloadAttestation, ProposerSlashing,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeader,
+    IndexedAttestation, IndexedAttestationRef, IndexedPayloadAttestation, ProposerSlashingRef,
+    SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeaderRef,
     SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBidRef,
     SignedProposerPreferences, SignedRoot, SignedVoluntaryExit, SigningData, Slot, SyncAggregate,
     SyncAggregatorSelectionData, consts::gloas::BUILDER_INDEX_SELF_BUILD,
@@ -259,48 +259,59 @@ where
 pub fn proposer_slashing_signature_set<'a, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
-    proposer_slashing: &'a ProposerSlashing,
+    proposer_slashing: ProposerSlashingRef<'a>,
     spec: &'a ChainSpec,
 ) -> Result<(SignatureSet<'a>, SignatureSet<'a>)>
 where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
-    let proposer_index = proposer_slashing.signed_header_1.message.proposer_index as usize;
+    let proposer_index = proposer_slashing.proposer_index() as usize;
 
     Ok((
         block_header_signature_set(
             state,
-            &proposer_slashing.signed_header_1,
+            proposer_slashing.signed_header_1(),
             get_pubkey(proposer_index).ok_or(Error::ValidatorUnknown(proposer_index as u64))?,
             spec,
-        ),
+        )?,
         block_header_signature_set(
             state,
-            &proposer_slashing.signed_header_2,
+            proposer_slashing.signed_header_2(),
             get_pubkey(proposer_index).ok_or(Error::ValidatorUnknown(proposer_index as u64))?,
             spec,
-        ),
+        )?,
     ))
 }
 
 /// Returns a signature set that is valid if the given `pubkey` signed the `header`.
 fn block_header_signature_set<'a, E: EthSpec>(
     state: &'a BeaconState<E>,
-    signed_header: &'a SignedBeaconBlockHeader,
+    signed_header: SignedBeaconBlockHeaderRef<'a>,
     pubkey: Cow<'a, PublicKey>,
     spec: &'a ChainSpec,
-) -> SignatureSet<'a> {
+) -> Result<SignatureSet<'a>> {
     let domain = spec.get_domain(
-        signed_header.message.slot.epoch(E::slots_per_epoch()),
+        signed_header.message().slot.epoch(E::slots_per_epoch()),
         Domain::BeaconProposer,
         &state.fork(),
         state.genesis_validators_root(),
     );
 
-    let message = signed_header.message.signing_root(domain);
+    let message = signed_header.message().signing_root(domain);
 
-    SignatureSet::single_pubkey(&signed_header.signature, pubkey, message)
+    match signed_header {
+        SignedBeaconBlockHeaderRef::Base(header) => Ok(SignatureSet::single_pubkey(
+            &header.signature,
+            pubkey,
+            message,
+        )),
+        SignedBeaconBlockHeaderRef::Izar(header) => xmss_signature_set(
+            &[header.message.proposer_index],
+            std::slice::from_ref(&header.signature),
+            message,
+        ),
+    }
 }
 
 /// Returns the signature set for the given `indexed_attestation`.

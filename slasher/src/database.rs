@@ -23,7 +23,8 @@ use tree_hash::TreeHash;
 use types::{
     AttestationData, ChainSpec, Epoch, EthSpec, Hash256, IndexedAttestation,
     IndexedAttestationBase, IndexedAttestationElectra, IndexedAttestationGloas, ProposerSlashing,
-    SignedBeaconBlockHeader, Slot,
+    ProposerSlashingBase, ProposerSlashingIzar, SignedBeaconBlockHeader,
+    SignedBeaconBlockHeaderBase, SignedBeaconBlockHeaderIzar, Slot,
 };
 
 /// Current database schema version, to check compatibility of on-disk DB with software.
@@ -694,7 +695,13 @@ impl<E: EthSpec> SlasherDB<E> {
     ) -> Result<Option<SignedBeaconBlockHeader>, Error> {
         let proposer_key = ProposerKey::new(proposer_index, slot);
         txn.get(&self.databases.proposers_db, proposer_key.as_ref())?
-            .map(ssz_decode)
+            .map(|bytes| {
+                // The two types have different fixed lengths, so only the stored one decodes.
+                if let Ok(header) = SignedBeaconBlockHeaderIzar::from_ssz_bytes(&bytes) {
+                    return Ok(header.into());
+                }
+                ssz_decode::<SignedBeaconBlockHeaderBase>(bytes).map(Into::into)
+            })
             .transpose()
     }
 
@@ -703,25 +710,45 @@ impl<E: EthSpec> SlasherDB<E> {
         txn: &mut RwTransaction<'_>,
         block_header: SignedBeaconBlockHeader,
     ) -> Result<ProposerSlashingStatus, Error> {
-        let proposer_index = block_header.message.proposer_index;
-        let slot = block_header.message.slot;
+        let proposer_index = block_header.message().proposer_index;
+        let slot = block_header.message().slot;
 
         if let Some(existing_block) = self.get_block_proposal(txn, proposer_index, slot)? {
-            if existing_block == block_header {
-                Ok(ProposerSlashingStatus::NotSlashable)
-            } else {
-                Ok(ProposerSlashingStatus::DoubleVote(Box::new(
-                    ProposerSlashing {
-                        signed_header_1: existing_block,
-                        signed_header_2: block_header,
-                    },
-                )))
+            if existing_block.message() == block_header.message() {
+                return Ok(ProposerSlashingStatus::NotSlashable);
             }
+            let slashing: ProposerSlashing = match (existing_block, block_header) {
+                (
+                    SignedBeaconBlockHeader::Base(signed_header_1),
+                    SignedBeaconBlockHeader::Base(signed_header_2),
+                ) => ProposerSlashingBase {
+                    signed_header_1,
+                    signed_header_2,
+                }
+                .into(),
+                (
+                    SignedBeaconBlockHeader::Izar(signed_header_1),
+                    SignedBeaconBlockHeader::Izar(signed_header_2),
+                ) => ProposerSlashingIzar {
+                    signed_header_1,
+                    signed_header_2,
+                }
+                .into(),
+                // A slashing cannot hold both types. A slot has only one of them.
+                (SignedBeaconBlockHeader::Base(_), SignedBeaconBlockHeader::Izar(_))
+                | (SignedBeaconBlockHeader::Izar(_), SignedBeaconBlockHeader::Base(_)) => {
+                    return Ok(ProposerSlashingStatus::NotSlashable);
+                }
+            };
+            Ok(ProposerSlashingStatus::DoubleVote(Box::new(slashing)))
         } else {
             txn.put(
                 &self.databases.proposers_db,
                 ProposerKey::new(proposer_index, slot),
-                block_header.as_ssz_bytes(),
+                match block_header {
+                    SignedBeaconBlockHeader::Base(header) => header.as_ssz_bytes(),
+                    SignedBeaconBlockHeader::Izar(header) => header.as_ssz_bytes(),
+                },
             )?;
             Ok(ProposerSlashingStatus::NotSlashable)
         }

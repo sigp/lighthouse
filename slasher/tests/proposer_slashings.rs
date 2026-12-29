@@ -57,7 +57,12 @@ fn block_pruning() {
     );
     // Check epochs of all slashings are from within range.
     assert!(proposer_slashings.iter().all(|slashing| {
-        slashing.signed_header_1.message.slot.epoch(slots_per_epoch)
+        slashing
+            .to_ref()
+            .signed_header_1()
+            .message()
+            .slot
+            .epoch(slots_per_epoch)
             > current_epoch - config.history_length as u64
     }));
 }

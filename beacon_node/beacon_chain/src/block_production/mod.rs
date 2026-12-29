@@ -346,7 +346,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         });
 
         proposer_slashings.retain(|slashing| {
-            verify_proposer_slashing(slashing, state, verify_signatures, &self.spec)
+            verify_proposer_slashing(slashing.to_ref(), state, verify_signatures, &self.spec)
                 .map_err(|e| {
                     warn!(
                         err = ?e,

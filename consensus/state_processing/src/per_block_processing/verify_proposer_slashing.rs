@@ -16,13 +16,13 @@ fn error(reason: Invalid) -> BlockOperationError<Invalid> {
 ///
 /// Spec v0.12.1
 pub fn verify_proposer_slashing<E: EthSpec>(
-    proposer_slashing: &ProposerSlashing,
+    proposer_slashing: ProposerSlashingRef<'_>,
     state: &BeaconState<E>,
     verify_signatures: VerifySignatures,
     spec: &ChainSpec,
 ) -> Result<()> {
-    let header_1 = &proposer_slashing.signed_header_1.message;
-    let header_2 = &proposer_slashing.signed_header_2.message;
+    let header_1 = proposer_slashing.signed_header_1().message();
+    let header_2 = proposer_slashing.signed_header_2().message();
 
     // Verify slots match
     verify!(

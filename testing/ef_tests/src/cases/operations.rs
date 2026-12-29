@@ -35,7 +35,7 @@ use types::{
     BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
     BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest,
     BuilderPqRegistrationRequest, ConsolidationRequest, Deposit, DepositRequest, ExecutionPayload,
-    ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashing,
+    ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashingBase,
     SignedBlsToExecutionChange, SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope,
     SignedVoluntaryExit, SyncAggregate, ValidatorPqRegistrationRequest, WithdrawalRequest,
 };
@@ -233,7 +233,7 @@ impl<E: EthSpec> Operation<E> for Deposit {
     }
 }
 
-impl<E: EthSpec> Operation<E> for ProposerSlashing {
+impl<E: EthSpec> Operation<E> for ProposerSlashingBase {
     type Error = BlockProcessingError;
 
     fn handler_name() -> String {

@@ -517,7 +517,7 @@ mod tests {
             column: VariableList::new(column.column().as_slice().to_vec()).unwrap(),
             kzg_commitments: VariableList::new(kzg_commitments).unwrap(),
             kzg_proofs: VariableList::new(column.kzg_proofs().as_slice().to_vec()).unwrap(),
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block.signed_block_header().as_base().unwrap().clone(),
             kzg_commitments_inclusion_proof: FixedVector::default(),
         })
     }

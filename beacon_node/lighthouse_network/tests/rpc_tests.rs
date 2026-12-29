@@ -25,7 +25,7 @@ use types::{
     BlobSidecar, ChainSpec, DataColumnSidecar, DataColumnSidecarFulu, DataColumnSidecarGloas,
     DataColumnsByRootIdentifier, EmptyBlock, Epoch, EthSpec, ForkName, Hash256, KzgCommitment,
     KzgProof, LightClientUpdate, LightClientUpdateCapella, SignedBeaconBlock,
-    SignedBeaconBlockHeader, Slot, Spec, SyncAggregate, SyncCommittee,
+    SignedBeaconBlockHeaderBase, Slot, Spec, SyncAggregate, SyncCommittee,
 };
 
 type E = Spec;
@@ -1150,7 +1150,7 @@ fn test_tcp_columns_by_root_chunked_rpc_for_fork(fork_name: ForkName) {
         } else {
             Arc::new(DataColumnSidecar::Fulu(DataColumnSidecarFulu {
                 index: 1,
-                signed_block_header: SignedBeaconBlockHeader {
+                signed_block_header: SignedBeaconBlockHeaderBase {
                     message: BeaconBlockHeader {
                         slot,
                         proposer_index: 1,
@@ -1318,7 +1318,7 @@ fn test_tcp_columns_by_range_chunked_rpc_for_fork(fork_name: ForkName) {
         } else {
             Arc::new(DataColumnSidecar::Fulu(DataColumnSidecarFulu {
                 index: 1,
-                signed_block_header: SignedBeaconBlockHeader {
+                signed_block_header: SignedBeaconBlockHeaderBase {
                     message: BeaconBlockHeader {
                         slot,
                         proposer_index: 1,

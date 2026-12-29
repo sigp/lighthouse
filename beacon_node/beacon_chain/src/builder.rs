@@ -1514,7 +1514,11 @@ fn build_data_columns_from_blobs<E: EthSpec>(
             build_data_column_sidecars_fulu(
                 kzg_commitments,
                 kzg_commitments_inclusion_proof,
-                block.signed_block_header(),
+                block
+                    .signed_block_header()
+                    .as_base()
+                    .map_err(|e| format!("Failed to compute signed block header: {e:?}"))?
+                    .clone(),
                 blob_cells_and_proofs_vec,
                 spec,
             )

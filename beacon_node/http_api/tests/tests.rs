@@ -92,7 +92,7 @@ struct ApiTester {
     single_attestations: Vec<SingleAttestation>,
     contribution_and_proofs: Vec<SignedContributionAndProof<E>>,
     attester_slashing: AttesterSlashing<E>,
-    proposer_slashing: ProposerSlashing,
+    proposer_slashing: ProposerSlashingBase,
     voluntary_exit: SignedVoluntaryExit,
     bls_to_execution_change: SignedBlsToExecutionChange,
     network_rx: NetworkReceivers<E>,
@@ -2388,10 +2388,7 @@ impl ApiTester {
             let header = BlockHeaderData {
                 root,
                 canonical: true,
-                header: BlockHeaderAndSignature {
-                    message: block.message().block_header(),
-                    signature: block.signature().clone().into(),
-                },
+                header: block.signed_block_header(),
             };
             let expected = vec![header];
 
@@ -2475,18 +2472,7 @@ impl ApiTester {
 
             assert_eq!(result.canonical, canonical, "{:?}", block_id);
             assert_eq!(result.root, block_root, "{:?}", block_id);
-            assert_eq!(
-                result.header.message,
-                block.message().block_header(),
-                "{:?}",
-                block_id
-            );
-            assert_eq!(
-                result.header.signature,
-                block.signature().clone().into(),
-                "{:?}",
-                block_id
-            );
+            assert_eq!(result.header, block.signed_block_header(), "{:?}", block_id);
         }
 
         self
@@ -3683,7 +3669,7 @@ impl ApiTester {
 
     pub async fn test_post_beacon_pool_proposer_slashings_valid(mut self) -> Self {
         self.client
-            .post_beacon_pool_proposer_slashings(&self.proposer_slashing)
+            .post_beacon_pool_proposer_slashings(&self.proposer_slashing.clone().into())
             .await
             .unwrap();
 
@@ -3700,7 +3686,7 @@ impl ApiTester {
         slashing.signed_header_1.message.slot += 1;
 
         self.client
-            .post_beacon_pool_proposer_slashings(&slashing)
+            .post_beacon_pool_proposer_slashings(&slashing.into())
             .await
             .unwrap_err();
 
