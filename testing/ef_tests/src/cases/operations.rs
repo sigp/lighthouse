@@ -36,7 +36,7 @@ use types::{
     BeaconState, BlindedPayload, BuilderDepositRequest, BuilderExitRequest,
     BuilderPqRegistrationRequest, ConsolidationRequest, Deposit, DepositRequest, ExecutionPayload,
     ForkVersionDecode, FullPayload, PayloadAttestation, ProposerSlashing,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope,
     SignedVoluntaryExit, SyncAggregate, ValidatorPqRegistrationRequest, WithdrawalRequest,
 };
 
@@ -69,7 +69,7 @@ pub struct VoluntaryExitChurn {
 /// Newtype for testing execution payload bids.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecutionPayloadBidBlock<E: EthSpec> {
-    signed_bid: SignedExecutionPayloadBid<E>,
+    signed_bid: SignedExecutionPayloadBidBase<E>,
 }
 
 /// Newtype for testing parent execution payload processing.
@@ -566,7 +566,12 @@ impl<E: EthSpec> Operation<E> for ExecutionPayloadBidBlock<E> {
         spec: &ChainSpec,
         _: &Operations<E, Self>,
     ) -> Result<(), BlockProcessingError> {
-        process_execution_payload_bid(state, &self.signed_bid, VerifySignatures::True, spec)?;
+        process_execution_payload_bid(
+            state,
+            (&self.signed_bid).into(),
+            VerifySignatures::True,
+            spec,
+        )?;
         Ok(())
     }
 }

@@ -270,7 +270,7 @@ mod ssz_static {
         BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest, ExecutionPayloadBid,
         IndexedPayloadAttestation, LightClientBootstrapAltair, PayloadAttestation,
         PayloadAttestationData, PayloadAttestationMessage, PendingDeposit,
-        PendingPartialWithdrawal, SignedExecutionPayloadBid, WithdrawalRequest, *,
+        PendingPartialWithdrawal, SignedExecutionPayloadBidBase, WithdrawalRequest, *,
     };
 
     ssz_static_test!(attestation_data, AttestationData);
@@ -489,7 +489,7 @@ mod ssz_static {
 
     #[test]
     fn signed_execution_payload_bid() {
-        SszStaticHandler::<SignedExecutionPayloadBid<Spec>, Spec>::gloas_and_later().run();
+        SszStaticHandler::<SignedExecutionPayloadBidBase<Spec>, Spec>::gloas_and_later().run();
     }
 
     #[test]

@@ -1402,10 +1402,11 @@ where
             state.genesis_validators_root(),
         );
         let signature = keypair.sk.sign(bid.signing_root(domain));
-        SignedExecutionPayloadBid {
+        SignedExecutionPayloadBidBase {
             message: bid,
             signature,
         }
+        .into()
     }
 
     /// Build the builder-signed envelope answering the bid committed by `block`, consistent with
@@ -1768,10 +1769,11 @@ where
             .sk
             .sign(bid.signing_root(domain));
 
-        Arc::new(SignedExecutionPayloadBid {
+        SignedExecutionPayloadBidBase {
             message: bid,
             signature,
-        })
+        }
+        .into()
     }
 
     /// Sign a beacon block using the proposer's key.

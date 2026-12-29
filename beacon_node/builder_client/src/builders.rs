@@ -437,7 +437,7 @@ mod tests {
     use eth2::types::beacon_response::EmptyMetadata;
     use eth2::types::{
         ExecutionPayloadBid, ForkName, ForkVersionedResponse, RequestAuth, RequestAuthData,
-        SignedExecutionPayloadBid, SignedRequestAuth, Spec,
+        SignedExecutionPayloadBidBase, SignedRequestAuth, Spec,
     };
     use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE_HEADER};
     use mockito::{Matcher, Mock, Server, ServerGuard};
@@ -467,7 +467,7 @@ mod tests {
         let body = ForkVersionedResponse {
             version: ForkName::Gloas,
             metadata: EmptyMetadata {},
-            data: SignedExecutionPayloadBid::<E> {
+            data: SignedExecutionPayloadBidBase::<E> {
                 message: ExecutionPayloadBid {
                     slot: Slot::new(1),
                     parent_block_hash: ExecutionBlockHash::zero(),
@@ -524,7 +524,7 @@ mod tests {
                 Ok::<(), String>(())
             })
             .await;
-        let mut values: Vec<u64> = bids.iter().map(|b| b.signed_bid.message.value).collect();
+        let mut values: Vec<u64> = bids.iter().map(|b| b.signed_bid.message().value).collect();
         values.sort_unstable();
         assert_eq!(values, vec![100, 200]);
     }
@@ -681,7 +681,7 @@ mod tests {
             "the deadline cut the wait"
         );
         assert_eq!(bids.len(), 1);
-        assert_eq!(bids[0].signed_bid.message.value, 100);
+        assert_eq!(bids[0].signed_bid.message().value, 100);
     }
 
     #[tokio::test]

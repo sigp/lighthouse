@@ -34,9 +34,9 @@ use types::{
     ExecutionPayloadEnvelope, ExecutionRequests, ExecutionRequestsRef, FullPayload, Graffiti,
     Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
     SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
-    SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
-    Withdrawals,
+    SignedExecutionPayloadBidBase, SignedExecutionPayloadEnvelope,
+    SignedExecutionPayloadEnvelopeSummary, SignedProposerPreferences, SignedVoluntaryExit, Slot,
+    SyncAggregate, Uint256, Withdrawal, Withdrawals,
 };
 
 use builder_client::BidRequestContext;
@@ -345,7 +345,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         }
 
         for candidate in &candidates {
-            let execution_payload_bid = &candidate.signed_bid.message;
+            let execution_payload_bid = candidate.signed_bid.message();
             debug!(
                 slot = %produce_at_slot,
                 source = %candidate.source,
@@ -363,7 +363,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .ok_or(BlockProductionError::NoViablePayloadBid)?;
         let runner_up_bid = ranked_candidates.next();
 
-        let execution_payload_bid = &winning_bid.signed_bid.message;
+        let execution_payload_bid = winning_bid.signed_bid.message();
         info!(
             slot = %produce_at_slot,
             source = %winning_bid.source,
@@ -681,7 +681,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let BidCandidate {
             signed_bid, source, ..
         } = winning_bid;
-        let signed_execution_payload_bid = (*signed_bid).clone();
+        let signed_execution_payload_bid = signed_bid.as_base()?.clone();
         // `payload_data` (`Some` only for a local build) drives envelope construction below.
         let payload_data = match source {
             BidSource::Local { payload_data, .. } => Some(*payload_data),
@@ -1060,10 +1060,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         };
 
         Ok((
-            SignedExecutionPayloadBid {
+            SignedExecutionPayloadBidBase {
                 message: bid,
                 signature: Signature::infinity().map_err(BlockProductionError::BlsError)?,
-            },
+            }
+            .into(),
             LocalBuildResult {
                 payload_data,
                 payload_value,
@@ -1172,7 +1173,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // eligibility or coverage can go stale before production. Re-check against the production
             // state and drop it if it would now fail `per_block_processing`, so a stale gossip bid
             // can't outrank a viable candidate and sink the whole proposal.
-            match verify_bid_state_conditions(&gossip_bid.message, state, &self.spec) {
+            match verify_bid_state_conditions(gossip_bid.message(), state, &self.spec) {
                 Ok(_) => {
                     externals.push(BidCandidate::gossip(
                         gossip_bid,
@@ -1193,7 +1194,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // refuses. Only external candidates pass through here: the local self-build is pushed by
         // the caller afterwards and is never filtered.
         externals.retain(|candidate| {
-            let builder_index = candidate.signed_bid.message.builder_index;
+            let builder_index = candidate.signed_bid.message().builder_index;
             let Ok(builder) = state.get_builder(builder_index) else {
                 warn!(
                     builder_index,

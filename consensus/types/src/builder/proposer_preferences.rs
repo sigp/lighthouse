@@ -5,6 +5,7 @@ use educe::Educe;
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
+use xmss::XmssSignature;
 
 #[derive(Default, Debug, Clone, Serialize, Encode, Decode, Deserialize, TreeHash, Educe)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
@@ -31,6 +32,16 @@ impl SignedRoot for ProposerPreferences {}
 pub struct SignedProposerPreferences {
     pub message: ProposerPreferences,
     pub signature: Signature,
+}
+
+/// [Modified in Izar:EIP8530]
+#[derive(TreeHash, Debug, Clone, Encode, Decode, Serialize, Deserialize, Educe)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[educe(PartialEq, Hash)]
+#[context_deserialize(ForkName)]
+pub struct SignedProposerPreferencesIzar {
+    pub message: ProposerPreferences,
+    pub signature: XmssSignature,
 }
 
 impl SignedProposerPreferences {
@@ -66,6 +77,11 @@ mod tests {
     use super::*;
 
     ssz_and_tree_hash_tests!(ProposerPreferences);
+
+    mod izar {
+        use super::*;
+        ssz_and_tree_hash_tests!(SignedProposerPreferencesIzar);
+    }
 
     /// `validator_index` and `target_gas_limit` must serialize as quoted JSON strings (Beacon API
     /// convention) and round-trip back to their numeric values.

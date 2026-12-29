@@ -14,11 +14,13 @@ use tree_hash_derive::TreeHash;
 use typenum::U0;
 
 use crate::{
-    ListRef, SignedExecutionPayloadBid,
+    ListRef, SignedExecutionPayloadBidBase, SignedExecutionPayloadBidRef,
+    SignedExecutionPayloadBidRefMut,
     attestation::{
         AttestationBase, AttestationElectra, AttestationGloas, AttestationRef, AttestationRefMut,
         PayloadAttestation,
     },
+    block::BlockSignatureRef,
     complete_kzg_commitment_merkle_proof,
     core::{EthSpec, Graffiti, Hash256},
     deposit::Deposit,
@@ -248,8 +250,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     pub blob_kzg_commitments: KzgCommitments<E>,
     #[superstruct(only(Electra, Fulu))]
     pub execution_requests: ExecutionRequestsElectra<E>,
-    #[superstruct(only(Gloas, Heze, Izar))]
-    pub signed_execution_payload_bid: SignedExecutionPayloadBid<E>,
+    #[superstruct(only(Gloas, Heze, Izar), no_getter)]
+    pub signed_execution_payload_bid: SignedExecutionPayloadBidBase<E>,
     #[superstruct(only(Gloas, Heze, Izar))]
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
@@ -435,7 +437,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
 
     /// The message of the block's payload bid, for callers that do not need its signature.
     pub fn execution_payload_bid(&self) -> Result<&'a ExecutionPayloadBid<E>, BeaconStateError> {
-        self.signed_execution_payload_bid().map(|bid| &bid.message)
+        self.signed_execution_payload_bid().map(|bid| bid.message())
     }
 
     /// Produces the proof of inclusion for the execution block hash, for Gloas and later.
@@ -445,8 +447,8 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
     fn gloas_execution_block_hash_proof(&self) -> Result<Vec<Hash256>, BeaconStateError> {
         let signed_bid = self.signed_execution_payload_bid()?;
 
-        let bid = &signed_bid.message;
-        let signature = &signed_bid.signature;
+        let bid = signed_bid.message();
+        let signature = signed_bid.signature();
 
         let mut proof = merkle_proof::progressive_container_proof(
             &bid.field_roots(),
@@ -454,7 +456,10 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             EXECUTION_PAYLOAD_BID_PARENT_BLOCK_HASH_FIELD_INDEX,
         )?;
 
-        proof.push(signature.tree_hash_root());
+        proof.push(match signature {
+            BlockSignatureRef::Bls(signature) => signature.tree_hash_root(),
+            BlockSignatureRef::Xmss(signature) => signature.tree_hash_root(),
+        });
 
         let active_fields = match self {
             Self::Heze(_) | Self::Izar(_) => &BEACON_BLOCK_BODY_ACTIVE_FIELDS_HEZE,
@@ -560,6 +565,24 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             cons(inner);
             ListRef::from(&inner.voluntary_exits)
         })
+    }
+
+    /// The bid of a Gloas or later block.
+    pub fn signed_execution_payload_bid(
+        &self,
+    ) -> Result<SignedExecutionPayloadBidRef<'a, E>, BeaconStateError> {
+        match self {
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+            Self::Gloas(body) => Ok((&body.signed_execution_payload_bid).into()),
+            Self::Heze(body) => Ok((&body.signed_execution_payload_bid).into()),
+            Self::Izar(body) => Ok((&body.signed_execution_payload_bid).into()),
+        }
     }
 
     pub fn bls_to_execution_changes(
@@ -819,6 +842,30 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRefMut<'a, 
             let _: fn(_) -> BeaconBlockBodyRefMut<'b, E, Payload> = cons;
             &mut inner.voluntary_exits[..]
         })
+    }
+
+    /// The bid of a Gloas or later block.
+    pub fn signed_execution_payload_bid_mut(
+        &mut self,
+    ) -> Result<SignedExecutionPayloadBidRefMut<'_, E>, BeaconStateError> {
+        match self {
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+            Self::Gloas(body) => Ok(SignedExecutionPayloadBidRefMut::Base(
+                &mut body.signed_execution_payload_bid,
+            )),
+            Self::Heze(body) => Ok(SignedExecutionPayloadBidRefMut::Base(
+                &mut body.signed_execution_payload_bid,
+            )),
+            Self::Izar(body) => Ok(SignedExecutionPayloadBidRefMut::Base(
+                &mut body.signed_execution_payload_bid,
+            )),
+        }
     }
 }
 

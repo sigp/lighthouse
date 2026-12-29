@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use bls::{PublicKey, Signature};
 use context_deserialize::ContextDeserialize;
@@ -11,6 +11,7 @@ use superstruct::superstruct;
 use tracing::instrument;
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
+use xmss::XmssSignature;
 
 use crate::{
     ExecutionBlockHash,
@@ -60,6 +61,25 @@ impl From<Hash256> for SignedBeaconBlockHash {
 impl From<SignedBeaconBlockHash> for Hash256 {
     fn from(signed_beacon_block_hash: SignedBeaconBlockHash) -> Hash256 {
         signed_beacon_block_hash.0
+    }
+}
+
+/// A reference to the signature of a block or a bid of any fork.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BlockSignatureRef<'a> {
+    Bls(&'a Signature),
+    Xmss(&'a Arc<XmssSignature>),
+}
+
+impl<'a> From<&'a Signature> for BlockSignatureRef<'a> {
+    fn from(signature: &'a Signature) -> Self {
+        BlockSignatureRef::Bls(signature)
+    }
+}
+
+impl<'a> From<&'a Arc<XmssSignature>> for BlockSignatureRef<'a> {
+    fn from(signature: &'a Arc<XmssSignature>) -> Self {
+        BlockSignatureRef::Xmss(signature)
     }
 }
 

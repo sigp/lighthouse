@@ -2136,7 +2136,7 @@ async fn gloas_gossip_rejects_bid_not_building_on_parent(gloas_fork_epoch: Epoch
         .body_mut()
         .signed_execution_payload_bid_mut()
         .unwrap()
-        .message
+        .message_mut()
         .parent_block_hash = bad_hash;
     let invalid_block = Arc::new(harness.sign_beacon_block(invalid_block, &state));
 

@@ -4,7 +4,7 @@
 //! This module exposes one function to extract each type of `SignatureSet` from a `BeaconBlock`.
 use bls::{AggregateSignature, PublicKey, PublicKeyBytes, Signature, SignatureSet};
 use ssz::DecodeError;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{
@@ -12,10 +12,11 @@ use types::{
     BuilderIndex, ChainSpec, DepositData, Domain, Epoch, EthSpec, Fork, Hash256, InconsistentFork,
     IndexedAttestation, IndexedAttestationRef, IndexedPayloadAttestation, ProposerSlashing,
     SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeader,
-    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBidRef,
     SignedProposerPreferences, SignedRoot, SignedVoluntaryExit, SigningData, Slot, SyncAggregate,
     SyncAggregatorSelectionData, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
+use xmss::XmssSignature;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -92,6 +93,17 @@ where
             pk
         })
         .map(Cow::Owned)
+}
+
+/// Placeholder for the signature set of Izar: `signatures[i]` is valid if the XMSS key of
+/// `signers[i]` signed `message`. The signers are validators, or the builder of a bid.
+// TODO(izar): read the keys from the `BeaconState`, and let a `SignatureSet` hold XMSS signatures.
+fn xmss_signature_set<'a, S: Borrow<XmssSignature>>(
+    _signers: &[u64],
+    _signatures: &[S],
+    _message: Hash256,
+) -> Result<SignatureSet<'a>> {
+    Err(BeaconStateError::MissingForIzar("XMSS keys").into())
 }
 
 /// A signature set that is valid if a block was signed by the expected block producer.
@@ -439,14 +451,14 @@ where
 pub fn execution_payload_bid_signature_set<'a, E, F>(
     state: &'a BeaconState<E>,
     get_builder_pubkey: F,
-    signed_execution_payload_bid: &'a SignedExecutionPayloadBid<E>,
+    signed_execution_payload_bid: SignedExecutionPayloadBidRef<'a, E>,
     spec: &'a ChainSpec,
 ) -> Result<Option<SignatureSet<'a>>>
 where
     E: EthSpec,
     F: Fn(BuilderIndex) -> Option<Cow<'a, PublicKey>>,
 {
-    let execution_payload_bid = &signed_execution_payload_bid.message;
+    let execution_payload_bid = signed_execution_payload_bid.message();
     let builder_index = execution_payload_bid.builder_index;
     if builder_index == BUILDER_INDEX_SELF_BUILD {
         // No signatures to verify in case of a self-build, but consensus code MUST check that
@@ -456,7 +468,7 @@ where
     }
 
     let bid_epoch = signed_execution_payload_bid
-        .message
+        .message()
         .slot
         .epoch(E::slots_per_epoch());
     let bid_fork = spec.fork_at_epoch(bid_epoch);
@@ -470,11 +482,17 @@ where
     let pubkey = get_builder_pubkey(builder_index).ok_or(Error::BuilderUnknown(builder_index))?;
     let message = execution_payload_bid.signing_root(domain);
 
-    Ok(Some(SignatureSet::single_pubkey(
-        &signed_execution_payload_bid.signature,
-        pubkey,
-        message,
-    )))
+    match signed_execution_payload_bid {
+        SignedExecutionPayloadBidRef::Base(bid) => Ok(Some(SignatureSet::single_pubkey(
+            &bid.signature,
+            pubkey,
+            message,
+        ))),
+        SignedExecutionPayloadBidRef::Izar(bid) => {
+            let signatures = std::slice::from_ref(&bid.signature);
+            xmss_signature_set(&[builder_index], signatures, message).map(Some)
+        }
+    }
 }
 
 /// Returns the signature set for the given `attester_slashing` and corresponding `pubkeys`.

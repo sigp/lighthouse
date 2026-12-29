@@ -491,12 +491,11 @@ async fn gloas_block_production_without_an_execution_layer_uses_a_builder_bid() 
         .expect("a bid is all an execution-layer-less proposer needs");
 
     assert_eq!(
-        &block
+        block
             .body()
             .signed_execution_payload_bid()
-            .expect("a Gloas block carries a bid")
-            .clone(),
-        bid.as_ref(),
+            .expect("a Gloas block carries a bid"),
+        bid.to_ref(),
         "the proposal must carry the builder's bid, not a local build"
     );
 }
