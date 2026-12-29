@@ -249,6 +249,7 @@ impl LoadedValidator {
                 validators.insert(validator.voting_public_key().compress(), validator);
             }
             Self::Xmss(pubkey, signing_method) => {
+                warn!(%pubkey, "This XMSS validator does not perform duties yet");
                 xmss_validators.insert(pubkey, signing_method);
             }
         }
