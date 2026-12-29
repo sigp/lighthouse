@@ -159,6 +159,8 @@ impl<E: EthSpec> PubsubMessage<E> {
     /// Proposer preferences and execution payload bids take the fork digest of their slot's epoch.
     /// Both can be published before the fork that their slot is in.
     ///
+    /// Execution payload envelopes do too: they can be published after the next fork starts.
+    ///
     /// All other messages take the current fork digest.
     pub fn topics(&self, encoding: GossipEncoding, fork_context: &ForkContext) -> Vec<GossipTopic> {
         let fork_digest = match self {
@@ -177,6 +179,9 @@ impl<E: EthSpec> PubsubMessage<E> {
                     .epoch(E::slots_per_epoch()),
             ),
             PubsubMessage::ExecutionPayloadBid(bid) => fork_context.context_bytes(bid.epoch()),
+            PubsubMessage::ExecutionPayload(envelope) => {
+                fork_context.context_bytes(envelope.epoch())
+            }
             _ => fork_context.current_fork_digest(),
         };
         vec![GossipTopic::new(self.kind(), encoding, fork_digest)]
@@ -707,9 +712,9 @@ mod tests {
     use libp2p::gossipsub::partial_messages::Partial;
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
-        BeaconBlock, ChainSpec, Epoch, EthSpec, ForkName, LightClientFinalityUpdateFulu,
-        LightClientHeaderFulu, LightClientOptimisticUpdateFulu, Slot, Spec, SyncAggregate,
-        data::DataColumnSubnetId,
+        BeaconBlock, ChainSpec, Epoch, EthSpec, ExecutionPayloadEnvelopeGloas, ForkName,
+        LightClientFinalityUpdateFulu, LightClientHeaderFulu, LightClientOptimisticUpdateFulu,
+        SignedExecutionPayloadEnvelopeGloas, Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
     };
 
     type E = Spec;
@@ -837,6 +842,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn last_gloas_envelope_decodes_when_published_in_heze() {
+        let heze_epoch = Epoch::new(2);
+        let mut spec = pre_gloas_spec();
+        spec.gloas_fork_epoch = Some(Epoch::new(0));
+        spec.heze_fork_epoch = Some(heze_epoch);
+        let heze_slot = heze_epoch.start_slot(E::slots_per_epoch());
+        let fork_context = ForkContext::new::<E>(heze_slot, Hash256::ZERO, &spec);
+
+        let mut message = ExecutionPayloadEnvelopeGloas::<E>::empty();
+        message.payload.slot_number = heze_slot - 1;
+        let envelope = PubsubMessage::ExecutionPayload(Box::new(
+            SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                message,
+                signature: Signature::empty(),
+            }),
+        ));
+
+        let topics = envelope.topics(GossipEncoding::default(), &fork_context);
+        assert_eq!(
+            topics[0].fork_digest,
+            fork_context.context_bytes(heze_epoch - 1)
+        );
+        let topic_hash = TopicHash::from_raw(String::from(topics[0].clone()));
+        let data = envelope.encode(GossipEncoding::default());
+        assert_eq!(
+            PubsubMessage::decode(&topic_hash, &data, &fork_context),
+            Ok(envelope)
+        );
     }
 
     #[test]
