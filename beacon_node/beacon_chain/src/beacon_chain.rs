@@ -5125,8 +5125,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
-        for exit in block.body().voluntary_exits() {
-            validator_monitor.register_block_voluntary_exit(&exit.message)
+        if let Ok(exits) = block.body().voluntary_exits() {
+            for exit in exits {
+                validator_monitor.register_block_voluntary_exit(&exit.message)
+            }
         }
 
         for slashing in block.body().attester_slashings() {

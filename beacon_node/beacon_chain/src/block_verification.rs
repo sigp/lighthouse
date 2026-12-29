@@ -1069,11 +1069,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             block.verify_signature(
                 Some(block_root),
-                &pubkey,
+                pubkey.as_ref(),
                 &fork,
                 chain.genesis_validators_root,
                 &chain.spec,
-            )
+            )?
         };
 
         if !signature_is_valid {
@@ -1241,11 +1241,11 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             if block.as_block().verify_signature(
                 Some(block_root),
-                &pubkey,
+                pubkey.as_ref(),
                 &state.fork(),
                 chain.genesis_validators_root,
                 &chain.spec,
-            ) {
+            )? {
                 // Proposer signature is valid, the invalid signature must be in the body
                 Err(BlockError::InvalidSignature(
                     InvalidSignature::BlockBodySignatures,

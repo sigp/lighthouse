@@ -54,7 +54,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
     process_exits(
         state,
-        &block_body.voluntary_exits().to_cow_slice(),
+        &block_body.voluntary_exits()?.to_cow_slice(),
         verify_signatures,
         spec,
     )?;
@@ -118,7 +118,7 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits().len(),
+            block_body.voluntary_exits()?.len(),
             E::MaxVoluntaryExits::to_usize(),
         ),
         (

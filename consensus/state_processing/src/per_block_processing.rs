@@ -351,7 +351,7 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     // Update the current epoch RANDAO mix.
-    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal())?;
+    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal()?)?;
 
     Ok(())
 }

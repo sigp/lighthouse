@@ -346,12 +346,12 @@ where
     ) -> Result<()> {
         self.sets
             .sets
-            .reserve(block.message().body().voluntary_exits().len());
+            .reserve(block.message().body().voluntary_exits()?.len());
 
         block
             .message()
             .body()
-            .voluntary_exits()
+            .voluntary_exits()?
             .iter()
             .try_for_each(|exit| {
                 let exit =

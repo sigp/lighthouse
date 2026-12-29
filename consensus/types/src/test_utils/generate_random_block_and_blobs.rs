@@ -2,7 +2,7 @@ use arbitrary::Arbitrary;
 use kzg::{KzgCommitment, KzgProof};
 
 use crate::{
-    block::{BeaconBlock, SignedBeaconBlock},
+    block::SignedBeaconBlock,
     core::{EthSpec, Spec},
     data::{Blob, BlobSidecar, BlobsList},
     execution::FullPayload,
@@ -18,8 +18,7 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
     num_blobs: usize,
     u: &mut arbitrary::Unstructured,
 ) -> arbitrary::Result<(SignedBeaconBlock<E, FullPayload<E>>, Vec<BlobSidecar<E>>)> {
-    let inner = map_fork_name!(fork_name, BeaconBlock, <_>::arbitrary(u)?);
-    let mut block = SignedBeaconBlock::from_block(inner, bls::Signature::arbitrary(u)?);
+    let mut block = map_fork_name!(fork_name, SignedBeaconBlock, <_>::arbitrary(u)?);
     let mut blob_sidecars = vec![];
 
     if block.fork_name_unchecked() < ForkName::Deneb {

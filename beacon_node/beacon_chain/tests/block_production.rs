@@ -297,6 +297,7 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
     );
     let included_exits: Vec<_> = body
         .voluntary_exits()
+        .unwrap()
         .iter()
         .map(|exit| exit.message.validator_index)
         .collect();

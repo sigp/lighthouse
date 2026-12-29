@@ -104,7 +104,7 @@ async fn invalid_block_header_state_slot() {
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -136,7 +136,7 @@ async fn invalid_parent_block_root() {
     let mut ctxt = ConsensusContext::new(block.slot());
     let result = per_block_processing(
         &mut state,
-        &SignedBeaconBlock::from_block(block, signature),
+        &SignedBeaconBlock::from_block(block, signature).unwrap(),
         BlockSignatureStrategy::VerifyIndividual,
         VerifyBlockRoot::True,
         &mut ctxt,
@@ -191,7 +191,7 @@ async fn invalid_randao_reveal_signature() {
 
     let ((signed_block, _), mut state) = harness
         .make_block_with_modifier(state, slot + 1, |block| {
-            *block.body_mut().randao_reveal_mut() = Signature::empty();
+            *block.body_mut().randao_reveal_mut().unwrap() = Signature::empty();
         })
         .await;
 
