@@ -959,7 +959,8 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
         );
 
         let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
-        // Fetch the envelope from the beacon node.
+        // Fetch the envelope from the beacon node. It is decoded with the fork of the slot, so it
+        // can't have another fork.
         let envelope = self
             .beacon_nodes
             .first_success(|beacon_node| async move {
