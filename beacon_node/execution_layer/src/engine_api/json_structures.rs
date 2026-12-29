@@ -647,7 +647,7 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
 /// Builder requests are only valid from Gloas onwards, and PQ registration requests from Heze.
-pub(crate) fn parse_execution_requests<E: EthSpec>(
+fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
 ) -> Result<ExecutionRequests<E>, RequestsError> {
