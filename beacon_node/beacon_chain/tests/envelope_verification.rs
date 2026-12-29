@@ -332,8 +332,8 @@ async fn rpc_and_http_reject_payload_block_hash_mismatch() {
             .expect("block should be processed");
 
         let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
-        let block_hash = signed_envelope.message.payload.block_hash;
-        signed_envelope.message.payload.extra_data = vec![0xff].try_into().unwrap();
+        let block_hash = signed_envelope.message().payload().block_hash;
+        signed_envelope.message_mut().payload_mut().extra_data = vec![0xff].try_into().unwrap();
 
         let result = harness
             .chain
