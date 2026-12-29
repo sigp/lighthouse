@@ -589,25 +589,28 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 
     let requests_root = match requests {
         // [New in Heze:EIP8483]
-        ExecutionRequestsRef::Heze(_) | ExecutionRequestsRef::Izar(_)
+        ExecutionRequestsRef::Heze(requests)
             if !spec.fork_name_at_slot::<E>(parent_bid.slot).heze_enabled() =>
         {
             // Parent was FULL before the fork -- its bid commits to the Gloas type
             block_verify!(
-                requests.validator_pq_registrations()?.is_empty()
-                    && requests.builder_pq_registrations()?.is_empty(),
+                requests.validator_pq_registrations.is_empty()
+                    && requests.builder_pq_registrations.is_empty(),
                 BlockProcessingError::PreForkParentPqRegistrationRequests
             );
             ExecutionRequestsGloas::<E> {
-                deposits: requests.deposits_gloas()?.clone(),
-                withdrawals: requests.withdrawals_gloas()?.clone(),
-                consolidations: requests.consolidations_gloas()?.clone(),
-                builder_deposits: requests.builder_deposits()?.clone(),
-                builder_exits: requests.builder_exits()?.clone(),
+                deposits: requests.deposits.clone(),
+                withdrawals: requests.withdrawals.clone(),
+                consolidations: requests.consolidations.clone(),
+                builder_deposits: requests.builder_deposits.clone(),
+                builder_exits: requests.builder_exits.clone(),
             }
             .tree_hash_root()
         }
-        _ => requests.tree_hash_root(),
+        ExecutionRequestsRef::Electra(_)
+        | ExecutionRequestsRef::Gloas(_)
+        | ExecutionRequestsRef::Heze(_)
+        | ExecutionRequestsRef::Izar(_) => requests.tree_hash_root(),
     };
 
     // Parent was FULL -- verify the bid commitment and apply the payload

@@ -1640,6 +1640,25 @@ fn process_parent(
     )
 }
 
+fn process_full_parent_in_izar(
+    state: &mut BeaconState<Spec>,
+    requests: ExecutionRequestsIzar<Spec>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let mut block = BeaconBlockIzar::<Spec, FullPayload<Spec>>::empty(spec);
+    block
+        .body
+        .signed_execution_payload_bid
+        .message
+        .parent_block_hash = parent_block_hash();
+    block.body.parent_execution_requests = requests;
+    crate::per_block_processing::process_parent_execution_payload(
+        state,
+        BeaconBlockRef::Izar(&block),
+        spec,
+    )
+}
+
 fn gloas_requests_with_builder_exit() -> ExecutionRequestsGloas<Spec> {
     let mut requests = ExecutionRequestsGloas::<Spec>::default();
     requests
@@ -1779,19 +1798,32 @@ async fn izar_block_on_full_heze_parent_with_pq_registration() {
     let mut spec = (*spec).clone();
     spec.izar_fork_epoch = Some(Epoch::new(1));
     crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
-    let mut block = BeaconBlockIzar::<Spec, FullPayload<Spec>>::empty(&spec);
-    block
-        .body
-        .signed_execution_payload_bid
-        .message
-        .parent_block_hash = parent_block_hash();
-    block.body.parent_execution_requests = ExecutionRequestsIzar::from(&requests);
-    crate::per_block_processing::process_parent_execution_payload(
-        &mut state,
-        BeaconBlockRef::Izar(&block),
-        &spec,
-    )
-    .unwrap();
+    process_full_parent_in_izar(&mut state, ExecutionRequestsIzar::from(&requests), &spec).unwrap();
+    assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+}
+
+/// Izar always hashes the requests with its own type, even if the parent bid is from Gloas.
+#[tokio::test]
+async fn izar_block_on_full_gloas_parent_commits_to_the_izar_root() {
+    let (mut state, spec) = get_heze_state().await;
+    let mut spec = spec_with_heze_at_epoch_1(&spec);
+    spec.izar_fork_epoch = Some(Epoch::new(1));
+    crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
+    let gloas_requests = gloas_requests_with_builder_exit();
+    let requests = ExecutionRequestsIzar::from(&ExecutionRequestsHeze::from(&gloas_requests));
+    let gloas_root = gloas_requests.tree_hash_root();
+    let izar_root = requests.tree_hash_root();
+
+    let mut gloas_root_state = state.clone();
+    set_parent_bid(&mut gloas_root_state, gloas_root);
+    assert!(matches!(
+        process_full_parent_in_izar(&mut gloas_root_state, requests.clone(), &spec),
+        Err(BlockProcessingError::ExecutionRequestsRootMismatch { expected, found })
+            if expected == gloas_root && found == izar_root
+    ));
+
+    set_parent_bid(&mut state, izar_root);
+    process_full_parent_in_izar(&mut state, requests, &spec).unwrap();
     assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
 }
 
