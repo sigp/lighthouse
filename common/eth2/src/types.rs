@@ -2139,15 +2139,12 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName>
         }
         let helper = Helper::<E>::deserialize(deserializer).map_err(serde::de::Error::custom)?;
 
-        let signed_execution_payload_envelope =
-            SignedExecutionPayloadEnvelope::context_deserialize(
+        Ok(Self {
+            signed_execution_payload_envelope: SignedExecutionPayloadEnvelope::context_deserialize(
                 helper.signed_execution_payload_envelope,
                 context,
             )
-            .map_err(serde::de::Error::custom)?;
-
-        Ok(Self {
-            signed_execution_payload_envelope,
+            .map_err(serde::de::Error::custom)?,
             kzg_proofs: helper.kzg_proofs,
             blobs: helper.blobs,
         })
@@ -2164,16 +2161,12 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeContents<E> {
         builder.register_type::<BlobsList<E>>()?;
 
         let mut decoder = builder.build()?;
-        let signed_execution_payload_envelope = decoder.decode_next_with(|bytes| {
-            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
-        })?;
-        let kzg_proofs = decoder.decode_next()?;
-        let blobs = decoder.decode_next()?;
-
         Ok(Self {
-            signed_execution_payload_envelope,
-            kzg_proofs,
-            blobs,
+            signed_execution_payload_envelope: decoder.decode_next_with(|bytes| {
+                SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(bytes, fork_name)
+            })?,
+            kzg_proofs: decoder.decode_next()?,
+            blobs: decoder.decode_next()?,
         })
     }
 }
