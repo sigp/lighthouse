@@ -224,26 +224,18 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
 
     let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
     let block_hash = signed_envelope.block_hash();
-    let withdrawal_request = WithdrawalRequest {
-        source_address: Address::repeat_byte(0),
-        validator_pubkey: PublicKeyBytes::empty(),
-        amount: 0,
+    let withdrawals = match signed_envelope.message_mut() {
+        ExecutionPayloadEnvelopeRefMut::Gloas(m) => &mut m.execution_requests.withdrawals,
+        ExecutionPayloadEnvelopeRefMut::Heze(m) => &mut m.execution_requests.withdrawals,
+        ExecutionPayloadEnvelopeRefMut::Izar(m) => &mut m.execution_requests.withdrawals,
     };
-    match signed_envelope.message_mut() {
-        ExecutionPayloadEnvelopeRefMut::Gloas(message) => message
-            .execution_requests
-            .withdrawals
-            .push(withdrawal_request),
-        ExecutionPayloadEnvelopeRefMut::Heze(message) => message
-            .execution_requests
-            .withdrawals
-            .push(withdrawal_request),
-        ExecutionPayloadEnvelopeRefMut::Izar(message) => message
-            .execution_requests
-            .withdrawals
-            .push(withdrawal_request),
-    }
-    .unwrap();
+    withdrawals
+        .push(WithdrawalRequest {
+            source_address: Address::repeat_byte(0),
+            validator_pubkey: PublicKeyBytes::empty(),
+            amount: 0,
+        })
+        .unwrap();
 
     let result = harness
         .chain
