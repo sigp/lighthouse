@@ -139,7 +139,7 @@ impl TestContext {
         *block.state_root_mut() = state
             .update_tree_hash_cache()
             .expect("should hash genesis state");
-        let signed_block = SignedBeaconBlock::from_block(block, Signature::empty());
+        let signed_block = SignedBeaconBlock::with_empty_signature(block);
         let block_root = signed_block.canonical_root();
 
         let snapshot = BeaconSnapshot::new(

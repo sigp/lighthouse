@@ -822,11 +822,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             }),
         };
 
-        let signed_beacon_block = SignedBeaconBlock::from_block(
-            beacon_block,
-            // The block is not signed here, that is the task of a validator client.
-            Signature::empty(),
-        );
+        // The block is not signed here, that is the task of a validator client.
+        let signed_beacon_block = SignedBeaconBlock::with_empty_signature(beacon_block);
 
         let block_size = signed_beacon_block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
