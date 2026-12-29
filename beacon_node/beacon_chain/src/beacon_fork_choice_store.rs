@@ -8,13 +8,14 @@ use crate::{BeaconSnapshot, metrics};
 use educe::Educe;
 use fixed_bytes::FixedBytesExtended;
 use fork_choice::ForkChoiceStore;
+use itertools::process_results;
 use proto_array::JustifiedBalances;
 use safe_arith::ArithError;
 use ssz_derive::{Decode, Encode};
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use store::{Error as StoreError, HotColdDB, ItemStore};
+use store::{Error as StoreError, HotColdDB, ItemStore, iter::StateRootsIterator};
 use superstruct::superstruct;
 use tracing::debug;
 use types::{
@@ -28,6 +29,7 @@ pub enum Error {
     MissingBlock(Hash256),
     FailedToReadState(StoreError),
     MissingState(Hash256),
+    MissingStateRootAtSlot(Slot),
     BeaconStateError(BeaconStateError),
     UnalignedCheckpoint { block_slot: Slot, state_slot: Slot },
     Arith(ArithError),
@@ -308,6 +310,32 @@ where
 
     fn justified_state_root(&self) -> Hash256 {
         self.justified_state_root
+    }
+
+    fn state_root_at_epoch_start(
+        &self,
+        state: &BeaconState<E>,
+        epoch: Epoch,
+    ) -> Result<Hash256, Error> {
+        let slot = epoch.start_slot(E::slots_per_epoch());
+        match state.get_state_root(slot) {
+            Ok(state_root) => Ok(*state_root),
+            Err(BeaconStateError::SlotOutOfBounds) if slot < state.slot() => {
+                // The epoch start is older than `state.state_roots`; walk stored ancestor states.
+                process_results(StateRootsIterator::new(&self.store, state), |mut iter| {
+                    iter.find_map(|(state_root, state_slot)| {
+                        if state_slot == slot {
+                            Some(state_root)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .map_err(Error::FailedToReadState)?
+                .ok_or(Error::MissingStateRootAtSlot(slot))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn justified_balances(&self) -> &JustifiedBalances {

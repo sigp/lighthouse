@@ -66,6 +66,9 @@ pub enum Error<T> {
     MissingJustifiedBlock {
         justified_checkpoint: Checkpoint,
     },
+    MissingJustifiedStateRoot {
+        justified_checkpoint: Checkpoint,
+    },
     MissingFinalizedBlock {
         finalized_checkpoint: Checkpoint,
     },
@@ -902,14 +905,21 @@ where
         }
 
         // Update store with checkpoints if necessary
+        let justified_checkpoint = state.current_justified_checkpoint();
+        let justified_state_root =
+            if justified_checkpoint.epoch > self.fc_store.justified_checkpoint().epoch {
+                Some(
+                    self.fc_store
+                        .state_root_at_epoch_start(state, justified_checkpoint.epoch)
+                        .map_err(Error::ForkChoiceStoreError)?,
+                )
+            } else {
+                None
+            };
         self.update_checkpoints(
-            state.current_justified_checkpoint(),
+            justified_checkpoint,
             state.finalized_checkpoint(),
-            || {
-                state
-                    .get_state_root_at_epoch_start(state.current_justified_checkpoint().epoch)
-                    .map_err(Into::into)
-            },
+            justified_state_root,
         )?;
 
         // Update unrealized justified/finalized checkpoints.
@@ -976,10 +986,11 @@ where
         if unrealized_justified_checkpoint.epoch
             > self.fc_store.unrealized_justified_checkpoint().epoch
         {
-            // Justification has recently updated therefore the justified state root should be in
-            // range of the head state's `state_roots` vector.
-            let unrealized_justified_state_root =
-                state.get_state_root_at_epoch_start(unrealized_justified_checkpoint.epoch)?;
+            // The start of the unrealized justified epoch may no longer be in `state.state_roots`.
+            let unrealized_justified_state_root = self
+                .fc_store
+                .state_root_at_epoch_start(state, unrealized_justified_checkpoint.epoch)
+                .map_err(Error::ForkChoiceStoreError)?;
 
             self.fc_store.set_unrealized_justified_checkpoint(
                 unrealized_justified_checkpoint,
@@ -995,16 +1006,21 @@ where
 
         // If block is from past epochs, try to update store's justified & finalized checkpoints right away
         if block.slot().epoch(E::slots_per_epoch()) < current_slot.epoch(E::slots_per_epoch()) {
+            let unrealized_justified_state_root = if unrealized_justified_checkpoint.epoch
+                > self.fc_store.justified_checkpoint().epoch
+            {
+                Some(
+                    self.fc_store
+                        .state_root_at_epoch_start(state, unrealized_justified_checkpoint.epoch)
+                        .map_err(Error::ForkChoiceStoreError)?,
+                )
+            } else {
+                None
+            };
             self.pull_up_store_checkpoints(
                 unrealized_justified_checkpoint,
                 unrealized_finalized_checkpoint,
-                || {
-                    // In the case where we actually update justification, it must be that the
-                    // unrealized justification is recent and in range of the `state_roots` vector.
-                    state
-                        .get_state_root_at_epoch_start(unrealized_justified_checkpoint.epoch)
-                        .map_err(Into::into)
-                },
+                unrealized_justified_state_root,
             )?;
         }
 
@@ -1105,11 +1121,14 @@ where
         &mut self,
         justified_checkpoint: Checkpoint,
         finalized_checkpoint: Checkpoint,
-        justified_state_root_producer: impl FnOnce() -> Result<Hash256, Error<T::Error>>,
+        justified_state_root: Option<Hash256>,
     ) -> Result<(), Error<T::Error>> {
         // Update justified checkpoint.
         if justified_checkpoint.epoch > self.fc_store.justified_checkpoint().epoch {
-            let justified_state_root = justified_state_root_producer()?;
+            let justified_state_root =
+                justified_state_root.ok_or(Error::MissingJustifiedStateRoot {
+                    justified_checkpoint,
+                })?;
             self.fc_store
                 .set_justified_checkpoint(justified_checkpoint, justified_state_root)
                 .map_err(Error::UnableToSetJustifiedCheckpoint)?;
@@ -1553,7 +1572,7 @@ where
         self.pull_up_store_checkpoints(
             unrealized_justified_checkpoint,
             unrealized_finalized_checkpoint,
-            || Ok(unrealized_justified_state_root),
+            Some(unrealized_justified_state_root),
         )?;
 
         Ok(())
@@ -1563,12 +1582,12 @@ where
         &mut self,
         unrealized_justified_checkpoint: Checkpoint,
         unrealized_finalized_checkpoint: Checkpoint,
-        unrealized_justified_state_root_producer: impl FnOnce() -> Result<Hash256, Error<T::Error>>,
+        unrealized_justified_state_root: Option<Hash256>,
     ) -> Result<(), Error<T::Error>> {
         self.update_checkpoints(
             unrealized_justified_checkpoint,
             unrealized_finalized_checkpoint,
-            unrealized_justified_state_root_producer,
+            unrealized_justified_state_root,
         )
     }
 
