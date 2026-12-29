@@ -421,12 +421,12 @@ where
                 .map_err(Error::BeaconStateError)?;
 
         let (execution_status, execution_payload_parent_hash, execution_payload_block_hash) =
-            if let Ok(signed_bid) = anchor_block.message().body().execution_payload_bid() {
+            if let Ok(bid) = anchor_block.message().body().execution_payload_bid() {
                 // Gloas: checkpoint sync fetches the anchor's payload later.
                 (
-                    ExecutionStatus::NotYetRevealed(signed_bid.block_hash),
-                    Some(signed_bid.parent_block_hash),
-                    Some(signed_bid.block_hash),
+                    ExecutionStatus::NotYetRevealed(bid.block_hash),
+                    Some(bid.parent_block_hash),
+                    Some(bid.block_hash),
                 )
             } else if let Ok(execution_payload) = anchor_block.message().execution_payload() {
                 // Pre-Gloas forks: do not set payload hashes, they are only used post-Gloas.
@@ -1054,11 +1054,8 @@ where
         };
 
         let (execution_payload_parent_hash, execution_payload_block_hash) =
-            if let Ok(signed_bid) = block.body().execution_payload_bid() {
-                (
-                    Some(signed_bid.parent_block_hash),
-                    Some(signed_bid.block_hash),
-                )
+            if let Ok(bid) = block.body().execution_payload_bid() {
+                (Some(bid.parent_block_hash), Some(bid.block_hash))
             } else {
                 (None, None)
             };
