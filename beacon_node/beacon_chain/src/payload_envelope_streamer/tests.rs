@@ -76,18 +76,16 @@ fn build_chain(
                 Some(ExecutionRequestsRef::Gloas(&execution_requests)),
             )
             .0;
-            Some(SignedExecutionPayloadEnvelope::Gloas(
-                SignedExecutionPayloadEnvelopeGloas {
-                    message: ExecutionPayloadEnvelopeGloas {
-                        payload,
-                        execution_requests,
-                        builder_index: 0,
-                        beacon_block_root: block_root,
-                        parent_beacon_block_root: Hash256::ZERO,
-                    },
-                    signature: Signature::empty(),
+            Some(From::from(SignedExecutionPayloadEnvelopeGloas {
+                message: ExecutionPayloadEnvelopeGloas {
+                    payload,
+                    execution_requests,
+                    builder_index: 0,
+                    beacon_block_root: block_root,
+                    parent_beacon_block_root: Hash256::ZERO,
                 },
-            ))
+                signature: Signature::empty(),
+            }))
         } else {
             None
         };

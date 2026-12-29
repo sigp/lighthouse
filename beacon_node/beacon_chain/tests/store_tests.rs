@@ -6801,35 +6801,34 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
-    let envelopes = [0, 7, 8, 9].map(|slot| {
-        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
-            message: ExecutionPayloadEnvelopeGloas {
-                payload: ExecutionPayloadGloas {
-                    slot_number: Slot::new(slot),
-                    block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
-                    transactions: ProgressiveTransactions::new(vec![
-                        ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
-                        ProgressiveVariableList::new(vec![0x03]).unwrap(),
-                    ])
-                    .unwrap(),
-                    withdrawals: ProgressiveWithdrawals::<E>::new(vec![Withdrawal {
-                        index: 1,
-                        validator_index: 2,
-                        address: Address::repeat_byte(0x44),
-                        amount: 3,
-                    }])
-                    .unwrap(),
-                    block_access_list: BlockAccessList::new(vec![0x05, 0x06, 0x07]).unwrap(),
-                    ..Default::default()
-                },
-                execution_requests: Default::default(),
-                builder_index: 42,
-                beacon_block_root: Hash256::from_low_u64_be(slot + 1),
-                parent_beacon_block_root: Hash256::repeat_byte(0x33),
+    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
+            payload: ExecutionPayloadGloas {
+                slot_number: Slot::new(slot),
+                block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
+                transactions: ProgressiveTransactions::new(vec![
+                    ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
+                    ProgressiveVariableList::new(vec![0x03]).unwrap(),
+                ])
+                .unwrap(),
+                withdrawals: ProgressiveWithdrawals::<E>::new(vec![Withdrawal {
+                    index: 1,
+                    validator_index: 2,
+                    address: Address::repeat_byte(0x44),
+                    amount: 3,
+                }])
+                .unwrap(),
+                block_access_list: BlockAccessList::new(vec![0x05, 0x06, 0x07]).unwrap(),
+                ..Default::default()
             },
-            signature: Signature::empty(),
-        })
+            execution_requests: Default::default(),
+            builder_index: 42,
+            beacon_block_root: Hash256::from_low_u64_be(slot + 1),
+            parent_beacon_block_root: Hash256::repeat_byte(0x33),
+        },
+        signature: Signature::empty(),
     });
+    let envelopes = envelopes.map(SignedExecutionPayloadEnvelope::from);
 
     for envelope in &envelopes {
         store

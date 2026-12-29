@@ -66,8 +66,8 @@ mod tests {
     use std::sync::Arc;
     use types::{
         BeaconBlock, BuilderIndex, EthSpec, ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas,
-        ExecutionRequestsGloas, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-        SignedExecutionPayloadEnvelopeGloas, Slot, Spec,
+        ExecutionRequestsGloas, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelopeGloas,
+        Slot, Spec,
     };
 
     type E = Spec;
@@ -77,25 +77,24 @@ mod tests {
         block_root: Hash256,
         builder_index: BuilderIndex,
     ) -> GossipVerifiedEnvelope<EphemeralHarnessType<E>> {
-        let signed_envelope =
-            SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
-                message: ExecutionPayloadEnvelopeGloas {
-                    payload: ExecutionPayloadGloas {
-                        slot_number: slot,
-                        ..ExecutionPayloadGloas::default()
-                    },
-                    execution_requests: ExecutionRequestsGloas::default(),
-                    builder_index,
-                    beacon_block_root: block_root,
-                    parent_beacon_block_root: Hash256::ZERO,
+        let signed_envelope = SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
+                payload: ExecutionPayloadGloas {
+                    slot_number: slot,
+                    ..ExecutionPayloadGloas::default()
                 },
-                signature: Signature::empty(),
-            });
+                execution_requests: ExecutionRequestsGloas::default(),
+                builder_index,
+                beacon_block_root: block_root,
+                parent_beacon_block_root: Hash256::ZERO,
+            },
+            signature: Signature::empty(),
+        };
         let mut block = BeaconBlock::empty(&E::default_spec());
         *block.slot_mut() = slot;
 
         GossipVerifiedEnvelope {
-            signed_envelope: Arc::new(signed_envelope),
+            signed_envelope: Arc::new(signed_envelope.into()),
             block: Arc::new(SignedBeaconBlock::from_block(block, Signature::empty())),
             snapshot: None,
         }

@@ -117,18 +117,16 @@ mod tests {
 
     fn make_envelope(slot: Slot, beacon_block_root: Hash256) -> PendingEnvelopeData<E> {
         PendingEnvelopeData {
-            envelope: Arc::new(ExecutionPayloadEnvelope::Gloas(
-                ExecutionPayloadEnvelopeGloas {
-                    payload: ExecutionPayloadGloas {
-                        slot_number: slot,
-                        ..ExecutionPayloadGloas::default()
-                    },
-                    execution_requests: ExecutionRequestsGloas::default(),
-                    builder_index: 0,
-                    beacon_block_root,
-                    parent_beacon_block_root: Hash256::ZERO,
+            envelope: Arc::new(From::from(ExecutionPayloadEnvelopeGloas {
+                payload: ExecutionPayloadGloas {
+                    slot_number: slot,
+                    ..ExecutionPayloadGloas::default()
                 },
-            )),
+                execution_requests: ExecutionRequestsGloas::default(),
+                builder_index: 0,
+                beacon_block_root,
+                parent_beacon_block_root: Hash256::ZERO,
+            })),
             blobs_and_proofs: None,
         }
     }
