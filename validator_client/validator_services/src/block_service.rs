@@ -958,11 +958,13 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Fetching execution payload envelope"
         );
 
-        // Fetch the envelope from the beacon node.
+        // Fetch the envelope from the beacon node. Do not sign an envelope of another fork, as
+        // it cannot be valid.
+        let expected_fork = self.chain_spec.fork_name_at_slot::<S::E>(slot);
         let envelope = self
             .beacon_nodes
             .first_success(|beacon_node| async move {
-                beacon_node
+                let envelope = beacon_node
                     .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
                     .await
                     .map_err(|e| {
@@ -970,7 +972,15 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                             "Error fetching execution payload envelope: {:?}",
                             e
                         ))
-                    })
+                    })?;
+                if envelope.fork_name_unchecked() != expected_fork {
+                    return Err(BlockError::Recoverable(format!(
+                        "Beacon node returned a {} execution payload envelope for a \
+                         {expected_fork} slot",
+                        envelope.fork_name_unchecked(),
+                    )));
+                }
+                Ok(envelope)
             })
             .await?;
 
@@ -997,8 +1007,6 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Signed execution payload envelope, publishing"
         );
 
-        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
-
         // Publish the signed envelope
         // TODO(gloas): Use proposer_fallback for the Fetch path once multi-BN is supported (#8313).
         // The Local path already uses proposer_fallback to publish the full contents.
@@ -1009,7 +1017,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     beacon_node
                         .post_beacon_execution_payload_envelopes_ssz(
                             &signed_envelope,
-                            fork_name,
+                            expected_fork,
                             None,
                         )
                         .await

@@ -675,7 +675,10 @@ impl<E: EthSpec> MockBeaconNode<E> {
         self.server
             .mock("POST", Matcher::Regex(path_pattern.to_string()))
             .match_header("content-type", "application/octet-stream")
-            .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+            .match_header(
+                CONSENSUS_VERSION_HEADER,
+                Matcher::Regex("^(gloas|heze|izar)$".to_string()),
+            )
             .match_header(
                 BLOB_DATA_INCLUDED_HEADER,
                 blob_data_included.to_string().as_str(),
@@ -692,7 +695,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
                 let body = request.body().expect("Failed to get request body");
                 let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
                     body,
-                    ForkName::Gloas,
+                    request_fork(request),
                 )
                 .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
                 execution_payload_envelope.lock().unwrap().push(envelope);
@@ -712,7 +715,7 @@ impl<E: EthSpec> MockBeaconNode<E> {
                 let contents =
                     SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes_for_fork(
                         body,
-                        ForkName::Gloas,
+                        request_fork(request),
                     )
                     .expect(
                         "Failed to deserialize SignedExecutionPayloadEnvelopeContents from SSZ",
@@ -790,4 +793,14 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_body(r#"{"message":"Internal server error"}"#)
             .create()
     }
+}
+
+/// The fork in the `Eth-Consensus-Version` header of a request.
+fn request_fork(request: &mockito::Request) -> ForkName {
+    request
+        .header(CONSENSUS_VERSION_HEADER)
+        .first()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .expect("Request should have a valid Eth-Consensus-Version header")
 }
