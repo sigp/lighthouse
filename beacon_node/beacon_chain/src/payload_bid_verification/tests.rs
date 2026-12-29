@@ -340,7 +340,10 @@ impl TestContext {
             .unwrap();
         let envelope = ExecutionPayloadEnvelope::new(
             fork_name,
-            ExecutionPayloadGloas::default(),
+            ExecutionPayloadGloas {
+                slot_number: slot,
+                ..Default::default()
+            },
             execution_requests,
             0,
             Hash256::ZERO,

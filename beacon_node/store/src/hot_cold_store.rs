@@ -688,9 +688,8 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
     pub fn get_signed_payload_envelope(
         &self,
         block_root: &Hash256,
-        fork_name: ForkName,
     ) -> Result<Option<SignedExecutionPayloadEnvelope<E>>, Error> {
-        let Some(summary) = self.get_payload_envelope_summary(block_root, fork_name)? else {
+        let Some(summary) = self.get_payload_envelope_summary(block_root)? else {
             return Ok(None);
         };
         let Some(payload_body) = self.get_payload_body(block_root)? else {
@@ -704,12 +703,11 @@ impl<E: EthSpec, Hot: ItemStore, Cold: ItemStore> HotColdDB<E, Hot, Cold> {
     pub fn get_payload_envelope_summary(
         &self,
         block_root: &Hash256,
-        fork_name: ForkName,
     ) -> Result<Option<SignedExecutionPayloadEnvelopeSummary<E>>, Error> {
         self.hot_db
             .get_bytes(DBColumn::PayloadSummary, block_root.as_slice())?
             .map(|bytes| {
-                SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes_by_fork(&bytes, fork_name)
+                SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes(&bytes, &self.spec)
                     .map_err(Error::from)
             })
             .transpose()

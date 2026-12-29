@@ -236,11 +236,8 @@ pub(crate) fn parent_payload_exits_builder<T: BeaconChainTypes>(
 
     let builder = head_state.get_builder(bid.builder_index)?;
     // Only the execution requests are needed, and the summary survives payload body pruning.
-    let parent_fork = store
-        .get_chain_spec()
-        .fork_name_at_slot::<T::EthSpec>(parent_block.slot);
     let parent_summary = store
-        .get_payload_envelope_summary(&bid.parent_block_root, parent_fork)
+        .get_payload_envelope_summary(&bid.parent_block_root)
         .map_err(|e| {
             PayloadBidError::InternalError(format!("failed to load parent payload summary: {e:?}"))
         })?

@@ -271,12 +271,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             })?;
 
         let parent_envelope = if parent_payload_status == PayloadStatus::Full {
-            let parent_fork = self
-                .spec
-                .fork_name_at_slot::<T::EthSpec>(state.latest_block_header().slot);
             let envelope = self
                 .store
-                .get_payload_envelope_summary(&re_org_parent_block, parent_fork)
+                .get_payload_envelope_summary(&re_org_parent_block)
                 .ok()
                 .flatten()
                 .map(Arc::new)

@@ -19,7 +19,7 @@ use types::execution::{
     STATELESS_INPUT_SCHEMA_ID, SignedExecutionProofEnvelope, VersionedHashes,
 };
 use types::{
-    ChainSpec, Domain, EthSpec, ForkName, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
+    ChainSpec, Domain, EthSpec, Hash256, SignedExecutionPayloadEnvelope, SignedRoot, Slot,
 };
 
 pub struct GossipVerificationContext<'a, T: BeaconChainTypes> {
@@ -147,7 +147,7 @@ impl GossipVerifiedExecutionProof {
         let execution_proof = ctx
             .chain
             .spawn_blocking_handle(
-                move || get_execution_proof(&chain, &signed_proof.message, block_root, fork_name),
+                move || get_execution_proof(&chain, &signed_proof.message, block_root),
                 "get_execution_proof",
             )
             .await
@@ -237,11 +237,10 @@ fn get_execution_proof<T: BeaconChainTypes>(
     chain: &BeaconChain<T>,
     proof_envelope: &ExecutionProofEnvelope,
     block_root: Hash256,
-    fork_name: ForkName,
 ) -> Result<ExecutionProof, Error> {
     let signed_envelope = chain
         .store
-        .get_signed_payload_envelope(&block_root, fork_name)
+        .get_signed_payload_envelope(&block_root)
         .map_err(|e| Error::BeaconChainError(Box::new(e.into())))?
         .ok_or(Error::PayloadUnavailable {
             beacon_block_root: block_root,

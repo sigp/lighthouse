@@ -2233,7 +2233,7 @@ async fn heze_block_production_across_boundary() {
     assert!(
         harness
             .chain
-            .get_payload_envelope(&first_heze_block_root, ForkName::Heze)
+            .get_payload_envelope(&first_heze_block_root)
             .unwrap()
             .is_some(),
         "the envelope of the first Heze block should be imported"
@@ -2277,7 +2277,7 @@ async fn heze_block_production_across_boundary() {
     assert!(
         harness
             .chain
-            .get_payload_envelope(&head_block_root, head_block.fork_name_unchecked())
+            .get_payload_envelope(&head_block_root)
             .unwrap()
             .is_some(),
         "the Heze block's execution payload envelope should be stored"
@@ -2332,7 +2332,7 @@ async fn izar_block_production_across_boundary() {
     assert!(
         harness
             .chain
-            .get_payload_envelope(&head_block_root, head_block.fork_name_unchecked())
+            .get_payload_envelope(&head_block_root)
             .unwrap()
             .is_some(),
         "the Izar block's execution payload envelope should be stored"
@@ -3267,17 +3267,16 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
     assert_eq!(canonical_state.finalized_checkpoint().epoch, Epoch::new(0));
 
     // Every block on every branch has a complete envelope prior to finalization.
-    for (&slot, block_hash) in common_blocks
-        .iter()
-        .chain(canonical_branch_blocks.iter())
-        .chain(fork_one_blocks.iter())
-        .chain(fork_two_blocks.iter())
+    for block_hash in common_blocks
+        .values()
+        .chain(canonical_branch_blocks.values())
+        .chain(fork_one_blocks.values())
+        .chain(fork_two_blocks.values())
     {
         let block_root = (*block_hash).into();
-        let fork_name = rig.spec.fork_name_at_slot::<E>(slot);
         assert!(
             store
-                .get_payload_envelope_summary(&block_root, fork_name)
+                .get_payload_envelope_summary(&block_root)
                 .unwrap()
                 .is_some(),
             "summary for pre-finalization block {block_root:?} should exist"
@@ -3312,11 +3311,10 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
         }
 
         let block_root = (*block_hash).into();
-        let fork_name = rig.spec.fork_name_at_slot::<E>(slot);
         assert!(rig.block_exists(*block_hash));
         assert!(
             store
-                .get_payload_envelope_summary(&block_root, fork_name)
+                .get_payload_envelope_summary(&block_root)
                 .unwrap()
                 .is_some(),
             "summary for finalized canonical block {block_root:?} should be retained"
@@ -3327,7 +3325,7 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
         );
         assert!(
             store
-                .get_signed_payload_envelope(&block_root, fork_name)
+                .get_signed_payload_envelope(&block_root)
                 .unwrap()
                 .is_none()
         );
@@ -3350,13 +3348,12 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
     );
 
     // Abandoned branches are removed completely, including their summaries and payload bodies.
-    for (&slot, block_hash) in fork_one_blocks.iter().chain(fork_two_blocks.iter()) {
+    for block_hash in fork_one_blocks.values().chain(fork_two_blocks.values()) {
         let block_root = (*block_hash).into();
-        let fork_name = rig.spec.fork_name_at_slot::<E>(slot);
         assert!(!rig.block_exists(*block_hash));
         assert!(
             store
-                .get_payload_envelope_summary(&block_root, fork_name)
+                .get_payload_envelope_summary(&block_root)
                 .unwrap()
                 .is_none(),
             "summary for abandoned block {block_root:?} should be pruned"
@@ -3364,7 +3361,7 @@ async fn prunes_payload_envelopes_from_multiple_pre_finalization_forks() {
         assert!(store.get_payload_body(&block_root).unwrap().is_none());
         assert!(
             store
-                .get_signed_payload_envelope(&block_root, fork_name)
+                .get_signed_payload_envelope(&block_root)
                 .unwrap()
                 .is_none()
         );
@@ -4607,7 +4604,7 @@ async fn checkpoint_sync_unaligned_anchor_full_child_imports() {
     let wss_envelope = harness
         .chain
         .store
-        .get_signed_payload_envelope(&wss_block_root, wss_block.fork_name_unchecked())
+        .get_signed_payload_envelope(&wss_block_root)
         .unwrap()
         .unwrap();
     verify_execution_payload_envelope(
@@ -5066,7 +5063,7 @@ async fn weak_subjectivity_sync_test(
     if let Some(envelope) = harness
         .chain
         .store
-        .get_signed_payload_envelope(&wss_block.canonical_root(), wss_block.fork_name_unchecked())
+        .get_signed_payload_envelope(&wss_block.canonical_root())
         .unwrap_or(None)
     {
         beacon_chain
@@ -5122,7 +5119,7 @@ async fn weak_subjectivity_sync_test(
     if let Some(envelope) = harness
         .chain
         .store
-        .get_signed_payload_envelope(&wss_block_root, wss_block.fork_name_unchecked())
+        .get_signed_payload_envelope(&wss_block_root)
         .unwrap()
     {
         beacon_chain
@@ -6562,7 +6559,11 @@ async fn data_info_schema_v32_migration() {
 #[tokio::test]
 async fn payload_envelope_storage_body_encoding() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let store = get_store_generic(
+        &db_path,
+        StoreConfig::default(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
+    );
     let block_root = Hash256::repeat_byte(0x11);
 
     for payload in [
@@ -6603,9 +6604,7 @@ async fn payload_envelope_storage_body_encoding() {
             Some(ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
-            store
-                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
-                .unwrap(),
+            store.get_signed_payload_envelope(&block_root).unwrap(),
             Some(envelope)
         );
     }
@@ -6614,7 +6613,11 @@ async fn payload_envelope_storage_body_encoding() {
 #[tokio::test]
 async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let store = get_store_generic(
+        &db_path,
+        StoreConfig::default(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
+    );
     let block_root = Hash256::repeat_byte(0x11);
     let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
         message: ExecutionPayloadEnvelopeGloas {
@@ -6644,14 +6647,12 @@ async fn payload_envelope_schema_v31_migration() {
         .expect("schema upgrade to v31 should succeed");
     assert!(
         store
-            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
+            .get_payload_envelope_summary(&block_root)
             .unwrap()
             .is_some()
     );
     assert_eq!(
-        store
-            .get_signed_payload_envelope(&block_root, ForkName::Gloas)
-            .unwrap(),
+        store.get_signed_payload_envelope(&block_root).unwrap(),
         Some(envelope.clone())
     );
 
@@ -6659,14 +6660,12 @@ async fn payload_envelope_schema_v31_migration() {
         .expect_err("schema downgrade after Gloas should fail");
     assert!(
         store
-            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
+            .get_payload_envelope_summary(&block_root)
             .unwrap()
             .is_some()
     );
     assert_eq!(
-        store
-            .get_signed_payload_envelope(&block_root, ForkName::Gloas)
-            .unwrap(),
+        store.get_signed_payload_envelope(&block_root).unwrap(),
         Some(envelope)
     );
 }
@@ -6797,7 +6796,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             prune_payloads,
             ..StoreConfig::default()
         },
-        test_spec::<E>(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
     );
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
@@ -6849,7 +6848,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
     for envelope in envelopes {
         let block_root = envelope.beacon_block_root();
         let summary = store
-            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
+            .get_payload_envelope_summary(&block_root)
             .unwrap()
             .expect("every migrated envelope should retain its summary");
         assert_eq!(
@@ -6874,9 +6873,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             envelope.slot()
         );
         assert_eq!(
-            store
-                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
-                .unwrap(),
+            store.get_signed_payload_envelope(&block_root).unwrap(),
             retain_body.then_some(envelope)
         );
     }
@@ -8355,14 +8352,14 @@ async fn test_gloas_block_and_envelope_storage_generic(
     // Verify block storage.
     for (i, block_root) in block_roots.iter().enumerate() {
         // Block can be loaded.
-        let block = store.get_blinded_block(block_root).unwrap();
-        assert!(block.is_some(), "block at slot {} should be in DB", i + 1);
+        assert!(
+            store.get_blinded_block(block_root).unwrap().is_some(),
+            "block at slot {} should be in DB",
+            i + 1
+        );
 
         // Envelope can be loaded.
-        let fork_name = block.unwrap().fork_name_unchecked();
-        let loaded_envelope = store
-            .get_signed_payload_envelope(block_root, fork_name)
-            .unwrap();
+        let loaded_envelope = store.get_signed_payload_envelope(block_root).unwrap();
         assert!(
             loaded_envelope.is_some(),
             "envelope at slot {} should be in DB",

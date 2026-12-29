@@ -6480,7 +6480,7 @@ impl ApiTester {
         assert!(
             self.chain
                 .store
-                .get_payload_envelope_summary(&block_root, fork_name)
+                .get_payload_envelope_summary(&block_root)
                 .unwrap()
                 .is_some()
         );

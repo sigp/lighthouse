@@ -11,7 +11,7 @@ use bls::{PublicKey, Signature};
 use context_deserialize::{ContextDeserialize, context_deserialize};
 use educe::Educe;
 use serde::{Deserialize, Deserializer, Serialize};
-use ssz::{Decode, Encode};
+use ssz::{Decode, Encode, read_offset};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{FixedVector, VariableList};
 use superstruct::superstruct;
@@ -309,6 +309,10 @@ pub struct ExecutionPayloadHeaderGloas<E: EthSpec> {
     pub slot_number: Slot,
 }
 
+/// The position of `slot_number` in an SSZ `ExecutionPayloadHeaderGloas`: the size of the fields
+/// before it, with 4 bytes for the offset of `extra_data`.
+const HEADER_SLOT_OFFSET: usize = 520;
+
 /// The prunable fields of a Gloas execution payload.
 ///
 /// The remaining payload fields are retained in [`ExecutionPayloadHeaderGloas`].
@@ -449,6 +453,38 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
+    /// The fork is the one of the slot in the payload header.
+    pub fn from_ssz_bytes(bytes: &[u8], spec: &ChainSpec) -> Result<Self, ssz::DecodeError> {
+        // The payload header is the first variable-length field, so its offset is first.
+        let header_offset = read_offset(bytes)?;
+        let slot_bytes = header_offset
+            .checked_add(HEADER_SLOT_OFFSET)
+            .and_then(|start| bytes.get(start..))
+            .and_then(|bytes| bytes.get(..<Slot as Decode>::ssz_fixed_len()))
+            .ok_or(ssz::DecodeError::OffsetOutOfBounds(header_offset))?;
+        let fork_name = spec.fork_name_at_slot::<E>(Slot::from_ssz_bytes(slot_bytes)?);
+        match fork_name {
+            ForkName::Base
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
+                "unsupported fork for SignedExecutionPayloadEnvelopeSummary: {fork_name}"
+            ))),
+            ForkName::Gloas => {
+                SignedExecutionPayloadEnvelopeSummaryGloas::from_ssz_bytes(bytes).map(Self::Gloas)
+            }
+            ForkName::Heze => {
+                SignedExecutionPayloadEnvelopeSummaryHeze::from_ssz_bytes(bytes).map(Self::Heze)
+            }
+            ForkName::Izar => {
+                SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes).map(Self::Izar)
+            }
+        }
+    }
+
     pub fn block_hash(&self) -> ExecutionBlockHash {
         self.payload_header().block_hash
     }
@@ -535,31 +571,6 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
     }
 }
 
-impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelopeSummary<E> {
-    fn from_ssz_bytes_by_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, ssz::DecodeError> {
-        match fork_name {
-            ForkName::Base
-            | ForkName::Altair
-            | ForkName::Bellatrix
-            | ForkName::Capella
-            | ForkName::Deneb
-            | ForkName::Electra
-            | ForkName::Fulu => Err(ssz::DecodeError::BytesInvalid(format!(
-                "unsupported fork for SignedExecutionPayloadEnvelopeSummary: {fork_name}"
-            ))),
-            ForkName::Gloas => {
-                SignedExecutionPayloadEnvelopeSummaryGloas::from_ssz_bytes(bytes).map(Self::Gloas)
-            }
-            ForkName::Heze => {
-                SignedExecutionPayloadEnvelopeSummaryHeze::from_ssz_bytes(bytes).map(Self::Heze)
-            }
-            ForkName::Izar => {
-                SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes).map(Self::Izar)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod gloas_tests {
     use super::*;
@@ -582,4 +593,76 @@ mod izar_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(SignedExecutionPayloadEnvelopeIzar<Spec>);
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use crate::{ExecutionRequests, MainnetEthSpec, MinimalEthSpec};
+
+    fn summary<E: EthSpec>(fork: ForkName, slot: Slot) -> SignedExecutionPayloadEnvelopeSummary<E> {
+        let payload = ExecutionPayloadGloas {
+            extra_data: VariableList::new(vec![0xee; 7]).unwrap(),
+            slot_number: slot,
+            ..Default::default()
+        };
+        let envelope = ExecutionPayloadEnvelope::new(
+            fork,
+            payload,
+            ExecutionRequests::empty(fork).unwrap(),
+            1,
+            Hash256::repeat_byte(2),
+            Hash256::repeat_byte(3),
+        )
+        .unwrap();
+        (&SignedExecutionPayloadEnvelope::from_envelope(envelope, Signature::empty())).into()
+    }
+
+    /// Fails if a field of the header changes the position of its slot.
+    fn round_trip<E: EthSpec>() {
+        let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+        spec.heze_fork_epoch = Some(Epoch::new(1));
+        spec.izar_fork_epoch = Some(Epoch::new(2));
+        for (fork, epoch) in [
+            (ForkName::Gloas, 0),
+            (ForkName::Heze, 1),
+            (ForkName::Izar, 2),
+        ] {
+            let epoch = Epoch::new(epoch);
+            for slot in [
+                epoch.start_slot(E::slots_per_epoch()),
+                epoch.end_slot(E::slots_per_epoch()),
+            ] {
+                let summary = summary::<E>(fork, slot);
+                assert_eq!(
+                    SignedExecutionPayloadEnvelopeSummary::from_ssz_bytes(
+                        &summary.as_ssz_bytes(),
+                        &spec
+                    ),
+                    Ok(summary)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip_uses_the_fork_of_the_slot() {
+        round_trip::<MainnetEthSpec>();
+        round_trip::<MinimalEthSpec>();
+    }
+
+    #[test]
+    fn malformed_bytes_fail() {
+        type S = SignedExecutionPayloadEnvelopeSummary<MainnetEthSpec>;
+        let spec = ForkName::Gloas.make_genesis_spec(MainnetEthSpec::default_spec());
+        let bytes = summary::<MainnetEthSpec>(ForkName::Gloas, Slot::new(1)).as_ssz_bytes();
+        for len in 0..bytes.len() {
+            assert!(S::from_ssz_bytes(&bytes[..len], &spec).is_err(), "{len}");
+        }
+        for offset in [0, bytes.len() as u32, u32::MAX] {
+            let mut bytes = bytes.clone();
+            bytes[..4].copy_from_slice(&offset.to_le_bytes());
+            assert!(S::from_ssz_bytes(&bytes, &spec).is_err(), "{offset}");
+        }
+    }
 }

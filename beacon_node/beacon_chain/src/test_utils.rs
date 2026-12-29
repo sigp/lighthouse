@@ -1594,12 +1594,9 @@ where
             .get_block_root(state.slot() - 1)
             .expect("should get parent block root");
         let parent_envelope = if parent_payload_status == PayloadStatus::Full {
-            let parent_fork = self
-                .spec
-                .fork_name_at_slot::<E>(state.latest_block_header().slot);
             self.chain
                 .store
-                .get_payload_envelope_summary(&parent_root, parent_fork)
+                .get_payload_envelope_summary(&parent_root)
                 .expect("should load parent payload envelope summary")
                 .map(Arc::new)
         } else {
@@ -3544,7 +3541,7 @@ where
             return if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
-                    .get_payload_envelope(&block_root, block.fork_name_unchecked())
+                    .get_payload_envelope(&block_root)
                     .unwrap()
                     .map(Arc::new)
                     .map(|envelope| {
@@ -3576,7 +3573,7 @@ where
             if let Ok(bid) = block.message().body().execution_payload_bid() {
                 let envelope = self
                     .chain
-                    .get_payload_envelope(&block_root, block.fork_name_unchecked())
+                    .get_payload_envelope(&block_root)
                     .unwrap()
                     .map(Arc::new)
                     .map(|envelope| {
@@ -3620,7 +3617,7 @@ where
                 .unwrap_or_default();
             let envelope = self
                 .chain
-                .get_payload_envelope(&block_root, block.fork_name_unchecked())
+                .get_payload_envelope(&block_root)
                 .map_err(|e| BlockError::BeaconChainError(Box::new(e)))?
                 .map(Arc::new)
                 .map(|envelope| {

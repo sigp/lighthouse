@@ -1383,11 +1383,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     pub fn get_payload_envelope(
         &self,
         block_root: &Hash256,
-        fork_name: ForkName,
     ) -> Result<Option<SignedExecutionPayloadEnvelope<T::EthSpec>>, Error> {
-        Ok(self
-            .store
-            .get_signed_payload_envelope(block_root, fork_name)?)
+        Ok(self.store.get_signed_payload_envelope(block_root)?)
     }
 
     /// Return the status of a block as it progresses through the various caches of the beacon
@@ -5585,27 +5582,27 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // For Gloas, when the head payload is Full, we need to apply the parent's
         // execution requests to the state to get the correct withdrawals.
         if parent_payload_status == Some(fork_choice::PayloadStatus::Full) {
-            let cached_summary = if parent_block_root == head_block_root {
-                cached_head.snapshot.execution_envelope.clone()
+            let cached_execution_requests = if parent_block_root == head_block_root {
+                cached_head
+                    .snapshot
+                    .execution_envelope
+                    .as_ref()
+                    .map(|summary| summary.execution_requests().cloned())
             } else {
                 None
             };
-            let parent_summary = match cached_summary {
-                Some(summary) => summary,
-                None => {
-                    let parent_fork = self
-                        .spec
-                        .fork_name_at_slot::<T::EthSpec>(advanced_state.latest_block_header().slot);
-                    self.store
-                        .get_payload_envelope_summary(&parent_block_root, parent_fork)?
-                        .map(Arc::new)
-                        .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?
-                }
+            let execution_requests = match cached_execution_requests {
+                Some(requests) => requests,
+                None => self
+                    .store
+                    .get_payload_envelope_summary(&parent_block_root)?
+                    .map(|summary| summary.execution_requests().cloned())
+                    .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
             };
 
             apply_parent_execution_payload(
                 &mut advanced_state,
-                parent_summary.execution_requests(),
+                execution_requests.to_ref(),
                 &self.spec,
             )
             .map_err(Error::PrepareProposerFailed)?;
@@ -7775,7 +7772,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let opt_envelope = if block.fork_name_unchecked().gloas_enabled() {
                 let opt_envelope = self
                     .store
-                    .get_signed_payload_envelope(block_root, block.fork_name_unchecked())?
+                    .get_signed_payload_envelope(block_root)?
                     .map(Arc::new);
                 let payload_is_canonical = if let Some((_, next_block)) = blocks.get(i + 1) {
                     let block_hash = block.payload_bid_block_hash()?;

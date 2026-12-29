@@ -228,11 +228,11 @@ fn load_parent_payload_gas_limit<T: BeaconChainTypes>(
         while let Some(block) = next_root.and_then(|root| fork_choice.get_block(&root)) {
             match block.execution_payload_block_hash {
                 None => {
-                    ancestor = Some((block.root, block.slot, false));
+                    ancestor = Some((block.root, false));
                     break;
                 }
                 Some(block_hash) if block_hash == parent_block_hash => {
-                    ancestor = Some((block.root, block.slot, true));
+                    ancestor = Some((block.root, true));
                     break;
                 }
                 Some(_) => next_root = block.parent_root,
@@ -242,14 +242,11 @@ fn load_parent_payload_gas_limit<T: BeaconChainTypes>(
     };
 
     match ancestor {
-        Some((block_root, slot, true)) => Ok(ctx
+        Some((block_root, true)) => Ok(ctx
             .store
-            .get_payload_envelope_summary(
-                &block_root,
-                ctx.spec.fork_name_at_slot::<T::EthSpec>(slot),
-            )?
+            .get_payload_envelope_summary(&block_root)?
             .map(|summary| summary.payload_header().gas_limit)),
-        Some((block_root, _, false)) => {
+        Some((block_root, false)) => {
             Ok(ctx.store.get_blinded_block(&block_root)?.and_then(|block| {
                 block
                     .message()

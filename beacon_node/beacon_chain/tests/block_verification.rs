@@ -136,7 +136,7 @@ async fn build_chain_segment_from_harness(
 
         let execution_envelope = harness
             .chain
-            .get_payload_envelope(&block_root, fork_name)
+            .get_payload_envelope(&block_root)
             .unwrap()
             .map(Arc::new);
 
@@ -2638,7 +2638,6 @@ async fn process_chain_segment_imports_missing_envelope_for_duplicate_gloas_bloc
 
     let (block, envelope, block_root) = import_gloas_block_without_envelope(&harness).await;
     let block_slot = block.slot();
-    let fork_name = block.fork_name_unchecked();
 
     assert!(
         !harness
@@ -2652,7 +2651,7 @@ async fn process_chain_segment_imports_missing_envelope_for_duplicate_gloas_bloc
         harness
             .chain
             .store
-            .get_signed_payload_envelope(&block_root, fork_name)
+            .get_signed_payload_envelope(&block_root)
             .expect("should read envelope from store")
             .is_none(),
         "envelope should start missing from the store"
@@ -2697,7 +2696,7 @@ async fn process_chain_segment_imports_missing_envelope_for_duplicate_gloas_bloc
         harness
             .chain
             .store
-            .get_signed_payload_envelope(&block_root, fork_name)
+            .get_signed_payload_envelope(&block_root)
             .expect("should read envelope from store")
             .is_some(),
         "range sync should persist the envelope"
@@ -2794,7 +2793,7 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
     let envelope = harness
         .chain
         .store
-        .get_signed_payload_envelope(&block_root, block.fork_name_unchecked())
+        .get_signed_payload_envelope(&block_root)
         .unwrap()
         .unwrap();
 

@@ -1781,7 +1781,6 @@ async fn engine_blobs_import_with_partial_columns_disabled() {
     // Process the block directly, without starting the network processor's concurrent EL fetch.
     // Withhold the columns so they can only come from the explicit EL fetch below.
     let block_root = rig.next_block.canonical_root();
-    let fork_name = rig.next_block.fork_name_unchecked();
     let epoch = rig.next_block.epoch();
     let expected_indices = rig
         .chain
@@ -1844,7 +1843,7 @@ async fn engine_blobs_import_with_partial_columns_disabled() {
             .await;
         assert!(
             rig.chain
-                .get_payload_envelope(&block_root, fork_name)
+                .get_payload_envelope(&block_root)
                 .unwrap()
                 .is_some(),
             "the payload envelope should be imported using the columns from the EL"
@@ -1927,7 +1926,6 @@ async fn import_gossip_data_columns(enable_partial_columns: bool) {
     // Process the block directly, without starting the network processor's concurrent EL fetch, so
     // that the columns can only come from gossip.
     let block_root = rig.next_block.canonical_root();
-    let fork_name = rig.next_block.fork_name_unchecked();
     let result = rig
         .chain
         .process_block(
@@ -1955,7 +1953,7 @@ async fn import_gossip_data_columns(enable_partial_columns: bool) {
             .await;
         assert!(
             rig.chain
-                .get_payload_envelope(&block_root, fork_name)
+                .get_payload_envelope(&block_root)
                 .unwrap()
                 .is_none(),
             "the envelope should await its columns"
@@ -1992,7 +1990,7 @@ async fn import_gossip_data_columns(enable_partial_columns: bool) {
     if is_gloas {
         assert!(
             rig.chain
-                .get_payload_envelope(&block_root, fork_name)
+                .get_payload_envelope(&block_root)
                 .unwrap()
                 .is_some(),
             "the payload envelope should be imported using the columns from gossip"
@@ -2341,7 +2339,6 @@ async fn requeue_early_gossip_payload_envelope() {
 
     let mut rig = TestRig::new(SMALL_CHAIN).await;
     let block_root = rig.next_block.canonical_root();
-    let fork_name = rig.next_block.fork_name_unchecked();
 
     // Import the block for the next slot.
     rig.enqueue_gossip_block();
@@ -2369,7 +2366,7 @@ async fn requeue_early_gossip_payload_envelope() {
         .await;
     assert!(
         rig.chain
-            .get_payload_envelope(&block_root, fork_name)
+            .get_payload_envelope(&block_root)
             .unwrap()
             .is_none(),
         "The early envelope should not have been imported."
@@ -2421,7 +2418,6 @@ async fn rpc_columns_notify_after_deferred_envelope_import() {
 
     let rig = TestRig::new(SMALL_CHAIN).await;
     let block_root = rig.next_block.canonical_root();
-    let fork_name = rig.next_block.fork_name_unchecked();
 
     let block_result = rig
         .chain
@@ -2448,7 +2444,7 @@ async fn rpc_columns_notify_after_deferred_envelope_import() {
         .await;
     assert!(
         rig.chain
-            .get_payload_envelope(&block_root, fork_name)
+            .get_payload_envelope(&block_root)
             .unwrap()
             .is_none(),
         "envelope should await custody columns"
@@ -2512,7 +2508,7 @@ async fn rpc_columns_notify_after_deferred_envelope_import() {
 
     assert!(
         rig.chain
-            .get_payload_envelope(&block_root, fork_name)
+            .get_payload_envelope(&block_root)
             .unwrap()
             .is_some(),
         "columns should complete envelope import"
@@ -2673,7 +2669,6 @@ async fn reconstructed_columns_notify_after_deferred_envelope_import() {
 
     let rig = TestRig::new_supernode(SMALL_CHAIN).await;
     let block_root = rig.next_block.canonical_root();
-    let fork_name = rig.next_block.fork_name_unchecked();
     let slot = rig.next_block.slot();
 
     let block_result = rig
@@ -2701,7 +2696,7 @@ async fn reconstructed_columns_notify_after_deferred_envelope_import() {
         .await;
     assert!(
         rig.chain
-            .get_payload_envelope(&block_root, fork_name)
+            .get_payload_envelope(&block_root)
             .unwrap()
             .is_none(),
         "envelope should await custody columns"
@@ -2765,7 +2760,7 @@ async fn reconstructed_columns_notify_after_deferred_envelope_import() {
 
     assert!(
         rig.chain
-            .get_payload_envelope(&block_root, fork_name)
+            .get_payload_envelope(&block_root)
             .unwrap()
             .is_some(),
         "reconstruction should import the envelope"

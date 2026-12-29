@@ -827,19 +827,8 @@ impl<T: BeaconChainTypes> SyncNetworkContext<T> {
     > {
         // Skip the download if fork-choice already saw this envelope (e.g. imported via gossip
         // before the lookup got here). Return the cached envelope so the request completes.
-        // Read the slot first so the fork choice lock is not held across the store read.
-        let block_slot = self
-            .chain
-            .canonical_head
-            .fork_choice_read_lock()
-            .get_block(&block_root)
-            .map(|block| block.slot);
         if self.chain.envelope_is_known_to_fork_choice(&block_root)
-            && let Some(block_slot) = block_slot
-            && let Ok(Some(envelope)) = self.chain.get_payload_envelope(
-                &block_root,
-                self.chain.spec.fork_name_at_slot::<T::EthSpec>(block_slot),
-            )
+            && let Ok(Some(envelope)) = self.chain.get_payload_envelope(&block_root)
         {
             return Ok(LookupRequestResult::NoRequestNeeded(
                 "envelope already known to fork-choice",

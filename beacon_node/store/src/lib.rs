@@ -566,7 +566,7 @@ mod tests {
 
         let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
             StoreConfig::default(),
-            Arc::new(E::default_spec()),
+            Arc::new(ForkName::Gloas.make_genesis_spec(E::default_spec())),
         )
         .unwrap();
         let block_root = Hash256::repeat_byte(0x11);
@@ -589,7 +589,7 @@ mod tests {
 
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         let summary = store
-            .get_payload_envelope_summary(&block_root, ForkName::Gloas)
+            .get_payload_envelope_summary(&block_root)
             .unwrap()
             .expect("summary should exist");
         assert_eq!(summary.block_hash(), payload_hash);
@@ -597,7 +597,7 @@ mod tests {
         assert!(store.get_payload_body(&block_root).unwrap().is_some());
         assert!(
             store
-                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
+                .get_signed_payload_envelope(&block_root)
                 .unwrap()
                 .is_some()
         );
@@ -607,14 +607,14 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .get_payload_envelope_summary(&block_root, ForkName::Gloas)
+                .get_payload_envelope_summary(&block_root)
                 .unwrap()
                 .is_some()
         );
         assert!(store.get_payload_body(&block_root).unwrap().is_none());
         assert!(
             store
-                .get_signed_payload_envelope(&block_root, ForkName::Gloas)
+                .get_signed_payload_envelope(&block_root)
                 .unwrap()
                 .is_none()
         );
@@ -627,10 +627,48 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .get_payload_envelope_summary(&block_root, ForkName::Gloas)
+                .get_payload_envelope_summary(&block_root)
                 .unwrap()
                 .is_none()
         );
         assert!(!store.payload_envelope_summary_exists(&block_root).unwrap());
+    }
+
+    #[test]
+    fn payload_envelopes_across_forks() {
+        type E = Spec;
+
+        let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+        spec.heze_fork_epoch = Some(Epoch::new(1));
+        spec.izar_fork_epoch = Some(Epoch::new(2));
+        let store = HotColdDB::<E, MemoryStore, MemoryStore>::open_ephemeral(
+            StoreConfig::default(),
+            Arc::new(spec.clone()),
+        )
+        .unwrap();
+
+        for slot in 0..3 * E::slots_per_epoch() {
+            let fork_name = spec.fork_name_at_slot::<E>(Slot::new(slot));
+            let block_root = Hash256::repeat_byte(slot as u8);
+            let envelope = ExecutionPayloadEnvelope::new(
+                fork_name,
+                ExecutionPayloadGloas {
+                    slot_number: Slot::new(slot),
+                    ..Default::default()
+                },
+                ExecutionRequests::empty(fork_name).unwrap(),
+                1,
+                block_root,
+                Hash256::ZERO,
+            )
+            .unwrap();
+            let envelope =
+                SignedExecutionPayloadEnvelope::from_envelope(envelope, Signature::empty());
+            store.put_payload_envelope(&block_root, &envelope).unwrap();
+            assert_eq!(
+                store.get_signed_payload_envelope(&block_root).unwrap(),
+                Some(envelope)
+            );
+        }
     }
 }
