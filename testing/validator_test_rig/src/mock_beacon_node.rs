@@ -422,14 +422,12 @@ impl<E: EthSpec> MockBeaconNode<E> {
         .unwrap();
 
         let ssz_bytes = envelope.as_ssz_bytes();
-        let fork_name = envelope.fork_name_unchecked();
 
         self.server
             .mock("GET", Matcher::Regex(path_pattern.to_string()))
             .match_header("accept", "application/octet-stream")
             .with_status(200)
             .with_header("content-type", "application/octet-stream")
-            .with_header("Eth-Consensus-Version", &fork_name.to_string())
             .with_body(ssz_bytes)
             .create()
     }

@@ -958,29 +958,24 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
             "Fetching execution payload envelope"
         );
 
-        // Fetch the envelope from the beacon node. Do not sign an envelope of another fork, as
-        // it cannot be valid.
-        let expected_fork = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        let fork_name = self.chain_spec.fork_name_at_slot::<S::E>(slot);
+        // Fetch the envelope from the beacon node.
         let envelope = self
             .beacon_nodes
             .first_success(|beacon_node| async move {
-                let envelope = beacon_node
-                    .get_validator_execution_payload_envelopes_ssz::<S::E>(slot, beacon_block_root)
+                beacon_node
+                    .get_validator_execution_payload_envelopes_ssz::<S::E>(
+                        slot,
+                        beacon_block_root,
+                        fork_name,
+                    )
                     .await
                     .map_err(|e| {
                         BlockError::Recoverable(format!(
                             "Error fetching execution payload envelope: {:?}",
                             e
                         ))
-                    })?;
-                if envelope.fork_name_unchecked() != expected_fork {
-                    return Err(BlockError::Recoverable(format!(
-                        "Beacon node returned a {} execution payload envelope for a \
-                         {expected_fork} slot",
-                        envelope.fork_name_unchecked(),
-                    )));
-                }
-                Ok(envelope)
+                    })
             })
             .await?;
 
@@ -1017,7 +1012,7 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> BlockService<S, T> {
                     beacon_node
                         .post_beacon_execution_payload_envelopes_ssz(
                             &signed_envelope,
-                            expected_fork,
+                            fork_name,
                             None,
                         )
                         .await

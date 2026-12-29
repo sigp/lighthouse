@@ -3401,6 +3401,7 @@ impl BeaconNodeHttpClient {
         &self,
         slot: Slot,
         beacon_block_root: Hash256,
+        fork_name: ForkName,
     ) -> Result<ExecutionPayloadEnvelope<E>, Error> {
         let mut path = self.eth_path(V1)?;
 
@@ -3411,19 +3412,14 @@ impl BeaconNodeHttpClient {
             .push(&slot.to_string())
             .push(&beacon_block_root.to_string());
 
-        self.get_response_with_response_headers(
-            path,
-            Accept::Ssz,
-            self.timeouts.get_validator_block,
-            |response, headers| async move {
-                let fork_name = consensus_version_from_headers(&headers)?;
-                let bytes = response.bytes().await?;
-                ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&bytes, fork_name)
-                    .map_err(Error::InvalidSsz)
-            },
-        )
-        .await?
-        .ok_or(Error::StatusCode(StatusCode::NOT_FOUND))
+        let opt_response = self
+            .get_bytes_opt_accept_header(path, Accept::Ssz, self.timeouts.get_validator_block)
+            .await?;
+
+        let response_bytes = opt_response.ok_or(Error::StatusCode(StatusCode::NOT_FOUND))?;
+
+        ExecutionPayloadEnvelope::from_ssz_bytes_by_fork(&response_bytes, fork_name)
+            .map_err(Error::InvalidSsz)
     }
 
     /// Path for `v1/beacon/execution_payload_envelopes`

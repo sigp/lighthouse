@@ -6649,7 +6649,11 @@ impl ApiTester {
 
             let envelope = self
                 .client
-                .get_validator_execution_payload_envelopes_ssz::<E>(slot, block.tree_hash_root())
+                .get_validator_execution_payload_envelopes_ssz::<E>(
+                    slot,
+                    block.tree_hash_root(),
+                    ForkName::Gloas,
+                )
                 .await
                 .unwrap();
 
