@@ -6058,7 +6058,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         drop(slashings_and_exits_span);
 
-        let eth1_data = state.eth1_data().clone();
+        let eth1_data = state.eth1_data()?.clone();
 
         let deposits = vec![];
 
