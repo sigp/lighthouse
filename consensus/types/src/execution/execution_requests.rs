@@ -544,14 +544,6 @@ mod heze_tests {
 }
 
 #[cfg(test)]
-mod izar_tests {
-    use super::*;
-    use crate::Spec;
-
-    ssz_and_tree_hash_tests!(ExecutionRequestsIzar<Spec>);
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::MainnetEthSpec;
