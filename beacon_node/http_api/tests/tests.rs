@@ -6652,7 +6652,7 @@ impl ApiTester {
                 .get_validator_execution_payload_envelopes_ssz::<E>(
                     slot,
                     block.tree_hash_root(),
-                    ForkName::Gloas,
+                    fork_name,
                 )
                 .await
                 .unwrap();
