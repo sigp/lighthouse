@@ -126,11 +126,12 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
         .len()
     }
 
-    /// Returns the maximum SSZ-encoded size of any variant.
+    /// Returns the maximum SSZ-encoded size of the Gloas variant. The later variants can be slightly
+    /// larger, but the network limit is far below this.
     #[allow(clippy::arithmetic_side_effects)]
     pub fn max_size() -> usize {
         // Signature is fixed-size, so the variable-length delta is entirely from the envelope.
-        Self::min_size() + ExecutionPayloadEnvelopeHeze::<E>::max_size()
+        Self::min_size() + ExecutionPayloadEnvelopeGloas::<E>::max_size()
             - ExecutionPayloadEnvelopeGloas::<E>::min_size()
     }
 

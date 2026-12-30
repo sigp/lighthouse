@@ -192,36 +192,6 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeGloas<E> {
     }
 }
 
-impl<E: EthSpec> ExecutionPayloadEnvelopeHeze<E> {
-    /// Returns an empty envelope with all fields zeroed. Used for SSZ size calculations.
-    pub fn empty() -> Self {
-        Self {
-            payload: ExecutionPayloadGloas::default(),
-            execution_requests: ExecutionRequestsHeze::default(),
-            builder_index: 0,
-            beacon_block_root: Hash256::zero(),
-            parent_beacon_block_root: Hash256::zero(),
-        }
-    }
-
-    /// Returns the minimum SSZ-encoded size (all variable-length fields empty).
-    pub fn min_size() -> usize {
-        Self::empty().as_ssz_bytes().len()
-    }
-
-    /// Returns the maximum SSZ-encoded size.
-    #[allow(clippy::arithmetic_side_effects)]
-    pub fn max_size() -> usize {
-        Self::min_size() + ExecutionPayloadEnvelopeGloas::<E>::max_size()
-            - ExecutionPayloadEnvelopeGloas::<E>::min_size()
-            // [New in Heze:EIP8483]
-            + (E::max_validator_pq_registration_requests_per_payload()
-                * <crate::ValidatorPqRegistrationRequest as SszEncode>::ssz_fixed_len())
-            + (E::max_builder_pq_registration_requests_per_payload()
-                * <crate::BuilderPqRegistrationRequest as SszEncode>::ssz_fixed_len())
-    }
-}
-
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeRef<'_, E> {}
 
