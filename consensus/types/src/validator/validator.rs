@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
+use xmss::XmssPublicKey;
 
 use crate::{
     attestation::Checkpoint,
@@ -44,15 +45,16 @@ use crate::{
 #[ssz(enum_behaviour = "transparent")]
 pub struct Validator {
     #[superstruct(only(Izar))]
+    #[serde(with = "serde_utils::quoted_u8")]
     pub version: u8,
     #[superstruct(only(Base), partial_getter(rename = "pubkey_base"))]
     pub pubkey: PublicKeyBytes,
     #[superstruct(only(Base))]
     pub withdrawal_credentials: Hash256,
     #[superstruct(only(Izar), partial_getter(rename = "pubkey_izar"))]
-    pub pubkey: Bytes40,
+    pub pubkey: XmssPublicKey,
     #[superstruct(only(Izar))]
-    pub vrf_root: Hash256,
+    pub vrf_root: Bytes40,
     #[superstruct(only(Izar))]
     pub execution_address: Address,
     #[superstruct(only(Izar))]
