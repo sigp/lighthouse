@@ -228,10 +228,12 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
                 .num_total()
                 .saturating_sub(validators.num_enabled()),
             enabled = validators.num_enabled(),
+            enabled_xmss = validators.iter_xmss_signing_methods().count(),
             "Initialized validators"
         );
 
-        if voting_pubkeys.is_empty() {
+        let no_validators = validators.num_enabled() == 0;
+        if no_validators {
             warn!(
                 hint = "create validators via the API, or the `lighthouse account` CLI command",
                 "No enabled validators"
@@ -244,7 +246,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
         // `init_slashing_protection` is not supplied. There is no risk in creating a slashing
         // database without any validators in it.
         let slashing_db_path = config.validator_dir.join(SLASHING_PROTECTION_FILENAME);
-        let slashing_protection = if config.init_slashing_protection || voting_pubkeys.is_empty() {
+        let slashing_protection = if config.init_slashing_protection || no_validators {
             SlashingDatabase::open_or_create(&slashing_db_path).map_err(|e| {
                 format!(
                     "Failed to open or create slashing protection database: {:?}",

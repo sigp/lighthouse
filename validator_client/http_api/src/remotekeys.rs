@@ -1,4 +1,5 @@
 //! Implementation of the standard remotekey management API.
+use crate::warn_xmss_left_out;
 use account_utils::validator_definitions::{
     SigningDefinition, ValidatorDefinition, Web3SignerDefinition,
 };
@@ -26,12 +27,18 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
     let initialized_validators_rwlock = validator_store.initialized_validators();
     let initialized_validators = initialized_validators_rwlock.read();
 
-    let keystores = initialized_validators
-        .validator_definitions()
+    let definitions = initialized_validators.validator_definitions();
+    warn_xmss_left_out(
+        definitions
+            .iter()
+            .filter(|def| def.enabled && !def.signing_definition.is_local_keystore()),
+    );
+
+    let keystores = definitions
         .iter()
         .filter(|def| def.enabled)
         .filter_map(|def| {
-            let validating_pubkey = def.voting_public_key.compress();
+            let validating_pubkey = *def.voting_public_key.as_bls()?;
 
             match &def.signing_definition {
                 SigningDefinition::LocalKeystore { .. } => None,
@@ -123,7 +130,7 @@ fn import_single_remotekey<T: SlotClock + 'static, E: EthSpec>(
     // The remotekey API provides less confgiuration option than the web3signer API.
     let web3signer_validator = ValidatorDefinition {
         enabled: true,
-        voting_public_key: pubkey,
+        voting_public_key: pubkey.into(),
         graffiti: None,
         suggested_fee_recipient: None,
         gas_limit: None,

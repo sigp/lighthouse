@@ -1,8 +1,8 @@
 use account_utils::validator_definitions::ValidatorDefinitions;
-use bls::PublicKey;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use clap_utils::FLAG_HEADER;
 use std::{collections::HashSet, path::PathBuf};
+use types::ValidatorPubkey;
 
 pub const CMD: &str = "modify";
 pub const ENABLE: &str = "enable";
@@ -82,11 +82,11 @@ pub fn cli_run(matches: &ArgMatches, validator_dir: PathBuf) -> Result<(), Strin
     let pubkeys_to_modify = if sub_matches.get_flag(ALL) {
         defs.as_slice()
             .iter()
-            .map(|def| def.voting_public_key.clone())
+            .map(|def| def.voting_public_key)
             .collect::<HashSet<_>>()
     } else {
-        let public_key: PublicKey = clap_utils::parse_required(sub_matches, PUBKEY_FLAG)?;
-        std::iter::once(public_key).collect::<HashSet<PublicKey>>()
+        let public_key = clap_utils::parse_required(sub_matches, PUBKEY_FLAG)?;
+        std::iter::once(public_key).collect::<HashSet<ValidatorPubkey>>()
     };
 
     // Modify required entries from  validator_definitions.

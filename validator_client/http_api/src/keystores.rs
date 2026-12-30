@@ -1,4 +1,5 @@
 //! Implementation of the standard keystore management API.
+use crate::warn_xmss_left_out;
 use account_utils::validator_definitions::PasswordStorage;
 use bls::PublicKeyBytes;
 use eth2::lighthouse_vc::{
@@ -31,12 +32,14 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
     let initialized_validators_rwlock = validator_store.initialized_validators();
     let initialized_validators = initialized_validators_rwlock.read();
 
-    let keystores = initialized_validators
-        .validator_definitions()
+    let definitions = initialized_validators.validator_definitions();
+    warn_xmss_left_out(definitions.iter().filter(|def| def.enabled));
+
+    let keystores = definitions
         .iter()
         .filter(|def| def.enabled)
-        .map(|def| {
-            let validating_pubkey = def.voting_public_key.compress();
+        .filter_map(|def| {
+            let validating_pubkey = *def.voting_public_key.as_bls()?;
 
             let (derivation_path, readonly) = initialized_validators
                 .signing_method(&validating_pubkey)
@@ -48,11 +51,11 @@ pub fn list<T: SlotClock + 'static, E: EthSpec>(
                     SigningMethod::Web3Signer { .. } => (None, Some(true)),
                 });
 
-            SingleKeystoreResponse {
+            Some(SingleKeystoreResponse {
                 validating_pubkey,
                 derivation_path,
                 readonly,
-            }
+            })
         })
         .collect::<Vec<_>>();
 
