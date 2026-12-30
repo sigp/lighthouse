@@ -94,9 +94,8 @@ impl InvalidPayloadRig {
         block
             .message()
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
-            .message
             .block_hash
     }
 

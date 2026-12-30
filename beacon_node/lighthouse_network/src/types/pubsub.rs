@@ -159,6 +159,8 @@ impl<E: EthSpec> PubsubMessage<E> {
     /// Proposer preferences and execution payload bids take the fork digest of their slot's epoch.
     /// Both can be published before the fork that their slot is in.
     ///
+    /// Execution payload envelopes do too: they can be published after the next fork starts.
+    ///
     /// All other messages take the current fork digest.
     pub fn topics(&self, encoding: GossipEncoding, fork_context: &ForkContext) -> Vec<GossipTopic> {
         let fork_digest = match self {
@@ -177,6 +179,9 @@ impl<E: EthSpec> PubsubMessage<E> {
                     .epoch(E::slots_per_epoch()),
             ),
             PubsubMessage::ExecutionPayloadBid(bid) => fork_context.context_bytes(bid.epoch()),
+            PubsubMessage::ExecutionPayload(envelope) => {
+                fork_context.context_bytes(envelope.epoch())
+            }
             _ => fork_context.current_fork_digest(),
         };
         vec![GossipTopic::new(self.kind(), encoding, fork_digest)]
@@ -403,8 +408,16 @@ impl<E: EthSpec> PubsubMessage<E> {
                         )))
                     }
                     GossipKind::ExecutionPayload => {
+                        let fork_name = *fork_context
+                            .get_fork_from_context_bytes(gossip_topic.fork_digest)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Unknown gossipsub fork digest: {:?}",
+                                    gossip_topic.fork_digest
+                                )
+                            })?;
                         let execution_payload_envelope =
-                            SignedExecutionPayloadEnvelope::from_ssz_bytes(data)
+                            SignedExecutionPayloadEnvelope::from_ssz_bytes_by_fork(data, fork_name)
                                 .map_err(|e| format!("{:?}", e))?;
                         Ok(PubsubMessage::ExecutionPayload(Box::new(
                             execution_payload_envelope,
@@ -695,12 +708,13 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
 mod tests {
     use super::*;
     use crate::types::OutgoingPartialColumnGloas;
+    use bls::Signature;
     use libp2p::gossipsub::partial_messages::Partial;
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
-        BeaconBlock, ChainSpec, Epoch, EthSpec, ForkName, LightClientFinalityUpdateFulu,
-        LightClientHeaderFulu, LightClientOptimisticUpdateFulu, Slot, Spec, SyncAggregate,
-        data::DataColumnSubnetId,
+        BeaconBlock, ChainSpec, Epoch, EthSpec, ExecutionPayloadEnvelopeGloas, ForkName,
+        LightClientFinalityUpdateFulu, LightClientHeaderFulu, LightClientOptimisticUpdateFulu,
+        Slot, Spec, SyncAggregate, data::DataColumnSubnetId,
     };
 
     type E = Spec;
@@ -795,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn proposer_preferences_and_bids_use_slot_epoch_fork_digest() {
+    fn preferences_bids_and_envelopes_use_slot_epoch_fork_digest() {
         let gloas_epoch = Epoch::new(2);
         let mut spec = pre_gloas_spec();
         spec.gloas_fork_epoch = Some(gloas_epoch);
@@ -810,12 +824,19 @@ mod tests {
                 preferences.message.proposal_slot = message_slot;
                 let mut bid = SignedExecutionPayloadBid::<E>::empty();
                 bid.message.slot = message_slot;
+                let mut envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
+                envelope.payload.slot_number = message_slot;
+                let envelope = SignedExecutionPayloadEnvelope::from_envelope(
+                    envelope.into(),
+                    Signature::empty(),
+                );
 
                 let expected_digest =
                     fork_context.context_bytes(message_slot.epoch(E::slots_per_epoch()));
                 for message in [
                     PubsubMessage::<E>::ProposerPreferences(Arc::new(preferences)),
                     PubsubMessage::ExecutionPayloadBid(Box::new(bid)),
+                    PubsubMessage::ExecutionPayload(Box::new(envelope)),
                 ] {
                     assert_eq!(
                         message.topics(GossipEncoding::default(), &fork_context)[0].fork_digest,

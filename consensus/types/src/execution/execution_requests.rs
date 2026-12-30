@@ -14,7 +14,7 @@ use crate::{
     consolidation::ConsolidationRequest,
     core::{EthSpec, Hash256},
     deposit::DepositRequest,
-    fork::{ForkName, ForkVersionDecode},
+    fork::{ForkName, ForkVersionDecode, InconsistentFork},
     pq_registration::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
     state::BeaconStateError,
     withdrawal::WithdrawalRequest,
@@ -33,12 +33,12 @@ pub type BuilderExitRequests<E> =
 
 /// EIP-7685 execution requests.
 ///
-/// The `Electra` variant is used from Electra through Fulu. The `Gloas` and `Heze` variants use
-/// progressive lists (EIP-7688) with decoder limits, except for deposit requests which are
+/// The `Electra` variant is used from Electra through Fulu. The `Gloas`, `Heze` and `Izar` variants
+/// use progressive lists (EIP-7688) with decoder limits, except for deposit requests which are
 /// unbounded. The builder request lists are new in Gloas (EIP-8282). The PQ registration request
 /// lists are new in Heze (EIP-8483).
 #[superstruct(
-    variants(Electra, Gloas, Heze),
+    variants(Electra, Gloas, Heze, Izar),
     variant_attributes(
         derive(
             Default,
@@ -68,7 +68,15 @@ pub type BuilderExitRequests<E> =
         Heze(tree_hash(
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1, 1, 1, 1, 1)
+        )),
+        Izar(tree_hash(
+            struct_behaviour = "progressive_container",
+            active_fields(1, 1, 1, 1, 1, 1, 1)
         ))
+    ),
+    ref_attributes(
+        derive(Debug, PartialEq, TreeHash),
+        tree_hash(enum_behaviour = "transparent")
     ),
     cast_error(
         ty = "BeaconStateError",
@@ -92,32 +100,35 @@ pub type BuilderExitRequests<E> =
 pub struct ExecutionRequests<E: EthSpec> {
     #[superstruct(only(Electra), partial_getter(rename = "deposits_electra"))]
     pub deposits: DepositRequests<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "deposits_gloas"))]
+    #[superstruct(only(Gloas, Heze, Izar), partial_getter(rename = "deposits_gloas"))]
     pub deposits: ProgressiveVariableList<DepositRequest>,
     #[superstruct(only(Electra), partial_getter(rename = "withdrawals_electra"))]
     pub withdrawals: WithdrawalRequests<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "withdrawals_gloas"))]
+    #[superstruct(only(Gloas, Heze, Izar), partial_getter(rename = "withdrawals_gloas"))]
     pub withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
     #[superstruct(only(Electra), partial_getter(rename = "consolidations_electra"))]
     pub consolidations: ConsolidationRequests<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "consolidations_gloas"))]
+    #[superstruct(
+        only(Gloas, Heze, Izar),
+        partial_getter(rename = "consolidations_gloas")
+    )]
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
     // [New in Gloas:EIP8282] The builder request lists are not present on the Electra variant.
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Izar))]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Izar))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
     // [New in Heze:EIP8483]
-    #[superstruct(only(Heze))]
+    #[superstruct(only(Heze, Izar))]
     pub validator_pq_registrations: ProgressiveVariableList<
         ValidatorPqRegistrationRequest,
         E::MaxValidatorPqRegistrationRequestsPerPayload,
     >,
     // [New in Heze:EIP8483]
-    #[superstruct(only(Heze))]
+    #[superstruct(only(Heze, Izar))]
     pub builder_pq_registrations: ProgressiveVariableList<
         BuilderPqRegistrationRequest,
         E::MaxBuilderPqRegistrationRequestsPerPayload,
@@ -129,7 +140,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.heze_enabled() {
+        if context.izar_enabled() {
+            ExecutionRequestsIzar::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(ExecutionRequests::Izar)
+        } else if context.heze_enabled() {
             ExecutionRequestsHeze::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Heze)
@@ -160,9 +175,8 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
                 ExecutionRequestsElectra::from_ssz_bytes(bytes).map(Self::Electra)
             }
             ForkName::Gloas => ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas),
-            ForkName::Heze | ForkName::Izar => {
-                ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze)
-            }
+            ForkName::Heze => ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze),
+            ForkName::Izar => ExecutionRequestsIzar::from_ssz_bytes(bytes).map(Self::Izar),
         }
     }
 }
@@ -198,6 +212,7 @@ impl<E: EthSpec> ExecutionRequests<E> {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
             Self::Heze(r) => r.get_execution_requests_list(),
+            Self::Izar(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -205,9 +220,57 @@ impl<E: EthSpec> ExecutionRequests<E> {
     pub fn requests_hash(&self) -> Hash256 {
         execution_requests_hash(&self.get_execution_requests_list())
     }
+
+    /// The empty requests of the type that `fork` uses.
+    pub fn empty(fork: ForkName) -> Result<Self, InconsistentFork> {
+        if fork.izar_enabled() {
+            Ok(Self::Izar(ExecutionRequestsIzar::default()))
+        } else if fork.heze_enabled() {
+            Ok(Self::Heze(ExecutionRequestsHeze::default()))
+        } else if fork.gloas_enabled() {
+            Ok(Self::Gloas(ExecutionRequestsGloas::default()))
+        } else if fork.electra_enabled() {
+            Ok(Self::Electra(ExecutionRequestsElectra::default()))
+        } else {
+            Err(InconsistentFork {
+                fork_at_slot: fork,
+                object_fork: ForkName::Electra,
+            })
+        }
+    }
 }
 
 impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
+    /// An owned copy of the requests.
+    pub fn cloned(&self) -> ExecutionRequests<E> {
+        match self {
+            Self::Electra(r) => ExecutionRequests::Electra((*r).clone()),
+            Self::Gloas(r) => ExecutionRequests::Gloas((*r).clone()),
+            Self::Heze(r) => ExecutionRequests::Heze((*r).clone()),
+            Self::Izar(r) => ExecutionRequests::Izar((*r).clone()),
+        }
+    }
+
+    /// Returns the name of the first fork that uses this type.
+    pub fn fork_name_unchecked(&self) -> ForkName {
+        match self {
+            Self::Electra(_) => ForkName::Electra,
+            Self::Gloas(_) => ForkName::Gloas,
+            Self::Heze(_) => ForkName::Heze,
+            Self::Izar(_) => ForkName::Izar,
+        }
+    }
+
+    /// True if `fork` uses this type.
+    pub fn matches_fork(&self, fork: ForkName) -> bool {
+        match self {
+            Self::Electra(_) => fork.electra_enabled() && !fork.gloas_enabled(),
+            Self::Gloas(_) => fork.gloas_enabled() && !fork.heze_enabled(),
+            Self::Heze(_) => fork.heze_enabled() && !fork.izar_enabled(),
+            Self::Izar(_) => fork.izar_enabled(),
+        }
+    }
+
     /// Returns the encoding according to EIP-7685 to send to the execution layer over the engine
     /// api.
     pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
@@ -215,6 +278,7 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
             Self::Heze(r) => r.get_execution_requests_list(),
+            Self::Izar(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -327,6 +391,49 @@ impl<E: EthSpec> ExecutionRequestsHeze<E> {
     }
 }
 
+impl<E: EthSpec> ExecutionRequestsIzar<E> {
+    /// EIP-7685 requests list to send to the EL over the engine API.
+    pub fn get_execution_requests_list(&self) -> Vec<Bytes> {
+        build_execution_requests_list(vec![
+            (
+                RequestType::Deposit,
+                self.deposits.is_empty(),
+                self.deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Withdrawal,
+                self.withdrawals.is_empty(),
+                self.withdrawals.as_ssz_bytes(),
+            ),
+            (
+                RequestType::Consolidation,
+                self.consolidations.is_empty(),
+                self.consolidations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderDeposit,
+                self.builder_deposits.is_empty(),
+                self.builder_deposits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderExit,
+                self.builder_exits.is_empty(),
+                self.builder_exits.as_ssz_bytes(),
+            ),
+            (
+                RequestType::ValidatorPqRegistration,
+                self.validator_pq_registrations.is_empty(),
+                self.validator_pq_registrations.as_ssz_bytes(),
+            ),
+            (
+                RequestType::BuilderPqRegistration,
+                self.builder_pq_registrations.is_empty(),
+                self.builder_pq_registrations.as_ssz_bytes(),
+            ),
+        ])
+    }
+}
+
 impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloas<E> {
     type Error = ssz_types::Error;
 
@@ -340,6 +447,37 @@ impl<E: EthSpec> TryFrom<&ExecutionRequestsElectra<E>> for ExecutionRequestsGloa
             builder_deposits: ProgressiveVariableList::default(),
             builder_exits: ProgressiveVariableList::default(),
         })
+    }
+}
+
+impl<E: EthSpec> From<ExecutionRequestsGloas<E>> for ExecutionRequestsHeze<E> {
+    /// Re-type the Gloas requests as the Heze variant.
+    /// The Heze-only PQ registration request lists start empty.
+    fn from(requests: ExecutionRequestsGloas<E>) -> Self {
+        Self {
+            deposits: requests.deposits,
+            withdrawals: requests.withdrawals,
+            consolidations: requests.consolidations,
+            builder_deposits: requests.builder_deposits,
+            builder_exits: requests.builder_exits,
+            validator_pq_registrations: ProgressiveVariableList::default(),
+            builder_pq_registrations: ProgressiveVariableList::default(),
+        }
+    }
+}
+
+impl<E: EthSpec> From<ExecutionRequestsHeze<E>> for ExecutionRequestsIzar<E> {
+    /// Re-type the Heze requests as the Izar variant.
+    fn from(requests: ExecutionRequestsHeze<E>) -> Self {
+        Self {
+            deposits: requests.deposits,
+            withdrawals: requests.withdrawals,
+            consolidations: requests.consolidations,
+            builder_deposits: requests.builder_deposits,
+            builder_exits: requests.builder_exits,
+            validator_pq_registrations: requests.validator_pq_registrations,
+            builder_pq_registrations: requests.builder_pq_registrations,
+        }
     }
 }
 
@@ -403,4 +541,17 @@ mod heze_tests {
     use crate::Spec;
 
     ssz_and_tree_hash_tests!(ExecutionRequestsHeze<Spec>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MainnetEthSpec;
+
+    type E = MainnetEthSpec;
+
+    #[test]
+    fn empty_before_electra_fails() {
+        assert!(ExecutionRequests::<E>::empty(ForkName::Deneb).is_err());
+    }
 }

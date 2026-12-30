@@ -290,7 +290,11 @@ async fn gloas_block_production_filters_exits_with_parent_partial_withdrawals() 
         .make_block_with_envelope(parent_state, child_slot)
         .await;
     let body = block_contents.0.message().body();
-    assert_eq!(body.parent_execution_requests().unwrap(), &requests);
+    let parent_requests = body.parent_execution_requests().unwrap();
+    assert_eq!(
+        parent_requests.withdrawals_gloas().unwrap(),
+        &requests.withdrawals
+    );
     let included_exits: Vec<_> = body
         .voluntary_exits()
         .iter()
