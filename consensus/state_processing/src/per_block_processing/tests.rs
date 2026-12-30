@@ -1808,6 +1808,48 @@ async fn post_fork_full_parent_requests_commit_to_the_heze_root() {
     );
 }
 
+/// Izar removes the PQ registrations, so a request in the last Heze payload has no effect.
+#[tokio::test]
+async fn first_izar_block_ignores_pq_registration_requests_of_a_full_heze_parent() {
+    let (mut state, spec) = get_heze_state().await;
+    let mut spec = spec.as_ref().clone();
+    spec.izar_fork_epoch = Some(Epoch::new(1));
+    let mut requests = ExecutionRequestsHeze::from(gloas_requests_with_builder_exit());
+    requests
+        .validator_pq_registrations
+        .push(validator_pq_registration_request(
+            &state,
+            0,
+            Address::repeat_byte(0x42),
+            pq_data(1, 1),
+            0,
+        ))
+        .unwrap();
+    set_parent_bid(&mut state, requests.tree_hash_root());
+    crate::upgrade::upgrade_to_izar(&mut state, &spec).unwrap();
+
+    let mut block = BeaconBlockIzar::<Spec, FullPayload<Spec>>::empty(&spec);
+    block
+        .body
+        .signed_execution_payload_bid
+        .message
+        .parent_block_hash = parent_block_hash();
+    block.body.parent_execution_requests = requests.into();
+
+    let pending_deposits = state.pending_deposits().unwrap().len();
+    crate::per_block_processing::process_parent_execution_payload(
+        &mut state,
+        BeaconBlockRef::Izar(&block),
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(*state.latest_block_hash().unwrap(), parent_block_hash());
+    assert_eq!(
+        state.pending_deposits().unwrap().len(),
+        pending_deposits + 1
+    );
+}
+
 #[tokio::test]
 async fn apply_parent_execution_payload_rejects_requests_of_another_fork() {
     let (mut state, spec) = get_heze_state().await;
