@@ -272,7 +272,12 @@ impl<E: EthSpec> GossipTester<E> {
         tester.set_finalized_checkpoint(finalized_checkpoint);
         if matches!(
             case.meta.topic,
-            Topic::ExecutionPayloadBid | Topic::ProposerPreferences | Topic::ExecutionPayload
+            Topic::ExecutionPayloadBid
+                | Topic::ProposerPreferences
+                | Topic::ExecutionPayload
+                | Topic::BeaconBlock
+                | Topic::DataColumnSidecar
+                | Topic::PartialDataColumnSidecar
         ) {
             tester.block_on_dangerous(tester.harness.chain.recompute_head_at_current_slot())?;
             // Bid fixtures override finalization after producing their block and state files, so
@@ -592,6 +597,7 @@ impl<E: EthSpec> GossipTester<E> {
         message_id: MessageId,
         peer_id: PeerId,
     ) -> Result<(), Error> {
+        self.set_message_time(message_meta)?;
         let ssz_path = path.join(format!("{}.ssz_snappy", message_meta.message));
         let slashing: AttesterSlashing<E> = if fork_name.gloas_enabled() {
             ssz_decode_file(&ssz_path).map(AttesterSlashing::Gloas)?
@@ -1205,8 +1211,10 @@ impl<E: EthSpec> GossipTester<E> {
         }
 
         let execution_payload = envelope.payload();
-        // Only replayed envelope messages populate the observed payload cache, which lets
-        // `ignore_parent_block_hash_unknown` import a parent payload whose hash is not yet known.
+        self.harness
+            .chain
+            .observed_execution_payloads
+            .insert_for_testing(execution_payload.block_hash, execution_payload.gas_limit);
         self.harness
             .chain
             .store

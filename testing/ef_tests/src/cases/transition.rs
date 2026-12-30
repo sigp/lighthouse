@@ -17,13 +17,8 @@ pub struct Metadata {
     pub blocks_count: usize,
 }
 
-// The v1.7.3 vector skips a BLS deposit queued before Heze. consensus-specs#6107 applies it,
-// and v1.7.4 has the new vector.
-const IGNORED_CASES: &[&str] = &["transition_bls_deposit_queued_before_fork_is_skipped"];
-
 #[derive(Debug)]
 pub struct TransitionTest<E: EthSpec> {
-    pub case_name: String,
     pub metadata: Metadata,
     pub pre: BeaconState<E>,
     pub blocks: Vec<SignedBeaconBlock<E>>,
@@ -125,13 +120,7 @@ impl<E: EthSpec> LoadCase for TransitionTest<E> {
             .then(|| ssz_decode_state(&post_path, &spec))
             .transpose()?;
 
-        let case_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-
         Ok(Self {
-            case_name,
             metadata,
             pre,
             blocks,
@@ -149,10 +138,6 @@ impl<E: EthSpec> Case for TransitionTest<E> {
     }
 
     fn result(&self, _case_index: usize, _fork_name: ForkName) -> Result<(), Error> {
-        if IGNORED_CASES.contains(&self.case_name.as_str()) {
-            return Err(Error::SkippedKnownFailure);
-        }
-
         let mut state = self.pre.clone();
         let mut expected = self.post.clone();
         let spec = &self.spec;
