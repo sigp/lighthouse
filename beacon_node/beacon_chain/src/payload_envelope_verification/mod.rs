@@ -31,7 +31,7 @@ use tracing::{instrument, warn};
 use types::{
     BeaconState, BeaconStateError, BuilderIndex, DataColumnSidecarList, EthSpec,
     ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelopeRef, Hash256,
-    SignedExecutionPayloadEnvelope, Slot,
+    InconsistentFork, SignedExecutionPayloadEnvelope, Slot,
 };
 
 pub mod execution_pending_envelope;
@@ -229,6 +229,8 @@ pub enum EnvelopeError {
     SlotMismatch { block: Slot, envelope: Slot },
     /// The envelope's block is from before Gloas, so it has no envelope.
     ForkMismatch,
+    /// The envelope's variant differs from the fork of its slot.
+    InconsistentFork(InconsistentFork),
     /// The validator index is unknown
     UnknownValidator { proposer_index: u64 },
     /// The block hash doesn't match the committed bid
@@ -320,6 +322,7 @@ impl EnvelopeError {
             | EnvelopeError::BuilderIndexMismatch { .. }
             | EnvelopeError::SlotMismatch { .. }
             | EnvelopeError::ForkMismatch
+            | EnvelopeError::InconsistentFork(_)
             | EnvelopeError::BlockHashMismatch { .. }
             | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
             | EnvelopeError::PrevRandaoMismatch { .. }

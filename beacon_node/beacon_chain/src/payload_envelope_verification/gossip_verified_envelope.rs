@@ -10,8 +10,8 @@ use tracing::debug;
 use tree_hash::TreeHash;
 use types::{
     BeaconState, ChainSpec, EthSpec, ExecPayload, ExecutionBlockHash, ExecutionPayloadBid,
-    ExecutionPayloadEnvelopeRef, Hash256, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot,
-    consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelopeRef, Hash256, InconsistentFork, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, Slot, consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
 
 use crate::payload_envelope_verification::observed_payload_envelopes::ObservedPayloadEnvelopes;
@@ -71,6 +71,13 @@ pub(crate) fn verify_envelope_consistency<E: EthSpec>(
             block: block.slot(),
             envelope: envelope.slot(),
         });
+    }
+
+    if envelope.fork_name_unchecked() != block.fork_name_unchecked() {
+        return Err(EnvelopeError::InconsistentFork(InconsistentFork {
+            fork_at_slot: block.fork_name_unchecked(),
+            object_fork: envelope.fork_name_unchecked(),
+        }));
     }
 
     if envelope.parent_beacon_block_root() != block.parent_root() {
@@ -292,6 +299,10 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
     signed_envelope: &SignedExecutionPayloadEnvelope<T::EthSpec>,
     ctx: &GossipVerificationContext<'_, T>,
 ) -> Result<(), EnvelopeError> {
+    signed_envelope
+        .message()
+        .fork_name(ctx.spec)
+        .map_err(EnvelopeError::InconsistentFork)?;
     let block_root = signed_envelope.beacon_block_root();
     let rejected = |reason| EnvelopeError::UnknownBlockEnvelopeRejected { block_root, reason };
     let slot = signed_envelope.slot();
@@ -672,8 +683,8 @@ mod tests {
         BuilderExitRequest, ConsolidationRequest, Eth1Data, EthSpec, ExecutionBlockHash,
         ExecutionPayloadBid, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
         ExecutionPayloadEnvelopeRef, ExecutionPayloadGloas, ExecutionRequestsGloas,
-        ExecutionRequestsHeze, Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBid,
-        Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
+        ExecutionRequestsHeze, ForkName, Graffiti, Hash256, InconsistentFork, SignedBeaconBlock,
+        SignedExecutionPayloadBid, Slot, Spec, SyncAggregate, Withdrawal, WithdrawalRequest,
     };
 
     use super::verify_envelope_consistency;
@@ -819,7 +830,45 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(EnvelopeError::ExecutionRequestsRootMismatch { .. })
+            Err(EnvelopeError::InconsistentFork(InconsistentFork {
+                fork_at_slot: ForkName::Gloas,
+                object_fork: ForkName::Heze,
+            }))
+        ));
+    }
+
+    #[test]
+    fn test_envelope_of_another_fork_with_matching_requests_root() {
+        let slot = Slot::new(10);
+        let builder_index = 1;
+        let block_hash = ExecutionBlockHash::repeat_byte(0xce);
+
+        let gloas_envelope = make_envelope(slot, builder_index, block_hash);
+        let envelope = ExecutionPayloadEnvelopeHeze {
+            payload: gloas_envelope.payload,
+            execution_requests: ExecutionRequestsHeze::default(),
+            builder_index,
+            beacon_block_root: Hash256::ZERO,
+            parent_beacon_block_root: Hash256::ZERO,
+        };
+        let block = make_block(slot);
+        let bid = ExecutionPayloadBid {
+            execution_requests_root: envelope.execution_requests.tree_hash_root(),
+            ..make_bid(builder_index, block_hash)
+        };
+
+        let result = verify_envelope_consistency::<E>(
+            ExecutionPayloadEnvelopeRef::Heze(&envelope),
+            &block,
+            &bid,
+            Slot::new(0),
+        );
+        assert!(matches!(
+            result,
+            Err(EnvelopeError::InconsistentFork(InconsistentFork {
+                fork_at_slot: ForkName::Gloas,
+                object_fork: ForkName::Heze,
+            }))
         ));
     }
 

@@ -3992,6 +3992,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     | EnvelopeError::BuilderIndexMismatch { .. }
                     | EnvelopeError::SlotMismatch { .. }
                     | EnvelopeError::ForkMismatch
+                    | EnvelopeError::InconsistentFork(_)
                     | EnvelopeError::BlockHashMismatch { .. }
                     | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
                     | EnvelopeError::PrevRandaoMismatch { .. }

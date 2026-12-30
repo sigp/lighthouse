@@ -2,7 +2,9 @@ use crate::execution::{
     ExecutionPayloadGloas, ExecutionRequests, ExecutionRequestsGloas, ExecutionRequestsHeze,
     ExecutionRequestsIzar, ExecutionRequestsRef,
 };
-use crate::{EthSpec, ForkName, ForkVersionDecode, Hash256, InconsistentFork, SignedRoot, Slot};
+use crate::{
+    ChainSpec, EthSpec, ForkName, ForkVersionDecode, Hash256, InconsistentFork, SignedRoot, Slot,
+};
 use context_deserialize::{ContextDeserialize, context_deserialize};
 use educe::Educe;
 use fixed_bytes::FixedBytesExtended;
@@ -140,6 +142,22 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
             Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
+        }
+    }
+
+    /// Returns the name of the fork pertaining to `self`.
+    ///
+    /// Returns an `Err` if the variant of `self` differs from the fork of `self.slot()`.
+    pub fn fork_name(&self, spec: &ChainSpec) -> Result<ForkName, InconsistentFork> {
+        let fork_at_slot = spec.fork_name_at_slot::<E>(self.slot());
+        let object_fork = self.fork_name_unchecked();
+        if fork_at_slot == object_fork {
+            Ok(object_fork)
+        } else {
+            Err(InconsistentFork {
+                fork_at_slot,
+                object_fork,
+            })
         }
     }
 
