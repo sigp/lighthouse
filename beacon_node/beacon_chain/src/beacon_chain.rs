@@ -5587,7 +5587,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     .snapshot
                     .execution_envelope
                     .as_ref()
-                    .map(|summary| summary.execution_requests.clone())
+                    .map(|summary| summary.execution_requests().cloned())
             } else {
                 None
             };
@@ -5596,13 +5596,13 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 None => self
                     .store
                     .get_payload_envelope_summary(&parent_block_root)?
-                    .map(|summary| summary.execution_requests)
+                    .map(|summary| summary.execution_requests().cloned())
                     .ok_or(Error::MissingExecutionPayloadEnvelope(parent_block_root))?,
             };
 
             apply_parent_execution_payload(
                 &mut advanced_state,
-                ExecutionRequestsRef::Gloas(&execution_requests),
+                execution_requests.to_ref(),
                 &self.spec,
             )
             .map_err(Error::PrepareProposerFailed)?;

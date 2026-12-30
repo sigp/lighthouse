@@ -27,7 +27,8 @@ use crate::{
         BlindedPayloadDeneb, BlindedPayloadElectra, BlindedPayloadFulu, Eth1Data, ExecutionPayload,
         ExecutionPayloadBellatrix, ExecutionPayloadBid, ExecutionPayloadCapella,
         ExecutionPayloadDeneb, ExecutionPayloadElectra, ExecutionPayloadFulu,
-        ExecutionPayloadGloas, ExecutionRequestsElectra, ExecutionRequestsGloas, FullPayload,
+        ExecutionPayloadGloas, ExecutionRequestsElectra, ExecutionRequestsGloas,
+        ExecutionRequestsHeze, ExecutionRequestsIzar, ExecutionRequestsRef, FullPayload,
         FullPayloadBellatrix, FullPayloadCapella, FullPayloadDeneb, FullPayloadElectra,
         FullPayloadFulu, SignedBlsToExecutionChange,
     },
@@ -252,8 +253,8 @@ pub struct BeaconBlockBody<E: EthSpec, Payload: AbstractExecPayload<E> = FullPay
     #[superstruct(only(Gloas, Heze, Izar))]
     pub payload_attestations:
         ProgressiveVariableList<PayloadAttestation<E>, E::MaxPayloadAttestations>,
-    #[superstruct(only(Gloas, Heze, Izar))]
-    pub parent_execution_requests: ExecutionRequestsGloas<E>,
+    #[superstruct(flatten(Gloas, Heze, Izar))]
+    pub parent_execution_requests: ExecutionRequests<E>,
     #[superstruct(only(Base, Altair, Gloas, Heze, Izar))]
     #[metastruct(exclude_from(fields))]
     #[ssz(skip_serializing, skip_deserializing)]
@@ -307,6 +308,23 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBodyRef<'a, E, 
             Self::Gloas(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Heze(_) => Err(BeaconStateError::IncorrectStateVariant),
             Self::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
+        }
+    }
+
+    pub fn parent_execution_requests(
+        &self,
+    ) -> Result<ExecutionRequestsRef<'a, E>, BeaconStateError> {
+        match self {
+            Self::Base(_)
+            | Self::Altair(_)
+            | Self::Bellatrix(_)
+            | Self::Capella(_)
+            | Self::Deneb(_)
+            | Self::Electra(_)
+            | Self::Fulu(_) => Err(BeaconStateError::IncorrectStateVariant),
+            Self::Gloas(body) => Ok(ExecutionRequestsRef::Gloas(&body.parent_execution_requests)),
+            Self::Heze(body) => Ok(ExecutionRequestsRef::Heze(&body.parent_execution_requests)),
+            Self::Izar(body) => Ok(ExecutionRequestsRef::Izar(&body.parent_execution_requests)),
         }
     }
 

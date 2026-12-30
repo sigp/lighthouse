@@ -142,7 +142,7 @@ impl<E: EthSpec> RangeSyncBlock<E> {
     /// In the `None` case, we cannot guarantee that the payload is empty until we
     /// process the block that builds on top of this block.
     ///
-    /// Expects `block.canonical_root() == envelope.beacon_block_root` as they are coupled.
+    /// Expects `block.canonical_root() == envelope.beacon_block_root()` as they are coupled.
     /// Caller must ensure that `block_root == block.canonical_root()`.
     pub fn new_gloas(
         block_root: Hash256,

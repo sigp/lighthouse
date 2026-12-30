@@ -14,9 +14,10 @@ use store::{HotColdDB, StoreConfig, StoreOp};
 use types::{
     Address, BeaconState, BuilderExitRequest, BuilderPendingWithdrawal, ChainSpec, Checkpoint,
     Domain, Epoch, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
-    ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, Hash256, ProposerPreferences,
-    SignedBeaconBlock, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SignedRoot, Slot, Spec, consts::gloas::PAYLOAD_BUILDER_VERSION,
+    ExecutionPayloadGloas, ExecutionPayloadHeader, ExecutionPayloadHeaderFulu, ExecutionRequests,
+    Hash256, ProposerPreferences, SignedBeaconBlock, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedRoot, Slot, Spec,
+    consts::gloas::PAYLOAD_BUILDER_VERSION,
 };
 
 use proto_array::{Block as ProtoBlock, ExecutionStatus};
@@ -329,19 +330,26 @@ impl TestContext {
         block_root: Hash256,
         builder_exit: BuilderExitRequest,
     ) {
-        let mut envelope = ExecutionPayloadEnvelope::<E>::empty();
-        envelope
-            .execution_requests
-            .builder_exits
+        let fork_name = self.spec.fork_name_at_slot::<E>(Slot::new(0));
+        let mut execution_requests = ExecutionRequests::<E>::empty(fork_name).unwrap();
+        execution_requests
+            .builder_exits_mut()
+            .unwrap()
             .push(builder_exit)
             .unwrap();
+        let envelope = ExecutionPayloadEnvelope::new(
+            fork_name,
+            ExecutionPayloadGloas::default(),
+            execution_requests,
+            0,
+            Hash256::ZERO,
+            Hash256::ZERO,
+        )
+        .expect("the requests match the fork");
         self.store
             .put_payload_envelope(
                 &block_root,
-                &SignedExecutionPayloadEnvelope {
-                    message: envelope,
-                    signature: Signature::empty(),
-                },
+                &SignedExecutionPayloadEnvelope::from_envelope(envelope, Signature::empty()),
             )
             .expect("should store payload envelope");
     }

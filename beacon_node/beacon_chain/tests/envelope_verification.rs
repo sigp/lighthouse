@@ -9,8 +9,8 @@ use eth2::types::EventKind;
 use proto_array::ExecutionStatus;
 use std::sync::Arc;
 use types::{
-    Address, BlockImportSource, Epoch, ExecPayload, ForkName, Hash256, Slot, Spec,
-    WithdrawalRequest,
+    Address, BlockImportSource, Epoch, ExecPayload, ExecutionPayloadEnvelopeRefMut, ForkName,
+    Hash256, Slot, Spec, WithdrawalRequest,
 };
 
 type E = Spec;
@@ -223,11 +223,13 @@ async fn gossip_rejects_execution_requests_root_mismatch() {
         .expect("block should be processed");
 
     let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
-    let block_hash = signed_envelope.message.payload.block_hash;
-    signed_envelope
-        .message
-        .execution_requests
-        .withdrawals
+    let block_hash = signed_envelope.block_hash();
+    let withdrawals = match signed_envelope.message_mut() {
+        ExecutionPayloadEnvelopeRefMut::Gloas(m) => &mut m.execution_requests.withdrawals,
+        ExecutionPayloadEnvelopeRefMut::Heze(m) => &mut m.execution_requests.withdrawals,
+        ExecutionPayloadEnvelopeRefMut::Izar(m) => &mut m.execution_requests.withdrawals,
+    };
+    withdrawals
         .push(WithdrawalRequest {
             source_address: Address::repeat_byte(0),
             validator_pubkey: PublicKeyBytes::empty(),
@@ -282,7 +284,7 @@ async fn gossip_checks_envelope_for_unknown_block() {
     ));
 
     let mut bad_signature = signed_envelope.clone();
-    bad_signature.signature = Signature::empty();
+    *bad_signature.signature_mut() = Signature::empty();
     assert!(matches!(
         verify(bad_signature).await,
         Err(EnvelopeError::UnknownBlockEnvelopeRejected {
@@ -326,8 +328,8 @@ async fn rpc_and_http_reject_payload_block_hash_mismatch() {
             .expect("block should be processed");
 
         let mut signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
-        let block_hash = signed_envelope.message.payload.block_hash;
-        signed_envelope.message.payload.extra_data = vec![0xff].try_into().unwrap();
+        let block_hash = signed_envelope.message().payload().block_hash;
+        signed_envelope.message_mut().payload_mut().extra_data = vec![0xff].try_into().unwrap();
 
         let result = harness
             .chain
@@ -375,8 +377,8 @@ async fn gossip_verified_envelope_records_payload_gas_limit() {
         .expect("block should be processed");
 
     let signed_envelope = opt_envelope.expect("Gloas block should produce an envelope");
-    let block_hash = signed_envelope.message.payload.block_hash;
-    let gas_limit = signed_envelope.message.payload.gas_limit;
+    let block_hash = signed_envelope.block_hash();
+    let gas_limit = signed_envelope.payload().gas_limit;
     assert_eq!(
         harness
             .chain
@@ -483,7 +485,7 @@ async fn gossip_ignores_subsequent_envelope_with_modified_slot() {
         .expect("first envelope should pass gossip verification");
 
     let mut replayed_envelope = (*envelope).clone();
-    replayed_envelope.message.payload.slot_number += 1;
+    replayed_envelope.message_mut().payload_mut().slot_number += 1;
 
     let second_result = harness
         .chain
