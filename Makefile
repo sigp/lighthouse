@@ -392,7 +392,8 @@ install-audit:
 audit-CI:
 	# RUSTSEC-2026-0387: crypto-bigint 0.5 is used by alloy-signer via k256 0.13
 	# Remove the ignore when alloy-signer updates to k256 0.14
-	cargo audit --ignore RUSTSEC-2026-0387
+	# RUSTSEC-2026-0733: eventsource-stream is used by eth2 via reqwest-eventsource. No fixed version yet
+	cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0733
 
 # Runs cargo deny (check for banned crates, duplicate versions, and source restrictions)
 deny: install-deny deny-CI
