@@ -1,0 +1,13 @@
+name = "leaf_counter_proofs"
+defaultTargets = ["LeafCounterProofs"]
+
+# Aeneas gives the Lean meaning of the translated Rust. `Generated.lean` must come from the
+# Charon and Aeneas commits that match this rev. `extract.sh` reads the rev from here.
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas"
+rev = "453b09f98f2b593c0544a8ad654b77e2a3bc621a"
+subDir = "backends/lean"
+
+[[lean_lib]]
+name = "LeafCounterProofs"

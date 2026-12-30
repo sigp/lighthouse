@@ -17,7 +17,10 @@ use std::time::Duration;
 use tracing::instrument;
 use types::{AttestationData, BeaconBlockHeader, Epoch, Hash256, SignedRoot, Slot};
 use xmss::{XMSS_PUBLIC_KEY_BYTES_LEN, XmssPublicKey};
-use xmss_leaf_counter::{KeyLeaves, LeafIndex, raise_counter, reserve_leaf};
+use xmss_leaf_counter::{
+    FloorTooLow, KeyLeaves, KeyState, LeafIndex, ReserveError, disable_key, raise_counter,
+    register_key, reserve_leaf,
+};
 
 type Pool = r2d2::Pool<SqliteConnectionManager>;
 
@@ -270,17 +273,26 @@ impl SlashingDatabase {
         txn: &Transaction,
         key: &XmssPublicKey,
     ) -> Result<u64, NotSafe> {
-        self.get_xmss_leaf_counter_with_status(txn, key)?
-            .map(|(counter, _)| counter)
-            .ok_or(NotSafe::UnregisteredXmssKey(*key))
+        self.get_registered_xmss_key_state(txn, key)
+            .map(|state| state.counter)
     }
 
-    /// The counter of `key` and whether `key` is enabled, or `None` if it isn't registered.
-    fn get_xmss_leaf_counter_with_status(
+    /// The state of a registered `key`.
+    fn get_registered_xmss_key_state(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
-    ) -> Result<Option<(u64, bool)>, NotSafe> {
+    ) -> Result<KeyState, NotSafe> {
+        self.get_xmss_key_state(txn, key)?
+            .ok_or(NotSafe::UnregisteredXmssKey(*key))
+    }
+
+    /// The state of `key`, or `None` if it isn't registered.
+    fn get_xmss_key_state(
+        &self,
+        txn: &Transaction,
+        key: &XmssPublicKey,
+    ) -> Result<Option<KeyState>, NotSafe> {
         txn.query_row(
             "SELECT counter, enabled FROM xmss_leaf_counters WHERE public_key = ?1",
             params![key.as_bytes().as_slice()],
@@ -289,7 +301,7 @@ impl SlashingDatabase {
         .optional()?
         .map(|(counter, enabled)| {
             let counter = u64::try_from(counter).map_err(|_| NotSafe::ConsistencyError)?;
-            Ok((counter, enabled))
+            Ok(KeyState { counter, enabled })
         })
         .transpose()
     }
@@ -309,57 +321,43 @@ impl SlashingDatabase {
         // The slashing protection checks need the key in `validators`. Its `enabled` there stays
         // true: disabling an XMSS key only changes `xmss_leaf_counters`.
         self.register_validators_in_txn(std::iter::once(key), txn)?;
-        let Some((counter, enabled)) = self.get_xmss_leaf_counter_with_status(txn, key)? else {
-            let sql_floor = i64::try_from(floor).map_err(|_| NotSafe::ConsistencyError)?;
-            txn.execute(
-                "INSERT INTO xmss_leaf_counters (public_key, counter, enabled) VALUES (?1, ?2, TRUE)",
-                params![key.as_bytes().as_slice(), sql_floor],
-            )?;
-            return Ok(floor);
-        };
-        // At `floor == counter` this could be the export from when the key was disabled, and the
-        // key may have signed elsewhere since.
-        if !enabled && floor <= counter {
-            return Err(NotSafe::XmssFloorTooLow {
+        let existing = self.get_xmss_key_state(txn, key)?;
+        let state = register_key(existing, floor).map_err(|FloorTooLow { counter }| {
+            NotSafe::XmssFloorTooLow {
                 key: *key,
                 floor,
                 counter,
-            });
+            }
+        })?;
+        if existing.is_none() {
+            let sql_counter =
+                i64::try_from(state.counter).map_err(|_| NotSafe::ConsistencyError)?;
+            txn.execute(
+                "INSERT INTO xmss_leaf_counters (public_key, counter, enabled) VALUES (?1, ?2, ?3)",
+                params![key.as_bytes().as_slice(), sql_counter, state.enabled],
+            )?;
+        } else {
+            self.write_xmss_key_state(txn, key, state)?;
         }
-        let counter = raise_counter(counter, floor);
-        self.update_xmss_leaf_counter(txn, key, counter)?;
-        self.update_xmss_key_status(txn, key, true)?;
-        Ok(counter)
+        Ok(state.counter)
     }
 
-    /// Writes the counter of a registered `key`. Errors if that would lower it.
-    fn update_xmss_leaf_counter(
+    /// Writes the state of a registered `key`. Errors if that would lower it.
+    fn write_xmss_key_state(
         &self,
         txn: &Transaction,
         key: &XmssPublicKey,
-        counter: u64,
+        state: KeyState,
     ) -> Result<(), NotSafe> {
-        let counter = i64::try_from(counter).map_err(|_| NotSafe::ConsistencyError)?;
+        let counter = i64::try_from(state.counter).map_err(|_| NotSafe::ConsistencyError)?;
         let updated = txn.execute(
-            "UPDATE xmss_leaf_counters SET counter = ?2 WHERE public_key = ?1 AND counter <= ?2",
-            params![key.as_bytes().as_slice(), counter],
+            "UPDATE xmss_leaf_counters SET counter = ?2, enabled = ?3 \
+             WHERE public_key = ?1 AND counter <= ?2",
+            params![key.as_bytes().as_slice(), counter, state.enabled],
         )?;
         if updated != 1 {
             return Err(NotSafe::ConsistencyError);
         }
-        Ok(())
-    }
-
-    fn update_xmss_key_status(
-        &self,
-        txn: &Transaction,
-        key: &XmssPublicKey,
-        enabled: bool,
-    ) -> Result<(), NotSafe> {
-        txn.execute(
-            "UPDATE xmss_leaf_counters SET enabled = ?2 WHERE public_key = ?1",
-            params![key.as_bytes().as_slice(), enabled],
-        )?;
         Ok(())
     }
 
@@ -377,16 +375,9 @@ impl SlashingDatabase {
         txn: &Transaction,
         key: &XmssPublicKey,
     ) -> Result<u64, NotSafe> {
-        let (counter, enabled) = self
-            .get_xmss_leaf_counter_with_status(txn, key)?
-            .ok_or(NotSafe::UnregisteredXmssKey(*key))?;
-        if !enabled {
-            return Ok(counter);
-        }
-        let counter = counter.saturating_add(1);
-        self.update_xmss_leaf_counter(txn, key, counter)?;
-        self.update_xmss_key_status(txn, key, false)?;
-        Ok(counter)
+        let state = disable_key(self.get_registered_xmss_key_state(txn, key)?);
+        self.write_xmss_key_state(txn, key, state)?;
+        Ok(state.counter)
     }
 
     /// As for `disable_xmss_key_in_txn`, in its own transaction.
@@ -409,14 +400,19 @@ impl SlashingDatabase {
         key: &XmssPublicKey,
         leaves: KeyLeaves,
     ) -> Result<LeafIndex, NotSafe> {
-        let (counter, enabled) = self
-            .get_xmss_leaf_counter_with_status(txn, key)?
-            .ok_or(NotSafe::UnregisteredXmssKey(*key))?;
-        if !enabled {
-            return Err(NotSafe::DisabledXmssKey(*key));
-        }
-        let reservation = reserve_leaf(counter, leaves).ok_or(NotSafe::XmssKeyOutOfLeaves(*key))?;
-        self.update_xmss_leaf_counter(txn, key, reservation.counter())?;
+        let state = self.get_registered_xmss_key_state(txn, key)?;
+        let reservation = reserve_leaf(state, leaves).map_err(|e| match e {
+            ReserveError::Disabled => NotSafe::DisabledXmssKey(*key),
+            ReserveError::OutOfLeaves => NotSafe::XmssKeyOutOfLeaves(*key),
+        })?;
+        self.write_xmss_key_state(
+            txn,
+            key,
+            KeyState {
+                counter: reservation.counter(),
+                enabled: state.enabled,
+            },
+        )?;
         Ok(reservation.leaf())
     }
 
@@ -430,8 +426,8 @@ impl SlashingDatabase {
         self.with_transaction(|txn| self.reserve_xmss_leaf_in_txn(txn, key, leaves))
     }
 
-    /// Moves the counter of a registered `key` up to `floor` on restore or import, and returns
-    /// it. `floor` must be past any used leaves. A disabled key stays disabled, but a backup from
+    /// Moves the counter of a registered `key` up to `floor` on restore, and returns it. `floor`
+    /// must be past any used leaves. A disabled key stays disabled, but a backup from
     /// before the key was disabled restores it as enabled.
     pub fn raise_xmss_leaf_counter_in_txn(
         &self,
@@ -439,9 +435,9 @@ impl SlashingDatabase {
         key: &XmssPublicKey,
         floor: u64,
     ) -> Result<u64, NotSafe> {
-        let counter = raise_counter(self.get_xmss_leaf_counter_in_txn(txn, key)?, floor);
-        self.update_xmss_leaf_counter(txn, key, counter)?;
-        Ok(counter)
+        let state = raise_counter(self.get_registered_xmss_key_state(txn, key)?, floor);
+        self.write_xmss_key_state(txn, key, state)?;
+        Ok(state.counter)
     }
 
     /// As for `raise_xmss_leaf_counter_in_txn`, in its own transaction.
@@ -1674,7 +1670,14 @@ mod tests {
         db.register_xmss_key(&key, 5).unwrap();
 
         assert_eq!(
-            db.with_transaction(|txn| db.update_xmss_leaf_counter(txn, &key, 4)),
+            db.with_transaction(|txn| db.write_xmss_key_state(
+                txn,
+                &key,
+                KeyState {
+                    counter: 4,
+                    enabled: true
+                }
+            )),
             Err(NotSafe::ConsistencyError)
         );
         assert_eq!(db.disable_xmss_key(&key), Ok(6));
