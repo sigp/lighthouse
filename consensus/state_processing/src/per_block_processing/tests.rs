@@ -14,6 +14,7 @@ use crate::{
 use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use bls::{AggregateSignature, Keypair, PublicKeyBytes, Signature, SignatureBytes};
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use ssz::Encode;
 use ssz_types::BitList;
 use ssz_types::VariableList;
 use std::sync::{Arc, LazyLock};
@@ -1260,6 +1261,35 @@ async fn validator_pq_registration_requests() {
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
     assert_eq!(validator_pq_registrations(&state), registrations);
+}
+
+/// A state decoded from SSZ has an empty pubkey cache.
+#[tokio::test]
+async fn validator_pq_registration_request_on_decoded_state() {
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
+    state.apply_pending_mutations().unwrap();
+    let mut state = BeaconState::from_ssz_bytes(&state.as_ssz_bytes(), &spec).unwrap();
+
+    let requests = [validator_pq_registration_request(
+        &state,
+        0,
+        address,
+        pq_data(1, 1),
+        0,
+    )];
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(
+        validator_pq_registrations(&state),
+        vec![validator_pq_registration(0, pq_data(1, 1), 0, 0, 0)]
+    );
 }
 
 #[tokio::test]

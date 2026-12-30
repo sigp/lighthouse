@@ -677,6 +677,10 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
             .map_err(|e| BlockProcessingError::BeaconStateError(e.into()))?;
     }
 
+    // The requests use these caches, which are not built yet if the state was loaded from disk.
+    state.update_pubkey_cache()?;
+    state.build_total_active_balance_cache(spec)?;
+
     // Process execution requests from the parent's payload
     process_operations::process_deposit_requests(state, requests.deposits_gloas()?, spec)?;
     process_operations::process_withdrawal_requests(state, requests.withdrawals_gloas()?, spec)?;
