@@ -351,7 +351,7 @@ impl TestContext {
         self.store
             .put_payload_envelope(
                 &block_root,
-                &SignedExecutionPayloadEnvelope::from_envelope(envelope, Signature::empty()),
+                &SignedExecutionPayloadEnvelope::with_empty_signature(envelope),
             )
             .expect("should store payload envelope");
     }

@@ -883,10 +883,8 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             )
             .map_err(BlockProductionError::InconsistentFork)?;
 
-            let signed_envelope = SignedExecutionPayloadEnvelope::from_envelope(
-                execution_payload_envelope,
-                Signature::empty(),
-            );
+            let signed_envelope =
+                SignedExecutionPayloadEnvelope::with_empty_signature(execution_payload_envelope);
 
             // Verify the envelope against the state. This performs no state mutation.
             verify_execution_payload_envelope(

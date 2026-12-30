@@ -336,7 +336,7 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
         let pubkey = pubkeys
             .get(proposer_index)
             .ok_or_else(|| rejected("proposer not in head state"))?;
-        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)?
     } else {
         let pubkey = head
             .beacon_state
@@ -344,7 +344,7 @@ fn verify_unknown_block_envelope<T: BeaconChainTypes>(
             .ok()
             .and_then(|builder| builder.pubkey.decompress().ok())
             .ok_or_else(|| rejected("builder not in head state"))?;
-        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)
+        signed_envelope.verify_signature(&pubkey, &fork, ctx.genesis_validators_root, ctx.spec)?
     };
     if !is_valid {
         return Err(rejected("invalid signature against head state"));
@@ -511,7 +511,7 @@ impl<T: BeaconChainTypes> GossipVerifiedEnvelope<T> {
                 &fork,
                 ctx.genesis_validators_root,
                 ctx.spec,
-            );
+            )?;
             (is_valid, opt_snapshot)
         } else {
             // TODO(gloas) if we implement a builder pubkey cache, we'll need to use it here.

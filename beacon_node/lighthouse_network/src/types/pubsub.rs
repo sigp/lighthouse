@@ -728,7 +728,6 @@ impl<E: EthSpec> std::fmt::Display for PubsubMessage<E> {
 mod tests {
     use super::*;
     use crate::types::OutgoingPartialColumnGloas;
-    use bls::Signature;
     use libp2p::gossipsub::partial_messages::Partial;
     use types::data::{CellBitmap, PartialDataColumnSidecarGloas};
     use types::{
@@ -846,10 +845,8 @@ mod tests {
                 bid.message.slot = message_slot;
                 let mut envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
                 envelope.payload.slot_number = message_slot;
-                let envelope = SignedExecutionPayloadEnvelope::from_envelope(
-                    envelope.into(),
-                    Signature::empty(),
-                );
+                let envelope =
+                    SignedExecutionPayloadEnvelope::with_empty_signature(envelope.into());
 
                 let expected_digest =
                     fork_context.context_bytes(message_slot.epoch(E::slots_per_epoch()));

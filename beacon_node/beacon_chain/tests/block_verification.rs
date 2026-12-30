@@ -3145,7 +3145,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     let mut envelope = envelope.unwrap();
 
     // Manually modify the envelope signature
-    *envelope.signature_mut() = junk_signature();
+    *envelope.signature_bls_mut().unwrap() = junk_signature();
 
     let columns = generate_data_column_sidecars_from_block(&block, &harness.chain.spec);
     let bid = block.message().body().execution_payload_bid().unwrap();
@@ -3237,7 +3237,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let mut envelope2 =
         SignedExecutionPayloadEnvelope::clone(chain_dump[1].execution_envelope.as_ref().unwrap());
     // modify the envelope signature to make the envelope invalid
-    *envelope2.signature_mut() = junk_signature();
+    *envelope2.signature_bls_mut().unwrap() = junk_signature();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
     let bid2 = block2.message().body().execution_payload_bid().unwrap();
     let available_envelope2 = AvailableEnvelope::new(

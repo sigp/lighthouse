@@ -5870,7 +5870,7 @@ impl ApiTester {
         let signing_root = envelope.signing_root(domain);
         let signature = sk.sign(signing_root);
 
-        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature).unwrap()
     }
 
     fn advance_to_gloas_slot(&self) -> Option<(Slot, Epoch, ForkName)> {

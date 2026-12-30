@@ -372,12 +372,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 },
             )?;
             let fork = self.spec.fork_at_epoch(*epoch);
-            if !signed_envelope.verify_signature(
-                pubkey,
-                &fork,
-                self.genesis_validators_root,
-                &self.spec,
-            ) {
+            if !signed_envelope
+                .verify_signature(pubkey, &fork, self.genesis_validators_root, &self.spec)
+                .map_err(StoreError::from)?
+            {
                 return Err(HistoricalBlockError::InvalidEnvelope {
                     block_root: *envelope_block_root,
                     reason: "invalid self-build envelope signature".to_string(),

@@ -1512,9 +1512,8 @@ impl<T: SlotClock + 'static, E: EthSpec> ValidatorStore for LighthouseValidatorS
             .await
             .map_err(Error::SpecificError)?;
 
-        Ok(SignedExecutionPayloadEnvelope::from_envelope(
-            envelope, signature,
-        ))
+        SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
+            .map_err(|e| Error::Middleware(format!("Cannot sign envelope: {e:?}")))
     }
 
     async fn sign_proposer_preferences(

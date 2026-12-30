@@ -1472,6 +1472,7 @@ where
         );
         let signature = keypair.sk.sign(envelope.signing_root(domain));
         SignedExecutionPayloadEnvelope::from_envelope(envelope, signature)
+            .expect("the harness signs with BLS keys")
     }
 
     /// Insert a gossip bid from `builder_index` into the chain's bid cache and produce a block
@@ -1651,6 +1652,7 @@ where
                     Arc::unwrap_or_clone(envelope),
                     signature,
                 )
+                .expect("the harness signs with BLS keys")
             });
 
         let block_contents: SignedBlockContentsTuple<E> = (signed_block, None);
