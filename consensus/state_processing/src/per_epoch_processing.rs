@@ -14,6 +14,7 @@ pub use weigh_justification_and_finalization::weigh_justification_and_finalizati
 
 pub mod altair;
 pub mod base;
+pub mod builder_projection;
 pub mod capella;
 pub mod effective_balance_updates;
 pub mod epoch_processing_summary;

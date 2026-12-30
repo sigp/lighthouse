@@ -54,6 +54,8 @@ pub enum PayloadBidError {
     BeforePayloadAttestationDue { bid_slot: Slot },
     /// Builder is not valid/active for the given epoch
     InvalidBuilder { builder_index: u64 },
+    /// The state needed to determine whether the builder is active is unavailable.
+    BuilderStateUnavailable { builder_index: u64 },
     /// The bid was signed by a builder not in the requesting entry's `builder_pubkeys` (the
     /// response filter from beacon-APIs #630). Produced only by direct (block-production)
     /// verification, never by gossip, which has no requesting entry.
