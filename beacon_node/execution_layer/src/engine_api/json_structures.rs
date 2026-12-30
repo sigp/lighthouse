@@ -111,7 +111,7 @@ pub struct JsonExecutionPayload<E: EthSpec> {
         partial_getter(rename = "transactions_progressive")
     )]
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
-    pub transactions: ProgressiveTransactions,
+    pub transactions: ProgressiveTransactions<E>,
     #[superstruct(
         only(Capella, Deneb, Electra, Fulu),
         partial_getter(rename = "withdrawals_bounded")
@@ -1431,7 +1431,7 @@ pub struct JsonExecutionPayloadBodyV1<E: EthSpec> {
 #[serde(bound = "E: EthSpec", rename_all = "camelCase")]
 pub struct JsonExecutionPayloadBodyV2<E: EthSpec> {
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
-    pub transactions: ProgressiveTransactions,
+    pub transactions: ProgressiveTransactions<E>,
     pub withdrawals: Option<ProgressiveVariableList<JsonWithdrawal, E::MaxWithdrawalsPerPayload>>,
     #[serde(default)]
     pub block_access_list: Option<JsonBlockAccessList>,
