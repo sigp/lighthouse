@@ -1,0 +1,35 @@
+{
+    "crypto": {
+        "kdf": {
+            "function": "pbkdf2",
+            "params": {
+                "dklen": 64,
+                "c": 262144,
+                "prf": "hmac-sha256",
+                "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+            },
+            "message": ""
+        },
+        "checksum": {
+            "function": "sha256",
+            "params": {},
+            "message": "504368c659509e1740eb519d252f5c9018f85852d06629ead9b9cb40f6608ae7"
+        },
+        "cipher": {
+            "function": "aes-256-ctr",
+            "params": {
+                "iv": "264daa3f303d7259501c93d997d84fe6"
+            },
+            "message": "8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8"
+        }
+    },
+    "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
+    "scheme": "leanxmss",
+    "chain_id": 1,
+    "role": 0,
+    "pubkey": "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666",
+    "vrf_root": "e22c4092384937850e5376b7976d1455e58a0cd8d7c11f6cdd175c6576fc4149cb2332a32d9582eb",
+    "path": "m/5326/3600/1/0/0",
+    "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
+    "version": 5
+}

@@ -93,6 +93,7 @@ members = [
     "validator_client/xmss_leaf_counter",
     "validator_manager",
 ]
+exclude = ["third_party/lean_xmss"]
 resolver = "2"
 
 [workspace.package]
@@ -177,7 +178,8 @@ int_to_bytes = { path = "consensus/int_to_bytes" }
 itertools = "0.14"
 kzg = { path = "crypto/kzg" }
 # leanVM bindings-v0.26.0
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "5693a0f899bf77f02e59c567e88c8ac22302555a" }
+lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "5693a0f899bf77f02e59c567e88c8ac22302555a" }
+lean_xmss = { path = "third_party/lean_xmss" }
 libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }

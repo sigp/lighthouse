@@ -329,6 +329,7 @@ mod tests {
                 validator_definitions,
                 validator_dir.path().into(),
                 config.clone(),
+                spec.deposit_chain_id,
             )
             .await
             .unwrap();

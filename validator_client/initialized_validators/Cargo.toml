@@ -10,6 +10,7 @@ bincode = { workspace = true }
 bls = { workspace = true }
 eth2_keystore = { workspace = true }
 filesystem = { workspace = true }
+lean_vrf = { workspace = true }
 lockfile = { workspace = true }
 metrics = { workspace = true }
 p12-keystore = "0.2"

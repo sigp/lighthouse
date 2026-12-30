@@ -64,18 +64,133 @@ struct Crypto {
     cipher: CipherModule,
 }
 
+/// Account role from the ERC-8517 derivation path.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
+#[repr(u32)]
+pub enum PqRole {
+    Validator = 0,
+    Builder = 1,
+}
+
+fn hex40<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 40], D::Error> {
+    use serde::de::Error as _;
+    let s = String::deserialize(d)?;
+    if !s
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(D::Error::custom("expected lowercase hexadecimal"));
+    }
+    let mut bytes = [0; 40];
+    hex::decode_to_slice(s, &mut bytes).map_err(D::Error::custom)?;
+    Ok(bytes)
+}
+
+mod optional_root {
+    use super::*;
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 40]>, D::Error> {
+        hex40(d).map(Some)
+    }
+    pub fn serialize<S: serde::Serializer>(
+        root: &Option<[u8; 40]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        root.as_ref().map(hex::encode).serialize(s)
+    }
+}
+
+/// The public fields bound to the encrypted seed by the checksum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PqIdentity {
+    chain_id: u32,
+    role: PqRole,
+    #[serde(serialize_with = "hex::serde::serialize", deserialize_with = "hex40")]
+    pubkey: [u8; PUBKEY_LEN],
+    #[serde(
+        default,
+        with = "optional_root",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vrf_root: Option<[u8; 40]>,
+}
+
+impl PqIdentity {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !(1..1 << 31).contains(&self.chain_id) {
+            return Err("chain_id must be between 1 and 2^31 - 1");
+        }
+        if self.vrf_root.is_some() != (self.role == PqRole::Validator) {
+            return Err("vrf_root is required for validators and forbidden for builders");
+        }
+        Ok(())
+    }
+
+    fn checksum(
+        &self,
+        key: &DerivedKey<DKLEN>,
+        iv: &[u8; IV_SIZE],
+        message: &[u8; 32],
+    ) -> [u8; HASH_SIZE] {
+        let mut hasher = Sha256::new();
+        hasher.update(&key.as_bytes()[32..]);
+        hasher.update(iv);
+        hasher.update(message);
+        hasher.update(self.pubkey);
+        if let Some(root) = &self.vrf_root {
+            hasher.update(root);
+        }
+        hasher.update(self.chain_id.to_be_bytes());
+        hasher.update((self.role as u32).to_be_bytes());
+        hasher.finalize().into()
+    }
+}
+
 /// An ERC-8519 keystore.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PqKeystore {
+#[serde(try_from = "PqKeystoreJson")]
+pub struct PqKeystore(PqKeystoreJson);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PqKeystoreJson {
     crypto: Crypto,
     #[serde(default)]
     description: String,
     scheme: Scheme,
-    #[serde(with = "hex::serde")]
-    pubkey: [u8; PUBKEY_LEN],
+    #[serde(flatten)]
+    identity: PqIdentity,
     path: String,
     uuid: Uuid,
     version: Version,
+}
+
+impl TryFrom<PqKeystoreJson> for PqKeystore {
+    type Error = &'static str;
+    fn try_from(json: PqKeystoreJson) -> Result<Self, Self::Error> {
+        json.identity.validate()?;
+        Ok(Self(json))
+    }
+}
+
+fn valid_path(path: &str, chain_id: u32, role: PqRole) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    let Some(suffix) = path.strip_prefix("m/5326/3600/") else {
+        return false;
+    };
+    let mut parts = suffix.split('/').map(|part| {
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u32>().ok()
+        } else {
+            None
+        }
+    });
+    parts.next() == Some(Some(chain_id))
+        && parts.next() == Some(Some(role as u32))
+        && matches!(parts.next(), Some(Some(index)) if index < 1 << 31)
+        && parts.next().is_none()
 }
 
 impl PqKeystore {
@@ -88,9 +203,24 @@ impl PqKeystore {
         password: &[u8],
         pubkey: [u8; PUBKEY_LEN],
         path: String,
+        chain_id: u32,
+        role: PqRole,
+        vrf_root: Option<[u8; 40]>,
     ) -> Result<Self, Error> {
         if normalize(password)?.is_empty() {
             return Err(Error::EmptyPassword);
+        }
+        let identity = PqIdentity {
+            pubkey,
+            vrf_root,
+            chain_id,
+            role,
+        };
+        identity
+            .validate()
+            .map_err(|e| Error::InvalidJson(e.into()))?;
+        if !valid_path(&path, chain_id, role) {
+            return Err(Error::InvalidPqPath);
         }
         let salt = rand::rng().random::<[u8; SALT_SIZE]>();
         let iv = rand::rng().random();
@@ -102,7 +232,7 @@ impl PqKeystore {
         let mut message = *account_seed.as_bytes();
         apply_aes_256_ctr(&key, &iv, &mut message);
 
-        Ok(Self {
+        Ok(Self(PqKeystoreJson {
             crypto: Crypto {
                 kdf: KdfModule {
                     function: kdf.function(),
@@ -112,7 +242,7 @@ impl PqKeystore {
                 checksum: ChecksumModule {
                     function: Sha256Checksum::function(),
                     params: EmptyMap,
-                    message: checksum(&key, &message, &pubkey).to_vec().into(),
+                    message: identity.checksum(&key, &iv, &message).to_vec().into(),
                 },
                 cipher: CipherModule {
                     function: CipherFunction::Aes256Ctr,
@@ -122,27 +252,38 @@ impl PqKeystore {
             },
             description: String::new(),
             scheme: Scheme::LeanXmss,
-            pubkey,
+            identity,
             path,
             uuid: Uuid::new_v4(),
             version: Version::V5,
-        })
+        }))
     }
 
-    /// Decrypts the account seed.
-    ///
-    /// The checksum covers the public key, but not the IV: if only the IV was modified, this returns
-    /// another seed. The caller must compare `pubkey` with the key generated from the seed.
-    pub fn decrypt(&self, password: &[u8]) -> Result<PqAccountSeed, Error> {
-        let Crypto { kdf, cipher, .. } = &self.crypto;
+    /// Authenticates the keystore and checks it against the caller's network and role
+    /// before decrypting the account seed.
+    pub fn decrypt(
+        &self,
+        password: &[u8],
+        expected_chain_id: u64,
+        expected_role: PqRole,
+    ) -> Result<PqAccountSeed, Error> {
+        let json = &self.0;
+        let Crypto { kdf, cipher, .. } = &json.crypto;
         if kdf.function != kdf.params.function() {
             return Err(Error::InvalidJson("wrong params for kdf.function".into()));
         }
         let key = decryption_key(password, &kdf.params)?;
-        if checksum(&key, &cipher.message, &self.pubkey)[..]
-            != *self.crypto.checksum.message.as_bytes()
+        let identity = &json.identity;
+        if identity.checksum(&key, &cipher.params.iv, &cipher.message)[..]
+            != *json.crypto.checksum.message.as_bytes()
         {
             return Err(Error::InvalidPasswordOrModifiedKeystore);
+        }
+        if u64::from(identity.chain_id) != expected_chain_id || identity.role != expected_role {
+            return Err(Error::PqNetworkOrRoleMismatch);
+        }
+        if !valid_path(&json.path, identity.chain_id, identity.role) {
+            return Err(Error::InvalidPqPath);
         }
         let mut account_seed = PqAccountSeed::from_bytes(cipher.message);
         apply_aes_256_ctr(&key, &cipher.params.iv, account_seed.as_mut_bytes());
@@ -150,7 +291,11 @@ impl PqKeystore {
     }
 
     pub fn pubkey(&self) -> &[u8; PUBKEY_LEN] {
-        &self.pubkey
+        &self.0.identity.pubkey
+    }
+
+    pub fn vrf_root(&self) -> Option<&[u8; 40]> {
+        self.0.identity.vrf_root.as_ref()
     }
 
     pub fn to_json_string(&self) -> Result<String, Error> {
@@ -171,15 +316,6 @@ impl PqKeystore {
 fn decryption_key(password: &[u8], kdf: &Kdf) -> Result<DerivedKey<DKLEN>, Error> {
     validate_parameters(kdf, DKLEN as u32)?;
     derive_key(normalize(password)?.as_ref(), kdf)
-}
-
-/// `SHA256(decryption_key[32:64] | cipher_message | pubkey)`.
-fn checksum(key: &DerivedKey<DKLEN>, cipher_message: &[u8], pubkey: &[u8]) -> [u8; HASH_SIZE] {
-    let mut hasher = Sha256::new();
-    hasher.update(&key.as_bytes()[32..]);
-    hasher.update(cipher_message);
-    hasher.update(pubkey);
-    hasher.finalize().into()
 }
 
 fn apply_aes_256_ctr(key: &DerivedKey<DKLEN>, iv: &[u8; IV_SIZE], data: &mut [u8]) {

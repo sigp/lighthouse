@@ -24,9 +24,18 @@ impl PqAccountSeed {
 
     /// The seed of the leanXMSS key.
     pub fn xmss_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.expand(b"leanXMSS key")
+    }
+
+    /// The seed of the validator VRF tree.
+    pub fn vrf_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.expand(b"VRF key")
+    }
+
+    fn expand(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
         let prk = Prk::new_less_safe(HKDF_SHA256, &self.0);
         let mut seed = Zeroizing::new([0; 32]);
-        seed.copy_from_slice(hkdf_expand(prk, b"leanXMSS key", 32).as_bytes());
+        seed.copy_from_slice(hkdf_expand(prk, label, 32).as_bytes());
         seed
     }
 }

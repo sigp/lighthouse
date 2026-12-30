@@ -1,0 +1,36 @@
+{
+    "crypto": {
+        "kdf": {
+            "function": "scrypt",
+            "params": {
+                "dklen": 64,
+                "n": 262144,
+                "p": 1,
+                "r": 8,
+                "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+            },
+            "message": ""
+        },
+        "checksum": {
+            "function": "sha256",
+            "params": {},
+            "message": "6ad64b52ca76455f15abdc6cbcb57e3fe370f68506a943afb982d75ecdff5d60"
+        },
+        "cipher": {
+            "function": "aes-256-ctr",
+            "params": {
+                "iv": "264daa3f303d7259501c93d997d84fe6"
+            },
+            "message": "418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2"
+        }
+    },
+    "description": "This is a test keystore that uses scrypt to secure the secret.",
+    "scheme": "leanxmss",
+    "chain_id": 1,
+    "role": 0,
+    "pubkey": "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666",
+    "vrf_root": "e22c4092384937850e5376b7976d1455e58a0cd8d7c11f6cdd175c6576fc4149cb2332a32d9582eb",
+    "path": "m/5326/3600/1/0/0",
+    "uuid": "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
+    "version": 5
+}

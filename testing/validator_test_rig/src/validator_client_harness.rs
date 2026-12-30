@@ -142,6 +142,7 @@ pub async fn create_validator_store(
         validator_definitions.into(),
         validator_dir.path().into(),
         Default::default(),
+        spec.deposit_chain_id,
     )
     .await
     .unwrap();

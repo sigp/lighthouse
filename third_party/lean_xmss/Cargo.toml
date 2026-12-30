@@ -1,0 +1,21 @@
+[package]
+name = "lean_xmss"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["std"]
+std = ["keccak256/std"]
+
+[dependencies]
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "5693a0f899bf77f02e59c567e88c8ac22302555a", default-features = false }
+
+[dev-dependencies]
+rand = "0.9"
+
+[[test]]
+name = "lean_xmss"
+path = "tests/lean_xmss/main.rs"
+required-features = ["std"]

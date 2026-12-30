@@ -5185,6 +5185,7 @@ dependencies = [
  "bls",
  "eth2_keystore",
  "filesystem",
+ "lean_vrf",
  "lockfile",
  "metrics",
  "p12-keystore",
@@ -5590,9 +5591,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "lean_xmss"
+name = "lean_vrf"
 version = "0.1.0"
 source = "git+https://github.com/leanEthereum/leanVM?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
 dependencies = [
  "keccak256",
 ]
@@ -9128,6 +9136,7 @@ dependencies = [
  "builder_types",
  "eth2_keystore",
  "ethereum_serde_utils",
+ "lean_vrf",
  "lockfile",
  "parking_lot",
  "reqwest 0.12.28",
@@ -11465,6 +11474,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tree_hash",
+ "zeroize",
 ]
 
 [[package]]

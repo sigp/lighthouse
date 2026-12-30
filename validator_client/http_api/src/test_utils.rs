@@ -97,6 +97,7 @@ impl ApiTester {
             validator_defs,
             validator_dir.path().into(),
             Default::default(),
+            spec.deposit_chain_id,
         )
         .await
         .unwrap();

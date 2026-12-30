@@ -9,7 +9,7 @@ use std::fs;
 use tempfile::{TempDir, tempdir};
 
 const XMSS_KEY: &str =
-    "0x339e9836c5d85a099cd0f35afe9e64f0831975cd310a2085e2f7215762566dbb1bd38cd14a458361";
+    "0x339e9836c5d85a099cd0f35afe9e64f0831975cda8ff4b2120d2d6c40ca8429815f839e46350b0c4";
 
 const REMOTE_XMSS_KEY: &str =
     "0x11111111111111111111111111111111111111111111111111111111111111111111111111111111";
@@ -17,17 +17,34 @@ const REMOTE_XMSS_KEY: &str =
 /// The keystore of `XMSS_KEY`. Its KDF is weak to keep the tests fast.
 const XMSS_KEYSTORE: &str = include_str!("xmss_keystore.json");
 
-/// The start of the tree cache of `XMSS_KEY`: version, level, and the node of the first leaves.
-const TREE_CACHE_START: [u8; 22] = [
-    1, 10, 92, 152, 186, 226, 221, 221, 108, 139, 212, 214, 248, 90, 166, 28, 188, 104, 222, 240,
-    3, 188,
+// Public nodes for the synthetic validator fixture. Only the first XMSS subtree and the
+// first and last VRF subtrees are genuine. This lets the test sign and prove slot zero
+// without hashing the entire trees or checking megabytes of fixture data into git.
+const XMSS_FIRST: [u8; 20] = [
+    114, 12, 202, 180, 141, 32, 150, 11, 250, 33, 105, 56, 63, 37, 219, 234, 190, 106, 207, 180,
+];
+const VRF_FIRST: [u8; 40] = [
+    242, 214, 30, 206, 118, 98, 115, 10, 234, 144, 149, 109, 83, 236, 186, 98, 41, 138, 198, 209,
+    149, 139, 77, 133, 199, 189, 73, 63, 136, 149, 239, 82, 4, 101, 210, 182, 45, 8, 246, 181,
+];
+const VRF_LAST: [u8; 40] = [
+    118, 32, 32, 48, 241, 185, 189, 230, 14, 192, 5, 45, 214, 24, 155, 196, 132, 36, 152, 35, 86,
+    74, 13, 109, 189, 64, 48, 164, 251, 82, 35, 214, 85, 14, 139, 30, 129, 116, 51, 77,
 ];
 
-/// The other nodes are zeros in place of the real ones, which take hours to compute.
 fn tree_cache() -> Vec<u8> {
-    let mut tree_cache = vec![0; 2 + (20 << 22)];
-    tree_cache[..22].copy_from_slice(&TREE_CACHE_START);
-    tree_cache
+    let mut cache = vec![0; 2 + (20 << 19)];
+    cache[..2].copy_from_slice(&[1, 13]);
+    cache[2..22].copy_from_slice(&XMSS_FIRST);
+    cache
+}
+
+fn vrf_cache() -> Vec<u8> {
+    let mut cache = vec![0; 2 + (40 << 16)];
+    cache[..2].copy_from_slice(&[1, 16]);
+    cache[2..42].copy_from_slice(&VRF_FIRST);
+    *cache.last_chunk_mut().unwrap() = VRF_LAST;
+    cache
 }
 
 /// A directory with a BLS and an XMSS entry with a local keystore, and an XMSS entry with a remote
@@ -66,13 +83,14 @@ fn dir_with_validators(bls: &Keypair, tree_cache: &[u8]) -> TempDir {
     write(CONFIG_FILENAME, definitions.as_bytes());
     write("bls.json", keystore.to_json_string().unwrap().as_bytes());
     write("xmss.json", XMSS_KEYSTORE.as_bytes());
-    write("xmss.treecache", tree_cache);
+    write("xmss.xmsscache", tree_cache);
+    write("xmss.vrfcache", &vrf_cache());
     dir
 }
 
 async fn load(dir: &TempDir) -> Result<InitializedValidators, String> {
     let definitions = ValidatorDefinitions::open(dir.path()).unwrap();
-    InitializedValidators::from_definitions(definitions, dir.path().into(), <_>::default())
+    InitializedValidators::from_definitions(definitions, dir.path().into(), <_>::default(), 1)
         .await
         .map_err(|e| format!("{e:?}"))
 }
@@ -88,7 +106,21 @@ async fn loads_bls_and_xmss_entries() {
     let xmss_keys = validators.iter_xmss_signing_methods();
     let xmss_keys: HashMap<_, _> = xmss_keys
         .map(|(key, method)| match method.as_ref() {
-            XmssSigningMethod::LocalKeystore { .. } => (key.to_string(), None),
+            XmssSigningMethod::LocalKeystore {
+                key: signer,
+                vrf_key,
+                ..
+            } => {
+                let msg = [42; 40];
+                let signature = signer.sign(&msg, 0).unwrap();
+                assert!(xmss::verify(key, &msg, &signature));
+                assert!(lean_vrf::verify_vrf_proof(
+                    &vrf_key.root(),
+                    0,
+                    &vrf_key.proof(0).unwrap()
+                ));
+                (key.to_string(), None)
+            }
             XmssSigningMethod::Web3Signer { signing_url, .. } => {
                 (key.to_string(), Some(signing_url.to_string()))
             }
@@ -128,8 +160,8 @@ async fn refuses_a_wrong_tree_cache() {
     other_node[2] ^= 1;
     for (tree_cache, expected) in [
         (&[2, 10][..], "version: 2, supported: 1"),
-        (&[1, 11][..], "level: 11, supported: 10"),
-        (&TREE_CACHE_START[..], "InvalidTreeCache"),
+        (&[1, 11][..], "level: 11, supported: [10, 13, 16]"),
+        (&[1, 13, 0][..], "InvalidTreeCache"),
         (&other_node[..], "InvalidTreeCache"),
     ] {
         let dir = dir_with_validators(&Keypair::random(), tree_cache);
@@ -158,4 +190,65 @@ async fn refuses_the_keystore_of_the_other_kind() {
         let error = load(&dir).await.err().unwrap();
         assert!(error.contains("UnableToParseVotingKeystore"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn refuses_wrong_vrf_caches() {
+    let dir = dir_with_validators(&Keypair::random(), &tree_cache());
+    let path = dir.path().join("xmss.vrfcache");
+    let mut corrupt = vrf_cache();
+    corrupt[2] ^= 1;
+    for (bytes, expected) in [
+        (&[1, 13][..], "UnsupportedTreeCacheLevel"),
+        (&[1, 16, 0][..], "InvalidTreeCache"),
+        (&corrupt[..], "InvalidTreeCache"),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let error = load(&dir).await.err().unwrap();
+        assert!(
+            error.contains(expected) && error.contains("xmss.vrfcache"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_wrong_network_and_public_parameter_before_reading_caches() {
+    let dir = dir_with_validators(&Keypair::random(), &[]);
+    let definitions = ValidatorDefinitions::open(dir.path()).unwrap();
+    let error = InitializedValidators::from_definitions(
+        definitions,
+        dir.path().into(),
+        Default::default(),
+        2,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        initialized_validators::Error::UnableToDecryptKeystore(
+            eth2_keystore::Error::PqNetworkOrRoleMismatch
+        )
+    ));
+
+    // Same password and encrypted seed, with a modified public parameter and a new checksum.
+    let wrong_key = XMSS_KEY.replacen("0x33", "0x32", 1);
+    let definitions = dir.path().join(CONFIG_FILENAME);
+    let yaml = fs::read_to_string(&definitions)
+        .unwrap()
+        .replace(XMSS_KEY, &wrong_key);
+    fs::write(definitions, yaml).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(XMSS_KEYSTORE).unwrap();
+    json["pubkey"] = wrong_key[2..].into();
+    json["crypto"]["checksum"]["message"] =
+        "9c5a2facbe29c121f54685277cae37637667dc8903b120cc380b599e4c467f5f".into();
+    fs::write(dir.path().join("xmss.json"), json.to_string()).unwrap();
+    assert!(
+        load(&dir)
+            .await
+            .err()
+            .unwrap()
+            .contains("XmssPublicParameterMismatch")
+    );
 }

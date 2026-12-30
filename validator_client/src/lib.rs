@@ -208,6 +208,7 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
             validator_defs,
             config.validator_dir.clone(),
             config.initialized_validators.clone(),
+            context.eth2_config.spec.deposit_chain_id,
         )
             .await
             .map_err(|e| {

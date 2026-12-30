@@ -7,6 +7,7 @@
 //! validators are managed by this validator client.
 
 pub mod key_cache;
+mod pq_keystore;
 
 use account_utils::{
     read_password, read_password_from_user, read_password_string,
@@ -16,7 +17,7 @@ use account_utils::{
     },
 };
 use bls::{Keypair, PublicKey, PublicKeyBytes};
-use eth2_keystore::{Keystore, PqKeystore};
+use eth2_keystore::Keystore;
 use lockfile::{Lockfile, LockfileError};
 use metrics::set_gauge;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
@@ -34,7 +35,7 @@ use types::graffiti::GraffitiString;
 use types::{Address, Graffiti, ValidatorPubkey};
 use url::{ParseError, Url};
 use validator_dir::Builder as ValidatorDirBuilder;
-use xmss::{XmssPublicKey, XmssSecretKey};
+use xmss::XmssPublicKey;
 use zeroize::Zeroizing;
 
 use key_cache::KeyCache;
@@ -150,8 +151,12 @@ pub enum Error {
     UnsupportedTreeCacheLevel {
         path: PathBuf,
         level: u8,
-        supported: u8,
+        supported: &'static [u8],
     },
+    XmssPublicParameterMismatch,
+    XmssKeyGeneration(xmss::Error),
+    XmssRootMismatch,
+    VrfRootMismatch,
     /// The tree cache has a wrong length, or is not the one of the key in the keystore.
     InvalidTreeCache(PathBuf),
 }
@@ -270,61 +275,6 @@ fn bls_key(pubkey: &ValidatorPubkey) -> Result<PublicKey, Error> {
     }
 }
 
-/// Opens an ERC-8519 keystore, with the tree cache next to it. Blocking.
-fn open_xmss_key(
-    public_key: XmssPublicKey,
-    keystore_path: &Path,
-    definition: &SigningDefinition,
-) -> Result<(XmssSecretKey, Lockfile), Error> {
-    let lockfile_path = get_lockfile_path(keystore_path)
-        .ok_or_else(|| Error::BadVotingKeystorePath(keystore_path.into()))?;
-    let lockfile = Lockfile::new(lockfile_path)?;
-    let keystore =
-        PqKeystore::from_json_file(keystore_path).map_err(Error::UnableToParseVotingKeystore)?;
-    if keystore.pubkey() != public_key.as_bytes() {
-        return Err(Error::VotingPublicKeyMismatch {
-            definition: Box::new(ValidatorPubkey::Xmss(public_key)),
-            keystore: Box::new(ValidatorPubkey::Xmss((*keystore.pubkey()).into())),
-        });
-    }
-    let password = definition
-        .voting_keystore_password()
-        .map_err(|e| Error::UnableToReadValidatorPassword(format!("{e:?}")))?
-        .ok_or_else(|| {
-            Error::UnableToReadValidatorPassword("the XMSS keystore has no password".into())
-        })?;
-    let seed = keystore
-        .decrypt(password.as_bytes())
-        .map_err(Error::UnableToDecryptKeystore)?
-        .xmss_seed();
-
-    let path = keystore_path.with_extension("treecache");
-    let tree_cache = fs::read(&path).map_err(|e| Error::UnableToReadTreeCache(path.clone(), e))?;
-    let &[version, level, ref nodes @ ..] = tree_cache.as_slice() else {
-        return Err(Error::InvalidTreeCache(path));
-    };
-    if version != 1 {
-        return Err(Error::UnsupportedTreeCacheVersion {
-            path,
-            version,
-            supported: 1,
-        });
-    }
-    if level != 10 {
-        return Err(Error::UnsupportedTreeCacheLevel {
-            path,
-            level,
-            supported: 10,
-        });
-    }
-    // `from_cache_bytes` wants the first and last leaf before the nodes. With all 2^32 leaves, it
-    // refuses any other number of nodes than 2^22.
-    let cache = [&[0; 4], &[0xff; 4], nodes].concat();
-    let key = XmssSecretKey::from_cache_bytes(&seed, public_key, &cache)
-        .ok_or(Error::InvalidTreeCache(path))?;
-    Ok((key, lockfile))
-}
-
 fn get_lockfile_path(file_path: &Path) -> Option<PathBuf> {
     file_path
         .file_name()
@@ -347,6 +297,7 @@ impl InitializedValidator {
         key_stores: &mut HashMap<PathBuf, Keystore>,
         web3_signer_client_map: &mut Option<HashMap<Web3SignerDefinition, Client>>,
         config: &Config,
+        deposit_chain_id: u64,
     ) -> Result<LoadedValidator, Error> {
         if !def.enabled {
             return Err(Error::UnableToInitializeDisabledValidator);
@@ -361,14 +312,15 @@ impl InitializedValidator {
             } if let ValidatorPubkey::Xmss(public_key) = def.voting_public_key => {
                 let path = voting_keystore_path.clone();
                 let definition = def.signing_definition.clone();
-                let (key, lockfile) = tokio::task::spawn_blocking(move || {
-                    open_xmss_key(public_key, &path, &definition)
+                let (key, vrf_key, lockfile) = tokio::task::spawn_blocking(move || {
+                    pq_keystore::open(public_key, &path, &definition, deposit_chain_id)
                 })
                 .await
                 .map_err(Error::TokioJoin)??;
 
                 let signing_method = Arc::new(XmssSigningMethod::LocalKeystore {
                     key: Arc::new(key),
+                    vrf_key: Arc::new(vrf_key),
                     lockfile: Mutex::new(Some(lockfile)),
                 });
                 return Ok(LoadedValidator::Xmss(public_key, signing_method));
@@ -681,6 +633,7 @@ pub struct InitializedValidators {
     /// The clients used for communications with a remote signer.
     web3_signer_client_map: Option<HashMap<Web3SignerDefinition, Client>>,
     config: Config,
+    deposit_chain_id: u64,
 }
 
 impl InitializedValidators {
@@ -689,6 +642,7 @@ impl InitializedValidators {
         definitions: ValidatorDefinitions,
         validators_dir: PathBuf,
         config: Config,
+        deposit_chain_id: u64,
     ) -> Result<Self, Error> {
         let mut this = Self {
             validators_dir,
@@ -696,6 +650,7 @@ impl InitializedValidators {
             validators: HashMap::default(),
             xmss_validators: HashMap::default(),
             web3_signer_client_map: None,
+            deposit_chain_id,
             config,
         };
         this.update_validators().await?;
@@ -1450,6 +1405,7 @@ impl InitializedValidators {
                             &mut key_stores,
                             &mut None,
                             &self.config,
+                            self.deposit_chain_id,
                         )
                         .await
                         {
@@ -1497,6 +1453,7 @@ impl InitializedValidators {
                             &mut key_stores,
                             &mut self.web3_signer_client_map,
                             &self.config,
+                            self.deposit_chain_id,
                         )
                         .await
                         {

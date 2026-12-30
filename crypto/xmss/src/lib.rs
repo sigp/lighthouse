@@ -195,6 +195,14 @@ impl XmssSecretKey {
             .ok_or(Error::TooManyLeaves(log2_leaves))
     }
 
+    /// Checks the public parameter of a full-range key before processing any cache nodes.
+    pub fn matches_full_key_parameter(seed: &[u8; 32], public_key: XmssPublicKey) -> bool {
+        use zeroize::Zeroize;
+        let (parameter, mut sk_prf) = lean_xmss::internals::key_values(seed, &(0..=u32::MAX));
+        sk_prf.zeroize();
+        public_key.as_bytes().starts_with(&parameter)
+    }
+
     /// Reloads a key from its seed and public tree cache. Returns `None` on mismatch.
     ///
     /// The caller must authenticate `public_key` independently of the cache. An attacker
