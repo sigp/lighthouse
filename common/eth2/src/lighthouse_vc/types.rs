@@ -181,7 +181,7 @@ pub struct VoluntaryExitQuery {
 pub struct ExportKeystoresResponse {
     pub data: Vec<SingleExportKeystoresResponse>,
     #[serde(with = "serde_utils::json_str")]
-    pub slashing_protection: Interchange,
+    pub slashing_protection: InterchangeV5,
 }
 
 #[derive(Deserialize, Serialize)]

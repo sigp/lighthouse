@@ -214,6 +214,14 @@ pub async fn handle_rpc<E: EthSpec>(
                         ));
                     }
                 }
+                ForkName::Izar => {
+                    if method != ENGINE_NEW_PAYLOAD_V5 {
+                        return Err((
+                            format!("{} called after Izar fork!", method),
+                            GENERIC_ERROR_CODE,
+                        ));
+                    }
+                }
                 _ => unreachable!(),
             };
 
@@ -358,7 +366,7 @@ pub async fn handle_rpc<E: EthSpec>(
                 .execution_block_generator
                 .read()
                 .get_fork_at_timestamp(response.timestamp())
-                == ForkName::Heze
+                .heze_enabled()
                 && (method == ENGINE_GET_PAYLOAD_V1
                     || method == ENGINE_GET_PAYLOAD_V2
                     || method == ENGINE_GET_PAYLOAD_V3
@@ -490,6 +498,25 @@ pub async fn handle_rpc<E: EthSpec>(
                         }
                         JsonExecutionPayload::Heze(execution_payload) => {
                             serde_json::to_value(JsonGetPayloadResponseHeze {
+                                execution_payload,
+                                block_value: Uint256::from(DEFAULT_MOCK_EL_PAYLOAD_VALUE_WEI),
+                                blobs_bundle: maybe_blobs
+                                    .ok_or((
+                                        "No blobs returned despite V6 Payload".to_string(),
+                                        GENERIC_ERROR_CODE,
+                                    ))?
+                                    .into(),
+                                should_override_builder: false,
+                                execution_requests: maybe_execution_requests
+                                    .unwrap_or_else(|| {
+                                        types::ExecutionRequests::Electra(Default::default())
+                                    })
+                                    .into(),
+                            })
+                            .unwrap()
+                        }
+                        JsonExecutionPayload::Izar(execution_payload) => {
+                            serde_json::to_value(JsonGetPayloadResponseIzar {
                                 execution_payload,
                                 block_value: Uint256::from(DEFAULT_MOCK_EL_PAYLOAD_VALUE_WEI),
                                 blobs_bundle: maybe_blobs
@@ -697,6 +724,14 @@ pub async fn handle_rpc<E: EthSpec>(
                         if method != ENGINE_FORKCHOICE_UPDATED_V4 {
                             return Err((
                                 format!("{} called after Heze fork! Use V4.", method),
+                                FORK_REQUEST_MISMATCH_ERROR_CODE,
+                            ));
+                        }
+                    }
+                    ForkName::Izar => {
+                        if method != ENGINE_FORKCHOICE_UPDATED_V4 {
+                            return Err((
+                                format!("{} called after Izar fork! Use V4.", method),
                                 FORK_REQUEST_MISMATCH_ERROR_CODE,
                             ));
                         }

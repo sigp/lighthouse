@@ -7,8 +7,8 @@ use strum::EnumString;
 use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
-    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ProgressiveTransactions,
-    RequestType,
+    BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsHeze,
+    ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -67,7 +67,7 @@ pub struct JsonPayloadIdResponse {
 }
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
     variant_attributes(
         derive(Debug, PartialEq, Default, Serialize, Deserialize,),
         serde(bound = "E: EthSpec", rename_all = "camelCase"),
@@ -106,7 +106,10 @@ pub struct JsonExecutionPayload<E: EthSpec> {
     )]
     #[serde(with = "ssz_types::serde_utils::list_of_hex_var_list")]
     pub transactions: Transactions<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "transactions_progressive"))]
+    #[superstruct(
+        only(Gloas, Heze, Izar),
+        partial_getter(rename = "transactions_progressive")
+    )]
     #[serde(with = "ssz_types::serde_utils::prog_list_of_hex_prog_var_list")]
     pub transactions: ProgressiveTransactions,
     #[superstruct(
@@ -114,18 +117,21 @@ pub struct JsonExecutionPayload<E: EthSpec> {
         partial_getter(rename = "withdrawals_bounded")
     )]
     pub withdrawals: VariableList<JsonWithdrawal, E::MaxWithdrawalsPerPayload>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "withdrawals_progressive"))]
+    #[superstruct(
+        only(Gloas, Heze, Izar),
+        partial_getter(rename = "withdrawals_progressive")
+    )]
     pub withdrawals: ProgressiveVariableList<JsonWithdrawal, E::MaxWithdrawalsPerPayload>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub blob_gas_used: u64,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub excess_blob_gas: u64,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Izar))]
     #[serde(with = "ssz_types::serde_utils::hex_prog_var_list")]
     pub block_access_list: BlockAccessList,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Izar))]
     #[serde(with = "serde_utils::u64_hex_be")]
     pub slot_number: u64,
 }
@@ -311,6 +317,36 @@ impl<E: EthSpec> TryFrom<ExecutionPayloadHeze<E>> for JsonExecutionPayloadHeze<E
     }
 }
 
+impl<E: EthSpec> TryFrom<ExecutionPayloadIzar<E>> for JsonExecutionPayloadIzar<E> {
+    type Error = ssz_types::Error;
+
+    fn try_from(payload: ExecutionPayloadIzar<E>) -> Result<Self, Self::Error> {
+        Ok(JsonExecutionPayloadIzar {
+            parent_hash: payload.parent_hash,
+            fee_recipient: payload.fee_recipient,
+            state_root: payload.state_root,
+            receipts_root: payload.receipts_root,
+            logs_bloom: payload.logs_bloom,
+            prev_randao: payload.prev_randao,
+            block_number: payload.block_number,
+            gas_limit: payload.gas_limit,
+            gas_used: payload.gas_used,
+            timestamp: payload.timestamp,
+            extra_data: payload.extra_data,
+            base_fee_per_gas: payload.base_fee_per_gas,
+            block_hash: payload.block_hash,
+            transactions: payload.transactions,
+            withdrawals: ProgressiveVariableList::try_from_iter(
+                payload.withdrawals.into_iter().map(Into::into),
+            )?,
+            blob_gas_used: payload.blob_gas_used,
+            excess_blob_gas: payload.excess_blob_gas,
+            block_access_list: payload.block_access_list,
+            slot_number: payload.slot_number.into(),
+        })
+    }
+}
+
 impl<E: EthSpec> TryFrom<ExecutionPayload<E>> for JsonExecutionPayload<E> {
     type Error = ssz_types::Error;
 
@@ -333,6 +369,7 @@ impl<E: EthSpec> TryFrom<ExecutionPayload<E>> for JsonExecutionPayload<E> {
                 Ok(JsonExecutionPayload::Gloas(payload.try_into()?))
             }
             ExecutionPayload::Heze(payload) => Ok(JsonExecutionPayload::Heze(payload.try_into()?)),
+            ExecutionPayload::Izar(payload) => Ok(JsonExecutionPayload::Izar(payload.try_into()?)),
         }
     }
 }
@@ -519,6 +556,36 @@ impl<E: EthSpec> TryFrom<JsonExecutionPayloadHeze<E>> for ExecutionPayloadHeze<E
     }
 }
 
+impl<E: EthSpec> TryFrom<JsonExecutionPayloadIzar<E>> for ExecutionPayloadIzar<E> {
+    type Error = ssz_types::Error;
+
+    fn try_from(payload: JsonExecutionPayloadIzar<E>) -> Result<Self, Self::Error> {
+        Ok(ExecutionPayloadIzar {
+            parent_hash: payload.parent_hash,
+            fee_recipient: payload.fee_recipient,
+            state_root: payload.state_root,
+            receipts_root: payload.receipts_root,
+            logs_bloom: payload.logs_bloom,
+            prev_randao: payload.prev_randao,
+            block_number: payload.block_number,
+            gas_limit: payload.gas_limit,
+            gas_used: payload.gas_used,
+            timestamp: payload.timestamp,
+            extra_data: payload.extra_data,
+            base_fee_per_gas: payload.base_fee_per_gas,
+            block_hash: payload.block_hash,
+            transactions: payload.transactions,
+            withdrawals: ProgressiveVariableList::try_from_iter(
+                payload.withdrawals.into_iter().map(Into::into),
+            )?,
+            blob_gas_used: payload.blob_gas_used,
+            excess_blob_gas: payload.excess_blob_gas,
+            block_access_list: payload.block_access_list,
+            slot_number: payload.slot_number.into(),
+        })
+    }
+}
+
 impl<E: EthSpec> TryFrom<JsonExecutionPayload<E>> for ExecutionPayload<E> {
     type Error = ssz_types::Error;
 
@@ -541,6 +608,7 @@ impl<E: EthSpec> TryFrom<JsonExecutionPayload<E>> for ExecutionPayload<E> {
                 Ok(ExecutionPayload::Gloas(payload.try_into()?))
             }
             JsonExecutionPayload::Heze(payload) => Ok(ExecutionPayload::Heze(payload.try_into()?)),
+            JsonExecutionPayload::Izar(payload) => Ok(ExecutionPayload::Izar(payload.try_into()?)),
         }
     }
 }
@@ -578,7 +646,7 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
 /// Parse an EIP-7685 `JsonExecutionRequests` list using the request types for the fork.
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
-/// Builder requests are only valid from Gloas onwards.
+/// Builder requests are only valid from Gloas onwards, and PQ registration requests from Heze.
 fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
@@ -589,7 +657,9 @@ fn parse_execution_requests<E: EthSpec>(
         })
     }
 
-    let mut requests = if fork_name.gloas_enabled() {
+    let mut requests = if fork_name.heze_enabled() {
+        ExecutionRequests::Heze(ExecutionRequestsHeze::<E>::default())
+    } else if fork_name.gloas_enabled() {
         ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
     } else {
         ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default())
@@ -629,7 +699,10 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::Consolidation => {
                     requests.consolidations = decode(request_bytes, current_prefix)?;
                 }
-                RequestType::BuilderDeposit | RequestType::BuilderExit => {
+                RequestType::BuilderDeposit
+                | RequestType::BuilderExit
+                | RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
@@ -649,6 +722,32 @@ fn parse_execution_requests<E: EthSpec>(
                 RequestType::BuilderExit => {
                     requests.builder_exits = decode(request_bytes, current_prefix)?;
                 }
+                RequestType::ValidatorPqRegistration | RequestType::BuilderPqRegistration => {
+                    return Err(RequestsError::VariantMismatch);
+                }
+            },
+            ExecutionRequests::Heze(requests) => match current_prefix {
+                RequestType::Deposit => {
+                    requests.deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::Withdrawal => {
+                    requests.withdrawals = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::Consolidation => {
+                    requests.consolidations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderExit => {
+                    requests.builder_exits = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::ValidatorPqRegistration => {
+                    requests.validator_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
+                RequestType::BuilderPqRegistration => {
+                    requests.builder_pq_registrations = decode(request_bytes, current_prefix)?;
+                }
             },
         }
     }
@@ -662,7 +761,9 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsElectra<E> 
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Electra)? {
             ExecutionRequests::Electra(requests) => Ok(requests),
-            ExecutionRequests::Gloas(_) => Err(RequestsError::VariantMismatch),
+            ExecutionRequests::Gloas(_) | ExecutionRequests::Heze(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
         }
     }
 }
@@ -673,13 +774,28 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsGloas<E> {
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Gloas)? {
             ExecutionRequests::Gloas(requests) => Ok(requests),
-            ExecutionRequests::Electra(_) => Err(RequestsError::VariantMismatch),
+            ExecutionRequests::Electra(_) | ExecutionRequests::Heze(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsHeze<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::Heze)? {
+            ExecutionRequests::Heze(requests) => Ok(requests),
+            ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
+                Err(RequestsError::VariantMismatch)
+            }
         }
     }
 }
 
 #[superstruct(
-    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
     variant_attributes(
         derive(Debug, PartialEq, Serialize, Deserialize),
         serde(bound = "E: EthSpec", rename_all = "camelCase")
@@ -707,13 +823,15 @@ pub struct JsonGetPayloadResponse<E: EthSpec> {
     pub execution_payload: JsonExecutionPayloadGloas<E>,
     #[superstruct(only(Heze), partial_getter(rename = "execution_payload_heze"))]
     pub execution_payload: JsonExecutionPayloadHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "execution_payload_izar"))]
+    pub execution_payload: JsonExecutionPayloadIzar<E>,
     #[serde(with = "serde_utils::u256_hex_be")]
     pub block_value: Uint256,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
     pub blobs_bundle: JsonBlobsBundleV1<E>,
-    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Deneb, Electra, Fulu, Gloas, Heze, Izar))]
     pub should_override_builder: bool,
-    #[superstruct(only(Electra, Fulu, Gloas, Heze))]
+    #[superstruct(only(Electra, Fulu, Gloas, Heze, Izar))]
     pub execution_requests: JsonExecutionRequests,
 }
 
@@ -786,6 +904,19 @@ impl<E: EthSpec> TryFrom<JsonGetPayloadResponse<E>> for GetPayloadResponse<E> {
             }
             JsonGetPayloadResponse::Heze(response) => {
                 Ok(GetPayloadResponse::Heze(GetPayloadResponseHeze {
+                    execution_payload: response.execution_payload.try_into().map_err(|e| {
+                        format!("Failed to convert json to execution payload: {:?}", e)
+                    })?,
+                    block_value: response.block_value,
+                    blobs_bundle: response.blobs_bundle.into(),
+                    should_override_builder: response.should_override_builder,
+                    requests: response.execution_requests.try_into().map_err(|e| {
+                        format!("Failed to convert json to execution requests: {:?}", e)
+                    })?,
+                }))
+            }
+            JsonGetPayloadResponse::Izar(response) => {
+                Ok(GetPayloadResponse::Izar(GetPayloadResponseIzar {
                     execution_payload: response.execution_payload.try_into().map_err(|e| {
                         format!("Failed to convert json to execution payload: {:?}", e)
                     })?,
@@ -1405,8 +1536,9 @@ mod tests {
     use bls::{PublicKeyBytes, SignatureBytes};
     use ssz::Encode;
     use types::{
-        BuilderDepositRequest, BuilderExitRequest, ConsolidationRequest, DepositRequest,
-        RequestType, Spec, WithdrawalRequest,
+        BuilderDepositRequest, BuilderExitRequest, BuilderPqRegistrationRequest, Bytes40, Bytes80,
+        ConsolidationRequest, DepositRequest, RequestType, Spec, ValidatorPqRegistrationRequest,
+        WithdrawalRequest,
     };
 
     use super::*;
@@ -1453,7 +1585,7 @@ mod tests {
             let gloas = ExecutionRequestsGloas::<Spec>::try_from(json.clone()).unwrap();
             assert_eq!(gloas.deposits.to_vec(), deposits);
 
-            for fork in [ForkName::Fulu, ForkName::Heze] {
+            for fork in [ForkName::Fulu, ForkName::Heze, ForkName::Izar] {
                 let parsed = parse_execution_requests::<Spec>(json.clone(), fork);
                 match fork {
                     ForkName::Fulu if count > max => {
@@ -1465,7 +1597,7 @@ mod tests {
                     )),
                     _ => assert!(matches!(
                         parsed.unwrap(),
-                        ExecutionRequests::Gloas(requests) if requests.deposits.to_vec() == deposits
+                        ExecutionRequests::Heze(requests) if requests.deposits.to_vec() == deposits
                     )),
                 }
             }
@@ -1808,6 +1940,117 @@ mod tests {
             .unwrap_err(),
             RequestsError::EmptyRequest(0)
         ));
+    }
+
+    #[test]
+    fn test_heze_execution_requests() {
+        let deposit_request = DepositRequest {
+            pubkey: PublicKeyBytes::empty(),
+            withdrawal_credentials: Hash256::random(),
+            amount: 32,
+            signature: SignatureBytes::empty(),
+            index: 0,
+        };
+        let builder_exit_request = BuilderExitRequest {
+            source_address: Address::random(),
+            pubkey: PublicKeyBytes::empty(),
+        };
+        let validator_pq_registration_request = ValidatorPqRegistrationRequest {
+            source_address: Address::random(),
+            validator_pubkey: PublicKeyBytes::empty(),
+            pq_data: Bytes80::random(),
+            sweep_threshold: 0,
+        };
+        let builder_pq_registration_request = BuilderPqRegistrationRequest {
+            source_address: Address::random(),
+            builder_pubkey: PublicKeyBytes::empty(),
+            pq_data: Bytes40::random(),
+        };
+
+        fn check_limit<T: Encode + Clone>(kind: RequestType, request: T, max: usize) {
+            for count in [max, max + 1] {
+                let json = JsonExecutionRequests(vec![create_request_string(
+                    kind.to_u8(),
+                    &vec![request.clone(); count],
+                )]);
+                let result = ExecutionRequestsHeze::<Spec>::try_from(json);
+                if count == max {
+                    assert!(result.is_ok(), "{kind:?}: {result:?}");
+                } else {
+                    assert!(matches!(result, Err(RequestsError::DecodeError(_))));
+                }
+            }
+        }
+
+        check_limit(
+            RequestType::ValidatorPqRegistration,
+            validator_pq_registration_request.clone(),
+            Spec::max_validator_pq_registration_requests_per_payload(),
+        );
+        check_limit(
+            RequestType::BuilderPqRegistration,
+            builder_pq_registration_request.clone(),
+            Spec::max_builder_pq_registration_requests_per_payload(),
+        );
+
+        let json = JsonExecutionRequests(vec![
+            create_request_string(RequestType::Deposit.to_u8(), &deposit_request),
+            create_request_string(RequestType::BuilderExit.to_u8(), &builder_exit_request),
+            create_request_string(
+                RequestType::ValidatorPqRegistration.to_u8(),
+                &validator_pq_registration_request,
+            ),
+            create_request_string(
+                RequestType::BuilderPqRegistration.to_u8(),
+                &builder_pq_registration_request,
+            ),
+        ]);
+        let requests = ExecutionRequestsHeze::<Spec>::try_from(json.clone()).unwrap();
+        assert_eq!(
+            requests,
+            ExecutionRequestsHeze {
+                deposits: singleton_progressive_list(&deposit_request),
+                builder_exits: singleton_progressive_list(&builder_exit_request),
+                validator_pq_registrations: singleton_progressive_list(
+                    &validator_pq_registration_request
+                ),
+                builder_pq_registrations: singleton_progressive_list(
+                    &builder_pq_registration_request
+                ),
+                ..Default::default()
+            }
+        );
+
+        // Round trip through the engine API encoding.
+        assert_eq!(
+            JsonExecutionRequests::from(ExecutionRequests::Heze(requests)),
+            json
+        );
+
+        // PQ registration requests are not valid before Heze.
+        for request in [
+            create_request_string(
+                RequestType::ValidatorPqRegistration.to_u8(),
+                &validator_pq_registration_request,
+            ),
+            create_request_string(
+                RequestType::BuilderPqRegistration.to_u8(),
+                &builder_pq_registration_request,
+            ),
+        ] {
+            assert!(matches!(
+                ExecutionRequestsGloas::<Spec>::try_from(JsonExecutionRequests(vec![
+                    request.clone()
+                ]))
+                .unwrap_err(),
+                RequestsError::VariantMismatch
+            ));
+            assert!(matches!(
+                ExecutionRequestsElectra::<Spec>::try_from(JsonExecutionRequests(vec![request]))
+                    .unwrap_err(),
+                RequestsError::VariantMismatch
+            ));
+        }
     }
 
     #[test]

@@ -92,7 +92,18 @@ lighthouse account validator slashing-protection export filename.json
 The validator client needs to be stopped in order to export, to guarantee that the data exported is
 up to date.
 
+leanXMSS keys use a separate file, in the [EIP-8559][] format. This file also records the leaves that
+each key used. The `import` command accepts both formats. To export leanXMSS keys, add the `--xmss`
+flag:
+
+```
+lighthouse account validator slashing-protection export --xmss filename.json
+```
+
+This also disables the exported keys in Lighthouse, because others can forge the signatures of a key that signs in two clients. To use a key in Lighthouse again, export it from the other client and import that file. Lighthouse refuses the file if the key has no newer leaves in it.
+
 [EIP-3076]: https://eips.ethereum.org/EIPS/eip-3076
+[EIP-8559]: https://eips.ethereum.org/EIPS/eip-8559
 
 ### How Import Works
 
@@ -100,6 +111,8 @@ Since version 1.6.0, Lighthouse will ignore any slashable data in the import dat
 update the low watermarks for blocks and attestations. It will store only the maximum-slot block
 for each validator, and the maximum source/target attestation. This is faster than importing
 all data while also being more resilient to repeated imports & stale data.
+
+For a leanXMSS key, Lighthouse only uses the leaves above the highest leaf in the file. A key that used its last leaf cannot sign in Lighthouse.
 
 ## Troubleshooting
 

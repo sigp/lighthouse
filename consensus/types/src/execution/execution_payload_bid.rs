@@ -66,6 +66,14 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadBid<E> {
 }
 
 impl<E: EthSpec> ExecutionPayloadBid<E> {
+    pub fn epoch(&self) -> crate::Epoch {
+        self.slot.epoch(E::slots_per_epoch())
+    }
+
+    pub fn num_blobs_expected(&self) -> usize {
+        self.blob_kzg_commitments.len()
+    }
+
     /// Returns the `tree_hash_root` of every field in declaration order, for use in progressive
     /// container Merkle proofs.
     pub fn field_roots(&self) -> Vec<Hash256> {

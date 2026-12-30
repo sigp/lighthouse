@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account_manager"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "bls",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "beacon_node"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "axum_utils",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "boot_node"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "beacon_node",
  "bytes",
@@ -2924,7 +2924,6 @@ dependencies = [
  "bls",
  "ethereum_ssz",
  "hex",
- "reqwest 0.12.28",
  "serde_json",
  "sha2 0.10.9",
  "tree_hash",
@@ -3349,8 +3348,10 @@ dependencies = [
  "fixed_bytes",
  "serde",
  "serde_json",
+ "superstruct",
  "tempfile",
  "types",
+ "xmss",
 ]
 
 [[package]]
@@ -4565,6 +4566,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hex-conservative"
@@ -5498,6 +5502,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5543,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "lcli"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "beacon_chain",
@@ -5576,6 +5585,14 @@ dependencies = [
  "types",
  "validator_dir",
  "yaml_serde",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
+dependencies = [
+ "keccak256",
 ]
 
 [[package]]
@@ -6009,7 +6026,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_manager",
  "account_utils",
@@ -6144,7 +6161,7 @@ dependencies = [
 
 [[package]]
 name = "lighthouse_version"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "regex",
 ]
@@ -9245,6 +9262,7 @@ dependencies = [
  "ethereum_serde_utils",
  "filesystem",
  "fixed_bytes",
+ "proptest",
  "r2d2",
  "r2d2_sqlite",
  "rayon",
@@ -9254,6 +9272,8 @@ dependencies = [
  "tempfile",
  "tracing",
  "types",
+ "xmss",
+ "xmss_leaf_counter",
 ]
 
 [[package]]
@@ -10549,7 +10569,7 @@ dependencies = [
 
 [[package]]
 name = "validator_client"
-version = "8.4.0-rc.2"
+version = "9.0.0"
 dependencies = [
  "account_utils",
  "beacon_node_fallback",
@@ -11424,6 +11444,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
+]
+
+[[package]]
+name = "xmss"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "criterion",
+ "ethereum_hashing",
+ "ethereum_ssz",
+ "ethereum_ssz_derive",
+ "hex",
+ "lean_xmss",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tree_hash",
+]
+
+[[package]]
+name = "xmss_leaf_counter"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "xmss",
 ]
 
 [[package]]

@@ -27,7 +27,7 @@ pub use chain_spec::{
 };
 pub use config_and_preset::{
     ConfigAndPreset, ConfigAndPresetDeneb, ConfigAndPresetElectra, ConfigAndPresetFulu,
-    ConfigAndPresetGloas, ConfigAndPresetHeze, get_extra_fields,
+    ConfigAndPresetGloas, ConfigAndPresetHeze, ConfigAndPresetIzar, get_extra_fields,
 };
 pub use enr_fork_id::EnrForkId;
 pub use eth_spec::{EthSpec, EthSpecId, GNOSIS, GnosisEthSpec, MainnetEthSpec, MinimalEthSpec};
@@ -37,7 +37,7 @@ pub use list_ref::ListRef;
 pub use non_zero_usize::new_non_zero_usize;
 pub use preset::{
     AltairPreset, BasePreset, BellatrixPreset, CapellaPreset, DenebPreset, ElectraPreset,
-    FuluPreset, GloasPreset, HezePreset,
+    FuluPreset, GloasPreset, HezePreset, IzarPreset,
 };
 pub use relative_epoch::{Error as RelativeEpochError, RelativeEpoch};
 pub use signing_data::{SignedRoot, SigningData};
@@ -53,6 +53,8 @@ pub(crate) use chain_spec::{
 pub type Hash256 = alloy_primitives::B256;
 pub type Uint256 = alloy_primitives::U256;
 pub type Hash64 = alloy_primitives::B64;
+pub type Bytes40 = alloy_primitives::FixedBytes<40>;
+pub type Bytes80 = alloy_primitives::FixedBytes<80>;
 pub type Address = alloy_primitives::Address;
 pub type VersionedHash = Hash256;
 pub type MerkleProof = Vec<Hash256>;

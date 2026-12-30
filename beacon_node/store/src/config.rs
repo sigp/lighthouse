@@ -232,6 +232,17 @@ impl StoreItem for OnDiskStoreConfig {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Display, EnumString, VariantNames,
+)]
+#[strum(serialize_all = "lowercase")]
+pub enum DatabaseBackend {
+    #[cfg(feature = "leveldb")]
+    LevelDb,
+    #[cfg(feature = "redb")]
+    Redb,
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -264,15 +275,4 @@ mod test {
         let config_out = OnDiskStoreConfig::from_store_bytes(&bytes).unwrap();
         assert_eq!(config_out, config);
     }
-}
-
-#[derive(
-    Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Display, EnumString, VariantNames,
-)]
-#[strum(serialize_all = "lowercase")]
-pub enum DatabaseBackend {
-    #[cfg(feature = "leveldb")]
-    LevelDb,
-    #[cfg(feature = "redb")]
-    Redb,
 }

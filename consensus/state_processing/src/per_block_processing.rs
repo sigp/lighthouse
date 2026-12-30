@@ -210,7 +210,9 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     process_randao(state, block, verify_randao, ctxt, spec)?;
-    process_eth1_data(state, block.body().eth1_data())?;
+    if !state.fork_name_unchecked().heze_enabled() {
+        process_eth1_data(state, block.body().eth1_data()?)?;
+    }
     process_operations(
         state,
         block.body(),
@@ -360,10 +362,10 @@ pub fn process_eth1_data<E: EthSpec>(
     eth1_data: &Eth1Data,
 ) -> Result<(), BeaconStateError> {
     if let Some(new_eth1_data) = get_new_eth1_data(state, eth1_data)? {
-        *state.eth1_data_mut() = new_eth1_data;
+        *state.eth1_data_mut()? = new_eth1_data;
     }
 
-    state.eth1_data_votes_mut().push(eth1_data.clone())?;
+    state.eth1_data_votes_mut()?.push(eth1_data.clone())?;
 
     Ok(())
 }
@@ -373,9 +375,9 @@ pub fn process_eth1_data<E: EthSpec>(
 pub fn get_new_eth1_data<E: EthSpec>(
     state: &BeaconState<E>,
     eth1_data: &Eth1Data,
-) -> Result<Option<Eth1Data>, ArithError> {
+) -> Result<Option<Eth1Data>, BeaconStateError> {
     let num_votes = state
-        .eth1_data_votes()
+        .eth1_data_votes()?
         .iter()
         .filter(|vote| *vote == eth1_data)
         .count();
@@ -564,11 +566,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     block: BeaconBlockRef<'_, E, Payload>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
-    let bid_parent_block_hash = block
-        .body()
-        .signed_execution_payload_bid()?
-        .message
-        .parent_block_hash;
+    let bid_parent_block_hash = block.body().execution_payload_bid()?.parent_block_hash;
     let parent_bid = state.latest_execution_payload_bid()?;
     let requests = block.body().parent_execution_requests()?;
 
@@ -591,7 +589,9 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
         }
     );
 
-    apply_parent_execution_payload(state, requests, spec)
+    // TODO(heze): use the Heze variant once the payload envelope is fork-aware:
+    // https://github.com/sigp/lighthouse/pull/10797
+    apply_parent_execution_payload(state, ExecutionRequestsRef::Gloas(requests), spec)
 }
 
 /// Apply the parent execution payload's deferred effects to the state.
@@ -602,7 +602,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
 /// 3. Updates `execution_payload_availability` and `latest_block_hash`
 pub fn apply_parent_execution_payload<E: EthSpec>(
     state: &mut BeaconState<E>,
-    requests: &ExecutionRequestsGloas<E>,
+    requests: ExecutionRequestsRef<'_, E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
     let parent_bid = state.latest_execution_payload_bid()?;
@@ -640,11 +640,32 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     }
 
     // Process execution requests from the parent's payload
-    process_operations::process_deposit_requests(state, &requests.deposits, spec)?;
-    process_operations::process_withdrawal_requests(state, &requests.withdrawals, spec)?;
-    process_operations::process_consolidation_requests(state, &requests.consolidations, spec)?;
-    process_operations::process_builder_deposit_requests(state, &requests.builder_deposits, spec)?;
-    process_operations::process_builder_exit_requests(state, &requests.builder_exits, spec)?;
+    process_operations::process_deposit_requests(state, requests.deposits_gloas()?, spec)?;
+    process_operations::process_withdrawal_requests(state, requests.withdrawals_gloas()?, spec)?;
+    process_operations::process_consolidation_requests(
+        state,
+        requests.consolidations_gloas()?,
+        spec,
+    )?;
+    process_operations::process_builder_deposit_requests(
+        state,
+        requests.builder_deposits()?,
+        spec,
+    )?;
+    process_operations::process_builder_exit_requests(state, requests.builder_exits()?, spec)?;
+    // [New in Heze:EIP8483]
+    if let ExecutionRequestsRef::Heze(requests) = requests {
+        process_operations::process_validator_pq_registration_requests(
+            state,
+            &requests.validator_pq_registrations,
+            spec,
+        )?;
+        process_operations::process_builder_pq_registration_requests(
+            state,
+            &requests.builder_pq_registrations,
+            spec,
+        )?;
+    }
 
     // Update execution payload availability for the parent slot
     let availability_index = parent_slot
@@ -664,30 +685,43 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
 /// Deposit requests are deliberately unbounded (see the `deposit_requests_greater_than_electra_max`
 /// spec test).
 pub fn verify_execution_request_list_lengths<E: EthSpec>(
-    requests: &ExecutionRequestsGloas<E>,
+    requests: ExecutionRequestsRef<'_, E>,
 ) -> Result<(), BlockProcessingError> {
-    let checks = [
+    let mut checks = vec![
         (
             "withdrawal_requests",
-            requests.withdrawals.len(),
+            requests.withdrawals_gloas()?.len(),
             E::MaxWithdrawalRequestsPerPayload::to_usize(),
         ),
         (
             "consolidation_requests",
-            requests.consolidations.len(),
+            requests.consolidations_gloas()?.len(),
             E::MaxConsolidationRequestsPerPayload::to_usize(),
         ),
         (
             "builder_deposit_requests",
-            requests.builder_deposits.len(),
+            requests.builder_deposits()?.len(),
             E::MaxBuilderDepositRequestsPerPayload::to_usize(),
         ),
         (
             "builder_exit_requests",
-            requests.builder_exits.len(),
+            requests.builder_exits()?.len(),
             E::MaxBuilderExitRequestsPerPayload::to_usize(),
         ),
     ];
+    // [New in Heze:EIP8483]
+    if let ExecutionRequestsRef::Heze(requests) = requests {
+        checks.push((
+            "validator_pq_registration_requests",
+            requests.validator_pq_registrations.len(),
+            E::MaxValidatorPqRegistrationRequestsPerPayload::to_usize(),
+        ));
+        checks.push((
+            "builder_pq_registration_requests",
+            requests.builder_pq_registrations.len(),
+            E::MaxBuilderPqRegistrationRequestsPerPayload::to_usize(),
+        ));
+    }
     for (kind, length, max) in checks {
         block_verify!(
             length <= max,

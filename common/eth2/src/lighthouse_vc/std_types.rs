@@ -64,7 +64,7 @@ mod serde_option_auth_data {
     }
 }
 
-pub use eip_3076::Interchange;
+pub use eip_3076::InterchangeV5;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct GetFeeRecipientResponse {
@@ -143,44 +143,6 @@ pub struct BuilderEntry {
     pub builder_boost_factor: Option<Quoted<u64>>,
 }
 
-#[cfg(test)]
-mod builder_config_tests {
-    use super::*;
-
-    #[test]
-    fn builder_config_uses_keymanager_json_encoding() {
-        let json = serde_json::json!({
-            "min_bid": "3",
-            "builder_boost_factor": "110",
-            "builders": [{
-                "url": "https://builder.example",
-                "auth_data": "0x0102",
-                "builder_pubkeys": [],
-                "max_execution_payment": "8"
-            }]
-        });
-        let config = serde_json::from_value::<BuilderConfig>(json.clone()).unwrap();
-        assert_eq!(serde_json::to_value(config).unwrap(), json);
-        assert_eq!(
-            serde_json::to_value(BuilderConfig::default()).unwrap(),
-            serde_json::json!({})
-        );
-        assert!(
-            serde_json::from_value::<BuilderConfig>(serde_json::json!({"min_bid": 3})).is_err()
-        );
-        for invalid in [
-            serde_json::json!({"min_bid": null}),
-            serde_json::json!({"min_bid": "01"}),
-            serde_json::json!({"min_bid": "+1"}),
-            serde_json::json!({"builders": null}),
-            serde_json::json!({"builders": [{"url": "https://builder.example", "auth_data": null}]}),
-            serde_json::json!({"builders": [{"url": "https://builder.example", "builder_pubkeys": null}]}),
-        ] {
-            assert!(serde_json::from_value::<BuilderConfig>(invalid).is_err());
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct AuthResponse {
     pub token_path: String,
@@ -220,7 +182,7 @@ impl std::ops::Deref for KeystoreJsonStr {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct InterchangeJsonStr(#[serde(with = "serde_utils::json_str")] pub Interchange);
+pub struct InterchangeJsonStr(#[serde(with = "serde_utils::json_str")] pub InterchangeV5);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ImportKeystoresResponse {
@@ -268,7 +230,7 @@ pub struct DeleteKeystoresRequest {
 pub struct DeleteKeystoresResponse {
     pub data: Vec<Status<DeleteKeystoreStatus>>,
     #[serde(with = "serde_utils::json_str")]
-    pub slashing_protection: Interchange,
+    pub slashing_protection: InterchangeV5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -340,4 +302,42 @@ pub struct DeleteRemotekeysResponse {
 pub struct GetGraffitiResponse {
     pub pubkey: PublicKeyBytes,
     pub graffiti: String,
+}
+
+#[cfg(test)]
+mod builder_config_tests {
+    use super::*;
+
+    #[test]
+    fn builder_config_uses_keymanager_json_encoding() {
+        let json = serde_json::json!({
+            "min_bid": "3",
+            "builder_boost_factor": "110",
+            "builders": [{
+                "url": "https://builder.example",
+                "auth_data": "0x0102",
+                "builder_pubkeys": [],
+                "max_execution_payment": "8"
+            }]
+        });
+        let config = serde_json::from_value::<BuilderConfig>(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(config).unwrap(), json);
+        assert_eq!(
+            serde_json::to_value(BuilderConfig::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(
+            serde_json::from_value::<BuilderConfig>(serde_json::json!({"min_bid": 3})).is_err()
+        );
+        for invalid in [
+            serde_json::json!({"min_bid": null}),
+            serde_json::json!({"min_bid": "01"}),
+            serde_json::json!({"min_bid": "+1"}),
+            serde_json::json!({"builders": null}),
+            serde_json::json!({"builders": [{"url": "https://builder.example", "auth_data": null}]}),
+            serde_json::json!({"builders": [{"url": "https://builder.example", "builder_pubkeys": null}]}),
+        ] {
+            assert!(serde_json::from_value::<BuilderConfig>(invalid).is_err());
+        }
+    }
 }

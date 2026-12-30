@@ -28,10 +28,11 @@ use tree_hash::TreeHash;
 use types::consts::gloas::BUILDER_INDEX_SELF_BUILD;
 use types::{
     Address, Attestation, AttestationGloas, AttesterSlashing, AttesterSlashingGloas, BeaconBlock,
-    BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockGloas, BeaconBlockHeze, BeaconState,
-    BeaconStateError, BlobsList, BuilderIndex, Deposit, Eth1Data, EthSpec, ExecutionBlockHash,
-    ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequestsGloas, FullPayload, Graffiti,
-    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
+    BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockGloas,
+    BeaconBlockHeze, BeaconBlockIzar, BeaconState, BeaconStateError, BlobsList, BuilderIndex,
+    Deposit, Eth1Data, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
+    ExecutionRequestsGloas, ExecutionRequestsRef, FullPayload, Graffiti, Hash256,
+    IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
     SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
@@ -91,7 +92,7 @@ pub struct PartialBeaconBlock<E: EthSpec> {
     proposer_index: u64,
     parent_root: Hash256,
     randao_reveal: Signature,
-    eth1_data: Eth1Data,
+    eth1_data: Option<Eth1Data>,
     graffiti: Graffiti,
     proposer_slashings: Vec<ProposerSlashing>,
     attester_slashings: Vec<AttesterSlashingGloas<E>>,
@@ -444,17 +445,27 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // payload applied, or block processing would apply it twice.
         let mut ops_state = state.clone();
         if should_build_on_full {
-            apply_parent_execution_payload(&mut ops_state, parent_execution_requests, &self.spec)?;
+            apply_parent_execution_payload(
+                &mut ops_state,
+                ExecutionRequestsRef::Gloas(parent_execution_requests),
+                &self.spec,
+            )?;
         }
 
         let proposer_index = state.get_beacon_proposer_index(state.slot(), &self.spec)? as u64;
 
         let slashings_and_exits_span = debug_span!("get_slashings_and_exits").entered();
         let (mut proposer_slashings, mut attester_slashings, mut voluntary_exits) =
-            self.op_pool.get_slashings_and_exits(&ops_state, &self.spec);
+            self.op_pool.select_slashings_and_exits(
+                &ops_state,
+                &self.spec,
+                !self
+                    .config
+                    .attester_slashings_disabled(ops_state.current_epoch(), &self.spec),
+            );
         drop(slashings_and_exits_span);
 
-        let eth1_data = state.eth1_data().clone();
+        let eth1_data = state.eth1_data().ok().cloned();
 
         let deposits = vec![];
 
@@ -716,7 +727,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 state_root: Hash256::ZERO,
                 body: BeaconBlockBodyGloas {
                     randao_reveal,
-                    eth1_data,
+                    eth1_data: eth1_data.ok_or_else(|| {
+                        BlockProductionError::InvalidBlockVariant(
+                            "Gloas block production requires Eth1 data".to_string(),
+                        )
+                    })?,
                     graffiti,
                     // The operation list lengths are bounded by the op pool packing limits above.
                     proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
@@ -750,7 +765,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 state_root: Hash256::ZERO,
                 body: BeaconBlockBodyHeze {
                     randao_reveal,
-                    eth1_data,
                     graffiti,
                     // The operation list lengths are bounded by the op pool packing limits above.
                     proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
@@ -759,7 +773,36 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         .map_err(BlockProductionError::SszTypesError)?,
                     attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
-                    deposits: ProgressiveVariableList::try_from_iter(deposits)
+                    voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
+                        .map_err(BlockProductionError::SszTypesError)?,
+                    sync_aggregate,
+                    bls_to_execution_changes: ProgressiveVariableList::try_from_iter(
+                        bls_to_execution_changes,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    parent_execution_requests,
+                    signed_execution_payload_bid,
+                    payload_attestations: ProgressiveVariableList::try_from_iter(
+                        payload_attestations,
+                    )
+                    .map_err(BlockProductionError::SszTypesError)?,
+                    _phantom: PhantomData::<FullPayload<T::EthSpec>>,
+                },
+            }),
+            BeaconState::Izar(_) => BeaconBlock::Izar(BeaconBlockIzar {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Hash256::ZERO,
+                body: BeaconBlockBodyIzar {
+                    randao_reveal,
+                    graffiti,
+                    // The operation list lengths are bounded by the op pool packing limits above.
+                    proposer_slashings: ProgressiveVariableList::try_from_iter(proposer_slashings)
+                        .map_err(BlockProductionError::SszTypesError)?,
+                    attester_slashings: ProgressiveVariableList::try_from_iter(attester_slashings)
+                        .map_err(BlockProductionError::SszTypesError)?,
+                    attestations: ProgressiveVariableList::try_from_iter(attestations)
                         .map_err(BlockProductionError::SszTypesError)?,
                     voluntary_exits: ProgressiveVariableList::try_from_iter(voluntary_exits)
                         .map_err(BlockProductionError::SszTypesError)?,
@@ -1343,7 +1386,7 @@ fn get_execution_payload_gloas<T: BeaconChainTypes>(
             let mut withdrawals_state = state.clone();
             apply_parent_execution_payload(
                 &mut withdrawals_state,
-                &envelope.execution_requests,
+                ExecutionRequestsRef::Gloas(&envelope.execution_requests),
                 spec,
             )?;
             Withdrawals::<T::EthSpec>::from(get_expected_withdrawals(&withdrawals_state, spec)?)

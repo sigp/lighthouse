@@ -29,7 +29,7 @@ use execution_layer::test_utils::{
     MockBuilder, Operation, mock_builder_extra_data, mock_el_extra_data,
 };
 use fixed_bytes::FixedBytesExtended;
-use fork_choice::PayloadStatus;
+use fork_choice::{ForkChoiceStore, PayloadStatus};
 use futures::FutureExt;
 use futures::stream::{Stream, StreamExt};
 use http_api::{
@@ -362,10 +362,10 @@ impl ApiTester {
         }
     }
 
-    pub async fn new_from_genesis() -> Self {
+    pub async fn new_from_genesis(spec: ChainSpec) -> Self {
         let harness = Arc::new(
             BeaconChainHarness::builder(E::default())
-                .default_spec()
+                .spec(Arc::new(spec))
                 .deterministic_keypairs(VALIDATOR_COUNT)
                 .deterministic_withdrawal_keypairs(VALIDATOR_COUNT)
                 .fresh_ephemeral_store()
@@ -4407,7 +4407,12 @@ impl ApiTester {
     }
 
     pub async fn test_get_config_spec(self) -> Self {
-        let result = if self.chain.spec.is_heze_scheduled() {
+        let result = if self.chain.spec.is_izar_scheduled() {
+            self.client
+                .get_config_spec::<ConfigAndPresetIzar>()
+                .await
+                .map(|res| ConfigAndPreset::Izar(res.data))
+        } else if self.chain.spec.is_heze_scheduled() {
             self.client
                 .get_config_spec::<ConfigAndPresetHeze>()
                 .await
@@ -10092,6 +10097,60 @@ impl ApiTester {
         self
     }
 
+    pub async fn test_get_lighthouse_attestation_weight(self) -> Self {
+        let attestations = &self.single_attestations;
+        let slot = attestations[0].data.slot;
+        let (expected_weight, expected_committee_weight) = {
+            let fork_choice = self.chain.canonical_head.fork_choice_read_lock();
+            let justified = fork_choice.fc_store().justified_balances();
+            let weight: u64 = attestations
+                .iter()
+                .map(|attestation| {
+                    justified.effective_balances[attestation.attester_index as usize]
+                })
+                .sum();
+            (
+                weight,
+                justified.total_effective_balance / E::slots_per_epoch(),
+            )
+        };
+
+        let weights = self
+            .client
+            .get_lighthouse_attestation_weight()
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(weights.committee_weight_gwei, expected_committee_weight);
+        assert!(weights.slots.iter().all(|s| s.slot != slot));
+
+        let fork_name = self.chain.spec.fork_name_at_slot::<E>(slot);
+        self.client
+            .post_beacon_pool_attestations_v2::<E>(attestations.clone(), fork_name)
+            .await
+            .unwrap();
+
+        let slot_weights = self
+            .client
+            .get_lighthouse_attestation_weight()
+            .await
+            .unwrap()
+            .data
+            .slots
+            .into_iter()
+            .find(|s| s.slot == slot)
+            .expect("slot of the posted attestations");
+        assert_eq!(slot_weights.voters, attestations.len() as u64);
+        assert_eq!(slot_weights.equivocating_weight_gwei, 0);
+        assert_eq!(slot_weights.weights.len(), 1);
+        assert_eq!(
+            slot_weights.weights[0].block_root,
+            attestations[0].data.beacon_block_root
+        );
+        assert_eq!(slot_weights.weights[0].weight_gwei, expected_weight);
+        self
+    }
+
     pub async fn test_get_events(self) -> Self {
         // Subscribe to all events
         let topics = vec![
@@ -10511,20 +10570,16 @@ impl ApiTester {
         let signed_block = self.next_block.signed_block();
         let block_root = signed_block.canonical_root();
         let next_slot = signed_block.slot();
-        let bid = signed_block
-            .message()
-            .body()
-            .signed_execution_payload_bid()
-            .ok();
+        let bid = signed_block.message().body().execution_payload_bid().ok();
 
         let expected_block = EventKind::Block(SseBlock {
             block: block_root,
             slot: next_slot,
             execution_optimistic: false,
             builder_index: bid.as_ref().map(|bid| Quoted {
-                value: bid.message.builder_index,
+                value: bid.builder_index,
             }),
-            block_hash: bid.map(|bid| bid.message.block_hash),
+            block_hash: bid.map(|bid| bid.block_hash),
         });
 
         let expected_head = EventKind::Head(SseHead {
@@ -10607,9 +10662,9 @@ impl ApiTester {
             .unwrap()
             .data;
 
-        let signed_bid = block.body().signed_execution_payload_bid().unwrap();
-        let expected_builder_index = signed_bid.message.builder_index;
-        let expected_block_hash = signed_bid.message.block_hash;
+        let bid = block.body().execution_payload_bid().unwrap();
+        let expected_builder_index = bid.builder_index;
+        let expected_block_hash = bid.block_hash;
         assert_eq!(expected_builder_index, BUILDER_INDEX_SELF_BUILD);
         let signed_block = block.sign(&sk, &fork, genesis_validators_root, &self.chain.spec);
         let block_root = signed_block.canonical_root();
@@ -11088,6 +11143,18 @@ async fn get_events_altair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_lighthouse_attestation_weight() {
+    let config = ApiTesterConfig {
+        spec: ForkName::Electra.make_genesis_spec(E::default_spec()),
+        ..<_>::default()
+    };
+    ApiTester::new_from_config(config)
+        .await
+        .test_get_lighthouse_attestation_weight()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_electra() {
     let mut config = ApiTesterConfig::default();
     config.spec.altair_fork_epoch = Some(Epoch::new(0));
@@ -11103,7 +11170,7 @@ async fn get_events_electra() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_events_from_genesis() {
-    ApiTester::new_from_genesis()
+    ApiTester::new_from_genesis(test_spec::<E>())
         .await
         .test_get_events_from_genesis()
         .await;
@@ -11134,6 +11201,7 @@ async fn get_head_v2_events_pre_gloas() {
     config.spec.deneb_fork_epoch = Some(Epoch::new(0));
     config.spec.electra_fork_epoch = Some(Epoch::new(0));
     config.spec.fulu_fork_epoch = Some(Epoch::new(0));
+    config.spec.gloas_fork_epoch = None;
     ApiTester::new_from_config(config)
         .await
         .test_get_head_v2_events_pre_gloas()
@@ -11428,6 +11496,29 @@ async fn beacon_pools_post_attester_slashings_invalid_v1() {
         .await
         .test_post_beacon_pool_attester_slashings_invalid_v1()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gloas_api_refuses_attester_slashing_without_broadcast() {
+    let mut spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    spec.attester_slashings_disabled_epoch = Epoch::new(0);
+    let mut tester = ApiTester::new_from_genesis(spec).await;
+    let slashing = tester.harness.make_attester_slashing(vec![0]);
+    let error = tester
+        .client
+        .post_beacon_pool_attester_slashings_v2(&slashing, ForkName::Gloas)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("AttesterSlashingsDisabled"));
+    assert_eq!(tester.chain.op_pool.num_attester_slashings(), 0);
+    assert!(
+        tester
+            .network_rx
+            .network_recv
+            .recv()
+            .now_or_never()
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

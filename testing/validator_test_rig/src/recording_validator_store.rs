@@ -96,6 +96,14 @@ impl<S: ValidatorStore + 'static> ValidatorStore for RecordingValidatorStore<S> 
         self.inner.determine_builder_boost_factor(validator_pubkey)
     }
 
+    fn validator_definitions_builder_boost_factor(
+        &self,
+        validator_pubkey: &PublicKeyBytes,
+    ) -> Option<u64> {
+        self.inner
+            .validator_definitions_builder_boost_factor(validator_pubkey)
+    }
+
     async fn randao_reveal(
         &self,
         validator_pubkey: PublicKeyBytes,
