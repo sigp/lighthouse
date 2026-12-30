@@ -17,6 +17,7 @@ pub struct ValidatorPqRegistration {
     pub pq_data: Bytes80,
     #[serde(with = "serde_utils::quoted_u64")]
     pub target_index: u64,
+    #[serde(with = "serde_utils::quoted_u16")]
     pub sweep_threshold: u16,
     pub slot: Slot,
 }
@@ -26,4 +27,20 @@ mod tests {
     use super::*;
 
     ssz_and_tree_hash_tests!(ValidatorPqRegistration);
+
+    #[test]
+    fn quoted_sweep_threshold() {
+        let registration = ValidatorPqRegistration {
+            validator_index: 1,
+            pq_data: Bytes80::ZERO,
+            target_index: 2,
+            sweep_threshold: 2048,
+            slot: Slot::new(3),
+        };
+
+        let value = serde_json::to_value(&registration).unwrap();
+        assert_eq!(value["sweep_threshold"], "2048");
+        let decoded: ValidatorPqRegistration = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, registration);
+    }
 }
