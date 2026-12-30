@@ -1288,7 +1288,6 @@ fn pq_consolidation_target(pq_data: &Bytes80) -> Option<PublicKeyBytes> {
         .and_then(|bytes| PublicKeyBytes::deserialize(bytes).ok())
 }
 
-// Make sure to build the pubkey cache before calling this function
 pub fn process_validator_pq_registration_requests<E: EthSpec>(
     state: &mut BeaconState<E>,
     requests: &[ValidatorPqRegistrationRequest],
@@ -1298,6 +1297,7 @@ pub fn process_validator_pq_registration_requests<E: EthSpec>(
         return Ok(());
     }
 
+    state.update_pubkey_cache()?;
     let mut index = ValidatorPqRegistrationIndex::new(state, requests)?;
     for request in requests {
         process_validator_pq_registration_request(state, request, &mut index, spec)?;

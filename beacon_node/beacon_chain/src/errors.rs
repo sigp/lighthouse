@@ -297,6 +297,7 @@ easy_from_to!(AttestationError, BeaconChainError);
 
 #[derive(Debug)]
 pub enum BlockProductionError {
+    InconsistentFork(InconsistentFork),
     UnableToGetBlockRootFromState,
     UnableToReadSlot,
     /// No viable payload bid was available (no local build and no eligible external bid).

@@ -954,6 +954,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                 ExecutionRequests::Electra(requests) => ExecutionRequestsRef::Electra(requests),
                 ExecutionRequests::Gloas(requests) => ExecutionRequestsRef::Gloas(requests),
                 ExecutionRequests::Heze(requests) => ExecutionRequestsRef::Heze(requests),
+                ExecutionRequests::Izar(requests) => ExecutionRequestsRef::Izar(requests),
             };
             calculate_execution_block_hash(
                 execution_payload.to_ref(),

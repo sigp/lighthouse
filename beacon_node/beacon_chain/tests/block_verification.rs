@@ -338,8 +338,9 @@ fn update_proposal_signatures(
 fn update_envelope_block_root(snapshot: &mut SegmentSnapshot) {
     if let Some(envelope) = snapshot.execution_envelope.as_ref() {
         let mut envelope = envelope.as_ref().clone();
-        envelope.message.beacon_block_root = snapshot.beacon_block.canonical_root();
-        envelope.message.parent_beacon_block_root = snapshot.beacon_block.parent_root();
+        *envelope.message_mut().beacon_block_root_mut() = snapshot.beacon_block.canonical_root();
+        *envelope.message_mut().parent_beacon_block_root_mut() =
+            snapshot.beacon_block.parent_root();
         snapshot.execution_envelope = Some(Arc::new(envelope));
     }
 }
@@ -2537,7 +2538,7 @@ async fn range_sync_block_new_gloas_rejects_slot_mismatch() {
         return;
     };
 
-    envelope.message.payload.slot_number += 1;
+    envelope.message_mut().payload_mut().slot_number += 1;
     let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
@@ -2558,7 +2559,7 @@ async fn range_sync_block_new_gloas_rejects_builder_index_mismatch() {
         return;
     };
 
-    envelope.message.builder_index += 1;
+    *envelope.message_mut().builder_index_mut() += 1;
     let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
@@ -2579,7 +2580,7 @@ async fn range_sync_block_new_gloas_rejects_block_hash_mismatch() {
         return;
     };
 
-    envelope.message.payload.block_hash = ExecutionBlockHash::repeat_byte(0x22);
+    envelope.message_mut().payload_mut().block_hash = ExecutionBlockHash::repeat_byte(0x22);
     let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
@@ -3133,7 +3134,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     let mut envelope = envelope.unwrap();
 
     // Manually modify the envelope signature
-    envelope.signature = junk_signature();
+    *envelope.signature_mut() = junk_signature();
 
     let columns = generate_data_column_sidecars_from_block(&block, &harness.chain.spec);
     let bid = block.message().body().execution_payload_bid().unwrap();
@@ -3225,7 +3226,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let mut envelope2 =
         SignedExecutionPayloadEnvelope::clone(chain_dump[1].execution_envelope.as_ref().unwrap());
     // modify the envelope signature to make the envelope invalid
-    envelope2.signature = junk_signature();
+    *envelope2.signature_mut() = junk_signature();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
     let bid2 = block2.message().body().execution_payload_bid().unwrap();
     let available_envelope2 = AvailableEnvelope::new(

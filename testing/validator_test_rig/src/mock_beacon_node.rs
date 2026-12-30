@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::info;
 use types::{
-    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName, Hash256,
-    PayloadAttestationData, PayloadAttestationMessage, SignedBlindedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot, SyncCommitteeContribution,
-    SyncCommitteeMessage, SyncDuty,
+    ChainSpec, ConfigAndPreset, Epoch, EthSpec, ExecutionPayloadEnvelope, ForkName,
+    ForkVersionDecode, Hash256, PayloadAttestationData, PayloadAttestationMessage,
+    SignedBlindedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadEnvelope, Slot,
+    SyncCommitteeContribution, SyncCommitteeMessage, SyncDuty,
 };
 
 pub struct MockBeaconNode<E: EthSpec> {
@@ -673,7 +673,10 @@ impl<E: EthSpec> MockBeaconNode<E> {
         self.server
             .mock("POST", Matcher::Regex(path_pattern.to_string()))
             .match_header("content-type", "application/octet-stream")
-            .match_header(CONSENSUS_VERSION_HEADER, "gloas")
+            .match_header(
+                CONSENSUS_VERSION_HEADER,
+                Matcher::Regex("^(gloas|heze|izar)$".to_string()),
+            )
             .match_header(
                 BLOB_DATA_INCLUDED_HEADER,
                 blob_data_included.to_string().as_str(),
@@ -688,8 +691,11 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(body)
-                    .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
+                let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes_by_fork(
+                    body,
+                    request_fork(request),
+                )
+                .expect("Failed to deserialize SignedExecutionPayloadEnvelope from SSZ");
                 execution_payload_envelope.lock().unwrap().push(envelope);
                 vec![]
             })
@@ -704,7 +710,11 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_status(200)
             .with_body_from_request(move |request| {
                 let body = request.body().expect("Failed to get request body");
-                let contents = SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes(body)
+                let contents =
+                    SignedExecutionPayloadEnvelopeContents::<E>::from_ssz_bytes_for_fork(
+                        body,
+                        request_fork(request),
+                    )
                     .expect(
                         "Failed to deserialize SignedExecutionPayloadEnvelopeContents from SSZ",
                     );
@@ -781,4 +791,14 @@ impl<E: EthSpec> MockBeaconNode<E> {
             .with_body(r#"{"message":"Internal server error"}"#)
             .create()
     }
+}
+
+/// The fork in the `Eth-Consensus-Version` header of a request.
+fn request_fork(request: &mockito::Request) -> ForkName {
+    request
+        .header(CONSENSUS_VERSION_HEADER)
+        .first()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .expect("Request should have a valid Eth-Consensus-Version header")
 }
