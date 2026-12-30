@@ -1442,17 +1442,14 @@ where
             slot_number: post_state.slot(),
             ..Default::default()
         };
-        let builder_index = bid.builder_index;
-        let beacon_block_root = block.canonical_root();
-        let parent_beacon_block_root = post_state.latest_block_header().parent_root;
         let fork_name = block.fork_name_unchecked();
         let envelope = ExecutionPayloadEnvelope::new(
             fork_name,
             payload,
             ExecutionRequests::empty(fork_name).expect("Gloas and later forks have requests"),
-            builder_index,
-            beacon_block_root,
-            parent_beacon_block_root,
+            bid.builder_index,
+            block.canonical_root(),
+            post_state.latest_block_header().parent_root,
         )
         .expect("empty requests match the block's fork");
 
