@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use tracing::warn;
-use types::{EthSpec, Hash256, IndexedAttestation};
+use types::{Epoch, EthSpec, Hash256, IndexedAttestation};
 
 /// Hard cap on validator indices accepted by the slasher.
 ///
@@ -20,6 +20,7 @@ const MAX_VALIDATOR_INDEX: u64 = 8_388_608;
 #[derive(Debug, Default)]
 pub struct AttestationQueue<E: EthSpec> {
     pub queue: Mutex<SimpleBatch<E>>,
+    izar_votes: Mutex<BTreeMap<Epoch, BTreeMap<u64, Vec<Hash256>>>>,
 }
 
 pub type SimpleBatch<E> = Vec<Arc<IndexedAttesterRecord<E>>>;
@@ -105,6 +106,38 @@ impl<E: EthSpec> AttestationBatch<E> {
 }
 
 impl<E: EthSpec> AttestationQueue<E> {
+    /// Bound extra XMSS verification for conflicting gossip votes. Keep the current and previous
+    /// epochs, which are the only attesting sets eligible for gossip validation.
+    pub(crate) fn reserve_izar_vote(
+        &self,
+        data_root: Hash256,
+        validator_index: u64,
+        target_epoch: Epoch,
+        current_epoch: Epoch,
+    ) -> bool {
+        const MAX_VOTES_PER_VALIDATOR: usize = 4;
+
+        let mut votes = self.izar_votes.lock();
+        let oldest_epoch = current_epoch.saturating_sub(1_u64);
+        while votes
+            .first_key_value()
+            .is_some_and(|(epoch, _)| *epoch < oldest_epoch)
+        {
+            votes.pop_first();
+        }
+        let validator_votes = votes
+            .entry(target_epoch)
+            .or_default()
+            .entry(validator_index)
+            .or_default();
+        if validator_votes.len() >= MAX_VOTES_PER_VALIDATOR || validator_votes.contains(&data_root)
+        {
+            return false;
+        }
+        validator_votes.push(data_root);
+        true
+    }
+
     pub fn queue(&self, attestation: IndexedAttestation<E>) {
         let attester_record = AttesterRecord::from(attestation.clone());
         let indexed_record = IndexedAttesterRecord::new(attestation, attester_record);
@@ -125,5 +158,26 @@ impl<E: EthSpec> AttestationQueue<E> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::MinimalEthSpec;
+
+    #[test]
+    fn izar_differing_votes_are_deduplicated_and_bounded() {
+        let queue = AttestationQueue::<MinimalEthSpec>::default();
+        let epoch = Epoch::new(2);
+        for byte in 0..4 {
+            let root = Hash256::repeat_byte(byte);
+            assert!(queue.reserve_izar_vote(root, 7, epoch, epoch));
+            assert!(!queue.reserve_izar_vote(root, 7, epoch, epoch));
+        }
+        assert!(!queue.reserve_izar_vote(Hash256::repeat_byte(4), 7, epoch, epoch));
+        assert!(queue.reserve_izar_vote(Hash256::repeat_byte(4), 8, epoch, epoch));
+        assert!(queue.reserve_izar_vote(Hash256::ZERO, 7, epoch + 2, epoch + 2));
+        assert!(!queue.izar_votes.lock().contains_key(&epoch));
     }
 }

@@ -79,6 +79,21 @@ impl<E: EthSpec> Slasher<E> {
         self.attestation_queue.len()
     }
 
+    pub fn reserve_izar_vote(
+        &self,
+        data_root: types::Hash256,
+        validator_index: u64,
+        target_epoch: Epoch,
+        current_epoch: Epoch,
+    ) -> bool {
+        self.attestation_queue.reserve_izar_vote(
+            data_root,
+            validator_index,
+            target_epoch,
+            current_epoch,
+        )
+    }
+
     /// Accept an attestation from the network and queue it for processing.
     pub fn accept_attestation(&self, attestation: IndexedAttestation<E>) {
         self.attestation_queue.queue(attestation);

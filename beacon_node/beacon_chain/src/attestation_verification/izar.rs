@@ -9,6 +9,7 @@ use state_processing::{
     VerifySignatures, per_block_processing::is_valid_indexed_attestation,
     state_advance::complete_state_advance,
 };
+use tree_hash::TreeHash;
 use types::{
     EthSpec, IndexedAttestation, IndexedAttestationIzar, RelativeEpoch, SingleAttestationIzar,
     SubnetId,
@@ -35,7 +36,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             .read()
             .validator_has_been_observed(target, index as usize)
             .map_err(BeaconChainError::from)?;
-        if is_seen {
+        if is_seen && self.slasher.is_none() {
             return Err(Error::PriorAttestationKnown {
                 validator_index: index,
                 epoch: target,
@@ -115,9 +116,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             data: data.clone(),
             signature: vec![attestation.signature.clone()].try_into()?,
         });
-        is_valid_indexed_attestation(&state, indexed.to_ref(), VerifySignatures::True, &self.spec)
-            .map_err(|_| Error::InvalidSignature)?;
-
         verify_attestation_target_root::<T::EthSpec>(&block, data)?;
         if !verify_attestation_is_finalized_checkpoint_or_descendant(data, self) {
             return Err(Error::HeadBlockFinalized {
@@ -153,6 +151,28 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 });
             }
         }
+        let observation = self
+            .slasher
+            .as_ref()
+            .map(|slasher| (slasher, data.tree_hash_root()));
+        if let Some((slasher, data_root)) = observation
+            && is_seen
+            && !slasher.reserve_izar_vote(data_root, index, target, self.epoch()?)
+        {
+            return Err(Error::PriorAttestationKnown {
+                validator_index: index,
+                epoch: target,
+            });
+        }
+        is_valid_indexed_attestation(&state, indexed.to_ref(), VerifySignatures::True, &self.spec)
+            .map_err(|_| Error::InvalidSignature)?;
+
+        if let Some((slasher, data_root)) = observation
+            && (is_seen || slasher.reserve_izar_vote(data_root, index, target, self.epoch()?))
+        {
+            slasher.accept_attestation(indexed.clone());
+        }
+
         if self
             .observed_gossip_attesters
             .write()
@@ -163,10 +183,6 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 validator_index: index,
                 epoch: target,
             });
-        }
-
-        if let Some(slasher) = self.slasher.as_ref() {
-            slasher.accept_attestation(indexed.clone());
         }
 
         Ok(VerifiedSingleAttestationIzar {
