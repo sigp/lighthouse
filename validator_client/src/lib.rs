@@ -464,6 +464,9 @@ impl<E: EthSpec> ProductionValidatorClient<E> {
             context.executor.clone(),
         ));
 
+        validator_store.check_izar_slashing_protection()
+            .map_err(|error| format!("Cannot enable Izar validator keys without usable slashing protection history: {error:?}"))?;
+
         // Ensure all validators are registered in doppelganger protection.
         validator_store.register_all_in_doppelganger_protection_if_enabled()?;
 

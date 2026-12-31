@@ -30,6 +30,8 @@ tracing = { workspace = true }
 types = { workspace = true }
 validator_metrics = { workspace = true }
 validator_store = { workspace = true }
+xmss = { workspace = true }
+xmss_leaf_counter = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }

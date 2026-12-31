@@ -678,7 +678,7 @@ impl InitializedValidators {
     }
 
     /// Iterate through all voting public keys in `self` that should be used when querying for duties.
-    /// These are BLS keys: no duty signs with an XMSS key yet.
+    /// The legacy duty service uses this BLS registry.
     pub fn iter_voting_pubkeys(&self) -> impl Iterator<Item = &PublicKeyBytes> {
         self.validators.keys()
     }
@@ -691,6 +691,11 @@ impl InitializedValidators {
         self.validators
             .get(voting_public_key)
             .map(|v| v.signing_method.clone())
+    }
+
+    /// Returns the unlocked signing method for a configured and enabled Izar validator.
+    pub fn xmss_signing_method(&self, pubkey: &XmssPublicKey) -> Option<Arc<XmssSigningMethod>> {
+        self.xmss_validators.get(pubkey).cloned()
     }
 
     /// Iterate through the enabled XMSS keys and how they sign.

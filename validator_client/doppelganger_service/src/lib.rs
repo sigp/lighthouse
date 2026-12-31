@@ -37,7 +37,9 @@ use logging::crit;
 use parking_lot::RwLock;
 use slot_clock::SlotClock;
 use std::collections::{HashMap, HashSet};
+use std::fmt::{Debug, Display};
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::Arc;
 use task_executor::ShutdownReason;
 use tokio::time::sleep;
@@ -201,9 +203,16 @@ async fn beacon_node_liveness<T: 'static + SlotClock>(
     }
 }
 
-#[derive(Default)]
-pub struct DoppelgangerService {
-    doppelganger_states: RwLock<HashMap<PublicKeyBytes, DoppelgangerState>>,
+pub struct DoppelgangerService<K = PublicKeyBytes> {
+    doppelganger_states: RwLock<HashMap<K, DoppelgangerState>>,
+}
+
+impl<K> Default for DoppelgangerService<K> {
+    fn default() -> Self {
+        Self {
+            doppelganger_states: RwLock::default(),
+        }
+    }
 }
 
 impl DoppelgangerService {
@@ -221,9 +230,57 @@ impl DoppelgangerService {
         T: 'static + SlotClock,
         V: ValidatorStore<E = E> + Send + Sync + 'static,
     {
-        // Define the `get_index` function as one that uses the validator store.
-        let get_index = move |pubkey| validator_store.validator_index(&pubkey);
+        service.start_with_index_lookup(context, beacon_nodes, slot_clock, move |pubkey| {
+            validator_store.validator_index(&pubkey)
+        })
+    }
 
+    /// Returns the current status of the `validator` in the doppelganger protection process.
+    pub fn validator_status(&self, validator: PublicKeyBytes) -> DoppelgangerStatus {
+        self.doppelganger_states
+            .read()
+            .get(&validator)
+            .map(|v| {
+                if v.requires_further_checks() {
+                    DoppelgangerStatus::SigningDisabled(validator)
+                } else {
+                    DoppelgangerStatus::SigningEnabled(validator)
+                }
+            })
+            .unwrap_or_else(|| {
+                crit!(
+                    msg = "preventing validator from performing duties",
+                    pubkey = ?validator,
+                    "Validator unknown to doppelganger service"
+                );
+                DoppelgangerStatus::UnknownToDoppelganger(validator)
+            })
+    }
+}
+
+impl<K: Copy + Eq + Hash + Debug + Display + Send + Sync + 'static> DoppelgangerService<K> {
+    pub fn contains(&self, validator: K) -> bool {
+        self.doppelganger_states.read().contains_key(&validator)
+    }
+
+    pub fn can_sign(&self, validator: K) -> bool {
+        self.doppelganger_states
+            .read()
+            .get(&validator)
+            .is_some_and(|state| !state.requires_further_checks())
+    }
+
+    pub fn start_with_index_lookup<E, T>(
+        self: Arc<Self>,
+        context: RuntimeContext<E>,
+        beacon_nodes: Arc<BeaconNodeFallback<T>>,
+        slot_clock: T,
+        get_index: impl Fn(K) -> Option<u64> + Send + Sync + 'static,
+    ) -> Result<(), String>
+    where
+        E: EthSpec,
+        T: 'static + SlotClock,
+    {
         // Define the `get_liveness` function as one that queries the beacon node API.
         let get_liveness = move |current_epoch, validator_indices| {
             beacon_node_liveness::<T>(beacon_nodes.clone(), current_epoch, validator_indices)
@@ -263,7 +320,7 @@ impl DoppelgangerService {
                     }
 
                     if let Some(slot) = slot_clock.now()
-                        && let Err(e) = service
+                        && let Err(e) = self
                             .detect_doppelgangers::<E, _, _, _, _>(
                                 slot,
                                 &get_index,
@@ -284,35 +341,13 @@ impl DoppelgangerService {
         Ok(())
     }
 
-    /// Returns the current status of the `validator` in the doppelganger protection process.
-    pub fn validator_status(&self, validator: PublicKeyBytes) -> DoppelgangerStatus {
-        self.doppelganger_states
-            .read()
-            .get(&validator)
-            .map(|v| {
-                if v.requires_further_checks() {
-                    DoppelgangerStatus::SigningDisabled(validator)
-                } else {
-                    DoppelgangerStatus::SigningEnabled(validator)
-                }
-            })
-            .unwrap_or_else(|| {
-                crit!(
-                    msg = "preventing validator from performing duties",
-                    pubkey = ?validator,
-                    "Validator unknown to doppelganger service"
-                );
-                DoppelgangerStatus::UnknownToDoppelganger(validator)
-            })
-    }
-
     /// Register a new validator with the doppelganger service.
     ///
     /// Validators added during the genesis epoch will not have doppelganger protection applied to
     /// them.
     pub fn register_new_validator<T: SlotClock>(
         &self,
-        validator: PublicKeyBytes,
+        validator: K,
         slot_clock: &T,
         slots_per_epoch: u64,
     ) -> Result<(), String> {
@@ -364,7 +399,7 @@ impl DoppelgangerService {
     ) -> Result<(), String>
     where
         E: EthSpec,
-        I: Fn(PublicKeyBytes) -> Option<u64>,
+        I: Fn(K) -> Option<u64>,
         L: Fn(Epoch, Vec<u64>) -> F,
         F: Future<Output = LivenessResponses>,
         S: FnMut(),
@@ -397,9 +432,9 @@ impl DoppelgangerService {
     /// further doppelganger checks.
     ///
     /// Any validator with an unknown index will be omitted from these results.
-    fn compute_detection_indices_map<F>(&self, get_index: &F) -> HashMap<u64, PublicKeyBytes>
+    fn compute_detection_indices_map<F>(&self, get_index: &F) -> HashMap<u64, K>
     where
-        F: Fn(PublicKeyBytes) -> Option<u64>,
+        F: Fn(K) -> Option<u64>,
     {
         let detection_pubkeys = self
             .doppelganger_states
@@ -435,7 +470,7 @@ impl DoppelgangerService {
         &self,
         request_slot: Slot,
         liveness_responses: LivenessResponses,
-        indices_map: &HashMap<u64, PublicKeyBytes>,
+        indices_map: &HashMap<u64, K>,
         shutdown_func: &mut S,
     ) -> Result<(), String>
     where

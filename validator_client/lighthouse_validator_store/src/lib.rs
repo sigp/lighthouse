@@ -1,3 +1,5 @@
+mod izar;
+
 use account_utils::validator_definitions::{PasswordStorage, ValidatorDefinition};
 use bls::{AggregateSignature, PublicKeyBytes, Signature};
 use builder_types::{RequestAuth, SignedRequestAuth};
