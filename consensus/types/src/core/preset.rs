@@ -390,11 +390,46 @@ impl HezePreset {
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub struct IzarPreset {}
+pub struct IzarPreset {
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub ptc_size_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attesting_set_epochs: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub attesting_set_limit: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_effective_balance_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestations_izar: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_attestation_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_orbit_attestation_signatures_per_block: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_legacy_builder_deposit_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_validator_deposit_requests_per_payload: u64,
+    #[serde(with = "serde_utils::quoted_u64")]
+    pub max_pending_deposits_per_epoch_izar: u64,
+}
 
 impl IzarPreset {
     pub fn from_chain_spec<E: EthSpec>(_spec: &ChainSpec) -> Self {
-        Self {}
+        Self {
+            ptc_size_izar: E::PtcSizeIzar::to_u64(),
+            attesting_set_epochs: E::AttestingSetEpochs::to_u64(),
+            attesting_set_limit: E::AttestingSetLimit::to_u64(),
+            max_effective_balance_izar: E::MAX_EFFECTIVE_BALANCE_IZAR,
+            max_attestations_izar: E::MaxAttestationsIzar::to_u64(),
+            max_attestation_signatures_per_block: E::MaxAttestationSignaturesPerBlock::to_u64(),
+            max_orbit_attestation_signatures_per_block:
+                E::MaxOrbitAttestationSignaturesPerBlock::to_u64(),
+            max_legacy_builder_deposit_requests_per_payload:
+                E::MaxLegacyBuilderDepositRequestsPerPayload::to_u64(),
+            max_validator_deposit_requests_per_payload:
+                E::MaxValidatorDepositRequestsPerPayload::to_u64(),
+            max_pending_deposits_per_epoch_izar: E::MaxPendingDepositsPerEpochIzar::to_u64(),
+        }
     }
 }
 

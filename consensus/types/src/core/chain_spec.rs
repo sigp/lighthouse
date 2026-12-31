@@ -6,11 +6,13 @@ use fixed_bytes::FixedBytesExtended;
 use int_to_bytes::int_to_bytes4;
 use safe_arith::{ArithError, SafeArith};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_utils::quoted_u8::MaybeQuoted as MaybeQuotedU8;
 use serde_utils::quoted_u64::MaybeQuoted;
 use ssz::Encode;
 use ssz_types::RuntimeVariableList;
 use tracing::error;
 use tree_hash::TreeHash;
+use typenum::Unsigned;
 
 use crate::{
     consts::bellatrix::BASIS_POINTS,
@@ -289,6 +291,13 @@ pub struct ChainSpec {
     pub izar_fork_version: [u8; 4],
     /// The Izar fork epoch is optional, with `None` representing "Izar never happens".
     pub izar_fork_epoch: Option<Epoch>,
+    pub unregistered_validator_withdrawability_delay: Epoch,
+    pub activation_churn_limit_quotient_izar: u64,
+    pub core_size: u64,
+    pub orbit_size: u64,
+    pub core_entry_churn_limit_quotient: u64,
+    pub attestation_subnet_count_izar: u64,
+    pub subnets_per_node_izar: u8,
 
     /*
      * EIP-8560
@@ -1511,6 +1520,13 @@ impl ChainSpec {
              */
             izar_fork_version: [0x09, 0x00, 0x00, 0x00],
             izar_fork_epoch: None,
+            unregistered_validator_withdrawability_delay: Epoch::new(2048),
+            activation_churn_limit_quotient_izar: 2048,
+            core_size: 5120,
+            orbit_size: 1024,
+            core_entry_churn_limit_quotient: 32768,
+            attestation_subnet_count_izar: 1,
+            subnets_per_node_izar: 1,
 
             /*
              * Network specific
@@ -1672,6 +1688,13 @@ impl ChainSpec {
             // Izar
             izar_fork_version: [0x09, 0x00, 0x00, 0x01],
             izar_fork_epoch: None,
+            unregistered_validator_withdrawability_delay: Epoch::new(2048),
+            activation_churn_limit_quotient_izar: 8,
+            core_size: 224,
+            orbit_size: 32,
+            core_entry_churn_limit_quotient: 16,
+            attestation_subnet_count_izar: 1,
+            subnets_per_node_izar: 1,
 
             /*
              * Derived time values (set by `compute_derived_values()`)
@@ -1978,6 +2001,13 @@ impl ChainSpec {
              */
             izar_fork_version: [0x09, 0x00, 0x00, 0x64],
             izar_fork_epoch: None,
+            unregistered_validator_withdrawability_delay: Epoch::new(2048),
+            activation_churn_limit_quotient_izar: 2048,
+            core_size: 5120,
+            orbit_size: 1024,
+            core_entry_churn_limit_quotient: 32768,
+            attestation_subnet_count_izar: 1,
+            subnets_per_node_izar: 1,
 
             /*
              * Network specific
@@ -2320,6 +2350,20 @@ pub struct Config {
     #[serde(serialize_with = "serialize_fork_epoch")]
     #[serde(deserialize_with = "deserialize_fork_epoch")]
     pub izar_fork_epoch: Option<MaybeQuoted<Epoch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unregistered_validator_withdrawability_delay: Option<MaybeQuoted<Epoch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation_churn_limit_quotient_izar: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_size: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orbit_size: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_entry_churn_limit_quotient: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attestation_subnet_count_izar: Option<MaybeQuoted<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subnets_per_node_izar: Option<MaybeQuotedU8<u8>>,
 
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3012,6 +3056,27 @@ impl Config {
             izar_fork_epoch: spec
                 .izar_fork_epoch
                 .map(|epoch| MaybeQuoted { value: epoch }),
+            unregistered_validator_withdrawability_delay: Some(MaybeQuoted {
+                value: spec.unregistered_validator_withdrawability_delay,
+            }),
+            activation_churn_limit_quotient_izar: Some(MaybeQuoted {
+                value: spec.activation_churn_limit_quotient_izar,
+            }),
+            core_size: Some(MaybeQuoted {
+                value: spec.core_size,
+            }),
+            orbit_size: Some(MaybeQuoted {
+                value: spec.orbit_size,
+            }),
+            core_entry_churn_limit_quotient: Some(MaybeQuoted {
+                value: spec.core_entry_churn_limit_quotient,
+            }),
+            attestation_subnet_count_izar: Some(MaybeQuoted {
+                value: spec.attestation_subnet_count_izar,
+            }),
+            subnets_per_node_izar: Some(MaybeQuotedU8 {
+                value: spec.subnets_per_node_izar,
+            }),
 
             seconds_per_slot: Some(MaybeQuoted {
                 value: spec.seconds_per_slot,
@@ -3145,6 +3210,13 @@ impl Config {
             heze_fork_epoch,
             izar_fork_version,
             izar_fork_epoch,
+            unregistered_validator_withdrawability_delay,
+            activation_churn_limit_quotient_izar,
+            core_size,
+            orbit_size,
+            core_entry_churn_limit_quotient,
+            attestation_subnet_count_izar,
+            subnets_per_node_izar,
             seconds_per_slot,
             slot_duration_ms,
             seconds_per_eth1_block,
@@ -3283,6 +3355,24 @@ impl Config {
             heze_fork_epoch: heze_fork_epoch.map(|q| q.value),
             izar_fork_version,
             izar_fork_epoch: izar_fork_epoch.map(|q| q.value),
+            unregistered_validator_withdrawability_delay:
+                unregistered_validator_withdrawability_delay
+                    .map(|q| q.value)
+                    .unwrap_or(chain_spec.unregistered_validator_withdrawability_delay),
+            activation_churn_limit_quotient_izar: activation_churn_limit_quotient_izar
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.activation_churn_limit_quotient_izar),
+            core_size: core_size.map(|q| q.value).unwrap_or(chain_spec.core_size),
+            orbit_size: orbit_size.map(|q| q.value).unwrap_or(chain_spec.orbit_size),
+            core_entry_churn_limit_quotient: core_entry_churn_limit_quotient
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.core_entry_churn_limit_quotient),
+            attestation_subnet_count_izar: attestation_subnet_count_izar
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.attestation_subnet_count_izar),
+            subnets_per_node_izar: subnets_per_node_izar
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.subnets_per_node_izar),
             seconds_per_slot: seconds_per_slot
                 .map(|q| q.value)
                 .or_else(|| slot_duration_ms.and_then(|q| q.value.checked_div(1000)))?,
@@ -3373,6 +3463,16 @@ impl Config {
 
             ..chain_spec.clone()
         };
+        if spec.core_size.saturating_add(spec.orbit_size) > E::AttestingSetLimit::to_u64() {
+            error!("CORE_SIZE + ORBIT_SIZE exceeds ATTESTING_SET_LIMIT");
+            return None;
+        }
+        if spec.activation_churn_limit_quotient_izar == 0
+            || spec.core_entry_churn_limit_quotient == 0
+        {
+            error!("Izar churn limit quotients must be nonzero");
+            return None;
+        }
         Some(spec.compute_derived_values::<E>())
     }
 }
@@ -4177,6 +4277,58 @@ mod yaml_tests {
             .apply_to_chain_spec::<MinimalEthSpec>(&spec)
             .expect("should have applied spec");
         assert_eq!(new_spec, ChainSpec::minimal());
+    }
+
+    #[test]
+    fn izar_config_round_trip() {
+        fn check<E: EthSpec>(mut spec: ChainSpec, expected: (u64, u64, u64, u64)) {
+            assert_eq!(
+                (
+                    spec.core_size,
+                    spec.orbit_size,
+                    spec.activation_churn_limit_quotient_izar,
+                    spec.core_entry_churn_limit_quotient,
+                ),
+                expected
+            );
+            assert_eq!(
+                spec.unregistered_validator_withdrawability_delay,
+                Epoch::new(2048)
+            );
+            assert_eq!(spec.attestation_subnet_count_izar, 1);
+            assert_eq!(spec.subnets_per_node_izar, 1);
+
+            spec.core_size -= 1;
+            spec.orbit_size += 1;
+            spec.activation_churn_limit_quotient_izar *= 2;
+            spec.core_entry_churn_limit_quotient *= 2;
+            let config = Config::from_chain_spec::<E>(&spec);
+            let yaml = yaml_serde::to_string(&config).unwrap();
+            let config: Config = yaml_serde::from_str(&yaml).unwrap();
+            let restored = ChainSpec::from_config::<E>(&config).unwrap();
+            assert_eq!(restored.core_size, spec.core_size);
+            assert_eq!(restored.orbit_size, spec.orbit_size);
+            assert_eq!(
+                restored.activation_churn_limit_quotient_izar,
+                spec.activation_churn_limit_quotient_izar
+            );
+            assert_eq!(
+                restored.core_entry_churn_limit_quotient,
+                spec.core_entry_churn_limit_quotient
+            );
+
+            let legacy_yaml = yaml
+                .lines()
+                .filter(|line| !line.starts_with("CORE_SIZE:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let legacy_config = yaml_serde::from_str(&legacy_yaml).unwrap();
+            let restored = ChainSpec::from_config::<E>(&legacy_config).unwrap();
+            assert_eq!(restored.core_size, expected.0);
+        }
+
+        check::<MainnetEthSpec>(ChainSpec::mainnet(), (5120, 1024, 2048, 32768));
+        check::<MinimalEthSpec>(ChainSpec::minimal(), (224, 32, 8, 16));
     }
 
     #[test]

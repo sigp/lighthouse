@@ -187,6 +187,25 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
         + Debug
         + PartialEq;
 
+    /*
+     * New in Izar
+     */
+    type PtcSizeIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type AttestingSetEpochs: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type AttestingSetLimit: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttestationsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttestationSignaturesPerBlock: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxOrbitAttestationSignaturesPerBlock: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxLegacyBuilderDepositRequestsPerPayload: Unsigned
+        + Clone
+        + Sync
+        + Send
+        + Debug
+        + PartialEq;
+    type MaxValidatorDepositRequestsPerPayload: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxPendingDepositsPerEpochIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    const MAX_EFFECTIVE_BALANCE_IZAR: u64;
+
     fn default_spec() -> ChainSpec;
 
     fn spec_name() -> EthSpecId;
@@ -555,6 +574,19 @@ macro_rules! preset_types {
             U<{ $spec::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
         type MaxBuilderPqRegistrationRequestsPerPayload =
             U<{ $spec::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD }>;
+        type PtcSizeIzar = U<{ $spec::PTC_SIZE_IZAR }>;
+        type AttestingSetEpochs = U<{ $spec::ATTESTING_SET_EPOCHS }>;
+        type AttestingSetLimit = U<{ $spec::ATTESTING_SET_LIMIT }>;
+        type MaxAttestationsIzar = U<{ $spec::MAX_ATTESTATIONS_IZAR }>;
+        type MaxAttestationSignaturesPerBlock = U<{ $spec::MAX_ATTESTATION_SIGNATURES_PER_BLOCK }>;
+        type MaxOrbitAttestationSignaturesPerBlock =
+            U<{ $spec::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK }>;
+        type MaxLegacyBuilderDepositRequestsPerPayload =
+            U<{ $spec::MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
+        type MaxValidatorDepositRequestsPerPayload =
+            U<{ $spec::MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD }>;
+        type MaxPendingDepositsPerEpochIzar = U<{ $spec::MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR }>;
+        const MAX_EFFECTIVE_BALANCE_IZAR: u64 = $spec::MAX_EFFECTIVE_BALANCE_IZAR as u64;
     };
 }
 
