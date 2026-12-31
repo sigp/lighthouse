@@ -1484,6 +1484,7 @@ dependencies = [
  "slashing_protection",
  "slot_clock",
  "smallvec",
+ "snap",
  "ssz_types",
  "state_processing",
  "store",
@@ -1501,6 +1502,7 @@ dependencies = [
  "types",
  "xmss",
  "xmss_leaf_counter",
+ "yaml_serde",
  "zstd",
 ]
 

@@ -99,6 +99,76 @@ fn export_izar_transition(
 }
 
 #[tokio::test]
+async fn orb2_cold_start_from_reference_genesis() {
+    use crate::bellatrix_readiness::GenesisExecutionPayloadStatus;
+    use eth2_network_config::Eth2NetworkConfig;
+    use std::fs;
+    use typenum::Unsigned;
+
+    // Load the same pinned Python state used by the epoch-32 transition test through
+    // the production testnet-directory path, then initialize a fresh beacon database.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testing/ef_tests/orb2-fixtures/epoch_32_reset");
+    let dir = tempfile::tempdir().unwrap();
+    let config = types::Config::from_chain_spec::<E>(&E::default_spec());
+    let mut config = yaml_serde::to_value(config).unwrap();
+    let overrides: yaml_serde::Mapping =
+        yaml_serde::from_reader(fs::File::open(fixtures.join("config.yaml")).unwrap()).unwrap();
+    config.as_mapping_mut().unwrap().extend(overrides);
+    fs::write(
+        dir.path().join("config.yaml"),
+        yaml_serde::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("deposit_contract_block.txt"), "0").unwrap();
+    let compressed = fs::read(fixtures.join("pre.ssz_snappy")).unwrap();
+    let genesis_ssz = snap::raw::Decoder::new()
+        .decompress_vec(&compressed)
+        .unwrap();
+    fs::write(dir.path().join("genesis.ssz"), &genesis_ssz).unwrap();
+
+    let network = Eth2NetworkConfig::load(dir.path().to_owned()).unwrap();
+    let spec = network.chain_spec::<E>().unwrap();
+    let mut state = network
+        .genesis_state::<E>(None, Duration::ZERO)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.as_ssz_bytes(), genesis_ssz);
+    assert_eq!(state.slot(), spec.genesis_slot);
+    assert_eq!(state.fork_name_unchecked(), ForkName::Izar);
+    let state_root = state.canonical_root().unwrap();
+    let execution_hash = *state.latest_block_hash().unwrap();
+    let count = state.validators().len();
+    let harness = CheckpointHarness::builder(E::default())
+        .spec(Arc::new(spec))
+        .deterministic_keypairs(count)
+        .genesis_state_ephemeral_store(state)
+        .mock_execution_layer()
+        .build();
+    assert_eq!(
+        harness.chain.head_snapshot().beacon_state_root(),
+        state_root
+    );
+    let current = harness.get_current_state();
+    let next_slot = current.slot() + 1;
+    assert!(
+        current
+            .get_beacon_proposer_index(next_slot, &harness.chain.spec)
+            .unwrap()
+            < count
+    );
+    let ptc = current.get_ptc(next_slot, &harness.chain.spec).unwrap();
+    assert_eq!(ptc.0.len(), <E as EthSpec>::PtcSizeIzar::to_usize());
+    // The independent state and the mock EL have distinct execution genesis blocks.
+    assert!(matches!(
+        harness.chain.check_genesis_execution_payload_is_correct().await.unwrap(),
+        GenesisExecutionPayloadStatus::BlockHashMismatch { expected, got }
+            if expected == execution_hash && got != expected
+    ));
+}
+
+#[tokio::test]
 async fn izar_self_build_crosses_heze_on_two_nodes() {
     let fork_epoch = Epoch::new(1);
     let fork_slot = fork_epoch.start_slot(E::slots_per_epoch());
